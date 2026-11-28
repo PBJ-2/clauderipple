@@ -260,7 +260,14 @@ export type GrokProvider = ProviderLabel & {
   limits?: boolean;
 };
 
-export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider;
+export type CommandCodeProvider = ProviderLabel & {
+  type: "command-code";
+  /** Official Command Code executable. Set an absolute path for a background service. */
+  cli?: string;
+  models?: ProviderModel[];
+};
+
+export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider | CommandCodeProvider;
 
 /**
  * A provider's Fast switches as two plain booleans.
@@ -1009,6 +1016,14 @@ export function validate(c: Config): string[] {
       if (p.accountPool && p.auth !== "claude-code") errors.push(`provider ${name}: accountPool requires auth "claude-code"`);
       if (p.models !== undefined && !validModels(p.models)) {
         errors.push(`provider ${name}: ${MODELS_SHAPE}`);
+      }
+    } else if (p.type === "command-code") {
+      if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli.trim())) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.models !== undefined) {
+        if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
+        else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
+          errors.push(`provider ${name}: a command-code model cannot set wire, url or authHeader`);
+        }
       }
     } else if (p.type === "grok") {
       for (const field of ["home", "cli", "clientVersion"] as const) {

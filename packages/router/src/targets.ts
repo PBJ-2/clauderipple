@@ -183,6 +183,10 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
       providers[name] = { default: ANTHROPIC_EFFORT_LEVELS };
       continue;
     }
+    if (provider.type === "command-code") {
+      providers[name] = { default: [] };
+      continue;
+    }
     if (provider.type === "grok") {
       // The proxy's listing gives each model its ladder (the probe saves it); a model it has not
       // described gets the common one, which is also what the adapter sends it.

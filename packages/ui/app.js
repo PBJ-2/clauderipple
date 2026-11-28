@@ -146,7 +146,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -3102,6 +3102,8 @@ async function probeProvider(name, provider, onComplete) {
       : provider.type === "google"
       // The name says whose catalogue to read: an Antigravity provider learns its models from its own.
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
+      : provider.type === "command-code"
+      ? { type: "command-code", cli: provider.cli }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
       : {
@@ -3236,6 +3238,7 @@ function providerKind(name, provider) {
   if (provider.type === "chatgpt") return t("providers.chatgpt");
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
+  if (provider.type === "command-code") return "Command Code CLI";
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -4755,6 +4758,7 @@ function openProviderChooser() {
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
+    tile("Command Code", "Use the local Command Code CLI.", { kind: "command-code" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
   // Claude's own API key is the native provider's API-key mode, offered here beside the other keys.
@@ -5182,7 +5186,48 @@ function openGoogleProviderForm(options) {
   // the full list is shown straight away.
   if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
 }
+function openCommandCodeProviderForm({ name, provider }) {
+  const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
+  const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
+  const models = el("textarea", { rows: "3", required: "", spellcheck: "false" });
+  models.value = provider ? modelsOf(provider).map((model) => model.id).join("\n") : "deepseek/deepseek-v4.1-flash";
+  const form = el("form", {}, [
+    inputRow(t("providers.name"), label),
+    inputRow("Executable path", command, "Use an absolute path if the router runs as a background service."),
+    inputRow("Model IDs", models, "Enter one ID per line from commandcode --list-models."),
+    el("p", { class: "small", text: "Sign in with commandcode login before using this provider." }),
+    el("div", { class: "form-actions" }, [
+      el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
+      el("button", { class: "btn primary", type: "submit", text: t("common.save") }),
+    ]),
+  ]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const ids = [...new Set(models.value.split(/\s+/).filter(Boolean))];
+    if (!ids.length) { toast("Enter at least one model ID.", true); return; }
+    const saved = new Map(modelsOf(provider || {}).map((model) => [model.id, model]));
+    try {
+      const next = clone(await latestConfig());
+      const key = name ?? uniqueName("command-code", next.providers);
+      next.providers[key] = {
+        type: "command-code", label: label.value.trim(),
+        ...(command.value.trim() ? { cli: command.value.trim() } : {}),
+        models: ids.map((id) => saved.get(id) ?? { id }),
+      };
+      await configRequest(next);
+      currentConfig = next;
+      selectedProviderName = key;
+      closeModal();
+      renderProviderWorkspace();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  showModal(el("div", {}, [el("h1", { id: "modal-title", text: "Command Code CLI" }), form]));
+}
+
 function openProviderForm(options) {
+  if (options.kind === "command-code" || options.provider?.type === "command-code") { openCommandCodeProviderForm(options); return; }
   const existing = options.provider;
   const preset = options.preset || (existing && existing.preset && presetById(existing.preset));
   const isChatgpt = options.kind === "chatgpt" || (existing && existing.type === "chatgpt");

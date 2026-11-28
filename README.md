@@ -708,6 +708,7 @@ provider you configured is available the same way.
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
+| Command Code | local CLI | existing Command Code sign-in | model IDs from `commandcode --list-models` | Claude Code text and client tools |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Anthropic-compatible | API key | preset | verified against vendor docs |
 | OpenCode Go, OpenCode Zen | OpenAI-compatible (Anthropic protocol for some models; Google protocol on Go) | API key | preset | Go's subscription quota and per-model prices shown |
@@ -719,6 +720,21 @@ provider you configured is available the same way.
 Requests to compatible providers are cleaned of Anthropic-only fields
 (server-side threads, deferred tools, context management, thinking bindings) and
 effort is clamped per model, so vendors do not 400 on Claude Code's request shape.
+
+### Command Code CLI
+
+Install the [Command Code CLI](https://commandcode.ai/docs), sign in with
+`commandcode login`, and choose **Command Code** under **Add provider**.
+Use the full executable path if the background router cannot find it on its
+PATH. Add a model from `commandcode --list-models`, then select it in Model
+mapping or run `claude --model command-code:deepseek/deepseek-v4.1-flash`
+if the provider key is `command-code`.
+
+ClaudeRipple starts `commandcode -p` per request and uses the CLI's existing
+authentication and plan limits. Each process exits after one model turn. Claude
+Code applies its own permissions, executes the requested tools, and returns the
+results to the next model turn. Anthropic-hosted tools and Anthropic-specific
+generation parameters are outside this adapter's supported protocol.
 
 ## How it works
 

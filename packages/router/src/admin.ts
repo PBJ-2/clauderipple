@@ -28,6 +28,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { commandCodeAvailable } from "./providers/command-code/index.ts";
 import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
@@ -630,7 +631,7 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
   const chatgpt = deps.chatgpt?.();
   const accounts = chatgpt?.accounts?.() ?? {};
   for (const [name, p] of Object.entries(deps.config().providers)) {
-    if (p.limits === false) continue;
+    if (p.type === "command-code" || p.limits === false) continue;
     if (p.type === "anthropic" && p.auth === "claude-code") {
       const rows = await anthropicLimitAccounts(deps, name);
       if (rows.length) providers.push({ provider: name, type: "anthropic", title: "Claude", accounts: rows });
@@ -1155,11 +1156,14 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
+      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (p.cli ?? "commandcode") : p.url;
       let reachable = false;
       try {
-        const u = new URL(url);
-        reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        if (p.type === "command-code") reachable = await commandCodeAvailable(p.cli);
+        else {
+          const u = new URL(url);
+          reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        }
       } catch {
         reachable = false;
       }
@@ -2720,6 +2724,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
             models,
             modelsSource: live?.length ? "catalog" : "fallback",
           });
+          return;
+        }
+        if (probe.type === "command-code") {
+          const ok = await commandCodeAvailable(typeof probe.cli === "string" ? probe.cli : undefined);
+          sendJson(res, 200, { ok, ...(ok ? {} : { error: "Command Code CLI executable was not found." }) });
           return;
         }
         if (probe.type === "grok") {

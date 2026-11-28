@@ -42,6 +42,7 @@ import { GoogleAdapter, googleKeyRejected, type GoogleAccountStatus } from "./pr
 import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
+import { handleCommandCode } from "./providers/command-code/index.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -1125,7 +1126,7 @@ export class Proxy {
     const recordCredential = (name: string, using: Credential, credentials: readonly Credential[], retry = false, pinned = false): void => {
       // count_tokens is answered locally by the translated adapters: no key was actually sent.
       const type = cfg.providers[name]?.type;
-      if (pathname === "/v1/messages/count_tokens" && (type === "openai-compatible" || type === "google")) return;
+      if (pathname === "/v1/messages/count_tokens" && (type === "openai-compatible" || type === "google" || type === "command-code")) return;
       const label = this.credentialLabel(name, using, credentials);
       // The label of the credential that answered is kept as a snapshot, so the dashboard shows it after
       // the keys are renamed or removed. A lone unnamed key would read `#1` on every row, so it is not kept.
@@ -1677,6 +1678,28 @@ export class Proxy {
               finish("-", 0, `google error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
+            }
+            return;
+          }
+          if (provider.type === "command-code") {
+            const td = threadDecision(json);
+            if (td === "refuse") {
+              const out = JSON.stringify(THREAD_UNSUPPORTED);
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true });
+              return;
+            }
+            if (td === "strip") stripThreadFields(json);
+            record = { ...record, target: route.model, provider: route.provider };
+            tag = `COMMAND CODE ${route.tag}`;
+            try {
+              const outcome = await handleCommandCode(res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
+              finish(String(outcome.status), outcome.bytes, outcome.note, outcome.status >= 400, outcome);
+            } catch (error) {
+              const out = JSON.stringify({ type: "error", error: { type: "api_error", message: "ClaudeRipple could not prepare the Command Code request." } });
+              if (!res.headersSent && !res.destroyed) res.writeHead(502, { "content-type": "application/json" }).end(out);
+              else if (!res.destroyed) res.destroy();
+              finish("502", out.length, `command-code request: ${(error as Error).name}`, true, { upstreamCalled: false });
             }
             return;
           }
