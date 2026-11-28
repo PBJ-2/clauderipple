@@ -3103,7 +3103,7 @@ async function probeProvider(name, provider, onComplete) {
       // The name says whose catalogue to read: an Antigravity provider learns its models from its own.
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "command-code"
-      ? { type: "command-code", cli: provider.cli }
+      ? { type: "command-code", name }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
       : {
@@ -5187,43 +5187,87 @@ function openGoogleProviderForm(options) {
   if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
 }
 function openCommandCodeProviderForm({ name, provider }) {
+  let active = true;
   const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
   const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
-  const models = el("textarea", { rows: "3", required: "", spellcheck: "false" });
-  models.value = provider ? modelsOf(provider).map((model) => model.id).join("\n") : "deepseek/deepseek-v4.1-flash";
-  const form = el("form", {}, [
+  const refresh = el("button", { class: "btn secondary", type: "button", text: "Refresh models" });
+  const status = el("p", { class: "small", role: "status" });
+  const modelArea = el("div", { class: "form-field" });
+  let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
+  modelArea.append(el("span", { text: t("providers.models") }), checklist);
+
+  async function loadModels() {
+    refresh.disabled = true;
+    status.textContent = t("providers.checking");
+    try {
+      const response = await api("/api/providers/probe", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "command-code", name }),
+      });
+      if (!active) return;
+      if (!response.ok) throw new Error(response.error || t("providers.probeFailed"));
+      const selected = checklist.selected();
+      const catalog = new Map(response.models.map((model) => [model.id, model]));
+      for (const model of modelsOf(provider)) {
+        if (catalog.has(model.id)) catalog.set(model.id, model);
+      }
+      // A temporarily unavailable model can remain selected until the user removes it.
+      for (const model of selected) catalog.set(model.id, model);
+      const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
+      checklist.replaceWith(next);
+      checklist = next;
+      status.textContent = "";
+    } catch (error) {
+      if (active) status.textContent = error.message;
+    } finally {
+      if (active) refresh.disabled = false;
+    }
+  }
+
+  const save = el("button", { class: "btn primary", type: "submit", text: t("common.save") });
+  const form = el("form", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: "Command Code CLI" }),
     inputRow(t("providers.name"), label),
-    inputRow("Executable path", command, "Use an absolute path if the router runs as a background service."),
-    inputRow("Model IDs", models, "Enter one ID per line from commandcode --list-models."),
+    inputRow("Executable path", command, "Optional. Save a custom path before refreshing its model list."),
     el("p", { class: "small", text: "Sign in with commandcode login before using this provider." }),
-    el("div", { class: "form-actions" }, [
+    refresh, status, modelArea,
+    el("div", { class: "actions end" }, [
       el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
-      el("button", { class: "btn primary", type: "submit", text: t("common.save") }),
+      save,
     ]),
   ]);
+  refresh.addEventListener("click", () => void loadModels());
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const ids = [...new Set(models.value.split(/\s+/).filter(Boolean))];
-    if (!ids.length) { toast("Enter at least one model ID.", true); return; }
-    const saved = new Map(modelsOf(provider || {}).map((model) => [model.id, model]));
+    const typedName = label.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    save.disabled = true;
     try {
       const next = clone(await latestConfig());
       const key = name ?? uniqueName("command-code", next.providers);
       next.providers[key] = {
-        type: "command-code", label: label.value.trim(),
+        type: "command-code", label: typedName,
         ...(command.value.trim() ? { cli: command.value.trim() } : {}),
-        models: ids.map((id) => saved.get(id) ?? { id }),
+        models: withSavedModelFields(checklist.selected(), next.providers[key]),
       };
-      await configRequest(next);
+      const result = await configRequest(next);
       currentConfig = next;
       selectedProviderName = key;
+      providerDetailTab = "overview";
+      slotsLoaded = false;
+      clientsLoaded = false;
+      providersLoaded = false;
       closeModal();
-      renderProviderWorkspace();
+      await loadProviders();
+      configSaved(result, t("common.saved"));
     } catch (error) {
       toast(error.message, true);
+    } finally {
+      save.disabled = false;
     }
   });
-  showModal(el("div", {}, [el("h1", { id: "modal-title", text: "Command Code CLI" }), form]));
+  showModal(form, () => { active = false; });
+  void loadModels();
 }
 
 function openProviderForm(options) {

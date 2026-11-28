@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify, stripVTControlCharacters } from "node:util";
 import type http from "node:http";
 import type { Writable } from "node:stream";
 import type { CommandCodeProvider } from "../../config.ts";
@@ -18,15 +19,55 @@ import { formatSse, OpenAiStreamMapper, toChatMessages } from "../openai/transla
 
 const TIMEOUT_MS = 5 * 60_000;
 const MOD_PATH = fileURLToPath(import.meta.url.replace(/index\.(ts|js)$/, "mod.$1"));
-const CLI_PATH = [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter);
+const CLI_PATH = [
+  dirname(process.execPath),
+  process.env.PATH,
+  ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+].filter(Boolean).join(delimiter);
+const CLI_ENV = { ...process.env, PATH: CLI_PATH };
 const toolAlias = (name: string): string => toolNameForResponses("ripple_" + name);
 
-export async function commandCodeAvailable(cli = "commandcode"): Promise<boolean> {
-  const paths = cli.includes("/") || cli.includes("\\") ? [cli] : CLI_PATH.split(delimiter).filter(Boolean).map((dir) => join(dir, cli));
+async function commandCodeExecutable(cli = "commandcode"): Promise<string | undefined> {
+  const paths = cli.includes("/") || cli.includes("\\")
+    ? [resolve(cli)]
+    : CLI_PATH.split(delimiter).filter(Boolean).map((dir) => resolve(dir, cli));
   for (const path of paths) {
-    if (await access(path, constants.X_OK).then(() => true, () => false)) return true;
+    try {
+      if (!(await stat(path)).isFile()) continue;
+      await access(path, constants.X_OK);
+      return path;
+    } catch { /* Try the next directory. */ }
   }
-  return false;
+}
+
+export async function commandCodeAvailable(cli?: string): Promise<boolean> {
+  return Boolean(await commandCodeExecutable(cli));
+}
+
+export async function listCommandCodeModels(cli?: string): Promise<{ id: string }[]> {
+  const file = await commandCodeExecutable(cli);
+  if (!file) throw new Error("Command Code CLI executable was not found.");
+  let output: string;
+  try {
+    const { stdout } = await promisify(execFile)(file, ["--list-models", "--no-auto-update"], {
+      env: CLI_ENV, timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, windowsHide: true,
+    });
+    output = stripVTControlCharacters(stdout);
+  } catch {
+    throw new Error("Could not load models from Command Code CLI.");
+  }
+
+  // The CLI emits a table even when --output-format json is passed. Model rows
+  // have a description column. The footer and decision models are outside this list.
+  const ids = new Set<string>();
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trimStart();
+    if (line.startsWith("Pass the full id") || line.startsWith("Decision models")) break;
+    const id = /^([a-z0-9][a-z0-9_./:-]*)[ \t]{2,}\S/i.exec(line)?.[1];
+    if (id) ids.add(id);
+  }
+  if (!ids.size) throw new Error("Command Code CLI returned no model IDs.");
+  return Array.from(ids, (id) => ({ id }));
 }
 
 export type BridgeInput = {
@@ -152,9 +193,12 @@ export async function handleCommandCode(
       "--no-session", "--no-skills", "--skip-onboarding", "--no-auto-update", "--permission-mode", "plan",
       "--mod", MOD_PATH,
     ];
-    child = spawn(cfg.cli ?? "commandcode", args, {
+    const executable = await commandCodeExecutable(cfg.cli);
+    if (!executable) throw new Error("Command Code CLI was not found. Set the provider's cli path.");
+    if (res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
+    child = spawn(executable, args, {
       cwd: workDir,
-      env: { ...process.env, PATH: CLI_PATH, COMMANDCODE_MODS_HOT_RELOAD: "0" },
+      env: { ...CLI_ENV, COMMANDCODE_MODS_HOT_RELOAD: "0" },
       stdio: ["ignore", "pipe", "ignore", "pipe"],
       signal: controller.signal,
       killSignal: "SIGKILL",

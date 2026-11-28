@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Logger } from "../src/log.ts";
-import { handleCommandCode } from "../src/providers/command-code/index.ts";
+import { handleCommandCode, listCommandCodeModels } from "../src/providers/command-code/index.ts";
 import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 
 const model = "deepseek/deepseek-v4.1-flash";
@@ -86,4 +86,26 @@ test("Command Code never forwards a tool without its blocked event", { skip: pro
   const frames = await response.text();
   assert.match(frames, /event: error/);
   assert.doesNotMatch(frames, /"type":"tool_use"/);
+});
+
+test("Command Code model discovery preserves CLI IDs and skips its decision-only section", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "clauderipple-command-code-catalog-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cli = join(dir, "commandcode");
+  await writeFile(cli, `#!${process.execPath}
+if (process.argv.slice(2).join(" ") !== "--list-models --no-auto-update") process.exit(2);
+console.log("\\x1b[1mAvailable models  ·  3 models\\x1b[0m");
+console.log("Open Source");
+console.log("\\x1b[36mdeepseek/deepseek-v4.1-flash\\x1b[0m   default");
+console.log("openai/gpt-5.6-sol                    general");
+console.log("claude-sonnet-5                       Anthropic");
+console.log("deepseek/deepseek-v4.1-flash         duplicate");
+console.log("cmd --model deepseek/deepseek-v4.1-flash");
+console.log("Decision models (headless only)");
+console.log("typesafe/jev  returns probabilities");
+`, { mode: 0o700 });
+  assert.deepEqual(await listCommandCodeModels(cli), [
+    { id: "deepseek/deepseek-v4.1-flash" }, { id: "openai/gpt-5.6-sol" }, { id: "claude-sonnet-5" },
+  ]);
+  await assert.rejects(listCommandCodeModels(join(dir, "missing")), /executable was not found/);
 });

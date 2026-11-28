@@ -28,7 +28,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { commandCodeAvailable } from "./providers/command-code/index.ts";
+import { commandCodeAvailable, listCommandCodeModels } from "./providers/command-code/index.ts";
 import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
@@ -2727,8 +2727,15 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           return;
         }
         if (probe.type === "command-code") {
-          const ok = await commandCodeAvailable(typeof probe.cli === "string" ? probe.cli : undefined);
-          sendJson(res, 200, { ok, ...(ok ? {} : { error: "Command Code CLI executable was not found." }) });
+          // Executable overrides only come from saved configuration. A probe never runs
+          // a path supplied by the caller.
+          const provider = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
+          try {
+            const models = await listCommandCodeModels(provider?.type === "command-code" ? provider.cli : undefined);
+            sendJson(res, 200, { ok: true, models });
+          } catch (error) {
+            sendJson(res, 200, { ok: false, models: [], error: (error as Error).message });
+          }
           return;
         }
         if (probe.type === "grok") {

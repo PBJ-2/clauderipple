@@ -726,7 +726,7 @@ effort is clamped per model, so vendors do not 400 on Claude Code's request shap
 Install the [Command Code CLI](https://commandcode.ai/docs), sign in with
 `commandcode login`, and choose **Command Code** under **Add provider**.
 Use the full executable path if the background router cannot find it on its
-PATH. Add a model from `commandcode --list-models`, then select it in Model
+PATH. Select models from the list loaded by the CLI, then use Model
 mapping or run `claude --model command-code:deepseek/deepseek-v4.1-flash`
 if the provider key is `command-code`.
 
