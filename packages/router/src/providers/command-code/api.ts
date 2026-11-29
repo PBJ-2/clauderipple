@@ -47,8 +47,9 @@ export async function readCommandCodeKey(home = commandCodeHome()): Promise<stri
   }
 }
 
-/** The user's Zero Data Retention choice in the CLI applies to our requests too. */
+/** CMD_ZDR=1 enforces ZDR; otherwise use the CLI's saved choice. */
 async function zeroDataRetention(home = commandCodeHome()): Promise<boolean> {
+  if (process.env.CMD_ZDR === "1") return true;
   try {
     return (JSON.parse(await readFile(path.join(home, "zero-data-retention.json"), "utf8")) as { enabled?: unknown }).enabled === true;
   } catch {
