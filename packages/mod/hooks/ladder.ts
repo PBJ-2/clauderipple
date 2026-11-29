@@ -72,6 +72,8 @@ export function billingOf(provider: { type?: string; auth?: string; preset?: str
   if (provider.type === 'anthropic') return provider.auth === 'api-key' ? 'payg' : 'subscription'
   if (provider.type === 'google') return provider.auth === 'antigravity' ? 'subscription' : 'payg'
   if (provider.preset === 'opencode-go') return 'subscription'
+  // A monthly plan with five-hour and weekly caps, like OpenCode Go.
+  if (provider.type === 'command-code') return 'subscription'
   if (provider.preset === 'ollama' || provider.preset === 'lmstudio') return 'free'
   // A named hosted service is paid for wherever it is reached through; only a hand-entered local server is free.
   if (provider.preset) return 'payg'

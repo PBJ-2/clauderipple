@@ -2789,6 +2789,34 @@ no CLI code is used.
   119 output tokens, deepseek low was clamped to high, Qwen 3.8 high to xhigh, and Kimi K2.6
   (no effort) answered 200. Models saved before this change have no `effortLevels` until
   "Refresh models" is pressed again. The CLI transport sends no effort.
+- **Plan usage** (`usage.ts`). These are the same routes the CLI's `/usage` reads, sent with the
+  same key:
+  - `GET /alpha/billing/credits` returns `credits{monthlyCredits` (dollars left this period),
+    `purchasedCredits, freeCredits}` and `windowLimits{limited, fiveHour, weekly}`, each as
+    `{used, cap, exceeded, resetAt(ms)}` in dollars.
+  - `GET /alpha/billing/subscriptions` returns `data{planId, currentPeriodStart,
+    currentPeriodEnd}`.
+  - The monthly allowance appears in neither answer. It is the CLI's per-plan table: Go $10,
+    GOAT $70, Pro $30 (v1 $80), Provider $15, Max $150, Ultra $300, Teams Pro $40. A versioned id
+    matches its base.
+  - Measured on a Go plan: 5-hour $0.074/$3, weekly $0.086/$6, $6.60 left of $10.
+    `/alpha/usage/summary` agrees, reporting $3.39 spent this period.
+
+  The adapter turns this into three windows: `five_hour`, `seven_day`, and `window` (the billing
+  period, resetting at `currentPeriodEnd`). They feed `/api/limits` (type `command-code`, title
+  "Command") and the picker's spent-window check. The shared `UsageCache` reads at most once per
+  5 minutes. If the credits read fails, the last good windows are kept. If the subscription read
+  fails, only the monthly window is dropped. While purchased or free credits remain, the monthly
+  window is capped at 99%, because those credits are spent after the allowance and the provider
+  still answers. `limits: false` turns the read off.
+- **Provider form.** The form has a **Connection** select for API (the default, left implicit in
+  config) or CLI (saved as `transport: "cli"`), like the ChatGPT form's sign-in source. The
+  probe receives the selected value, so "not signed in" is judged by the form's choice even
+  before it is saved. Models are listed by the catalog's display label (`display.label`, else
+  `name`), because the ids differ only at their ends (`…-v4.1-flash`, `…-v4.1-flash-fast`,
+  `…-v4.1-flash-ultrafast`) and looked identical once cut to the checklist width. The full id is
+  the tooltip, and a checklist name may wrap to two lines. Saving keeps `url`, `limits`, each
+  model's `contextWindow`, and the other fields the form doesn't show.
 - Health checks the saved key plus TCP to the API host. The probe still lists models through
   `commandcode --list-models`, and it fails with "not signed in" when there is no key. Not
   available through the OpenAI ingress.

@@ -174,6 +174,7 @@ test('billing comes from the provider: subscriptions, pay-per-token APIs and fre
   assert.equal(billingOf({ type: 'anthropic', auth: 'api-key' }), 'payg')
   assert.equal(billingOf({ type: 'google', auth: 'antigravity' }), 'subscription')
   assert.equal(billingOf({ type: 'openai-compatible', preset: 'opencode-go' }), 'subscription')
+  assert.equal(billingOf({ type: 'command-code' }), 'subscription')
   assert.equal(billingOf({ type: 'anthropic-compatible', preset: 'deepseek' }), 'payg')
   assert.equal(billingOf({ type: 'openai-compatible', preset: 'ollama' }), 'free')
   assert.equal(billingOf({ type: 'openai-compatible', url: 'http://127.0.0.1:1234/v1' }), 'free')

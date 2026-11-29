@@ -15,9 +15,11 @@ export type CommandCodeCatalog = {
   ids: Map<string, string>;
   /** Lower-cased id or alias → effort levels; `[]` is a model that takes no effort. */
   efforts: Map<string, string[]>;
+  /** Lower-cased id or alias → the catalog's display name ("DeepSeek V4.1 Flash Ultrafast"). */
+  names: Map<string, string>;
 };
 
-const EMPTY: CommandCodeCatalog = { ids: new Map(), efforts: new Map() };
+const EMPTY: CommandCodeCatalog = { ids: new Map(), efforts: new Map(), names: new Map() };
 let cached: { file: string; mtimeMs: number; catalog: CommandCodeCatalog } | undefined;
 
 /** The CLI names the cache file after the API base URL it was fetched from. */
@@ -41,18 +43,21 @@ export async function readCommandCodeCatalog(home?: string, base?: string): Prom
   } catch {
     return EMPTY;
   }
-  const catalog: CommandCodeCatalog = { ids: new Map(), efforts: new Map() };
+  const catalog: CommandCodeCatalog = { ids: new Map(), efforts: new Map(), names: new Map() };
   if (Array.isArray(data)) {
-    for (const entry of data as { id?: unknown; aliases?: unknown; reasoningEfforts?: unknown }[]) {
+    for (const entry of data as { id?: unknown; aliases?: unknown; reasoningEfforts?: unknown; name?: unknown; display?: { label?: unknown } }[]) {
       if (typeof entry?.id !== "string" || !entry.id) continue;
       const efforts = Array.isArray(entry.reasoningEfforts)
         ? entry.reasoningEfforts.filter((level): level is string => typeof level === "string")
         : entry.reasoningEfforts === null ? [] : undefined;
-      const names = [entry.id, ...(Array.isArray(entry.aliases) ? entry.aliases.filter((alias): alias is string => typeof alias === "string") : [])];
-      for (const name of names) {
+      const label = typeof entry.display?.label === "string" && entry.display.label.trim() ? entry.display.label.trim()
+        : typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : undefined;
+      const keys = [entry.id, ...(Array.isArray(entry.aliases) ? entry.aliases.filter((alias): alias is string => typeof alias === "string") : [])];
+      for (const name of keys) {
         const key = name.toLowerCase();
         if (!catalog.ids.has(key)) catalog.ids.set(key, entry.id);
         if (efforts && !catalog.efforts.has(key)) catalog.efforts.set(key, efforts);
+        if (label && !catalog.names.has(key)) catalog.names.set(key, label);
       }
     }
   }

@@ -163,7 +163,7 @@ function providerTitle(name, provider) {
  * providerColor): a known vendor keeps its own, any other a fixed pick from a palette with no status
  * red, green or amber in it, so a dot is never read as a result.
  */
-const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "xai-grok": "#a8a29e" };
+const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "command-code": "#f97316", "xai-grok": "#a8a29e" };
 const PROVIDER_PALETTE = ["#0891b2", "#db2777", "#7c3aed", "#0d9488", "#c026d3", "#4f46e5", "#0284c7", "#be185d"];
 function providerHue(name, provider) {
   const known = PROVIDER_HUES[name] || (provider && (PROVIDER_HUES[provider.preset] || PROVIDER_HUES[provider.type]));
@@ -4758,7 +4758,7 @@ function openProviderChooser() {
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
-    tile("Command Code", "Use your Command Code sign-in.", { kind: "command-code" }),
+    tile("Command Code", t("providers.commandCodeTile"), { kind: "command-code" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
   // Claude's own API key is the native provider's API-key mode, offered here beside the other keys.
@@ -5190,7 +5190,10 @@ function openCommandCodeProviderForm({ name, provider }) {
   let active = true;
   const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
   const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
-  const refresh = el("button", { class: "btn secondary", type: "button", text: "Refresh models" });
+  // How requests reach Command Code, chosen here like ChatGPT's sign-in source (ARCHITECTURE §4f).
+  const transport = el("select", {}, [selectOption("api", t("providers.commandCodeTransportApi")), selectOption("cli", t("providers.commandCodeTransportCli"))]);
+  transport.value = provider?.transport === "cli" ? "cli" : "api";
+  const refresh = el("button", { class: "btn secondary", type: "button", text: t("providers.commandCodeRefresh") });
   const status = el("p", { class: "small", role: "status" });
   const modelArea = el("div", { class: "form-field" });
   let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
@@ -5202,7 +5205,7 @@ function openCommandCodeProviderForm({ name, provider }) {
     try {
       const response = await api("/api/providers/probe", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ type: "command-code", name }),
+        body: JSON.stringify({ type: "command-code", name, transport: transport.value }),
       });
       if (!active) return;
       if (!response.ok) throw new Error(response.error || t("providers.probeFailed"));
@@ -5229,8 +5232,9 @@ function openCommandCodeProviderForm({ name, provider }) {
   const form = el("form", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: "Command Code" }),
     inputRow(t("providers.name"), label),
-    inputRow("Executable path", command, "Optional. Save a custom path before refreshing its model list."),
-    el("p", { class: "small", text: "Sign in with commandcode login before using this provider." }),
+    inputRow(t("providers.commandCodeTransport"), transport, t("providers.commandCodeTransportHelp")),
+    inputRow(t("providers.commandCodeCli"), command, t("providers.commandCodeCliHelp")),
+    el("p", { class: "small", text: t("providers.commandCodeSignIn") }),
     refresh, status, modelArea,
     el("div", { class: "actions end" }, [
       el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
@@ -5248,9 +5252,10 @@ function openCommandCodeProviderForm({ name, provider }) {
       const key = name ?? uniqueName("command-code", next.providers);
       next.providers[key] = {
         type: "command-code", label: typedName,
-        // Set in the config file only; the form keeps them.
-        ...(next.providers[key]?.transport ? { transport: next.providers[key].transport } : {}),
+        // The API connection is the default and is left implicit. The URL is set in the config file only.
+        ...(transport.value === "cli" ? { transport: "cli" } : {}),
         ...(next.providers[key]?.url ? { url: next.providers[key].url } : {}),
+        ...(typeof next.providers[key]?.limits === "boolean" ? { limits: next.providers[key].limits } : {}),
         ...(command.value.trim() ? { cli: command.value.trim() } : {}),
         models: withSavedModelFields(checklist.selected(), next.providers[key]),
       };

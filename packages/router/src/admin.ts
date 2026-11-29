@@ -257,6 +257,8 @@ export type AdminDeps = {
   opencodeUsage?: (name: string, credentialId?: string) => Promise<OpenCodeWindow[]>;
   /** A MiniMax plan provider's usage windows, for the status bar's limits row (`/api/limits`). Absent in tests. */
   minimaxUsage?: (name: string, credentialId?: string) => Promise<MiniMaxWindow[]>;
+  /** A Command Code provider's plan windows (five-hour, weekly, monthly). */
+  commandCodeUsage?: (name: string) => Promise<UsageWindow[]>;
   /** A Grok provider's usage pool, for the status bar's limits row (`/api/limits`). Absent in tests. */
   grokUsage?: (name: string) => Promise<GrokWindow[]>;
   /**
@@ -632,7 +634,7 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
   const chatgpt = deps.chatgpt?.();
   const accounts = chatgpt?.accounts?.() ?? {};
   for (const [name, p] of Object.entries(deps.config().providers)) {
-    if (p.type === "command-code" || p.limits === false) continue;
+    if (p.limits === false) continue;
     if (p.type === "anthropic" && p.auth === "claude-code") {
       const rows = await anthropicLimitAccounts(deps, name);
       if (rows.length) providers.push({ provider: name, type: "anthropic", title: "Claude", accounts: rows });
@@ -656,6 +658,9 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
         return { account, ...(credential?.label !== undefined ? { label: credential.label } : {}), windows: withoutReadAt(windows), at: readingTime(windows) };
       }));
       if (rows.some((row) => row.windows.length)) providers.push({ provider: name, type: "minimax", title: "MiniMax", accounts: rows });
+    } else if (p.type === "command-code") {
+      const windows = (await deps.commandCodeUsage?.(name)) ?? [];
+      if (windows.length) providers.push({ provider: name, type: "command-code", title: "Command", accounts: [{ account: 0, windows: withoutReadAt(windows), at: readingTime(windows) }] });
     } else if (p.type === "grok") {
       const windows = (await deps.grokUsage?.(name)) ?? [];
       if (windows.length) providers.push({ provider: name, type: "grok", title: "Grok", accounts: [{ account: 0, windows: withoutReadAt(windows), at: readingTime(windows) }] });
@@ -1036,6 +1041,11 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       if (usageOut) usable = false;
     } else if (p.type === "anthropic-compatible" && isMiniMaxPlan(p)) {
       usageOut = await spentWindowsOut(deps.minimaxUsage, name, p.credentials, now);
+      if (usageOut) usable = false;
+    } else if (p.type === "command-code") {
+      // A spent five-hour, weekly or monthly window, so the picker skips it until the reset.
+      const read = deps.commandCodeUsage;
+      usageOut = await spentWindowsOut(read ? (provider) => read(provider) : undefined, name, undefined, now);
       if (usageOut) usable = false;
     }
     if (credentials[name]) usable = usable && credentials[name]!.some(c => c.state === "ready" && !c.paused);
@@ -2695,7 +2705,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected provider probe object" });
           return;
         }
-        const probe = parsed as { type?: unknown; name?: unknown; auth?: unknown; apiKey?: unknown; url?: unknown; headers?: unknown; modelsUrl?: unknown; modelsAuthHeader?: unknown; probeModel?: unknown; sessionHeader?: unknown; preset?: unknown; wire?: unknown; home?: unknown; cli?: unknown; clientVersion?: unknown };
+        const probe = parsed as { type?: unknown; name?: unknown; auth?: unknown; apiKey?: unknown; url?: unknown; headers?: unknown; modelsUrl?: unknown; modelsAuthHeader?: unknown; probeModel?: unknown; sessionHeader?: unknown; preset?: unknown; wire?: unknown; home?: unknown; cli?: unknown; clientVersion?: unknown; transport?: unknown };
         if (probe.type === "anthropic") {
           if (probe.auth === "claude-code") {
             sendJson(res, 200, await probeClaudeCodeAuth(deps));
@@ -2737,8 +2747,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const provider = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
           try {
             const models = await listCommandCodeModels(provider?.type === "command-code" ? provider.cli : undefined);
-            // The default API transport answers with the key `commandcode login` saved.
-            if ((provider?.type !== "command-code" || provider.transport !== "cli") && !(await readCommandCodeKey())) {
+            // The default API transport answers with the key `commandcode login` saved. The form
+            // sends the connection it shows, which may not be saved yet.
+            const transport = probe.transport === "cli" || probe.transport === "api" ? probe.transport
+              : provider?.type === "command-code" ? provider.transport : undefined;
+            if (transport !== "cli" && !(await readCommandCodeKey())) {
               sendJson(res, 200, { ok: false, models, error: "Command Code is not signed in. Run commandcode login, then try again." });
               return;
             }

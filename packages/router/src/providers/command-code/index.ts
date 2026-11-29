@@ -56,7 +56,7 @@ export async function commandCodeReady(cfg: CommandCodeProvider): Promise<{ ok: 
   return { ok, detail: ok ? "API key from commandcode login" : "not signed in (run commandcode login)" };
 }
 
-export async function listCommandCodeModels(cli?: string, home?: string): Promise<{ id: string; effortLevels?: string[] }[]> {
+export async function listCommandCodeModels(cli?: string, home?: string): Promise<{ id: string; name?: string; effortLevels?: string[] }[]> {
   const file = await commandCodeExecutable(cli);
   if (!file) throw new Error("Command Code CLI executable was not found.");
   let output: string;
@@ -79,11 +79,14 @@ export async function listCommandCodeModels(cli?: string, home?: string): Promis
     if (id) ids.add(id);
   }
   if (!ids.size) throw new Error("Command Code CLI returned no model IDs.");
-  // Each model's effort ladder, from the catalog the CLI keeps (catalog.ts).
-  const { efforts } = await readCommandCodeCatalog(home);
+  // Each model's display name and effort ladder, from the catalog the CLI keeps (catalog.ts). The
+  // ids differ only by family suffix ("deepseek/deepseek-v4.1-flash-ultrafast"), so a list of ids
+  // cut to the checklist's width reads as the same name over and over; the catalog's names do not.
+  const { efforts, names } = await readCommandCodeCatalog(home);
   return Array.from(ids, (id) => {
+    const name = names.get(id.toLowerCase());
     const effortLevels = efforts.get(id.toLowerCase());
-    return effortLevels ? { id, effortLevels: [...effortLevels] } : { id };
+    return { id, ...(name ? { name } : {}), ...(effortLevels ? { effortLevels: [...effortLevels] } : {}) };
   });
 }
 

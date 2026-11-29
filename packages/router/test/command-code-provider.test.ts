@@ -114,12 +114,13 @@ console.log("typesafe/jev  returns probabilities");
   await mkdir(cache, { recursive: true });
   const file = `catalog-${createHash("sha256").update("https://api.commandcode.ai").digest("hex").slice(0, 16)}.json`;
   await writeFile(join(cache, file), JSON.stringify({ body: { data: [
-    { id: "DeepSeek/DeepSeek-V4.1-Flash", reasoningEfforts: ["off", "low", "high", "max"] },
-    { id: "gpt-5.6-sol-x", aliases: ["openai/gpt-5.6-sol"], reasoningEfforts: null },
+    { id: "DeepSeek/DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash", display: { label: "DeepSeek V4.1 Flash (latest)" }, reasoningEfforts: ["off", "low", "high", "max"] },
+    { id: "gpt-5.6-sol-x", name: "GPT-5.6 Sol", aliases: ["openai/gpt-5.6-sol"], reasoningEfforts: null },
   ] } }));
+  // Display names come along, the catalog's label first: the ids alone differ only at their ends.
   assert.deepEqual(await listCommandCodeModels(cli, home), [
-    { id: "deepseek/deepseek-v4.1-flash", effortLevels: ["off", "low", "high", "max"] },
-    { id: "openai/gpt-5.6-sol", effortLevels: [] },
+    { id: "deepseek/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (latest)", effortLevels: ["off", "low", "high", "max"] },
+    { id: "openai/gpt-5.6-sol", name: "GPT-5.6 Sol", effortLevels: [] },
     { id: "claude-sonnet-5" },
   ]);
   await assert.rejects(listCommandCodeModels(join(dir, "missing")), /executable was not found/);

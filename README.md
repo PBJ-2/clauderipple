@@ -708,7 +708,7 @@ provider you configured is available the same way.
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
-| Command Code | Command Code API | the API key `commandcode login` saved (CLI transport optional) | model IDs from `commandcode --list-models` | translated (AI SDK stream), client tools, per-model effort from the CLI's catalog, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-api-transport-2026-11-29)) |
+| Command Code | Command Code API | the API key `commandcode login` saved (CLI transport optional) | model IDs from `commandcode --list-models` | translated (AI SDK stream), client tools, per-model effort from the CLI's catalog, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-api-transport-2026-11-29)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Anthropic-compatible | API key | preset | verified against vendor docs |
 | OpenCode Go, OpenCode Zen | OpenAI-compatible (Anthropic protocol for some models; Google protocol on Go) | API key | preset | Go's subscription quota and per-model prices shown |
@@ -738,7 +738,8 @@ Code applies its own permissions, executes the requested tools, and returns the
 results to the next model turn. Anthropic-hosted tools and Anthropic-specific
 generation parameters are outside this adapter's supported protocol.
 
-To run requests through the CLI instead (`commandcode -p` per request), set
+To run requests through the CLI instead (`commandcode -p` per request), choose
+**Command Code CLI** under **Connection** in the provider form, or set
 `"transport": "cli"` on the provider. This channel is the CLI's own, not a
 published API, so a Command Code update can change it.
 

@@ -271,6 +271,8 @@ export type CommandCodeProvider = ProviderLabel & {
   url?: string;
   /** Official Command Code executable: model list, version header, and the `cli` transport. Set an absolute path for a background service. */
   cli?: string;
+  /** Read the plan's five-hour, weekly and monthly usage for the limits row (default true). */
+  limits?: boolean;
   models?: ProviderModel[];
 };
 

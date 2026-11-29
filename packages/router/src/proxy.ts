@@ -44,6 +44,8 @@ import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/op
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import { handleCommandCode } from "./providers/command-code/index.ts";
 import { commandCodeEffort } from "./providers/command-code/api.ts";
+import { CommandCodeUsage } from "./providers/command-code/usage.ts";
+import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -328,6 +330,8 @@ export class Proxy {
   private readonly opencodeUsage: OpenCodeUsage;
   /** Each MiniMax plan provider's usage windows, for the status bar's limits row (never a key). */
   private readonly minimaxUsage: MiniMaxUsage;
+  /** Each Command Code provider's plan windows, for the status bar's limits row (never a key). */
+  private readonly commandCodeUsage: CommandCodeUsage;
   private readonly deps: ProxyDeps;
   /**
    * Cooldowns, quarantines and conversation stickiness for provider credentials. In memory: a
@@ -609,7 +613,14 @@ export class Proxy {
     return this.minimaxUsage.windows(credential ? `${name}/${credential.id}` : name, cfg.url, credential?.headers ?? cfg.headers ?? {});
   }
 
-  /** Dashboard action: put one resting Google account back into rotation now. */
+  /** A Command Code provider's plan windows (five-hour, weekly, monthly). Empty without a saved key. */
+  commandCodeLimits(name: string): Promise<UsageWindow[]> {
+    const cfg = this.deps.config().providers[name];
+    if (!cfg || cfg.type !== "command-code") return Promise.resolve([]);
+    return this.commandCodeUsage.windows(name, cfg.url);
+  }
+
+  /** Dashboard action: put one resting Google account back into rotation now.
   /** The pool scope a turn for `model` rests in on one antigravity provider (its quota group on its host). */
   googleQuotaScope(name: string, model: string): string | undefined {
     const p = this.deps.config().providers[name];
@@ -690,6 +701,7 @@ export class Proxy {
     });
     this.opencodeUsage = new OpenCodeUsage({ warn: (message) => deps.log.warn(message) });
     this.minimaxUsage = new MiniMaxUsage({ warn: (message) => deps.log.warn(message) });
+    this.commandCodeUsage = new CommandCodeUsage({ warn: (message) => deps.log.warn(message) });
     this.httpServer = http.createServer({ maxHeaderSize: 64 * 1024 }, (req, res) => {
       void this.handle(req, res);
     });
