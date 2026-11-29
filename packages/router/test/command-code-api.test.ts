@@ -17,14 +17,21 @@ const KEY = "user_test_key_0123456789";
 type Seen = { headers: http.IncomingHttpHeaders; body: { params: { model: string; messages: unknown[]; tools: { name: string }[]; system: unknown[]; tool_choice?: unknown }; config: unknown } };
 
 /** A fake Command Code API that answers each request with the next scripted reply. */
-async function fixture(t: TestContext, replies: ((seen: Seen) => { status?: number; lines?: unknown[]; raw?: string })[], opts: { key?: boolean; zdr?: boolean; catalog?: unknown[] } = {}) {
+async function fixture(t: TestContext, replies: ((seen: Seen) => { status?: number; lines?: unknown[]; raw?: string })[], opts: { key?: boolean; zdr?: boolean; zdrEnv?: string; catalog?: unknown[] } = {}) {
   const saved = process.env.COMMAND_CODE_API_KEY;
   delete process.env.COMMAND_CODE_API_KEY;
   t.after(() => { if (saved !== undefined) process.env.COMMAND_CODE_API_KEY = saved; });
+  const savedZdr = process.env.CMD_ZDR;
+  if (opts.zdrEnv === undefined) delete process.env.CMD_ZDR;
+  else process.env.CMD_ZDR = opts.zdrEnv;
+  t.after(() => {
+    if (savedZdr === undefined) delete process.env.CMD_ZDR;
+    else process.env.CMD_ZDR = savedZdr;
+  });
   const home = await mkdtemp(join(tmpdir(), "clauderipple-command-code-api-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   if (opts.key !== false) await writeFile(join(home, "auth.json"), JSON.stringify({ apiKey: KEY, userId: "u" }));
-  if (opts.zdr) await writeFile(join(home, "zero-data-retention.json"), JSON.stringify({ enabled: true }));
+  if (opts.zdr !== undefined) await writeFile(join(home, "zero-data-retention.json"), JSON.stringify({ enabled: opts.zdr }));
   if (opts.catalog) {
     await mkdir(dirname(catalogFile(home)), { recursive: true });
     await writeFile(catalogFile(home), JSON.stringify({ body: { data: opts.catalog } }));
@@ -120,6 +127,34 @@ test("Command Code API: tool call streams back under Claude Code's tool name and
     { role: "tool", content: [{ type: "tool-result", toolCallId: "call_1", toolName: wireName, output: { type: "text", value: "code_from_claude" } }] },
     { role: "user", content: [{ type: "text", text: "<system-reminder>x</system-reminder>" }] },
   ]);
+});
+
+test("Command Code API: CMD_ZDR=1 sends the ZDR header without a config file", async (t) => {
+  const { send, seen } = await fixture(t, [() => ({ lines: [finish("stop", "stop")] })], { zdrEnv: "1" });
+  const response = await send();
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(seen[0]!.headers["x-cmd-zdr"], "1");
+});
+
+test("Command Code API: CMD_ZDR=1 enforces ZDR even when disabled in the file", async (t) => {
+  const { send, seen } = await fixture(t, [() => ({ lines: [finish("stop", "stop")] })], { zdr: false, zdrEnv: "1" });
+  const response = await send();
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(seen[0]!.headers["x-cmd-zdr"], "1");
+});
+
+test("Command Code API: CMD_ZDR=0 does not enable ZDR or disable the file opt-in", async (t) => {
+  for (const zdr of [false, true]) {
+    await t.test(`file opt-in ${zdr}`, async (t) => {
+      const { send, seen } = await fixture(t, [() => ({ lines: [finish("stop", "stop")] })], { zdr, zdrEnv: "0" });
+      const response = await send();
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.equal(seen[0]!.headers["x-cmd-zdr"], zdr ? "1" : undefined);
+    });
+  }
 });
 
 test("Command Code API: a stream without a finish event is an error, not a final answer", async (t) => {
