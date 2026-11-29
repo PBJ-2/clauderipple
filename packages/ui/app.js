@@ -3238,7 +3238,7 @@ function providerKind(name, provider) {
   if (provider.type === "chatgpt") return t("providers.chatgpt");
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
-  if (provider.type === "command-code") return "Command Code CLI";
+  if (provider.type === "command-code") return provider.transport === "cli" ? "Command Code CLI" : "Command Code API";
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -4758,7 +4758,7 @@ function openProviderChooser() {
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
-    tile("Command Code", "Use the local Command Code CLI.", { kind: "command-code" }),
+    tile("Command Code", "Use your Command Code sign-in.", { kind: "command-code" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
   // Claude's own API key is the native provider's API-key mode, offered here beside the other keys.
@@ -5208,11 +5208,12 @@ function openCommandCodeProviderForm({ name, provider }) {
       if (!response.ok) throw new Error(response.error || t("providers.probeFailed"));
       const selected = checklist.selected();
       const catalog = new Map(response.models.map((model) => [model.id, model]));
+      // A saved model keeps its name, and the catalog's effort levels replace the saved ones.
       for (const model of modelsOf(provider)) {
-        if (catalog.has(model.id)) catalog.set(model.id, model);
+        if (catalog.has(model.id)) catalog.set(model.id, { ...model, ...catalog.get(model.id) });
       }
       // A temporarily unavailable model can remain selected until the user removes it.
-      for (const model of selected) catalog.set(model.id, model);
+      for (const model of selected) catalog.set(model.id, catalog.has(model.id) ? { ...model, ...catalog.get(model.id) } : model);
       const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
       checklist.replaceWith(next);
       checklist = next;
@@ -5226,7 +5227,7 @@ function openCommandCodeProviderForm({ name, provider }) {
 
   const save = el("button", { class: "btn primary", type: "submit", text: t("common.save") });
   const form = el("form", { class: "provider-form" }, [
-    el("h1", { id: "modal-title", text: "Command Code CLI" }),
+    el("h1", { id: "modal-title", text: "Command Code" }),
     inputRow(t("providers.name"), label),
     inputRow("Executable path", command, "Optional. Save a custom path before refreshing its model list."),
     el("p", { class: "small", text: "Sign in with commandcode login before using this provider." }),
@@ -5247,6 +5248,9 @@ function openCommandCodeProviderForm({ name, provider }) {
       const key = name ?? uniqueName("command-code", next.providers);
       next.providers[key] = {
         type: "command-code", label: typedName,
+        // Set in the config file only; the form keeps them.
+        ...(next.providers[key]?.transport ? { transport: next.providers[key].transport } : {}),
+        ...(next.providers[key]?.url ? { url: next.providers[key].url } : {}),
         ...(command.value.trim() ? { cli: command.value.trim() } : {}),
         models: withSavedModelFields(checklist.selected(), next.providers[key]),
       };

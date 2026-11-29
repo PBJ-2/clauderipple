@@ -165,6 +165,12 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
         .filter((model) => model.effortLevels !== undefined)
         .map((model) => [model.id, [...model.effortLevels!]]),
     );
+    if (provider.type === "command-code") {
+      // Each model's ladder is the CLI catalog's `reasoningEfforts`, saved by the probe. A model
+      // without one is sent no effort, so there is no provider-wide default.
+      providers[name] = { default: [], ...(Object.keys(modelLevels).length ? { models: modelLevels } : {}) };
+      continue;
+    }
     if (provider.type === "openai-compatible") {
       providers[name] = {
         default: provider.caps?.reasoning === "effort" ? (provider.caps.effortLevels ?? []) : [],
@@ -181,10 +187,6 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
     }
     if (provider.type === "anthropic") {
       providers[name] = { default: ANTHROPIC_EFFORT_LEVELS };
-      continue;
-    }
-    if (provider.type === "command-code") {
-      providers[name] = { default: [] };
       continue;
     }
     if (provider.type === "grok") {

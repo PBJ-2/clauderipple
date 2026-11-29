@@ -262,7 +262,14 @@ export type GrokProvider = ProviderLabel & {
 
 export type CommandCodeProvider = ProviderLabel & {
   type: "command-code";
-  /** Official Command Code executable. Set an absolute path for a background service. */
+  /**
+   * `api` (default) calls Command Code's HTTP API with the key `commandcode login` saved in
+   * ~/.commandcode/auth.json. `cli` starts `commandcode -p` per request instead (ARCHITECTURE §4f).
+   */
+  transport?: "api" | "cli";
+  /** API base URL. Defaults to https://api.commandcode.ai. */
+  url?: string;
+  /** Official Command Code executable: model list, version header, and the `cli` transport. Set an absolute path for a background service. */
   cli?: string;
   models?: ProviderModel[];
 };
@@ -1019,6 +1026,8 @@ export function validate(c: Config): string[] {
       }
     } else if (p.type === "command-code") {
       if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli.trim())) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.transport !== undefined && p.transport !== "api" && p.transport !== "cli") errors.push(`provider ${name}: transport must be "api" or "cli"`);
+      if (p.url !== undefined && (typeof p.url !== "string" || !/^https?:\/\//.test(p.url))) errors.push(`provider ${name}: url must start with http:// or https://`);
       if (p.models !== undefined) {
         if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
         else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {

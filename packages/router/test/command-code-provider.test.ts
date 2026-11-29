@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ if (result) {
     let body = "";
     req.on("data", (chunk: string) => { body += chunk; });
     req.on("end", () => {
-      void handleCommandCode(res, req.url!, JSON.parse(body) as AnthropicRequest, model, "command-code", { type: "command-code", cli }, new Logger(null, 1e6, 1, false), "turn");
+      void handleCommandCode(res, req.url!, JSON.parse(body) as AnthropicRequest, model, "command-code", { type: "command-code", transport: "cli", cli }, new Logger(null, 1e6, 1, false), "turn");
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -104,8 +105,22 @@ console.log("cmd --model deepseek/deepseek-v4.1-flash");
 console.log("Decision models (headless only)");
 console.log("typesafe/jev  returns probabilities");
 `, { mode: 0o700 });
-  assert.deepEqual(await listCommandCodeModels(cli), [
+  const home = join(dir, "home");
+  assert.deepEqual(await listCommandCodeModels(cli, home), [
     { id: "deepseek/deepseek-v4.1-flash" }, { id: "openai/gpt-5.6-sol" }, { id: "claude-sonnet-5" },
+  ]);
+  // The CLI's cached catalog adds each model's effort ladder; ids match whatever their case.
+  const cache = join(home, "cache", "model-catalog", "v1");
+  await mkdir(cache, { recursive: true });
+  const file = `catalog-${createHash("sha256").update("https://api.commandcode.ai").digest("hex").slice(0, 16)}.json`;
+  await writeFile(join(cache, file), JSON.stringify({ body: { data: [
+    { id: "DeepSeek/DeepSeek-V4.1-Flash", reasoningEfforts: ["off", "low", "high", "max"] },
+    { id: "gpt-5.6-sol-x", aliases: ["openai/gpt-5.6-sol"], reasoningEfforts: null },
+  ] } }));
+  assert.deepEqual(await listCommandCodeModels(cli, home), [
+    { id: "deepseek/deepseek-v4.1-flash", effortLevels: ["off", "low", "high", "max"] },
+    { id: "openai/gpt-5.6-sol", effortLevels: [] },
+    { id: "claude-sonnet-5" },
   ]);
   await assert.rejects(listCommandCodeModels(join(dir, "missing")), /executable was not found/);
 });

@@ -43,6 +43,7 @@ import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import { handleCommandCode } from "./providers/command-code/index.ts";
+import { commandCodeEffort } from "./providers/command-code/api.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -1691,7 +1692,11 @@ export class Proxy {
             }
             if (td === "strip") stripThreadFields(json);
             record = { ...record, target: route.model, provider: route.provider };
-            tag = `COMMAND CODE ${route.tag}`;
+            // The effort the adapter sends: the route's, clamped to this model's saved ladder.
+            const routeEffort = provider.transport === "cli" ? undefined : commandCodeEffort(effortOf(json), provider, route.model);
+            if (routeEffort) record.effort = routeEffort;
+            else delete record.effort;
+            tag = `COMMAND CODE ${route.tag} effort=${routeEffort ?? "-"}`;
             try {
               const outcome = await handleCommandCode(res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
               finish(String(outcome.status), outcome.bytes, outcome.note, outcome.status >= 400, outcome);

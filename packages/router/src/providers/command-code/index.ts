@@ -16,6 +16,8 @@ import type { RequestKind } from "../../routing.ts";
 import { declaredTools, documentText, estimateTokens, isServerTool, normalizeSchema, serverToolNames, toolNameForResponses, type AnthropicBlock, type AnthropicEvent, type AnthropicRequest } from "../chatgpt/translate.ts";
 import type { OpenAiOutcome } from "../openai/index.ts";
 import { formatSse, OpenAiStreamMapper, toChatMessages } from "../openai/translate.ts";
+import { handleCommandCodeApi, readCommandCodeKey } from "./api.ts";
+import { readCommandCodeCatalog } from "./catalog.ts";
 
 const TIMEOUT_MS = 5 * 60_000;
 const MOD_PATH = fileURLToPath(import.meta.url.replace(/index\.(ts|js)$/, "mod.$1"));
@@ -44,7 +46,17 @@ export async function commandCodeAvailable(cli?: string): Promise<boolean> {
   return Boolean(await commandCodeExecutable(cli));
 }
 
-export async function listCommandCodeModels(cli?: string): Promise<{ id: string }[]> {
+/** Whether the provider can answer: the API transport needs the CLI's saved key, the CLI one the executable. */
+export async function commandCodeReady(cfg: CommandCodeProvider): Promise<{ ok: boolean; detail: string }> {
+  if (cfg.transport === "cli") {
+    const ok = await commandCodeAvailable(cfg.cli);
+    return { ok, detail: ok ? "CLI found" : "CLI not found" };
+  }
+  const ok = Boolean(await readCommandCodeKey());
+  return { ok, detail: ok ? "API key from commandcode login" : "not signed in (run commandcode login)" };
+}
+
+export async function listCommandCodeModels(cli?: string, home?: string): Promise<{ id: string; effortLevels?: string[] }[]> {
   const file = await commandCodeExecutable(cli);
   if (!file) throw new Error("Command Code CLI executable was not found.");
   let output: string;
@@ -67,7 +79,12 @@ export async function listCommandCodeModels(cli?: string): Promise<{ id: string 
     if (id) ids.add(id);
   }
   if (!ids.size) throw new Error("Command Code CLI returned no model IDs.");
-  return Array.from(ids, (id) => ({ id }));
+  // Each model's effort ladder, from the catalog the CLI keeps (catalog.ts).
+  const { efforts } = await readCommandCodeCatalog(home);
+  return Array.from(ids, (id) => {
+    const effortLevels = efforts.get(id.toLowerCase());
+    return effortLevels ? { id, effortLevels: [...effortLevels] } : { id };
+  });
 }
 
 export type BridgeInput = {
@@ -149,6 +166,14 @@ function jsonResponse(res: http.ServerResponse, status: number, value: unknown):
 }
 
 export async function handleCommandCode(
+  res: http.ServerResponse, path: string, req: AnthropicRequest, model: string, provider: string,
+  cfg: CommandCodeProvider, log: Logger, kind: RequestKind,
+): Promise<OpenAiOutcome & { upstreamCalled?: false }> {
+  if (cfg.transport === "cli") return handleCommandCodeCli(res, path, req, model, provider, cfg, log, kind);
+  return handleCommandCodeApi(res, path, req, model, provider, cfg, log, kind, { executable: await commandCodeExecutable(cfg.cli) });
+}
+
+async function handleCommandCodeCli(
   res: http.ServerResponse, path: string, req: AnthropicRequest, model: string, provider: string,
   cfg: CommandCodeProvider, log: Logger, kind: RequestKind,
 ): Promise<OpenAiOutcome & { upstreamCalled?: false }> {

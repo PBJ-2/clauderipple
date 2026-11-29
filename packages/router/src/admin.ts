@@ -28,7 +28,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { commandCodeAvailable, listCommandCodeModels } from "./providers/command-code/index.ts";
+import { commandCodeReady, listCommandCodeModels } from "./providers/command-code/index.ts";
+import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
 import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
@@ -1156,11 +1157,15 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (p.cli ?? "commandcode") : p.url;
+      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (p.transport === "cli" ? (p.cli ?? "commandcode") : (p.url ?? COMMAND_CODE_API)) : p.url;
       let reachable = false;
       try {
-        if (p.type === "command-code") reachable = await commandCodeAvailable(p.cli);
-        else {
+        if (p.type === "command-code" && p.transport === "cli") reachable = (await commandCodeReady(p)).ok;
+        else if (p.type === "command-code") {
+          // The API transport needs the saved key as well as the host.
+          const u = new URL(url);
+          reachable = (await commandCodeReady(p)).ok && await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        } else {
           const u = new URL(url);
           reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
         }
@@ -2732,6 +2737,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const provider = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
           try {
             const models = await listCommandCodeModels(provider?.type === "command-code" ? provider.cli : undefined);
+            // The default API transport answers with the key `commandcode login` saved.
+            if ((provider?.type !== "command-code" || provider.transport !== "cli") && !(await readCommandCodeKey())) {
+              sendJson(res, 200, { ok: false, models, error: "Command Code is not signed in. Run commandcode login, then try again." });
+              return;
+            }
             sendJson(res, 200, { ok: true, models });
           } catch (error) {
             sendJson(res, 200, { ok: false, models: [], error: (error as Error).message });

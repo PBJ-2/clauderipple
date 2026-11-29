@@ -2717,6 +2717,82 @@ plan unless marked otherwise.
   `authHeader` (validation refuses it): `providerFor` would turn it into an openai-compatible
   provider without the session headers. Not available through the OpenAI ingress.
 
+### 4f. `command-code` providers (API transport 2026-11-29)
+
+Command Code models on the user's Command Code plan. Two transports. `transport: "api"` is the
+default (`packages/router/src/providers/command-code/api.ts`), and `transport: "cli"` is the
+first version, which starts `commandcode -p` with a mod per request (`index.ts`, `mod.ts`). The
+API transport removes the process start, the fd-3 hand-off, and the exit-9 tool-turn handling.
+It is the same channel the CLI uses. Measured 2026-11-29 against CLI 1.93.5 and
+`api.commandcode.ai`. The shapes below come from the CLI bundle's behavior and live probes, and
+no CLI code is used.
+
+- **Credential.** `commandcode login` saves a long-lived API key (`user_…`, not an OAuth grant,
+  no refresh token) in `~/.commandcode/auth.json` `{apiKey, userId, userName, keyName,
+  authenticatedAt}`. The router reads `apiKey` read-only on every request, so a re-login applies
+  without a restart. `COMMAND_CODE_API_KEY` wins, as it does for the CLI. If there is no key,
+  the router answers `401 authentication_error` ("run `commandcode login`") locally.
+- **Endpoint.** `POST https://api.commandcode.ai/alpha/generate`, with `Authorization: Bearer
+  <apiKey>`, `x-command-code-version` (read from the installed CLI's `package.json`, else
+  1.93.5), `x-cli-environment: production`, `x-project-slug`, `x-taste-learning: false`, and
+  `x-session-id`. `x-cmd-zdr: 1` is added when `~/.commandcode/zero-data-retention.json` says
+  `{"enabled":true}`, so the user's ZDR choice in the CLI also covers this traffic. The body is
+  `{config, memory:null, taste:null, skills:null, permissionMode, params}`. The server validates
+  `config` strictly: `workingDir`, `date`, `environment`, `structure` (an **array**),
+  `isGitRepo`, `currentBranch`, `mainBranch`, `gitStatus` and `recentCommits` are all required,
+  and anything missing is a 400. `promptCache` accepts only `"off"`, so it is omitted.
+- **`params`.** `{model, messages, tools, system, max_tokens, stream:true, tool_choice?}`.
+  - Messages use the AI SDK shape: `text`, `image` (`data:` URL plus `mimeType`), `reasoning`,
+    `tool-call {toolCallId, toolName, input}`, and `role:"tool"` with `tool-result {toolCallId,
+    toolName, output}`. `output` is `{type:"text"|"error-text", value}`, or `{type:"content",
+    value:[text|media]}` when the result includes images. All of these were accepted live.
+  - `system` is an array of text sections, and `cache_control` is accepted on them.
+  - `tool_choice` uses the Anthropic shape `{type:"auto"|"any"|"tool", name?,
+    disable_parallel_tool_use?}`. A string is a 400.
+  - The server adds no system prompt of its own: a 36-token request was billed 36 input tokens.
+- **Stream.** NDJSON with AI SDK events: `reasoning-delta`, `text-delta`, `tool-input-*`,
+  `tool-call` (complete input), `finish-step`, `finish {finishReason, rawFinishReason,
+  totalUsage{inputTokens, outputTokens, inputTokenDetails{cacheReadTokens}}}`,
+  `provider-metadata`, and `error`. The adapter feeds the Chat mapper: tool calls are sent whole
+  from `tool-call`, and `providerExecuted` calls are skipped. A stream that ends without
+  `finish` is failed as `overloaded_error` and is never finished as `end_turn` (§5).
+- **Errors.** HTTP errors come as `{success:false, error:{code, status, message}}` and go
+  through `mapHttpError`: 401 is invalid key, 403 is "Model/provider not recognized", 400 is
+  validation. Transient failures retry on the shared `fetchWithRetry` ladder before any byte is
+  sent.
+- **Cache.** The adapter puts one `cache_control` breakpoint on the system prompt. Measured with
+  a ~5.9k-token prefix: the second call read 5,760 / 5,916 from cache (glm-5.3-flash), and
+  5,504 / 5,633 (deepseek-v4-flash). A live two-turn Claude Code tool round-trip read 3,840 /
+  3,996 on turn 2. Command Code relays to several upstreams (`providerMetadata` named runinfra,
+  pareto and novita in one session), and a call that lands on another upstream misses the
+  cache. `x-session-id` is a UUID derived from `conversationKey`, so one conversation always
+  sends the same session.
+- **Model catalog** (`catalog.ts`). The CLI caches the server's catalog at
+  `~/.commandcode/cache/model-catalog/v1/catalog-<sha256(API base)[:16]>.json`
+  (`{body:{data:[{id, aliases, reasoningEfforts, …}]}}`) and refreshes it on every run. This
+  catalog has no public route (`/models`, `/v1/models`, `/alpha/models` are all 404). The router
+  reads it again only when the file's mtime changes. It supplies two facts:
+  - **Exact id spelling.** The API matches ids case-sensitively. `zai-org/glm-5.3`, the
+    lower-case form `--list-models` prints, gets 403 "Model/provider not recognized";
+    `zai-org/GLM-5.3` answers. The same holds for Qwen, Kimi and MiniMax. Config keeps the
+    listing's id, and only `params.model` is swapped for the catalog's id (by lower-case match on
+    the id or an alias). An id the catalog doesn't list goes out unchanged.
+  - **Effort ladder** (`reasoningEfforts`). It differs per model, for example: `off/high/max`
+    (deepseek-v4-flash), `low/high/max` (GLM-5.3, Kimi K3), `low/medium/xhigh` (Qwen 3.8),
+    low…max (Claude, GPT). `null` means the model takes no effort (Kimi K2.x, GLM-5.1, MiniMax
+    M2.x and others, 27 models).
+- **Effort** works like OpenCode's (`openai-compatible`). The probe attaches each model's ladder
+  as `effortLevels`, the UI saves it, and `effortLevels()` serves it to the picker per model,
+  with an empty provider default. The adapter clamps the route's `output_config.effort` to that
+  ladder (`clampEffort`) and sends it as `params.reasoning_effort`. A model with no saved levels,
+  or an empty list, is sent nothing. Measured live 2026-11-29: glm-5.3 low→max went from 10 to
+  119 output tokens, deepseek low was clamped to high, Qwen 3.8 high to xhigh, and Kimi K2.6
+  (no effort) answered 200. Models saved before this change have no `effortLevels` until
+  "Refresh models" is pressed again. The CLI transport sends no effort.
+- Health checks the saved key plus TCP to the API host. The probe still lists models through
+  `commandcode --list-models`, and it fails with "not signed in" when there is no key. Not
+  available through the OpenAI ingress.
+
 ## 5. Failure modes that must not exist in the product (all observed)
 
 | Observed | Product requirement |
