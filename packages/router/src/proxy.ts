@@ -1704,8 +1704,8 @@ export class Proxy {
             }
             if (td === "strip") stripThreadFields(json);
             record = { ...record, target: route.model, provider: route.provider };
-            // The effort the adapter sends: the route's, clamped to this model's saved ladder.
-            const routeEffort = provider.transport === "cli" ? undefined : commandCodeEffort(effortOf(json), provider, route.model);
+            // The effort either transport sends: the route's, clamped to this model's saved ladder.
+            const routeEffort = commandCodeEffort(effortOf(json), provider, route.model);
             if (routeEffort) record.effort = routeEffort;
             else delete record.effort;
             tag = `COMMAND CODE ${route.tag} effort=${routeEffort ?? "-"}`;

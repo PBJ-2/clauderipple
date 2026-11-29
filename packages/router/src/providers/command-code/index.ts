@@ -12,11 +12,11 @@ import type { CommandCodeProvider } from "../../config.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { Logger } from "../../log.ts";
 import { envelopeFor } from "../../reasoning.ts";
-import type { RequestKind } from "../../routing.ts";
+import { effortOf, type RequestKind } from "../../routing.ts";
 import { declaredTools, documentText, estimateTokens, isServerTool, normalizeSchema, serverToolNames, toolNameForResponses, type AnthropicBlock, type AnthropicEvent, type AnthropicRequest } from "../chatgpt/translate.ts";
 import type { OpenAiOutcome } from "../openai/index.ts";
 import { formatSse, OpenAiStreamMapper, toChatMessages } from "../openai/translate.ts";
-import { handleCommandCodeApi, readCommandCodeKey } from "./api.ts";
+import { commandCodeEffort, handleCommandCodeApi, readCommandCodeKey } from "./api.ts";
 import { readCommandCodeCatalog } from "./catalog.ts";
 
 const TIMEOUT_MS = 5 * 60_000;
@@ -96,7 +96,7 @@ export type BridgeInput = {
   tools: { name: string; description: string; input_schema: Record<string, unknown> }[];
 };
 
-function bridgeInput(req: AnthropicRequest, env: { p: string; m: string }, kind: RequestKind): BridgeInput {
+function bridgeInput(req: AnthropicRequest, env: { p: string; m: string }, kind: RequestKind, effort?: string): BridgeInput {
   const choice = req.tool_choice;
   const tools = declaredTools(req)
     .filter((tool) => !isServerTool(tool) && choice?.type !== "none" && (choice?.type !== "tool" || choice.name === tool.name))
@@ -105,7 +105,7 @@ function bridgeInput(req: AnthropicRequest, env: { p: string; m: string }, kind:
       description: tool.description ?? "",
       input_schema: normalizeSchema(tool.input_schema ?? { type: "object", properties: {} }),
     }));
-  const system = toChatMessages({ ...req, messages: [] }, { model: env.m, wire: "chat", ...promptAdditions(kind, {}) })[0]?.content;
+  const system = toChatMessages({ ...req, messages: [] }, { model: env.m, wire: "chat", ...(effort ? { effort, caps: { reasoning: "effort" as const, effortLevels: [effort] } } : {}), ...promptAdditions(kind, {}) })[0]?.content;
   const instructions = [
     typeof system === "string" ? system : "",
     choice?.type === "any" || choice?.type === "tool" ? "You must make a tool call on this turn." : "",
@@ -186,7 +186,11 @@ async function handleCommandCodeCli(
   if (res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
 
   const env = { p: provider, m: model };
-  const input = bridgeInput(req, env, kind);
+  // The CLI refuses a level the model does not list, and any level for a model without one, before it
+  // sends anything ("Unknown effort \"low\". Supported: off, high, max."; "Kimi K2.6 has no adjustable
+  // reasoning effort."). The same clamp as the API transport only ever hands it a listed level.
+  const effort = commandCodeEffort(effortOf(req as unknown as Record<string, unknown>), cfg, model);
+  const input = bridgeInput(req, env, kind, effort);
   const aliases = new Map(declaredTools(req).map((tool) => [toolAlias(tool.name), tool.name]));
   const serverTools = serverToolNames(req.tools);
   if (serverTools.size) log.warn(`command-code ${provider}: dropped server tools: ${[...serverTools].join(", ")}`);
@@ -220,6 +224,7 @@ async function handleCommandCodeCli(
       "-p", "ClaudeRipple request", "--model", model, "--output-format", "json", "--max-turns", "1",
       "--no-session", "--no-skills", "--skip-onboarding", "--no-auto-update", "--permission-mode", "plan",
       "--mod", MOD_PATH,
+      ...(effort && /^[a-z]+$/.test(effort) ? ["--effort", effort] : []),
     ];
     const executable = await commandCodeExecutable(cfg.cli);
     if (!executable) throw new Error("Command Code CLI was not found. Set the provider's cli path.");
@@ -261,7 +266,8 @@ async function handleCommandCodeCli(
         const event = frame.event;
         if (event.type === "mod_error") throw new Error("Command Code reported a mod error.");
         if (event.type === "model_request_start") {
-          if (modelStarted || event.model !== model) throw new Error("Command Code started an unexpected model request.");
+          // The CLI names the model with the catalog's spelling (`moonshotai/Kimi-K2.6` for `moonshotai/kimi-k2.6`).
+          if (modelStarted || event.model?.toLowerCase() !== model.toLowerCase()) throw new Error("Command Code started an unexpected model request.");
           modelStarted = true;
           if (req.stream) {
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });

@@ -2788,7 +2788,14 @@ no CLI code is used.
   or an empty list, is sent nothing. Measured live 2026-11-29: glm-5.3 low→max went from 10 to
   119 output tokens, deepseek low was clamped to high, Qwen 3.8 high to xhigh, and Kimi K2.6
   (no effort) answered 200. Models saved before this change have no `effortLevels` until
-  "Refresh models" is pressed again. The CLI transport sends no effort.
+  "Refresh models" is pressed again. The CLI transport passes the same clamped level as
+  `--effort <level>`, which `commandcode -p` honors: glm-5.3-flash went from 25 output tokens at
+  low to 337 at max. The CLI validates strictly. It exits before sending anything on an unlisted
+  level (`Unknown effort "low". Supported: off, high, max.`) and on any level for a model without
+  effort (`Kimi K2.6 has no adjustable reasoning effort.`), so it is sent only a level from the
+  model's saved ladder, and nothing when there is none. The CLI's `model_request_start` names the model with the
+  catalog's spelling (`moonshotai/Kimi-K2.6` for `moonshotai/kimi-k2.6`), so the adapter compares
+  it case-insensitively. Before that, the CLI transport answered 502 for every mixed-case model.
 - **Plan usage** (`usage.ts`). These are the same routes the CLI's `/usage` reads, sent with the
   same key:
   - `GET /alpha/billing/credits` returns `credits{monthlyCredits` (dollars left this period),

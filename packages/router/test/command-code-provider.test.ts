@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,4 +124,59 @@ console.log("typesafe/jev  returns probabilities");
     { id: "claude-sonnet-5" },
   ]);
   await assert.rejects(listCommandCodeModels(join(dir, "missing")), /executable was not found/);
+});
+
+test("Command Code CLI gets --effort clamped to the model's ladder, and none without one", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "clauderipple-command-code-effort-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cli = join(dir, "commandcode");
+  const argvFile = join(dir, "argv.json");
+  await writeFile(cli, `#!${process.execPath}
+const { readFileSync, writeFileSync } = require("node:fs");
+const input = JSON.parse(readFileSync(3, "utf8"));
+writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+const model = process.argv[process.argv.indexOf("--model") + 1];
+const send = (data) => console.log(JSON.stringify(data));
+const event = (type, data) => send({ type: "event", event: { type, ...data } });
+send({ type: "clauderipple_ready", tools: input.tools.map(tool => tool.name) });
+// The real CLI reports the catalog's spelling ("moonshotai/Kimi-K2.6"), not the id it was given.
+event("model_request_start", { model: model.toUpperCase() });
+event("text_delta", { delta: "ok" });
+event("model_request_end", { model, stopReason: "stop", usage: { inputTokens: 5, outputTokens: 1 } });
+event("message_end", { content: [{ type: "text", text: "ok" }] });
+send({ type: "result", subtype: "success", stopReason: "end_turn", finalText: "ok" });
+`, { mode: 0o700 });
+  const cfg = { type: "command-code" as const, transport: "cli" as const, cli, models: [
+    { id: "deepseek/deepseek-v4-flash", effortLevels: ["off", "high", "max"] },
+    { id: "moonshotai/kimi-k2.6", effortLevels: [] },
+  ] };
+  const ask = async (target: string, effort?: string): Promise<string[]> => {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => { body += chunk; });
+      req.on("end", () => { void handleCommandCode(res, req.url!, JSON.parse(body) as AnthropicRequest, target, "command-code", cfg, new Logger(null, 1e6, 1, false), "turn"); });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      assert(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", body: JSON.stringify({
+        model: target, messages: [{ role: "user", content: "hi" }], ...(effort ? { output_config: { effort } } : {}),
+      }) });
+      assert.equal(response.status, 200);
+      await response.text();
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+    return JSON.parse(await readFile(argvFile, "utf8")) as string[];
+  };
+  const after = (argv: string[]) => argv.includes("--effort") ? argv[argv.indexOf("--effort") + 1] : undefined;
+  // `low` is not on DeepSeek's ladder; the CLI would refuse it, so the nearest listed level goes.
+  assert.equal(after(await ask("deepseek/deepseek-v4-flash", "low")), "high");
+  assert.equal(after(await ask("deepseek/deepseek-v4-flash", "xhigh")), "max");
+  // A model without effort, and a request without one, get no flag at all.
+  assert.equal(after(await ask("moonshotai/kimi-k2.6", "high")), undefined);
+  assert.equal(after(await ask("deepseek/deepseek-v4-flash")), undefined);
 });
