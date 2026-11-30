@@ -381,6 +381,9 @@ export interface SessionSummary {
   queue?: QueuedMessage[];
   /** The phone's Stop paused the queue (or its head failed): nothing goes until a send or resume. */
   queueHeld?: boolean;
+  /** Client message ids that left this queue by removal or edit (never by delivery), newest last, for ten minutes:
+   * a phone that drew a bubble for one of them takes it back. Absent when none. */
+  withdrawn?: string[];
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;

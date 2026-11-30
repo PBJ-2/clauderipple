@@ -2952,10 +2952,31 @@ test("a queued item whose bridge post is in flight is listed as sending and is n
   assert.throws(() => f.sessions.removeQueued(f.id, "in-flight"), /처리하고 있습니다/, "neither Remove nor Edit takes it back");
   await assert.rejects(f.sessions.sendQueued(f.id, "in-flight"), /처리하고 있습니다/, "nor Send Now");
   assert.equal(f.sessions.summaryOf(f.id)?.queue?.length, 1, "it is still the one in flight, and no copy exists");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a refused removal withdraws nothing");
   release();
   await waitFor(() => f.sessions.summaryOf(f.id)?.queue === undefined);
   assert.equal(posts.length, 1, "posted once");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a delivered item is never reported as withdrawn");
   assert.equal(f.sessions.removeQueued(f.id, "in-flight"), null);
+});
+
+test("an item removed or taken back for editing is listed as withdrawn; one that was delivered is not", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "gone-1", "Remove me");
+  await f.sessions.send(f.id, "gone-2", "Edit me");
+  await f.sessions.send(f.id, "stays", "Stay queued");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-1")?.text, "Remove me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1"]);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-2")?.text, "Edit me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
+  assert.equal(f.sessions.removeQueued(f.id, "no-such"), null);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"], "an id the queue never had is not withdrawn");
+  // The same id queued again (a phone's resend after a lost answer) is no longer withdrawn.
+  f.sessions.enqueue(f.id, "gone-1", "Remove me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-2"]);
+  assert.ok(f.sessions.list().find(s => s.id === f.id)?.withdrawn?.includes("gone-2"), "the list every phone gets carries it");
 });
 
 test("a /clear to a Remote Control app session with no mod is not refused: it never posts to the bridge", async t => {

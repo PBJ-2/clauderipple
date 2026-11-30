@@ -297,6 +297,9 @@ const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
 class EnvironmentModeError extends Error {}
+/** How long (and how many) ids a session lists as withdrawn from its queue: as long as a phone keeps the bubble (its 10 minutes). */
+const WITHDRAWN_KEEP_MS = 10 * 60_000;
+const WITHDRAWN_MAX = 20;
 const MOD_CLAIMED ="Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
 /** A Claude Code CLI outside the app (a terminal, Paseo) holds the session: nothing may queue for it or resume it (#171). */
 const DESKTOP_EXTERNAL = "이 세션은 터미널 등 Claude 앱 외부에서 실행 중이어서 메시지를 보낼 수 없습니다. 해당 프로그램에서 실행 중인 Claude Code를 종료한 뒤 다시 시도해 주세요.";
@@ -465,6 +468,9 @@ export class Sessions {
   /** Queued items whose dispatch is in flight now (a Remote Control bridge post, say). Like a mod claim, such an item is
    * running: it is listed as `sending` and cannot be edited, removed or sent now, or the copy and the original both run. */
   private dispatching = new Set<string>();
+  /** Client message ids that left a queue by removal or edit (never by delivery), per session, newest last: a phone
+   * that drew a bubble for one takes it back when the list says so. Kept as long as a phone keeps such a bubble. */
+  private withdrawnIds = new Map<string, { id: string; at: number }[]>();
   /** Mod asks (no Remote Control): the hold or local decision for each classic.PermissionRequest. */
   private approvals: Approvals;
   /** The phone-visible event an ask shows for a session with no record (its card, then its decision), by
@@ -1765,6 +1771,7 @@ export class Sessions {
     this.withdrawMod(id, itemId);
     const attachments = this.restoreQueuedAttachments(id, item);
     this.sendQueue.remove(id, itemId, attachments);
+    this.noteWithdrawn(id, itemId);
     this.opts.onSessions();
     return { text: item.text, attachments };
   }
@@ -1772,6 +1779,13 @@ export class Sessions {
   /** An item the mod has claimed or whose dispatch is in flight: it is running, so it is not the person's to change. */
   private running(item: QueueItem): boolean {
     return !!item.claimedBy || this.dispatching.has(item.id);
+  }
+
+  /** The id left the queue by removal or edit: say so in the list, so a phone that drew it as sent takes the bubble back. */
+  private noteWithdrawn(id: string, itemId: string): void {
+    const now = this.now();
+    const kept = (this.withdrawnIds.get(id) ?? []).filter(entry => entry.id !== itemId && now - entry.at < WITHDRAWN_KEEP_MS);
+    this.withdrawnIds.set(id, [...kept, { id: itemId, at: now }].slice(-WITHDRAWN_MAX));
   }
 
   private restoreQueuedAttachments(id: string, item: QueueItem): Attachment[] {
@@ -1855,11 +1869,18 @@ export class Sessions {
   /** A message on its way into the app (offered to or claimed by the mod) is listed as `sending`: the phone
    * does not draw it as waiting (it flashed in the queue for a moment before the chat, 2026-10-27), yet the
    * list keeps its place, so a second message behind it is seen as waiting. A failure lists it as failed. */
-  private queueSummary(id: string): ReturnType<SendQueue["summary"]> {
+  private queueSummary(id: string): ReturnType<SendQueue["summary"]> & { withdrawn?: string[] } {
     const summary = this.sendQueue.summary(id);
-    if (!summary.queue) return summary;
+    // Ids taken out of the queue by removal or edit stay listed for as long as a phone keeps a bubble for them. An id
+    // that is queued again (a resend after a lost answer) is not withdrawn any more.
+    const now = this.now();
+    const queued = new Set((summary.queue ?? []).map(item => item.id));
+    const kept = (this.withdrawnIds.get(id) ?? []).filter(entry => now - entry.at < WITHDRAWN_KEEP_MS && !queued.has(entry.id));
+    if (kept.length) this.withdrawnIds.set(id, kept); else this.withdrawnIds.delete(id);
+    const withdrawn = kept.length ? { withdrawn: kept.map(entry => entry.id) } : {};
+    if (!summary.queue) return { ...summary, ...withdrawn };
     const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
-    return { ...summary, queue };
+    return { ...summary, queue, ...withdrawn };
   }
 
   /** The app owns the writer, independently of where the conversation was created. */
