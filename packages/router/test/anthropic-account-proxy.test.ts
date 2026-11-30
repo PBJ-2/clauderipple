@@ -38,7 +38,7 @@ function freePort(): Promise<number> {
 
 type Seen = { authorization?: string; apiKey?: string; currentOnly?: string; beta?: string; body: Record<string, unknown> };
 /** `chunks`, when given, are written one by one as an event stream, and the end waits `holdEndMs`. */
-type Reply = { status: number; headers?: Record<string, string>; body?: string; chunks?: (string | Buffer)[]; holdEndMs?: number };
+type Reply = { status: number; headers?: Record<string, string>; body?: string | Buffer; chunks?: (string | Buffer)[]; holdEndMs?: number };
 
 const POOL: Config["providers"][string] = { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-opus-5" }] };
 
@@ -744,6 +744,29 @@ test("a turn an observed login can answer does not wait for the Keychain's first
     const status = await Promise.race([rig.send("observed"), delayMs(3_000).then(() => "waited")]);
     assert.equal(status, 200);
     assert.equal(rig.seen.length, 1);
+  } finally {
+    await rig.stop();
+  }
+});
+
+// A gzip answer with a content-length is whole once its bytes are in; the client may hang up before the
+// router has finished reading it for usage. That turn is finished, not cancelled.
+test("a client that hangs up once it holds a whole gzip answer has a completed turn, not an aborted one", async () => {
+  const answer = zlib.gzipSync(JSON.stringify({ id: "msg_whole", type: "message", role: "assistant", model: "claude-opus-5", content: [], usage: { input_tokens: 3, output_tokens: 2 } }));
+  const rig = await nativeRig(() => {
+    // The libuv pool is busy, so the inflater's work finishes well after the client has gone.
+    for (let i = 0; i < 4; i++) crypto.pbkdf2("x", "y", 700_000, 64, "sha512", () => {});
+    return { status: 200, headers: { "content-encoding": "gzip", "content-length": String(answer.length) }, body: answer };
+  });
+  try {
+    assert.equal(await rig.send("whole"), 200);
+    for (let waited = 0; rig.proxy.stats.inFlight > 0 && waited < 3_000; waited += 20) await delayMs(20);
+    assert.equal(rig.proxy.stats.failed, 0, "the answer arrived whole; nothing failed");
+    assert.equal(rig.proxy.stats.completed, 1);
+    await rig.requests.flush();
+    const row = rig.requests.list(1)[0]!;
+    assert.equal(row.status, 200);
+    assert.notEqual(row.note, "client closed");
   } finally {
     await rig.stop();
   }

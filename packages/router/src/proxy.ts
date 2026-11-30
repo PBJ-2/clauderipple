@@ -970,7 +970,13 @@ export class Proxy {
     let tag = "PASS";
     let finished = false;
     let clientClosed = false;
-    res.once("close", () => { clientClosed = !res.writableEnded; });
+    /**
+     * The upstream's answer has arrived whole. A compressed one is then read for its usage before the
+     * client's response is ended (a few ms), and a client that has all of it by length may hang up in
+     * that moment: that is a finished turn, not a cancelled one.
+     */
+    let upstreamEnded = false;
+    res.once("close", () => { clientClosed = !res.writableEnded && !upstreamEnded; });
     // The background lookup of the current login's email, when the login answers this request. Nothing
     // waits on it; the row takes the email when it is written (writeLoginRow).
     let loginWatch: LoginEmailWatch | undefined;
@@ -1009,7 +1015,7 @@ export class Proxy {
       finished = true;
       // A translated adapter may have sent 200 before the client left. That is not a
       // completed turn; reuse the request log's existing string-status contract.
-      const cancelled = clientClosed || (res.destroyed && !res.writableEnded);
+      const cancelled = clientClosed || (res.destroyed && !res.writableEnded && !upstreamEnded);
       if (cancelled) {
         status = "aborted";
         failed = true;
@@ -2137,7 +2143,7 @@ export class Proxy {
       };
       req.on("aborted", abortUpstream);
       res.on("close", () => {
-        if (!finished) {
+        if (!finished && !upstreamEnded) {
           abortUpstream();
           finish("-", 0, "client closed");
         }
@@ -2512,6 +2518,7 @@ export class Proxy {
           finish(String(status), bytes, note);
         };
         upRes.on("end", () => {
+          upstreamEnded = true;
           if (tap) this.inflatingTaps.delete(tap);
           if (!tap?.pending) {
             complete(tap?.finish() ?? {});
