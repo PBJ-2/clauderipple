@@ -57,11 +57,12 @@ export class SendQueue {
   held(session: string): boolean { return this.entries.get(session)?.held === true; }
   awaiting(session: string): { seq: number; at: number } | undefined { return this.entries.get(session)?.awaiting; }
 
-  /** What the phone shows: text, attachment count, and why the head stopped, if it did. */
+  /** What the phone shows: text, attachment count, why the head stopped, if it did, and whether the mod is running it now.
+   * A send to an idle Claude app session passes through here for a moment: `sending` tells the phone it is not waiting. */
   summary(session: string): { queue?: QueuedMessage[]; queueHeld?: boolean } {
     const entry = this.entries.get(session);
     if (!entry?.items.length) return {};
-    return { queue: entry.items.map(item => ({ id: item.id, text: item.text, attachments: item.attachments.length, at: item.at, ...(item.error ? { error: item.error } : {}), ...(item.wait ? { wait: item.wait } : {}) })), ...(entry.held ? { queueHeld: true } : {}) };
+    return { queue: entry.items.map(item => ({ id: item.id, text: item.text, attachments: item.attachments.length, at: item.at, ...(item.error ? { error: item.error } : {}), ...(item.wait ? { wait: item.wait } : {}), ...(item.claimedBy ? { sending: true as const } : {}) })), ...(entry.held ? { queueHeld: true } : {}) };
   }
 
   /**

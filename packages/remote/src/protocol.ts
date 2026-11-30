@@ -416,8 +416,10 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * that clears by itself, as a machine code: `desktop_busy` (the Claude app is running a turn here)
  * or `desktop_waiting` (the app's Remote Control must be on or the session closed). Phones word it
  * themselves; a host from before this field put the sentence in `error` instead.
+ * `sending`: the Claude app's mod has taken the message and is running it now. It is no longer
+ * waiting (and can no longer be edited or taken back); it leaves the list once its turn has it.
  */
-export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" }
+export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting"; sending?: true }
 
 export interface ModelOption { model: string; name: string; provider: string; efforts: Effort[]; usable: boolean }
 export interface ProviderGroup { provider: string; label: string; usable: boolean; models: ModelOption[] }

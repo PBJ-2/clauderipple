@@ -62,6 +62,17 @@ test("a front insert goes to the head, never ahead of an item the mod claimed, a
   assert.equal(q.items("s")[0]!.id, "now");
 });
 
+test("an item the mod has taken is listed as sending, so a phone does not call it waiting", t => {
+  const q = SendQueue.open(dir(t));
+  q.add("s", { id: "a", text: "now", attachments: [] }, 1);
+  q.add("s", { id: "b", text: "later", attachments: [] }, 2);
+  assert.deepEqual(q.summary("s").queue!.map(item => item.sending), [undefined, undefined], "nothing is sending before the mod takes it");
+  assert.equal(q.claimMod("s", "a"), true);
+  assert.deepEqual(q.summary("s").queue!.map(item => [item.id, item.sending]), [["a", true], ["b", undefined]]);
+  q.failMod("s", "a", "the mod did not answer");
+  assert.equal(q.summary("s").queue![0]!.sending, undefined, "handed back with its failure, it is no longer sending");
+});
+
 test("a temporary obstacle is a wait code, not an error, survives reopen without holding, and Stop still wins", t => {
   const d = dir(t);
   const q = SendQueue.open(d);
