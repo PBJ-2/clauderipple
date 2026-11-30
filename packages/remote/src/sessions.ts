@@ -2074,11 +2074,6 @@ export class Sessions {
   private draining = new Set<string>();
   /** Items a Send Now is delivering: the person chose them, so the queue's hold does not keep the mod from claiming them. */
   private sendingNow = new Set<string>();
-  /** Queued because the CLI was still exiting: a Stop's hold on the queue does not keep them back. */
-  private exitItems = new Set<string>();
-  private holds(id: string, head: QueueItem | undefined): boolean {
-    return this.sendQueue.held(id) && !(head && this.exitItems.has(head.id));
-  }
   /** Every session with something queued, from the desktop poll: Mac sessions change state without a record. */
   drainQueues(): void {
     for (const id of this.sendQueue.sessions()) void this.drainQueue(id);
@@ -2143,9 +2138,9 @@ export class Sessions {
 
   /** Recheck after a lane wait, without reserving a busy session on the cheap polling path. */
   private queueHead(id: string, registryIdle: boolean): QueueItem | undefined {
-    if (this.handingOff.has(id) || this.closing.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "")) return;
+    if (this.handingOff.has(id) || this.closing.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "") || this.sendQueue.held(id)) return;
     const head = this.sendQueue.items(id)[0];
-    if (!head || head.claimedBy || this.holds(id, head)) return;
+    if (!head || head.claimedBy) return;
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     const process = this.desktop?.liveProcess(desktopId);
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
@@ -2191,7 +2186,7 @@ export class Sessions {
       const state = offer ? await offer : null;
       if (state && state !== "expired") return;
       token.check();
-      if (this.sendQueue.items(id)[0] !== head || this.holds(id, head)) return;
+      if (this.sendQueue.items(id)[0] !== head || this.sendQueue.held(id)) return;
     }
     await this.dispatchQueued(id, head, true, token);
   }
@@ -2252,7 +2247,6 @@ export class Sessions {
       token?.check();
       const sent = await this.deliver(id, item.id, item.text, attachments, "steer", true, token);
       this.sendQueue.remove(id, item.id);
-      this.exitItems.delete(item.id);
       // Only a message sent from here waits for its own turn; one sent now rides the running turn.
       if (fromQueue) this.sendQueue.sent(id, before, this.now());
       this.opts.onSessions();
@@ -2981,15 +2975,6 @@ export class Sessions {
       this.enqueue(id, clientMsgId, text, attachments);
       return id;
     }
-    // The previous CLI process has not exited yet (Stop closed it): a new one would write the same
-    // transcript beside it (§5). The message is kept at the head of the queue, ahead of what a Stop held,
-    // and goes out when the exit is seen (afterExit).
-    // (A restart for new settings carries its own inputs across, `handingOff`.)
-    if (!queued && this.closing.has(id) && !this.handingOff.has(id)) {
-      this.exitItems.add(clientMsgId);
-      this.enqueue(id, clientMsgId, text, attachments, true);
-      return id;
-    }
     // The same for an app-held session while the app runs a turn in it: queue it, send it after.
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (!queued && this.appModSession(id, desktopId) && this.appBusy(desktopId)) {
@@ -3045,7 +3030,7 @@ export class Sessions {
     }
     const r = this.records.get(id) ?? this.continueDesktop(id, clientMsgId);
     id = r.id;
-    if (this.closing.has(id) && !this.handingOff.has(id)) throw new DesktopBusyError();
+    if (this.closing.has(id)) throw new DesktopBusyError();
     if (this.canTailHandoff(r)) this.tailDesktop(id);
     if (this.seen(id, clientMsgId)) return id;
     this.personMessage(id);
@@ -3841,38 +3826,11 @@ export class Sessions {
       if (this.closing.get(id) !== live) return;
       if (!this.shuttingDown) this.markTranscriptEnd(r!);
       this.closing.delete(id);
-      this.afterExit(id);
     };
     if (follow && live.query?.processExited) void live.query.processExited.then(finished).catch(error => {
       (this.opts.log ?? console.error)(`[desktop tail] ${id}: writer exit failed: ${String(error)}`);
     });
     else if (follow) finished();
-    else this.holdForExit(id, live);
-  }
-
-  /**
-   * A query leaves `live` when it is closed or its iterator ends, but the CLI process behind it may still
-   * be writing the transcript: close() only starts a graceful shutdown. Until the launcher reports the
-   * exit the session is `closing`, so no send starts a second CLI on the same transcript (§5); sends made
-   * meanwhile are queued and go out when the exit is seen (`afterExit`). A launcher that reports no exit
-   * has nothing to wait for.
-   */
-  private holdForExit(id: string, live: Live): void {
-    const exited = live.query?.processExited;
-    if (!exited || this.closing.get(id) === live) return;
-    this.closing.set(id, live);
-    const gone = () => {
-      if (this.closing.get(id) !== live) return;
-      this.closing.delete(id);
-      this.afterExit(id);
-    };
-    void exited.then(gone, gone);
-  }
-
-  /** Messages queued while the CLI was still exiting: sent now, the queue's Stop hold does not apply to them. */
-  private afterExit(id: string): void {
-    if (this.shuttingDown || !this.sendQueue.items(id).length) return;
-    void this.drainQueue(id);
   }
 
   shutdown(): void {
@@ -3956,17 +3914,13 @@ export class Sessions {
     }
     if (this.live.get(r.id) !== live) return;
     this.flush(r.id, live);
-    let exitSeen = false;
     if (r.desktopHandoff === "attempted" && !r.desktopBridge && !r.environmentBridgeId) {
       try { await live.query.processExited; }
       catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${r.id}: writer exit failed: ${String(error)}`); return; }
       if (this.live.get(r.id) !== live) return;
       this.markTranscriptEnd(r);
-      exitSeen = true;
     }
     this.live.delete(r.id);
-    // The iterator ends when the SDK is closed, before the CLI behind it has exited (Stop's deadline closes it).
-    if (!exitSeen) this.holdForExit(r.id, live);
     this.invalidateActivity(r.id);
     this.opts.permissions.expireSession(r.id, "aborted");
     if (failure) {
