@@ -41,7 +41,7 @@ const I18N = {
     "providers.fastHelp": "활성화하면 GPT 요청을 Codex의 Fast(고속) 등급으로 전송합니다. 응답 속도는 빨라지지만 구독 사용량이 더 빠르게 소진됩니다.",
     "providers.ultrafastMain": "메인 세션에 Ultrafast 적용",
     "providers.ultrafastSubagent": "서브에이전트에 Ultrafast 적용",
-    "providers.ultrafastHelp": "활성화하면 Ultrafast를 제공하는 모델과 요금제에서 GPT 요청을 Codex의 Ultrafast(초고속) 등급으로 전송합니다. 제공되지 않는 경우 Fast 스위치가 켜져 있으면 Fast로, 아니면 일반 속도로 전송합니다. Ultrafast는 Fast보다 구독 사용량을 몇 배 더 빠르게 소진합니다.",
+    "providers.ultrafastHelp": "켜면 Ultrafast를 지원하는 모델과 요금제에서 GPT 요청을 Codex의 Ultrafast(초고속) 등급으로 보냅니다. 선택한 모델이나 요금제가 Ultrafast를 지원하지 않으면, Fast 스위치가 켜져 있을 때는 Fast로, 꺼져 있을 때는 일반 속도로 보냅니다. Ultrafast는 Fast보다 구독 사용량이 몇 배 더 빨리 줄어듭니다.",
     "logs.ultrafastHelp": "Ultrafast 등급으로 요청했습니다. 실제 적용된 등급은 다를 수 있습니다.",
     "providers.keyAccountsTitle": "{name} 계정",
     "providers.addKeyAccount": "+ 계정 추가",
