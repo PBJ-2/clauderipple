@@ -61,6 +61,12 @@ test("a command's credentials never reach the notification body", () => {
     ["curl --user alice:synthPass9 https://x.example", ["synthPass9"]],
     ["curl --user=alice:synthPass9 https://x.example", ["synthPass9"]],
     ['curl --user "alice:synth pass9" https://x.example', ["synthPass9", "synth pass9"]],
+    ['curl -u "alice":synthPass9 https://x.example', ["synthPass9"]],
+    ["curl -u 'alice':'synthPass9' https://x.example", ["synthPass9"]],
+    ['curl -u "alice":"synthPass9" https://x.example', ["synthPass9"]],
+    ["curl -u 'alice:synthPass9' https://x.example", ["synthPass9"]],
+    ['curl --user "alice:synthPass9" https://x.example', ["synthPass9"]],
+    ['curl --proxy-user="alice":synthPass9 https://x.example', ["synthPass9"]],
     ["docker login -p synthPw1 registry.example", ["synthPw1"]],
     ["docker login -u bob -p synthPw1 registry.example", ["synthPw1"]],
     ["docker login --password synthPw1 registry.example", ["synthPw1"]],
@@ -87,7 +93,7 @@ test("a command's credentials never reach the notification body", () => {
 });
 
 test("a port, a database name and a user name are not hidden after the flags that name a password", () => {
-  for (const command of ["ssh -p 2222 deploy@host.example", "docker run -p 8080:80 nginx", "mysql -u root -p shop", "docker login -u bob registry.example", "curl --user alice https://x.example"]) {
+  for (const command of ['curl -u "alice" https://x.example', "curl -u 'alice' https://x.example", "ssh -p 2222 deploy@host.example","docker run -p 8080:80 nginx", "mysql -u root -p shop", "docker login -u bob registry.example", "curl --user alice https://x.example"]) {
     assert.equal(body("en", "Bash", command), `Approval needed · Run command: ${command}`);
   }
 });
@@ -106,6 +112,31 @@ test("a git commit id is not a secret: it shows as its first 7 characters, and a
   assert.ok(body("en", "Bash", `git config user.token ${full}`).includes("***"));
   assert.ok(!body("en", "Bash", `echo ${full} | sha256sum`).includes("1a2b3c4"));
   assert.ok(!body("en", "Bash", `git show ${full} && curl --token=synthTok1 x`).includes("synthTok1"));
+});
+
+test("a hex string that is not a bare revision argument is masked, never shortened", () => {
+  const full = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b";
+  const shown = (command: string) => body("en", "Bash", command);
+  // A secret written into a search term or a message: nothing of it shows, not even its first 7 characters.
+  for (const command of [
+    `git log --grep "token ${full}"`, `git log --grep ${full}`, `git log --grep=${full}`, `git log --author ${full}`, `git commit -m ${full}`, `git cherry-pick -m ${full}`,
+    `git show "${full}"`, `git show '${full}'`, `git diff -- ${full}`, `git show src/${full}.ts`, `git show HEAD:${full}`,
+  ]) {
+    const out = shown(command);
+    assert.ok(out.includes("***"), `${command} -> ${out}`);
+    assert.ok(!out.includes("1a2b3c4"), `${command} -> ${out}`);
+  }
+  assert.equal(shown(`git log --grep "token ${full}"`), 'Approval needed · Run command: git log --grep "token ***"');
+  // A file named like a commit id, after `--` or in a path, is left as it is.
+  assert.equal(shown("git diff -- deadbeef1234"), "Approval needed · Run command: git diff -- deadbeef1234");
+  assert.equal(shown("git log -- abcdef12345678 notes.md"), "Approval needed · Run command: git log -- abcdef12345678 notes.md");
+  assert.equal(shown("git show src/deadbeef1234.ts"), "Approval needed · Run command: git show src/deadbeef1234.ts");
+  assert.equal(shown("git log --grep deadbeef1234"), "Approval needed · Run command: git log --grep deadbeef1234");
+  // A bare revision still shortens, also after options and with a suffix or a range, and a secret next to it is masked.
+  assert.equal(shown(`git log --oneline -n 5 ${full}~2..HEAD`), "Approval needed · Run command: git log --oneline -n 5 1a2b3c4~2..HEAD");
+  assert.equal(shown(`git cherry-pick -m 1 ${full}`), "Approval needed · Run command: git cherry-pick -m 1 1a2b3c4");
+  const mixed = shown(`git show ${full} --grep "token ${full}"`);
+  assert.equal(mixed, 'Approval needed · Run command: git show 1a2b3c4 --grep "token ***"');
 });
 
 test("a file in the home folder shows as ~ and never carries the account name", () => {

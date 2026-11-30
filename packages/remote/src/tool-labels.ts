@@ -53,7 +53,9 @@ export function cutAtWord(text: string, max: number): string {
 const MASK = "***";
 // A quoted value runs to its closing quote, or to the end when the line was cut inside it.
 const VALUE = String.raw`"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+`;
-const SECRET_NAME = String.raw`(?:key|token|secret|pass(?:word|wd)?|pwd|auth|credentials?|cookie|signature|dsn)`;
+// One shell word: quoted and unquoted parts joined without a space (`"user":'pass'`), each quoted part to its closing quote.
+const WORD = String.raw`(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)+`;
+const SECRET_NAME =String.raw`(?:key|token|secret|pass(?:word|wd)?|pwd|auth|credentials?|cookie|signature|dsn)`;
 const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
   // user:password@ inside a URL
   [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${MASK}@`],
@@ -63,8 +65,9 @@ const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
   [/\b(Basic)\s+[A-Za-z0-9+/=]{8,}/g, `$1 ${MASK}`],
   // --password hunter2, --token=abc, -u user:pass
   [new RegExp(String.raw`(\s--?[a-z0-9-]*${SECRET_NAME}(?:-[a-z0-9]+)*(?:=|\s+))(${VALUE})`, "gi"), `$1${MASK}`],
-  // curl -u / --user / --proxy-user name:password (a bare user name is not a secret)
-  [new RegExp(String.raw`(\s(?:-u|-U|--user|--proxy-user)(?:=|\s+))(?=["']?[^\s:"']+:)(${VALUE})`, "g"), `$1${MASK}`],
+  // curl -u / --user / --proxy-user name:password, also with the parts quoted apart ("name":password, 'name':'password',
+  // "name:password"); a bare user name is not a secret
+  [new RegExp(String.raw`(\s(?:-u|-U|--user|--proxy-user)(?:=|\s+))(${WORD})`, "g"), (all, head, value) => value.includes(":") ? `${head}${MASK}` : all],
   // docker login -p VALUE / -p=VALUE, sshpass -p VALUE / -pVALUE; mysql -pVALUE (attached: `-p db` names a database)
   [new RegExp(String.raw`(\blogin\b[^|;&\n]*?\s-p(?:=|\s+))(${VALUE})`, "g"), `$1${MASK}`],
   [new RegExp(String.raw`(\bsshpass\b[^|;&\n]*?\s-p\s*)(${VALUE})`, "g"), `$1${MASK}`],
@@ -79,19 +82,58 @@ const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
   [/[A-Za-z0-9+_=-]{32,}/g, (run) => /[a-z]/.test(run) && /[A-Z]/.test(run) && /\d/.test(run) ? MASK : run],
 ];
 
-// A commit id is not a secret, though a full one is a 40-digit hex string: after these git subcommands it is shown
-// as its first 7 characters (what `git log --oneline` prints) instead of being masked.
-const GIT_REVISION_COMMANDS = /(?:^|\s)(?:cherry-pick|revert|show|checkout|switch|reset|rebase|log|diff|merge|blame|bisect|describe|rev-parse|restore)(?=\s|$)/;
-const COMMIT_ID = /(?<=\s|\.\.)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w-])/gi;
-function shortenCommitIds(text: string): string {
-  return text.replace(/\bgit\b[^|;&\n]*/g, (command) => GIT_REVISION_COMMANDS.test(command) ? command.replace(COMMIT_ID, (id) => id.slice(0, 7)) : command);
+// A commit id is not a secret, though a full one is a 40-digit hex string: as a bare argument of these git
+// subcommands it is shown as its first 7 characters (what `git log --oneline` prints) instead of being masked.
+// Only that: an id inside quotes, after an option that takes a value (--grep, --author, -m …), after `--`
+// (paths) or part of a path is not a revision, and the masking rules treat it like any other string.
+const GIT_REVISION_COMMANDS = new Set(["cherry-pick", "revert", "show", "checkout", "switch", "reset", "rebase", "log", "diff", "merge", "blame", "bisect", "describe", "rev-parse", "restore"]);
+/** Options whose next word is their value, not an argument. */
+const GIT_VALUE_OPTIONS = new Set(["-m", "-n", "-S", "-G", "-L", "-F", "-b", "-B", "-c", "-C", "--grep", "--author", "--committer", "--since", "--until", "--after", "--before", "--format", "--pretty", "--date", "--onto", "--message", "--max-count", "--skip", "--git-dir", "--work-tree", "--exec-path"]);
+const GIT_GLOBAL_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
+const SHELL_WORD = new RegExp(WORD, "g");
+const REVISION = /^([0-9a-f]{7,40})((?:[~^]\d*)*)$/i;
+/** `abc…40`, `abc…40~3`, `a..b`, `a...HEAD`: each side that is a commit id is cut to 7; null when the word is not a revision. */
+function shortRevision(word: string): string | null {
+  let changed = false;
+  const sides = word.split(/(\.{2,3})/).map((side, index) => {
+    if (index % 2) return side;
+    const match = REVISION.exec(side);
+    if (!match || !/[a-f]/i.test(match[1]!) || match[1]!.length <= 7) return side;
+    changed = true;
+    return match[1]!.slice(0, 7) + match[2]!;
+  });
+  return changed ? sides.join("") : null;
+}
+const HELD_OPEN = "";
+const HELD_CLOSE = "";
+/** The commit ids of one git command, each swapped for a marker that no masking rule touches; the short forms go in `held`. */
+function holdCommitIds(command: string, held: string[]): string {
+  const words = [...command.matchAll(SHELL_WORD)];
+  let index = 1; // after `git`
+  while (index < words.length && words[index]![0].startsWith("-")) index += GIT_GLOBAL_VALUE_OPTIONS.has(words[index]![0]) ? 2 : 1;
+  if (!GIT_REVISION_COMMANDS.has(words[index]?.[0] ?? "")) return command;
+  let out = "";
+  let from = 0;
+  for (index++; index < words.length; index++) {
+    const word = words[index]![0];
+    if (word === "--") break;
+    if (word.startsWith("-")) { if (GIT_VALUE_OPTIONS.has(word)) index++; continue; }
+    const short = shortRevision(word);
+    if (short === null) continue;
+    out += command.slice(from, words[index]!.index) + HELD_OPEN + held.length + HELD_CLOSE;
+    from = words[index]!.index + word.length;
+    held.push(short);
+  }
+  return out + command.slice(from);
 }
 
 /** Hide what looks like a credential before a command or prompt leaves the computer in a notification. */
 export function redactSecrets(text: string): string {
-  let out = shortenCommitIds(text);
+  // The secrets are masked first; a commit id that stands alone as a revision argument is set aside for that and put back short.
+  const held: string[] = [];
+  let out = text.includes(HELD_OPEN) ? text : text.replace(/\bgit\b[^|;&\n]*/g, (command) => holdCommitIds(command, held));
   for (const [pattern, replacement] of SECRET_RULES) out = out.replace(pattern, replacement as string);
-  return out;
+  return held.length ? out.replace(/(\d+)/g, (_, n: string) => held[Number(n)]!) : out;
 }
 
 /** A file as the folder-relative path (the host already made it so); the last segments when it is long or outside the folder. */
