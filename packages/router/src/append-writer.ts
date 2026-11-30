@@ -42,6 +42,11 @@ export function flushPendingSync(file: string): void {
   for (const writer of open) if (writer.file === file) writer.flushSync();
 }
 
+/** What runs when the process exits: each writer's `flushOnExit`. */
+export function flushAppendWritersOnExit(stallMs?: number): void {
+  for (const writer of open) writer.flushOnExit(stallMs);
+}
+
 /** Waits until every writer has written what was queued before this call. */
 export function flushAppendWriters(): Promise<void> {
   return Promise.all([...open].map((writer) => writer.flush())).then(() => undefined);
@@ -81,6 +86,8 @@ export class AppendWriter {
   private dropped = 0;
   /** The batch being written: `flushSync` takes it over while its write has not begun. */
   private current: { text: string; bytes: number; started: boolean; taken: boolean } | null = null;
+  /** When the disk step now in progress began; null while no write is under way. */
+  private busySince: number | null = null;
 
   get file(): string {
     return this.opts.file;
@@ -97,10 +104,20 @@ export class AppendWriter {
     open.add(this);
     if (!exitHooked) {
       exitHooked = true;
-      process.on("exit", () => {
-        for (const writer of open) writer.flushSync();
-      });
+      process.on("exit", () => flushAppendWritersOnExit());
     }
+  }
+
+  /**
+   * The exit hook's flush. A synchronous write to a disk that is stalling blocks the whole process, and
+   * a write already stuck for longer than the drain waited (DRAIN_FLUSH_MS) means the disk is stalled:
+   * writing here would hold the exit past the time `clauderipple restart` waits for it (SIGTERM must
+   * finish within that). This writer's queued rows are then given up, which only loses rows on a disk
+   * that is already stalled; every other writer still flushes.
+   */
+  flushOnExit(stallMs: number = DRAIN_FLUSH_MS): void {
+    if (this.busySince !== null && Date.now() - this.busySince > stallMs) return;
+    this.flushSync();
   }
 
   /** Queues one chunk; never throws and never waits on the disk. */
@@ -157,6 +174,8 @@ export class AppendWriter {
   private async drain(): Promise<void> {
     try {
       while (this.queue.length > 0) {
+        // Each pass is one disk step (a rotation, or an open and write); `stalledFor` reads this.
+        this.busySince = Date.now();
         if (this.dropped > 0) {
           const dropped = this.dropped;
           this.dropped = 0;
@@ -195,6 +214,7 @@ export class AppendWriter {
     } finally {
       this.current = null;
       this.writing = null;
+      this.busySince = null;
     }
   }
 
