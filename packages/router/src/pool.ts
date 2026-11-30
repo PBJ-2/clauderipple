@@ -47,6 +47,12 @@ const TRANSIENT_MS = 10_000;
 const EXHAUSTED_MS = 30 * 60_000;
 /** A relay passing on its upstream's failure; whatever status it chose, the credential did nothing. */
 export const RELAY_UPSTREAM_FAILED = /upstream (request )?failed/i;
+/** The backend's own pool is short, not this credential over a limit. Codex answers a capacity
+ *  squeeze this way and the same turn answers 200 on the next attempt (measured 2026-11-30:
+ *  `{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}`,
+ *  and `Server is temporarily limiting requests (not your usage limit)`). Resting the account here
+ *  held every GPT turn until the plan window reset while Codex kept answering from credits. */
+export const UPSTREAM_AT_CAPACITY = /turn_rate_limit_exceeded|codex is at capacity|server is temporarily limiting requests|not your usage limit/i;
 /** Cloudflare refusing a request by its fingerprint before the vendor reads the key (#132). */
 export const CLOUDFLARE_FINGERPRINT_BLOCK = /\berror (?:code:\s*)?1010\b/i;
 /** A `Retry-After` beyond this is treated as "not within this session"; the credential is parked. */
@@ -97,6 +103,9 @@ export function classify(status: number, retryAfterMs?: number, body = ""): Verd
   // key answered 200 five seconds later. Charging it a cooldown moved every turn of that window to
   // another credential (or failed it), and the identical request works on the next attempt.
   if (status === 429 && RELAY_UPSTREAM_FAILED.test(body)) return { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false };
+  // Codex saying it is at capacity is the backend's pool, not this account's window: the same turn
+  // answers 200 on the next attempt, so no cooldown however far away the window reset is.
+  if (status === 429 && UPSTREAM_AT_CAPACITY.test(body)) return { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false };
   if (status === 429) return { retryable: true, kind: "rate-limit", cooldownMs: bounded(retryAfterMs ?? DEFAULT_RATE_LIMIT_MS), quarantine: false };
   // The same relay answers 402 for a model whose own endpoint is down ("server_error … Upstream
   // request failed: Endpoint is unavailable", OpenCode Go for minimax-m3.1-flash-free, 2026-10-22).

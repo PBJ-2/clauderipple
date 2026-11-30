@@ -18,7 +18,7 @@ fs.writeFileSync(path.join(home, "chatgpt-auth.json"), JSON.stringify({ accessTo
 
 type Seen = { headers: http.IncomingHttpHeaders; body: Record<string, unknown>; path: string };
 const seen: Seen[] = [];
-let mode: "stream" | "search" | "image" | "image-refused" | "error429" | "sse-error" | "cut-off" | "context-error" | "slow-first-item" | "sealed" | "refuse-reasoning" = "stream";
+let mode: "stream" | "search" | "image" | "image-refused" | "error429" | "capacity429" | "sse-error" | "cut-off" | "context-error" | "slow-first-item" | "sealed" | "refuse-reasoning" = "stream";
 // Active quota lookup (GET /wham/usage): its own mode so it can be exercised independently.
 let usageMode: "ok" | "unauthorized" | "no-window" = "ok";
 let usageHits = 0;
@@ -107,6 +107,20 @@ const backend = http.createServer((req, res) => {
           "x-codex-secondary-window-minutes": "0",
         })
         .end(JSON.stringify({ error: { message: "The usage limit has been reached", type: "usage_limit_reached" } }));
+      return;
+    }
+    if (mode === "capacity429") {
+      // Measured 2026-11-30: the Codex edge out of capacity, carrying the same 100%-window headers
+      // a quota refusal does. It says the limit is not the account's and must not rest it.
+      res
+        .writeHead(429, {
+          "content-type": "application/json",
+          "x-codex-plan-type": "prolite",
+          "x-codex-primary-used-percent": "100",
+          "x-codex-primary-window-minutes": "10080",
+          "x-codex-primary-reset-after-seconds": "535755",
+        })
+        .end(JSON.stringify({ error: { type: "rate_limit_error", code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" } }));
       return;
     }
     // The backend refusing the sealed reasoning it was handed back (another account, another model).
@@ -337,6 +351,20 @@ test("HTTP 429 upstream → Anthropic rate_limit_error 429", async () => {
   assert.equal(seen.length, before, "a resting account is not sent the turn");
   assert.ok(Number(again.headers["retry-after"]) > 0);
   assert.equal(adapter.accountStatus()[0]?.state, "cooling");
+  adapter.clearCooldown("legacy");
+});
+
+test("a capacity refusal from the Codex edge → 429 but the account stays in rotation", async () => {
+  mode = "capacity429";
+  const r = await call(request);
+  assert.equal(r.status, 429);
+  assert.equal(adapter.accountStatus()[0]?.state, "ready", "a capacity refusal is not the account's limit");
+  // The next turn is sent to the backend again instead of being answered locally as "all resting".
+  const before = seen.length;
+  const again = await call(request);
+  assert.equal(again.status, 429);
+  assert.ok(seen.length > before, "the account is still in rotation");
+  assert.equal(adapter.accountStatus()[0]?.state, "ready");
   adapter.clearCooldown("legacy");
 });
 

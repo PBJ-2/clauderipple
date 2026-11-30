@@ -130,6 +130,20 @@ test("a rejected credential is parked; a rate-limited one is only paused", () =>
   assert.equal(huge.retryable && huge.cooldownMs, 6 * 60 * 60_000);
 });
 
+test("the Codex edge at capacity is transient, never an account usage limit (2026-11-30)", () => {
+  const bodies = [
+    '{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}',
+    '{"error":{"message":"Server is temporarily limiting requests (not your usage limit)"}}',
+  ];
+  for (const body of bodies) {
+    // Even with a reset six hours away, a capacity refusal takes no cooldown.
+    assert.deepEqual(classify(429, 6 * 60 * 60_000, body), { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false }, body);
+    assert.equal(providerExhaustion(429, body, 6 * 60 * 60_000), undefined, body);
+  }
+  // A genuine usage-limit refusal still rests the account.
+  assert.deepEqual(classify(429, undefined, '{"error":{"type":"usage_limit_reached"}}'), { retryable: true, kind: "rate-limit", cooldownMs: 60_000, quarantine: false });
+});
+
 test("a conversation keeps its credential — moving it would cost the prompt cache", () => {
   const c = clock();
   const pool = new CredentialPool({ now: c.now });

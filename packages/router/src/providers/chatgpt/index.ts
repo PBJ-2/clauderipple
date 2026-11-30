@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { ChatGptProvider, ProviderModel } from "../../config.ts";
 import type { Logger } from "../../log.ts";
-import { CredentialPool, pinnedCredential, retryAfterMs } from "../../pool.ts";
+import { CredentialPool, pinnedCredential, retryAfterMs, UPSTREAM_AT_CAPACITY } from "../../pool.ts";
 import { CODEX_LOGIN_ID, ChatGptAccountPool, type ChatGptAccountSummary, type ChatGptCredential, type FetchLike } from "./accounts.ts";
 import { SseParser } from "./sse.ts";
 import { fetchWithRetry } from "../retry.ts";
@@ -396,13 +396,15 @@ export class ChatGptAdapter {
     return this.readings.get(ownerId)?.snapshot ?? own;
   }
 
-  /** Record a snapshot for an account; a full window takes it out of rotation until that window resets. */
-  private noteRateLimits(credential: ChatGptCredential, snapshot: Record<string, unknown> | null): void {
+  /** Record a snapshot for an account; a full window takes it out of rotation until that window resets.
+   *  `park: false` records the window without resting the account (a capacity refusal's 100%). */
+  private noteRateLimits(credential: ChatGptCredential, snapshot: Record<string, unknown> | null, park = true): void {
     if (!snapshot) return;
     this.rateLimitsByAccount.set(credential.ownerId, snapshot);
     const at = this.now();
     // Another provider may have read the same account a moment later; the newest reading is the evidence.
     if (at >= (this.readings.get(credential.ownerId)?.at ?? 0)) this.readings.set(credential.ownerId, { snapshot, at });
+    if (!park) return;
     const outMs = exhaustedForMs(snapshot);
     if (outMs !== undefined) this.pool.penalise(this.name, credential.id, 429, outMs);
     this.applyUsageCap(credential.ownerId);
@@ -1017,9 +1019,8 @@ export class ChatGptAdapter {
         continue;
       }
 
-      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
-
       if (upstream.ok && upstream.body) {
+        this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
         this.pool.succeed(this.name, credential.id);
         this.activeOwner = credential.ownerId;
         return { kind: "ok", upstream, credential };
@@ -1030,6 +1031,9 @@ export class ChatGptAdapter {
       const safeText = redactErrorText(text, [...credentialHeaderValues(Object.entries(upstreamHeaders)), credential.accountId]);
       const status = upstream.status;
       this.log.warn(`chatgpt ${this.name}: account ${credential.ownerId.slice(0, 8)} answered ${status}: ${safeText.slice(0, 400)}`);
+      // Record the window even on a refusal, but a capacity refusal is the backend's pool, not this
+      // account's limit: resting on the 100% window it carries is the lockout `classify` avoids.
+      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers), !UPSTREAM_AT_CAPACITY.test(text));
       const credentialRefused = status === 401 || (status === 403 && looksLikeAuth(text));
 
       if (credentialRefused) {

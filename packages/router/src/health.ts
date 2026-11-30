@@ -14,7 +14,7 @@
 import path from "node:path";
 import type { Runner } from "./awake.ts";
 import { PROBE_URLS } from "./tether.ts";
-import { RELAY_UPSTREAM_FAILED } from "./pool.ts";
+import { RELAY_UPSTREAM_FAILED, UPSTREAM_AT_CAPACITY } from "./pool.ts";
 
 export type ProviderExhaustion = {
   reason: "insufficient_balance" | "billing_exhausted" | "quota_exhausted";
@@ -29,8 +29,9 @@ export type ProviderExhaustion = {
  */
 export function providerExhaustion(status: number, body = "", retryMs?: number, now = Date.now()): ProviderExhaustion | undefined {
   if (status !== 402 && status !== 429) return undefined;
-  // A relay's 402 for its upstream being down is not about money (pool.ts, RELAY_UPSTREAM_FAILED).
-  if (RELAY_UPSTREAM_FAILED.test(body)) return undefined;
+  // A relay's 402 for its upstream being down is not about money (pool.ts, RELAY_UPSTREAM_FAILED),
+  // and neither is the Codex edge being out of capacity (pool.ts, UPSTREAM_AT_CAPACITY).
+  if (RELAY_UPSTREAM_FAILED.test(body) || UPSTREAM_AT_CAPACITY.test(body)) return undefined;
   const balance = /\b(?:insufficient[_ -]+(?:balance|credits?|funds)|(?:balance|credits?)[_ -]+(?:insufficient|exhausted|depleted))\b/i.test(body);
   const billing = /\bbilling[_ -]+(?:hard[_ -]+)?(?:limit|exhausted|quota)|\b(?:exhausted|exceeded|insufficient)[_ -]+billing\b|\byour project has exceeded its monthly spending cap\b/i.test(body);
   // OpenCode Go answers a spent subscription window with `{"type":"error","error":{"type":
