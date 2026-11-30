@@ -183,9 +183,9 @@ test("a tail advance goes to cursors.json, not through the whole registry; a res
   assert.equal(offsetOf(host), started, "the registry file was not rewritten for a tail advance");
   // Shutdown writes what is pending; a new host over the same folder resumes from there.
   f.sessions.shutdown();
-  const cursors = JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number }>;
-  assert.deepEqual(cursors[bridgeId], { base: started, offset: size });
-  const reopen = () => new Sessions({ dir: host, router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
+  const cursors = JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number; session: string; ino: number }>;
+  assert.deepEqual(cursors[bridgeId], { base: started, offset: size, session: bridgeId, ino: fs.statSync(f.file).ino }, "the cursor names the transcript it was read from");
+  const reopen = () => new Sessions({ dir: host, desktopProjects: path.join(f.root, "projects"), router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
   const resumed = reopen();
   assert.equal((resumed as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, size);
   resumed.shutdown();
@@ -196,6 +196,36 @@ test("a tail advance goes to cursors.json, not through the whole registry; a res
   const edited = reopen();
   assert.equal((edited as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, 1);
   edited.shutdown();
+});
+
+for (const change of ["session", "file"] as const) test(`a saved tail cursor is not used for another transcript (${change === "session" ? "the session /cleared in place to a new transcript" : "the transcript file was replaced"})`, async t => {
+  const f = bridgeFixture(t, { watchTranscript: () => null });
+  await f.sessions.pollDesktop();
+  f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const host = path.join(f.root, "host");
+  const registry = path.join(host, "sessions.json");
+  fs.appendFileSync(f.file, answer("cursor-warm"));
+  f.sessions.tailUnwatched();
+  fs.appendFileSync(f.file, answer("cursor-a"));
+  f.sessions.tailUnwatched();
+  const size = fs.statSync(f.file).size;
+  f.sessions.shutdown();
+  const records = JSON.parse(fs.readFileSync(registry, "utf8")) as { transcriptOffset?: number; sdkSessionId?: string }[];
+  const cursor = (JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number }>)[bridgeId]!;
+  assert.ok(cursor.offset > cursor.base && cursor.offset === size, "a cursor ahead of the registry was saved");
+  // Two /clears in place leave the registry at offset 0 again, the base an earlier cursor of the first new transcript also had.
+  if (change === "session") {
+    records[0]!.sdkSessionId = "99999999-9999-4999-8999-999999999999";
+    fs.writeFileSync(registry, JSON.stringify(records));
+  } else {
+    const copy = `${f.file}.copy`;
+    fs.writeFileSync(copy, fs.readFileSync(f.file));
+    fs.renameSync(copy, f.file);
+  }
+  const reopened = new Sessions({ dir: host, desktopProjects: path.join(f.root, "projects"), router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
+  t.after(() => reopened.shutdown());
+  assert.equal((reopened as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, cursor.base, "the registry's offset stands: the cursor was taken from another transcript");
 });
 
 test("an attached bridged session stays watched while its registry names no bridge; unattached ones wait for one", async t => {

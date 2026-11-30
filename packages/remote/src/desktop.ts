@@ -1117,6 +1117,29 @@ export class DesktopSessions {
     return true;
   }
 
+  /**
+   * Which file a transcript offset belongs to: the inode of the CLI session's transcript, undefined when
+   * it is not there (or is not a plain file). An offset taken from one file means nothing in another.
+   */
+  transcriptIno(id: string): number | undefined {
+    if (!UUID.test(id)) return undefined;
+    const known = this.sources.get(id)?.file;
+    const files: string[] = [];
+    if (known) files.push(known);
+    else {
+      try {
+        for (const project of fs.readdirSync(this.projects, { withFileTypes: true })) if (project.isDirectory()) files.push(path.join(this.projects, project.name, `${id}.jsonl`));
+      } catch (error) { if (!missing(error)) throw error; }
+    }
+    for (const file of files) {
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile()) return stat.ino;
+      } catch (error) { if (!missing(error)) throw error; }
+    }
+    return undefined;
+  }
+
   /** The current end of a known transcript, including writes newer than the discovery cache. */
   transcriptEnd(id: string): number | undefined {
     if (!UUID.test(id)) return undefined;

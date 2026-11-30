@@ -470,7 +470,7 @@ export class Sessions {
    * A crash before the write only means the lines after the older offset are read again, and the log
    * already holds their identities (`lineSeen`).
    */
-  private cursors = new Map<string, { base: number; offset: number }>();
+  private cursors = new Map<string, { base: number; offset: number; session: string; ino: number }>();
   private cursorsFile: string;
   /** What `sessions.json` last held for each record's offset (written by `save`, or read on start). */
   private persistedOffsets = new Map<string, number | undefined>();
@@ -707,12 +707,6 @@ export class Sessions {
     this.sendQueue.moveWaits(DESKTOP_WAITING, "desktop_waiting");
     for (const r of readJson<SessionRecord[]>(this.file) ?? []) { this.records.set(r.id, r); this.persistedOffsets.set(r.id, r.transcriptOffset); }
     this.cursorsFile = path.join(opts.dir, "cursors.json");
-    try {
-      for (const [id, cursor] of Object.entries(readJson<Record<string, { base?: unknown; offset?: unknown }>>(this.cursorsFile) ?? {})) {
-        const r = this.records.get(id);
-        if (r && typeof cursor?.base === "number" && typeof cursor.offset === "number" && r.transcriptOffset === cursor.base && cursor.offset > cursor.base) r.transcriptOffset = cursor.offset;
-      }
-    } catch { /* a damaged cursor file only means the lines after the registry's offset are read again */ }
     const listState = readJson<ListState>(this.listFile);
     for (const [id, attention] of Object.entries(listState?.attention ?? {})) if (attention?.reason) {
       this.attention.set(id, attention);
@@ -740,6 +734,25 @@ export class Sessions {
       // (a record the host once resumed is rebased onto Remote Control from here).
       excluded: () => new Set(Array.from(this.records.values()).filter(r => !r.desktopBridge && (this.live.has(r.id) || r.desktopHandoff === "pending" || r.desktopHandoff === "failed")).flatMap(r => r.sdkSessionId ? [r.id, r.sdkSessionId] : [r.id])),
     });
+    this.restoreCursors();
+  }
+
+  /**
+   * An offset from `cursors.json` is used only for the transcript it was taken from: the same CLI session
+   * id and the same file (inode). A session the Claude app /cleared in place moves to a new transcript
+   * while its registry offset goes back to 0, so an older cursor with the same base would otherwise
+   * carry the previous transcript's offset into the new one and skip its first lines.
+   */
+  private restoreCursors(): void {
+    try {
+      for (const [id, cursor] of Object.entries(readJson<Record<string, { base?: unknown; offset?: unknown; session?: unknown; ino?: unknown }>>(this.cursorsFile) ?? {})) {
+        const r = this.records.get(id);
+        if (!r || typeof cursor?.base !== "number" || typeof cursor.offset !== "number" || r.transcriptOffset !== cursor.base || cursor.offset <= cursor.base) continue;
+        const session = r.sdkSessionId ?? r.id;
+        if (cursor.session !== session || typeof cursor.ino !== "number" || this.desktop?.transcriptIno(session) !== cursor.ino) continue;
+        r.transcriptOffset = cursor.offset;
+      }
+    } catch { /* a damaged cursor file only means the lines after the registry's offset are read again */ }
   }
 
   requestAppSettings(cliSessionId: string, settings: { model?: string; effort?: Effort }): boolean {
@@ -1695,7 +1708,13 @@ export class Sessions {
   private saveCursor(r: SessionRecord): void {
     const base = this.persistedOffsets.get(r.id);
     if (base === undefined || r.transcriptOffset === undefined) { this.save(); return; }
-    this.cursors.set(r.id, { base, offset: r.transcriptOffset });
+    // The offset belongs to the transcript it was read from (CLI session id and file); a cursor of the
+    // same session keeps the inode it was first taken with, so a file replaced meanwhile still fails the check.
+    const session = r.sdkSessionId ?? r.id;
+    const prior = this.cursors.get(r.id);
+    const ino = prior?.session === session ? prior.ino : this.desktop?.transcriptIno(session);
+    if (ino === undefined) { this.cursors.delete(r.id); this.save(); return; }
+    this.cursors.set(r.id, { base, offset: r.transcriptOffset, session, ino });
     this.cursorsDirty = true;
     if (this.cursorTimer || this.cursorWrite) return;
     this.cursorTimer = setTimeout(() => { this.cursorTimer = null; this.writeCursors(); }, 250);
