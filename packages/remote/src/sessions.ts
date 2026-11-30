@@ -1619,6 +1619,23 @@ export class Sessions {
     return this.desktop?.workerBlob(desktopId, blob) ?? this.sendQueue.editingBlob(id, blob);
   }
 
+  /** `blob`, one slice at a time: a persisted blob is read at the offset (see EventLog.blobChunk); the in-memory ones are sliced. */
+  blobChunk(id: string, blob: string, offset: number, max: number): { text: string; offset: number; next: number | null; bytes: number } | null {
+    const own = this.log(id).blobChunk(blob, offset, max);
+    if (own) return own;
+    for (const [key, log] of this.logs) {
+      if (!key.startsWith(`${id}/sub-`)) continue;
+      const worker = log.blobChunk(blob, offset, max);
+      if (worker) return worker;
+    }
+    const desktopId = this.records.get(id)?.sdkSessionId ?? id;
+    const text = this.desktop?.workerBlob(desktopId, blob) ?? this.sendQueue.editingBlob(id, blob);
+    if (text === null) return null;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new RangeError("Invalid blob offset.");
+    const end = Math.min(text.length, offset + max);
+    return { text: text.slice(offset, end), offset, next: end < text.length ? end : null, bytes: Buffer.byteLength(text) };
+  }
+
   recentSources(): { path: string; lastUsed: number; model: string }[] {
     return Array.from(this.records.values()).map((r) => ({ path: r.cwd, lastUsed: r.updatedAt, model: r.model }));
   }

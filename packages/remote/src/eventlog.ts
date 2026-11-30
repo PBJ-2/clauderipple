@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, writeFileAtomic, writeFileAtomicAsync } from "./fsutil.ts";
 import { FRAME_CAP, INLINE_CAP } from "./protocol.ts";
@@ -520,6 +520,49 @@ export class EventLog {
     for (const dir of dirs) {
       try { return readFileSync(join(dir, "blobs", `${id}.txt`), "utf8"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return null;
+  }
+
+  /** What is known of a blob file once it was read whole: its size, and whether chars and bytes coincide (plain ASCII, as base64 is). */
+  private blobShapes = new Map<string, { size: number; chars: number; ascii: boolean }>();
+
+  /**
+   * One slice of a blob, `max` characters from `offset`, with the blob's total byte size. A big
+   * blob is fetched slice by slice: an ASCII one (every image, which is base64) is read at the
+   * offset with its length remembered from the first read, so a slice costs its own bytes, not the
+   * file's. A blob with multi-byte text has no byte offset for a character offset and is read whole,
+   * as before. Null when there is no such blob; a RangeError when `offset` is past its end.
+   */
+  blobChunk(id: string, offset: number, max: number): { text: string; offset: number; next: number | null; bytes: number } | null {
+    this.assertOpen();
+    if (!UUID.test(id)) return null;
+    const dirs = [this.dir, ...readdirSync(this.dir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^sub-[\w-]{1,80}$/.test(entry.name))
+      .map(entry => join(this.dir, entry.name))];
+    for (const dir of dirs) {
+      const file = join(dir, "blobs", `${id}.txt`);
+      let fd: number;
+      try { fd = openSync(file, "r"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; continue; }
+      try {
+        const size = fstatSync(fd).size;
+        const shape = this.blobShapes.get(file);
+        if (shape && shape.size === size && shape.ascii) {
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > shape.chars) throw new RangeError("Invalid blob offset.");
+          const end = Math.min(shape.chars, offset + max);
+          const buffer = Buffer.alloc(end - offset);
+          const n = buffer.length ? readSync(fd, buffer, 0, buffer.length, offset) : 0;
+          return { text: buffer.toString("latin1", 0, n), offset, next: end < shape.chars ? end : null, bytes: size };
+        }
+        const text = readFileSync(fd, "utf8");
+        const ascii = Buffer.byteLength(text) === text.length;
+        this.blobShapes.set(file, { size, chars: text.length, ascii });
+        if (this.blobShapes.size > 64) this.blobShapes.delete(this.blobShapes.keys().next().value!);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new RangeError("Invalid blob offset.");
+        const end = Math.min(text.length, offset + max);
+        return { text: text.slice(offset, end), offset, next: end < text.length ? end : null, bytes: Buffer.byteLength(text) };
+      } finally { closeSync(fd); }
     }
     return null;
   }

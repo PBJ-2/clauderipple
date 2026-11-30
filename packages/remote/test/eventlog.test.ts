@@ -208,6 +208,36 @@ test("large text fields externalize and round-trip, and blob ids cannot escape",
   assert.deepEqual(reopened.readAfter(0).events[0], assistant);
 });
 
+test("a blob is read slice by slice, with the same slices for ASCII (read at the offset) and multi-byte text (read whole)", t => {
+  const log = open(t, directory(t));
+  const ascii = Buffer.alloc(150_000, 7).toString("base64");
+  const id = log.image(ascii);
+  const slices: string[] = [];
+  for (let offset: number | null = 0; offset !== null;) {
+    const chunk = log.blobChunk(id, offset, 60_000)!;
+    assert.equal(chunk.offset, offset);
+    assert.equal(chunk.bytes, ascii.length);
+    slices.push(chunk.text);
+    offset = chunk.next;
+  }
+  assert.equal(slices.join(""), ascii);
+  assert.equal(slices.length, Math.ceil(ascii.length / 60_000));
+  const wide = "한글 text ".repeat(20_000);
+  const wideId = log.image(wide);
+  let joined = "";
+  for (let offset: number | null = 0; offset !== null;) {
+    const chunk = log.blobChunk(wideId, offset, 60_000)!;
+    assert.equal(chunk.bytes, Buffer.byteLength(wide));
+    joined += chunk.text;
+    offset = chunk.next;
+  }
+  assert.equal(joined, wide);
+  assert.equal(log.blobChunk(id, ascii.length, 10)!.text, "");
+  assert.throws(() => log.blobChunk(id, ascii.length + 1, 10), RangeError);
+  assert.throws(() => log.blobChunk(id, -1, 10), RangeError);
+  assert.equal(log.blobChunk("00000000-0000-0000-0000-000000000000", 0, 10), null);
+});
+
 test("file snapshots are session-and-epoch scoped, persist on reopen and expire on rebase", t => {
   const dir = directory(t), otherDir = directory(t);
   const first = open(t, dir), other = open(t, otherDir);
