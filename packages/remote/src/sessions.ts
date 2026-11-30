@@ -297,7 +297,7 @@ const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
 class EnvironmentModeError extends Error {}
-const MOD_CLAIMED = "Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
+const MOD_CLAIMED ="Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
 /** A Claude Code CLI outside the app (a terminal, Paseo) holds the session: nothing may queue for it or resume it (#171). */
 const DESKTOP_EXTERNAL = "이 세션은 터미널 등 Claude 앱 외부에서 실행 중이어서 메시지를 보낼 수 없습니다. 해당 프로그램에서 실행 중인 Claude Code를 종료한 뒤 다시 시도해 주세요.";
 /** A /clear the mod ran in place failed before the app reported its new session. */
@@ -462,6 +462,9 @@ export class Sessions {
   private desktopSettings: DesktopSettings | null;
   private adoptionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private modOwners = new Map<string, string>();
+  /** Queued items whose dispatch is in flight now (a Remote Control bridge post, say). Like a mod claim, such an item is
+   * running: it is listed as `sending` and cannot be edited, removed or sent now, or the copy and the original both run. */
+  private dispatching = new Set<string>();
   /** Mod asks (no Remote Control): the hold or local decision for each classic.PermissionRequest. */
   private approvals: Approvals;
   /** The phone-visible event an ask shows for a session with no record (its card, then its decision), by
@@ -1758,12 +1761,17 @@ export class Sessions {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(item => item.id === itemId);
     if (!item) return null;
-    if (item.claimedBy) throw new Error(MOD_CLAIMED);
+    if (this.running(item)) throw new Error(MOD_CLAIMED);
     this.withdrawMod(id, itemId);
     const attachments = this.restoreQueuedAttachments(id, item);
     this.sendQueue.remove(id, itemId, attachments);
     this.opts.onSessions();
     return { text: item.text, attachments };
+  }
+
+  /** An item the mod has claimed or whose dispatch is in flight: it is running, so it is not the person's to change. */
+  private running(item: QueueItem): boolean {
+    return !!item.claimedBy || this.dispatching.has(item.id);
   }
 
   private restoreQueuedAttachments(id: string, item: QueueItem): Attachment[] {
@@ -1783,7 +1791,7 @@ export class Sessions {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(queued => queued.id === itemId);
     if (!item) throw new Error("That message is no longer queued.");
-    if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
+    if (this.sendQueue.items(id).some(queued => this.running(queued))) throw new Error(MOD_CLAIMED);
     for (const queued of this.sendQueue.items(id)) this.withdrawMod(id, queued.id);
     this.sendQueue.resume(id);
     return this.inSessionLane(id, async token => {
@@ -1794,7 +1802,7 @@ export class Sessions {
         token.check();
         const now = this.sendQueue.items(id).find(queued => queued.id === itemId);
         if (now !== item) throw new Error("That message is no longer queued.");
-        if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
+        if (this.sendQueue.items(id).some(queued => this.running(queued))) throw new Error(MOD_CLAIMED);
         if (this.sendQueue.held(id)) throw new Error("대기열이 멈춰 메시지를 보내지 않았습니다. 대기열을 다시 시작한 후 보내 주세요.");
       };
       mayGo();
@@ -1850,7 +1858,7 @@ export class Sessions {
   private queueSummary(id: string): ReturnType<SendQueue["summary"]> {
     const summary = this.sendQueue.summary(id);
     if (!summary.queue) return summary;
-    const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) ? item : { ...item, sending: true as const });
+    const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
     return { ...summary, queue };
   }
 
@@ -2069,15 +2077,20 @@ export class Sessions {
     }
     let before = 0;
     try { before = this.log(id).lastSeq; } catch { /* the send below creates it */ }
+    // From here until the answer, the item is running (see `dispatching`): the list says `sending` and nothing may take it back.
+    this.dispatching.add(item.id);
+    this.opts.onSessions();
     try {
       token?.check();
       const sent = await this.deliver(id, item.id, item.text, attachments, "steer", true, token);
+      this.dispatching.delete(item.id);
       this.sendQueue.remove(id, item.id);
       // Only a message sent from here waits for its own turn; one sent now rides the running turn.
       if (fromQueue) this.sendQueue.sent(id, before, this.now());
       this.opts.onSessions();
       return sent;
     } catch (error) {
+      this.dispatching.delete(item.id);
       if (error instanceof DesktopBusyError) this.sendQueue.wait(id, item.id, "desktop_busy");
       else if (error instanceof DesktopBlockedError) this.sendQueue.wait(id, item.id, "desktop_waiting");
       else this.sendQueue.fail(id, item.id, error instanceof Error ? error.message : String(error));

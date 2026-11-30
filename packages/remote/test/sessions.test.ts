@@ -2932,6 +2932,32 @@ test("a session Ripple created in a Remote Control environment keeps its bridge 
   assert.equal(userEvents(f).filter(event => event.clientMsgId === "env-send").length, 1);
 });
 
+test("a queued item whose bridge post is in flight is listed as sending and is not the person's to edit, remove or send now", async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const posts: string[] = [];
+  const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    if (String(url).includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    if (options?.method === "POST") { posts.push(String(options.body)); await gate; return Response.json({}); }
+    return Response.json({ data: [], worker_status: "idle" });
+  } });
+  bridgeClient.control = async () => {};
+  const f = appNativeModFixture(t, 500, { bridgeClient });
+  f.registry.get(f.id)!.bridgeSessionId = "session_rc";
+  f.sessions.log(f.id);
+  (f.sessions as unknown as { records: Map<string, { environmentBridgeId?: string }> }).records.get(f.id)!.environmentBridgeId = "session_rc";
+  f.sessions.enqueue(f.id, "in-flight", "Through the bridge");
+  await waitFor(() => posts.length === 1);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["in-flight", true]], "on its way, like a claimed item");
+  assert.throws(() => f.sessions.removeQueued(f.id, "in-flight"), /처리하고 있습니다/, "neither Remove nor Edit takes it back");
+  await assert.rejects(f.sessions.sendQueued(f.id, "in-flight"), /처리하고 있습니다/, "nor Send Now");
+  assert.equal(f.sessions.summaryOf(f.id)?.queue?.length, 1, "it is still the one in flight, and no copy exists");
+  release();
+  await waitFor(() => f.sessions.summaryOf(f.id)?.queue === undefined);
+  assert.equal(posts.length, 1, "posted once");
+  assert.equal(f.sessions.removeQueued(f.id, "in-flight"), null);
+});
+
 test("a /clear to a Remote Control app session with no mod is not refused: it never posts to the bridge", async t => {
   const f = appRcModFixture(t);
   const fresh = await f.sessions.send(APP_ID, "rc-clear-nomod", "/clear");
