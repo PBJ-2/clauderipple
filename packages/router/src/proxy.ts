@@ -1088,6 +1088,13 @@ export class Proxy {
     // resend is for GET/HEAD/OPTIONS only (§5: a POST is never resent), and the others belong to a
     // routed /v1/messages turn, which is always collected.
     const declaredLength = Number(req.headers["content-length"]);
+    // A body that says up front it is over the cap is refused before a byte of it is read or sent, as it
+    // was when the whole body was collected first (a 64 MiB+ upload never reached the upstream).
+    if (declaredLength > MAX_BODY) {
+      finish("-", 0, "body read failed: body too large");
+      if (!res.headersSent) res.writeHead(400, { connection: "close" }).end();
+      return;
+    }
     const streamedBody = !(isApiHost && isMessages) && (method === "POST" || method === "PUT" || method === "PATCH") &&
       (req.headers["transfer-encoding"] !== undefined || declaredLength > STREAM_BODY_MIN);
     let body: Buffer = Buffer.alloc(0);
@@ -2042,6 +2049,8 @@ export class Proxy {
       /** The headers of the attempt in flight, so a stale-socket resend repeats exactly that attempt. */
       let lastAttemptHeaders: string[] = headers;
       let staleRetries = 0;
+      /** A piped body went past the size cap: our own limit, not the upstream's doing. */
+      let bodyTooLarge = false;
       const send = (attemptHeaders: string[]): void => {
         // Buffered refusal bytes and truncation belong only to the response of this attempt.
         headFilled = false;
@@ -2064,12 +2073,16 @@ export class Proxy {
           upReq.end(body);
           return;
         }
-        // Piped once: nothing here sends it twice. The cap that readBody enforces holds here too.
+        // Piped once: nothing here sends it twice. The cap that readBody enforces holds here too; a body
+        // that crosses it is the local limit (onUpstreamError says so), not a failure of the upstream.
         let received = 0;
         const attempt = upReq;
         req.on("data", (chunk: Buffer) => {
           received += chunk.length;
-          if (received > MAX_BODY && !attempt.destroyed) attempt.destroy(new Error("body too large"));
+          if (received > MAX_BODY && !bodyTooLarge) {
+            bodyTooLarge = true;
+            if (!attempt.destroyed) attempt.destroy(new Error("body too large"));
+          }
         });
         req.pipe(attempt);
       };
@@ -2129,6 +2142,14 @@ export class Proxy {
       });
 
       const onUpstreamError = (e: Error): void => {
+        // Our own cut-off of an over-long piped body: reported as the local limit with the status a
+        // collected body got, and it counts against neither the upstream's health nor a credential.
+        if (bodyTooLarge) {
+          finish("-", 0, "body read failed: body too large");
+          if (!res.headersSent) res.writeHead(400, { connection: "close" }).end();
+          else res.destroy();
+          return;
+        }
         // A kept-alive socket the upstream had already closed: the reset arrives before any response,
         // so the request never reached it. claude.ai did this 259 times in four days of picker mode
         // (2026-10-03..06), each one a 502 on an app request such as `current_user_access`. Send an

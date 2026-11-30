@@ -56,9 +56,10 @@ async function rig() {
 
   const proxyPort = await freePort();
   const cfg: Config = { ...DEFAULTS, upstream: "localhost", listen: { host: "127.0.0.1", port: proxyPort }, providers: {}, routes: {}, direct: [] };
+  const logger = new Logger(path.join(home, "router.log"), 1e6, 1, false);
   const proxy = new Proxy({
     config: () => cfg,
-    log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
+    log: logger,
     certs: new CertStore(home),
     health: new UpstreamHealth(() => 100, () => {}),
     home,
@@ -86,7 +87,8 @@ async function rig() {
   });
 
   return {
-    seen, proxy, connect, readResponse,
+    seen, proxy, connect, readResponse, home,
+    log: async (): Promise<string> => { await logger.flush(); return fs.readFileSync(path.join(home, "router.log"), "utf8"); },
     stop: async () => {
       proxy.close();
       upstream.closeAllConnections();
@@ -174,5 +176,52 @@ test("a client that leaves mid-upload leaves no request open", async () => {
     secure.destroy();
     for (let waited = 0; r.proxy.stats.inFlight > 0 && waited < 2_000; waited += 20) await delay(20);
     assert.equal(r.proxy.stats.inFlight, 0, "the request was closed out");
+  } finally { await r.stop(); }
+});
+
+const MIB = 1024 * 1024;
+
+test("a body that declares more than the 64 MiB cap is refused before any of it is sent upstream", async () => {
+  const r = await rig();
+  try {
+    const secure = await r.connect();
+    secure.write(`POST /v1/files HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/octet-stream\r\ncontent-length: ${70 * MIB}\r\n\r\n`);
+    secure.write(Buffer.alloc(300_000));
+    const response = await new Promise<string>((resolve) => {
+      let text = "";
+      secure.on("data", (chunk: Buffer) => { text += chunk.toString("latin1"); if (text.includes("\r\n\r\n")) resolve(text); });
+      secure.on("close", () => resolve(text));
+    });
+    assert.match(response, /^HTTP\/1\.1 400/, "main's status for a body over the cap");
+    await delay(100);
+    assert.equal(r.seen.length, 0, "no part of it reached the upstream");
+    assert.match(await r.log(), /body too large/);
+    secure.destroy();
+  } finally { await r.stop(); }
+});
+
+test("a chunked body that crosses the cap is the local limit, not a 502 from the upstream", async () => {
+  const r = await rig();
+  try {
+    const secure = await r.connect();
+    const answer = new Promise<string>((resolve) => {
+      let text = "";
+      secure.on("data", (chunk: Buffer) => { text += chunk.toString("latin1"); if (text.includes("\r\n\r\n")) resolve(text); });
+      secure.on("close", () => resolve(text));
+      secure.on("error", () => resolve(text));
+    });
+    secure.write("POST /v1/files HTTP/1.1\r\nHost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
+    const part = Buffer.alloc(MIB);
+    for (let i = 0; i < 66 && !secure.destroyed; i++) {
+      secure.write(`${part.length.toString(16)}\r\n`);
+      if (!secure.write(part)) await new Promise<void>((resolve) => secure.once("drain", resolve));
+      secure.write("\r\n");
+    }
+    const response = await answer;
+    assert.match(response, /^HTTP\/1\.1 400/, `the local limit, not 502: ${response.slice(0, 80)}`);
+    const log = await r.log();
+    assert.match(log, /body too large/);
+    assert.doesNotMatch(log, /upstream error/, "not reported as the upstream's failure");
+    secure.destroy();
   } finally { await r.stop(); }
 });
