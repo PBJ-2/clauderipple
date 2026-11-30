@@ -676,8 +676,10 @@ export class Sessions {
       // Abort offers name no queued message; a clear offer claims the queued /clear like any message.
       if (offer.kind === "abort") return true;
       const id = this.modOwners.get(offer.itemId);
-      // A queue held by Stop keeps the mod from claiming its items, except the one the person sent now.
-      if (!id || this.shuttingDown || this.sendQueue.held(id) && !this.sendingNow.has(offer.itemId)) return false;
+      // A queue held by Stop keeps the mod from claiming its items, except the one the person sent now
+      // while the hold was already there (a Stop asked for after that choice holds it back too).
+      const now = this.sendingNow.get(offer.itemId);
+      if (!id || this.shuttingDown || this.sendQueue.held(id) && !(now && now.holds === this.sendQueue.holdCount(id))) return false;
       const claimed = this.sendQueue.claimMod(id, offer.itemId);
       if (claimed) {
         // A /clear and a slash command leave no user line to match (the transcript's command line is not a message).
@@ -1884,7 +1886,18 @@ export class Sessions {
    * busy answers `desktop_busy` (code) and the message stays queued, unless `interrupt`: then the mod
    * stops the app's running turn and the message goes next (`desktop_mod_offline` when no mod answers).
    */
-  async sendQueued(id0: string, itemId: string, options: { interrupt?: boolean } = {}): Promise<string> {
+  sendQueued(id0: string, itemId: string, options: { interrupt?: boolean } = {}): Promise<string> {
+    // A second tap on the same message joins the attempt in flight (same result): starting another would
+    // withdraw the first one's offer and make both fail.
+    const flying = this.sendingNow.get(itemId);
+    if (flying) return flying.result;
+    const flight = { holds: this.sendQueue.holdCount(this.followed(id0)), result: undefined as unknown as Promise<string> };
+    flight.result = this.sendQueuedOnce(id0, itemId, options).finally(() => { if (this.sendingNow.get(itemId) === flight) this.sendingNow.delete(itemId); });
+    this.sendingNow.set(itemId, flight);
+    return flight.result;
+  }
+
+  private async sendQueuedOnce(id0: string, itemId: string, options: { interrupt?: boolean }): Promise<string> {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(queued => queued.id === itemId);
     if (!item) throw new Error("That message is no longer queued.");
@@ -1897,7 +1910,6 @@ export class Sessions {
     const holdsAtStart = this.sendQueue.holdCount(id);
     const releasesFailure = heldAtStart && this.sendQueue.heldBy(id) === "failure" && item.error !== undefined;
     this.sendQueue.clearError(id, itemId);
-    this.sendingNow.add(itemId);
     const sent = await this.inSessionLane(id, async token => {
       if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "")) { this.opts.onSessions(); return id; }
       // Only a completed dispatch, not an edit/removal, can satisfy this send while it waits.
@@ -1958,7 +1970,7 @@ export class Sessions {
         mayGo();
       }
       return this.dispatchQueued(id, item, false, token);
-    }).finally(() => { this.sendingNow.delete(itemId); });
+    });
     // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
     if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
       this.sendQueue.resume(id);
@@ -2040,9 +2052,10 @@ export class Sessions {
   /** The phone's Stop: what is queued waits for the person instead of going on its own. */
   holdQueue(id0: string): void {
     const id = this.followed(id0);
-    if (!this.sendQueue.hold(id)) return;
+    const newlyHeld = this.sendQueue.hold(id);
+    // A Stop on a queue that was held already still takes back an offer a Send Now made past that hold.
     for (const item of this.sendQueue.items(id)) this.withdrawMod(id, item.id);
-    this.opts.onSessions();
+    if (newlyHeld) this.opts.onSessions();
   }
   /**
    * The socket send joins synchronously, including /clear's settings snapshot. Resolves to the id the
@@ -2058,8 +2071,12 @@ export class Sessions {
   }
 
   private draining = new Set<string>();
-  /** Items a Send Now is delivering: the person chose them, so the queue's hold does not keep the mod from claiming them. */
-  private sendingNow = new Set<string>();
+  /**
+   * Items a Send Now is delivering: the person chose them, so a hold the queue already had does not keep
+   * the mod from claiming them. `holds` is the Stop count when Send Now began; a Stop asked for since is
+   * newer than the choice and stops the claim.
+   */
+  private sendingNow = new Map<string, { holds: number; result: Promise<string> }>();
   /** Every session with something queued, from the desktop poll: Mac sessions change state without a record. */
   drainQueues(): void {
     for (const id of this.sendQueue.sessions()) void this.drainQueue(id);

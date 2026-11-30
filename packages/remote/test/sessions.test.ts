@@ -2553,6 +2553,36 @@ test("send-now whose offer is taken back by a Stop is refused, not reported as s
   assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["stopped-now"], "the message is still queued, and the answer said so");
 });
 
+test("a Stop on a queue that was held already still takes back a send-now offer before the mod claims it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "held-twice", "words");
+  f.sessions.holdQueue(f.id);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-twice");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.modInbox.claim("held-twice"), false, "the mod cannot take what the second Stop took back");
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["held-twice"]);
+});
+
+test("a second send-now on the same message joins the first instead of withdrawing it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "twice", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "twice");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  const second = f.sessions.sendQueued(f.id, "twice");
+  assert.equal(f.sessions.modInbox.pending(f.sdkId).length, 1, "the offer was not withdrawn");
+  assert.equal(f.sessions.modInbox.claim("twice"), true);
+  assert.equal(await first, f.id);
+  assert.equal(await second, f.id, "the second tap answers what the first did");
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
 for (const answer of ["claimed", "expired", "deadline"] as const) test(`send-now holds a later pick until the app offer is ${answer}, not until its two-minute result`, async t => {
   const app = claudeAppData(t, "dddddddd-dddd-dddd-dddd-dddddddddddd");
   const f = await modFixture(t, answer === "expired" ? 6000 : 120_000, 120_000, false, app.root);
