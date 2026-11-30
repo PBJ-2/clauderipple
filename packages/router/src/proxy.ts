@@ -51,7 +51,7 @@ import { chatPickerModels, injectPickerModels, isBootstrapPath } from "./picker.
 import { effortLevelsForModel } from "./admin.ts";
 import { CLAUDE_SMALL_MODEL, claudeLastResortProviders, effortLevels, isTargetProvider, runsServerTools } from "./targets.ts";
 import { attachModPhotos, hintModPhotos, modPhotosFolder, modPhotosRoot, PhotoBlocklist, REQUEST_LIMIT } from "./photo-blocks.ts";
-import { requestConversationKey, ResponseUsageTap, requestId, type RequestLog, type RequestRecord, type RequestUsage } from "./requestlog.ts";
+import { requestConversationKey, ResponseUsageTap, requestId, type ObservedResponse, type RequestLog, type RequestRecord, type RequestUsage } from "./requestlog.ts";
 import { credentialHeaderValues, redactErrorText, redactHeaders } from "./redact.ts";
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
 import { nativeAnthropicHeaders, type ClaudeCodeCredentialReaders } from "./providers/anthropic.ts";
@@ -2357,7 +2357,10 @@ export class Proxy {
         res.writeHead(status, outHeaders);
         // This observer is deliberately side-band: it sees the exact chunks after they are written
         // to the client, retains only a 64 KiB line/object fragment, and never changes backpressure.
-        const tap = new ResponseUsageTap(
+        // Only a model request's answer has anything to observe (usage, stop reason, message id, thinking
+        // origin, thread effort — all consumed in finish() for logged requests); a web page or an event
+        // post that passes through is not parsed, nor inflated, for nothing.
+        const tap = isLoggedRequest ? new ResponseUsageTap(
           typeof upRes.headers["content-type"] === "string" ? upRes.headers["content-type"] : undefined,
           typeof upRes.headers["content-encoding"] === "string" ? upRes.headers["content-encoding"] : undefined,
           status >= 200 && status < 300 && pathname === "/v1/messages"
@@ -2366,7 +2369,7 @@ export class Proxy {
           // its `continue` before the upstream closes the stream. The end below covers the rest.
           threadRoute && status >= 200 && status < 300
             ? messageId => { if (threadRoute) this.threadEffort.remember(messageId, threadRoute); } : undefined,
-        );
+        ) : undefined;
         // An error body is the only thing that says why the provider refused; keep its head for the
         // log and the Logs page. A DeepSeek 401 went unexplained for a day because only the status
         // code was recorded (2026-09-15).
@@ -2386,7 +2389,7 @@ export class Proxy {
         upRes.on("data", (c: Buffer) => {
           bytes += c.length;
           const writable = res.write(c);
-          tap.feed(c);
+          tap?.feed(c);
           if (status >= 400 && errorHeadBytes < ERROR_HEAD_MAX) {
             const remaining = ERROR_HEAD_MAX - errorHeadBytes;
             errorHead.push(c.subarray(0, remaining));
@@ -2395,8 +2398,9 @@ export class Proxy {
           if (!writable) upRes.pause();
         });
         res.on("drain", () => upRes.resume());
-        upRes.on("end", () => {
-          const observed = tap.finish();
+        // The end, once the tap has read what it holds: a compressed answer is inflated as it arrives and
+        // is waited for here (a few ms at most), so the log row still gets the usage before the turn ends.
+        const complete = (observed: ObservedResponse): void => {
           observedUsage = observed.usage;
           observedStopReason = observed.stopReason;
           if (!native && observed.messageId !== undefined) record.messageId = observed.messageId;
@@ -2426,7 +2430,13 @@ export class Proxy {
             return;
           }
           finish(String(status), bytes, note);
+        };
+        upRes.on("end", () => {
+          if (tap?.pending) void tap.done().then(complete);
+          else complete(tap?.finish() ?? {});
         });
+        // A response cut off before its end leaves the inflater open; release it.
+        upRes.on("close", () => { if (!upRes.complete) tap?.dispose(); });
         upRes.on("error", (e) => {
           finish(String(status), bytes, `upstream stream error ${(e as Error).message}`);
           res.destroy();

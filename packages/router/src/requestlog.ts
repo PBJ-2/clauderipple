@@ -276,12 +276,15 @@ export class ResponseUsageTap {
   private usageOverflow = false;
   private usage: RequestUsage | undefined;
 
-  // Compressed responses (Anthropic answers the CLI with gzip/br) are collected side-band up to a cap
-  // and inflated once at the end; the forwarded bytes are never touched.
+  // Compressed responses (Anthropic answers the CLI with gzip/br) are inflated side-band as they
+  // arrive, so nothing but the unfinished event is held; the forwarded bytes are never touched.
+  // `done()` waits for the inflater to give back what it still holds.
   private readonly encoding: "gzip" | "deflate" | "br" | "zstd" | null = null;
-  private encodedChunks: Buffer[] = [];
-  private encodedBytes = 0;
-  private static readonly MAX_ENCODED = 16 * 1024 * 1024;
+  private inflater: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+  private inflated: Promise<void> | null = null;
+  private decodedBytes = 0;
+  /** Output past this is not observed: a stream this long is not a model answer worth a side-band parse. */
+  private static readonly MAX_DECODED = 128 * 1024 * 1024;
 
   private contentArray = false;
   private blockKey: string | undefined;
@@ -314,44 +317,22 @@ export class ResponseUsageTap {
   feed(chunk: Buffer): void {
     if (!this.enabled) return;
     if (this.encoding) {
-      if (this.encodedBytes + chunk.length > ResponseUsageTap.MAX_ENCODED) {
-        this.dropUntilNewline = true;
-        this.encodedChunks = [];
-        return;
-      }
-      this.encodedChunks.push(chunk);
-      this.encodedBytes += chunk.length;
+      (this.inflater ?? this.startInflater()).write(chunk);
       return;
     }
-    const text = this.decoder.decode(chunk, { stream: true });
-    if (this.isSse) this.feedSse(text);
-    else this.feedJson(text);
+    this.feedText(this.decoder.decode(chunk, { stream: true }));
   }
 
+  /** True while an inflater is open, so `done()` has to be waited for to read the whole answer. */
+  get pending(): boolean {
+    return this.encoding !== null && this.enabled && this.inflater !== null;
+  }
+
+  /** What was observed so far; for a compressed stream use `done()`, which waits for the inflater to drain. */
   finish(): ObservedResponse {
     if (!this.enabled) return {};
-    if (this.encoding) {
-      let plain: Buffer;
-      try {
-        const all = Buffer.concat(this.encodedChunks);
-        plain =
-          this.encoding === "gzip" ? zlib.gunzipSync(all)
-          : this.encoding === "deflate" ? zlib.inflateSync(all)
-          : this.encoding === "br" ? zlib.brotliDecompressSync(all)
-          : (zlib as unknown as { zstdDecompressSync: (b: Buffer) => Buffer }).zstdDecompressSync(all);
-      } catch {
-        return {};
-      }
-      this.encodedChunks = [];
-      const text = plain.toString("utf8");
-      if (this.isSse) this.feedSse(text);
-      else this.feedJson(text);
-    }
     const tail = this.decoder.decode();
-    if (tail) {
-      if (this.isSse) this.feedSse(tail);
-      else this.feedJson(tail);
-    }
+    if (tail) this.feedText(tail);
     if (this.isSse && this.carry) this.feedSse("\n");
     return {
       ...(this.usage ? { usage: this.usage } : {}),
@@ -359,6 +340,54 @@ export class ResponseUsageTap {
       ...(this.messageId !== undefined ? { messageId: this.messageId } : {}),
       ...(this.servedTier !== undefined ? { servedTier: this.servedTier } : {}),
     };
+  }
+
+  /** The end of the response: waits for a compressed stream's inflater to hand back what it holds. */
+  async done(): Promise<ObservedResponse> {
+    if (this.inflater && this.inflated) {
+      this.inflater.end();
+      await this.inflated;
+    }
+    return this.finish();
+  }
+
+  /** The response went away before its end: release the inflater without reading more. */
+  dispose(): void {
+    this.inflater?.destroy();
+    this.inflater = null;
+    this.inflated = null;
+  }
+
+  private feedText(text: string): void {
+    if (this.isSse) this.feedSse(text);
+    else this.feedJson(text);
+  }
+
+  private startInflater(): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress {
+    // A cut stream still yields what arrived (a sync flush instead of an "unexpected end" error).
+    const flush = { finishFlush: zlib.constants.Z_SYNC_FLUSH };
+    const inflater =
+      this.encoding === "gzip" ? zlib.createGunzip(flush)
+      : this.encoding === "deflate" ? zlib.createInflate(flush)
+      : this.encoding === "br" ? zlib.createBrotliDecompress()
+      : (zlib as unknown as { createZstdDecompress: () => zlib.Gunzip }).createZstdDecompress();
+    inflater.on("data", (plain: Buffer) => {
+      this.decodedBytes += plain.length;
+      if (this.decodedBytes > ResponseUsageTap.MAX_DECODED) {
+        this.dropUntilNewline = true;
+        inflater.destroy();
+        return;
+      }
+      this.feedText(this.decoder.decode(plain, { stream: true }));
+    });
+    this.inflated = new Promise<void>((resolve) => {
+      inflater.once("end", resolve);
+      inflater.once("close", resolve);
+      // Data that does not inflate is observed as nothing, as before; delivery is never affected.
+      inflater.on("error", resolve);
+    });
+    this.inflater = inflater;
+    return inflater;
   }
 
   // Complete lines are consumed before the cap applies, so an inflated body or one large chunk keeps

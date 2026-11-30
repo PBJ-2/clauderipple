@@ -198,7 +198,7 @@ test("ResponseUsageTap inflates a gzip SSE stream side-band", async () => {
   const gz = zlib.gzipSync(Buffer.from(sse));
   const tap = new ResponseUsageTap("text/event-stream", "gzip");
   for (let i = 0; i < gz.length; i += 7) tap.feed(gz.subarray(i, i + 7));
-  const r = tap.finish();
+  const r = await tap.done();
   assert.equal(r.stopReason, "end_turn");
   assert.equal(r.usage?.input, 100);
   assert.equal(r.usage?.cached, 900);
@@ -217,7 +217,7 @@ test("ResponseUsageTap keeps usage when a whole SSE body over 64KiB arrives at o
   const expected = { usage: { input: 100, cached: 900, cacheWrite: 7, output: 42 }, stopReason: "end_turn" };
   const gzip = new ResponseUsageTap("text/event-stream", "gzip");
   gzip.feed(zlib.gzipSync(Buffer.from(sse)));
-  assert.deepEqual(gzip.finish(), expected);
+  assert.deepEqual(await gzip.done(), expected);
   const plain = new ResponseUsageTap("text/event-stream", "identity");
   plain.feed(Buffer.from(sse));
   assert.deepEqual(plain.finish(), expected);
@@ -370,4 +370,52 @@ test("a restart replays the unflushed hours priced from the AA cache on disk, no
     setAaPriceDataset(null);
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("ResponseUsageTap inflates as chunks arrive: events are read before the end, and nothing is held back", async () => {
+  const zlib = await import("node:zlib");
+  const stops: string[] = [];
+  const events = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join("");
+  // A sync-flushed gzip stream: each piece inflates on its own, as a streaming server's pieces do.
+  const gz = zlib.createGzip();
+  const pieces: Buffer[] = [];
+  gz.on("data", (piece: Buffer) => pieces.push(piece));
+  gz.write(events);
+  gz.flush();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const tap = new ResponseUsageTap("text/event-stream", "gzip", undefined, (id) => stops.push(id));
+  for (const piece of pieces.splice(0)) tap.feed(piece);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(stops, ["msg_1"], "message_stop was seen before the stream ended");
+  gz.end();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  for (const piece of pieces.splice(0)) tap.feed(piece);
+  const observed = await tap.done();
+  assert.equal(observed.usage?.input, 10);
+  assert.equal(observed.usage?.output, 9);
+  assert.equal(observed.stopReason, "end_turn");
+});
+
+test("ResponseUsageTap: bytes that do not inflate observe nothing and never throw; dispose releases the inflater", async () => {
+  const tap = new ResponseUsageTap("application/json", "gzip");
+  tap.feed(Buffer.from("this is not gzip"));
+  assert.deepEqual(await tap.done(), {});
+  const cut = new ResponseUsageTap("text/event-stream", "br");
+  cut.feed(Buffer.from([1, 2, 3, 4]));
+  cut.dispose();
+  assert.deepEqual(cut.finish(), {});
+});
+
+test("ResponseUsageTap reads a gzip body cut off before its end, as far as it got", async () => {
+  const zlib = await import("node:zlib");
+  const text = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_9","usage":{"input_tokens":77,"output_tokens":1}}}\n\n' + "event: ping\ndata: {}\n\n".repeat(50);
+  const gz = zlib.gzipSync(Buffer.from(text));
+  const tap = new ResponseUsageTap("text/event-stream", "gzip");
+  tap.feed(gz.subarray(0, gz.length - 12)); // the trailer never arrives
+  const observed = await tap.done();
+  assert.equal(observed.usage?.input, 77);
 });
