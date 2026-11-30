@@ -11,14 +11,14 @@ import { SseParser } from "./sse.ts";
 import { fetchWithRetry } from "../retry.ts";
 import { StartInputs } from "../start-input.ts";
 import { looksLikeAuth } from "../openai/index.ts";
-import { StreamMapper, conversationId, conversationKey, estimateTokens, formatSse, serverToolNames, toResponsesRequest, toolNameRestoreMap, type AnthropicRequest, type TranslateOptions } from "./translate.ts";
+import { StreamMapper, conversationId, conversationKey, estimateTokens, formatSse, serverToolNames, toResponsesRequest, toolNameRestoreMap, type AnthropicRequest, type ResponsesRequest, type TranslateOptions } from "./translate.ts";
 import { refusesReplayedReasoning } from "../../reasoning.ts";
 import type { RequestUsage } from "../../requestlog.ts";
 import { exhaustionHeaders, providerExhaustion, type ProviderExhaustion } from "../../health.ts";
 import type { SearchBackend, SearchHit, SearchOutcome, WebSearchQuery } from "../../websearch.ts";
 import { credentialHeaderValues, redactErrorText } from "../../redact.ts";
 import { codexClientVersion, latestCodexVersion, parseCodexCatalog, parseCodexServiceTiers } from "./catalog.ts";
-import { ULTRAFAST_TIER, refusesServiceTier, tierNote } from "./tiers.ts";
+import { ULTRAFAST_TIER, chooseServiceTier, refusesServiceTier, tierNote, type WireTier } from "./tiers.ts";
 import { noteChatgptModelWindows } from "./windows.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -864,17 +864,19 @@ export class ChatGptAdapter {
   private modelsInFlight: Promise<ProviderModel[] | null> | null = null;
   private modelsCache: { at: number; models: ProviderModel[] } | null = null;
   /**
-   * The service tiers the catalogue advertises for each model (catalog.ts), from the same read as
-   * `modelsCache`; null until one read has succeeded, and a failed read keeps the last map. It is
-   * the one thing that says whether Ultrafast can be asked for: the answer differs by plan and by
-   * model, and the Codex CLI decides the same way. Read with whichever account `anyCredential`
-   * picks, so with accounts on different plans it can be wrong for one of them; the refusal retry
-   * in `handle` is what covers that.
+   * The service tiers each account's own catalogue advertises, per model (catalog.ts): account →
+   * when it was read, and slug → tier ids. It is the one thing that says whether Ultrafast can be
+   * asked for, and the answer differs by plan and by model: on one provider, a Pro $500 account is
+   * served `ultrafast` for GPT-6.2 Astra and a Pro $200 account is not. So a turn's tier is decided
+   * with the entry of the account it is actually sent with (`accountTier`), as the Codex CLI decides
+   * with the account it is signed in to. A failed read keeps the account's last entry.
    */
-  private tiersByModel: Map<string, string[]> | null = null;
-  /** When a turn last started a catalogue read for the tiers, so a read that keeps failing is not asked for on every turn. */
-  private tiersWarmAt = 0;
-  /** Models already reported as not advertising Ultrafast, since the last catalogue read: the line is written once. */
+  private readonly tiersByAccount = new Map<string, { at: number; byModel: Map<string, string[]> }>();
+  /** The one tier read in flight per account. */
+  private readonly tiersInFlight = new Map<string, Promise<void>>();
+  /** When a turn last started a tier read per account, so a read that keeps failing is not asked for on every turn. */
+  private readonly tiersWarmAt = new Map<string, number>();
+  /** Account and model pairs already reported as not advertising Ultrafast, since that account's last read: the line is written once. */
   private readonly ultrafastUnadvertised = new Set<string>();
   /** Conversations the backend refused the Ultrafast tier to; they stop asking for it (see `handle`). */
   private readonly ultrafastRefusedByKey = new Set<string>();
@@ -883,12 +885,13 @@ export class ChatGptAdapter {
    * Take the tiers the adapter this one replaces read from the catalogue. Saving any setting of
    * the provider rebuilds its adapter (proxy.ts), and without this the first turn after a save
    * went out on Fast while the new adapter's own read was on its way (measured 2026-11-24). The
-   * tiers alone are taken, not the cache they came with, so this adapter still reads the catalogue
-   * on its first turn; and only for the same backend and the same login mode, which are what the
+   * tiers are taken as read long ago, so this adapter still reads each account's catalogue on that
+   * account's next turn; and only for the same backend and the same login mode, which are what the
    * answer depends on.
    */
   inheritTiers(previous: ChatGptAdapter): void {
-    if (previous.cfg.url === this.cfg.url && previous.cfg.auth === this.cfg.auth) this.tiersByModel = previous.tiersByModel;
+    if (previous.cfg.url !== this.cfg.url || previous.cfg.auth !== this.cfg.auth) return;
+    for (const [owner, tiers] of previous.tiersByAccount) this.tiersByAccount.set(owner, { at: 0, byModel: tiers.byModel });
   }
 
   private rememberUltrafastRefusal(conversation: string): void {
@@ -919,6 +922,27 @@ export class ChatGptAdapter {
       this.log.warn(`chatgpt ${this.name}: model-catalog fetch skipped: ${tokens.message}`);
       return null;
     }
+    const read = await this.readCatalogue(tokens);
+    if (!read) return null;
+    const models = parseCodexCatalog(read.body);
+    if (models.length === 0) {
+      this.log.warn(`chatgpt ${this.name}: model catalog returned no listed models`);
+      return null;
+    }
+    this.modelsCache = { at: Date.now(), models };
+    this.noteTiers(tokens.ownerId, read.body);
+    // The tiers are each account's own. With Ultrafast on, the other signed-in accounts' catalogues
+    // are read too, so a worker pinned to one of them is right from its first turn (`accountTier`).
+    if (this.ultrafastOn()) {
+      for (const credential of await this.accounts.credentials()) if (credential.ownerId !== tokens.ownerId) this.readTiers(credential);
+    }
+    // The windows ClaudeRipple reports to Claude Code follow the catalogue from here (windows.ts).
+    noteChatgptModelWindows(models);
+    return models;
+  }
+
+  /** One GET of the catalogue with this account's credential: its body (null when unreadable), or null when it could not be fetched. */
+  private async readCatalogue(tokens: ChatGptCredential): Promise<{ body: unknown } | null> {
     const version = codexClientVersion(undefined, await latestCodexVersion());
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), MODELS_TIMEOUT_MS);
@@ -949,22 +973,62 @@ export class ChatGptAdapter {
       this.log.warn(`chatgpt ${this.name}: model-catalog fetch HTTP ${res.status}`);
       return null;
     }
-    const models = parseCodexCatalog(body);
-    if (models.length === 0) {
-      this.log.warn(`chatgpt ${this.name}: model catalog returned no listed models`);
-      return null;
-    }
-    this.modelsCache = { at: Date.now(), models };
-    this.tiersByModel = parseCodexServiceTiers(body);
-    this.ultrafastUnadvertised.clear();
-    const ultrafastModels = [...this.tiersByModel].filter(([, tiers]) => tiers.includes(ULTRAFAST_TIER)).map(([slug]) => slug);
+    return { body };
+  }
+
+  private ultrafastOn(): boolean {
+    const ultrafast = ultrafastSwitches(this.cfg);
+    return ultrafast.main || ultrafast.subagent;
+  }
+
+  /** Keep what one account's catalogue advertises, and say so in the log. */
+  private noteTiers(owner: string, body: unknown): void {
+    const byModel = parseCodexServiceTiers(body);
+    this.tiersByAccount.set(owner, { at: Date.now(), byModel });
+    for (const key of this.ultrafastUnadvertised) if (key.startsWith(`${owner}\0`)) this.ultrafastUnadvertised.delete(key);
+    const ultrafastModels = [...byModel].filter(([, tiers]) => tiers.includes(ULTRAFAST_TIER)).map(([slug]) => slug);
     // Every tier id seen is named too: with no Ultrafast model, that is what tells a plan without
     // the tier (`priority` alone) from a catalogue whose shape changed (none).
-    const tiersSeen = [...new Set([...this.tiersByModel.values()].flat())];
-    this.log.info(`chatgpt ${this.name}: the catalogue advertises ultrafast for ${ultrafastModels.length > 0 ? ultrafastModels.join(", ") : "no model"} (tiers seen: ${tiersSeen.length > 0 ? tiersSeen.join(", ") : "none"})`);
-    // The windows ClaudeRipple reports to Claude Code follow the catalogue from here (windows.ts).
-    noteChatgptModelWindows(models);
-    return models;
+    const tiersSeen = [...new Set([...byModel.values()].flat())];
+    this.log.info(`chatgpt ${this.name}: account ${owner.slice(0, 8)}'s catalogue advertises ultrafast for ${ultrafastModels.length > 0 ? ultrafastModels.join(", ") : "no model"} (tiers seen: ${tiersSeen.length > 0 ? tiersSeen.join(", ") : "none"})`);
+  }
+
+  /** Read one account's catalogue for its tiers, in the background, one read at a time per account. Never throws. */
+  private readTiers(credential: ChatGptCredential): void {
+    const owner = credential.ownerId;
+    if (this.tiersInFlight.has(owner)) return;
+    const read = this.readCatalogue(credential).then((got) => {
+      if (!got) return;
+      // Judged as the shared read judges it: a catalogue that lists no model is not an answer.
+      if (parseCodexCatalog(got.body).length > 0) this.noteTiers(owner, got.body);
+      else this.log.warn(`chatgpt ${this.name}: account ${owner.slice(0, 8)}'s model catalog returned no listed models`);
+    }).catch(() => undefined).finally(() => this.tiersInFlight.delete(owner));
+    this.tiersInFlight.set(owner, read);
+  }
+
+  /**
+   * The net for an account a turn is about to use: its catalogue is read in the background when it
+   * never has been, or not for an hour, at most once a minute. The turn does not wait on it, and
+   * goes out on what is known.
+   */
+  private warmTiers(credential: ChatGptCredential): void {
+    const owner = credential.ownerId;
+    const known = this.tiersByAccount.get(owner);
+    if (known && Date.now() - known.at < MODELS_CACHE_MS) return;
+    if (Date.now() - (this.tiersWarmAt.get(owner) ?? 0) < 60_000) return;
+    this.tiersWarmAt.set(owner, Date.now());
+    this.readTiers(credential);
+  }
+
+  /**
+   * The tier one turn goes out on with this account: Ultrafast where the account's own catalogue
+   * lists it for the model, else the Fast rule (tiers.ts). `noUltrafast` is a conversation the
+   * backend already refused the tier to; `ultrafastForce` (config.ts) stands in for a catalogue
+   * that does not list it.
+   */
+  private accountTier(owner: string, model: string, json: AnthropicRequest, subagent: boolean, noUltrafast: boolean): WireTier | undefined {
+    const modelTiers = noUltrafast ? [] : this.cfg.ultrafastForce === true ? [ULTRAFAST_TIER] : this.tiersByAccount.get(owner)?.byModel.get(model);
+    return chooseServiceTier({ speedFast: json.speed === "fast", subagent, fast: fastSwitches(this.cfg), ultrafast: ultrafastSwitches(this.cfg), modelTiers });
   }
 
   /** Last measured input per conversation, for the next message_start estimate (start-input.ts). */
@@ -1017,7 +1081,8 @@ export class ChatGptAdapter {
     /** Backend path under the base, e.g. `/codex/responses`. */
     path: string;
     method?: string;
-    body?: string | Buffer;
+    /** The body, or the body for one account: a turn's service tier is that account's (`accountTier`). */
+    body?: string | Buffer | ((credential: ChatGptCredential) => string | Buffer);
     signal: AbortSignal;
     /** The request's own headers for this account; the account's credential is laid over them. */
     headers: (credential: ChatGptCredential) => Record<string, string>;
@@ -1025,7 +1090,7 @@ export class ChatGptAdapter {
      * Says a refusal is the request's own doing (a service tier the backend will not serve), not
      * the account's: it is handed back at once, and the account is neither rested nor passed over.
      */
-    requestFault?: (status: number, text: string) => boolean;
+    requestFault?: (status: number, text: string, credential: ChatGptCredential) => boolean;
   }): Promise<SendResult> {
     const tried = new Set<string>();
     const replayed = new Set<string>();
@@ -1043,6 +1108,7 @@ export class ChatGptAdapter {
       }
 
       const upstreamHeaders = { ...spec.headers(credential), ...credential.headers };
+      const body = typeof spec.body === "function" ? spec.body(credential) : spec.body;
       let upstream: Response;
       try {
         // Retried here on the same account, before any status or byte reaches the client, so a
@@ -1050,7 +1116,7 @@ export class ChatGptAdapter {
         upstream = await fetchWithRetry(`${(this.cfg.url ?? DEFAULT_BASE).replace(/\/$/, "")}${spec.path}`, {
           method: spec.method ?? "POST",
           headers: upstreamHeaders,
-          ...(spec.body !== undefined ? { body: spec.body } : {}),
+          ...(body !== undefined ? { body } : {}),
           signal: spec.signal,
         }, { log: (line) => this.log.info(`chatgpt ${this.name}: ${line}`) });
       } catch (e) {
@@ -1075,7 +1141,7 @@ export class ChatGptAdapter {
       const safeText = redactErrorText(text, [...credentialHeaderValues(Object.entries(upstreamHeaders)), credential.accountId]);
       const status = upstream.status;
       this.log.warn(`chatgpt ${this.name}: account ${credential.ownerId.slice(0, 8)} answered ${status}: ${safeText.slice(0, 400)}`);
-      if (spec.requestFault?.(status, text)) return { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}) };
+      if (spec.requestFault?.(status, text, credential)) return { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}) };
       const credentialRefused = status === 401 || (status === 403 && looksLikeAuth(text));
 
       if (credentialRefused) {
@@ -1276,11 +1342,7 @@ export class ChatGptAdapter {
    * `subagent` is the one bit about the caller the tier needs: Claude Code names the agent in the
    * `x-claude-code-agent-id` header, and only a subagent's request carries it.
    */
-  private responsesOptions(carried: { replayed: number; undecodable: number }, model: string, effort: string | undefined, replay = true, options?: { subagent?: boolean; imageHint?: string; kind?: RequestKind; noUltrafast?: boolean }): TranslateOptions {
-    // The tiers the catalogue advertises for this model; none at all for a conversation the backend
-    // already refused Ultrafast to, which is what keeps the tier off its later turns. `ultrafastForce`
-    // (config.ts) stands in for a catalogue that does not list the tier.
-    const modelTiers = options?.noUltrafast === true ? [] : this.cfg.ultrafastForce === true ? [ULTRAFAST_TIER] : this.tiersByModel?.get(model);
+  private responsesOptions(carried: { replayed: number; undecodable: number }, model: string, effort: string | undefined, replay = true, options?: { subagent?: boolean; imageHint?: string; kind?: RequestKind }): TranslateOptions {
     return {
       model,
       effort: effort ?? this.cfg.defaultEffort ?? "high",
@@ -1291,9 +1353,8 @@ export class ChatGptAdapter {
       // must not carry the old one's sealed state with it (reasoning.ts).
       env: { p: this.name, m: model },
       // The Fast switches are the provider's own, so the tier is the same however the turn arrived.
+      // Ultrafast is not decided here: it depends on the account the turn is sent with (`accountTier`).
       fast: fastSwitches(this.cfg),
-      ultrafast: ultrafastSwitches(this.cfg),
-      ...(modelTiers ? { modelTiers } : {}),
       subagent: options?.subagent === true,
       carried,
       log: (line) => this.log.info(`chatgpt ${this.name}: ${line} (${model})`),
@@ -1318,27 +1379,36 @@ export class ChatGptAdapter {
     const serverTools = serverToolNames(json.tools);
     if (serverTools.size > 0) this.log.warn(`chatgpt ${this.name}: dropped server tools for ${model}: ${[...serverTools].join(", ")} (Anthropic runs these; this provider cannot)`);
 
-    // Ultrafast is asked for only on a model the catalogue advertises it for. The router reads the
-    // catalogue at startup and every two hours (index.ts); this is the net for a read that failed
-    // or has not come back yet. Never awaited: a turn does not wait on the catalogue.
-    const ultrafast = ultrafastSwitches(this.cfg);
-    if ((ultrafast.main || ultrafast.subagent) && (!this.modelsCache || Date.now() - this.modelsCache.at >= MODELS_CACHE_MS) && Date.now() - this.tiersWarmAt >= 60_000) {
-      this.tiersWarmAt = Date.now();
-      void this.fetchModels().catch(() => undefined);
-    }
     // A conversation the backend refused the tier to stops asking: it stays on its account, so the
     // answer would be the same on every turn.
     let noUltrafast = this.ultrafastRefusedByKey.has(conversationId(json));
-    let replay = true;
+    const subagent = options?.subagent === true;
+    const ultrafast = ultrafastSwitches(this.cfg);
 
     const carried = { replayed: 0, undecodable: 0 };
-    let upstreamReq = toResponsesRequest(json, this.responsesOptions(carried, model, effort, replay, { ...options, noUltrafast }));
-    let body = JSON.stringify(upstreamReq);
+    // Everything but the tier, which is the account's: see `sendWith`.
+    let upstreamReq = toResponsesRequest(json, this.responsesOptions(carried, model, effort, true, options));
     const cacheKey = upstreamReq.prompt_cache_key;
-    if ((options?.subagent === true ? ultrafast.subagent : ultrafast.main) && upstreamReq.service_tier !== ULTRAFAST_TIER && !noUltrafast && !this.ultrafastUnadvertised.has(model)) {
-      this.ultrafastUnadvertised.add(model);
-      this.log.info(`chatgpt ${this.name}: ultrafast is on but ${this.tiersByModel ? `${model} does not advertise it` : "the catalogue has not been read yet"}; sent ${upstreamReq.service_tier ? "fast" : "standard"}`);
-    }
+    // What each account was sent this turn. The tier is decided once the account is known, from that
+    // account's own catalogue: a worker pinned to another account than the preferred one, and a turn
+    // that moves to the next account, each go out on their own account's tier.
+    const sentTo = new Map<string, ResponsesRequest>();
+    const sendWith = (credential: ChatGptCredential): string => {
+      const owner = credential.ownerId;
+      if (ultrafast.main || ultrafast.subagent) this.warmTiers(credential);
+      const tier = this.accountTier(owner, model, json, subagent, noUltrafast);
+      const { service_tier: _tier, ...request } = upstreamReq;
+      const sending: ResponsesRequest = tier ? { ...request, service_tier: tier } : request;
+      sentTo.set(owner, sending);
+      const unadvertised = `${owner}\0${model}`;
+      if ((subagent ? ultrafast.subagent : ultrafast.main) && tier !== ULTRAFAST_TIER && !noUltrafast && !this.ultrafastUnadvertised.has(unadvertised)) {
+        this.ultrafastUnadvertised.add(unadvertised);
+        this.log.info(`chatgpt ${this.name}: ultrafast is on but ${this.tiersByAccount.has(owner) ? `account ${owner.slice(0, 8)}'s catalogue does not advertise it for ${model}` : `account ${owner.slice(0, 8)}'s catalogue has not been read yet`}; sent ${tier ? "fast" : "standard"}`);
+      }
+      return JSON.stringify(sending);
+    };
+    /** The request the account that answered (or refused) was sent. */
+    const sentFor = (result: SendResult): ResponsesRequest => (result.kind === "ok" ? sentTo.get(result.credential.ownerId) : result.kind === "refused" ? sentTo.get(result.account) : undefined) ?? upstreamReq;
     const startInput = this.startInputs.start(cacheKey, estimateTokens(json));
     const ac = new AbortController();
     const onClose = (): void => ac.abort();
@@ -1351,10 +1421,10 @@ export class ChatGptAdapter {
       conversation: cacheKey,
       ...(options?.accountPin ? { accountPin: options.accountPin } : {}),
       path: "/codex/responses",
-      body,
+      body: sendWith,
       signal: ac.signal,
       // A refusal of the tier is the request's doing: the account is left alone and the turn is asked again below.
-      requestFault: (status, text) => upstreamReq.service_tier === ULTRAFAST_TIER && refusesServiceTier(status, text),
+      requestFault: (status, text, credential) => sentTo.get(credential.ownerId)?.service_tier === ULTRAFAST_TIER && refusesServiceTier(status, text),
       headers: (credential) => {
         // Turn state is issued per account; another account's would be meaningless to the backend.
         const turnState = this.turnStateByKey.get(`${credential.ownerId}\0${cacheKey}`);
@@ -1374,20 +1444,16 @@ export class ChatGptAdapter {
       },
     });
     let sent = await ask();
-    // A 4xx that names the service tier is the backend refusing Ultrafast: the catalogue was read
-    // with another account, or changed since. The tier is an optimisation and must never be the
-    // reason a turn fails, so the turn is asked once more without it (Fast if that switch is on),
-    // and this conversation stops asking. Checked again after the reasoning retry, since the first
-    // refusal names only one of the two.
+    // A 4xx that names the service tier is the backend refusing Ultrafast: the account's catalogue
+    // changed since it was read, or `ultrafastForce` asked without it. The tier is an optimisation
+    // and must never be the reason a turn fails, so the turn is asked once more without it (Fast if
+    // that switch is on), and this conversation stops asking. Checked again after the reasoning
+    // retry, since the first refusal names only one of the two.
     const withoutUltrafast = async (): Promise<void> => {
-      if (upstreamReq.service_tier !== ULTRAFAST_TIER || sent.kind !== "refused" || !refusesServiceTier(sent.status, sent.text)) return;
+      if (sentFor(sent).service_tier !== ULTRAFAST_TIER || sent.kind !== "refused" || !refusesServiceTier(sent.status, sent.text)) return;
       this.log.warn(`chatgpt ${this.name}: upstream ${sent.status} refused the ultrafast tier for ${model}; asking again without it: ${sent.text.slice(0, 200)}`);
       this.rememberUltrafastRefusal(cacheKey);
       noUltrafast = true;
-      carried.replayed = 0;
-      carried.undecodable = 0;
-      upstreamReq = toResponsesRequest(json, this.responsesOptions(replay ? carried : { replayed: 0, undecodable: 0 }, model, effort, replay, { ...options, noUltrafast }));
-      body = JSON.stringify(upstreamReq);
       sent = await ask();
     };
     await withoutUltrafast();
@@ -1397,9 +1463,7 @@ export class ChatGptAdapter {
     // must never be the reason a user's turn fails (reasoning.ts).
     if (carried.replayed > 0 && sent.kind === "refused" && refusesReplayedReasoning(sent.status, sent.text)) {
       this.log.warn(`chatgpt ${this.name}: upstream ${sent.status} refused ${carried.replayed} replayed reasoning item(s) for ${model}; asking again without them: ${sent.text.slice(0, 200)}`);
-      replay = false;
-      upstreamReq = toResponsesRequest(json, this.responsesOptions({ replayed: 0, undecodable: 0 }, model, effort, false, { ...options, noUltrafast }));
-      body = JSON.stringify(upstreamReq);
+      upstreamReq = toResponsesRequest(json, this.responsesOptions({ replayed: 0, undecodable: 0 }, model, effort, false, options));
       carried.replayed = 0;
       sent = await ask();
       await withoutUltrafast();
@@ -1440,7 +1504,7 @@ export class ChatGptAdapter {
         err = mapHttpError(sent.status, sent.text);
         retryAfterSeconds = sent.retryAfterSeconds;
         note = `upstream ${sent.status}`;
-        if (this.cfg.debugDump) this.dump(sent.status, json, upstreamReq, sent.text);
+        if (this.cfg.debugDump) this.dump(sent.status, json, sentFor(sent), sent.text);
       }
       const exhaustion = sent.kind === "refused"
         ? providerExhaustion(sent.status, sent.text, sent.retryAfterSeconds === undefined ? undefined : sent.retryAfterSeconds * 1000)
@@ -1450,18 +1514,19 @@ export class ChatGptAdapter {
         ...(sent.kind === "no-account" ? { upstreamCalled: false as const, refusal: "no-account" as const } : {}),
         ...(sent.kind === "refused" ? { account: sent.account } : {}),
         ...(sent.kind === "refused" && sent.borrowedLabel ? { borrowedLabel: sent.borrowedLabel } : {}),
-        ...(sent.kind === "refused" && upstreamReq.service_tier !== undefined ? { requestedTier: upstreamReq.service_tier } : {}),
+        ...(sent.kind === "refused" && sentFor(sent).service_tier !== undefined ? { requestedTier: sentFor(sent).service_tier } : {}),
         ...(exhaustion ? { exhaustion } : {}),
       };
     }
     const { upstream, credential } = sent;
+    const answered = sentFor(sent);
     const nextTurnState = upstream.headers.get("x-codex-turn-state");
     if (nextTurnState) {
       this.turnStateByKey.set(`${credential.ownerId}\0${cacheKey}`, nextTurnState);
       if (this.turnStateByKey.size > 500) this.turnStateByKey.delete(this.turnStateByKey.keys().next().value!);
     }
 
-    if (this.cfg.debugDump === "all") this.dump(upstream.status, json, upstreamReq, "");
+    if (this.cfg.debugDump === "all") this.dump(upstream.status, json, answered, "");
     const wantStream = json.stream === true;
     const mapper = new StreamMapper(model, startInput, toolNameRestoreMap(json), this.name);
     const parser = new SseParser();
@@ -1570,7 +1635,7 @@ export class ChatGptAdapter {
       bytes,
       note: failure
         ? `${wantStream ? "mid-stream " : ""}${failure.type}: ${failure.message} (in=${u.input_tokens} cached=${u.cache_read_input_tokens} out=${u.output_tokens} replayed=${carried.replayed} reasoning=${mapper.reasoningCount})`
-        : `in=${u.input_tokens} cached=${u.cache_read_input_tokens} out=${u.output_tokens} stop=${mapper.stopReason} replayed=${carried.replayed} reasoning=${mapper.reasoningCount}${tierNote(upstreamReq.service_tier)}`,
+        : `in=${u.input_tokens} cached=${u.cache_read_input_tokens} out=${u.output_tokens} stop=${mapper.stopReason} replayed=${carried.replayed} reasoning=${mapper.reasoningCount}${tierNote(answered.service_tier)}`,
       usage: {
         input: u.input_tokens,
         cached: u.cache_read_input_tokens,
@@ -1579,7 +1644,7 @@ export class ChatGptAdapter {
       },
       stopReason: mapper.stopReason,
       ...((!wantStream && !failure) || messageSent ? { messageId: mapper.messageId } : {}),
-      ...(upstreamReq.service_tier !== undefined ? { requestedTier: upstreamReq.service_tier } : {}),
+      ...(answered.service_tier !== undefined ? { requestedTier: answered.service_tier } : {}),
       ...(mapper.servedTier !== undefined ? { servedTier: mapper.servedTier } : {}),
     };
   }

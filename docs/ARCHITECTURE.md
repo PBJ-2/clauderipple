@@ -1361,8 +1361,9 @@ does with it:
   `service_tiers[].id` (`codex-rs/protocol/src/openai_models.rs:1141-1157`,
   `core/src/client.rs:1354-1358`). The list bundled with the CLI names `priority` alone
   (`codex-rs/models-manager/models.json`), so `ultrafast` exists only in the live answer for the
-  signed-in account. `parseCodexServiceTiers` (catalog.ts) keeps slug → tier ids from the read
-  the adapter already makes, and a turn asks for Ultrafast only when its model lists it. Measured
+  signed-in account. `parseCodexServiceTiers` (catalog.ts) keeps slug → tier ids for each account
+  from that account's own read, and a turn asks for Ultrafast only when its model lists it in the
+  catalogue of the account the turn is sent with (`accountTier`, below). Measured
   2026-11-24 on a Pro $500 account: the catalogue listed `ultrafast` for gpt-6.2-sol,
   gpt-6.2-astra, gpt-6.1-sol and gpt-6-astra. OpenAI's help pages that day: Pro $500 for those
   four models, Pro $200 for GPT-6.2 Sol in Codex only, not on Plus, Pro $100 or Business
@@ -1371,18 +1372,28 @@ does with it:
   scope and the model lists it; else `priority` when the request says `speed: "fast"` or the Fast
   switch is on for the scope; else none. So Ultrafast on a model or plan without it falls back to
   Fast, then to standard, and both pairs of switches can be on together.
-- **A turn never waits on the catalogue.** With a switch on and no read younger than an hour, a
-  turn starts one in the background (at most once a minute) and goes out on what is known; the log
-  says once per model why Ultrafast was not sent. Saving any setting of the provider rebuilds its
-  adapter (`proxy.ts`), and the new one takes the tiers of the one it replaces (`inheritTiers`,
-  same `url` and `auth` only) while still reading the catalogue itself on its first turn. Without
-  that the first turn after a save went out on Fast (measured 2026-11-24).
-- **A refused tier costs one retry, not an account.** The catalogue is read with whichever account
-  `anyCredential` picks, so with accounts on different plans a turn can land on one without the
-  tier. A 4xx other than 401 and 429 whose body names the service tier or Ultrafast
-  (`refusesServiceTier`) is retried once without the tier, that conversation stops asking (the last
-  500 conversations, per adapter), and the account is not rested (`requestFault` in
-  `sendToAnAccount`). NOT measured: what the backend really answers to an account without the
+- **The tier is the account's (2026-11-30, review of #189).** Accounts on different plans are
+  served different catalogues: a Pro $200 account preferred and a worker pinned to a Pro $500
+  account would otherwise send that worker's GPT-6.2 Astra turns on Fast with Ultrafast on, and
+  nothing refuses that, so no retry would correct it. The request is built once without its tier,
+  and `sendToAnAccount` takes the body as a function of the account it picked: the worker's pin,
+  the conversation's account, or the next one after a refusal each go out with the tier their own
+  catalogue allows (`accountTier`). `requestedTier` and the note's suffix are those of the request
+  the answering account was sent.
+- **A turn never waits on the catalogue.** With a switch on, the router's own read (startup, every
+  two hours, the dashboard; made with whichever account `anyCredential` picks) also reads every
+  other signed-in account's catalogue, in the background. A turn about to go out on an account with
+  no read younger than an hour starts one for that account (at most once a minute per account) and
+  goes out on what is known; the log says once per account and model why Ultrafast was not sent.
+  Saving any setting of the provider rebuilds its adapter (`proxy.ts`), and the new one takes the
+  tiers of the one it replaces (`inheritTiers`, same `url` and `auth` only), marked as read long
+  ago, so each account's catalogue is still read again on that account's next turn. Without that
+  the first turn after a save went out on Fast (measured 2026-11-24).
+- **A refused tier costs one retry, not an account.** A catalogue can change between reads, and
+  `ultrafastForce` asks without its word. A 4xx other than 401 and 429 whose body names the
+  service tier or Ultrafast (`refusesServiceTier`) is retried once without the tier, that
+  conversation stops asking (the last 500 conversations, per adapter), and the account is not
+  rested (`requestFault` in `sendToAnAccount`). NOT measured: what the backend really answers to an account without the
   tier. No turn was refused in 230 on an eligible account, so the statuses and words matched are
   an assumption; a refusal worded otherwise fails the turn like any other 4xx.
 - **`ultrafastForce: true`** (config.json only, no switch in the dashboard) asks for the tier
@@ -1406,7 +1417,7 @@ does with it:
 
 Sources: `packages/router/src/providers/chatgpt/tiers.ts`, `catalog.ts`, `translate.ts`,
 `index.ts`; `config.ts`; `proxy.ts`; tests `chatgpt-tiers.test.ts`, `chatgpt-catalog.test.ts`,
-`chatgpt-translate.test.ts`, `proxy-requestlog.test.ts`.
+`chatgpt-translate.test.ts`, `proxy-requestlog.test.ts`, `chatgpt-ultrafast-account.test.ts`.
 
 **Hourly usage history (`usage-hourly.jsonl`, 2026-10-20).** `requests.jsonl` is
 bounded (2,000 records in memory, 20 MB plus one `.1` backup), so the GUI could only
