@@ -231,8 +231,80 @@ test("listing uses bounded windows, own title, cwd and last model without import
   assert.equal(f.desktop.log(id), log);
   fs.appendFileSync(file, line({ ...user, uuid: "u2", message: { content: "Second prompt" } }));
   const updated = f.desktop.log(id);
-  assert.notEqual(updated.epoch, log.epoch);
+  assert.equal(updated, log, "a transcript that only grew extends its snapshot");
   assert.equal(updated.lastSeq, 3);
+});
+
+test("tailing a snapshot by offset gives the same events as a full import, and only a replaced or shortened transcript rebuilds it", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  const prompt = (n: number) => line({ ...user, uuid: `n${n}`, message: { content: `prompt ${n}` } });
+  const reply = (n: number) => line({ ...assistant, uuid: `a${n}` });
+  fs.writeFileSync(file, prompt(1) + reply(1));
+  const log = f.desktop.log(id);
+  const epoch = log.epoch;
+  assert.equal(log.lastSeq, 2);
+  // An unterminated append is not read until its newline arrives; nothing is read twice.
+  const partial = prompt(2);
+  fs.appendFileSync(file, partial.slice(0, 20));
+  assert.equal(f.desktop.log(id), log);
+  assert.equal(log.lastSeq, 2);
+  fs.appendFileSync(file, partial.slice(20) + reply(2) + prompt(3));
+  assert.equal(f.desktop.log(id), log);
+  assert.equal(log.epoch, epoch);
+  const reference = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "" });
+  t.after(() => reference.close());
+  const kinds = (events: { kind: string; seq: number }[]) => events.map(e => `${e.kind}`);
+  const full = reference.log(id);
+  assert.deepEqual(kinds(log.tail(1 << 20).events), kinds(full.tail(1 << 20).events));
+  assert.deepEqual(log.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""), full.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""));
+  // A truncation, and a replacement with the same name, rebuild under a new epoch.
+  fs.writeFileSync(file, prompt(1));
+  const shorter = f.desktop.log(id);
+  assert.notEqual(shorter.epoch, epoch);
+  assert.equal(shorter.lastSeq, 1);
+  fs.rmSync(file);
+  fs.writeFileSync(file, prompt(1) + prompt(9) + reply(9));
+  const replaced = f.desktop.log(id);
+  assert.notEqual(replaced.epoch, shorter.epoch);
+  assert.equal(replaced.lastSeq, 3);
+});
+
+test("a line many read windows long is delivered whole, once, with the lines around it", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  const big = "q".repeat(3 * 1024 * 1024 + 17);
+  fs.writeFileSync(file, line(user) + line({ ...user, uuid: "u-big", message: { content: big } }) + line({ ...user, uuid: "u-after", message: { content: "after" } }));
+  // The conversion shortens a huge message for display; what matters is that the line was read whole.
+  const texts = f.desktop.log(id).tail(1 << 20).events.map(e => e.kind === "user" ? e.text : "");
+  assert.equal(texts.length, 3);
+  assert.deepEqual([texts[0], texts[2]], ["First prompt", "after"]);
+  assert.ok(texts[1]!.startsWith("qqqq"));
+  // The same line arriving in pieces across tails is read once its newline is there.
+  const piece = line({ ...user, uuid: "u-late", message: { content: big } });
+  const log = f.desktop.log(id);
+  for (let at = 0; at < piece.length; at += 1024 * 1024) { fs.appendFileSync(file, piece.slice(at, at + 1024 * 1024)); f.desktop.log(id); }
+  assert.equal(f.desktop.log(id), log);
+  const events = log.tail(1 << 20).events;
+  assert.equal(events.length, 4, "the piecewise line arrived as one message");
+  const last = events.at(-1);
+  assert.ok(last?.kind === "user" && last.text.startsWith("qqqq"));
+});
+
+test("a transcript rewritten in place before the cursor rebuilds the snapshot", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  // The marker is the last key, so the edit lands in the bytes just before the cursor.
+  const prompt = (text: string, mark: string) => line({ ...user, uuid: `n-${text}`, message: { content: text }, mark });
+  fs.writeFileSync(file, prompt("first", "AAAA") + prompt("second", "AAAA"));
+  const log = f.desktop.log(id);
+  const rewritten = prompt("first", "AAAA") + prompt("second", "BBBB") + prompt("third", "AAAA");
+  const fd = fs.openSync(file, "r+");
+  fs.writeSync(fd, rewritten);
+  fs.closeSync(fd);
+  const updated = f.desktop.log(id);
+  assert.notEqual(updated.epoch, log.epoch);
+  assert.deepEqual(updated.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""), ["first", "second", "third"]);
 });
 
 test("desktop summary takes the newest user prompt's permissionMode, ignoring unknown values", t => {
@@ -603,7 +675,7 @@ for (const content of ["[Request interrupted by user]", [{ type: "text", text: "
     assert.equal(f.desktop.backgroundTasks(id), 0);
     assert.equal(f.desktop.backgroundTaskHistory(id).find(task => task.id === worker)?.state, "stopped");
     const after = f.desktop.log(id);
-    assert.notEqual(after, before, "worker-only changes invalidate the parent snapshot");
+    assert.equal(after, before, "worker-only changes update the parent snapshot in place");
     assert.equal(subagentEvents(after).at(-1)?.status, "stopped");
     const replay = new BackgroundActivity();
     for (const event of after.tail(1 << 20).events) replay.accept(event, text => typeof text === "string" ? text : after.blob(text.blob) ?? "");

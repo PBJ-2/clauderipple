@@ -308,9 +308,14 @@ export class HostServer {
   onEvent(session: string, event?: SessionEvent): void {
     const snapshot = this.opts.sessions.summaryOf(session)?.origin === "desktop";
     const urgent = !event || URGENT_EVENTS.has(event.kind);
+    // A snapshot log keeps its epoch while the transcript only grows, so a phone already on that
+    // epoch is sent just the new events; only a rebuilt snapshot (new epoch) restarts from its tail.
+    let epoch: string | undefined;
+    if (snapshot) { try { epoch = this.opts.sessions.log(session).epoch; } catch { /* attach below says why */ } }
     for (const c of this.clients) {
       if (!c.authed || !c.attached.has(session)) continue;
-      if (snapshot) this.attach(c, session, undefined, undefined);
+      if (snapshot && c.attached.get(session)?.epoch !== epoch) this.attach(c, session, undefined, undefined);
+      else if (snapshot) { this.markSeen(c, session); if (urgent) this.pumpNow(c, session); else this.pumpLater(c, session); }
       else if (urgent) this.pumpNow(c, session);
       else this.pumpLater(c, session);
     }

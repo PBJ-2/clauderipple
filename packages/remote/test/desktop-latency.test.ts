@@ -153,7 +153,7 @@ test("attached read-only desktop snapshots notify without polling and detach clo
   fs.appendFileSync(f.file, answer("tail-only"));
   changed();
   await until(() => events.some(e => e.kind === "assistant" && e.msg === "tail-only"));
-  assert.notEqual(f.sessions.log(bridgeId).epoch, before);
+  assert.equal(f.sessions.log(bridgeId).epoch, before, "an appended line extends the snapshot, it does not replace it");
   f.sessions.watchAttached(new Set());
   assert.equal(closed, 1);
 });

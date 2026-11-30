@@ -204,6 +204,35 @@ test("a patch past the per-file limit is cut and says so", async t => {
   assert.ok(Buffer.byteLength(JSON.stringify(view)) < FRAME_CAP, "the whole view must still fit one frame");
 });
 
+test("a patch far past git's own output is read only up to the cap, and the files that no longer fit the budget keep their counts", async t => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 16; i++) files[`big${String(i).padStart(2, "0")}.txt`] = "small\n";
+  const dir = repo(t, files);
+  const changed: Record<string, string> = {};
+  // Sixteen 150 KiB patches would be 2.4 MB if all were kept; the answer holds well under that, in order.
+  for (const name of Object.keys(files)) changed[name] = `${"y".repeat(150 * 1024)}\n`;
+  write(dir, changed);
+  const view = await diffView(dir);
+  assert.equal(view.files.length, 16);
+  assert.equal(view.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(view)) < FRAME_CAP);
+  assert.notEqual(view.files[0]!.patch, "", "the first files keep their patches");
+  const empty = view.files.filter(file => file.patch === "");
+  assert.ok(empty.length > 0, "some patches no longer fit the answer");
+  for (const file of empty) {
+    assert.equal(file.cut, true);
+    assert.deepEqual([file.added, file.removed], [1, 1], "the counts stay");
+  }
+  // One patch of tens of megabytes is cut at its file's cap while it is read.
+  write(dir, { "huge.txt": `${"z".repeat(20 * 1024 * 1024)}\n` });
+  gitIn(dir, "add", "huge.txt");
+  gitIn(dir, "commit", "-qm", "huge");
+  write(dir, { "huge.txt": `${"w".repeat(20 * 1024 * 1024)}\n` });
+  const huge = byPath(await diffView(dir), "huge.txt");
+  assert.equal(huge.cut, true);
+  assert.ok(Buffer.byteLength(huge.patch) <= 200 * 1024);
+});
+
 test("more files than the listing allows are dropped, and the counts are still complete", async t => {
   const dir = repo(t, { "base.txt": "base\n" });
   const names: Record<string, string> = {};

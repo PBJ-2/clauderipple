@@ -1710,7 +1710,7 @@ test("session lists wait for a backed-up connection to drain and only the newest
   assert.equal(f.peer.frames.filter(frame => frame.t === "sessions").length, 1);
 });
 
-test("desktop snapshot updates wait for drain and send only the newest tail", async t => {
+test("desktop snapshot updates wait for drain and send what the phone has not seen, in one frame", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-tail-pressure-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const project = path.join(root, "project");
@@ -1735,8 +1735,9 @@ test("desktop snapshot updates wait for drain and send only the newest tail", as
   peer.bufferedAmount = 0;
   await waitFor(() => peer.frames.some(frame => frame.t === "events"));
   const tail = await peer.take("events");
-  assert.ok(tail.tail);
-  assert.ok(tail.events.some(event => event.kind === "user" && event.text === "update-10"));
+  // The snapshot only grew, so its epoch held: the phone gets the missed events after its cursor, not a new tail.
+  assert.equal(tail.tail, undefined);
+  assert.deepEqual(tail.events.map(event => event.kind === "user" ? event.text : event.kind), Array.from({ length: 10 }, (_, i) => `update-${i + 1}`));
   assert.equal(peer.frames.filter(frame => frame.t === "events").length, 0);
 });
 
