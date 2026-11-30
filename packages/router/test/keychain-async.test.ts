@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeAccountAuthPool } from "../src/providers/anthropic-account-pool.ts";
+import { saveClaudeOAuthAccount } from "../src/providers/anthropic-accounts.ts";
 import { ClaudeCodeCredentialStore, type ClaudeCodeCredentialReaders } from "../src/providers/anthropic.ts";
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -139,4 +140,60 @@ test("a turn answered by an expired Keychain snapshot waits for the refreshed lo
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Stored accounts do not make the Keychain's token any fresher: the turn waits for the due reread all
+// the same, and is not answered with the replaced token (round-2 review).
+test("a turn waits for the due Keychain reread even when stored accounts could answer it", async () => {
+  let now = 1_000_000;
+  let token = login("tok-old", now + 10_000_000);
+  let reads = 0;
+  const readers: ClaudeCodeCredentialReaders = {
+    keychain: () => null,
+    credentialsFile: () => null,
+    keychainAsync: async () => { reads++; await delay(20); return token; },
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-keychain-stored-"));
+  try {
+    saveClaudeOAuthAccount(dir, { accessToken: "stored-access", refreshToken: "stored-refresh", expiresAt: now + 10_000_000, accountId: "stored-id" });
+    const pool = new ClaudeAccountAuthPool({ home: dir, now: () => now, env: {}, credentialReaders: readers, log: { info: () => {}, warn: () => {} } });
+    const first = await pool.credentials();
+    assert.ok(first.some((credential) => credential.headers.authorization === "Bearer tok-old"), "the first read is waited for");
+    const before = reads;
+    await pool.credentials();
+    assert.equal(reads, before, "within the cache period an ordinary turn does not read or wait");
+    now += 61_000;
+    token = login("tok-new", now + 10_000_000);
+    const second = await pool.credentials();
+    assert.ok(second.some((credential) => credential.headers.authorization === "Bearer tok-new"), "the due reread is waited for");
+    assert.ok(!second.some((credential) => credential.headers.authorization === "Bearer tok-old"), "the replaced token is not sent");
+    assert.equal(reads, before + 1, "one shared read for the period");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Claude Code renews the Keychain item before the token lapses. A cached token that expires inside the
+// 60 s cache period must trigger the reread, not answer "no credential" until the period ends.
+test("a reread that still finds an expired token is not repeated within the cache period", async () => {
+  const r = rig({ keychain: async () => { await delay(5); return login("tok-short", 1_000_000 + 20_000); } });
+  await r.store.ready();
+  assert.equal((r.store.get() as { accessToken: string }).accessToken, "tok-short");
+  r.advance(25_000); // past the token's expiry, inside the 60 s period
+  await r.store.ready();
+  assert.equal(r.calls.keychain, 2, "the expiry made a reread due");
+  assert.ok(r.store.get() instanceof Error, "Claude Code has not renewed it: expired");
+  await r.store.ready();
+  r.store.get();
+  assert.equal(r.calls.keychain, 2, "not read again for every call until the period ends");
+});
+
+test("a token that expires inside the cache period makes ready() wait for the renewed one", async () => {
+  let token = login("tok-short", 1_000_000 + 20_000);
+  const r = rig({ keychain: async () => { await delay(5); return token; } });
+  await r.store.ready();
+  token = login("tok-renewed", 1_000_000 + 7_200_000);
+  r.advance(25_000);
+  await r.store.ready();
+  assert.equal((r.store.get() as { accessToken: string }).accessToken, "tok-renewed");
 });

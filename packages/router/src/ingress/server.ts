@@ -524,6 +524,10 @@ export class OpenAiIngress {
         return { status: 401, bytes: sendJson(res, 401, openAiError((error as Error).message, "authentication_error")), note: "Anthropic API key unavailable" };
       }
     } else authentication = provider.headers ?? {};
+    // The credential read above can take a while (the Keychain). A client that left meanwhile has already
+    // had its close handled, and the close listener below would be installed after it fired: nothing
+    // would stop this turn, so it does not start an upstream call.
+    if (res.destroyed || res.socket?.destroyed) return { status: 499, bytes: 0, note: "client closed", ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}) };
     const headers: Record<string, string> = { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", "content-length": String(body.length), ...authentication };
     const lib = protocol === "https:" ? https : http;
     const response = await new Promise<http.IncomingMessage>((resolveP, reject) => {

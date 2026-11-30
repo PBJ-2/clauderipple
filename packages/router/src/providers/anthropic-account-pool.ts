@@ -157,11 +157,11 @@ export class ClaudeAccountAuthPool {
   async credentials(): Promise<Credential[]> {
     // The login Claude Code keeps in the Keychain is read off the loop. A turn whose only way to answer
     // is that login waits here for its first read, or for the reread a stale snapshot is due, rather
-    // than finding "no login" or sending a token Claude Code has since replaced. A turn that an
-    // observed login or a stored account can answer does not wait for it at all.
-    if (this.current.usesStoredLogin() && !this.peekCredentials().some((credential) => credential.ownerId !== "current")) {
-      await this.current.ready();
-    }
+    // than finding "no login" or sending a token Claude Code has since replaced. This holds with stored
+    // accounts too (their presence does not make the Keychain's token any fresher). The wait is one
+    // shared read, due at most once per cache period, so ordinary turns do not wait; a turn an observed
+    // login answers does not wait for it at all.
+    if (this.current.usesStoredLogin()) await this.current.ready();
     const ready = this.peekCredentials();
     const refreshing = this.refreshIfNeeded();
     // A due-but-unexpired access token remains usable while its refresh runs. Do not turn the

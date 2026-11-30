@@ -145,7 +145,7 @@ export class ClaudeCodeCredentialStore {
   get(): ClaudeCodeCredentials | Error {
     const now = this.now();
     // A missing login is a cached result too: OS credential reads spawn a process.
-    if (this.checkedAt === undefined || now < this.checkedAt || now - this.checkedAt >= CACHE_MS) {
+    if (this.due(now)) {
       if (this.readAsync) {
         void this.load();
       } else {
@@ -167,9 +167,20 @@ export class ClaudeCodeCredentialStore {
    */
   ready(): Promise<void> {
     if (!this.readAsync) return Promise.resolve();
-    const now = this.now();
-    const due = this.checkedAt === undefined || now < this.checkedAt || now - this.checkedAt >= CACHE_MS;
-    return due ? this.load() : Promise.resolve();
+    return this.due(this.now()) ? this.load() : Promise.resolve();
+  }
+
+  /**
+   * A read is due when none was made yet, when the last one is a cache period old, or when the token it
+   * returned has expired since it was read (Claude Code refreshes the Keychain item before that, so the
+   * reread finds the new token instead of answering "no credential" for up to a minute). A reread that
+   * still finds an expired token was made after the expiry, so it is not repeated before the next period.
+   * Only the real OS sources (read off the loop, awaited by `ready()`) do this; injected readers keep
+   * the plain TTL, where "expiry does not bypass the source TTL" is the contract their tests hold.
+   */
+  private due(now: number): boolean {
+    if (this.checkedAt === undefined || now < this.checkedAt || now - this.checkedAt >= CACHE_MS) return true;
+    return this.readAsync !== undefined && this.cached !== null && now >= this.cached.expiresAt && this.checkedAt < this.cached.expiresAt;
   }
 
   private load(): Promise<void> {

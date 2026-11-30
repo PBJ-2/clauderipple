@@ -594,6 +594,46 @@ test("native ingress uses one added Claude account without enabling failover", a
   }
 });
 
+// The Keychain read a turn waits for can take seconds. A client that leaves in it has already had its
+// close handled; the upstream request's own close listener would be installed after that, so without a
+// check the POST still went out after the turn was recorded as cancelled (499).
+test("an ingress turn whose client leaves during the Keychain read is not sent upstream", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-left-"));
+  const nativeSeen: http.IncomingHttpHeaders[] = [];
+  const native = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      nativeSeen.push(req.headers);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_native", type: "message", role: "assistant", content: [], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const nativePort = await listen(native);
+  const login = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-token", expiresAt: Date.now() + 3_600_000 } });
+  const readers = { keychain: () => null, credentialsFile: () => null, keychainAsync: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return login; } };
+  const nativeConfig: Config = {
+    ...config,
+    providers: { claude: { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-sonnet-5" }] } },
+    routes: { "claude-sonnet-5": { provider: "claude", model: "claude-sonnet-5" } },
+  };
+  const nativeIngress = new OpenAiIngress({ config: () => nativeConfig, log, requests, home, claudeCodeCredentialReaders: readers, nativeUpstream: `http://127.0.0.1:${nativePort}` });
+  const nativeIngressPort = await nativeIngress.listen();
+  try {
+    const data = JSON.stringify(input);
+    const req = http.request({ host: "127.0.0.1", port: nativeIngressPort, path: "/v1/responses", method: "POST", headers: { authorization: "Bearer local", "content-type": "application/json", "content-length": Buffer.byteLength(data) } });
+    req.on("error", () => {});
+    req.end(data);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    req.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(nativeSeen.length, 0, "nothing reached the upstream for a turn nobody waits for");
+    assert.equal(requests.list(1)[0]!.status, 499);
+  } finally {
+    await nativeIngress.drain(1);
+    await new Promise<void>((resolve) => native.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("cleanup", async () => {
   await ingress.drain(1);
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
