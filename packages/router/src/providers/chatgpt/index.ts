@@ -24,6 +24,7 @@ import path from "node:path";
 import { homeDir, fastSwitches } from "../../config.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { RequestKind } from "../../routing.ts";
+import { drained, mayPing } from "../stream-writer.ts";
 
 export const DEFAULT_BASE = "https://chatgpt.com/backend-api";
 const PING_MS = 15_000;
@@ -1193,6 +1194,9 @@ export class ChatGptAdapter {
       if (upstream.body) {
         const reader = upstream.body.getReader();
         for (;;) {
+          // The Codex relay answers a slow client the way the native one does: no more upstream
+          // is read until what was written has been taken.
+          await drained(res);
           const { done, value } = await reader.read();
           if (done) break;
           bytes += value.length;
@@ -1415,7 +1419,7 @@ export class ChatGptAdapter {
         }
       }, streamHold.ms);
       ping = setInterval(() => {
-        if (res.headersSent && !res.writableEnded) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
+        if (res.headersSent && mayPing(res)) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
       }, PING_MS);
     }
 
@@ -1423,6 +1427,8 @@ export class ChatGptAdapter {
     const decoder = new TextDecoder();
     try {
       for (;;) {
+        // A client that is not reading holds the upstream where it is (the native relay's contract).
+        await drained(res);
         const { done, value } = await reader.read();
         if (done) break;
         for (const ev of parser.feed(decoder.decode(value, { stream: true }))) {
