@@ -2582,6 +2582,35 @@ test("pressing send on a queued message offers it to the app's mod first", async
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
 
+test("send-now of a message the Stop hold keeps back is claimed by the mod and delivered", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "other", "another message");
+  f.sessions.enqueue(f.id, "held-now", "held words");
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-now");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held-now"));
+  assert.equal(f.sessions.modInbox.claim("held-now"), true, "the hold does not make the mod refuse the one message the person sent now");
+  assert.equal(await sending, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true, "the hold stays for the rest");
+});
+
+test("send-now whose offer is taken back by a Stop is refused, not reported as sent", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "stopped-now", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "stopped-now");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["stopped-now"], "the message is still queued, and the answer said so");
+});
+
 for (const answer of ["claimed", "expired", "deadline"] as const) test(`send-now holds a later pick until the app offer is ${answer}, not until its two-minute result`, async t => {
   const app = claudeAppData(t, "dddddddd-dddd-dddd-dddd-dddddddddddd");
   const f = await modFixture(t, answer === "expired" ? 6000 : 120_000, 120_000, false, app.root);

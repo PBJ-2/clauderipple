@@ -690,7 +690,8 @@ export class Sessions {
       // Abort offers name no queued message; a clear offer claims the queued /clear like any message.
       if (offer.kind === "abort") return true;
       const id = this.modOwners.get(offer.itemId);
-      if (!id || this.shuttingDown || this.sendQueue.held(id)) return false;
+      // A queue held by Stop keeps the mod from claiming its items, except the one the person sent now.
+      if (!id || this.shuttingDown || this.sendQueue.held(id) && !this.sendingNow.has(offer.itemId)) return false;
       const claimed = this.sendQueue.claimMod(id, offer.itemId);
       if (claimed) {
         // A /clear and a slash command leave no user line to match (the transcript's command line is not a message).
@@ -1907,6 +1908,7 @@ export class Sessions {
     const holdsAtStart = this.sendQueue.holdCount(id);
     const releasesFailure = heldAtStart && this.sendQueue.heldBy(id) === "failure" && item.error !== undefined;
     this.sendQueue.clearError(id, itemId);
+    this.sendingNow.add(itemId);
     const sent = await this.inSessionLane(id, async token => {
       if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "")) { this.opts.onSessions(); return id; }
       // Only a completed dispatch, not an edit/removal, can satisfy this send while it waits.
@@ -1960,11 +1962,14 @@ export class Sessions {
         const offer = this.offerMod(id, desktopId, item);
         const state = offer ? await offer : null;
         // Acceptance hands ownership to the app; its eventual result uses the receipt path.
-        if (state && state !== "expired") return id;
+        if (state === "claimed") return id;
+        // Withdrawn is not delivered (the mod refused the claim, or a Stop took the offer back): the message is
+        // still queued, so Send Now says it was not sent rather than answering success.
+        if (state === "withdrawn") { mayGo(); throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE); }
         mayGo();
       }
       return this.dispatchQueued(id, item, false, token);
-    });
+    }).finally(() => { this.sendingNow.delete(itemId); });
     // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
     if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
       this.sendQueue.resume(id);
@@ -2064,6 +2069,8 @@ export class Sessions {
   }
 
   private draining = new Set<string>();
+  /** Items a Send Now is delivering: the person chose them, so the queue's hold does not keep the mod from claiming them. */
+  private sendingNow = new Set<string>();
   /** Queued because the CLI was still exiting: a Stop's hold on the queue does not keep them back. */
   private exitItems = new Set<string>();
   private holds(id: string, head: QueueItem | undefined): boolean {
