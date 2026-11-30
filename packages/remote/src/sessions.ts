@@ -165,9 +165,6 @@ export interface SessionsOptions {
   environmentPollMs?: number;
   environmentModeMs?: number;
   modOfferMs?: number;
-  /** How long Stop waits for the CLI's interrupt answer before ending the CLI (default 30 s), and then for its exit (default 5 s). */
-  stopDeadlineMs?: number;
-  stopExitMs?: number;
   modResultMs?: number;
   /** How long a claimed slash command may run before the host stops waiting for its result (default 15 minutes). */
   modCommandResultMs?: number;
@@ -367,19 +364,8 @@ function alwaysSummary(updates: readonly AlwaysUpdate[]): string {
 type LaneToken = { check(): void };
 /** How long one lane item may hold the items behind it, counted from when it starts. */
 const LANE_ITEM_MS = 15_000;
-/** After this long without the CLI's answer to an interrupt, Stop writes a "still waiting" log line. */
+/** After this long without the CLI's answer to an interrupt, Stop writes a "still waiting" log line (it never gives up). */
 const STOP_SLOW_MS = 10_000;
-/**
- * After this long Stop stops waiting for an answer and ends the CLI process itself, then waits for the
- * launcher to report that it exited (STOP_EXIT_MS). A query is not simply dropped (§5: the next send
- * would start a second writer on the same transcript): the CLI is ended and its exit confirmed where
- * the launcher reports one, and an exit that is not seen makes Stop answer that it could not stop the
- * session instead of claiming a stop.
- */
-const STOP_DEADLINE_MS = 30_000;
-const STOP_EXIT_MS = 5_000;
-const STOP_UNCONFIRMED = "세션을 중지하지 못했습니다. 잠시 후 다시 시도해 주세요.";
-class StopUnconfirmedError extends Error {}
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function sendFingerprint(text: string, attachments: Attachment[]): string {
   return digest({ text, attachments: attachments.map(a => [a.name, a.mediaType, a.blob.length]) });
@@ -3548,15 +3534,11 @@ export class Sessions {
     const handoff = this.handingOff.get(id);
     if (handoff) handoff.messages = [];
     await live.ready;
-    let unconfirmed = false;
     try { if (this.live.get(id) === live) await this.interruptQuery(id, live); }
-    catch (error) { unconfirmed = error instanceof StopUnconfirmedError; throw error; }
     finally {
       // A result may have retired this query and another send may already have started one.
       // A late interrupt completion owns only its original query, never the replacement.
-      // A CLI whose exit was not seen is not reported as stopped: no idle state is claimed for it, and a
-      // session that follows a handoff keeps it registered (`closing`) until its exit does arrive.
-      if (this.live.get(id) === live && !unconfirmed) {
+      if (this.live.get(id) === live) {
         this.stop(id, live);
         this.setState(r, "idle");
       }
@@ -3577,41 +3559,13 @@ export class Sessions {
     log(`${label} stop: asking the CLI to interrupt`);
     const slow = setTimeout(() => log(`${label} stop: the CLI has not answered the interrupt after ${STOP_SLOW_MS} ms; still waiting for it`), STOP_SLOW_MS);
     slow.unref?.();
-    const deadline = Symbol("deadline");
-    let gave: ReturnType<typeof setTimeout> | undefined;
     try {
-      const answer = live.query.interrupt();
-      void answer.catch(() => {}); // a late refusal after the deadline is not an unhandled rejection
-      const first = await Promise.race([answer, new Promise<symbol>(resolve => { gave = setTimeout(() => resolve(deadline), this.opts.stopDeadlineMs ?? STOP_DEADLINE_MS); gave.unref?.(); })]);
-      if (first === deadline) {
-        log(`${label} stop: the CLI gave no answer to the interrupt in ${this.opts.stopDeadlineMs ?? STOP_DEADLINE_MS} ms; ending it`);
-        await this.endCli(live, label);
-        return;
-      }
+      await live.query.interrupt();
       log(`${label} stop: interrupted after ${this.now() - startedAt} ms`);
     } catch (error) {
-      if (error instanceof StopUnconfirmedError) throw error;
       log(`${label} stop: the CLI refused the interrupt (${error instanceof Error ? error.message : String(error)}); closing it`);
       throw error;
-    } finally { clearTimeout(slow); clearTimeout(gave); }
-  }
-
-  /** Ends the CLI process and waits for it to be gone; throws StopUnconfirmedError when it is not seen to go. */
-  private async endCli(live: Live, label: string): Promise<void> {
-    const log = this.opts.log ?? console.error;
-    try { live.query.close(); } catch (error) { log(`${label} stop: closing the CLI failed (${error instanceof Error ? error.message : String(error)})`); }
-    const exited = live.query.processExited;
-    // A launcher that reports no exit has nothing to confirm with: the close is all there is.
-    if (!exited) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const wait = this.opts.stopExitMs ?? STOP_EXIT_MS;
-    const gone = await Promise.race([exited.then(() => true, () => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), wait); timer.unref?.(); })]);
-    clearTimeout(timer);
-    if (!gone) {
-      log(`${label} stop: the CLI is still running ${wait} ms after it was ended; the session is left as it is`);
-      throw new StopUnconfirmedError(STOP_UNCONFIRMED);
-    }
-    log(`${label} stop: the CLI was ended`);
+    } finally { clearTimeout(slow); }
   }
 
   private sessionLanes = new Map<string, Promise<void>>();
