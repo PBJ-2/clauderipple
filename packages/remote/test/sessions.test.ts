@@ -1785,6 +1785,28 @@ test("an idle session takes a queued message at once; Stop holds the queue until
   f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
 });
 
+test("Send Now sends only the chosen message; the Stop hold stays on the rest", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.enqueue(id, "now-a", "first");
+  f.sessions.enqueue(id, "now-b", "second");
+  await f.sessions.interrupt(id);
+  f.sessions.holdQueue(id);
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const before = f.fake.users.length;
+  await f.sessions.sendQueued(id, "now-b");
+  await waitFor(() => f.fake.users.length === before + 1);
+  assert.equal(f.fake.users[before]!.message.content, "second");
+  const summary = f.sessions.summaryOf(id);
+  assert.equal(summary?.queueHeld, true, "the hold stays");
+  assert.deepEqual(summary?.queue?.map(item => item.id), ["now-a"]);
+  await delay(30);
+  assert.equal(f.fake.users.length, before + 1, "the held message did not follow on its own");
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
+});
+
 test("taking a queued message back restores upload-shaped attachments and retains bytes until the edited send", async t => {
   const f = fixture(t, { permission: true });
   const id = await f.create();
@@ -1949,6 +1971,49 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   else assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
 });
 
+test("a withheld first message is held to its mode on every retry, and a refused Send Now leaves the rest of the queue held", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let sends = 0, applied = false;
+  const modes: string[] = [];
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    modes.push(`${request.mode}:${applied}`);
+    if (!applied) throw new Error("refused");
+  };
+  const f = fixture(t, {}, { environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 50, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const id = await f.sessions.create({ clientMsgId: "create-1", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", permissionMode: "plan" });
+  assert.equal(sends, 0);
+  await f.sessions.enqueue(id, "second", "later");
+  assert.equal(f.sessions.summaryOf(id)?.queueHeld, true, "the failure holds the queue");
+  // Send Now while the app still refuses the mode: nothing is sent, the first message stays withheld, the hold stays.
+  await assert.rejects(f.sessions.sendQueued(id, "create-1"));
+  assert.equal(sends, 0, "a retry cannot send the first prompt without its mode");
+  assert.ok(modes.at(-1)?.startsWith("plan:"), "the retry asked for Plan again");
+  const held = f.sessions.summaryOf(id);
+  assert.equal(held?.queueHeld, true, "a refused Send Now leaves the queue held");
+  assert.deepEqual(held?.queue?.map(item => item.id), ["create-1", "second"]);
+  assert.match(held?.queue?.[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(sends, 0, "the second message did not go on its own");
+  // Once the app confirms the mode, Send Now sends the first message.
+  applied = true;
+  await f.sessions.sendQueued(id, "create-1");
+  assert.ok(sends >= 1);
+  assert.ok(!(f.sessions.summaryOf(id)?.queue ?? []).some(item => item.id === "create-1"));
+});
+
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
@@ -2066,8 +2131,8 @@ for (const order of ["report-first", "transcript-first"] as const) test(`an app-
   assert.deepEqual(f.sessions.modInbox.pending(f.id), []);
   fs.appendFileSync(f.file, transcriptLine({ type: "assistant", uuid: "more", message: { model: "test", content: [{ type: "text", text: "More response" }] } }));
   await f.sessions.pollDesktop();
-  assert.notEqual(f.sessions.log(f.id).epoch, epoch);
-  assert.deepEqual(phoneIds(), ["native-send"], "a rebuild keeps the phone's id on the same line");
+  assert.equal(f.sessions.log(f.id).epoch, epoch, "transcript growth extends the snapshot in place");
+  assert.deepEqual(phoneIds(), ["native-send"], "growth keeps the phone's id on the same line");
   assert.equal(f.sessions.summaryOf(f.id)?.origin, "desktop", "delivery never creates a host-owned record");
   assert.equal(fs.existsSync(path.join(f.dir, "sessions.json")), false);
   assert.equal(f.boundary.queries.length, 0);
@@ -3563,7 +3628,9 @@ test("a held approval's card and its decision survive a rebuild of the app sessi
   fs.appendFileSync(f.file, transcriptLine({ type: "user", uuid: "rebuild-u", cwd: f.cwd, message: { content: "next prompt" } }));
   const events = f.sessions.log(APP_ID).readAfter(0).events;
   assert.ok(events.some(event => event.kind === "permission_decided" && event.id === card.id && event.decision === "allow"), "the rebuilt snapshot shows the decision");
-  assert.equal(events.some(event => event.kind === "permission" && event.id === card.id), false, "a decided card is not shown as open");
+  // The snapshot grew in place, so the open card stays in the log with its decision after it; the timeline shows it decided.
+  assert.equal(reduce(events).items.some(item => item.type === "permission" && item.id === card.id && item.decision === null), false, "a decided card is not shown as open");
+  assert.equal(reduce(events).items.filter(item => item.type === "permission" && item.id === card.id).length, 1, "the card is shown once");
   assert.deepEqual(await f.sessions.modApprovalPoll("rebuild-card", 20), { state: "answered", answer: { behavior: "allow" } });
 });
 

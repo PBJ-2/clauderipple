@@ -16,7 +16,10 @@ export interface QueueAttachment { name: string; mediaType: string; file: string
 /** Why a message waits before it can go, as a machine code (the phone words it). Never a failure. */
 export type QueueWait = "desktop_busy" | "desktop_waiting";
 const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting"];
-export interface QueueItem { id: string; text: string; attachments: QueueAttachment[]; at: number; /** A real failure: the queue holds at this item until the person acts. */ error?: string; /** A pre-send obstacle that clears by itself; the message stays queued. */ wait?: QueueWait; claimedBy?: "mod" }
+/** The stricter permission modes a withheld first prompt may only run under; the app starts a new session in a looser one. */
+export type RequiredMode = "plan" | "default";
+const REQUIRED_MODES: readonly string[] = ["plan", "default"];
+export interface QueueItem { id: string; text: string; attachments: QueueAttachment[]; at: number; /** A real failure: the queue holds at this item until the person acts. */ error?: string; /** A pre-send obstacle that clears by itself; the message stays queued. */ wait?: QueueWait; claimedBy?: "mod"; /** Kept with the draft, so a retry after a restart is held to it too: the message goes only once the session is in this mode. */ requiresMode?: RequiredMode }
 interface Entry {
   items: QueueItem[];
   /** Attachments taken back to the composer; retained outside the timeline's rebase lifecycle. */
@@ -46,7 +49,11 @@ export class SendQueue {
     for (const [session, entry] of Object.entries(saved)) {
       if (!entry || !Array.isArray(entry.items)) continue;
       const items = entry.items.filter(item => item && typeof item.id === "string" && typeof item.text === "string" && Array.isArray(item.attachments))
-        .map(item => { if (item.wait !== undefined && !WAITS.includes(item.wait)) delete item.wait; return item; });
+        .map(item => {
+          if (item.wait !== undefined && !WAITS.includes(item.wait)) delete item.wait;
+          if (item.requiresMode !== undefined && !REQUIRED_MODES.includes(item.requiresMode)) delete item.requiresMode;
+          return item;
+        });
       if (items.length || entry.awaiting || entry.editing?.length) queue.entries.set(session, { items, held: entry.held === true, ...(entry.heldBy ? { heldBy: entry.heldBy } : {}), ...(typeof entry.desktopId === "string" ? { desktopId: entry.desktopId } : {}), ...(entry.awaiting ? { awaiting: entry.awaiting } : {}), ...(entry.editing?.length ? { editing: entry.editing } : {}) });
     }
     return queue;
@@ -55,6 +62,8 @@ export class SendQueue {
   sessions(): string[] { return [...this.entries.keys()].filter(session => this.entries.get(session)!.items.length); }
   items(session: string): readonly QueueItem[] { return this.entries.get(session)?.items ?? []; }
   held(session: string): boolean { return this.entries.get(session)?.held === true; }
+  /** What held the queue: the person's Stop, or a failure of an item. */
+  heldBy(session: string): "user" | "failure" | undefined { return this.entries.get(session)?.held ? this.entries.get(session)?.heldBy : undefined; }
   awaiting(session: string): { seq: number; at: number } | undefined { return this.entries.get(session)?.awaiting; }
 
   /** What the phone shows: text, attachment count, and why the head stopped, if it did. */
@@ -69,7 +78,7 @@ export class SendQueue {
    * goes to the head instead, so it is the next to run, but never ahead of an item the mod has claimed:
    * that one is already being run. The size limit applies the same way.
    */
-  add(session: string, item: { id: string; text: string; attachments: { name: string; mediaType: string; data: string }[] }, at: number, desktopId?: string, front = false): boolean {
+  add(session: string, item: { id: string; text: string; attachments: { name: string; mediaType: string; data: string }[]; requiresMode?: RequiredMode }, at: number, desktopId?: string, front = false): boolean {
     const entry = this.entry(session);
     if (entry.items.some(queued => queued.id === item.id)) return false;
     if (entry.items.length >= QUEUE_CAP) throw new Error(`The queue holds at most ${QUEUE_CAP} messages.`);
@@ -79,7 +88,7 @@ export class SendQueue {
       writeFileAtomic(path.join(this.blobs, file), a.data);
       return { name: a.name, mediaType: a.mediaType, file };
     });
-    const row: QueueItem = { id: item.id, text: item.text, attachments, at };
+    const row: QueueItem = { id: item.id, text: item.text, attachments, at, ...(item.requiresMode ? { requiresMode: item.requiresMode } : {}) };
     if (front) {
       let index = 0;
       while (index < entry.items.length && entry.items[index]!.claimedBy) index++;
@@ -200,13 +209,26 @@ export class SendQueue {
     if (changed) this.save();
   }
 
+  /** How many times a hold was asked for since start, even when the queue was held already: a Send Now that waits sees a Stop arrive. */
+  private holdAsks = new Map<string, number>();
+  holdCount(session: string): number { return this.holdAsks.get(session) ?? 0; }
+
   hold(session: string): boolean {
+    this.holdAsks.set(session, this.holdCount(session) + 1);
     const entry = this.entries.get(session);
     if (!entry?.items.length || entry.heldBy === "user") return false;
     entry.held = true;
     entry.heldBy = "user";
     this.save();
     return true;
+  }
+
+  /** Send Now on one item: its failure text goes (the attempt shows its own outcome), the queue's hold stays. */
+  clearError(session: string, id: string): void {
+    const item = this.entries.get(session)?.items.find(queued => queued.id === id);
+    if (!item || item.error === undefined) return;
+    delete item.error;
+    this.save();
   }
 
   resume(session: string): boolean {

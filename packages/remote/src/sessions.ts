@@ -461,6 +461,8 @@ export class Sessions {
   private desktopSettings: DesktopSettings | null;
   private adoptionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private modOwners = new Map<string, string>();
+  /** Queue items whose required mode the app confirmed in this run (a restart forgets: the next send asks again). */
+  private modeConfirmed = new Set<string>();
   /** Mod asks (no Remote Control): the hold or local decision for each classic.PermissionRequest. */
   private approvals: Approvals;
   /** The phone-visible event an ask shows for a session with no record (its card, then its decision), by
@@ -1801,8 +1803,14 @@ export class Sessions {
     if (!item) throw new Error("That message is no longer queued.");
     if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
     for (const queued of this.sendQueue.items(id)) this.withdrawMod(id, queued.id);
-    this.sendQueue.resume(id);
-    return this.inSessionLane(id, async token => {
+    // Send Now sends this one message. It does not lift the queue's hold (the person's Stop, or the
+    // failure that stopped the head): a send that is refused (busy, no mod, mode) must leave the others
+    // held, and one that goes through leaves them held too, unless it was the failed head the hold was for.
+    const heldAtStart = this.sendQueue.held(id);
+    const holdsAtStart = this.sendQueue.holdCount(id);
+    const releasesFailure = heldAtStart && this.sendQueue.heldBy(id) === "failure" && item.error !== undefined;
+    this.sendQueue.clearError(id, itemId);
+    const sent = await this.inSessionLane(id, async token => {
       if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "")) { this.opts.onSessions(); return id; }
       // Only a completed dispatch, not an edit/removal, can satisfy this send while it waits.
       if (!this.sendQueue.items(id).some(queued => queued.id === itemId) && this.receipts.status(`send:${id}:${itemId}`) === "completed") return id;
@@ -1811,9 +1819,11 @@ export class Sessions {
         const now = this.sendQueue.items(id).find(queued => queued.id === itemId);
         if (now !== item) throw new Error("That message is no longer queued.");
         if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
-        if (this.sendQueue.held(id)) throw new Error("대기열이 멈춰 메시지를 보내지 않았습니다. 대기열을 다시 시작한 후 보내 주세요.");
+        // A hold that was there when Send Now began lets it through; one asked for since (a Stop while it waited) stops it.
+        if (this.sendQueue.held(id) && (!heldAtStart || this.sendQueue.holdCount(id) !== holdsAtStart)) throw new Error("대기열이 멈춰 메시지를 보내지 않았습니다. 대기열을 다시 시작한 후 보내 주세요.");
       };
       mayGo();
+      if (this.modePending(item)) { await this.requireItemMode(id, item); mayGo(); }
       const desktopId = this.records.get(id)?.sdkSessionId ?? id;
       // A Remote Control session's plain text never rides a bridge steer (the server drops it), so an
       // interrupt stays on the mod path even when the mod has left since the message was queued.
@@ -1858,6 +1868,13 @@ export class Sessions {
       }
       return this.dispatchQueued(id, item, false, token);
     });
+    // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
+    if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
+      this.sendQueue.resume(id);
+      this.opts.onSessions();
+      void this.drainQueue(id);
+    }
+    return sent;
   }
 
   /** A message on its way into the app (offered to or claimed by the mod) is not shown as queued: it
@@ -2040,6 +2057,12 @@ export class Sessions {
   private async drainHead(id: string, head: QueueItem, registryIdle: boolean, token: LaneToken): Promise<void> {
     token.check();
     if (this.queueHead(id, registryIdle) !== head) return;
+    // Before the mod is offered the item too: it would submit it into the app under the app's own mode.
+    if (this.modePending(head)) {
+      await this.requireItemMode(id, head);
+      token.check();
+      if (this.sendQueue.items(id)[0] !== head || this.sendQueue.held(id)) return;
+    }
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (this.modClear(id, desktopId, head)) {
       const offer = this.offerMod(id, desktopId, head, "clear");
@@ -2075,7 +2098,36 @@ export class Sessions {
     return out;
   }
 
+  /**
+   * A first prompt withheld for a stricter mode (Plan, Default) goes out only once the app confirms that
+   * mode for its session, whoever sends it: the queue's drain, Send Now, a retry after the failure that
+   * withheld it, or after a host restart. The app starts a session Ripple created in acceptEdits, so
+   * a send that skipped this could edit files the person meant to review. A refusal fails the item
+   * with the same words as at creation and throws; the message is never sent.
+   */
+  /** Whether the item still has to have its mode confirmed (checked first, so an item with none adds no await to its path). */
+  private modePending(item: QueueItem): boolean { return !!item.requiresMode && !this.modeConfirmed.has(item.id); }
+
+  private async requireItemMode(id: string, item: QueueItem): Promise<void> {
+    const mode = item.requiresMode;
+    if (!mode || this.modeConfirmed.has(item.id)) return;
+    const bridgeId = this.records.get(id)?.environmentBridgeId;
+    let applied = false;
+    if (bridgeId) {
+      const control = this.bridge.control(bridgeId, randomUUID(), { subtype: "set_permission_mode", mode });
+      applied = await Promise.race([control.then(() => true, () => false), delay(this.opts.environmentModeMs ?? 10_000).then(() => false)]);
+    }
+    if (!applied) {
+      if (this.sendQueue.items(id).includes(item)) this.sendQueue.fail(id, item.id, ENVIRONMENT_MODE);
+      this.opts.onSessions();
+      throw new EnvironmentModeError();
+    }
+    this.modeConfirmed.add(item.id);
+    while (this.modeConfirmed.size > 200) this.modeConfirmed.delete(this.modeConfirmed.values().next().value!);
+  }
+
   private async dispatchQueued(id: string, item: QueueItem, fromQueue: boolean, token?: LaneToken): Promise<string> {
+    if (this.modePending(item)) { await this.requireItemMode(id, item); token?.check(); }
     const attachments: Attachment[] = [];
     for (const a of item.attachments) {
       const data = this.sendQueue.data(a);
@@ -2610,7 +2662,8 @@ export class Sessions {
   private async createInEnvironment(r: SessionRecord, environment: string, text: string, clientMsgId: string, mode: PermissionMode): Promise<boolean> {
     const failure = ENVIRONMENT_UNKNOWN;
     if (text.trim()) {
-      this.sendQueue.add(r.id, { id: clientMsgId, text, attachments: [] }, this.now());
+      // The mode travels with the draft: whoever sends it later (a retry, Send Now, after a restart) is held to it.
+      this.sendQueue.add(r.id, { id: clientMsgId, text, attachments: [], ...(mode === "plan" || mode === "default" ? { requiresMode: mode } : {}) }, this.now());
       // Held under the starting line while this runs; a host restart turns it into the failure (constructor).
       this.sendQueue.fail(r.id, clientMsgId, ENVIRONMENT_STARTING);
     }
@@ -2663,6 +2716,7 @@ export class Sessions {
       if (mode === "plan" || mode === "default") {
         const applied = await Promise.race([controls[1]!.then(() => true, () => false), delay(this.opts.environmentModeMs ?? 10_000).then(() => false)]);
         if (!applied) throw new EnvironmentModeError();
+        this.modeConfirmed.add(clientMsgId);
       }
       await Promise.race([Promise.allSettled(controls), delay(2000)]);
       if (text.trim()) {

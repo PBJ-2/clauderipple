@@ -214,7 +214,7 @@ test("a blob is read slice by slice, with the same slices for ASCII (read at the
   const id = log.image(ascii);
   const slices: string[] = [];
   for (let offset: number | null = 0; offset !== null;) {
-    const chunk = log.blobChunk(id, offset, 60_000)!;
+    const chunk: NonNullable<ReturnType<EventLog["blobChunk"]>> = log.blobChunk(id, offset, 60_000)!;
     assert.equal(chunk.offset, offset);
     assert.equal(chunk.bytes, ascii.length);
     slices.push(chunk.text);
@@ -226,7 +226,7 @@ test("a blob is read slice by slice, with the same slices for ASCII (read at the
   const wideId = log.image(wide);
   let joined = "";
   for (let offset: number | null = 0; offset !== null;) {
-    const chunk = log.blobChunk(wideId, offset, 60_000)!;
+    const chunk: NonNullable<ReturnType<EventLog["blobChunk"]>> = log.blobChunk(wideId, offset, 60_000)!;
     assert.equal(chunk.bytes, Buffer.byteLength(wide));
     joined += chunk.text;
     offset = chunk.next;
