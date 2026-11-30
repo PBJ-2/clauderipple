@@ -1844,13 +1844,14 @@ export class Sessions {
     });
   }
 
-  /** A message on its way into the app (offered to or claimed by the mod) is not shown as queued: it
-   * flashed in the queue for a moment before the chat (2026-10-27). A failure shows it again. */
+  /** A message on its way into the app (offered to or claimed by the mod) is listed as `sending`: the phone
+   * does not draw it as waiting (it flashed in the queue for a moment before the chat, 2026-10-27), yet the
+   * list keeps its place, so a second message behind it is seen as waiting. A failure lists it as failed. */
   private queueSummary(id: string): ReturnType<SendQueue["summary"]> {
     const summary = this.sendQueue.summary(id);
     if (!summary.queue) return summary;
-    const queue = summary.queue.filter(item => item.error || !this.modOwners.has(item.id) && !this.sendQueue.items(id).find(q => q.id === item.id)?.claimedBy);
-    return queue.length ? { ...summary, queue } : {};
+    const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) ? item : { ...item, sending: true as const });
+    return { ...summary, queue };
   }
 
   /** The app owns the writer, independently of where the conversation was created. */

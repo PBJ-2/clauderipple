@@ -2096,6 +2096,17 @@ test("an app-created session queues while busy and offers once the registry beco
   assert.equal(f.boundary.queries.length, 0);
 });
 
+test("a message the mod is running stays listed as sending, so a second one behind it is listed after it", async t => {
+  const f = appNativeModFixture(t);
+  assert.equal(await f.sessions.send(f.id, "first-native", "First"), f.id);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true]], "offered to the mod: on its way, not waiting");
+  assert.equal(f.sessions.modInbox.claim("first-native"), true);
+  f.sessions.enqueue(f.id, "second-native", "Second");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true], ["second-native", undefined]],
+    "the claimed head keeps its place: the phone sees the second message waiting behind it");
+  assert.equal(f.sessions.modInbox.result("first-native", "submitted"), true);
+});
+
 test("an unclaimed app-created offer stays queued with Remote Control guidance, including send-now", async t => {
   const f = appNativeModFixture(t, 20);
   await f.sessions.send(f.id, "unclaimed-native", "Keep this message");
@@ -2378,10 +2389,11 @@ test("mod claim persists before success, refuses queue actions, and submitted is
 test("after a mod-delivered turn the next message is offered at once, and offered messages are not shown as queued", async t => {
   const f = await modFixture(t, 500, 500);
   await f.sessions.send(f.id, "first", "first words");
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "an offered message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "an offered message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.claim("first"), true);
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "a claimed message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "a claimed message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.result("first", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "once its turn has it, it leaves the list");
   await f.sessions.send(f.id, "second", "second words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "second"));
   assert.equal(f.boundary.queries.length, 1, "the host did not run either message");
@@ -2401,7 +2413,7 @@ test("an awaiting mark left by an app-run turn settles once the app is idle, and
   assert.equal(f.sessions.summaryOf(f.id)?.state, "idle");
   await f.sessions.send(f.id, "next", "next words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "next"));
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["next", true]], "on its way into the app, not waiting");
 });
 
 test("a background shell the app's transcript never ended is not work once the app holds no process for it", async t => {
@@ -3101,7 +3113,7 @@ test("a claimed slash command is waited for past the prompt's two-minute window,
   assert.equal(f.sessions.modInbox.claim("cmd-slow"), true);
   await delay(700); // the fixture's prompt result window is 500 ms
   assert.equal(f.sessions.modInbox.claimed("cmd-slow"), true, "still running: not given up on");
-  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), undefined);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), false);
   assert.equal(f.sessions.modInbox.result("cmd-slow", "failed"), true, "a failure after a long run is reported as it is");
   assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /\/compact/);
 });
@@ -3690,10 +3702,10 @@ test("a message queued across a /clear in place follows the session to its new i
   f.clock.advance(31_000);
   await f.sessions.pollDesktop();
   assert.equal(f.sessions.list().some(s => s.id === APP_ID), false, "the old transcript leaves the list");
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear"], "the message moved with the session");
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear"], "the message moved with the session, behind the clear");
   // The phone still has the old id open: its next send lands on the new one, and the ack names it.
   assert.equal(await f.sessions.orderedSend(APP_ID, "stale-id", "Still on the old id"), next);
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear", "stale-id"]);
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear", "stale-id"]);
   assert.equal(f.sessions.modInbox.result("clear-2", "submitted"), true);
   assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "clear-2"), false, "the queued /clear is done");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
@@ -3723,7 +3735,7 @@ test("a resend of a message the app already ran is acknowledged after a /clear m
   assert.equal(await f.sessions.orderedSend(APP_ID, "ran-1", "Ran once"), next, "the resend is acknowledged at the new id");
   await delay(20);
   assert.deepEqual(f.sessions.modInbox.pending(next), [], "the app is not offered the message a second time");
-  assert.equal(f.sessions.summaryOf(next)?.queue, undefined, "nothing is queued for the resend");
+  assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "ran-1") ?? false, false, "nothing is queued for the resend");
   assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${next}:ran-1`), "completed");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
 });
