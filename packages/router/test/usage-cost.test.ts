@@ -150,8 +150,8 @@ test("an hour priced from an estimated cache rate is priced again once the table
 test("an hour the table still has no cache rate for keeps the cost it was written with", () => {
   withDir((dir) => {
     const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
-    setAaPriceDataset(aa([{ base: "kimi-k3", priceIn: 1.5, priceOut: 6 }]));
-    const stored = { h: hour, p: "opencode-go", m: "kimi-k3", count: 1, ok: 1, failed: 0, input: 1_000, cached: 2_000, cacheWrite: 0, output: 100, ms: 50, cost: 0.0051, unpriced: 0, estimated: 1 };
+    setAaPriceDataset(aa([{ base: "example-model", priceIn: 1.5, priceOut: 6 }]));
+    const stored = { h: hour, p: "opencode-go", m: "example-model", count: 1, ok: 1, failed: 0, input: 1_000, cached: 2_000, cacheWrite: 0, output: 100, ms: 50, cost: 0.0051, unpriced: 0, estimated: 1 };
     fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
     const log = new RequestLog(path.join(dir, "requests.jsonl"));
     const total = log.usage(FROM, TO).total;
