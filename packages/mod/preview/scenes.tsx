@@ -5,6 +5,7 @@ import { test } from 'claude-code/testing'
 import type { ContextGridSquare, RenderElement, RenderPropsOf, SessionContextBreakdown } from 'claude-code'
 
 import type { AgentRec, BgTask, CostSummary, LimitItem, Settings, Skin } from '../types'
+import { t } from '../hooks/i18n'
 import { normalizeSettings } from '../hooks/settings'
 import { renderAgents, talkOf } from '../hooks/ui/agents'
 import { renderAlert } from '../hooks/ui/alerts'
@@ -347,6 +348,13 @@ const SCENES: Scene[] = [
   { name: 'band-drowsy-off', draw: (el, f) => site(el, f, { ...DASH, auto: false, effort: { level: 'medium', mode: 'off' }, cache: { expiresAt: NOW + 60_000, ttlMs: 3_600_000 }, limit: { kind: 'five_hour', percent: 86, resetsAt: '2026-10-12T15:40:00', save: false }, extras: ['context', 'limits'] }) },
   { name: 'band-warm-here', draw: (el, f) => site(el, f, { ...DASH, warm: { on: false, pings: 0, cost: 0, here: true } }) },
   { name: 'band-asleep', draw: (el, f) => site(el, f, { ...DASH, cache: { expiresAt: NOW - 1, ttlMs: 3_600_000 } }) },
+  // The state glyph's warnings and errors (2026-11-30): the hottest window past 80% and past 95%
+  // as its gauge, the router not answering, the last request failed.
+  { name: 'band-warning', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'five_hour', percent: 86, resetsAt: '2026-10-12T15:40:00', save: false }, extras: ['context', 'limits'] }) },
+  { name: 'band-alarm', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'seven_day', percent: 97, resetsAt: '2026-10-14T09:42:00', save: false }, extras: ['context', 'limits'] }) },
+  { name: 'band-error', draw: (el, f) => site(el, f, { ...DASH, route: null, notice: t(LANG, 'band.routerDown') }) },
+  { name: 'band-failed', draw: (el, f) => site(el, f, { ...DASH, route: { ...DASH.route!, ok: false, status: '529' } }) },
+  { name: 'flat-band-warning', skin: 'flat', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'five_hour', percent: 86, resetsAt: '2026-10-12T15:40:00', save: false }, extras: ['context', 'limits'] }) },
   { name: 'band-menu', draw: (el, f) => site(el, f, { ...DASH, effortMenu: true, effort: { level: 'xhigh', mode: 'manual' } }) },
   { name: 'band-narrow', columns: 70, draw: (el, f) => site(el, f, DASH) },
   { name: 'band-700-busy', columns: 79, draw: (el, f) => site(el, f, { ...DASH, effort: { level: 'xhigh', mode: 'manual' }, agents: { live: 2, total: 3 }, warm: { on: true, pings: 3, cost: 0 } }) },
@@ -420,6 +428,8 @@ const SCENES: Scene[] = [
   { name: 'alert-handing', draw: alert({ kind: 'result', stage: 'handingOff' }) },
   { name: 'alert-handed', draw: alert({ kind: 'result', stage: 'handoffDone', detail: '새 대화를 열고 입력창에 인수인계 내용을 넣었습니다. 새 대화에서 Enter를 누르면 이어갑니다.' }) },
   { name: 'alert-compacted', draw: alert({ kind: 'result', stage: 'compacted' }) },
+  { name: 'alert-hot-97', draw: alert({ kind: 'hot', limitKind: 'seven_day', percent: 97, resetsAt: '2026-10-14T09:42:00', save: false }) },
+  { name: 'alert-failed', draw: alert({ kind: 'result', stage: 'failed', detail: 'Haiku 응답 시간 초과' }) },
   { name: 'setup', draw: (el, f) => renderSetup(el, f, { step: 1, draft: SETTINGS, jev: { source: null, test: { state: 'idle' } } }, noop) },
   { name: 'setup-2', draw: (el, f) => renderSetup(el, f, { step: 2, draft: SETTINGS, jev: { source: 'env', test: { state: 'idle' } } }, noop) },
   { name: 'setup-3', draw: (el, f) => renderSetup(el, f, { step: 3, draft: SETTINGS, jev: { source: 'env', test: { state: 'idle' } } }, noop) },

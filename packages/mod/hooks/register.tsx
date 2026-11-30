@@ -669,7 +669,7 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     if (notice !== await read($, line)) await update($, line, () => notice)
     // Do not show a route belonging to another chat from a router without session support. The
     // route is this chat's own: subagents share its session id, and a route that moved with each
-    // worker request redrew the band every poll, starting 리플이's motion over each time.
+    // worker request redrew the band every poll, starting the glyph's motion over each time.
     const route = notice ? null : mine.find(r => !r.subagent) ?? await read($, last)
     if (JSON.stringify(route) !== JSON.stringify(await read($, last))) await update($, last, () => route)
     if (!open) return

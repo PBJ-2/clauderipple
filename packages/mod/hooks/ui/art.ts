@@ -1,5 +1,5 @@
 // The pictures of the desktop drawings, in one look: "the deep" (2026-10-12). Every band, card and
-// panel is a capsule of dark water, warm graphite whatever the app's theme: 리플이 glows at its left,
+// panel is a capsule of dark water, warm graphite whatever the app's theme: a light glows at its left,
 // ripples spread from it, a few motes drift, and what the capsule is about tints that light (amber
 // as the cache runs out, ice once it has, embers for a hot limit). Controls are drawn on it in light
 // ink; colour is kept for points (a lit switch, a tile's picture, an alert's light). Pure: SVG only.
@@ -32,7 +32,7 @@ export const MUTE = '#9c988e'
 
 /**
  * The water: warm graphite, the Claude app's own dark family, so the capsule sits in the app on
- * either theme and violet stays a point of light (리플이's glow, a switch that is on), never the
+ * either theme and violet stays a point of light (the glow at the state glyph, a switch that is on), never the
  * ground (the owner, 2026-10-13: a violet ground "stands out far too much").
  */
 const WATER = ['#262523', '#1f1e1c', '#1a1917'] as const
@@ -111,9 +111,9 @@ function seq(seed: number): () => number {
 export type Sea = {
   /** The light's colour: what the capsule is about. */
   tone: Tone
-  /** Where 리플이 sits, px from the picture's top left: the glow and the ripples centre on it. */
+  /** Where the light sits (the state glyph, or a panel's title), px from the picture's top left: the glow and the ripples centre on it. */
   at: { x: number; y: number }
-  /** Ripples spreading from 리플이: unhurried, or quick while a request is out. */
+  /** Ripples spreading from the light: unhurried, or quick while a request is out. */
   ripples?: 'calm' | 'busy'
   /** How far the ripples reach, px (about the capsule's height and a half). */
   reach?: number
@@ -125,7 +125,7 @@ export type Sea = {
   current?: boolean
   /** Motes drifting up (the deep's plankton), quiet life at rest. */
   motes?: boolean
-  /** A slow wave across the water at this height, px: the panels' surface line under 리플이. */
+  /** A slow wave across the water at this height, px: the panels' surface line under their head. */
   wave?: number
   weather?: 'snow' | 'bubbles' | 'embers' | 'sparkles' | 'static'
   /** A large tick drawn in at the right (done). */
@@ -140,7 +140,7 @@ const PACE = { calm: 6.5, busy: 2.6 }
 
 /**
  * The deep, `width` × `height` px, anchored at its top left: a violet-black gradient, a glass sheen
- * along the top, 리플이's glow and a far cyan one, and the motion asked for.
+ * along the top, a glow at `at` and a far cyan one, and the motion asked for.
  */
 export function seaArt(width: number, height: number, sea: Sea): string {
   const w = Math.max(80, Math.round(width))
@@ -151,7 +151,7 @@ export function seaArt(width: number, height: number, sea: Sea): string {
   const t = TONE[sea.tone]
   const { x: ax, y: ay } = sea.at
   let css = ''
-  // 리플이's light reaches about as far as its ripples: a glow around it, not a wash over the water.
+  // The light reaches about as far as its ripples: a glow around it, not a wash over the water.
   const reach = sea.reach ?? 90
   let body =
     '<defs>' +

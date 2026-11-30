@@ -3867,7 +3867,7 @@ test('a poll that finds nothing new writes no state, and the band draws the same
   await ui.unmount()
 })
 
-// 2026-10-24: with workers running, 리플이 and the water stopped short and started over — the band
+// 2026-10-24: with workers running, the band's picture and the water stopped short and started over — the band
 // read the agent list, written on every agent step and tool call, and took each worker request as
 // its route. Each redraw is a new picture, so every one restarts the motion.
 test('workers do not redraw the band: it reads agent counts, not the list, and its route is the chat\'s own', async ($, on) => {
