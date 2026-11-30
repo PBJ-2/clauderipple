@@ -1380,6 +1380,38 @@ test('the band\'s glyph says what it is doing: waiting, working, error, warning,
   expect(new Set(Object.values(sources)).size).toBe(9)
 })
 
+test('the glyph\'s quota gauge reads the windows the band draws, not the host session\'s own reading', () => {
+  const host = { kind: 'five_hour' as const, percent: 97, save: false }
+  // The host is logged into account A (97%); the band shows the chosen account B (32%).
+  const chosen: DashboardView = {
+    ...DASH,
+    extras: ['limits'],
+    limit: host,
+    bandLimits: [{ provider: 'claude', show: 'accounts', accounts: ['b'] }],
+    limits: [
+      { provider: 'claude', account: 0, accountId: 'a', kind: 'five_hour', label: '', percent: 97 },
+      { provider: 'claude', account: 1, accountId: 'b', inUse: true, kind: 'five_hour', label: '', percent: 32 },
+    ],
+  }
+  expect(bandMood(frameOf('desktop'), chosen)).toEqual({ signal: 'idle', dim: false })
+  // A session on GPT: the host has no Claude reading, and the band shows GPT at 98%.
+  const gpt: DashboardView = {
+    ...DASH,
+    extras: ['limits'],
+    limit: null,
+    limits: [
+      { provider: 'claude', account: 0, kind: 'five_hour', label: '', percent: 10 },
+      { provider: 'openai', account: 0, kind: 'five_hour', label: '', percent: 98 },
+    ],
+  }
+  expect(bandMood(frameOf('desktop'), gpt)).toEqual({ signal: 'alarm', dim: false, percent: 100 })
+  // The hottest drawn window sets the gauge; Claude's own at 86% is amber while GPT's 40% is not.
+  const amber: DashboardView = { ...gpt, limits: [{ ...gpt.limits![0]!, percent: 86 }, { ...gpt.limits![1]!, percent: 40 }] }
+  expect(bandMood(frameOf('desktop'), amber)).toEqual({ signal: 'warning', dim: false, percent: 85 })
+  // Limits hidden from the band: no quota state, whatever the host reads.
+  expect(bandMood(frameOf('desktop'), { ...chosen, extras: ['context'] })).toEqual({ signal: 'idle', dim: false })
+})
+
 /** Each fact's slot width and each control's label, by key, as drawn. */
 function layoutOf(tree: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {}

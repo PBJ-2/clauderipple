@@ -74,14 +74,16 @@ export type BandMood = { signal: Extract<Signal, 'waiting' | 'working' | 'error'
  * are dimmed when Auto is off or paused. Read from whole minutes and 5% steps, as the band's facts
  * are, so the glyph changes no more often than what the band shows.
  */
-export function bandMood(frame: Frame, view: DashboardView): BandMood {
+export function bandMood(frame: Frame, view: DashboardView, pressable = true): BandMood {
   const quiet = view.effort.mode === 'off' || view.effort.mode === 'paused'
   if (view.effort.mode === 'deciding') return { signal: 'waiting', dim: false }
   if (view.notice && view.notice === t(frame.lang, 'band.routerDown')) return { signal: 'error', dim: false }
   if (view.isWorking) return { signal: 'working', dim: false }
   if (view.route && !view.route.ok && !view.route.resent) return { signal: 'error', dim: false }
-  const limit = view.extras.includes('limits') ? view.limit : null
-  if (limit && limitTone(limit.percent) !== 'ink') return { signal: limitTone(limit.percent) === 'bad' ? 'alarm' : 'warning', dim: false, percent: gaugeStep(limit.percent) }
+  // The hottest window the band draws: the host's own reading can be another account's or provider's.
+  const shown = bandShownLimits(frame, view, pressable)
+  const hottest = shown.length ? Math.max(...shown) : null
+  if (hottest !== null && limitTone(hottest) !== 'ink') return { signal: limitTone(hottest) === 'bad' ? 'alarm' : 'warning', dim: false, percent: gaugeStep(hottest) }
   const cache = view.cache
   if (cache && !view.hide.includes('timer')) {
     const left = cache.expiresAt - frame.now
@@ -744,27 +746,10 @@ function forecastTips(groups: readonly LimitGroup[], numbered: (g: LimitGroup) =
  */
 function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: number, onPress?: () => void): { node: RenderNode; tips: { key: string; text: string }[] } | null {
   const { Box } = el
-  const items = view.limits ?? []
-  if (!items.length || !view.extras.includes('limits')) return null
-  // The providers and accounts the owner chose, by default one account each, the one in use.
-  const full = limitGroups(items)
-  const all = bandLimitGroups(full, view.bandLimits)
-  // Numbering follows the whole set of accounts a provider has, decided before any narrowing.
-  const numbered = bandLimitNumbered(full, all, view.bandLimits)
-  // Save mode's word sat beside the first row's limit; with this row drawn it follows Claude's
-  // windows, once however many Claude accounts the row shows.
-  const save = !!view.limit?.save
-  const first = firstOfProvider(all)
-  const width = (density: LimitDensity) => (gs: readonly LimitGroup[]) => gs.reduce((n, g) => n + limitGroupCells(g, limitGroupName(g, numbered(g)), frame.lang, frame.now, density, save && first(g)), 0) + RULE_CELLS * Math.max(0, gs.length - 1) + LIMITS_GAP * Math.max(0, 2 * gs.length - 2)
-  // Pressable, the row's light keeps a fact's air either side of the figures, which the row takes
-  // from its budget.
-  const room = onPress ? budget - PRESS_PAD * 2 : budget
-  // Every provider at the roomiest density that holds them all; past compact, windows and then
-  // groups give way (narrowLimitGroups), compact as the row is then.
-  const density = DENSITIES.find(d => width(d)(all) <= room) ?? 'compact'
-  const groups = narrowLimitGroups(all, room, width(density))
-  if (!groups) return null
-  const drawn = groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
+  const plan = limitsRowPlan(frame, view, budget, !!onPress)
+  if (!plan) return null
+  const { groups, numbered, density, save, first, width } = plan
+  const drawn =groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
   const children: RenderNode[] = []
   drawn.forEach((d, i) => {
     if (i > 0) children.push(rule(el, frame, 'limits-' + groups[i]!.key))
@@ -784,7 +769,7 @@ function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: numb
       <Box key="band-limits" flexDirection="row" alignItems="center" paddingLeft={onPress ? SIGNAL_CELLS - PRESS_PAD : SIGNAL_CELLS} paddingTop={onPress ? LIMITS_TOP - LIGHT_EDGE : LIMITS_TOP}>
         <Box key="limits-row" position="relative" flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
           {children}
-          {onPress ? press(el, 'limits-open', (width(density)(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
+          {onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
         </Box>
       </Box>
     ),
@@ -792,6 +777,54 @@ function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: numb
       ? [{ key: 'limits-open', text: [t(frame.lang, 'band.limitsOpen'), ...forecastTips(groups, numbered, frame)].join(' · ') }]
       : drawn.flatMap(d => d.tips),
   }
+}
+
+/**
+ * What the second row draws, decided from widths alone: the groups left after the owner's choice and
+ * the narrowing, their numbering, the density, and the row's width at a density. Null when the row
+ * draws nothing (no `limits` extra, no windows, none that fit). `budget` is the row's cells, `pressable`
+ * whether it is a button (its light keeps a fact's air either side, taken from the budget).
+ */
+function limitsRowPlan(frame: Frame, view: DashboardView, budget: number, pressable: boolean) {
+  const items = view.limits ?? []
+  if (!items.length || !view.extras.includes('limits')) return null
+  // The providers and accounts the owner chose, by default one account each, the one in use.
+  const full = limitGroups(items)
+  const all = bandLimitGroups(full, view.bandLimits)
+  // Numbering follows the whole set of accounts a provider has, decided before any narrowing.
+  const numbered = bandLimitNumbered(full, all, view.bandLimits)
+  // Save mode's word sat beside the first row's limit; with this row drawn it follows Claude's
+  // windows, once however many Claude accounts the row shows.
+  const save = !!view.limit?.save
+  const first = firstOfProvider(all)
+  const width = (density: LimitDensity) => (gs: readonly LimitGroup[]) => gs.reduce((n, g) => n + limitGroupCells(g, limitGroupName(g, numbered(g)), frame.lang, frame.now, density, save && first(g)), 0) + RULE_CELLS * Math.max(0, gs.length - 1) + LIMITS_GAP * Math.max(0, 2 * gs.length - 2)
+  // Pressable, the row's light keeps a fact's air either side of the figures, which the row takes
+  // from its budget.
+  const room = pressable ? budget - PRESS_PAD * 2 : budget
+  // Every provider at the roomiest density that holds them all; past compact, windows and then
+  // groups give way (narrowLimitGroups), compact as the row is then.
+  const density = DENSITIES.find(d => width(d)(all) <= room) ?? 'compact'
+  const groups = narrowLimitGroups(all, room, width(density))
+  if (!groups) return null
+  return { groups, numbered, density, save, first, width: width(density) }
+}
+
+/** The cells the band's rows have after the capsule's air and edge. */
+function bandCols(frame: Frame): number {
+  return Math.max(30, frame.columns) - 2 * PAD_X - 1
+}
+
+/**
+ * The percents of the plan windows the band draws now: the second row's windows after narrowing,
+ * else the first row's limit chip, else none. The glyph's gauge reads these, not the host's own
+ * reading (`view.limit`), which can be another account's or another provider's than the band shows.
+ */
+export function bandShownLimits(frame: Frame, view: DashboardView, pressable = true): number[] {
+  if (!view.extras.includes('limits')) return []
+  const plan = limitsRowPlan(frame, view, bandCols(frame) - SIGNAL_CELLS, pressable)
+  if (plan) return plan.groups.flatMap(g => g.items.map(item => item.percent))
+  const chip = bandClaudeLimit(view)
+  return chip ? [chip.percent] : []
 }
 
 /**
@@ -1072,8 +1105,8 @@ function pinRowDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
 function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActions): RenderNode {
   const { Box } = el
   // The capsule's air and edge take their share of the frame.
-  const cols = Math.max(30, frame.columns) - 2 * PAD_X - 1
-  const mood = bandMood(frame, view)
+  const cols = bandCols(frame)
+  const mood = bandMood(frame, view, !!actions.toggleLimits)
   // The row's budget, widths alone (never values): the glyph, the facts at their slots, the rules, a
   // route at its least, the controls, the way out. Narrow, the controls drop their words first,
   // then the quietest facts go.
