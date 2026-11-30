@@ -111,6 +111,9 @@ export class ClaudeAccountAuthPool {
       ...(options.now ? { now: options.now } : {}),
       ...(options.credentialReaders ? { credentialReaders: options.credentialReaders } : {}),
     });
+    // Start the first Keychain read now, so the synchronous callers (status, pre-routing health) find
+    // the login when the first request arrives instead of the first of them seeing none.
+    void this.current.ready();
   }
 
   /** Refresh all due stored accounts, with one network request per account in this process. */
@@ -152,6 +155,9 @@ export class ClaudeAccountAuthPool {
 
   /** Fresh credentials for one turn. No token leaves this return value except as an HTTP header. */
   async credentials(): Promise<Credential[]> {
+    // The login Claude Code keeps in the Keychain is read off the loop; a turn that asks before the
+    // first read has finished waits for it here rather than finding "no login".
+    await this.current.ready();
     const ready = this.peekCredentials();
     const refreshing = this.refreshIfNeeded();
     // A due-but-unexpired access token remains usable while its refresh runs. Do not turn the
