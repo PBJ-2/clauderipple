@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { PushEvent } from "./protocol.ts";
-import { cutAtWord, toolObject, toolVerb } from "./tool-labels.ts";
+import { cutAtWord, redactSecrets, toolObject, toolVerb } from "./tool-labels.ts";
 
 /** Private context, resolved locally only for devices with a push key. Never sent in clear. */
 export interface PushContext { title?: string; cwd?: string; text?: string; tool?: string; summary?: string; error?: string }
@@ -27,7 +27,7 @@ export function pushContent(event: PushEvent, lang: "ko" | "en", context: PushCo
       const label = tool === "AskUserQuestion" ? (lang === "ko" ? "답변이 필요합니다" : "Answer needed")
         : tool === "ExitPlanMode" ? (lang === "ko" ? "계획 검토가 필요합니다" : "Plan review needed")
         : (lang === "ko" ? "계획 모드 전환이 필요합니다" : "Plan mode requested");
-      body = [label, summary].filter(Boolean).join(" · ");
+      body = [label, summary ? redactSecrets(summary) : ""].filter(Boolean).join(" · ");
     } else {
       // Ids and file names are not Markdown: the body is built from readable labels and cut here,
       // not through pushLine, which would eat the underscores of `start_session` or `my_file.ts`.

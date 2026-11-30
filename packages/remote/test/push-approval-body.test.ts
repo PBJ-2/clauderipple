@@ -25,10 +25,50 @@ test("a long prompt is cut near 60 characters at a word boundary with an ellipsi
 
 test("a command, a file, a URL and an mcp tool read as a verb and a short object", () => {
   assert.equal(body("ko", "Bash", "npm test -- --grep push"), "승인 요청 · 명령 실행: npm test -- --grep push");
-  assert.equal(body("ko", "Edit", "packages/remote/src/my_file.ts"), "승인 요청 · 파일 편집: my_file.ts");
+  assert.equal(body("ko", "Edit", "packages/remote/src/my_file.ts"), "승인 요청 · 파일 편집: packages/remote/src/my_file.ts");
   assert.equal(body("en", "WebFetch", "https://example.com/a/b?q=1"), "Approval needed · Read web page: example.com");
   assert.equal(body("ko", "mcp__github__create_issue", "Fix the crash"), "승인 요청 · GitHub · Create issue: Fix the crash");
-  assert.equal(body("en", "Write", "src/a.ts"), "Approval needed · Write file: a.ts");
+  assert.equal(body("en", "Write", "src/a.ts"), "Approval needed · Write file: src/a.ts");
+});
+
+test("two files with the same name in different folders read differently, and no home folder is shown", () => {
+  assert.equal(body("en", "Edit", "auth/config.ts"), "Approval needed · Edit file: auth/config.ts");
+  assert.equal(body("en", "Edit", "billing/config.ts"), "Approval needed · Edit file: billing/config.ts");
+  const deep = body("en", "Edit", "packages/remote/src/very/long/folder/names/that/never/end/in/sight/config.ts");
+  assert.equal(deep, "Approval needed · Edit file: …/in/sight/config.ts", "a long relative path keeps its last three segments");
+  // Outside the session folder the host leaves the path absolute: its home folder and the folders above are not sent.
+  const outside = body("en", "Read", "/Users/someone/Documents/notes/config.ts");
+  assert.equal(outside, "Approval needed · Read file: …/notes/config.ts");
+  assert.ok(!outside.includes("someone") && !outside.includes("/Users"));
+  assert.equal(body("en", "Read", "C:\\Users\\someone\\proj\\a.ts"), "Approval needed · Read file: …/proj/a.ts");
+});
+
+test("a command's credentials never reach the notification body", () => {
+  const cases: [string, string[]][] = [
+    ['curl -H "Authorization: Bearer abc123SYNTHETICtoken" https://api.example.com/v1', ["abc123SYNTHETICtoken"]],
+    ["curl -H 'Authorization: token ghp_syntheticSyntheticSynthetic1234' https://x.example", ["ghp_syntheticSyntheticSynthetic1234"]],
+    ["API_KEY=synthetic-key-value-1 npm run deploy", ["synthetic-key-value-1"]],
+    ['export GITHUB_TOKEN="synthetic token with spaces" && gh pr list', ["synthetic token", "with spaces"]],
+    ["mysql --password hunter2synthetic -e 'select 1'", ["hunter2synthetic"]],
+    ["deploy --token=synthetic-deploy-token --env prod", ["synthetic-deploy-token"]],
+    ["curl -u admin:syntheticPass123 https://x.example", ["syntheticPass123"]],
+    ["git clone https://user:synthPass@github.com/a/b.git", ["synthPass"]],
+    ["aws s3 ls --profile x AKIAABCDEFGHIJKLMNOP", ["AKIAABCDEFGHIJKLMNOP"]],
+    ["echo 0123456789abcdef0123456789abcdef0123 | sha256sum", ["0123456789abcdef0123456789abcdef"]],
+    ["echo aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6 | base64 -d", ["aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6"]],
+    ['curl -H "X-Api-Key: synthetic12345" "https://x.example', ["synthetic12345"]],
+    ['TOKEN="cut inside the quote', ["cut inside"]],
+  ];
+  for (const [command, secrets] of cases) {
+    for (const lang of ["ko", "en"] as const) {
+      const out = body(lang, "Bash", command);
+      for (const secret of secrets) assert.ok(!out.includes(secret), `${command} -> ${out}`);
+      assert.ok(out.includes("***"), `${command} -> ${out}`);
+    }
+  }
+  // What is not a secret stays readable.
+  assert.equal(body("en", "Bash", "git commit --author 'Ann' -m fix"), "Approval needed · Run command: git commit --author 'Ann' -m fix");
+  assert.equal(body("en", "Bash", "npm run build-everything-for-the-production-site"), "Approval needed · Run command: npm run build-everything-for-the-production-site");
 });
 
 test("an approval with no summary still says what it is", () => {

@@ -2,8 +2,6 @@
 // `mcp__ccd_session__start_session`. The wording matches the phone app's display names
 // (apps/ripple-remote/src/display-names.ts), which cannot be imported from here; keep the two in step.
 // Identifiers pass through untouched: nothing here strips Markdown, so `my_file.ts` stays `my_file.ts`.
-import path from "node:path";
-
 type Lang = "ko" | "en";
 const pick = (lang: Lang, ko: string, en: string): string => lang === "ko" ? ko : en;
 
@@ -52,16 +50,60 @@ export function cutAtWord(text: string, max: number): string {
   return (space >= Math.floor(max / 2) ? head.slice(0, space) : head).join("").trimEnd() + "…";
 }
 
+const MASK = "***";
+// A quoted value runs to its closing quote, or to the end when the line was cut inside it.
+const VALUE = String.raw`"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+`;
+const SECRET_NAME = String.raw`(?:key|token|secret|pass(?:word|wd)?|pwd|auth|credentials?|cookie|signature|dsn)`;
+const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
+  // user:password@ inside a URL
+  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${MASK}@`],
+  // a header: its value to the closing quote (or the end of the line)
+  [/\b(authorization|proxy-authorization|x-api-key|api-key|x-auth-token|cookie|set-cookie)(\s*:\s*)[^"'\n]*/gi, `$1$2${MASK}`],
+  [/\bBearer\s+[^\s"']+/gi, `Bearer ${MASK}`],
+  [/\b(Basic)\s+[A-Za-z0-9+/=]{8,}/g, `$1 ${MASK}`],
+  // --password hunter2, --token=abc, -u user:pass
+  [new RegExp(String.raw`(\s--?[a-z0-9-]*${SECRET_NAME}(?:-[a-z0-9]+)*(?:=|\s+))(${VALUE})`, "gi"), `$1${MASK}`],
+  [/(\s-u\s+)[^\s:]+:\S+/g, `$1${MASK}`],
+  // API_KEY=…, export GITHUB_TOKEN="…"
+  [new RegExp(String.raw`(\b[A-Za-z0-9_]*${SECRET_NAME}(?:_[A-Za-z0-9]+)*=)(${VALUE})`, "gi"), `$1${MASK}`],
+  // well-known token shapes
+  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, MASK],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)/g, MASK],
+  // a long hex string, or a long run mixing upper case, lower case and digits (a base64 key)
+  [/\b[A-Fa-f0-9]{32,}\b/g, MASK],
+  [/[A-Za-z0-9+_=-]{32,}/g, (run) => /[a-z]/.test(run) && /[A-Z]/.test(run) && /\d/.test(run) ? MASK : run],
+];
+
+/** Hide what looks like a credential before a command or prompt leaves the computer in a notification. */
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_RULES) out = out.replace(pattern, replacement as string);
+  return out;
+}
+
+/** A file as the folder-relative path (the host already made it so); the last segments when it is long or outside the folder. */
+function fileTarget(line: string, max: number): string {
+  const normal = line.replace(/\\/g, "/");
+  const segments = normal.split("/").filter((part) => part && part !== ".");
+  if (!segments.length) return cutAtWord(line, max);
+  const absolute = /^(?:\/|~|[A-Za-z]:)/.test(normal);
+  if (!absolute && segments.join("/").length <= max) return segments.join("/");
+  let keep = Math.min(absolute ? 2 : 3, segments.length);
+  const text = (n: number) => (n < segments.length ? "…/" : "") + segments.slice(-n).join("/");
+  while (keep > 1 && Array.from(text(keep)).length > max) keep--;
+  return cutAtWord(text(keep), max);
+}
+
 /** The most useful short field of the call, from the one-line summary the host already made. */
 export function toolObject(tool: string, summary: string | undefined, max = 60): string {
   const line = (summary ?? "").trim();
   if (!line) return "";
   switch (tool) {
     case "Read": case "Write": case "Edit": case "MultiEdit": case "NotebookEdit":
-      return cutAtWord(path.basename(line) || line, max);
+      return fileTarget(line, max);
     case "WebFetch":
-      try { return cutAtWord(new URL(line).host || line, max); } catch { return cutAtWord(line, max); }
+      try { return cutAtWord(new URL(line).host || redactSecrets(line), max); } catch { return cutAtWord(redactSecrets(line), max); }
     default:
-      return cutAtWord(line, max);
+      return cutAtWord(redactSecrets(line), max);
   }
 }
