@@ -1757,7 +1757,33 @@ test("a session list that shows more events than an attached phone holds sends i
   assert.equal(grown.msg.tail, undefined, "the same epoch continues after the phone's cursor, it is not a new tail");
 });
 
-test("history pages a >=2 MiB log back to seq 1 with bounded frames and every visible seq exactly once", { timeout: TEST_TIMEOUT }, async t => {
+test("a history read that finds an attached snapshot grown under the same epoch sends the attached phone the rest", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-history-growth-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "user", uuid: "g-0", cwd: root, message: { content: "first" } }) + "\n");
+  const f = await fixture(t, {}, root);
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id });
+  const first = await peer.take("events");
+  const log = f.sessions.log(id);
+  assert.equal(first.msg.epoch, log.epoch);
+  // An event appended to the snapshot with no onEvent or session-list call (a finished background worker's
+  // `done` is appended to its parent this way): nothing announces it but the next read.
+  const appended = log.append({ kind: "user", text: "grew quietly", clientMsgId: "grew-on-history" });
+  peer.send({ t: "history", session: id, beforeSeq: first.msg.events[0]!.seq, reqId: "reads" });
+  await peer.take("history", msg => msg.reqId === "reads");
+  await peer.barrier();
+  // The read itself wakes the phone (no waiting for the desktop poll to notice the growth).
+  assert.ok(peer.frames.some(frame => frame.msg.t === "events" && frame.msg.events.some(event => event.seq === appended.seq)), "the read sent the phone the new event");
+  const grown = await peer.take("events", msg => msg.events.some(event => event.seq === appended.seq));
+  assert.equal(grown.msg.epoch, log.epoch);
+  assert.equal(grown.msg.tail, undefined, "the same epoch continues after the phone's cursor, it is not a new tail");
+});
+
+test("history pages a >=2 MiB log back to seq 1 with bounded frames and every visible seq exactly once",{ timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   const id = await f.create();
   const expected = seedLargeLog(f.sessions, id);
