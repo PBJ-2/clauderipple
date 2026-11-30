@@ -63,6 +63,8 @@ import { ClaudeCurrentIdentity, LoginEmailWatch, PendingRowWrites } from "./prov
 import { dropForeignThinking, ThinkingOrigins } from "./thinking.ts";
 
 const MAX_BODY = 64 * 1024 * 1024;
+/** A pass-through request body at least this large (or of unknown length) is piped, not collected. */
+const STREAM_BODY_MIN = 256 * 1024;
 
 /** The headers a client sent that identify its login, for the profile lookup that names it. */
 function loginHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
@@ -1069,20 +1071,31 @@ export class Proxy {
       return;
     }
 
-    let body: Buffer;
-    try {
-      body = await readBody(req);
-    } catch (e) {
-      finish("-", 0, `body read failed: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(400).end();
-      return;
-    }
-
     // Which terminated host is this request for? Only the Anthropic API host is routed;
     // anything else (claude.ai in picker mode) is passed through, with bootstrap injection.
     const reqHost = (req.headers.host ?? cfg.upstream).split(":")[0]!;
     const isApiHost = reqHost === cfg.upstream;
     const ownKey = isApiHost && isMessages && callerOwnsKey(req.headers);
+
+    // A body nothing here reads or rewrites — an upload or a large post to anything but /v1/messages — is
+    // piped to the upstream as it arrives instead of being collected whole first. Only what is large or
+    // of unknown length goes this way; the sent-twice paths (a stale socket, a refused credential, a
+    // photo resent as text) all need the bytes again, and none of them applies to it: a stale-socket
+    // resend is for GET/HEAD/OPTIONS only (§5: a POST is never resent), and the others belong to a
+    // routed /v1/messages turn, which is always collected.
+    const declaredLength = Number(req.headers["content-length"]);
+    const streamedBody = !(isApiHost && isMessages) && (method === "POST" || method === "PUT" || method === "PATCH") &&
+      (req.headers["transfer-encoding"] !== undefined || declaredLength > STREAM_BODY_MIN);
+    let body: Buffer = Buffer.alloc(0);
+    if (!streamedBody) {
+      try {
+        body = await readBody(req);
+      } catch (e) {
+        finish("-", 0, `body read failed: ${(e as Error).message}`);
+        if (!res.headersSent) res.writeHead(400).end();
+        return;
+      }
+    }
 
     // Route decision: only Messages requests carry a model.
     let json: Record<string, unknown> | null = null;
@@ -1992,7 +2005,10 @@ export class Proxy {
       if (route && compatChanges.length > 0) log.info(`COMPAT ${route.provider}: ${compatChanges.join(", ")}`);
       headers.push("host", target.protocol === "https:" && target.port === 443 ? target.host : `${target.host}:${target.port}`);
       // No content-length on body-less GET/HEAD: some edges reject it; Chromium never sends it.
-      if (body.length > 0 || (method !== "GET" && method !== "HEAD")) headers.push("content-length", String(body.length));
+      // A piped body keeps the client's own framing: its length when it stated one, chunked otherwise.
+      if (streamedBody) {
+        if (Number.isFinite(declaredLength)) headers.push("content-length", String(declaredLength));
+      } else if (body.length > 0 || (method !== "GET" && method !== "HEAD")) headers.push("content-length", String(body.length));
       if (isPickerBootstrap) {
         const shown: string[] = [];
         for (const [rawName, value] of Array.from({ length: headers.length / 2 }, (_, i) => [headers[i * 2]!, headers[i * 2 + 1]!] as [string, string])) {
@@ -2039,7 +2055,18 @@ export class Proxy {
         });
         upReq.on("error", onUpstreamError);
         upReq.on("response", onUpstreamResponse);
-        upReq.end(body);
+        if (!streamedBody) {
+          upReq.end(body);
+          return;
+        }
+        // Piped once: nothing here sends it twice. The cap that readBody enforces holds here too.
+        let received = 0;
+        const attempt = upReq;
+        req.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > MAX_BODY && !attempt.destroyed) attempt.destroy(new Error("body too large"));
+        });
+        req.pipe(attempt);
       };
 
       /**
