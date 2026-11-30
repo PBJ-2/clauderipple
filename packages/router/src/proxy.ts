@@ -31,6 +31,7 @@ import { candidateKey, isAllowed } from "../../mod/hooks/settings.ts";
 import { readCompactModel, readModRoutingSettings } from "./mod-settings.ts";
 import { CompactPicks, THREAD_UNSUPPORTED, continuesTranslatedTurn, decide, effortOf, isSmallFastSideRequest, requestKind, resolve, rewriteBody, stripThreadFields, threadDecision, type RequestKind, type Resolved } from "./routing.ts";
 import { defaultAgentDir, imageLine, withAgentAliases } from "./agents.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
 import { fingerprint } from "./fingerprint.ts";
 import { forwardCompatibleHeader, resolveCompatibleCaps, sanitizeForCompatible } from "./compat.ts";
 import { applyIdentityToAnthropicBody, promptAdditions } from "./identity.ts";
@@ -62,8 +63,7 @@ import { ClaudeUsage, claudeLimitResetMs, claudeModelFamily } from "./providers/
 import { ClaudeCurrentIdentity, LoginEmailWatch, PendingRowWrites } from "./providers/anthropic-identity.ts";
 import { dropForeignThinking, ThinkingOrigins } from "./thinking.ts";
 
-const MAX_BODY = 64 * 1024 * 1024;
-/** A pass-through request body at least this large (or of unknown length) is piped, not collected. */
+const MAX_BODY = 64 * 1024 * 1024;/** A pass-through request body at least this large (or of unknown length) is piped, not collected. */
 const STREAM_BODY_MIN = 256 * 1024;
 
 /** The headers a client sent that identify its login, for the profile lookup that names it. */
@@ -753,7 +753,7 @@ export class Proxy {
    * for: the CLI reconnects those on its own, while a cut /v1/messages stream surfaces as
    * "Connection lost mid-response" to the user (observed 2026-09-11, in-flight=5).
    */
-  async drain(maxMs: number, onProgress?: (n: number) => void): Promise<void> {
+  async drain(maxMs: number, onProgress?: (n: number) => void, flushMs = DRAIN_FLUSH_MS): Promise<void> {
     // server.close() only stops new TCP connections; the CLI keeps sending new requests down
     // its existing tunnels (measured 2026-09-13: in-flight went 2→1→2 and the budget ran out).
     this.draining = true;
@@ -771,7 +771,9 @@ export class Proxy {
     await this.rows.settled();
     // The log and the request history are written off the loop (append-writer.ts): the drain is what
     // makes them whole before the process goes, so wait for what is queued to reach the files.
-    await Promise.all([this.deps.requests.flush(), this.deps.log.flush()]);
+    // Bounded: this runs after the call budget, and a stalled disk must not carry the restart past the
+    // time `clauderipple restart` waits; the exit hook then writes whatever is still queued.
+    if (!await flushWithin(flushMs, this.deps.requests, this.deps.log)) this.deps.log.warn(`drain: the log and request history were not on disk after ${flushMs}ms; the exit writes what is queued`);
     this.close();
   }
 

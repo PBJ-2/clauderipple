@@ -47,6 +47,29 @@ export function flushAppendWriters(): Promise<void> {
   return Promise.all([...open].map((writer) => writer.flush())).then(() => undefined);
 }
 
+/**
+ * The longest a shutdown waits, per stage, for the log and request history to reach the disk. The drain
+ * has its 90 s of call budget and `clauderipple restart` waits 120 s for the process: two stages of
+ * this (the servers' drains, then the log) keep a stalled disk inside that.
+ */
+export const DRAIN_FLUSH_MS = 5_000;
+
+/**
+ * Waits for what the given writers have queued to reach their files, but not past `ms`: a disk that
+ * stalls must not hold a restart past the time its caller waits for the process. False when the
+ * deadline came first; what is still queued is then written by the exit hook above.
+ */
+export async function flushWithin(ms: number, ...writers: { flush(): Promise<void> }[]): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); timer.unref(); });
+  const flushed = Promise.all(writers.map((writer) => writer.flush())).then(() => true as const, () => true as const);
+  try {
+    return await Promise.race([flushed, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class AppendWriter {
   private readonly opts: AppendWriterOptions;
   private readonly maxQueued: number;
