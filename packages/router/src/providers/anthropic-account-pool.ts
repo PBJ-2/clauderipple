@@ -160,8 +160,9 @@ export class ClaudeAccountAuthPool {
     // than finding "no login" or sending a token Claude Code has since replaced. This holds with stored
     // accounts too (their presence does not make the Keychain's token any fresher). The wait is one
     // shared read, due at most once per cache period, so ordinary turns do not wait; a turn an observed
-    // login answers does not wait for it at all.
-    if (this.current.usesStoredLogin()) await this.current.ready();
+    // login answers does not wait for it at all, and neither does one whose current login is paused
+    // (peekCredentials drops it whatever the read finds).
+    if (this.current.usesStoredLogin() && !this.currentPaused()) await this.current.ready();
     const ready = this.peekCredentials();
     const refreshing = this.refreshIfNeeded();
     // A due-but-unexpired access token remains usable while its refresh runs. Do not turn the
