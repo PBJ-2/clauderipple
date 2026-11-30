@@ -2982,7 +2982,8 @@ its SHA-256 against the text built, `visudo -cf` it, move it into place, `visudo
 spaces — nothing sudoers, fnmatch or a shell reads specially — and never enters the script. Only
 after ours is in place does the same script clear Insomnia's bit and delete `/etc/sudoers.d/insomnia`;
 then, unprivileged: `launchctl bootout gui/<uid>/com.insomnia.backstop`, its plist and
-`~/Applications/Insomnia.app` to the Trash (`/usr/bin/trash`, else `~/.Trash`), `killall Insomnia`,
+`~/Applications/Insomnia.app` to the Trash (`/usr/bin/trash`, else `~/.Trash`), `pkill -TERM -f
+^<that app>/Contents/MacOS/` (never `killall Insomnia`, which ends Kong's client too),
 `security delete-generic-password -s insomnia-hotspot`. The app is quit and trashed only when its
 `CFBundleIdentifier` (read with `plutil`) is `com.kgarg.insomnia`: Kong's API client is also
 `Insomnia.app`, with a process named `Insomnia`, and is left alone, with a line saying why. `awake setup --remove` turns both features
