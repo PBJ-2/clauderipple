@@ -12,7 +12,7 @@ import { activityOverview, activityStateKey } from "./activity.ts";
 import { emptyQuestionDraft, questionAnswers, questionsComplete, type QuestionDraft } from "./question-answers.ts";
 import type { Key } from "./i18n.ts";
 import { markdown } from "./md.ts";
-import { ripple, stateRing } from "./mascot.ts";
+import { glyph, stateRing } from "./glyph.ts";
 import { sidebarSections, sidebarState, sessionTitle, isPinned, searchSessions, PINNED_GROUP } from "./sidebar.ts";
 import type { TimelineItem, SessionView, ToolView, WorkerItem } from "./timeline.ts";
 
@@ -157,19 +157,19 @@ export function banner(ui: UI): string {
   const kind = linkKind(ui.link, ui.now);
   const seen = ui.link.lastRx ? t("conn.lastSeen", { time: clock(ui.link.lastRx) }) : "";
   if (kind === "open") {
-    if (ui.host && !ui.host.routerOk) return `<div class="banner warn">${ripple("uneasy", 34)}<div class="txt">${esc(t("conn.router", { host: hostName(ui) }))}</div></div>`;
-    if (ui.host?.desktopProblem) return `<div class="banner warn">${ripple("uneasy", 34)}<div class="txt">${esc(t("conn.desktop", { problem: ui.host.desktopProblem }))}</div></div>`;
+    if (ui.host && !ui.host.routerOk) return `<div class="banner warn">${glyph("warn", 34)}<div class="txt">${esc(t("conn.router", { host: hostName(ui) }))}</div></div>`;
+    if (ui.host?.desktopProblem) return `<div class="banner warn">${glyph("warn", 34)}<div class="txt">${esc(t("conn.desktop", { problem: ui.host.desktopProblem }))}</div></div>`;
     return "";
   }
   if (kind === "denied") {
-    return `<div class="banner bad">${ripple("sorry", 40)}<div class="txt"><b>${esc(t("conn.denied.title"))}</b>${esc(t("conn.denied.body", { host: hostName(ui) }))}</div></div>`;
+    return `<div class="banner bad">${glyph("bad", 40)}<div class="txt"><b>${esc(t("conn.denied.title"))}</b>${esc(t("conn.denied.body", { host: hostName(ui) }))}</div></div>`;
   }
   if (kind === "offline") {
-    return `<div class="banner bad">${ripple("sleepy", 40)}<div class="txt"><b>${esc(t("conn.offline.title"))}</b>${esc(t("conn.offline.body"))}${seen ? `<small>${esc(seen)}</small>` : ""}</div></div>`;
+    return `<div class="banner bad">${glyph("off", 40)}<div class="txt"><b>${esc(t("conn.offline.title"))}</b>${esc(t("conn.offline.body"))}${seen ? `<small>${esc(seen)}</small>` : ""}</div></div>`;
   }
   if (kind === "lost") {
     const ago = duration(ui.now - (ui.link.downSince ?? ui.now));
-    return `<div class="banner warn">${ripple("sleepy", 40)}<div class="txt"><b>${esc(t("conn.lost.title", { host: hostName(ui) }))}</b>${esc(t("conn.lost.body", { ago, host: hostName(ui) }))}${seen ? `<small>${esc(seen)}</small>` : ""}<div class="act"><button class="btn primary" data-act="retry">${esc(t("conn.retryNow"))}</button></div></div></div>`;
+    return `<div class="banner warn">${glyph("off", 40)}<div class="txt"><b>${esc(t("conn.lost.title", { host: hostName(ui) }))}</b>${esc(t("conn.lost.body", { ago, host: hostName(ui) }))}${seen ? `<small>${esc(seen)}</small>` : ""}<div class="act"><button class="btn primary" data-act="retry">${esc(t("conn.retryNow"))}</button></div></div></div>`;
   }
   if (ui.link.attempt === 0) return "";
   return `<div class="banner slim">${icon.clock(16)}<span>${esc(ui.link.lastRx ? t("conn.stale", { time: clock(ui.link.lastRx) }) : t("conn.connecting"))}</span></div>`;
@@ -185,7 +185,7 @@ function sessionRow(s: SessionSummary, ui: UI): string {
   const tag = s.pending > 0
     ? `<span class="tag">${esc(t("state.waiting"))}${s.pending > 1 ? ` ${s.pending}` : ""}</span>`
     : s.state === "running" || s.state === "starting" ? `<span class="tag run">${esc(t("state.running"))}</span>` : "";
-  return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${s.state === "error" && !s.pending ? ripple("sorry", 24) : stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span>${esc(folderName(s.cwd, ui.home))}</span><span class="sep">·</span><span class="m">${esc(modelName(ui.models, s.model))}</span><span class="sep">·</span><span>${esc(relTime(s.updatedAt, ui.now))}</span></div></div>${tag}</button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
+  return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${s.state === "error" && !s.pending ? stateRing("error", 24) : stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span>${esc(folderName(s.cwd, ui.home))}</span><span class="sep">·</span><span class="m">${esc(modelName(ui.models, s.model))}</span><span class="sep">·</span><span>${esc(relTime(s.updatedAt, ui.now))}</span></div></div>${tag}</button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
 }
 
 /** A section's name. Pressing it folds the rows away and leaves the count, like the archive's row. */
@@ -225,7 +225,7 @@ export function homeList(ui: UI): string {
   for (const section of live) draw(section.key, section.name, section.sessions, section.folded);
   if (!live.length && archived.length) out.push(`<div class="homenote">${esc(t("home.allArchived"))}</div>`);
   if (archived.length) draw(ARCHIVE_KEY, t("home.showArchived"), archived, ui.folded.includes(ARCHIVE_KEY), true);
-  if (!ui.sessions.length) out.push(`<div class="empty">${ripple("calm", 84)}<b>${esc(t("home.empty.title"))}</b><p>${esc(t("home.empty.body", { host: hostName(ui) }))}</p><div class="hint">${icon.down(22)}</div></div>`);
+  if (!ui.sessions.length) out.push(`<div class="empty"><b>${esc(t("home.empty.title"))}</b><p>${esc(t("home.empty.body", { host: hostName(ui) }))}</p><div class="hint">${icon.down(22)}</div></div>`);
   if (hidden > 0) out.push(pager(hidden));
   return out.join("");
 }
@@ -651,5 +651,5 @@ export function sheet(ui: UI): string {
 // ---- pairing -----------------------------------------------------------------------------------
 
 export function pairScreen(): string {
-  return `<div class="pair">${ripple("calm", 96)}<h1>${esc(t("pair.title"))}</h1><ol><li><div>${esc(t("pair.step1"))}<code>${esc(t("pair.where"))}</code></div></li><li><div>${esc(t("pair.step2"))}</div></li><li><div>${esc(t("pair.step3"))}</div></li></ol><div class="paste"><label for="pair-link">${esc(t("pair.paste"))}</label><div class="row"><input id="pair-link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…#pair=…"><button class="btn primary" data-act="pair-link">${esc(t("pair.connect"))}</button></div></div><div class="note">${esc(t("pair.note"))}</div></div>`;
+  return `<div class="pair"><img class="appicon" src="icon.svg" width="88" height="88" alt=""><h1>${esc(t("pair.title"))}</h1><ol><li><div>${esc(t("pair.step1"))}<code>${esc(t("pair.where"))}</code></div></li><li><div>${esc(t("pair.step2"))}</div></li><li><div>${esc(t("pair.step3"))}</div></li></ol><div class="paste"><label for="pair-link">${esc(t("pair.paste"))}</label><div class="row"><input id="pair-link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…#pair=…"><button class="btn primary" data-act="pair-link">${esc(t("pair.connect"))}</button></div></div><div class="note">${esc(t("pair.note"))}</div></div>`;
 }
