@@ -48,9 +48,23 @@ function toast(message, isError, raw) {
 
 // Baselines are indexed by the revision carried through JSON clones used by save handlers.
 const configSnapshots = new Map();
-async function api(path, opts) {
-  const res = await fetch(path, opts);
-  const text = await res.text();
+// `opts.timeoutMs` is a deadline over the whole read (headers and body): past it the read is aborted
+// and rejects like a failed one, so a response that never finishes cannot hold a caller's in-flight count.
+async function api(path, options) {
+  const { timeoutMs, ...opts } = options || {};
+  const abort = timeoutMs ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : 0;
+  let res;
+  let text;
+  try {
+    res = await fetch(path, abort ? { ...opts, signal: abort.signal } : opts);
+    text = await res.text();
+  } catch (error) {
+    if (abort && abort.signal.aborted) throw new Error(`No answer within ${Math.round(timeoutMs / 1000)} seconds`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   let body;
   try { body = text ? JSON.parse(text) : {}; } catch { body = { raw: text }; }
   if (!res.ok) {
@@ -7347,6 +7361,8 @@ let requestsReads = 0;
 // What was drawn last, to draw again only when an answer differs (the summary's `to` moves every poll).
 let lastSummarySignature = "";
 let lastRowsSignature = "";
+// A Logs read that has not answered by then is given up on, so the in-flight counts clear and the next poll reads again.
+const LOGS_READ_TIMEOUT_MS = 20000;
 /** Whether the page is one the person is looking at: the Logs view is open and the tab is not hidden. */
 function logsInView() {
   return document.visibilityState === "visible" && $("#view-logs").classList.contains("active");
@@ -7376,7 +7392,7 @@ async function refreshRequests(poll = false) {
   if (!poll || summaryReads === 0) {
     const summarySeqNow = ++summarySeq;
     summaryReads++;
-    usageRead = api(summaryPath).then(async (summary) => {
+    usageRead = api(summaryPath, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (summary) => {
       await configured;
       if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
       summaryApplied = summarySeqNow;
@@ -7400,7 +7416,7 @@ async function refreshRequests(poll = false) {
   if (!poll || requestsReads === 0) {
     const requestsSeqNow = ++requestsSeq;
     requestsReads++;
-    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`).then(async (body) => {
+    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (body) => {
       await configured;
       if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
       requestsApplied = requestsSeqNow;
