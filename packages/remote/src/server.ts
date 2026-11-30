@@ -366,10 +366,11 @@ export class HostServer {
         if (latest) this.sendSessions(c, latest);
       }, 200);
     } else this.send(c, msg);
-    // A rebase can replace the log without appending an event afterward.
+    // A rebase can replace the log without appending an event afterward, and a snapshot can grow under its
+    // own epoch (a background worker's end is appended to its parent) with no onEvent call to announce it.
     for (const [id, cursor] of c.attached) {
-      const epoch = msg.sessions.find(session => session.id === id)?.epoch;
-      if (epoch && epoch !== cursor.epoch) this.pump(c, id);
+      const summary = msg.sessions.find(session => session.id === id);
+      if (summary?.epoch && (summary.epoch !== cursor.epoch || summary.lastSeq > cursor.seq)) this.pump(c, id);
     }
   }
 

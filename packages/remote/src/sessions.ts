@@ -1133,8 +1133,11 @@ export class Sessions {
     }
     if (!this.desktop?.has(id)) return;
     const before = this.desktop.snapshot(id);
+    const seqBefore = before?.lastSeq;
     const log = this.desktop.log(id);
-    if (before === log) return;
+    // The same snapshot can have grown under the same epoch with its parent transcript unchanged: a worker
+    // that ended appends its `done` to it. Growth is news too; the server sends a phone the events past its cursor.
+    if (before === log && log.lastSeq === seqBefore) return;
     // Read-only desktop snapshots get a new epoch when rebuilt; the server sends a fresh tail. A held
     // approval the rebuild put back is not news: announcing its card again would push it again.
     const last = log.tail().events.filter(event => event.kind !== "permission" && event.kind !== "permission_decided").at(-1);

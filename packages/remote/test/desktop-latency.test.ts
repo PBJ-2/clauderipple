@@ -160,6 +160,30 @@ test("attached read-only desktop snapshots notify without polling and detach clo
   assert.equal(closed, 1);
 });
 
+test("a background worker that finishes while the parent transcript is unchanged reaches an attached phone under the same epoch", async t => {
+  const events: SessionEvent[] = [];
+  let changed = () => {};
+  const f = bridgeFixture(t, { registry: () => new Map(), watchTranscript: (_id, notify) => { changed = notify; return () => {}; }, onEvent: (_id, e) => events.push(e) });
+  const workers = path.join(path.dirname(f.file), bridgeId, "subagents");
+  fs.mkdirSync(workers, { recursive: true });
+  fs.writeFileSync(path.join(workers, "agent-bg.meta.json"), JSON.stringify({ toolUseId: "toolu_bg", model: "sol", description: "background worker" }));
+  const worker = path.join(workers, "agent-bg.jsonl");
+  fs.writeFileSync(worker, line({ isSidechain: true, type: "assistant", message: { model: "sol", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] } }));
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "launch", message: { model: "test", content: [{ type: "tool_use", id: "toolu_bg", name: "Agent", input: { description: "background worker", prompt: "go" } }] } }));
+  const log = f.sessions.log(bridgeId);
+  const epoch = log.epoch;
+  const subagentStatus = () => log.tail(1 << 20).events.filter(e => e.kind === "subagent").at(-1);
+  assert.equal(subagentStatus()?.kind === "subagent" && subagentStatus()!.status, "running");
+  f.sessions.watchAttached(new Set([bridgeId]));
+  // Something read the snapshot already (the session list does), so the poll below finds nothing new in the parent file.
+  await f.sessions.pollDesktop();
+  events.length = 0;
+  fs.appendFileSync(worker, line({ isSidechain: true, type: "assistant", message: { model: "sol", stop_reason: "end_turn", content: [{ type: "text", text: "finished" }] } }));
+  changed();
+  await until(() => events.some(e => e.kind === "subagent" && e.status === "done"));
+  assert.equal(f.sessions.log(bridgeId).epoch, epoch, "the snapshot was extended, not replaced");
+});
+
 test("a tail advance goes to cursors.json, not through the whole registry; a restart resumes from it unless the registry says otherwise", async t => {
   const f = bridgeFixture(t, { watchTranscript: () => null });
   await f.sessions.pollDesktop();

@@ -1744,6 +1744,22 @@ test("desktop snapshot updates wait for drain and send what the phone has not se
   assert.equal(peer.frames.filter(frame => frame.t === "events").length, 0);
 });
 
+test("a session list that shows more events than an attached phone holds sends it the rest, under the same epoch", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id });
+  const first = await peer.take("events");
+  const log = f.sessions.log(id);
+  assert.equal(first.msg.epoch, log.epoch);
+  // An event appended with no onEvent call (a finished background worker's `done` is appended to its parent snapshot this way).
+  const appended = log.append({ kind: "user", text: "grew quietly", clientMsgId: "grew-quietly" });
+  f.server.onSessions();
+  const grown = await peer.take("events", msg => msg.events.some(event => event.seq === appended.seq));
+  assert.equal(grown.msg.epoch, log.epoch);
+  assert.equal(grown.msg.tail, undefined, "the same epoch continues after the phone's cursor, it is not a new tail");
+});
+
 test("history pages a >=2 MiB log back to seq 1 with bounded frames and every visible seq exactly once", { timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   const id = await f.create();
