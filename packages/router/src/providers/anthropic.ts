@@ -159,13 +159,17 @@ export class ClaudeCodeCredentialStore {
   }
 
   /**
-   * Resolves once the first read of the OS sources has finished, so a caller that can wait does not
-   * mistake "not read yet" for "not signed in". Immediate once there is a cached answer, and always
-   * for injected readers (they are read in `get`).
+   * Resolves once the OS sources have been read as recently as `get` would insist on: the first read,
+   * or the reread a stale cache is due (shared with one already in flight). A caller that can wait does
+   * not mistake "not read yet" for "not signed in", nor answer with a login Claude Code has since
+   * refreshed (the old token is what a false 401 is made of). Immediate while the cache is fresh, and
+   * always for injected readers (they are read in `get`).
    */
   ready(): Promise<void> {
-    if (!this.readAsync || this.checkedAt !== undefined) return Promise.resolve();
-    return this.load();
+    if (!this.readAsync) return Promise.resolve();
+    const now = this.now();
+    const due = this.checkedAt === undefined || now < this.checkedAt || now - this.checkedAt >= CACHE_MS;
+    return due ? this.load() : Promise.resolve();
   }
 
   private load(): Promise<void> {
@@ -227,6 +231,15 @@ export class ClaudeCodeAuthStore {
   /** Resolves once Claude Code's own login has been read at least once (see ClaudeCodeCredentialStore.ready). */
   ready(): Promise<void> {
     return this.credentials.ready();
+  }
+
+  /**
+   * True when Claude Code's own stored login (Keychain or credential file) is what answers for it: no
+   * observed login or environment token comes first. Only then does a turn have to wait for that
+   * store to be read.
+   */
+  usesStoredLogin(): boolean {
+    return !this.observed?.getFresh(this.now()) && !this.env.CLAUDE_CODE_OAUTH_TOKEN?.trim();
   }
 
   get(): ClaudeCodeAuth | Error {

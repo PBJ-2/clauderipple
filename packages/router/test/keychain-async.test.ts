@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ClaudeAccountAuthPool } from "../src/providers/anthropic-account-pool.ts";
 import { ClaudeCodeCredentialStore, type ClaudeCodeCredentialReaders } from "../src/providers/anthropic.ts";
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -96,4 +100,43 @@ test("a failing read is a missing login, and invalidate drops a read that began 
   await r.store.ready();
   await delay(60);
   assert.equal((r.store.get() as { accessToken: string }).accessToken, "after");
+});
+
+// A turn that can wait must not send a token Claude Code has since replaced: ready() is also the wait
+// for the reread a stale snapshot is due, not only for the first read.
+test("ready() waits for the reread a stale cache is due, so the turn sees the refreshed login", async () => {
+  let token = "tok-old";
+  const r = rig({ keychain: async () => { await delay(20); return login(token, 9_999_999); } });
+  await r.store.ready();
+  token = "tok-new";
+  r.advance(61_000);
+  await r.store.ready();
+  assert.equal((r.store.get() as { accessToken: string }).accessToken, "tok-new");
+  assert.equal(r.calls.keychain, 2, "the reread is shared with the one get() would start");
+
+  const before = r.calls.keychain;
+  await r.store.ready();
+  assert.equal(r.calls.keychain, before, "a fresh cache is not read again");
+});
+
+test("a turn answered by an expired Keychain snapshot waits for the refreshed login instead of a false 401", async () => {
+  let now = 1_000_000;
+  let token = login("tok-expired", 1_000_500);
+  const readers: ClaudeCodeCredentialReaders = {
+    keychain: () => null,
+    credentialsFile: () => null,
+    keychainAsync: async () => { await delay(20); return token; },
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-keychain-stale-"));
+  try {
+    const pool = new ClaudeAccountAuthPool({ home: dir, now: () => now, env: {}, credentialReaders: readers, log: { info: () => {}, warn: () => {} } });
+    assert.equal((await pool.credentials()).length, 1, "the first read is waited for");
+    now += 61_000; // the snapshot has expired and is stale; Claude Code has refreshed it since
+    token = login("tok-refreshed", now + 3_600_000);
+    const credentials = await pool.credentials();
+    assert.equal(credentials.length, 1, "the reread is waited for: no `login expired`");
+    assert.equal(credentials[0]!.headers.authorization, "Bearer tok-refreshed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
