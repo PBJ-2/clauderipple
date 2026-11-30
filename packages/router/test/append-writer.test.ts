@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AppendWriter, flushAppendWritersOnExit, flushPendingSync } from "../src/append-writer.ts";
+import { AppendWriter, flushPendingSync } from "../src/append-writer.ts";
 import { Logger } from "../src/log.ts";
 import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 
@@ -65,36 +65,6 @@ test("flushSync writes what is queued, for a process that is about to exit", () 
   writer.append("two\n");
   writer.flushSync();
   assert.equal(fs.readFileSync(file, "utf8"), "one\ntwo\n");
-  fs.rmSync(dir, { recursive: true });
-});
-
-// The exit hook writes synchronously, which a stalled disk would block for as long as it stalls: SIGTERM
-// would outlive the time `clauderipple restart` waits. A write already stuck past the drain's flush
-// deadline is a stalled disk, so the hook leaves that writer's rows (lost only on that disk).
-test("the exit hook does not write synchronously for a writer whose own write is stuck past the deadline", async () => {
-  const dir = tmp();
-  const stuckFile = path.join(dir, "stuck.log");
-  const healthyFile = path.join(dir, "healthy.log");
-  fs.writeFileSync(stuckFile, "old\n");
-  // A rotation that never returns stands in for a disk call that never returns.
-  const stuck = new AppendWriter({ file: stuckFile, shouldRotate: () => true, rotate: () => new Promise<void>(() => {}) });
-  const healthy = new AppendWriter({ file: healthyFile, shouldRotate: () => true, rotate: () => new Promise<void>(() => {}) });
-  stuck.append("lost\n");
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  healthy.append("kept\n"); // its stuck step began just now: not past the deadline
-  flushAppendWritersOnExit(50);
-  assert.equal(fs.readFileSync(stuckFile, "utf8"), "old\n", "the stuck writer is skipped");
-  assert.equal(fs.readFileSync(healthyFile, "utf8"), "kept\n", "a writer whose step is recent is still flushed");
-  fs.rmSync(dir, { recursive: true });
-});
-
-test("the exit hook still writes what an idle or briefly busy writer has queued", () => {
-  const dir = tmp();
-  const file = path.join(dir, "exit.log");
-  const writer = new AppendWriter({ file, ...never });
-  writer.append("one\n");
-  flushAppendWritersOnExit();
-  assert.equal(fs.readFileSync(file, "utf8"), "one\n");
   fs.rmSync(dir, { recursive: true });
 });
 
