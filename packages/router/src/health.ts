@@ -31,7 +31,7 @@ export function providerExhaustion(status: number, body = "", retryMs?: number, 
   if (status !== 402 && status !== 429) return undefined;
   // A relay's 402 for its upstream being down is not about money (pool.ts, RELAY_UPSTREAM_FAILED),
   // and neither is the Codex edge being out of capacity (pool.ts, UPSTREAM_AT_CAPACITY).
-  if (RELAY_UPSTREAM_FAILED.test(body) || UPSTREAM_AT_CAPACITY.test(body)) return undefined;
+  if (RELAY_UPSTREAM_FAILED.test(body) || (status === 429 && UPSTREAM_AT_CAPACITY.test(body))) return undefined;
   const balance = /\b(?:insufficient[_ -]+(?:balance|credits?|funds)|(?:balance|credits?)[_ -]+(?:insufficient|exhausted|depleted))\b/i.test(body);
   const billing = /\bbilling[_ -]+(?:hard[_ -]+)?(?:limit|exhausted|quota)|\b(?:exhausted|exceeded|insufficient)[_ -]+billing\b|\byour project has exceeded its monthly spending cap\b/i.test(body);
   // OpenCode Go answers a spent subscription window with `{"type":"error","error":{"type":

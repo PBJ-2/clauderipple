@@ -401,10 +401,10 @@ export class ChatGptAdapter {
   private noteRateLimits(credential: ChatGptCredential, snapshot: Record<string, unknown> | null, park = true): void {
     if (!snapshot) return;
     this.rateLimitsByAccount.set(credential.ownerId, snapshot);
+    if (!park) return;
     const at = this.now();
     // Another provider may have read the same account a moment later; the newest reading is the evidence.
     if (at >= (this.readings.get(credential.ownerId)?.at ?? 0)) this.readings.set(credential.ownerId, { snapshot, at });
-    if (!park) return;
     const outMs = exhaustedForMs(snapshot);
     if (outMs !== undefined) this.pool.penalise(this.name, credential.id, 429, outMs);
     this.applyUsageCap(credential.ownerId);
@@ -1033,7 +1033,7 @@ export class ChatGptAdapter {
       this.log.warn(`chatgpt ${this.name}: account ${credential.ownerId.slice(0, 8)} answered ${status}: ${safeText.slice(0, 400)}`);
       // Record the window even on a refusal, but a capacity refusal is the backend's pool, not this
       // account's limit: resting on the 100% window it carries is the lockout `classify` avoids.
-      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers), !UPSTREAM_AT_CAPACITY.test(text));
+      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers), !(status === 429 && UPSTREAM_AT_CAPACITY.test(text)));
       const credentialRefused = status === 401 || (status === 403 && looksLikeAuth(text));
 
       if (credentialRefused) {
