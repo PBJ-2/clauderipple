@@ -652,12 +652,12 @@ function limitsAccountRow(entry, account, now, credential) {
   // An account with no figures says why only when no state above already does ("paused" needs no "no usage yet" after it).
   const empty = !gauges.length && !stated ? el("span", { class: "limits-empty", text: fetched }) : null;
   return el("div", { class: named ? "limits-account" : "limits-account unnamed" }, [
-    named || badges.length ? el("div", { class: "limits-account-head" }, [
+    named || badges.length || credits ? el("div", { class: "limits-account-head" }, [
       named ? el("strong", { text: name, title: `${name} · ${fetched}` }) : null,
       badges.length ? el("div", { class: "limits-badges" }, badges) : null,
+      credits ? el("span", { class: "limits-credits", text: credits }) : null,
     ]) : null,
     gauges.length ? el("div", { class: "limits-windows", ...(named ? {} : { title: fetched }) }, gauges) : empty,
-    credits ? el("div", { class: "limits-credits", text: credits }) : null,
   ]);
 }
 

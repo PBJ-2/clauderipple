@@ -114,7 +114,7 @@ const weekly = { kind: "seven_day", used_percent: 125, window_minutes: 10080, re
 const current = { id: "current", account: 0, inUse: true, at: now, windows: [weekly, five] };
 const connected = { claude: { reachable: true }, gpt: { reachable: true }, other: { reachable: true } };
 
-test("credit balances follow their account and sit below its usage in both views", async () => {
+test("credit balances appear below the account badges on Status and below the meters in Accounts", async () => {
   const accounts = [
     { label: "Funded", credits: { has_credits: true, balance: "36031.1100185001" } },
     { label: "No credits", credits: { has_credits: false, balance: "0" } },
@@ -122,7 +122,7 @@ test("credit balances follow their account and sit below its usage in both views
     { label: "Unknown", credits: { has_credits: true, balance: "" } },
     { label: "Unreported" },
   ].map(({ label, credits }, id) => ({
-    id: String(id), label, source: "codex", state: "ready",
+    id: String(id), label, source: "codex", ...(id === 0 ? { state: "cooling", cooldownSeconds: 240 } : { state: "ready" }),
     quota: { at: now, credits, rate_limits: { primary: five } },
   }));
   const limits = { providers: [{ type: "chatgpt", provider: "gpt", accounts: accounts.map(({ id }) => ({ id, at: now, windows: [five] })) }] };
@@ -138,8 +138,10 @@ test("credit balances follow their account and sit below its usage in both views
     const cards = findAll(target, hasClass("account-card-copy"));
     assert.deepEqual(rows.map((row) => findAll(row, hasClass("limits-credits"))[0]?.attrs.text ?? null), expected);
     assert.deepEqual(cards.map((card) => findAll(card, hasClass("account-credits"))[0]?.attrs.text ?? null), expected);
-    assert.ok(hasClass("limits-windows")(rows[0]!.children.at(-2)!));
-    assert.ok(hasClass("limits-credits")(rows[0]!.children.at(-1)!));
+    const head = findAll(rows[0]!, hasClass("limits-account-head"))[0]!;
+    const badge = head.children.findIndex(hasClass("limits-badges"));
+    assert.ok(badge >= 0 && text(head.children[badge]!).includes("available again in 4m"));
+    assert.ok(hasClass("limits-credits")(head.children[badge + 1]!));
     const meter = cards[0]!.children.findIndex(hasClass("account-meters"));
     assert.ok(meter >= 0 && hasClass("account-credits")(cards[0]!.children[meter + 1]!));
   }
