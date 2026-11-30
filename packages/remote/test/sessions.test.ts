@@ -121,7 +121,7 @@ function controlledQueries(readInputs = true, waitForExit = false) {
   return { queryFn, queries };
 }
 
-function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away">> = {}) {
+function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "stopDeadlineMs" | "stopExitMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away">> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sessions-"));
   const cwd = path.join(dir, "project");
   fs.mkdirSync(cwd);
@@ -2289,6 +2289,36 @@ test("desktop bridge adoption replaces SDK permission confirmation with desktop 
   assert.equal(active.summaryOf(f.id)?.permissionMode, "plan");
   await active.setMode(f.id, "default");
   assert.equal(active.summaryOf(f.id)?.permissionMode, "default", "a desktop-confirmed control can still override historical transcript settings");
+});
+
+for (const exits of [true, false]) test(`Stop ends a CLI that never answers the interrupt: ${exits ? "its exit is confirmed and the session is idle" : "an exit that is not seen leaves the session as it is and says so"}`, async t => {
+  const boundary = controlledQueries(true, true);
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, stopDeadlineMs: 20, stopExitMs: 40, log: () => {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  assert.equal(f.sessions.summaryOf(id)?.state, "running");
+  const stopping = f.sessions.interrupt(id);
+  if (exits) {
+    await waitFor(() => boundary.queries[0]!.closed);
+    boundary.queries[0]!.exitReply.resolve();
+    await stopping;
+    assert.notEqual(f.sessions.summaryOf(id)?.state, "running");
+    assert.ok(f.sessions.log(id).tail().events.some(e => e.kind === "notice" && e.code === "interrupted"), "a seen exit is a stop");
+    return;
+  }
+  await assert.rejects(stopping, /세션을 중지하지 못했습니다/);
+  assert.equal(boundary.queries[0]!.closed, true, "the CLI was told to end");
+  assert.notEqual(f.sessions.summaryOf(id)?.state, "running");
+  assert.equal(f.sessions.log(id).tail().events.some(e => e.kind === "notice" && e.code === "interrupted"), false, "no stop is claimed for an exit that was not seen");
+  boundary.queries[0]!.exitReply.resolve();
+});
+
+test("a Claude app session with no host record that the app is running cannot be stopped from here, and says so", async t => {
+  const f = appNativeModFixture(t, 500);
+  f.registry.get(APP_ID)!.status = "busy";
+  await assert.rejects(f.sessions.interrupt(APP_ID), /Claude 앱에서 직접 중지해 주세요/);
+  f.registry.get(APP_ID)!.status = "idle";
+  await f.sessions.interrupt(APP_ID);
 });
 
 test("a handed-off session the app is running shows the app's state, and a stop says to use the app", async t => {

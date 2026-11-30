@@ -474,26 +474,29 @@ for (const mode of ["rejects", "never answers"] as const) test(`Stop waits for t
   await nextTick();
   assert.ok(lines.some(line => /stop: asking the CLI to interrupt/.test(line)));
   if (mode === "never answers") {
-    // A CLI that is slow to answer is waited for, however long: closing it early would let the next send
-    // start a second writer on the same transcript. The log says so after 10 s.
+    // A CLI that is slow to answer is waited for: the log says so after 10 s, and nothing is dropped.
     t.mock.timers.tick(10_000);
     assert.ok(lines.some(line => /the CLI has not answered the interrupt after 10000 ms; still waiting for it/.test(line)));
-    t.mock.timers.tick(600_000);
+    t.mock.timers.tick(15_000);
     await nextTick();
-    assert.equal(f.peer.frames.some(frame => frame.t === "res"), false, "Stop is still pending");
+    assert.equal(f.peer.frames.some(frame => frame.t === "res"), false, "Stop is still pending before its deadline");
     assert.deepEqual(closed, [], "the CLI was not dropped");
     assert.equal(queries, 1, "and no second query was started");
     assert.equal(f.sessions.summaryOf(f.id)?.state, "running");
-    answer.resolve();
+    // Past the deadline Stop ends the CLI itself rather than hanging: a process that is gone cannot be a second writer.
+    t.mock.timers.tick(5_000);
+    await nextTick();
+    assert.ok(lines.some(line => /gave no answer to the interrupt in 30000 ms; ending it/.test(line)));
   }
   const stopped = await f.peer.take("res");
   assert.equal(stopped.reqId, "stop");
-  // A refusal still reaches the phone as the error it is; an answer is a stop.
+  // A refusal still reaches the phone as the error it is; an answer, or an ended CLI, is a stop.
   assert.equal(stopped.ok, mode !== "rejects");
   if (!stopped.ok) assert.equal(stopped.error, "CLI is gone");
   assert.equal(interrupts, 1);
-  assert.ok(lines.some(line => mode === "rejects" ? /stop: the CLI refused the interrupt \(CLI is gone\); closing it/.test(line) : /stop: interrupted after \d+ ms/.test(line)));
-  assert.deepEqual(closed, [1], "the CLI is closed once its interrupt has been answered or refused");
+  assert.ok(lines.some(line => mode === "rejects" ? /stop: the CLI refused the interrupt \(CLI is gone\); closing it/.test(line) : /stop: interrupted after \d+ ms|ending it/.test(line)));
+  assert.deepEqual(closed, mode === "rejects" ? [1] : [1, 1], "the CLI is closed once its interrupt has been refused; a silent one is ended, then released");
+  answer.resolve();
   assert.equal(f.sessions.summaryOf(f.id)?.state, "idle");
   assert.equal(f.sessions.log(f.id).tail().events.some(e => e.kind === "notice" && e.code === "interrupted"), mode !== "rejects");
   // The connection survived, and the session takes its next message on a fresh query.
