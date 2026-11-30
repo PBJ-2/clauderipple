@@ -59,35 +59,49 @@ export interface Outgoing { clientMsgId: string; text: string; at: number; state
   previews?: string[]; sent?: number; total?: number }
 
 /**
- * Reduce a session's loaded events (ascending seq; gaps allowed, duplicates ignored) and the
- * messages this phone has not seen acknowledged yet.
+ * What a reduction has built so far. `reduce` makes one and folds every event into it; a screen that
+ * receives events in batches keeps one (see IncrementalTimeline) and folds only the new ones, so a
+ * streamed answer does not cost a pass over the whole history per batch. Items are replaced, never
+ * edited, once they are in `items`, so a view taken earlier keeps meaning what it meant.
  */
-export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false): SessionView {
-  const items: Item[] = [];
-  const byKey = new Map<string, number>();
-  const toolOwner = new Map<string, { item: number; tool: number }>();
-  const seenUser = new Set<string>();
-  let state: SessionState | null = null;
-  let figures: Figures | null = null;
-  let model: string | null = null;
-  let effort: Effort | null = null;
-  let turnStartedAt: number | null = null;
-  let lastSeq = 0;
-  // A main response has one current text/thinking segment, independent of turn activity.
-  let streamingKey: string | null = null;
-  // The session commands still waiting for their turn to end, and how many turns have finished.
-  // Turns are numbered only when the conversation's first page is loaded (atStart), so a scrolled
-  // window does not claim to be the whole story.
-  let awaiting: number[] = [];
-  let turns = 0;
+interface Fold {
+  atStart: boolean;
+  items: Item[];
+  byKey: Map<string, number>;
+  toolOwner: Map<string, { item: number; tool: number }>;
+  seenUser: Set<string>;
+  state: SessionState | null;
+  figures: Figures | null;
+  model: string | null;
+  effort: Effort | null;
+  turnStartedAt: number | null;
+  lastSeq: number;
+  /** A main response has one current text/thinking segment, independent of turn activity. */
+  streamingKey: string | null;
+  /** The session commands still waiting for their turn to end, as item indexes. */
+  awaiting: number[];
+  /** How many turns have finished. Turns are numbered only when the conversation's first page is
+   * loaded (atStart), so a scrolled window does not claim to be the whole story. */
+  turns: number;
+}
+
+function newFold(atStart: boolean): Fold {
+  return {
+    atStart, items: atStart ? [{ type: "start", key: "start", ver: "1" }] : [], byKey: new Map(atStart ? [["start", 0]] : []),
+    toolOwner: new Map(), seenUser: new Set(), state: null, figures: null, model: null, effort: null, turnStartedAt: null, lastSeq: 0,
+    streamingKey: null, awaiting: [], turns: 0,
+  };
+}
+
+/** Fold events (ascending seq, past everything already folded; gaps allowed, duplicates ignored) into `fold`. */
+function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
+  const { items, byKey, toolOwner, seenUser, atStart } = fold;
+  let { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns } = fold;
   const finishStream = (): void => {
     if (streamingKey === null) return;
     const index = byKey.get(streamingKey);
     const item = index === undefined ? undefined : items[index];
-    if (item?.type === "assistant" || item?.type === "thinking") {
-      item.streaming = false;
-      item.ver += "s";
-    }
+    if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
     streamingKey = null;
   };
   const put = (item: Item): void => {
@@ -99,7 +113,6 @@ export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoin
     if (at === undefined) { byKey.set(item.key, items.length); items.push(item); }
     else items[at] = item;
   };
-  if (atStart) put({ type: "start", key: "start", ver: "1" });
   for (const e of events) {
     if (e.seq <= lastSeq) continue;
     lastSeq = e.seq;
@@ -229,15 +242,65 @@ export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoin
         break;
     }
   }
+  Object.assign(fold, { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns });
+}
+
+/** What the folded events and the unacknowledged messages show. The fold itself is not touched. */
+function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
+  const items = fold.items.slice();
+  const added = new Map<string, number>();
   for (const o of outbox) {
-    if (seenUser.has(o.clientMsgId)) continue;
+    if (fold.seenUser.has(o.clientMsgId)) continue;
     // The version carries the upload's progress too, so a row redraws as its chunks go.
-    put({ type: "user", key: `u${o.clientMsgId}`, ver: `${o.state}${o.sent ?? ""}/${o.total ?? ""}${o.error ? `:${o.error}` : ""}`, text: o.text, at: o.at, queued: o.state, clientMsgId: o.clientMsgId,
-      ...(o.error ? { error: o.error } : {}), ...(o.previews?.length ? { previews: o.previews } : {}), ...(o.sent !== undefined ? { progress: { sent: o.sent, total: o.total ?? 0 } } : {}) });
+    const item: Item = { type: "user", key: `u${o.clientMsgId}`, ver: `${o.state}${o.sent ?? ""}/${o.total ?? ""}${o.error ? `:${o.error}` : ""}`, text: o.text, at: o.at, queued: o.state, clientMsgId: o.clientMsgId,
+      ...(o.error ? { error: o.error } : {}), ...(o.previews?.length ? { previews: o.previews } : {}), ...(o.sent !== undefined ? { progress: { sent: o.sent, total: o.total ?? 0 } } : {}) };
+    const at = fold.byKey.get(item.key) ?? added.get(item.key);
+    if (at === undefined) { added.set(item.key, items.length); items.push(item); }
+    else items[at] = item;
   }
-  if (state !== "running" && state !== "starting") finishStream();
+  if (fold.state !== "running" && fold.state !== "starting" && fold.streamingKey !== null) {
+    const index = fold.byKey.get(fold.streamingKey);
+    const item = index === undefined ? undefined : items[index];
+    if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
+  }
   const open = items.filter((i): i is Extract<Item, { type: "permission" }> => i.type === "permission" && i.decision === null);
-  return { items, state, figures, model, effort, open, turnStartedAt, lastSeq };
+  return { items, state: fold.state, figures: fold.figures, model: fold.model, effort: fold.effort, open, turnStartedAt: fold.turnStartedAt, lastSeq: fold.lastSeq };
+}
+
+/**
+ * Reduce a session's loaded events (ascending seq; gaps allowed, duplicates ignored) and the
+ * messages this phone has not seen acknowledged yet.
+ */
+export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false): SessionView {
+  const fold = newFold(atStart);
+  foldEvents(fold, events);
+  return viewOf(fold, outbox);
+}
+
+/**
+ * `reduce` for a screen that gets its events in batches: the same view for the same inputs, but
+ * only the events past the ones already folded are folded again. A list that is not an extension of
+ * the last one (an older page prepended, an event replaced, another session, a changed `atStart`)
+ * starts over, so the answer never differs from `reduce`'s.
+ */
+export class IncrementalTimeline {
+  private fold: Fold | null = null;
+  private seen: readonly SessionEvent[] = [];
+  view(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false): SessionView {
+    let fold = this.fold;
+    if (!fold || fold.atStart !== atStart || !extendsList(this.seen, events)) { fold = this.fold = newFold(atStart); this.seen = []; }
+    if (events.length > this.seen.length) foldEvents(fold, this.seen.length ? events.slice(this.seen.length) : events);
+    this.seen = events;
+    return viewOf(fold, outbox);
+  }
+}
+
+/** `next` starts with exactly the events of `prev` (the same objects, in the same places). */
+function extendsList(prev: readonly SessionEvent[], next: readonly SessionEvent[]): boolean {
+  if (next === prev) return true;
+  if (next.length < prev.length) return false;
+  for (let i = 0; i < prev.length; i++) if (next[i] !== prev[i]) return false;
+  return true;
 }
 
 export type ActivityRow = { type: "tool"; tool: ToolView } | (Extract<Item, { type: "subagent" }> & { call?: ToolView });
