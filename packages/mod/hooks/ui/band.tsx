@@ -68,7 +68,7 @@ export type BandMood = { signal: Extract<Signal, 'waiting' | 'working' | 'error'
 
 /**
  * Waiting while Auto picks; an error while the router does not answer; working while a request is
- * out; an error when the last request failed; amber (red from 95%) with the hottest plan window as
+ * out; an error when the last request failed (not one the person cancelled); amber (red from 95%) with the hottest plan window as
  * its gauge once that window is past 80% and the band shows limits; asleep once the cache has run
  * out and fading in its last minutes (not while keep-warm holds it); else still. The states at rest
  * are dimmed when Auto is off or paused. Read from whole minutes and 5% steps, as the band's facts
@@ -79,7 +79,7 @@ export function bandMood(frame: Frame, view: DashboardView, pressable = true): B
   if (view.effort.mode === 'deciding') return { signal: 'waiting', dim: false }
   if (view.notice && view.notice === t(frame.lang, 'band.routerDown')) return { signal: 'error', dim: false }
   if (view.isWorking) return { signal: 'working', dim: false }
-  if (view.route && !view.route.ok && !view.route.resent) return { signal: 'error', dim: false }
+  if (view.route && !view.route.ok && !view.route.resent && !view.route.aborted) return { signal: 'error', dim: false }
   // The hottest window the band draws: the host's own reading can be another account's or provider's.
   const shown = bandShownLimits(frame, view, pressable)
   const hottest = shown.length ? Math.max(...shown) : null

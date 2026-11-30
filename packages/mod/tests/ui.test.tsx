@@ -1380,6 +1380,18 @@ test('the band\'s glyph says what it is doing: waiting, working, error, warning,
   expect(new Set(Object.values(sources)).size).toBe(9)
 })
 
+test('a request the person stopped does not turn the glyph red, and the next one that succeeds leaves it still', () => {
+  const record: StatusRequest = { at: '2026-10-10T13:19:10', source: 'gpt-6-1-sol@high', target: 'gpt-6.1-sol', provider: 'chatgpt', status: 200, ok: true, ms: 2140 }
+  // The router logs a cancelled request as ok:false with status "aborted" (proxy.ts finish).
+  const stopped = routeOf({ ...record, ok: false, status: 'aborted', note: 'client closed' })
+  expect(stopped).toMatchObject({ ok: false, aborted: true })
+  expect(routeOf({ ...record, ok: false, status: 529 }).aborted).toBeUndefined()
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: stopped })).toEqual({ signal: 'idle', dim: false })
+  // A real failure still turns it red, and the next success replaces the last route and clears it.
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: routeOf({ ...record, ok: false, status: 529 }) })).toEqual({ signal: 'error', dim: false })
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: routeOf(record) })).toEqual({ signal: 'idle', dim: false })
+})
+
 test('the glyph\'s quota gauge reads the windows the band draws, not the host session\'s own reading', () => {
   const host = { kind: 'five_hour' as const, percent: 97, save: false }
   // The host is logged into account A (97%); the band shows the chosen account B (32%).

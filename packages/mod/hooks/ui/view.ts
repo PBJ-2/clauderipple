@@ -48,6 +48,8 @@ export type RouteView = {
   ok: boolean
   resent: boolean
   status: string
+  /** The person cancelled the request (the router logs it "aborted", not ok): not a failure to show. */
+  aborted?: true
   effort?: string
   /** Prompt tokens read from cache, in percent. */
   cachePct?: number
@@ -394,6 +396,7 @@ export function routeOf(record: StatusRequest): RouteView {
     seconds: record.ms / 1000,
   }
   const cache = cachePercent(record.usage)
+  if (String(record.status) === 'aborted') route.aborted = true
   if (record.effort) route.effort = record.effort
   if (cache !== undefined) route.cachePct = cache
   const rate = outputRate(record)
