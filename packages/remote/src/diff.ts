@@ -320,7 +320,8 @@ async function assemble(root: string, entries: Entry[], refs: string[], cut: boo
     const capped = capBytes(out.stdout.toString("utf8"), DIFF_FILE_BYTES);
     patches[index] = capped.text;
     collected += Buffer.byteLength(capped.text);
-    if (overflowed) { truncated = true; partial[index] = true; }
+    // A patch between the display limit and git's read limit is cut here, not by the overflow: say so.
+    if (overflowed || capped.cut) { truncated = true; partial[index] = true; }
   });
   // Fresh files carry their content as added lines. Read them together; each read is bounded.
   const fresh = kept.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.fresh);

@@ -233,6 +233,17 @@ test("a patch far past git's own output is read only up to the cap, and the file
   assert.ok(Buffer.byteLength(huge.patch) <= 200 * 1024);
 });
 
+test("a tracked patch between the display limit and git's read limit is cut and says so", async t => {
+  const dir = repo(t, { "mid.txt": "small\n" });
+  // About 230 KiB of patch: over the 200 KiB shown, under the 264 KiB git is read up to, so git itself never overflows.
+  write(dir, { "mid.txt": `${"m".repeat(230 * 1024)}\n` });
+  const view = await diffView(dir);
+  const mid = byPath(view, "mid.txt");
+  assert.ok(Buffer.byteLength(mid.patch) <= 200 * 1024 && mid.patch !== "", "the patch is shown up to the limit");
+  assert.equal(mid.cut, true, "and the file says it is not whole");
+  assert.equal(view.truncated, true);
+});
+
 test("more files than the listing allows are dropped, and the counts are still complete", async t => {
   const dir = repo(t, { "base.txt": "base\n" });
   const names: Record<string, string> = {};
