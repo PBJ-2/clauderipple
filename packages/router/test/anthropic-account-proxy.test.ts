@@ -17,7 +17,7 @@ import { DEFAULTS, type Config } from "../src/config.ts";
 import { UpstreamHealth } from "../src/health.ts";
 import { Logger } from "../src/log.ts";
 import { ObservedClaudeCodeAuth } from "../src/providers/anthropic-observed.ts";
-import { ClaudeCodeAuthStore } from "../src/providers/anthropic.ts";
+import { ClaudeCodeAuthStore, type ClaudeCodeCredentialReaders } from "../src/providers/anthropic.ts";
 import { readClaudeAccountsFile, removeClaudeAccount, replaceClaudeOAuthAccount, saveClaudeOAuthAccount, updateClaudeAccount } from "../src/providers/anthropic-accounts.ts";
 import { loginAuthKey } from "../src/providers/anthropic-identity.ts";
 import { Proxy } from "../src/proxy.ts";
@@ -48,7 +48,7 @@ const FAMILY_ROUTES: Config["routes"] = {
   "claude-sonnet-4-8": { provider: "claude", model: "claude-sonnet-5-5" },
 };
 
-async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: Config["providers"][string] = POOL, clientBeta = "claude-code-20250219,prompt-caching-scope-2026-01-05") {
+async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: Config["providers"][string] = POOL, clientBeta = "claude-code-20250219,prompt-caching-scope-2026-01-05", extra: { readers?: ClaudeCodeCredentialReaders; observe?: boolean; accounts?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-native-account-proxy-"));
   const ca = createCa({ cn: "clauderipple native account test" });
   const leaf = createLeaf({ host: "localhost", caCertPem: ca.certPem, caKeyPem: ca.keyPem });
@@ -84,11 +84,13 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
   const upstreamPort = (upstream.address() as net.AddressInfo).port;
 
   const observed = new ObservedClaudeCodeAuth();
-  observed.observe([
-    "authorization", "Bearer current-token",
-    "anthropic-version", "2023-06-01",
-    "anthropic-client-current-only", "current-fingerprint",
-  ]);
+  if (extra.observe !== false) {
+    observed.observe([
+      "authorization", "Bearer current-token",
+      "anthropic-version", "2023-06-01",
+      "anthropic-client-current-only", "current-fingerprint",
+    ]);
+  }
   const stored = saveClaudeOAuthAccount(home, {
     accessToken: "stored-token",
     refreshToken: "stored-refresh",
@@ -103,6 +105,11 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     accountId: "third-upstream-uuid",
     email: "third@example.test",
   });
+
+  if (extra.accounts === false) {
+    removeClaudeAccount(home, stored.id);
+    removeClaudeAccount(home, third.id);
+  }
 
   const proxyPort = await freePort();
   const cfg: Config = {
@@ -122,7 +129,7 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     home,
     requests,
     observedClaudeCodeAuth: observed,
-    claudeCodeCredentialReaders: noClaudeCodeCredentialReaders,
+    claudeCodeCredentialReaders: extra.readers ?? noClaudeCodeCredentialReaders,
     upstreamPort,
     upstreamAgent: new https.Agent({ ca: ca.certPem }),
   });
@@ -130,7 +137,7 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
 
   let lastHeaders: Record<string, string> = {};
   const open: tls.TLSSocket[] = [];
-  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string; leaveOpen?: boolean } = {}): Promise<number> => {
+  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string; leaveOpen?: boolean; leaveAfterMs?: number } = {}): Promise<number> => {
     const socket = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -157,6 +164,12 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
       `anthropic-beta: ${clientBeta}\r\n` +
       `content-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
     );
+    // A client that gives up: it leaves this long after sending, whatever has been answered.
+    if (options.leaveAfterMs !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, options.leaveAfterMs));
+      secure.destroy();
+      return 0;
+    }
     // With `until`, read until that text has arrived (and no longer: the stream may still be open).
     // A refusal never carries it, so a non-200 head ends the read too, and nothing waits past 5 s.
     const first = options.until !== undefined
@@ -698,6 +711,39 @@ test("a gzip answer's thread is recorded before a continue that follows its mess
     assert.equal(await rig.send("gz", { model: "claude-opus-5@high", content: "a tool result", previous: "msg_gzip_1" }), 200);
     assert.equal(sentEffort(rig, 0), "xhigh");
     assert.equal(sentEffort(rig, 1), "xhigh", "the continue repeats the effort of the thread whose answer was still being inflated");
+  } finally {
+    await rig.stop();
+  }
+});
+
+const delayMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const validLogin = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-token", expiresAt: Date.now() + 3_600_000 } });
+
+// The Keychain's first read can take seconds. A client that cancels in that wait has already fired its
+// close; the abort handler installed afterwards never ran, so the turn went out anyway.
+test("a client that leaves during the Keychain's first read does not start an upstream turn", async () => {
+  const rig = await nativeRig(() => ({ status: 200 }), POOL, undefined, {
+    observe: false,
+    accounts: false,
+    readers: { keychain: () => null, credentialsFile: () => null, keychainAsync: async () => { await delayMs(400); return validLogin; } },
+  });
+  try {
+    await rig.send("cancelled", { auth: "", leaveAfterMs: 100 });
+    await delayMs(700);
+    assert.equal(rig.seen.length, 0, "nothing reached the upstream for a turn nobody waits for");
+  } finally {
+    await rig.stop();
+  }
+});
+
+test("a turn an observed login can answer does not wait for the Keychain's first read", async () => {
+  const rig = await nativeRig(() => ({ status: 200 }), POOL, undefined, {
+    readers: { keychain: () => null, credentialsFile: () => null, keychainAsync: () => new Promise<string | null>(() => {}) },
+  });
+  try {
+    const status = await Promise.race([rig.send("observed"), delayMs(3_000).then(() => "waited")]);
+    assert.equal(status, 200);
+    assert.equal(rig.seen.length, 1);
   } finally {
     await rig.stop();
   }

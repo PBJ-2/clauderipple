@@ -2513,6 +2513,13 @@ export class Proxy {
         });
       };
 
+      // A client that left while this turn waited (the Keychain's first read, a photo's disk read) has
+      // already fired its close: the abort handler above was installed after it and never runs, so
+      // nothing would stop the turn. It does not start an upstream call.
+      if (clientClosed || res.destroyed) {
+        finish("-", 0, "client closed", true, { upstreamCalled: false });
+        return;
+      }
       send(headers);
       } catch (error) {
         finish("502", 0, `request dispatch error: ${(error as Error).message}`);
