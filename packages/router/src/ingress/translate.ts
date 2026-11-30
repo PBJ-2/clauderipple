@@ -477,8 +477,11 @@ export class ResponsesEventMapper {
 
   private summary = "";
   private readonly compaction: boolean;
+  /** Applied to an upstream error message before it is recorded or emitted: an upstream may echo the credential it was given. */
+  private readonly redact: (text: string) => string;
 
-  constructor(model: string, translation?: ToolTranslation, compaction = false) {
+  constructor(model: string, translation?: ToolTranslation, compaction = false, redact: (text: string) => string = (text) => text) {
+    this.redact = redact;
     this.model = model;
     this.translation = translation;
     this.compaction = compaction;
@@ -618,7 +621,7 @@ export class ResponsesEventMapper {
     if (type === "message_stop") return [...out, ...this.finish(true)];
     if (type === "error") {
       const error = object(event.error);
-      const failure = { message: string(error?.message) ?? "Anthropic upstream error", type: string(error?.type) ?? "api_error" };
+      const failure = { message: this.redact(string(error?.message) ?? "Anthropic upstream error"), type: string(error?.type) ?? "api_error" };
       this.failure = failure;
       return [...out, ...this.settleTool(), { type: "error", error: { ...failure, code: null } }];
     }

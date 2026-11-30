@@ -14,16 +14,26 @@ import { RequestLog } from "../src/requestlog.ts";
 import type { ClaudeAccountAuthPool } from "../src/providers/anthropic-account-pool.ts";
 import type { Config } from "../src/config.ts";
 
-type Mode = "ok" | "json-error" | "stream-error";
+type Mode = "ok" | "json-error" | "stream-error" | "echo-json" | "echo-stream";
 let mode: Mode = "ok";
 let hits = 0;
 const errorBody = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+const echoBody = { type: "error", error: { type: "authentication_error", message: "invalid x-api-key: upstream-key" } };
 const upstream = http.createServer((req, res) => {
   req.resume();
   req.on("end", () => {
     hits++;
     if (mode === "json-error") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(errorBody));
+      return;
+    }
+    if (mode === "echo-json") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(echoBody));
+      return;
+    }
+    if (mode === "echo-stream") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}\n\nevent: error\ndata: ${JSON.stringify(echoBody)}\n\n`);
       return;
     }
     if (mode === "stream-error") {
@@ -110,6 +120,19 @@ test("a streamed upstream error reaches a Chat client as an error chunk and the 
   const plain = await call("/v1/responses", responses);
   assert.equal(plain.status, 502);
   assert.equal(JSON.parse(plain.text).error.message, "Overloaded");
+});
+
+test("an upstream error that echoes the credential never carries it to the client", async () => {
+  for (const next of ["echo-stream", "echo-json"] as const) {
+    mode = next;
+    for (const [pathname, body] of [["/v1/chat/completions", chat], ["/v1/responses", responses]] as const) {
+      for (const stream of [true, false]) {
+        const response = await call(pathname, { ...body, stream });
+        assert.doesNotMatch(response.text, /upstream-key/, `${next} ${pathname} stream=${stream}`);
+        assert.match(response.text, /\[REDACTED\]/, `${next} ${pathname} stream=${stream}`);
+      }
+    }
+  }
 });
 
 test("a client that leaves while the login is being picked costs no upstream turn", async () => {

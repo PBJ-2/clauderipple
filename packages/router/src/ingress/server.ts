@@ -564,7 +564,7 @@ export class OpenAiIngress {
       const mapped = httpStatusError(response.statusCode ?? 502, safeText);
       return { status: mapped.status, bytes: sendJson(res, mapped.status, mapped.error), ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}), note: `upstream ${response.statusCode ?? 0}` };
     }
-    const mapper = new ResponsesEventMapper(model, translation, compaction);
+    const mapper = new ResponsesEventMapper(model, translation, compaction, (text) => redactErrorText(text, credentialHeaderValues(Object.entries(headers))));
     const account = poolCredential?.ownerId ? { account: poolCredential.ownerId } : {};
     let bytes = 0;
     // Each event is formatted once; a write the socket could not take at once pauses the upstream
@@ -587,7 +587,7 @@ export class OpenAiIngress {
     /** An upstream failure, stated rather than ended as an empty success: the client gets the error and the row the status. */
     const failed = (): Outcome => {
       const failure = mapper.failure!;
-      const message = redactErrorText(failure.message, credentialHeaderValues(Object.entries(headers)));
+      const message = failure.message; // already redacted by the mapper, so the stream, the JSON error and the log agree
       const status = upstreamErrorStatus(failure.type);
       this.deps.log.warn(`OPENAI ingress upstream error (${model}): ${failure.type}: ${message.slice(0, 400)}`);
       const note = `upstream error ${failure.type}`;
