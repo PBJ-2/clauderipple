@@ -10,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import zlib from "node:zlib";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -37,7 +38,7 @@ function freePort(): Promise<number> {
 
 type Seen = { authorization?: string; apiKey?: string; currentOnly?: string; beta?: string; body: Record<string, unknown> };
 /** `chunks`, when given, are written one by one as an event stream, and the end waits `holdEndMs`. */
-type Reply = { status: number; headers?: Record<string, string>; body?: string; chunks?: string[]; holdEndMs?: number };
+type Reply = { status: number; headers?: Record<string, string>; body?: string; chunks?: (string | Buffer)[]; holdEndMs?: number };
 
 const POOL: Config["providers"][string] = { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-opus-5" }] };
 
@@ -128,7 +129,8 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
   await proxy.listen();
 
   let lastHeaders: Record<string, string> = {};
-  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string } = {}): Promise<number> => {
+  const open: tls.TLSSocket[] = [];
+  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string; leaveOpen?: boolean } = {}): Promise<number> => {
     const socket = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -172,7 +174,9 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
         secure.on("data", onData);
       })
       : await new Promise<Buffer>((resolve) => secure.once("data", (chunk: Buffer) => setTimeout(() => resolve(chunk), 30)));
-    secure.destroy();
+    // A client that has read the answer keeps its connection (the CLI does), so the upstream is not cut.
+    if (options.leaveOpen) open.push(secure);
+    else secure.destroy();
     const head = first.toString("latin1").split("\r\n\r\n")[0] ?? "";
     const parsed: Record<string, string> = {};
     for (const line of head.split("\r\n").slice(1)) {
@@ -196,6 +200,7 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     send,
     lastHeaders: () => lastHeaders,
     stop: async () => {
+      for (const socket of open) socket.destroy();
       proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       fs.rmSync(home, { recursive: true, force: true });
@@ -668,6 +673,31 @@ test("a streamed answer's effort is remembered at message_stop, before the upstr
     assert.equal(await rig.send("streamed", { model: "claude-opus-5@high", stream: true, until: "message_stop", content: "a tool result", previous: "msg_effort_1" }), 200,
       "the continue already finds its thread's effort");
     assert.equal(sentEffort(rig, 1), "xhigh");
+  } finally {
+    await rig.stop();
+  }
+});
+
+// A gzip answer is inflated off the loop, so its `message_stop` is read a moment after the client has
+// it. The libuv pool is kept busy here to make that moment long: the `continue` must still find the
+// effort its thread went out with (it waits for the inflater), not route before it is recorded.
+test("a gzip answer's thread is recorded before a continue that follows its message_stop is routed", async () => {
+  let answered = 0;
+  const rig = await nativeRig((seen) => {
+    const id = `msg_gzip_${++answered}`;
+    if (seen.body.stream !== true) return { status: 200, body: JSON.stringify({ id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: {} }) };
+    // Four tasks fill the pool's four threads; the proxy's inflater work queues behind them.
+    for (let i = 0; i < 4; i++) crypto.pbkdf2("x", "y", 700_000, 64, "sha512", () => {});
+    const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    const plain = event("message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: { input_tokens: 1, output_tokens: 0 } } })
+      + event("message_stop", { type: "message_stop" });
+    return { status: 200, headers: { "content-encoding": "gzip" }, holdEndMs: 1_000, chunks: [zlib.gzipSync(plain)] };
+  });
+  try {
+    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", stream: true, leaveOpen: true, content: "[[ripple: claude-opus-5@xhigh]]\nreview this" }), 200);
+    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", content: "a tool result", previous: "msg_gzip_1" }), 200);
+    assert.equal(sentEffort(rig, 0), "xhigh");
+    assert.equal(sentEffort(rig, 1), "xhigh", "the continue repeats the effort of the thread whose answer was still being inflated");
   } finally {
     await rig.stop();
   }

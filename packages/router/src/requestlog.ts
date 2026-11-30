@@ -328,6 +328,32 @@ export class ResponseUsageTap {
     return this.encoding !== null && this.enabled && this.inflater !== null;
   }
 
+  /** True when the response is compressed and read through an inflater, which lags the bytes fed to it. */
+  get compressed(): boolean {
+    return this.encoding !== null && this.enabled;
+  }
+
+  /**
+   * Resolves once everything fed so far has been inflated and read. A client that already holds those
+   * bytes may act on them (a `continue` after `message_stop`); this is what that action waits for, so it
+   * finds what the answer recorded. The inflater's own order does the work: the flush is queued behind
+   * every earlier write, and the plain output of those writes is delivered before its callback.
+   */
+  caughtUp(): Promise<void> {
+    const inflater = this.inflater;
+    if (!inflater) return Promise.resolve();
+    if (inflater.destroyed || inflater.writableEnded) return this.inflated ?? Promise.resolve();
+    return new Promise<void>((resolve) => {
+      try {
+        inflater.flush(zlib.constants.Z_SYNC_FLUSH, () => resolve());
+      } catch {
+        resolve();
+      }
+      // A flush a failed or destroyed inflater never answers must not hold a turn.
+      inflater.once("close", () => resolve());
+    });
+  }
+
   /** What was observed so far; for a compressed stream use `done()`, which waits for the inflater to drain. */
   finish(): ObservedResponse {
     if (!this.enabled) return {};
@@ -439,7 +465,8 @@ export class ResponseUsageTap {
         if (typeof delta?.stop_reason === "string") this.stopReason = delta.stop_reason;
       } else if ((this.event === "message_stop" || body.type === "message_stop") && this.messageId !== undefined) {
         // The answer is whole here; a client may act on it before the upstream closes the stream.
-        // A compressed stream is read only at its end, so it reports nothing early.
+        // A compressed stream reports as it is inflated, a moment after its bytes went out; a request
+        // that follows waits for that (caughtUp).
         this.onMessageStop?.(this.messageId);
       }
     } catch {

@@ -353,6 +353,10 @@ export class Proxy {
   private readonly threadAffinity = new ThreadAffinity();
   /** The effort each native answer went out with, which a `continue` of its thread must repeat. */
   private readonly threadEffort = new ThreadAffinity<ThreadEffort>();
+  /** Compressed answers still arriving: their inflater lags the bytes the client already has. */
+  private readonly inflatingTaps = new Set<ResponseUsageTap>();
+  /** Answers whose upstream has ended and whose compressed tail is still being read for what a `continue` needs. */
+  private readonly finalizing = new Set<Promise<void>>();
   private readonly thinkingOrigins = new ThinkingOrigins();
   readonly providerHealth = new ProviderHealth();
   readonly modelHealth = new ModelHealth();
@@ -1140,6 +1144,7 @@ export class Proxy {
       if (kind === "auto-mode-classifier") record.purpose = "auto-mode-classifier";
       if (searchBackend && kind === "web-fetch") record.purpose = "web-fetch";
     }
+    if (json && (json.thread as { type?: unknown } | undefined)?.type === "continue") await this.awaitFinalizing();
     // Pool affinity must distinguish workers whose injected first 4000 characters are identical.
     // Capture before routing/sanitizing rewrites the prompt; retries use exactly this same identity.
     // Metadata-less side requests retain their shared cache-class key, never a per-request id.
@@ -2421,6 +2426,7 @@ export class Proxy {
           threadRoute && status >= 200 && status < 300
             ? messageId => { if (threadRoute) this.threadEffort.remember(messageId, threadRoute); } : undefined,
         ) : undefined;
+        if (tap?.compressed) this.inflatingTaps.add(tap);
         // An error body is the only thing that says why the provider refused; keep its head for the
         // log and the Logs page. A DeepSeek 401 went unexplained for a day because only the status
         // code was recorded (2026-09-15).
@@ -2483,11 +2489,24 @@ export class Proxy {
           finish(String(status), bytes, note);
         };
         upRes.on("end", () => {
-          if (tap?.pending) void tap.done().then(complete);
-          else complete(tap?.finish() ?? {});
+          if (tap) this.inflatingTaps.delete(tap);
+          if (!tap?.pending) {
+            complete(tap?.finish() ?? {});
+            return;
+          }
+          // The client may already hold the whole answer and send its `continue`; that request waits
+          // for this (see awaitFinalizing) so it finds the thread recorded, as it did when the end
+          // decoded and recorded in one step.
+          const settled = tap.done().then(complete);
+          const forget = (): void => { this.finalizing.delete(settled); };
+          this.finalizing.add(settled);
+          settled.then(forget, forget);
         });
         // A response cut off before its end leaves the inflater open; release it.
-        upRes.on("close", () => { if (!upRes.complete) tap?.dispose(); });
+        upRes.on("close", () => {
+          if (tap) this.inflatingTaps.delete(tap);
+          if (!upRes.complete) tap?.dispose();
+        });
         upRes.on("error", (e) => {
           finish(String(status), bytes, `upstream stream error ${(e as Error).message}`);
           res.destroy();
@@ -2834,6 +2853,22 @@ export class Proxy {
     // OAuth labels are derived from account emails, not operator-supplied key labels.
     const label = !credential.ownerId && credential.label ? redactErrorText(credential.label, secrets, 80) : "";
     return label || (ordinal >= 0 ? `#${ordinal + 1}` : owner?.slice(0, 8) ?? "-");
+  }
+
+  /**
+   * Waits for the answers whose compressed tail is still being read, so a `continue` is routed after the
+   * thread it names is recorded. What is waited for is only inflation of bytes already received (ms);
+   * the cap is for a stuck inflater, which must never hold a turn.
+   */
+  private async awaitFinalizing(): Promise<void> {
+    if (this.finalizing.size === 0 && this.inflatingTaps.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    const cap = new Promise<void>((resolve) => { timer = setTimeout(resolve, 2000); timer.unref(); });
+    await Promise.race([
+      Promise.allSettled([...this.finalizing, ...[...this.inflatingTaps].map((tap) => tap.caughtUp())]),
+      cap,
+    ]);
+    clearTimeout(timer);
   }
 
   /** The conversation that produced the answer a `continue` names, when this router remembers it. */
