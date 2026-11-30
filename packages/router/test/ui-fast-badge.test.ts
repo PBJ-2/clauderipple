@@ -13,7 +13,7 @@ const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui"
 
 type FakeNode = { tag: string; className: string; textContent: string; attrs: Record<string, string>; children: FakeNode[] };
 type Record_ = { id: string; at: string; ms: number; kind: string; source: string; target: string; provider: string; ok: boolean; status: number; requestedTier?: string; servedTier?: string; effort?: string; account?: string; accountLabel?: string; credential?: string };
-type Builders = { requestRow: (record: Record_) => FakeNode; requestDetail: (record: Record_) => FakeNode; render: (records: Record_[], expanded?: string) => FakeNode[] };
+type Builders = { requestRow: (record: Record_) => FakeNode; requestDetail: (record: Record_) => FakeNode; render: (records: Record_[], expanded?: string, open?: boolean) => FakeNode[] };
 
 function sourceBetween(source: string, from: string, to: string): string {
   const start = source.indexOf(from);
@@ -53,14 +53,14 @@ function load(configuredProviders: Record<string, unknown> = {}): Builders {
   const tbody = { children: [] as FakeNode[], replaceChildren(...nodes: FakeNode[]) { rows = nodes; this.children = nodes; } };
   const stubs = {
     t, document, Node: Node_, CURRENT_LANG: "en",
-    $: (selector: string) => selector === "#requests-table tbody" ? tbody : { closest: () => scroll, hidden: false },
+    $: (selector: string) => selector === "#requests-table tbody" ? tbody : { closest: () => scroll, hidden: false, setAttribute() {} },
     currentConfig: null, configuredProviders,
     timeOf: () => "12:00", formatSeconds: () => "1s", formatNumber: (n: number) => String(n),
     // The row names a provider as Status does, with its vendor's dot.
     providerClass: () => "provider-chatgpt", providerLabel: (name: string) => name, providerTitle: (name: string) => name, providerDisplayName: (name: string) => name, providerEntry: () => undefined, providerHue: () => "#10a37f",
-    requestRows: [], expandedRequestId: null, rows: () => rows,
+    rows: () => rows,
   };
-  return new Function(...Object.keys(stubs), `${code}; return { requestRow, requestDetail, render(records, expanded) { requestRows = records; expandedRequestId = expanded; renderRequests(records); return rows(); } };`)(...Object.values(stubs)) as Builders;
+  return new Function(...Object.keys(stubs), `${code}; return { requestRow, requestDetail, render(records, expanded, open = false) { renderRequests({ id: "requests", records, expandedId: expanded, open }); return rows(); } };`)(...Object.values(stubs)) as Builders;
 }
 
 function walk(node: FakeNode, visit: (n: FakeNode) => void): void {
@@ -79,6 +79,17 @@ function tags(node: FakeNode): FakeNode[] {
 }
 
 const BASE: Record_ = { id: "req-1", at: "2026-10-26T00:00:00Z", ms: 1200, kind: "messages", source: "gpt-6.1-sol", target: "gpt-6.1-sol", provider: "chatgpt", ok: true, status: 200, effort: "high" };
+
+test("a collapsed request list shows five rows, and opening it keeps request details available", () => {
+  const { render } = load();
+  const records = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `req-${i}` }));
+  assert.equal(render(records).length, 5);
+  assert.equal(render(records, "req-199").length, 5);
+  const expanded = render(records, "req-199", true);
+  assert.equal(expanded.filter((row) => row.className === "request-row").length, 200);
+  assert.equal(expanded.at(-1)?.className, "request-detail");
+  assert.equal(render(records, "req-199").length, 5);
+});
 
 test("a request made on the priority tier carries a FAST badge beside its provider", () => {
   const { requestRow } = load();

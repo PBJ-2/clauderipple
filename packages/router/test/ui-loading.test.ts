@@ -67,8 +67,15 @@ test("a newer read does not discard an older one that is still in flight", () =>
 });
 
 test("every element the loading code names is in the markup", () => {
-  for (const id of ["logs-updating", "logs-usage-error", "models-error", "requests-error", "clients-status", "logs-summary", "models-table", "requests-table"]) {
+  for (const id of ["logs-updating", "logs-usage-error", "models-error", "clients-status", "logs-summary", "models-table"]) {
     assert.ok(indexSource.includes(`id="${id}"`), `index.html has no #${id}`);
     assert.ok(appSource.includes(`#${id}`) || appSource.includes(`"${id}"`), `app.js does not use #${id}`);
+  }
+  for (const list of ["requests", "failed-requests"]) {
+    assert.ok(appSource.includes(`id: "${list}"`));
+    for (const part of ["table", "empty", "error", "toggle"]) {
+      assert.ok(indexSource.includes(`id="${list}-${part}"`), `index.html has no #${list}-${part}`);
+    }
+    assert.ok(indexSource.includes(`aria-controls="${list}-table" aria-expanded="false"`));
   }
 });

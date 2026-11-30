@@ -3,6 +3,7 @@
 const I18N = {
   ko: {
     "quota.creditsBalance": "남은 크레딧 {balance}", "quota.creditsUnlimited": "크레딧 무제한",
+    "logs.recentFailed": "최근 실패 요청", "logs.failedEmpty": "실패한 요청이 없습니다.", "logs.expandRequests": "펼치기", "logs.collapseRequests": "접기",
     "quota.remainingLine": "{window} {percent}% 남음", "quota.showUsed": "사용량으로 보기", "quota.showRemaining": "남은 한도로 보기",
     "limits.active": "사용 중", "limits.stale": "오래된 정보",
     "limits.fiveHour": "5시간", "limits.weekly": "주간", "limits.resetUnknown": "초기화 시간을 알 수 없습니다",
@@ -288,6 +289,7 @@ const I18N = {
   },
   en: {
     "quota.creditsBalance": "{balance} credits remaining", "quota.creditsUnlimited": "Unlimited credits",
+    "logs.recentFailed": "Recent failed requests", "logs.failedEmpty": "No failed requests yet.", "logs.expandRequests": "Expand", "logs.collapseRequests": "Collapse",
     "quota.remainingLine": "{window} {percent}% remaining", "quota.showUsed": "Show usage", "quota.showRemaining": "Show remaining limits",
     "limits.active": "Active", "limits.stale": "Stale",
     "limits.fiveHour": "5-hour", "limits.weekly": "Weekly", "limits.resetUnknown": "Reset time unknown",
@@ -573,6 +575,7 @@ const I18N = {
   },
   zh: {
     "quota.creditsBalance": "剩余积分 {balance}", "quota.creditsUnlimited": "积分不限",
+    "logs.recentFailed": "最近失败的请求", "logs.failedEmpty": "暂无失败的请求。", "logs.expandRequests": "展开", "logs.collapseRequests": "收起",
     "quota.remainingLine": "{window} 剩余 {percent}%", "quota.showUsed": "显示用量", "quota.showRemaining": "显示剩余额度",
     "limits.active": "使用中", "limits.stale": "数据已过期",
     "limits.fiveHour": "5 小时", "limits.weekly": "每周", "limits.resetUnknown": "重置时间未知",
@@ -1161,6 +1164,7 @@ const I18N = {
   },
   ja: {
     "quota.creditsBalance": "残りクレジット {balance}", "quota.creditsUnlimited": "クレジット無制限",
+    "logs.recentFailed": "最近失敗したリクエスト", "logs.failedEmpty": "失敗したリクエストはありません。", "logs.expandRequests": "展開", "logs.collapseRequests": "折りたたむ",
     "quota.remainingLine": "{window} 残り {percent}%", "quota.showUsed": "使用量を表示", "quota.showRemaining": "残りの上限を表示",
     "limits.active": "使用中", "limits.stale": "古い情報",
     "limits.fiveHour": "5時間", "limits.weekly": "週間", "limits.resetUnknown": "リセット時刻は不明です",
@@ -1749,6 +1753,7 @@ const I18N = {
   },
   es: {
     "quota.creditsBalance": "{balance} créditos restantes", "quota.creditsUnlimited": "Créditos ilimitados",
+    "logs.recentFailed": "Solicitudes fallidas recientes", "logs.failedEmpty": "Aún no hay solicitudes fallidas.", "logs.expandRequests": "Expandir", "logs.collapseRequests": "Contraer",
     "quota.remainingLine": "{window} {percent}% restante", "quota.showUsed": "Mostrar uso", "quota.showRemaining": "Mostrar límites restantes",
     "limits.active": "En uso", "limits.stale": "Datos desactualizados",
     "limits.fiveHour": "5 horas", "limits.weekly": "semanal", "limits.resetUnknown": "Hora de reinicio desconocida",
@@ -2337,6 +2342,7 @@ const I18N = {
   },
   pt: {
     "quota.creditsBalance": "{balance} créditos restantes", "quota.creditsUnlimited": "Créditos ilimitados",
+    "logs.recentFailed": "Requisições recentes com falha", "logs.failedEmpty": "Nenhuma requisição com falha.", "logs.expandRequests": "Expandir", "logs.collapseRequests": "Recolher",
     "quota.remainingLine": "{window} {percent}% restante", "quota.showUsed": "Mostrar uso", "quota.showRemaining": "Mostrar limites restantes",
     "limits.active": "Em uso", "limits.stale": "Dados desatualizados",
     "limits.fiveHour": "5 horas", "limits.weekly": "semanal", "limits.resetUnknown": "Horário de redefinição desconhecido",
