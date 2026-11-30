@@ -327,8 +327,11 @@ async function assemble(root: string, entries: Entry[], refs: string[], cut: boo
   const fresh = kept.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.fresh);
   await mapLimit(fresh, PATCH_PARALLEL, async ({ entry, index }) => {
     try {
-      if (collected >= budget) { truncated = true; partial[index] = true; return; }
+      // With the budget spent the body is left out, but the read is bounded and cheap, so the file keeps
+      // its line counts and its binary or deleted status.
+      const spent = collected >= budget;
       const read = await freshFile(root, entry.path);
+      if (spent && read.patch) { truncated = true; partial[index] = true; read.patch = ""; }
       collected += Buffer.byteLength(read.patch);
       if (read.cut) { truncated = true; partial[index] = true; }
       // A file the folder no longer has, or whose bytes are not text, says so; otherwise the listing's

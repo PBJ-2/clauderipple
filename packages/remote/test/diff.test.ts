@@ -244,6 +244,24 @@ test("a tracked patch between the display limit and git's read limit is cut and 
   assert.equal(view.truncated, true);
 });
 
+test("an untracked file keeps its line count and its binary status when the answer's budget is already spent", async t => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 16; i++) files[`big${String(i).padStart(2, "0")}.txt`] = "small\n";
+  const dir = repo(t, files);
+  const changed: Record<string, string | Buffer> = {};
+  for (const name of Object.keys(files)) changed[name] = `${"y".repeat(150 * 1024)}\n`;
+  changed["new-text.txt"] = "one\ntwo\nthree\n";
+  changed["new-binary.dat"] = Buffer.from([0, 1, 2, 3]);
+  write(dir, changed);
+  const view = await diffView(dir);
+  assert.ok(view.files.filter(file => file.path.startsWith("big") && file.patch === "").length > 0, "the tracked patches did spend the budget");
+  const text = byPath(view, "new-text.txt");
+  assert.equal(text.added, 3, "the line count of a file whose body does not fit is kept");
+  assert.equal(text.patch, "");
+  assert.equal(text.cut, true, "and the file says its body is left out");
+  assert.equal(byPath(view, "new-binary.dat").status, "binary", "a binary is still a binary");
+});
+
 test("more files than the listing allows are dropped, and the counts are still complete", async t => {
   const dir = repo(t, { "base.txt": "base\n" });
   const names: Record<string, string> = {};
