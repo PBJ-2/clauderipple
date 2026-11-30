@@ -92,6 +92,22 @@ test("a port, a database name and a user name are not hidden after the flags tha
   }
 });
 
+test("a git commit id is not a secret: it shows as its first 7 characters, and a long hex string elsewhere is still hidden", () => {
+  const full = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b";
+  assert.equal(body("en", "Bash", `git cherry-pick ${full}`), "Approval needed · Run command: git cherry-pick 1a2b3c4");
+  assert.equal(body("en", "Bash", `git revert ${full}`), "Approval needed · Run command: git revert 1a2b3c4");
+  assert.equal(body("en", "Bash", `git reset --hard ${full}`), "Approval needed · Run command: git reset --hard 1a2b3c4");
+  assert.equal(body("en", "Bash", `git -C repo show ${full}`), "Approval needed · Run command: git -C repo show 1a2b3c4");
+  assert.equal(body("en", "Bash", `git checkout abcdef1234 && git rebase -i ${full}~3`), "Approval needed · Run command: git checkout abcdef1 && git rebase -i 1a2b3c4~3");
+  assert.equal(body("en", "Bash", `git log --oneline ${full}..HEAD`), "Approval needed · Run command: git log --oneline 1a2b3c4..HEAD");
+  assert.equal(body("en", "Bash", "git show abcdef1"), "Approval needed · Run command: git show abcdef1");
+  // Not after a git command that takes no commit id, and not for another command.
+  assert.ok(!body("en", "Bash", `git config user.token ${full}`).includes("1a2b3c4"));
+  assert.ok(body("en", "Bash", `git config user.token ${full}`).includes("***"));
+  assert.ok(!body("en", "Bash", `echo ${full} | sha256sum`).includes("1a2b3c4"));
+  assert.ok(!body("en", "Bash", `git show ${full} && curl --token=synthTok1 x`).includes("synthTok1"));
+});
+
 test("an approval with no summary still says what it is", () => {
   assert.equal(body("ko", "Bash", ""), "승인 요청 · 명령 실행");
 });

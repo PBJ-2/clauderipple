@@ -79,9 +79,17 @@ const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
   [/[A-Za-z0-9+_=-]{32,}/g, (run) => /[a-z]/.test(run) && /[A-Z]/.test(run) && /\d/.test(run) ? MASK : run],
 ];
 
+// A commit id is not a secret, though a full one is a 40-digit hex string: after these git subcommands it is shown
+// as its first 7 characters (what `git log --oneline` prints) instead of being masked.
+const GIT_REVISION_COMMANDS = /(?:^|\s)(?:cherry-pick|revert|show|checkout|switch|reset|rebase|log|diff|merge|blame|bisect|describe|rev-parse|restore)(?=\s|$)/;
+const COMMIT_ID = /(?<=\s|\.\.)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w-])/gi;
+function shortenCommitIds(text: string): string {
+  return text.replace(/\bgit\b[^|;&\n]*/g, (command) => GIT_REVISION_COMMANDS.test(command) ? command.replace(COMMIT_ID, (id) => id.slice(0, 7)) : command);
+}
+
 /** Hide what looks like a credential before a command or prompt leaves the computer in a notification. */
 export function redactSecrets(text: string): string {
-  let out = text;
+  let out = shortenCommitIds(text);
   for (const [pattern, replacement] of SECRET_RULES) out = out.replace(pattern, replacement as string);
   return out;
 }
