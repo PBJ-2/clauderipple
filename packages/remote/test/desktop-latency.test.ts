@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Sessions } from "../src/sessions.ts";
 import { bridgeFixture, bridgeId, environmentSession, line, tick } from "./bridge-fixture.ts";
 import type { SessionEvent } from "../src/protocol.ts";
 
@@ -156,6 +158,44 @@ test("attached read-only desktop snapshots notify without polling and detach clo
   assert.equal(f.sessions.log(bridgeId).epoch, before, "an appended line extends the snapshot, it does not replace it");
   f.sessions.watchAttached(new Set());
   assert.equal(closed, 1);
+});
+
+test("a tail advance goes to cursors.json, not through the whole registry; a restart resumes from it unless the registry says otherwise", async t => {
+  const f = bridgeFixture(t, { watchTranscript: () => null });
+  await f.sessions.pollDesktop();
+  f.sessions.log(bridgeId); // the phone opening the session makes it a bridged record
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const host = path.join(f.root, "host");
+  const registry = path.join(host, "sessions.json");
+  const offsetOf = (dir: string, file = "sessions.json") => (JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as { transcriptOffset?: number }[])[0]?.transcriptOffset;
+  // The first advance may change the session's state, which is a registry write of its own; later ones only move the cursor.
+  fs.appendFileSync(f.file, answer("cursor-warm"));
+  f.sessions.tailUnwatched();
+  const started = offsetOf(host);
+  assert.equal(typeof started, "number");
+  fs.appendFileSync(f.file, answer("cursor-a"));
+  f.sessions.tailUnwatched();
+  fs.appendFileSync(f.file, answer("cursor-b"));
+  f.sessions.tailUnwatched();
+  const size = fs.statSync(f.file).size;
+  const mem = () => (f.sessions as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)!.transcriptOffset;
+  assert.equal(mem(), size, "the tail read both lines");
+  assert.equal(offsetOf(host), started, "the registry file was not rewritten for a tail advance");
+  // Shutdown writes what is pending; a new host over the same folder resumes from there.
+  f.sessions.shutdown();
+  const cursors = JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number }>;
+  assert.deepEqual(cursors[bridgeId], { base: started, offset: size });
+  const reopen = () => new Sessions({ dir: host, router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
+  const resumed = reopen();
+  assert.equal((resumed as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, size);
+  resumed.shutdown();
+  // A registry that was rewritten or edited since the cursor began (a different offset) outranks it.
+  const records = JSON.parse(fs.readFileSync(registry, "utf8")) as { transcriptOffset?: number }[];
+  records[0]!.transcriptOffset = 1;
+  fs.writeFileSync(registry, JSON.stringify(records));
+  const edited = reopen();
+  assert.equal((edited as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, 1);
+  edited.shutdown();
 });
 
 test("an attached bridged session stays watched while its registry names no bridge; unattached ones wait for one", async t => {

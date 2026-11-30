@@ -26,7 +26,7 @@ import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnkno
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
 import { isDirectory, macConsent, readableFolder } from "./folders.ts";
-import { readJson, writeFileAtomic } from "./fsutil.ts";
+import { readJson, writeFileAtomic, writeFileAtomicAsync } from "./fsutil.ts";
 import { createWorktree } from "./worktree.ts";
 import { MessageReceipts, OutcomeUnknownError } from "./receipts.ts";
 import { SessionSettings, sessionPermissionRules } from "./session-controls.ts";
@@ -459,6 +459,23 @@ export class Sessions {
   private handingOff = new Map<string, { messages: SdkUserMessage[] }>();
   private shuttingDown = false;
   private file: string;
+  /**
+   * How far each tailed transcript has been read. A tail advances several times a second while a turn
+   * runs, and rewriting and syncing the whole registry (`sessions.json`) for each step cost more than the
+   * tail itself, so an advance is kept in `cursors.json` instead: one small file, written in the
+   * background (one write at a time, so they land in order, and bursts coalesce). Each entry names the
+   * offset `sessions.json` held when the advance began (`base`) and is used on start only while that
+   * is still what the registry says, so any later registry write, or an edited registry, wins over it.
+   * A crash before the write only means the lines after the older offset are read again, and the log
+   * already holds their identities (`lineSeen`).
+   */
+  private cursors = new Map<string, { base: number; offset: number }>();
+  private cursorsFile: string;
+  /** What `sessions.json` last held for each record's offset (written by `save`, or read on start). */
+  private persistedOffsets = new Map<string, number | undefined>();
+  private cursorTimer: ReturnType<typeof setTimeout> | null = null;
+  private cursorWrite: Promise<void> | null = null;
+  private cursorsDirty = false;
   /** Attention per session id, archived session ids, and the activity each phone read up to; kept
    * outside the logs so all three survive a restart. */
   private attention = new Map<string, Attention>();
@@ -687,7 +704,14 @@ export class Sessions {
     // Waits written by an older host sat in `error`; they are waits, so they move to `wait`.
     this.sendQueue.moveWaits(DESKTOP_BUSY, "desktop_busy");
     this.sendQueue.moveWaits(DESKTOP_WAITING, "desktop_waiting");
-    for (const r of readJson<SessionRecord[]>(this.file) ?? []) this.records.set(r.id, r);
+    for (const r of readJson<SessionRecord[]>(this.file) ?? []) { this.records.set(r.id, r); this.persistedOffsets.set(r.id, r.transcriptOffset); }
+    this.cursorsFile = path.join(opts.dir, "cursors.json");
+    try {
+      for (const [id, cursor] of Object.entries(readJson<Record<string, { base?: unknown; offset?: unknown }>>(this.cursorsFile) ?? {})) {
+        const r = this.records.get(id);
+        if (r && typeof cursor?.base === "number" && typeof cursor.offset === "number" && r.transcriptOffset === cursor.base && cursor.offset > cursor.base) r.transcriptOffset = cursor.offset;
+      }
+    } catch { /* a damaged cursor file only means the lines after the registry's offset are read again */ }
     const listState = readJson<ListState>(this.listFile);
     for (const [id, attention] of Object.entries(listState?.attention ?? {})) if (attention?.reason) {
       this.attention.set(id, attention);
@@ -1155,7 +1179,7 @@ export class Sessions {
       return seen;
     });
     if (r.transcriptOffset !== before) {
-      this.save();
+      this.saveCursor(r);
       if (r.desktopBridge) {
         this.refreshBridgeMeta(r);
         const process = this.desktop.liveProcess(desktopId);
@@ -1658,6 +1682,42 @@ export class Sessions {
 
   private save(): void {
     writeFileAtomic(this.file, JSON.stringify([...this.records.values(), ...this.skippedRecords.values()], null, 1));
+    // The registry now holds every record's current offset: the cursors that ran ahead of it are folded in.
+    for (const r of this.records.values()) this.persistedOffsets.set(r.id, r.transcriptOffset);
+    for (const id of [...this.cursors.keys()]) if (this.persistedOffsets.get(id) === this.records.get(id)?.transcriptOffset) this.cursors.delete(id);
+  }
+
+  /** A tail advance: the offset goes to `cursors.json` (see `cursors`), not through the whole registry. */
+  private saveCursor(r: SessionRecord): void {
+    const base = this.persistedOffsets.get(r.id);
+    if (base === undefined || r.transcriptOffset === undefined) { this.save(); return; }
+    this.cursors.set(r.id, { base, offset: r.transcriptOffset });
+    this.cursorsDirty = true;
+    if (this.cursorTimer || this.cursorWrite) return;
+    this.cursorTimer = setTimeout(() => { this.cursorTimer = null; this.writeCursors(); }, 250);
+    this.cursorTimer.unref?.();
+  }
+
+  /** One write at a time, each of the latest state; a change that lands while one runs schedules the next. */
+  private writeCursors(): void {
+    if (this.cursorWrite || !this.cursorsDirty || this.shuttingDown) return;
+    this.cursorsDirty = false;
+    const snapshot = JSON.stringify(Object.fromEntries(this.cursors));
+    this.cursorWrite = writeFileAtomicAsync(this.cursorsFile, snapshot)
+      .catch(error => (this.opts.log ?? console.error)(`[cursors] ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => { this.cursorWrite = null; if (this.cursorsDirty && !this.shuttingDown) this.writeCursors(); });
+  }
+
+  /** The cursors still waiting for their write, written now (on shutdown, with the loop about to end). */
+  private flushCursors(): void {
+    if (this.cursorTimer) clearTimeout(this.cursorTimer);
+    this.cursorTimer = null;
+    // A write already in flight carries an older state; the newest is written after it. If that old one
+    // still lands last, the lines after its offset are read again on start, which the log's dedupe absorbs.
+    if (!this.cursorsDirty && !this.cursorWrite) return;
+    this.cursorsDirty = false;
+    try { writeFileAtomic(this.cursorsFile, JSON.stringify(Object.fromEntries(this.cursors))); }
+    catch (error) { (this.opts.log ?? console.error)(`[cursors] ${error instanceof Error ? error.message : String(error)}`); }
   }
 
   private saveListState(): void {
@@ -3742,6 +3802,7 @@ export class Sessions {
 
   shutdown(): void {
     this.shuttingDown = true;
+    this.flushCursors();
     this.modInbox.close();
     this.settingsJobs.close();
     for (const timer of this.adoptionTimers.values()) clearTimeout(timer);
