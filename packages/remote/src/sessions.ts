@@ -445,7 +445,8 @@ export class Sessions {
   /** Slash commands per session (its init event), and the latest seen anywhere for sessions with none yet. */
   private commandLists = new Map<string, { at: number; list: string[] }>();
   private lastCommands: string[] = [];
-  private figuresAt = new Map<string, { at: number; model: string; epoch: string; cliId: string }>();
+  /** `seq`: for a session with no record, the snapshot's newest seq when read; the snapshot grows in place now, so growth, not a new epoch, says its transcript moved on. */
+  private figuresAt = new Map<string, { at: number; model: string; epoch: string; cliId: string; seq: number }>();
   private lastFigures = new Map<string, string>();
   /** model → the context window the SDK reported for it (`modelUsage`), learned from host sessions and
    * reused for Mac sessions on the same model, which never report one. Kept in `context-windows.json`. */
@@ -1210,7 +1211,10 @@ export class Sessions {
       const previous = this.figuresAt.get(s.id);
       // First materialization is not a replacement: no older snapshot existed to invalidate.
       if (previous && !previous.epoch) previous.epoch = s.epoch;
-      const changed = previous && (previous.model !== s.model || s.epoch && previous.epoch !== s.epoch);
+      if (previous && !previous.seq && !record) previous.seq = s.lastSeq;
+      // A session with no record keeps one snapshot while its transcript only grows: more events than at the last read is a new turn's worth to measure.
+      const grew = !record && !!previous && previous.seq > 0 && s.lastSeq > 0 && s.lastSeq !== previous.seq;
+      const changed = previous && (previous.model !== s.model || s.epoch && previous.epoch !== s.epoch || grew);
       if (wasRunning === undefined || wasRunning || running || changed) {
         const forced = wasRunning === undefined || (wasRunning && !running) || !!changed;
         void this.readFigures(s.id, record?.sdkSessionId ?? s.id, s.model, record?.contextWindow ?? null, forced, true);
@@ -4397,10 +4401,12 @@ export class Sessions {
    */
   private async readFigures(id: string, cliId: string, model: string, contextWindow: number | null, force: boolean, mac: boolean): Promise<void> {
     const epoch = () => this.records.has(id) ? this.log(id).epoch : this.desktop?.snapshot(id)?.epoch ?? "";
-    const scope = { at: this.now(), model, epoch: epoch(), cliId };
+    const scope = { at: this.now(), model, epoch: epoch(), cliId, seq: this.records.has(id) ? 0 : this.desktop?.snapshot(id)?.lastSeq ?? 0 };
     const last = this.figuresAt.get(id);
     const changed = last && (last.model !== model || last.epoch !== scope.epoch || last.cliId !== cliId);
-    if (!force && !changed && scope.at - (last?.at ?? 0) < 15_000) return;
+    // The same snapshot with more in it: read again, but its figures event is still in it, so nothing is dropped first.
+    const grew = !!last && last.seq > 0 && scope.seq > 0 && last.seq !== scope.seq;
+    if (!force && !changed && !grew && scope.at - (last?.at ?? 0) < 15_000) return;
     const hadFigures = this.lastFigures.has(id);
     if (changed) { this.lastFigures.delete(id); this.desktopFigures.delete(id); }
     this.figuresAt.set(id, scope);

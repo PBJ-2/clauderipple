@@ -190,20 +190,23 @@ test("Astra figures use the resolved window over a cached million-token SDK/nati
   assert.equal((await router.figures("s", source, 1_000_000)).contextWindow, null, "unavailable router metadata does not revive a cached million");
 });
 
-test("an idle same-model session refreshes figures after its snapshot epoch changes", async t => {
+test("an idle same-model session refreshes figures after its snapshot grows", async t => {
   const f = fixture(t, { status: "idle" });
   await f.poll();
   const oldEpoch = f.sessions.log(id).epoch;
+  const oldSeq = f.sessions.log(id).lastSeq;
   await f.poll(); // binds the first materialized snapshot
-  fs.appendFileSync(f.transcript, line({ ...user, uuid: "u2", message: { content: "Next epoch" } }));
+  fs.appendFileSync(f.transcript, line({ ...user, uuid: "u2", message: { content: "Next turn" } }));
   f.advance(); await f.poll();
-  assert.notEqual(f.sessions.log(id).epoch, oldEpoch);
+  // The transcript only grew, so the snapshot is extended in place: same epoch, more events.
+  assert.equal(f.sessions.log(id).epoch, oldEpoch);
+  assert.ok(f.sessions.log(id).lastSeq > oldSeq);
   await f.poll();
-  assert.equal(f.asked.length, 2, "idle state and the 15-second throttle do not suppress an epoch refresh");
+  assert.equal(f.asked.length, 2, "idle state and the 15-second throttle do not suppress a refresh after growth");
   assert.equal(f.figureEvents().at(-1)?.kind, "figures");
 });
 
-test("an old figures read cannot overwrite the same model's new epoch", async t => {
+test("an old figures read cannot overwrite the same model's newer read after the snapshot grew", async t => {
   const pending = Promise.withResolvers<Figures>();
   let reads = 0;
   const f = fixture(t, { status: "idle", reply: () => ++reads === 1 ? pending.promise : figures({ contextWindow: 258400 }) });
@@ -211,7 +214,7 @@ test("an old figures read cannot overwrite the same model's new epoch", async t 
   await f.poll();
   fs.appendFileSync(f.transcript, line({ ...user, uuid: "u2", message: { content: "Replacement snapshot" } }));
   f.advance(); await f.poll();
-  assert.notEqual(f.sessions.log(id).epoch, original);
+  assert.equal(f.sessions.log(id).epoch, original, "the snapshot grew in place");
   await f.poll();
   pending.resolve(figures({ contextWindow: 1_000_000 }));
   await new Promise(resolve => setImmediate(resolve));
