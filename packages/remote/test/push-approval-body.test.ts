@@ -108,6 +108,19 @@ test("a git commit id is not a secret: it shows as its first 7 characters, and a
   assert.ok(!body("en", "Bash", `git show ${full} && curl --token=synthTok1 x`).includes("synthTok1"));
 });
 
+test("a file in the home folder shows as ~ and never carries the account name", () => {
+  assert.equal(body("en", "Read", "/Users/someone/.zshrc"), "Approval needed · Read file: ~/.zshrc");
+  assert.equal(body("en", "Edit", "/home/someone/.bashrc"), "Approval needed · Edit file: ~/.bashrc");
+  assert.equal(body("en", "Read", "C:\\Users\\someone\\notes.txt"), "Approval needed · Read file: ~/notes.txt");
+  assert.equal(body("en", "Read", "~/.zshrc"), "Approval needed · Read file: ~/.zshrc");
+  for (const path of ["/Users/someone/Documents/notes/config.ts", "/home/someone/work/app/src/main.ts", "/Users/someone/proj/a.ts", "C:\\Users\\someone\\proj\\a.ts"]) {
+    const out = body("en", "Read", path);
+    assert.ok(!out.includes("someone") && !out.includes("/Users") && !out.includes("/home"), out);
+  }
+  assert.equal(body("en", "Read", "/Users/someone/Documents/notes/config.ts"), "Approval needed · Read file: …/notes/config.ts");
+  assert.equal(body("en", "Read", "/var/log/app/server/out.log"), "Approval needed · Read file: …/server/out.log");
+});
+
 test("an approval with no summary still says what it is", () => {
   assert.equal(body("ko", "Bash", ""), "승인 요청 · 명령 실행");
 });

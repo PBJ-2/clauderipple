@@ -96,7 +96,8 @@ export function redactSecrets(text: string): string {
 
 /** A file as the folder-relative path (the host already made it so); the last segments when it is long or outside the folder. */
 function fileTarget(line: string, max: number): string {
-  const normal = line.replace(/\\/g, "/");
+  // The home folder is `~`, never the account's name: a file directly in it reads `~/.zshrc`.
+  const normal = line.replace(/\\/g, "/").replace(/^(?:\/(?:Users|home)\/[^/]+|\/root|[A-Za-z]:\/(?:Users|Documents and Settings)\/[^/]+)(?=\/|$)/i, "~");
   const segments = normal.split("/").filter((part) => part && part !== ".");
   if (!segments.length) return cutAtWord(line, max);
   const absolute = /^(?:\/|~|[A-Za-z]:)/.test(normal);
