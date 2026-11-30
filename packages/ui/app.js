@@ -7041,7 +7041,8 @@ function renderProviderFilter(summary, records) {
 }
 async function loadConfiguredProviders() {
   if (configuredProviders || currentConfig) return;
-  try { configuredProviders = (await api("/api/config")).providers || {}; } catch { /* the usage and requests still name their providers */ }
+  // Bounded like the reads that wait on it: a stalled answer here would otherwise hold both Logs reads in flight forever.
+  try { configuredProviders = (await api("/api/config", { timeoutMs: LOGS_READ_TIMEOUT_MS })).providers || {}; } catch { /* the usage and requests still name their providers */ }
 }
 function purposeTag(purpose) {
   const keys = {
