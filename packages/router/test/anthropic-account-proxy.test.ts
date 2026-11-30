@@ -1,6 +1,7 @@
 // Native Anthropic account rotation through the real TLS proxy. No request translation is involved:
 // only the OAuth identity changes when one account is rate-limited or rejected.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -219,7 +220,7 @@ test("a native Claude turn survives 429, keeps the replacement account, and pres
     const logs = JSON.stringify(rig.requests.list(20));
     assert.doesNotMatch(logs, /current-token|stored-token|stored-refresh|stored-upstream-uuid|stored@example\.test/);
     const runtimeDigest = crypto.createHash("sha256").update("stored-refresh").digest("hex").slice(0, 12);
-    assert.doesNotMatch(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), new RegExp(runtimeDigest));
+    assert.doesNotMatch(await readLogged(path.join(rig.home, "router.log")), new RegExp(runtimeDigest));
   } finally {
     await rig.stop();
   }
@@ -339,7 +340,7 @@ test("a Fable-only 429 retries on the next account and rests only Fable on the f
     assert.equal(current.cooldownSeconds, undefined);
     assert.ok((current.scopes?.fable ?? 0) > 200 && (current.scopes?.fable ?? 0) <= 300, `Fable rests the stated retry-after: ${current.scopes?.fable}`);
     assert.equal(Object.keys(current.scopes ?? {}).length, 1, "only Fable rests");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, /RETRY claude: #1 answered 429 \(fable\), trying #2/);
   } finally {
     await rig.stop();
@@ -469,7 +470,7 @@ test("an in-turn retry is logged and recorded against the credential that answer
     assert.equal(await rig.send("retry-naming"), 200);
     assert.deepEqual(rig.seen.map((item) => item.authorization), ["Bearer current-token", "Bearer stored-refreshed"]);
     const storedPin = rig.stored.id.slice(0, 8);
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, new RegExp(`CLAUDE .*account=${storedPin} .*-> 200`), "the completion line names the account that answered");
     assert.doesNotMatch(log, /CLAUDE .*account=current .*-> 200/);
     assert.match(log, /RETRY claude: .*trying #2/, "the retry line names the account, not #0");
@@ -877,7 +878,7 @@ test("a pinned worker runs on its stored Claude account and forwards the bare mo
     assert.equal(rig.seen[1]!.authorization, "Bearer stored-token", "the pin wins over the conversation's claim");
     assert.equal(rig.seen[1]!.body.model, "claude-opus-5", "the pin never reaches the upstream");
     assert.doesNotMatch(JSON.stringify(rig.seen[1]!.body), /#/);
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, new RegExp(`CLAUDE claude#${pin}:claude-opus-5->claude-opus-5 account=${pin}`), "the log names the account that answered");
     assert.match(log, /reason=account-pin/);
 
@@ -905,7 +906,7 @@ test("a pinned account that is paused or removed falls back to the pool instead 
     removeClaudeAccount(rig.home, rig.stored.id);
     assert.equal(await rig.send("removed-pin", { model }), 200);
     assert.equal(rig.seen[2]!.authorization, "Bearer current-token", "a removed account's pin falls back too");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.equal((log.match(new RegExp(`account-pin fallback ${pin} → current`, "g")) ?? []).length, 2, "logged once per fallback turn");
   } finally {
     await rig.stop();
@@ -925,7 +926,7 @@ test("a cooling pin falls back on the next turn, and an in-turn retry honours th
 
     assert.equal(await rig.send("after-cooling", { model: `claude#${pin}:claude-opus-5` }), 200);
     assert.deepEqual(rig.seen.at(-1)!.authorization, "Bearer current-token", "a cooling pin is not retried while it rests");
-    assert.match(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), new RegExp(`account-pin fallback ${pin} → current`));
+    assert.match(await readLogged(path.join(rig.home, "router.log")), new RegExp(`account-pin fallback ${pin} → current`));
   } finally {
     await rig.stop();
   }
@@ -954,7 +955,7 @@ test("a Claude id the pool does not list still rotates when the app's own login 
     assert.equal(await rig.send("unlisted-1", { model: "claude-sonnet-5-9" }), 200, "the 429 on the current login is retried on the next account");
     assert.deepEqual(rig.seen.map((item) => item.authorization), ["Bearer current-token", "Bearer stored-token"]);
     assert.equal(rig.seen[1]!.body.model, "claude-sonnet-5-9", "the id reaches the account unchanged");
-    assert.match(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), /CLAUDE claude-sonnet-5-9->claude-sonnet-5-9/);
+    assert.match(await readLogged(path.join(rig.home, "router.log")), /CLAUDE claude-sonnet-5-9->claude-sonnet-5-9/);
   } finally {
     await rig.stop();
   }

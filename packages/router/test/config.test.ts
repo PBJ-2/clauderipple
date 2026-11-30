@@ -509,11 +509,12 @@ test("one OpenCode Go provider on its own is not a split, and is left alone", ()
   assert.equal(only.models?.[0]?.wire, undefined, "no override is invented where the provider still describes its models");
 });
 
-test("Logger rotates by size and keeps N files", () => {
+test("Logger rotates by size and keeps N files", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-log-"));
   const file = path.join(dir, "router.log");
   const log = new Logger(file, 2000, 2, false);
   for (let i = 0; i < 400; i++) log.info("x".repeat(40));
+  await log.flush();
   const files = fs.readdirSync(dir).sort();
   assert.deepEqual(files, ["router.log", "router.log.1", "router.log.2"]);
   assert.ok(fs.statSync(file).size < 5000);

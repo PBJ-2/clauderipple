@@ -143,13 +143,14 @@ test("a resent request is counted, but neither as a success nor as a failure", (
   }
 });
 
-test("RequestLog rotates once at its configured size and keeps one previous file", () => {
+test("RequestLog rotates once at its configured size and keeps one previous file", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-request-rotate-"));
   const file = path.join(dir, "requests.jsonl");
   try {
     const log = new RequestLog(file, 100, 300);
     log.add(record("one", { note: "x".repeat(180) }));
     log.add(record("two", { note: "y".repeat(180) }));
+    await log.flush();
     assert.ok(fs.existsSync(file));
     assert.ok(fs.existsSync(`${file}.1`));
     assert.match(fs.readFileSync(`${file}.1`, "utf8"), /"id":"one"/);

@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -252,7 +253,7 @@ test("proxy finish correlates every translated message and records actual servic
         }
       }
     }
-    assert.doesNotMatch(fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8"), /private-prompt|test-token|test-key/);
+    assert.doesNotMatch(await readLogged(path.join(r.home, "requests.jsonl")), /private-prompt|test-token|test-key/);
     r.failBackend();
     const failed = await r.send("gpt-test", { stream: false, speed: "fast" });
     assert.equal(failed.record.messageId, undefined);
@@ -275,7 +276,7 @@ test("a ChatGPT turn records the account that answered, not a token or workspace
     }
     const count = await r.send("gpt-test", {}, "/v1/messages/count_tokens");
     assert.equal(count.record.account, undefined, "a local estimate uses no account");
-    assert.doesNotMatch(fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8"), /test-token|test-account/);
+    assert.doesNotMatch(await readLogged(path.join(r.home, "requests.jsonl")), /test-token|test-account/);
   } finally { await r.stop(); }
 });
 
@@ -315,7 +316,7 @@ for (const provider of ["chatgpt", "google"] as const) {
       }
       assert.equal(attempts, 3, "the next turn stays on the account that answered");
       assert.deepEqual(r.seenAuth, [provider === "chatgpt" ? "Bearer test-token" : "Bearer first-google-token", "Bearer second-token", "Bearer second-token"]);
-      assert.doesNotMatch(fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8"), /second-token|second-workspace|first-project|second-project|@example\.test/);
+      assert.doesNotMatch(await readLogged(path.join(r.home, "requests.jsonl")), /second-token|second-workspace|first-project|second-project|@example\.test/);
       const count = await r.send(model, {}, "/v1/messages/count_tokens");
       assert.equal(count.record.account, undefined);
     } finally { await r.stop(); }
@@ -359,7 +360,7 @@ test("conversation identity separates agents in one session and survives model/p
     const summary = r.requests.usage(0, Date.now() + 1);
     assert.equal(summary.total.conversationTokens, 3 * 10 + 4 * 2);
     assert.equal(summary.total.ungroupedRequests, 0);
-    assert.doesNotMatch(fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8"), /private-prompt|private-agent|changed after compaction/);
+    assert.doesNotMatch(await readLogged(path.join(r.home, "requests.jsonl")), /private-prompt|private-agent|changed after compaction/);
   } finally { await r.stop(); }
 });
 
@@ -536,7 +537,7 @@ test("a drain waits for a row still waiting for its login's email, so the row is
     const { text } = await r.send("claude-pool");
     assert.match(text, /HTTP\/1\.1 200/);
     await r.proxy.drain(5_000);
-    const onDisk = fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as RequestRecord);
+    const onDisk = (await readLogged(path.join(r.home, "requests.jsonl"))).trim().split("\n").map((line) => JSON.parse(line) as RequestRecord);
     const row = onDisk.find((record) => record.account === "current");
     assert.ok(row, "the row is written before the drain ends");
     assert.equal(row.ok, true);
@@ -559,7 +560,7 @@ test("a drain waits for an image still being generated, so its row is on disk be
   try {
     const pending = r.proxy.generateImage({ prompt: "a boat" }, undefined, { session: "session-drain" });
     await r.proxy.drain(5_000);
-    const onDisk = fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as RequestRecord);
+    const onDisk = (await readLogged(path.join(r.home, "requests.jsonl"))).trim().split("\n").map((line) => JSON.parse(line) as RequestRecord);
     assert.ok(onDisk.some((record) => record.kind === "image" && record.ok === true && record.session === "session-drain"), "the image row is written before the drain ends");
     assert.equal((await pending).data.toString(), "PNGDATA");
   } finally { await r.stop(); }

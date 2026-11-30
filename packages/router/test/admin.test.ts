@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -2441,7 +2442,7 @@ test("GET /api/requests resolves account names at read time without changing the
     for (const [provider, account] of [["claude", claude.id], ["claude", "current"], ["gpt", gpt.id], ["google", gemini.id], ["gpt", removed.id]] as const) {
       requests.add({ ...old, id: account, provider, account });
     }
-    const persisted = fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8");
+    const persisted = await readLogged(path.join(home, "logs", "requests.jsonl"));
     const cfg = makeCfg({ providers: {
       claude: { type: "anthropic", auth: "claude-code", accountPool: true },
       gpt: { type: "chatgpt", auth: "own" },
@@ -2481,7 +2482,7 @@ test("GET /api/requests resolves account names at read time without changing the
       assert.equal(label(gpt.id), "Renamed ChatGPT");
       assert.equal(label("snapshot"), "was@example.test", "a later login does not move the row");
       assert.equal(requests.list(10).some((record) => "accountLabel" in record), false, "the in-memory records are not enriched in place");
-      assert.equal(fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8"), persisted);
+      assert.equal(await readLogged(path.join(home, "logs", "requests.jsonl")), persisted);
       assert.doesNotMatch(persisted, /claude@example\.test|google@example\.test|codex@example\.test|today@example\.test|test-claude-token|test-gpt-token|test-workspace|test-google-token|test-project/);
     } finally { extra.close(); }
   });

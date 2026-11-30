@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -547,7 +548,7 @@ test("an ingress turn on the current Claude login is on disk when the ingress dr
     const response = await call("/v1/responses", input, nativeIngressPort);
     assert.equal(response.status, 200);
     await nativeIngress.drain(5_000);
-    const onDisk = fs.readFileSync(path.join(home, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { account?: string; accountEmail?: string; ok: boolean });
+    const onDisk = (await readLogged(path.join(home, "requests.jsonl"))).trim().split("\n").map((line) => JSON.parse(line) as { account?: string; accountEmail?: string; ok: boolean });
     const row = onDisk.find((record) => record.account === "current");
     assert.ok(row, "the row is written before the drain ends");
     assert.equal(row.ok, true);

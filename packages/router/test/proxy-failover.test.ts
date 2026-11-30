@@ -4,6 +4,7 @@
 // providers, an empty credential header set going out when the pool had nothing ready, and a
 // cancelled turn being charged to the credential as a failure. These are those paths.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -71,7 +72,7 @@ type Rig = {
   proxy: Proxy;
   home: string;
   config: Config;
-  logs: () => string;
+  logs: () => Promise<string>;
   send: (opts?: { cancel?: boolean; conversation?: string; session?: string; agent?: string; prompt?: string; metadata?: false }) => Promise<number>;
   /** The same turn, keeping the whole answer so a test can assert on the body too. */
   sendDetailed: () => Promise<{ status: number; body: string }>;
@@ -205,7 +206,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"], nat
 
   return {
     proxy, home, config: cfg,
-    logs: () => fs.readFileSync(path.join(home, "router.log"), "utf8"),
+    logs: () => readLogged(path.join(home, "router.log")),
     send,
     sendDetailed,
     sendRaw,
@@ -271,10 +272,10 @@ for (const type of ["anthropic-compatible", "openai-compatible"] as const) {
       const file = path.join(r.home, "requests.jsonl");
       const rows = new RequestLog(file).list(10);
       assert.deepEqual(rows.map((row) => row.credential), ["#2", "#2"]);
-      assert.match(r.logs(), /credential=#2/);
-      assert.match(r.logs(), /reason=affinity/);
-      assert.match(r.logs(), /첫 번째.*cooling/);
-      for (const text of [r.logs(), fs.readFileSync(file, "utf8")]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
+      assert.match(await r.logs(), /credential=#2/);
+      assert.match(await r.logs(), /reason=affinity/);
+      assert.match(await r.logs(), /첫 번째.*cooling/);
+      for (const text of [await r.logs(), fs.readFileSync(file, "utf8")]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
     } finally { await r.stop(); await up.close(); }
   });
 
@@ -288,7 +289,7 @@ for (const type of ["anthropic-compatible", "openai-compatible"] as const) {
       r.proxy.clearCredentialCooldown("p", "default");
       assert.equal(await r.send({ metadata: false, session: "session-b", prompt: "search two" }), 200);
       assert.equal(up.seen.at(-1)!.auth, "Bearer opaque-second-key");
-      for (const text of [r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
+      for (const text of [await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
     } finally { await r.stop(); await up.close(); }
   });
 
@@ -301,7 +302,7 @@ for (const type of ["anthropic-compatible", "openai-compatible"] as const) {
       assert.deepEqual(up.seen.map((row) => row.auth), ["Bearer opaque-first-key", "Bearer opaque-second-key"]);
       assert.deepEqual(r.proxy.credentialHealth().p!.map((row) => [row.state, row.failures]), [["cooling", 1], ["ready", 0]]);
       assert.deepEqual(r.proxy.providerHealth.snapshot(), {});
-      assert.match(r.logs(), /answered 400/);
+      assert.match(await r.logs(), /answered 400/);
     } finally { await r.stop(); await up.close(); }
   });
 }
@@ -354,7 +355,7 @@ test("OpenAI pool: a 429 hops inside the turn, cools only that key and stays sti
     assert.equal(health[0]!.failures, 1);
     assert.ok(health[0]!.cooldownSeconds! > 290);
     assert.deepEqual(r.proxy.providerHealth.snapshot(), {}, "only the successful final outcome reaches provider health");
-    assert.match(r.logs(), /첫 번째 answered 429, trying 두 번째/);
+    assert.match(await r.logs(), /첫 번째 answered 429, trying 두 번째/);
   } finally { await r.stop(); await up.close(); }
 });
 
@@ -365,7 +366,7 @@ test("OpenAI pool: a healthy conversation never rotates keys between turns", asy
     for (let n = 0; n < 3; n++) assert.equal(await r.send(), 200);
     assert.deepEqual(up.seen.map((s) => s.auth), Array(3).fill("Bearer opaque-first-key"));
     assert.deepEqual(r.proxy.credentialHealth().p!.map((c) => c.state), ["ready", "ready"]);
-    assert.doesNotMatch(r.logs(), /RETRY/);
+    assert.doesNotMatch(await r.logs(), /RETRY/);
   } finally { await r.stop(); await up.close(); }
 });
 
@@ -388,7 +389,7 @@ test("OpenAI pool: every key limited maps the final 429 and redacts all attempte
     assert.match(response.body, /rate_limit_error/);
     assert.equal(up.seen.length, 2);
     assert.deepEqual(r.proxy.credentialHealth().p!.map((c) => [c.state, c.failures]), [["cooling", 1], ["cooling", 1]]);
-    for (const text of [response.body, r.logs()]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
+    for (const text of [response.body, await r.logs()]) assert.doesNotMatch(text, /opaque-(first|second)-key/);
     assert.equal(await r.send(), 429, "even with every key cooling, real headers go upstream");
     assert.equal(up.seen[2]!.auth, "Bearer opaque-first-key");
   } finally { await r.stop(); await up.close(); }
@@ -403,7 +404,7 @@ test("OpenAI single key: configured headers, one attempt, default health and no 
     assert.equal(await r.send(), 429);
     assert.deepEqual(up.seen.map((s) => s.auth), ["Bearer opaque-first-key"]);
     assert.deepEqual(r.proxy.credentialHealth(), {});
-    assert.doesNotMatch(r.logs(), /RETRY/);
+    assert.doesNotMatch(await r.logs(), /RETRY/);
     provider.credentials = [{ id: "default", headers: provider.headers! }, { id: "second", headers: { authorization: "Bearer another" } }];
     assert.equal(r.proxy.credentialHealth().p![0]!.state, "cooling", "conversion preserves default's health history");
   } finally { await r.stop(); await up.close(); }
@@ -561,9 +562,12 @@ test("regression: a buffered 403 cannot replace the next credential's successful
     assert.equal(response.headers["content-length"], String(answer.length));
     assert.deepEqual(response.body, answer);
     assert.deepEqual(up.seen.map((s) => s.key), ["one", "two"]);
+    // A compressed answer is inflated beside the relay and read when it ends (a few ms after its last
+    // byte reached the client, which has all of a content-length body by then): wait for the turn to close.
+    for (let waited = 0; r.proxy.stats.inFlight > 0 && waited < 2_000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(r.proxy.stats.completed, 1);
     assert.equal(r.proxy.stats.failed, 0);
-    assert.doesNotMatch(r.logs(), /upstream 200:/);
+    assert.doesNotMatch(await r.logs(), /upstream 200:/);
   } finally { await r.stop(); await up.close(); }
 });
 

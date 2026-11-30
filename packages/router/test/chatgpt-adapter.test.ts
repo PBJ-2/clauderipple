@@ -1,6 +1,7 @@
 // End-to-end through the adapter with a fake Codex backend: verifies headers, the request we
 // send, SSE parsing over real HTTP, streaming translation, non-streaming assembly and error mapping.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -612,14 +613,14 @@ test("a pinned ChatGPT worker runs on its stored account, falling back in the or
     assert.equal(sent.credential.ownerId, b.id, "the pin wins over the configured order");
     assert.equal(auths.at(-1), "Bearer tok-b");
     await sent.upstream.body?.cancel().catch(() => {});
-    assert.match(fs.readFileSync(path.join(pinnedHome, "router.log"), "utf8"), new RegExp(`account-pin ${pinB}`), "the log names the pinned account");
+    assert.match(await readLogged(path.join(pinnedHome, "router.log")), new RegExp(`account-pin ${pinB}`), "the log names the pinned account");
 
     updateChatGptAccount(pinnedHome, b.id, { paused: true });
     const fallback = await ask(pinB);
     assert.ok(fallback.kind === "ok");
     assert.equal(fallback.credential.ownerId, a.id, "a paused pin falls back to the pool order");
     await fallback.upstream.body?.cancel().catch(() => {});
-    assert.match(fs.readFileSync(path.join(pinnedHome, "router.log"), "utf8"), new RegExp(`account-pin fallback ${pinB} → ${a.id.slice(0, 8)}`));
+    assert.match(await readLogged(path.join(pinnedHome, "router.log")), new RegExp(`account-pin fallback ${pinB} → ${a.id.slice(0, 8)}`));
 
     // The pin first, then the ordinary order when it refuses: the retry is not the pin's fallback.
     updateChatGptAccount(pinnedHome, b.id, { paused: false });

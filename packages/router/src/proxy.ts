@@ -744,6 +744,9 @@ export class Proxy {
     }
     // A finished call's row may still wait for its login's email (at most FINAL_WAIT_MS): it is written first.
     await this.rows.settled();
+    // The log and the request history are written off the loop (append-writer.ts): the drain is what
+    // makes them whole before the process goes, so wait for what is queued to reach the files.
+    await Promise.all([this.deps.requests.flush(), this.deps.log.flush()]);
     this.close();
   }
 

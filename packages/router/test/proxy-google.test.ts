@@ -2,6 +2,7 @@
 // it over CONNECT/TLS, tag the request log GOOGLE, and refuse a `thread: continue` the way the other
 // threadless providers do (§4d). Drives the real proxy, the way Claude Code reaches it.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -30,7 +31,7 @@ function freePort(): Promise<number> {
   });
 }
 
-type Rig = { health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => string; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
+type Rig = { health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
 
 /** What the fake upstream answers: fixed, or decided per request (1-based) — a credential differs per key. */
 type Reply = { status: number; body: string; headers?: Record<string, string> };
@@ -178,7 +179,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
   return {
     home,
     health: () => proxy.credentialHealth(),
-    logs: () => fs.readFileSync(path.join(home, "router.log"), "utf8"),
+    logs: () => readLogged(path.join(home, "router.log")),
     send,
     records: () => requests.list(20),
     seen,
@@ -319,11 +320,11 @@ test("a spent key on the google wire retries the next key before anything is wri
     assert.deepEqual(r.seen.map((row) => row.headers.authorization), [undefined, undefined], "the key is sent once, on the wire's own header");
     const record = r.records().find((row) => row.kind === "messages" && row.ok)!;
     assert.equal(record.credential, "서브 1", "the record names the key that answered, not the one it started on");
-    const logs = r.logs();
+    const logs = await r.logs();
     assert.match(logs, /KEY opencode-go credential=메인 .* reason=configured-order candidates=\[메인:ready, 서브 1:ready\]/);
     assert.match(logs, /RETRY opencode-go: 메인 answered 429, trying 서브 1/);
     assert.match(logs, /KEY opencode-go credential=서브 1 .* reason=retry candidates=\[메인:cooling, 서브 1:ready\]/, "the spent key is rested");
-    for (const text of [logs, fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) assert.doesNotMatch(text, /key-(?:main|sub)/);
+    for (const text of [logs, await readLogged(path.join(r.home, "requests.jsonl"))]) assert.doesNotMatch(text, /key-(?:main|sub)/);
 
     // The conversation's next turn stays on the key that answered.
     assert.equal((await r.send(turn)).status, 200);
@@ -356,7 +357,7 @@ for (const stream of [true, false]) {
       assert.equal(result.status, stream ? 200 : 429);
       assert.match(result.body, /rate_limit_error/);
       assert.equal(r.seen.length, 2, "a committed error must not rotate again");
-      for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+      for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
         for (const secret of secrets) assert.ok(!text.includes(secret), `leaked ${secret}`);
       }
       assert.equal(r.records()[0]!.ok, false);
@@ -376,7 +377,7 @@ test("single-key Google stream errors are redacted without changing outbound aut
     assert.equal(r.seen[0]!.headers["x-goog-api-key"], "synthetic-single-key");
     assert.equal(r.seen[0]!.headers.authorization, "Bearer synthetic-extra-auth", "same headers as before pooling");
     assert.equal(r.seen[0]!.headers["x-vendor"], "keep");
-    for (const text of [result.body, r.logs(), JSON.stringify(r.records())]) {
+    for (const text of [result.body, await r.logs(), JSON.stringify(r.records())]) {
       assert.ok(!text.includes("synthetic-single-key"));
       assert.ok(!text.includes("synthetic-extra-auth"));
     }
@@ -393,8 +394,8 @@ test("Google header-parser exceptions and retry diagnostics redact all attempted
     const result = await r.send(poolTurn);
     assert.equal(result.status, 502);
     assert.equal(r.seen.length, 1);
-    assert.match(r.logs(), /retrying/);
-    for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+    assert.match(await r.logs(), /retrying/);
+    for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
       for (const secret of [poolKeys[0]!, invalid, invalid.replace(/\s+/g, " "), JSON.stringify(invalid).slice(1, -1)]) assert.ok(!text.includes(secret));
     }
   } finally { await r.stop(); }
@@ -444,7 +445,7 @@ test("a final Google HTTP error redacts all attempted and provider credentials (
     const result = await r.send(poolTurn);
     assert.equal(result.status, 429);
     assert.equal(r.seen.length, 2);
-    for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+    for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
       for (const secret of secrets) assert.ok(!text.includes(secret));
     }
   } finally { await r.stop(); }
