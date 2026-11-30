@@ -3177,7 +3177,10 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: LOG_PANE }, async ($, e, next) => {
     try {
       startTimers($)
-      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, { toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) } }) as RenderElement
+      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, {
+        toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) },
+        close: () => $.ui.close({ id: LOG_PANE }),
+      }) as RenderElement
     } catch (error) { return renderFailure($, e, error) }
   }).catch(($, e, next) => renderFailure($, e, next.error.message ?? next.error.kind))
   on('ui.render', { component: 'Pane', requestId: AGENTS_PANE }, async ($, e) => {
