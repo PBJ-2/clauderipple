@@ -699,6 +699,32 @@ test("scoped approvals are hidden and refused for legacy clients; sent is never 
   assert.equal(log.tail().events.find(e => e.kind === "permission")?.canAlways, true, "storage is never downgraded");
 });
 
+test("a running queue item is listed only to an app that announces queueSending; an older app gets the list without it", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const real = f.sessions.list.bind(f.sessions);
+  const queue = [{ id: "running", text: "Running now", attachments: 0, at: 1, sending: true as const }, { id: "waits", text: "Waits", attachments: 0, at: 2 }];
+  f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue, withdrawn: ["taken-back"] } : session);
+  const ids = (sessions: { id: string; queue?: { id: string }[] }[]) => sessions.find(session => session.id === id)?.queue?.map(item => item.id);
+  const old = await f.connect();
+  old.ws.send(JSON.stringify({ t: "hello", token, clientId: "old", features: ["handoffUnavailableNotice"] }));
+  const oldReady = (await old.take("ready")).msg;
+  assert.deepEqual(ids(oldReady.sessions), ["waits"], "build 31 would draw the running item with Edit, Remove and Send Now");
+  const modern = await f.connect();
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["queueSending"] }));
+  const modernReady = (await modern.take("ready")).msg;
+  assert.deepEqual(ids(modernReady.sessions), ["running", "waits"]);
+  assert.deepEqual(modernReady.sessions.find(session => session.id === id)?.withdrawn, ["taken-back"]);
+  // The same on a later broadcast of the list.
+  f.server.onSessions();
+  assert.deepEqual(ids((await old.take("sessions")).msg.sessions), ["waits"]);
+  assert.deepEqual(ids((await modern.take("sessions")).msg.sessions), ["running", "waits"]);
+  // A list whose only queued item is running leaves an older app with no queue at all.
+  f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue: [queue[0]!] } : session);
+  f.server.onSessions();
+  assert.equal((await old.take("sessions")).msg.sessions.find(session => session.id === id)?.queue, undefined);
+});
+
 test("missing image-only rows keep legacy placeholders in tail, history, replay and subagent pages", async t => {
   const f = await fixture(t);
   const id = await f.create();

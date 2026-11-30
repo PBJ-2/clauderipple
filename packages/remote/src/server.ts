@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer } from "ws";
 import { tokenMatches } from "./config.ts";
-import { clientEvent, clientFeatures, settingsResponse } from "./client-compat.ts";
+import { clientEvent, clientFeatures, clientSessions, settingsResponse } from "./client-compat.ts";
 import { chunkFrames } from "./chunks.ts";
 import type { Phone } from "./local-control.ts";
 import { browse, macConsent, makeFolder, recentFolders } from "./folders.ts";
@@ -487,6 +487,7 @@ export class HostServer {
   private send(c: Client, msg: HostMsg): void {
     if (c.ws.readyState !== c.ws.OPEN) return;
     if (msg.t === "events" || msg.t === "history") msg = { ...msg, events: msg.events.map(event => clientEvent(event, c.features)) };
+    if (msg.t === "ready" || msg.t === "sessions") msg = { ...msg, sessions: clientSessions(msg.sessions, c.features) };
     const text = JSON.stringify(msg);
     const bytes = Buffer.byteLength(text);
     if (bytes > FRAME_CAP) {

@@ -419,8 +419,10 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * that clears by itself, as a machine code: `desktop_busy` (the Claude app is running a turn here)
  * or `desktop_waiting` (the app's Remote Control must be on or the session closed). Phones word it
  * themselves; a host from before this field put the sentence in `error` instead.
- * `sending`: the Claude app's mod has taken the message and is running it now. It is no longer
- * waiting (and can no longer be edited or taken back); it leaves the list once its turn has it.
+ * `sending`: the Claude app's mod has taken the message, or its dispatch to the app is in flight, and it is
+ * running now. It is no longer waiting (and can no longer be edited or taken back); it leaves the list once its
+ * turn has it. Only a client that announces the `queueSending` feature is sent such items; older apps draw every
+ * listed item with Edit, Remove and Send Now, so they get the list without them.
  */
 export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting"; sending?: true }
 
@@ -458,7 +460,7 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
