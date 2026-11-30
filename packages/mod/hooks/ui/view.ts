@@ -92,6 +92,8 @@ export type DashboardView = {
   route: RouteView | null
   /** A line from the router side ("router not answering"), shown in place of the route. */
   notice: string | null
+  /** Which state the notice is: the router not answering (`down`) or restarted (`restart`); the glyph reads this, not the words. */
+  noticeKind?: 'down' | 'restart' | null
   auto: boolean
   agents: { live: number; total: number }
   /** Times this chat was compacted (manual, automatic or by the band), shown on the Compact icon. */

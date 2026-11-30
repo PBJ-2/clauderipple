@@ -1337,8 +1337,8 @@ test('the band\'s glyph says what it is doing: waiting, working, error, warning,
     ['idle', DASH, { signal: 'idle', dim: false }],
     ['deciding', { ...DASH, effort: { level: null, mode: 'deciding' }, isWorking: true }, { signal: 'waiting', dim: false }],
     ['working', { ...DASH, isWorking: true, ...cache(2), ...limit(97) }, { signal: 'working', dim: false }],
-    ['router-down', { ...DASH, isWorking: true, route: null, notice: STRINGS.en['band.routerDown'] }, { signal: 'error', dim: false }],
-    ['router-restart', { ...DASH, route: null, notice: STRINGS.en['band.routerRestart'] }, { signal: 'idle', dim: false }],
+    ['router-down', { ...DASH, isWorking: true, route: null, notice: STRINGS.en['band.routerDown'], noticeKind: 'down' }, { signal: 'error', dim: false }],
+    ['router-restart', { ...DASH, route: null, notice: STRINGS.en['band.routerRestart'], noticeKind: 'restart' }, { signal: 'idle', dim: false }],
     ['failed', { ...DASH, route: { ...DASH.route!, ok: false, status: '529' }, ...limit(97) }, { signal: 'error', dim: false }],
     ['resent', { ...DASH, route: { ...DASH.route!, ok: false, resent: true, status: '429' } }, { signal: 'idle', dim: false }],
     ['limit-79', { ...DASH, ...limit(79) }, { signal: 'idle', dim: false }],
@@ -1378,6 +1378,16 @@ test('the band\'s glyph says what it is doing: waiting, working, error, warning,
   expect(sources['limit-97']!.includes('var(--bad)')).toBe(true)
   expect(sources['limit-86']!.includes('var(--warn)')).toBe(true)
   expect(new Set(Object.values(sources)).size).toBe(9)
+})
+
+test('the glyph reads the router-down state, not the words of the notice', () => {
+  // The notice was written in Korean and the frame is English (a language switched between the poll
+  // and the draw): the words differ, the state is the same.
+  const ko = { ...DASH, route: null, notice: STRINGS.ko['band.routerDown'], noticeKind: 'down' as const }
+  expect(bandMood(frameOf('desktop'), ko)).toEqual({ signal: 'error', dim: false })
+  // A notice that is not the router down is not red whatever it says, and a cleared one is not either.
+  expect(bandMood(frameOf('desktop'), { ...ko, noticeKind: 'restart' })).toEqual({ signal: 'idle', dim: false })
+  expect(bandMood(frameOf('desktop'), { ...ko, notice: null, noticeKind: null })).toEqual({ signal: 'idle', dim: false })
 })
 
 test('a request the person stopped does not turn the glyph red, and the next one that succeeds leaves it still', () => {

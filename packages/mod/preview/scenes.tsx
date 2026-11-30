@@ -352,7 +352,7 @@ const SCENES: Scene[] = [
   // as its gauge, the router not answering, the last request failed.
   { name: 'band-warning', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'five_hour', percent: 86, resetsAt: '2026-10-12T15:40:00', save: false }, extras: ['context', 'limits'] }) },
   { name: 'band-alarm', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'seven_day', percent: 97, resetsAt: '2026-10-14T09:42:00', save: false }, extras: ['context', 'limits'] }) },
-  { name: 'band-error', draw: (el, f) => site(el, f, { ...DASH, route: null, notice: t(LANG, 'band.routerDown') }) },
+  { name: 'band-error', draw: (el, f) => site(el, f, { ...DASH, route: null, notice: t(LANG, 'band.routerDown'), noticeKind: 'down' }) },
   { name: 'band-failed', draw: (el, f) => site(el, f, { ...DASH, route: { ...DASH.route!, ok: false, status: '529' } }) },
   { name: 'flat-band-warning', skin: 'flat', draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'five_hour', percent: 86, resetsAt: '2026-10-12T15:40:00', save: false }, extras: ['context', 'limits'] }) },
   { name: 'band-menu', draw: (el, f) => site(el, f, { ...DASH, effortMenu: true, effort: { level: 'xhigh', mode: 'manual' } }) },

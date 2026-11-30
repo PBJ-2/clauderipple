@@ -77,7 +77,7 @@ export type BandMood = { signal: Extract<Signal, 'waiting' | 'working' | 'error'
 export function bandMood(frame: Frame, view: DashboardView, pressable = true): BandMood {
   const quiet = view.effort.mode === 'off' || view.effort.mode === 'paused'
   if (view.effort.mode === 'deciding') return { signal: 'waiting', dim: false }
-  if (view.notice && view.notice === t(frame.lang, 'band.routerDown')) return { signal: 'error', dim: false }
+  if (view.noticeKind === 'down') return { signal: 'error', dim: false }
   if (view.isWorking) return { signal: 'working', dim: false }
   if (view.route && !view.route.ok && !view.route.resent && !view.route.aborted) return { signal: 'error', dim: false }
   // The hottest window the band draws: the host's own reading can be another account's or provider's.
