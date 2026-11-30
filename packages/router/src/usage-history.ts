@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { RequestRecord } from "./requestlog.ts";
+import { normalizeAaBase } from "./model-scores.ts";
 import { chargeOf, priceOf } from "./prices.ts";
 
 const HOUR_MS = 3_600_000;
@@ -219,7 +220,15 @@ function priceDependent(bucket: HourBucket): boolean {
 function totalsOf(bucket: HourBucket): BucketTotals {
   if (bucket.legacy) return { ...bucket, ...legacyCost(bucket) };
   const priced = whollyUnpriced(bucket) ? priceHour(bucket, bucket.unpriced) : null;
-  return priced ? { ...bucket, ...priced } : bucket;
+  if (priced) return { ...bucket, ...priced };
+  // Only these two models gained a flat cache-read price. A bucket with unpriced
+  // requests or cache writes cannot isolate the old read estimate.
+  if (!bucket.estimated || bucket.unpriced || !bucket.cached || bucket.cacheWrite) return bucket;
+  const model = normalizeAaBase(bucket.m);
+  if (model !== "gpt-6-2-astra" && model !== "gpt-6-2-sol") return bucket;
+  const price = priceOf(bucket.p, bucket.m, 0);
+  if (!price?.cacheReadOfficial) return bucket;
+  return { ...bucket, cost: chargeOf(price, bucket).usd, estimated: 0 };
 }
 
 /** The same counting rules as `RequestLog.summary`, for one record. */

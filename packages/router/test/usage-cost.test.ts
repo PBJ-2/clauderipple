@@ -131,6 +131,35 @@ test("a legacy line is priced again when the AA dataset arrives, because prices 
   });
 });
 
+test("an hour priced from an estimated cache rate is priced again once the table has that rate", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    // Written before the table had GPT-6.2 Astra's cache rate: 10,000 cached tokens were charged at
+    // the 8 USD input price, and the request counted as estimated.
+    const stored = { h: hour, p: "chatgpt-2", m: "gpt-6.2-astra", count: 1, ok: 1, failed: 0, input: 1_000, cached: 10_000, cacheWrite: 0, output: 100, ms: 50, cost: (11_000 * 8 + 100 * 40) / 1_000_000, unpriced: 0, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    const total = log.usage(FROM, TO).total;
+    // 1,000 x 8 + 10,000 x 0.40 + 100 x 40 = 16,000 per MTok = 0.016 USD, and no longer an estimate.
+    near(total.costUsd, 0.016);
+    assert.equal(total.estimatedRequests, 0);
+  });
+});
+
+test("an hour the table still has no cache rate for keeps the cost it was written with", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    setAaPriceDataset(aa([{ base: "kimi-k3", priceIn: 1.5, priceOut: 6 }]));
+    const stored = { h: hour, p: "opencode-go", m: "kimi-k3", count: 1, ok: 1, failed: 0, input: 1_000, cached: 2_000, cacheWrite: 0, output: 100, ms: 50, cost: 0.0051, unpriced: 0, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.0051);
+    assert.equal(total.estimatedRequests, 1);
+  });
+});
+
 test("an image is billed per image: it costs nothing and is neither unpriced nor estimated", () => {
   withDir((dir) => {
     const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);

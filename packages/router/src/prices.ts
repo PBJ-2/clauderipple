@@ -54,7 +54,9 @@ const LONG_PROMPT_TOKENS = 100_000;
  * tiers are ascending and the first starts at 0.
  *
  * Sources, read on 2026-11-09 with WebFetch (the figures are as the fetch's summary returned them;
- * re-check them against the pages before relying on a cent):
+ * re-check them against the pages before relying on a cent). The GPT-6.2 rows were added on
+ * 2026-11-30 from the same page: a model missing here is charged its full input price for every
+ * cached token, which is how a request on a newer model came out several times its real cost:
  * - OpenAI: https://developers.openai.com/api/docs/pricing (redirected from platform.openai.com)
  * - xAI: https://docs.x.ai/docs/models
  * - MiniMax: https://platform.minimax.io/docs/guides/pricing-paygo
@@ -82,6 +84,8 @@ const OFFICIAL_CACHE_READ: Record<string, CacheTier[]> = {
   "gpt-6-astra": [{ from: 0, read: 1.00 }],
   "gpt-6-sol": [{ from: 0, read: 0.20 }],
   "gpt-6-luna": [{ from: 0, read: 0.01 }],
+  "gpt-6.2-astra": [{ from: 0, read: 0.40 }],
+  "gpt-6.2-sol": [{ from: 0, read: 0.10 }],
   "gpt-6.1-sol": [{ from: 0, read: 0.10 }],
   "gpt-6.1-terra": [{ from: 0, read: 0.05 }],
   "gpt-5.6-sol": [{ from: 0, read: 0.40 }],

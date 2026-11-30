@@ -71,6 +71,17 @@ test("an official cache-read price is used for the model it names; its cache wri
   assert.deepEqual(priceOf("openai", "gpt-5.5@high", 10), { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, cacheReadOfficial: true, cacheWriteOfficial: false });
 });
 
+test("GPT-6.2 Astra and Sol carry OpenAI's cached-input price, so a cached token is not charged as fresh input", () => {
+  setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }, { base: "gpt-6-2-sol", priceIn: 2, priceOut: 10 }]));
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-astra@max", 10), { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 8, cacheReadOfficial: true, cacheWriteOfficial: false });
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-sol", 10), { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2, cacheReadOfficial: true, cacheWriteOfficial: false });
+  // The rate is the point: 10,000 cached tokens cost 0.004 USD, not 0.08 at the input price, and the
+  // request is no longer an estimate.
+  const price = priceOf("chatgpt-2", "gpt-6.2-astra", 10)!;
+  assert.equal(chargeOf(price, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).usd, 0.004);
+  assert.equal(chargeOf(price, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).estimated, false);
+});
+
 test("a tiered official cache-read price switches at its threshold (xAI: 200k)", () => {
   setAaPriceDataset(aa([{ base: "grok-4-7", priceIn: 2, priceOut: 6 }]));
   assert.equal(priceOf("xai-grok", "grok-4.7", 199_999)?.cacheRead, 0.5);
