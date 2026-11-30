@@ -3670,7 +3670,7 @@ test("a mode-only always-allow names the mode it sets, so the phone offers it wi
   await f.sessions.modApprovalStart(askOf("mode-named", { tool: "Edit", input: { file_path: "a.txt" }, suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] }));
   const card = cardOf(f);
   assert.equal(card.canAlways, true);
-  assert.equal(card.alwaysAllow?.summary, "권한 모드: 수정 수락 (Accept edits)");
+  assert.equal(card.alwaysAllow?.summary, "권한 모드: 편집 자동 승인 (Accept edits)");
 });
 
 test("a message queued across a /clear in place follows the session to its new id, and a send to the old id lands there", async t => {

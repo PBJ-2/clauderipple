@@ -354,7 +354,8 @@ export function alwaysUpdates(tool: string, suggestions: readonly unknown[]): Al
   return modes.length ? modes : sessionPermissionRules(tool, suggestions, false);
 }
 /** The names the Claude app's Code tab gives each mode (the phone uses the same names), Korean and English. */
-const MODE_NAMES: Partial<Record<PermissionMode, string>> = { default: "수동 (Ask)", acceptEdits: "수정 수락 (Accept edits)", auto: "자동 (Auto)", plan: "계획 (Plan)" };
+// The phone app's names (apps/ripple-remote/src/mode.tsx modeLabel), one verb 승인 for the modes that approve by themselves.
+const MODE_NAMES: Partial<Record<PermissionMode, string>> = { default: "수동 (Ask)", acceptEdits: "편집 자동 승인 (Accept edits)", auto: "자동 (Auto)", plan: "계획 (Plan)", bypassPermissions: "모두 자동 승인 (Bypass)" };
 /** What an always-allow would add, in words the phone shows: each rule, or the mode it sets. Empty when there is nothing to show. */
 function alwaysSummary(updates: readonly AlwaysUpdate[]): string {
   return updates.flatMap(update => "rules" in update ? update.rules.map(rule => `${rule.toolName}(${rule.ruleContent})`) : [`권한 모드: ${MODE_NAMES[update.mode] ?? update.mode}`]).join("\n");
