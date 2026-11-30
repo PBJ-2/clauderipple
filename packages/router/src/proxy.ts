@@ -31,6 +31,7 @@ import { candidateKey, isAllowed } from "../../mod/hooks/settings.ts";
 import { readCompactModel, readModRoutingSettings } from "./mod-settings.ts";
 import { CompactPicks, THREAD_UNSUPPORTED, continuesTranslatedTurn, decide, effortOf, isSmallFastSideRequest, requestKind, resolve, rewriteBody, stripThreadFields, threadDecision, type RequestKind, type Resolved } from "./routing.ts";
 import { defaultAgentDir, imageLine, withAgentAliases } from "./agents.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { forwardCompatibleHeader, resolveCompatibleCaps, sanitizeForCompatible } from "./compat.ts";
 import { applyIdentityToAnthropicBody, promptAdditions } from "./identity.ts";
 import { anthropicServerToolBackend, webPluginBackend, webSearchBlocks, webSearchErrorBlocks, webSearchMessage, webSearchQuery, webSearchSse, type WebSearchQuery } from "./websearch.ts";
@@ -81,6 +82,15 @@ const CLIENT_AUTH = new Set(["authorization", "x-api-key"]);
 const ERROR_HEAD_MAX = 4096;
 /** Methods safe to send twice (RFC 9110 §9.2.2), and so the only ones resent after a stale socket. */
 const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * What an adapter is keyed by: a fingerprint of the provider's settings. It used to be the settings'
+ * whole JSON, built again for every request (a provider's model list is the bulk of it); the walk
+ * behind this allocates nothing, and an adapter is still rebuilt exactly when the settings differ.
+ */
+function providerKey(cfg: object): string {
+  return fingerprint(cfg);
+}
 
 /** What a native answer went out as, so a `continue` of its thread can go out the same way. */
 type ThreadEffort = {
@@ -347,6 +357,8 @@ export class Proxy {
   readonly compactPicks = new CompactPicks();
   /** Phone photos an upstream refused as images (a small file of the data dir): they stay text from then on. */
   private photoBlocked: PhotoBlocklist | undefined;
+  /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
+  private readonly reconciledProviders = new Map<string, string>();
   private readonly healthConfig = new Map<string, { config: string; credentials: string; keys: Record<string, string> }>();
   /** Agent/session-scoped spawn snapshots survive compaction, never shared by model id. */
   private readonly workerLadders = new Map<string, WorkerLadderRoute>();
@@ -519,7 +531,7 @@ export class Proxy {
   }
 
   private chatgpt(name: string, cfg: Extract<Config["providers"][string], { type: "chatgpt" }>): ChatGptAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.chatgptAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new ChatGptAdapter(name, cfg, this.deps.home, this.deps.log, this.pool);
@@ -528,7 +540,7 @@ export class Proxy {
   }
 
   private openai(name: string, cfg: Extract<Config["providers"][string], { type: "openai-compatible" }>): OpenAiCompatibleAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.openaiAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new OpenAiCompatibleAdapter(name, cfg, this.deps.log);
@@ -537,7 +549,7 @@ export class Proxy {
   }
 
   private grok(name: string, cfg: Extract<Config["providers"][string], { type: "grok" }>): GrokAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.grokAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new GrokAdapter(name, cfg, this.deps.log);
@@ -546,7 +558,7 @@ export class Proxy {
   }
 
   private google(name: string, cfg: Extract<Config["providers"][string], { type: "google" }>): GoogleAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.googleAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     // A rebuilt adapter keeps what the one it replaces learned from the catalogue: the provider form
@@ -634,6 +646,12 @@ export class Proxy {
   reconcileConfig(cfg: Config): void {
     const digest = (value: unknown): string => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
     for (const [name, provider] of Object.entries(cfg.providers)) {
+      // Settings that fingerprint as they did when last judged need no new digests: those stringify
+      // and hash the whole provider, models included, and this runs on every request. The fingerprint
+      // is read from the settings themselves, so a config edited in place is seen like a reloaded one.
+      const seen = fingerprint(provider);
+      if (this.reconciledProviders.get(name) === seen) continue;
+      this.reconciledProviders.set(name, seen);
       const authentication = Object.entries(provider).filter(([field]) =>
         ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home"].includes(field));
       const credentials = digest(authentication);
@@ -655,6 +673,7 @@ export class Proxy {
     for (const name of this.healthConfig.keys()) {
       if (cfg.providers[name]) continue;
       this.healthConfig.delete(name);
+      this.reconciledProviders.delete(name);
       this.modelHealth.clear(name);
       this.providerHealth.clear(name);
       this.pool.clear(name);
@@ -919,12 +938,17 @@ export class Proxy {
       }
     }
     // The agent files' derived aliases join the config's own, so a marker naming a worker resolves
-    // the same way here as it does everywhere else. Explicit aliases win; the scan is mtime-cached.
-    const cfg = withAgentAliases(this.deps.config(), this.deps.agentDir ?? defaultAgentDir(), log);
-    this.reconcileConfig(cfg);
+    // the same way here as it does everywhere else. Explicit aliases win; the agent files are read
+    // into a snapshot (agents.ts), and only a request that routes a model, or answers with the model
+    // list built from the same aliases, asks for it — a web page or an event post has no use for it.
     const t0 = Date.now();
     const method = req.method ?? "?";
     const path = req.url ?? "/";
+    const baseConfig = this.deps.config();
+    const cfg = path.startsWith("/v1/messages") || path.startsWith(BOOTSTRAP_PATH) || isBootstrapPath(path)
+      ? withAgentAliases(baseConfig, this.deps.agentDir ?? defaultAgentDir(), log)
+      : baseConfig;
+    this.reconcileConfig(cfg);
     this.stats.started++;
     this.stats.inFlight++;
     const isMessages = path.startsWith("/v1/messages");
