@@ -63,7 +63,12 @@ const SECRET_RULES: [RegExp, string | ((...match: string[]) => string)][] = [
   [/\b(Basic)\s+[A-Za-z0-9+/=]{8,}/g, `$1 ${MASK}`],
   // --password hunter2, --token=abc, -u user:pass
   [new RegExp(String.raw`(\s--?[a-z0-9-]*${SECRET_NAME}(?:-[a-z0-9]+)*(?:=|\s+))(${VALUE})`, "gi"), `$1${MASK}`],
-  [/(\s-u\s+)[^\s:]+:\S+/g, `$1${MASK}`],
+  // curl -u / --user / --proxy-user name:password (a bare user name is not a secret)
+  [new RegExp(String.raw`(\s(?:-u|-U|--user|--proxy-user)(?:=|\s+))(?=["']?[^\s:"']+:)(${VALUE})`, "g"), `$1${MASK}`],
+  // docker login -p VALUE / -p=VALUE, sshpass -p VALUE / -pVALUE; mysql -pVALUE (attached: `-p db` names a database)
+  [new RegExp(String.raw`(\blogin\b[^|;&\n]*?\s-p(?:=|\s+))(${VALUE})`, "g"), `$1${MASK}`],
+  [new RegExp(String.raw`(\bsshpass\b[^|;&\n]*?\s-p\s*)(${VALUE})`, "g"), `$1${MASK}`],
+  [new RegExp(String.raw`(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^|;&\n]*?\s-p)(?=\S)(${VALUE})`, "g"), `$1${MASK}`],
   // API_KEY=…, export GITHUB_TOKEN="…"
   [new RegExp(String.raw`(\b[A-Za-z0-9_]*${SECRET_NAME}(?:_[A-Za-z0-9]+)*=)(${VALUE})`, "gi"), `$1${MASK}`],
   // well-known token shapes

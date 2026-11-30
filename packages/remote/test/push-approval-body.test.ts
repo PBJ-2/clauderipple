@@ -58,6 +58,21 @@ test("a command's credentials never reach the notification body", () => {
     ["echo aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6 | base64 -d", ["aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6"]],
     ['curl -H "X-Api-Key: synthetic12345" "https://x.example', ["synthetic12345"]],
     ['TOKEN="cut inside the quote', ["cut inside"]],
+    ["curl --user alice:synthPass9 https://x.example", ["synthPass9"]],
+    ["curl --user=alice:synthPass9 https://x.example", ["synthPass9"]],
+    ['curl --user "alice:synth pass9" https://x.example', ["synthPass9", "synth pass9"]],
+    ["docker login -p synthPw1 registry.example", ["synthPw1"]],
+    ["docker login -u bob -p synthPw1 registry.example", ["synthPw1"]],
+    ["docker login --password synthPw1 registry.example", ["synthPw1"]],
+    ["docker login -p=synthPw1 registry.example", ["synthPw1"]],
+    ["mysql -u root -psynthPw1 shop", ["synthPw1"]],
+    ["mysqldump -psynthPw1 shop > dump.sql", ["synthPw1"]],
+    ["PGPASSWORD=synthPw1 psql -h db.example shop", ["synthPw1"]],
+    ["sshpass -p synthPw1 ssh deploy@host.example", ["synthPw1"]],
+    ["sshpass -p 'synth pw 1' ssh deploy@host.example", ["synth pw", "pw 1"]],
+    ["deploy --token=synthTok1 --env prod", ["synthTok1"]],
+    ["deploy --api-key synthKey1 --env prod", ["synthKey1"]],
+    ["deploy --api-key=synthKey1 --env prod", ["synthKey1"]],
   ];
   for (const [command, secrets] of cases) {
     for (const lang of ["ko", "en"] as const) {
@@ -69,6 +84,12 @@ test("a command's credentials never reach the notification body", () => {
   // What is not a secret stays readable.
   assert.equal(body("en", "Bash", "git commit --author 'Ann' -m fix"), "Approval needed · Run command: git commit --author 'Ann' -m fix");
   assert.equal(body("en", "Bash", "npm run build-everything-for-the-production-site"), "Approval needed · Run command: npm run build-everything-for-the-production-site");
+});
+
+test("a port, a database name and a user name are not hidden after the flags that name a password", () => {
+  for (const command of ["ssh -p 2222 deploy@host.example", "docker run -p 8080:80 nginx", "mysql -u root -p shop", "docker login -u bob registry.example", "curl --user alice https://x.example"]) {
+    assert.equal(body("en", "Bash", command), `Approval needed · Run command: ${command}`);
+  }
 });
 
 test("an approval with no summary still says what it is", () => {
