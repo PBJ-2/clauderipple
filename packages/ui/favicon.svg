@@ -1,12 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 56 56">
-  <!-- 16px rules: ring, crest and eyes only (no ears, no mouth); mono weights so it holds at 16px. -->
-  <style>
-    .f { fill: #6a56d6; }
-    .s { fill: none; stroke: #6a56d6; }
-    @media (prefers-color-scheme: dark) { .f { fill: #a594f5; } .s { stroke: #a594f5; } }
-  </style>
-  <path class="f" d="M24.7 12.29C24.2 6.2 29.2 2.4 35 2.6C39.6 2.8 42.6 6.2 41.6 9.8C40.6 8 38.6 7 36.8 7.6C35 8.2 35 11 36.33 13.92Z"/>
-  <circle class="s" cx="28" cy="31" r="16.5" stroke-width="6.4"/>
-  <rect class="f" x="19.9" y="25" width="5" height="8.4" rx="2.5"/>
-  <rect class="f" x="31.1" y="25" width="5" height="8.4" rx="2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="140 250 160 160">
+  <!-- The app icon at 16-24px, as make-icons.mts draws its small tiles: a shorter pill without its
+       dots, heavier strokes, one signal arc, drawn larger so it holds at 16px. -->
+  <clipPath id="t"><rect x="140" y="250" width="160" height="160" rx="35.84"/></clipPath>
+  <g clip-path="url(#t)">
+    <rect x="140" y="250" width="160" height="160" fill="#2A2420"/>
+    <g transform="translate(220 330) scale(1.38) translate(-220 -326)">
+      <rect x="196" y="302" width="48" height="74" rx="24" fill="#FFFFFF"/>
+      <path d="M220 323V349M208.7 329.5L231.3 342.5M208.7 342.5L231.3 329.5" stroke="#E2725B" stroke-width="8" stroke-linecap="round" fill="none"/>
+      <path d="M205.9 287.9A20 20 0 0 1 234.1 287.9" stroke="#E2725B" stroke-width="9" stroke-linecap="round" fill="none"/>
+    </g>
+  </g>
 </svg>
