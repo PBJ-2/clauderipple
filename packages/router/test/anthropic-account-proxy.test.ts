@@ -691,26 +691,24 @@ test("a streamed answer's effort is remembered at message_stop, before the upstr
   }
 });
 
-// A gzip answer is inflated off the loop, so its `message_stop` is read a moment after the client has
-// it. The libuv pool is kept busy here to make that moment long: the `continue` must still find the
-// effort its thread went out with (it waits for the inflater), not route before it is recorded.
+// A gzip answer is decoded and its thread recorded when the upstream ends, before the client's response
+// is ended: a `continue` sent the moment the client has the whole answer must find the effort its thread
+// went out with, not route before it is recorded.
 test("a gzip answer's thread is recorded before a continue that follows its message_stop is routed", async () => {
   let answered = 0;
   const rig = await nativeRig((seen) => {
     const id = `msg_gzip_${++answered}`;
     if (seen.body.stream !== true) return { status: 200, body: JSON.stringify({ id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: {} }) };
-    // Four tasks fill the pool's four threads; the proxy's inflater work queues behind them.
-    for (let i = 0; i < 4; i++) crypto.pbkdf2("x", "y", 700_000, 64, "sha512", () => {});
     const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     const plain = event("message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: { input_tokens: 1, output_tokens: 0 } } })
       + event("message_stop", { type: "message_stop" });
-    return { status: 200, headers: { "content-encoding": "gzip" }, holdEndMs: 1_000, chunks: [zlib.gzipSync(plain)] };
+    return { status: 200, headers: { "content-encoding": "gzip" }, chunks: [zlib.gzipSync(plain)] };
   });
   try {
-    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", stream: true, leaveOpen: true, content: "[[ripple: claude-opus-5@xhigh]]\nreview this" }), 200);
+    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", stream: true, content: "[[ripple: claude-opus-5@xhigh]]\nreview this" }), 200);
     assert.equal(await rig.send("gz", { model: "claude-opus-5@high", content: "a tool result", previous: "msg_gzip_1" }), 200);
     assert.equal(sentEffort(rig, 0), "xhigh");
-    assert.equal(sentEffort(rig, 1), "xhigh", "the continue repeats the effort of the thread whose answer was still being inflated");
+    assert.equal(sentEffort(rig, 1), "xhigh", "the continue repeats the effort of the thread whose gzip answer it follows");
   } finally {
     await rig.stop();
   }
@@ -749,13 +747,11 @@ test("a turn an observed login can answer does not wait for the Keychain's first
   }
 });
 
-// A gzip answer with a content-length is whole once its bytes are in; the client may hang up before the
-// router has finished reading it for usage. That turn is finished, not cancelled.
+// A gzip answer with a content-length is whole once its bytes are in; the client hangs up as soon as it
+// has them. That turn is finished, not cancelled, and carries the usage read from the answer.
 test("a client that hangs up once it holds a whole gzip answer has a completed turn, not an aborted one", async () => {
   const answer = zlib.gzipSync(JSON.stringify({ id: "msg_whole", type: "message", role: "assistant", model: "claude-opus-5", content: [], usage: { input_tokens: 3, output_tokens: 2 } }));
   const rig = await nativeRig(() => {
-    // The libuv pool is busy, so the inflater's work finishes well after the client has gone.
-    for (let i = 0; i < 4; i++) crypto.pbkdf2("x", "y", 700_000, 64, "sha512", () => {});
     return { status: 200, headers: { "content-encoding": "gzip", "content-length": String(answer.length) }, body: answer };
   });
   try {
