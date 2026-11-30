@@ -73,6 +73,7 @@ function limitsUi(api: (path: string) => Promise<unknown>, status: Record<string
   const card = el("div"), desktop = el("div"), header = el("div"), meters = el("div");
   const selectAll = () => [card, desktop, meters].flatMap((root) => findAll(root, (node) => node.attrs["data-quota-windows"] !== undefined));
   const build = new Function("api", "el", "t", "$", "status", "config", "localStorage", "$all", `
+    const CURRENT_LANG = "en";
     let currentConfig = config;
     const stateFor = () => null, chevronIcon = () => null, openProvider = () => {}, refreshProviderUsage = () => {}, chatgptLoginButton = () => el("button", { text: "Sign in" }), chatgptLoginMessage = "", providerLabel = (name) => name, providerTitle = (name) => name, providerDisplayName = (name) => name, offline = () => false, providerHue = () => "#000";
     const svgIcon = () => el("svg", { "aria-hidden": "true" });
@@ -112,6 +113,37 @@ const five = { kind: "five_hour", used_percent: 23, window_minutes: 300, reset_a
 const weekly = { kind: "seven_day", used_percent: 125, window_minutes: 10080, reset_at: (now + 86400_000) / 1000 };
 const current = { id: "current", account: 0, inUse: true, at: now, windows: [weekly, five] };
 const connected = { claude: { reachable: true }, gpt: { reachable: true }, other: { reachable: true } };
+
+test("credit balances follow their account and sit below its usage in both views", async () => {
+  const accounts = [
+    { label: "Funded", credits: { has_credits: true, balance: "36031.1100185001" } },
+    { label: "No credits", credits: { has_credits: false, balance: "0" } },
+    { label: "Unlimited", credits: { unlimited: true } },
+    { label: "Unknown", credits: { has_credits: true, balance: "" } },
+    { label: "Unreported" },
+  ].map(({ label, credits }, id) => ({
+    id: String(id), label, source: "codex", state: "ready",
+    quota: { at: now, credits, rate_limits: { primary: five } },
+  }));
+  const limits = { providers: [{ type: "chatgpt", provider: "gpt", accounts: accounts.map(({ id }) => ({ id, at: now, windows: [five] })) }] };
+  const status = { providers: connected, chatgpt: { accounts: { gpt: accounts } } };
+  const ui = limitsUi(async (route) => route === "/api/limits" ? limits : {}, status);
+  await ui.refresh();
+  const target = el("div");
+  const expected = ["36,031.11 credits remaining", null, "Unlimited credits", null, null];
+  for (const remaining of [false, true]) {
+    ui.setQuotaRemaining(remaining);
+    ui.renderChatgptAccountRows(target, { accounts }, "gpt", 0);
+    const rows = findAll(ui.card, hasClass("limits-account"));
+    const cards = findAll(target, hasClass("account-card-copy"));
+    assert.deepEqual(rows.map((row) => findAll(row, hasClass("limits-credits"))[0]?.attrs.text ?? null), expected);
+    assert.deepEqual(cards.map((card) => findAll(card, hasClass("account-credits"))[0]?.attrs.text ?? null), expected);
+    assert.ok(hasClass("limits-windows")(rows[0]!.children.at(-2)!));
+    assert.ok(hasClass("limits-credits")(rows[0]!.children.at(-1)!));
+    const meter = cards[0]!.children.findIndex(hasClass("account-meters"));
+    assert.ok(meter >= 0 && hasClass("account-credits")(cards[0]!.children[meter + 1]!));
+  }
+});
 
 test("Status's header toggle stays mounted and changes figures, not account states or source data", async () => {
   const accounts = [

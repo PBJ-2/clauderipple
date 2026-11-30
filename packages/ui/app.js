@@ -610,6 +610,16 @@ function limitsAccountNamed(entry, account) {
   return Boolean(label && !LIMITS_PLACEHOLDER.test(label));
 }
 
+function quotaCreditsText(credits) {
+  if (!credits) return "";
+  if (credits.unlimited === true) return t("quota.creditsUnlimited");
+  const raw = credits.balance;
+  if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) return "";
+  const balance = Number(raw);
+  if (!Number.isFinite(balance) || (balance === 0 && credits.has_credits !== true)) return "";
+  return t("quota.creditsBalance", { balance: balance.toLocaleString(CURRENT_LANG, { maximumFractionDigits: 2 }) });
+}
+
 /**
  * One account: its name with its state beside it, then a line per window. `credential` is the pool's entry
  * for the same account, so a cooldown or a rejected sign-in sits on the account's own row rather than in a
@@ -635,6 +645,7 @@ function limitsAccountRow(entry, account, now, credential) {
   const named = limitsAccountNamed(entry, account);
   const name = named ? limitsAccountName(entry, account) : "";
   const windows = (account.windows || []).map(limitsUsageWindow).filter(Boolean);
+  const credits = account.paused || account.state === "paused" || account.state === "needs-login" ? "" : quotaCreditsText(account.quota?.credits);
   // One gauge per window the router reported; a window it did not report has no gauge, and an account with none has none.
   // A nameless row's gauges are named by their provider, so a screen reader still hears whose they are.
   const gauges = windows.map((window, index) => limitsWindowRow(limitsWindowName(windows, index), window, now, name || entry.title || ""));
@@ -646,6 +657,7 @@ function limitsAccountRow(entry, account, now, credential) {
       badges.length ? el("div", { class: "limits-badges" }, badges) : null,
     ]) : null,
     gauges.length ? el("div", { class: "limits-windows", ...(named ? {} : { title: fetched }) }, gauges) : empty,
+    credits ? el("div", { class: "limits-credits", text: credits }) : null,
   ]);
 }
 
@@ -4018,6 +4030,7 @@ function renderChatgptAccountRows(target, data, name, generation) {
       cancel: () => closeAccountEdit(target, capEdit),
     }) : null;
     const quota = chatgptQuotaText(account.quota);
+    const credits = quotaCreditsText(account.quota?.credits);
     const detail = [account.email && account.email !== account.label ? account.email : null, account.planType || null].filter(Boolean).join(" · ");
     // How an account added here is kept is said once under the list (chatgptAccountsPanel); a row says only what is its own.
     const help = account.state === "needs-login" || account.state === "quarantined" ? t("providers.chatgptReauthHelp") : own ? "" : t("providers.chatgptCodexHelp");
@@ -4032,6 +4045,7 @@ function renderChatgptAccountRows(target, data, name, generation) {
         el("strong", { text: account.label }),
         detail ? el("span", { class: "small", text: detail }) : null,
         quota ? quotaMeters([account.quota.rate_limits.primary, account.quota.rate_limits.secondary], account.quota.at) : null,
+        credits ? el("span", { class: "small account-credits", text: credits }) : null,
         capText ? hint(capText) : null,
         help ? hint(help) : null,
         capEditor || renameEditor || (actions.length ? el("div", { class: "account-card-actions" }, actions) : null),
