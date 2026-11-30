@@ -8,6 +8,7 @@ import { setTimeout as delay, setImmediate as nextTick } from "node:timers/promi
 import { PermissionQueue } from "../src/permissions.ts";
 import { EventLog } from "../src/eventlog.ts";
 import { MessageReceipts } from "../src/receipts.ts";
+import { SendQueue, WithdrawnError } from "../src/queue.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { sessionGroup, sidebarState } from "../web/sidebar.ts";
 import { INLINE_CAP, WATCH_IDLE_MS } from "../src/protocol.ts";
@@ -2973,10 +2974,38 @@ test("an item removed or taken back for editing is listed as withdrawn; one that
   assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
   assert.equal(f.sessions.removeQueued(f.id, "no-such"), null);
   assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"], "an id the queue never had is not withdrawn");
-  // The same id queued again (a phone's resend after a lost answer) is no longer withdrawn.
-  f.sessions.enqueue(f.id, "gone-1", "Remove me");
-  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-2"]);
+  // The same id resent (a phone that lost the answer) is refused: it stays withdrawn and is not queued again.
+  assert.throws(() => f.sessions.enqueue(f.id, "gone-1", "Remove me"), WithdrawnError);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
   assert.ok(f.sessions.list().find(s => s.id === f.id)?.withdrawn?.includes("gone-2"), "the list every phone gets carries it");
+});
+
+test("an id another phone took back out of the queue is refused when the first phone resends it, by enqueue and by send", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "lost-ack", "Original");
+  await f.sessions.send(f.id, "edited", "Original two");
+  assert.equal(f.sessions.removeQueued(f.id, "lost-ack")?.text, "Original");
+  assert.equal(f.sessions.removeQueued(f.id, "edited")?.text, "Original two");
+  // Phone A reconnects and resends before it has read the withdrawal list.
+  assert.throws(() => f.sessions.enqueue(f.id, "lost-ack", "Original"), WithdrawnError);
+  await assert.rejects(async () => f.sessions.orderedSend(f.id, "edited", "Original two"), WithdrawnError);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "neither came back");
+  assert.deepEqual(f.sessions.modInbox.pending(f.id), [], "nothing was offered to run");
+  // A new id (the edited text sent again from the field) is a different message.
+  await f.sessions.send(f.id, "edited-again", "Edited");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["edited-again"]);
+});
+
+test("a withdrawn id is still refused and listed after a host restart", async t => {
+  const f = fixture(t);
+  const id = await f.create();
+  await waitFor(() => f.sessions.list()[0]?.state === "idle");
+  (f.sessions as unknown as { sendQueue: SendQueue }).sendQueue.withdraw(id, "taken", Date.now());
+  const { recovered } = reopen(t, f);
+  assert.deepEqual(recovered.summaryOf(id)?.withdrawn, ["taken"], "a phone that was away still hears of it");
+  assert.throws(() => recovered.enqueue(id, "taken", "Again"), WithdrawnError);
+  assert.throws(() => recovered.send(id, "taken", "Again"), WithdrawnError);
 });
 
 test("a /clear to a Remote Control app session with no mod is not refused: it never posts to the bridge", async t => {

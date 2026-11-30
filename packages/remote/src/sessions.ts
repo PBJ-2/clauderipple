@@ -37,7 +37,7 @@ interface BridgePending {
   id: string; input: Record<string, unknown>; toolUseId: string;
   rules: ReturnType<typeof sessionPermissionRules>;
 }
-import { SendQueue, type QueueItem } from "./queue.ts";
+import { SendQueue, WithdrawnError, type QueueItem } from "./queue.ts";
 import { ModInbox, type ModOffer, type ModOutcome } from "./mod-inbox.ts";
 import { modPhotoText, readModPhotoText, removeModPhotos, writeModPhotos } from "./mod-photos.ts";
 import { SettingsJobs, settingsEffort, settingsModel, type SettingsJob, type SettingsJobOutcome } from "./settings-jobs.ts";
@@ -468,9 +468,6 @@ export class Sessions {
   /** Queued items whose dispatch is in flight now (a Remote Control bridge post, say). Like a mod claim, such an item is
    * running: it is listed as `sending` and cannot be edited, removed or sent now, or the copy and the original both run. */
   private dispatching = new Set<string>();
-  /** Client message ids that left a queue by removal or edit (never by delivery), per session, newest last: a phone
-   * that drew a bubble for one takes it back when the list says so. Kept as long as a phone keeps such a bubble. */
-  private withdrawnIds = new Map<string, { id: string; at: number }[]>();
   /** Mod asks (no Remote Control): the hold or local decision for each classic.PermissionRequest. */
   private approvals: Approvals;
   /** The phone-visible event an ask shows for a session with no record (its card, then its decision), by
@@ -1740,6 +1737,7 @@ export class Sessions {
       return Promise.resolve(riding).then(() => {});
     }
     if (this.seen(id, clientMsgId)) return;
+    this.refuseWithdrawn(id, clientMsgId);
     // Never queued for a CLI outside the app: once it exits its row leaves the list and the message
     // would wait there for good (#171). The phone's queue button comes here, not through send().
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
@@ -1783,9 +1781,12 @@ export class Sessions {
 
   /** The id left the queue by removal or edit: say so in the list, so a phone that drew it as sent takes the bubble back. */
   private noteWithdrawn(id: string, itemId: string): void {
-    const now = this.now();
-    const kept = (this.withdrawnIds.get(id) ?? []).filter(entry => entry.id !== itemId && now - entry.at < WITHDRAWN_KEEP_MS);
-    this.withdrawnIds.set(id, [...kept, { id: itemId, at: now }].slice(-WITHDRAWN_MAX));
+    this.sendQueue.withdraw(id, itemId, this.now());
+  }
+
+  /** A phone resent an id another phone took back out of the queue (it lost the answer): never queued or run again. */
+  private refuseWithdrawn(id: string, clientMsgId: string): void {
+    if (this.sendQueue.isWithdrawn(id, clientMsgId, this.now())) throw new WithdrawnError();
   }
 
   private restoreQueuedAttachments(id: string, item: QueueItem): Attachment[] {
@@ -1871,13 +1872,10 @@ export class Sessions {
    * list keeps its place, so a second message behind it is seen as waiting. A failure lists it as failed. */
   private queueSummary(id: string): ReturnType<SendQueue["summary"]> & { withdrawn?: string[] } {
     const summary = this.sendQueue.summary(id);
-    // Ids taken out of the queue by removal or edit stay listed for as long as a phone keeps a bubble for them. An id
-    // that is queued again (a resend after a lost answer) is not withdrawn any more.
-    const now = this.now();
-    const queued = new Set((summary.queue ?? []).map(item => item.id));
-    const kept = (this.withdrawnIds.get(id) ?? []).filter(entry => now - entry.at < WITHDRAWN_KEEP_MS && !queued.has(entry.id));
-    if (kept.length) this.withdrawnIds.set(id, kept); else this.withdrawnIds.delete(id);
-    const withdrawn = kept.length ? { withdrawn: kept.map(entry => entry.id) } : {};
+    // Ids taken out of the queue by removal or edit stay listed for as long as a phone keeps a bubble for them,
+    // also after a host restart (the store is saved). The host refuses the same id for longer (queue.ts).
+    const kept = this.sendQueue.withdrawnSince(id, this.now(), WITHDRAWN_KEEP_MS, WITHDRAWN_MAX);
+    const withdrawn = kept.length ? { withdrawn: kept } : {};
     if (!summary.queue) return { ...summary, ...withdrawn };
     const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
     return { ...summary, queue, ...withdrawn };
@@ -2714,6 +2712,7 @@ export class Sessions {
       this.noteQueued(id, clientMsgId);
       return id;
     }
+    if (!this.seen(id, clientMsgId)) this.refuseWithdrawn(id, clientMsgId);
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     // Refused up front, not queued: a message waiting on a CLI outside the app is stranded when that
     // CLI exits and the row leaves the list, and resuming beside it would fork the conversation.

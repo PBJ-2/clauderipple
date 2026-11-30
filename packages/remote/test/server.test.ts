@@ -837,6 +837,23 @@ test("a legal queue over one frame arrives chunked, exact, and edit and send rea
   assert.ok(users.includes(ascii), "the queued message reached the SDK whole");
 });
 
+test("a resend of an id another phone took back is answered with an ack that says withdrawn, never an error or a retry", async t => {
+  const { queryFn, hold } = holdingQuery([]);
+  const f = await memoryHost(t, queryFn);
+  f.peer.receive({ t: "send", session: f.id, clientMsgId: "busy", text: "hold the turn" });
+  await f.peer.take("ack");
+  f.sessions.enqueue(f.id, "lost-ack", "Original");
+  assert.equal(f.sessions.removeQueued(f.id, "lost-ack")?.text, "Original");
+  f.peer.receive({ t: "send", session: f.id, clientMsgId: "lost-ack", text: "Original" });
+  const refused = await f.peer.take("ack");
+  // An app that does not know `withdrawn` reads this as any ack: it stops retrying and clears its record.
+  assert.deepEqual(refused, { t: "ack", clientMsgId: "lost-ack", session: f.id, withdrawn: true });
+  f.peer.receive({ t: "req", reqId: "again", op: { op: "enqueue", session: f.id, clientMsgId: "lost-ack", text: "Original" } });
+  assert.deepEqual(await f.peer.take("res"), { t: "res", reqId: "again", ok: true, data: { queued: false, withdrawn: true } });
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "it never went back in the queue");
+  hold.resolve();
+});
+
 test("an old client keeps the old wire while a requesting one gets the same list chunked", async t => {
   const { queryFn } = holdingQuery([]);
   const f = await memoryHost(t, queryFn);
@@ -1616,7 +1633,8 @@ for (const action of ["hold", "remove", "replace"] as const) test(`send-now rech
   else {
     f.sessions.removeQueued(f.id, "queued-now");
     if (action === "replace") {
-      f.sessions.enqueue(f.id, "queued-now", "original");
+      // The same id can no longer come back once taken out (it is refused as withdrawn); another message takes its place.
+      f.sessions.enqueue(f.id, "queued-next", "original");
       f.sessions.holdQueue(f.id);
     }
   }

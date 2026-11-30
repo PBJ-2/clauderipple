@@ -611,7 +611,7 @@ export type HostMsg =
   | { t: "host"; host: HostInfo }
   /** `queued: true` when the host kept the message for later (the session was busy, or a Claude app
    * clear is under way) instead of delivering it now. Absent on older hosts and for delivered sends. */
-  | { t: "ack"; clientMsgId: string; session: string; queued?: true }
+  | { t: "ack"; clientMsgId: string; session: string; queued?: true; /** The id was taken back out of the queue (Remove or Edit, maybe on another phone): the host refused it and nothing ran. The phone drops the message and stops retrying. An older phone reads this as any ack. */ withdrawn?: true }
   | { t: "res"; reqId: string; ok: true; data: unknown }
   /** `code` is a machine code for failures a phone words itself (`desktop_busy`, `desktop_mod_offline`,
    * `desktop_approval_local`); `error` stays the readable text for every host and phone. */

@@ -11,6 +11,18 @@ import { readJson, writeFileAtomic } from "./fsutil.ts";
 import type { Attachment, QueuedMessage, SessionEvent } from "./protocol.ts";
 
 export const QUEUE_CAP = 20;
+/**
+ * Ids a person took back out of a queue (Remove, or Edit into the field) stay refused for this long and
+ * this many: a phone that lost the answer can resend the original id after another phone withdrew it, and
+ * it must not be queued again. Saved next to the queue, so a restart keeps the refusal.
+ */
+export const WITHDRAWN_KEEP_MS = 7 * 24 * 60 * 60_000;
+export const WITHDRAWN_MAX = 500;
+interface Withdrawn { session: string; id: string; at: number }
+/** A send or enqueue under an id a person took back out of the queue: refused, never run. */
+export class WithdrawnError extends Error {
+  constructor() { super("This message was taken back out of the queue."); }
+}
 
 export interface QueueAttachment { name: string; mediaType: string; file: string }
 /** Why a message waits before it can go, as a machine code (the phone words it). Never a failure. */
@@ -38,10 +50,17 @@ export class SendQueue {
   private entries = new Map<string, Entry>();
   private file: string;
   private blobs: string;
-  private constructor(file: string, blobs: string) { this.file = file; this.blobs = blobs; }
+  private withdrawnFile: string;
+  /** Oldest first. */
+  private withdrawnIds: Withdrawn[] = [];
+  private constructor(file: string, blobs: string, withdrawnFile: string) { this.file = file; this.blobs = blobs; this.withdrawnFile = withdrawnFile; }
 
   static open(dir: string): SendQueue {
-    const queue = new SendQueue(path.join(dir, "queue.json"), path.join(dir, "queue"));
+    const queue = new SendQueue(path.join(dir, "queue.json"), path.join(dir, "queue"), path.join(dir, "queue-withdrawn.json"));
+    try {
+      const withdrawn = readJson<unknown>(queue.withdrawnFile);
+      if (Array.isArray(withdrawn)) queue.withdrawnIds = withdrawn.filter((entry): entry is Withdrawn => !!entry && typeof entry.session === "string" && typeof entry.id === "string" && typeof entry.at === "number").slice(-WITHDRAWN_MAX);
+    } catch { /* a damaged file only means the refusals are forgotten */ }
     const saved = readJson<Record<string, Entry>>(queue.file) ?? {};
     for (const [session, entry] of Object.entries(saved)) {
       if (!entry || !Array.isArray(entry.items)) continue;
@@ -55,6 +74,21 @@ export class SendQueue {
   sessions(): string[] { return [...this.entries.keys()].filter(session => this.entries.get(session)!.items.length); }
   items(session: string): readonly QueueItem[] { return this.entries.get(session)?.items ?? []; }
   held(session: string): boolean { return this.entries.get(session)?.held === true; }
+
+  /** The id left the queue by removal or edit: it is refused from now on (`isWithdrawn`). */
+  withdraw(session: string, id: string, now: number): void {
+    this.withdrawnIds = [...this.withdrawnIds.filter(entry => now - entry.at < WITHDRAWN_KEEP_MS && !(entry.session === session && entry.id === id)), { session, id, at: now }].slice(-WITHDRAWN_MAX);
+    this.saveWithdrawn();
+  }
+
+  isWithdrawn(session: string, id: string, now: number): boolean {
+    return this.withdrawnIds.some(entry => entry.session === session && entry.id === id && now - entry.at < WITHDRAWN_KEEP_MS);
+  }
+
+  /** The ids withdrawn from this session within `windowMs`, oldest first, at most `max` of the newest. */
+  withdrawnSince(session: string, now: number, windowMs: number, max: number): string[] {
+    return this.withdrawnIds.filter(entry => entry.session === session && now - entry.at < windowMs).slice(-max).map(entry => entry.id);
+  }
   awaiting(session: string): { seq: number; at: number } | undefined { return this.entries.get(session)?.awaiting; }
 
   /** What the phone shows: text, attachment count, why the head stopped, if it did, and whether the mod is running it now.
@@ -231,6 +265,10 @@ export class SendQueue {
    * send started ran in the old transcript, so nothing waits for it any more (`awaiting` does not move).
    */
   rekey(from: string, to: string): void {
+    if (from !== to && this.withdrawnIds.some(entry => entry.session === from)) {
+      this.withdrawnIds = this.withdrawnIds.map(entry => entry.session === from ? { ...entry, session: to } : entry);
+      this.saveWithdrawn();
+    }
     const moving = this.entries.get(from);
     if (!moving || from === to) return;
     this.entries.delete(from);
@@ -284,5 +322,9 @@ export class SendQueue {
 
   private save(): void {
     writeFileAtomic(this.file, JSON.stringify(Object.fromEntries(this.entries)));
+  }
+
+  private saveWithdrawn(): void {
+    writeFileAtomic(this.withdrawnFile, JSON.stringify(this.withdrawnIds));
   }
 }

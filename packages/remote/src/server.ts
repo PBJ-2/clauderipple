@@ -21,6 +21,7 @@ import type { BlobChunk, ClientMsg, HostInfo, HostMsg, ProviderGroup, ReqOp, Rip
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
+import { WithdrawnError } from "./queue.ts";
 import { rippleStatus } from "./router.ts";
 import type { RouterClient } from "./router.ts";
 import type { Sessions } from "./sessions.ts";
@@ -604,7 +605,11 @@ export class HostServer {
           this.send(c, { t: "ack", clientMsgId: msg.clientMsgId, session: id, ...(queued ? { queued: true as const } : {}) });
           if (desktop && id === msg.session) this.attach(c, id, undefined, undefined);
         } catch (e) {
-          if (e instanceof OutcomeUnknownError) {
+          if (e instanceof WithdrawnError) {
+            // Taken back out of the queue by another phone, then resent by one that lost the answer. An ack, because an
+            // app that does not know `withdrawn` stops its retry on any ack; an error would leave it a retry button.
+            this.send(c, { t: "ack", clientMsgId: msg.clientMsgId, session: msg.session, withdrawn: true });
+          } else if (e instanceof OutcomeUnknownError) {
             this.send(c, { t: "error", code: "outcome_unknown", message: e.message, clientMsgId: msg.clientMsgId, session: msg.session });
           } else {
             // A failure with a machine code of its own (`desktop_mod_offline`, `desktop_busy`) keeps it, as decide does.
@@ -721,7 +726,12 @@ export class HostServer {
         if (typeof op.path !== "string" || !op.path || op.path.length > 512) throw new Error("Invalid folder path.");
         return macConsent(summary.cwd, () => readSessionFolderFile(summary.cwd, op.path), { wait: 2500 });
       }
-      case "enqueue": await s.enqueue(op.session, op.clientMsgId, op.text, op.attachments ?? []); return { queued: true };
+      case "enqueue":
+        // A taken-back id is answered, not failed: an app that does not know `withdrawn` reads the reply as "handed over"
+        // and stops (the same as for an id the queue already holds); an app that does drops its message without retrying.
+        try { await s.enqueue(op.session, op.clientMsgId, op.text, op.attachments ?? []); }
+        catch (e) { if (e instanceof WithdrawnError) return { queued: false, withdrawn: true }; throw e; }
+        return { queued: true };
       case "queue_remove": return s.removeQueued(op.session, op.id);
       case "queue_send": return { session: await s.sendQueued(op.session, op.id, { interrupt: op.interrupt === true }) };
       case "queue_resume": s.resumeQueue(op.session); return null;

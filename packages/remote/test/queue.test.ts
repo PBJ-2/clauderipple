@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AWAIT_GIVE_UP_MS, QUEUE_CAP, SendQueue } from "../src/queue.ts";
+import { AWAIT_GIVE_UP_MS, QUEUE_CAP, SendQueue, WITHDRAWN_KEEP_MS, WITHDRAWN_MAX } from "../src/queue.ts";
 import type { SessionEvent } from "../src/protocol.ts";
 
 function dir(t: test.TestContext): string {
@@ -32,6 +32,27 @@ test("items, attachment bytes and the held flag survive a reopen; removing drops
   assert.deepEqual(again.summary("s1"), {});
   assert.equal(again.held("s1"), false, "an emptied queue is no longer held");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(d, "queue.json"), "utf8")), {});
+});
+
+test("withdrawn ids are saved, bounded in number and age, and follow a rekey", t => {
+  const d = dir(t);
+  const q = SendQueue.open(d);
+  q.withdraw("s1", "a", 1_000);
+  assert.equal(q.isWithdrawn("s1", "a", 2_000), true);
+  assert.equal(q.isWithdrawn("s2", "a", 2_000), false, "another session's id is not refused");
+  assert.equal(SendQueue.open(d).isWithdrawn("s1", "a", 2_000), true, "a restart keeps it");
+  assert.equal(q.isWithdrawn("s1", "a", 1_000 + WITHDRAWN_KEEP_MS), false, "after seven days it is let go");
+  assert.deepEqual(q.withdrawnSince("s1", 2_000, 10_000, 20), ["a"]);
+  assert.deepEqual(q.withdrawnSince("s1", 20_000, 10_000, 20), [], "the list window is shorter than the refusal");
+  for (let n = 0; n < WITHDRAWN_MAX + 5; n++) q.withdraw("s1", `m${n}`, 3_000 + n);
+  assert.equal(q.isWithdrawn("s1", "m0", 4_000), false, "the oldest beyond the cap go");
+  assert.equal(q.isWithdrawn("s1", `m${WITHDRAWN_MAX + 4}`, 4_000 + WITHDRAWN_MAX), true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(d, "queue-withdrawn.json"), "utf8")).length, WITHDRAWN_MAX);
+  q.rekey("s1", "s9");
+  assert.equal(q.isWithdrawn("s9", `m${WITHDRAWN_MAX + 4}`, 4_000 + WITHDRAWN_MAX), true);
+  assert.equal(q.isWithdrawn("s1", `m${WITHDRAWN_MAX + 4}`, 4_000 + WITHDRAWN_MAX), false);
+  fs.writeFileSync(path.join(d, "queue-withdrawn.json"), "{ not json");
+  assert.equal(SendQueue.open(d).isWithdrawn("s9", "m504", 5_000), false, "a damaged file only forgets the refusals");
 });
 
 test("the queue holds twenty; a failure records why and holds; resume clears both", t => {
