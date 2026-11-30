@@ -2583,6 +2583,23 @@ test("a second send-now on the same message joins the first instead of withdrawi
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
 
+test("a send-now tapped again after a Stop is a new choice, not a join to the attempt that Stop refused", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "again", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "again");
+  const refused = assert.rejects(first, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  const second = f.sessions.sendQueued(f.id, "again");
+  await refused;
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "again"));
+  assert.equal(f.sessions.modInbox.claim("again"), true, "the tap after the Stop may be claimed");
+  assert.equal(await second, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
 for (const answer of ["claimed", "expired", "deadline"] as const) test(`send-now holds a later pick until the app offer is ${answer}, not until its two-minute result`, async t => {
   const app = claudeAppData(t, "dddddddd-dddd-dddd-dddd-dddddddddddd");
   const f = await modFixture(t, answer === "expired" ? 6000 : 120_000, 120_000, false, app.root);

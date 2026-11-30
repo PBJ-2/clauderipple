@@ -1888,10 +1888,12 @@ export class Sessions {
    */
   sendQueued(id0: string, itemId: string, options: { interrupt?: boolean } = {}): Promise<string> {
     // A second tap on the same message joins the attempt in flight (same result): starting another would
-    // withdraw the first one's offer and make both fail.
+    // withdraw the first one's offer and make both fail. A tap after a newer Stop is a new choice: the
+    // earlier attempt is refused by that Stop, so this one starts on its own.
+    const holds = this.sendQueue.holdCount(this.followed(id0));
     const flying = this.sendingNow.get(itemId);
-    if (flying) return flying.result;
-    const flight = { holds: this.sendQueue.holdCount(this.followed(id0)), result: undefined as unknown as Promise<string> };
+    if (flying && flying.holds === holds) return flying.result;
+    const flight = { holds, result: undefined as unknown as Promise<string> };
     flight.result = this.sendQueuedOnce(id0, itemId, options).finally(() => { if (this.sendingNow.get(itemId) === flight) this.sendingNow.delete(itemId); });
     this.sendingNow.set(itemId, flight);
     return flight.result;
