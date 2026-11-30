@@ -2313,6 +2313,42 @@ for (const exits of [true, false]) test(`Stop ends a CLI that never answers the 
   boundary.queries[0]!.exitReply.resolve();
 });
 
+test("after a Stop whose CLI exit was not seen, a send waits in the queue and starts the next CLI only once the first has exited", async t => {
+  const boundary = controlledQueries(true, true);
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, stopDeadlineMs: 20, stopExitMs: 40, log: () => {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  await assert.rejects(f.sessions.interrupt(id), /세션을 중지하지 못했습니다/);
+  assert.equal(boundary.queries[0]!.closed, true);
+  // The SDK iterator has ended, but the process has not exited: it may still write the transcript.
+  await f.sessions.send(id, "after-stop", "carry on");
+  await nextTick();
+  assert.equal(boundary.queries.length, 1, "no second CLI beside one that is still exiting");
+  assert.deepEqual(f.sessions.summaryOf(id)?.queue?.map(item => item.id), ["after-stop"], "the message waits in the queue, it is neither refused nor lost");
+  boundary.queries[0]!.exitReply.resolve();
+  await waitFor(() => boundary.queries.length === 2);
+  await waitFor(() => boundary.queries[1]!.users.length === 1);
+  assert.equal(boundary.queries[1]!.users[0]!.message.content, "carry on");
+  await waitFor(() => f.sessions.summaryOf(id)?.queue === undefined);
+  assert.equal(f.sessions.summaryOf(id)?.queue, undefined, "and leaves the queue once it went out");
+});
+
+test("a message sent while the CLI exits after a Stop goes out although Stop holds the older queued messages", async t => {
+  const boundary = controlledQueries(true, true);
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, stopDeadlineMs: 20, stopExitMs: 40, log: () => {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  f.sessions.enqueue(id, "older", "queued before the stop");
+  f.sessions.holdQueue(id);
+  await assert.rejects(f.sessions.interrupt(id), /세션을 중지하지 못했습니다/);
+  await f.sessions.send(id, "after-stop", "carry on");
+  boundary.queries[0]!.exitReply.resolve();
+  await waitFor(() => boundary.queries.length === 2);
+  await waitFor(() => boundary.queries[1]!.users.length === 1);
+  assert.equal(boundary.queries[1]!.users[0]!.message.content, "carry on");
+  assert.deepEqual(f.sessions.summaryOf(id)?.queue?.map(item => item.id), ["older"], "what Stop held stays held");
+});
+
 test("a Claude app session with no host record that the app is running cannot be stopped from here, and says so", async t => {
   const f = appNativeModFixture(t, 500);
   f.registry.get(APP_ID)!.status = "busy";
