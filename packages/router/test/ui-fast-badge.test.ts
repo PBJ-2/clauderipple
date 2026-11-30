@@ -50,9 +50,9 @@ function load(configuredProviders: Record<string, unknown> = {}): Builders {
   const t = (key: string, vars?: Record<string, string | number>) => (i18n.en![key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(vars?.[name]));
   let rows: FakeNode[] = [];
   const scroll = { scrollLeft: 0, hidden: false };
-  const tbody = { replaceChildren: (...nodes: FakeNode[]) => { rows = nodes; } };
+  const tbody = { children: [] as FakeNode[], replaceChildren(...nodes: FakeNode[]) { rows = nodes; this.children = nodes; } };
   const stubs = {
-    t, document, Node: Node_,
+    t, document, Node: Node_, CURRENT_LANG: "en",
     $: (selector: string) => selector === "#requests-table tbody" ? tbody : { closest: () => scroll, hidden: false },
     currentConfig: null, configuredProviders,
     timeOf: () => "12:00", formatSeconds: () => "1s", formatNumber: (n: number) => String(n),

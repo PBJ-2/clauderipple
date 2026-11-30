@@ -3750,13 +3750,19 @@ function openAccountEdit(target, provider, kind, id, text) {
   accountEdits.set(accountEditKey(provider, kind, id), { provider, kind, id, text, focus: true, node: null });
   redrawAccountRows(target);
 }
-/** Ends one edit, unless the same field has been opened again since (a request's answer must not close that one). */
-function endAccountEdit(edit) {
+/**
+ * Ends one edit, unless the same field has been opened again since (a request's answer must not close that one).
+ * A saved edit (its answer arrived) also stays open when text was typed after Save was pressed: that text was
+ * not what was saved, and closing would discard it. Cancel (`force`) always ends it.
+ */
+function endAccountEdit(edit, force = false) {
   const key = accountEditKey(edit.provider, edit.kind, edit.id);
-  if (accountEdits.get(key) === edit) accountEdits.delete(key);
+  if (accountEdits.get(key) !== edit) return;
+  if (!force && edit.saved !== undefined && edit.text.trim() !== edit.saved) return;
+  accountEdits.delete(key);
 }
 function closeAccountEdit(target, edit) {
-  endAccountEdit(edit);
+  endAccountEdit(edit, true);
   redrawAccountRows(target);
 }
 /**
@@ -3810,7 +3816,9 @@ function inlineAccountEditor(options) {
     const problem = options.check ? options.check(input.value) : "";
     message.textContent = problem;
     if (problem) { input.focus(); return; }
-    void run(() => options.save(input.value.trim()));
+    // What is being saved, so that text typed while the request is in flight is told apart from it (`endAccountEdit`).
+    edit.saved = input.value.trim();
+    void run(() => options.save(edit.saved));
   };
   input.addEventListener("input", () => { edit.text = input.value; message.textContent = ""; sync(); });
   input.addEventListener("keydown", (event) => {
@@ -3819,7 +3827,7 @@ function inlineAccountEditor(options) {
     else if (event.key === "Escape") { event.preventDefault(); options.cancel(); }
   });
   save.addEventListener("click", submit);
-  if (clear) clear.addEventListener("click", () => { if (options.clear) void run(options.clear); });
+  if (clear) clear.addEventListener("click", () => { if (options.clear) { edit.saved = undefined; void run(options.clear); } });
   cancel.addEventListener("click", () => options.cancel());
   const group = el("div", { class: "account-inline-edit", role: "group", "aria-label": options.label }, [input, save, clear, cancel, message]);
   group.accountEdit = edit;
@@ -7060,9 +7068,15 @@ function modelUsageRow(entry) {
     ]),
   ]);
 }
+const modelRowsFor = reusingRows();
 function renderModelUsage(summary) {
   const models = (summary && Array.isArray(summary.models) ? summary.models : []).filter((entry) => !requestProvider || entry.provider === requestProvider);
-  $("#models-table tbody").replaceChildren(...models.map(modelUsageRow));
+  setChildrenIfChanged($("#models-table tbody"), modelRowsFor(
+    models,
+    (entry) => `${entry.provider}\u0000${entry.purpose || ""}\u0000${entry.model}`,
+    (entry) => `${providerDisplayName(entry.provider)}\u0000${JSON.stringify(entry)}`,
+    (entry) => [modelUsageRow(entry)],
+  ));
   $("#models-table").closest(".logs-table-card").hidden = models.length === 0;
   $("#models-empty").hidden = models.length !== 0;
 }
@@ -7187,11 +7201,48 @@ function requestRow(record) {
   );
   return row;
 }
+/**
+ * Puts `nodes` under `parent` in order, touching the page only when they are not already there. A
+ * poll whose answer left every row as it was therefore changes nothing on screen.
+ */
+function setChildrenIfChanged(parent, nodes) {
+  const current = parent.children;
+  if (current.length === nodes.length && nodes.every((node, index) => current[index] === node)) return;
+  parent.replaceChildren(...nodes);
+}
+/**
+ * The rows a table drew last time, by key, with what they were drawn from: a row whose source is the
+ * same is reused as it is, and only the rows that changed (or are new) are built again.
+ */
+function reusingRows() {
+  let previous = new Map();
+  return (items, keyOf, sourceOf, build) => {
+    const next = new Map();
+    const nodes = [];
+    for (const item of items) {
+      const key = keyOf(item);
+      const source = `${CURRENT_LANG}\u0000${sourceOf(item)}`;
+      const held = previous.get(key);
+      const entry = held && held.source === source ? held : { source, nodes: build(item) };
+      next.set(key, entry);
+      nodes.push(...entry.nodes);
+    }
+    previous = next;
+    return nodes;
+  };
+}
+const requestRowsFor = reusingRows();
 function renderRequests(records) {
   const scroll = $("#requests-table").closest(".logs-table-card");
   const left = scroll.scrollLeft;
   const tbody = $("#requests-table tbody");
-  tbody.replaceChildren(...records.flatMap((record) => expandedRequestId === record.id ? [requestRow(record), requestDetail(record)] : [requestRow(record)]));
+  setChildrenIfChanged(tbody, requestRowsFor(
+    records,
+    (record) => record.id,
+    // The provider's shown name is part of the row, and it can change when the configuration does.
+    (record) => `${expandedRequestId === record.id ? 1 : 0}\u0000${providerDisplayName(record.provider)}\u0000${JSON.stringify(record)}`,
+    (record) => expandedRequestId === record.id ? [requestRow(record), requestDetail(record)] : [requestRow(record)],
+  ));
   scroll.hidden = records.length === 0;
   $("#requests-empty").hidden = records.length !== 0;
   scroll.scrollLeft = left;
@@ -7288,8 +7339,21 @@ function paintLoadingLine() {
   const busy = pending(readState(usageDrawnKey, usageFailedKey, usageKey())) || pending(readState(requestsDrawnKey, requestsFailedKey, requestProvider));
   $("#logs-updating").hidden = !busy;
 }
-async function refreshRequests() {
+// How many reads of each kind are in flight. The poll starts a kind only when none is: a slow read
+// (the 7-day aggregation) is not stacked under by another every 3 seconds. A read the person asks for
+// (a period or provider picked) always starts, and the newest one is the one drawn (the sequence numbers).
+let summaryReads = 0;
+let requestsReads = 0;
+// What was drawn last, to draw again only when an answer differs (the summary's `to` moves every poll).
+let lastSummarySignature = "";
+let lastRowsSignature = "";
+/** Whether the page is one the person is looking at: the Logs view is open and the tab is not hidden. */
+function logsInView() {
+  return document.visibilityState === "visible" && $("#view-logs").classList.contains("active");
+}
+async function refreshRequests(poll = false) {
   if (logsPanel !== "requests") return;
+  if (poll && (!logsInView() || (summaryReads > 0 && requestsReads > 0))) return;
   // A period or provider picked while an older read is in flight is not painted over by it: each read
   // applies only if it is newer than the last applied one, and the selection it asked for is still the one shown.
   const provider = requestProvider;
@@ -7300,54 +7364,80 @@ async function refreshRequests() {
   $("#logs-range-caption").textContent = usageCaption(range, lastSummary && lastSummary.earliest);
   const summaryPath = range ? `/api/requests/summary?from=${range.from}&to=${range.to}` : "/api/requests/summary?since=3600";
   const suffix = provider ? `&provider=${encodeURIComponent(provider)}` : "";
-  const summarySeqNow = ++summarySeq;
-  const requestsSeqNow = ++requestsSeq;
-  paintUsage();
-  paintRequests();
+  // A poll repeats the selection already on screen, so it paints nothing until an answer differs.
+  if (!poll) {
+    paintUsage();
+    paintRequests();
+  }
   // The configured providers are read once; a row's provider name needs them, so no answer is drawn before they are in.
   const configured = loadConfiguredProviders();
   // Each half is drawn as its own read lands, so a fast request list does not wait for the slow usage.
-  const usageRead = api(summaryPath).then(async (summary) => {
-    await configured;
-    if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
-    summaryApplied = summarySeqNow;
-    lastSummary = summary;
-    usageDrawnKey = usage;
-    usageFailedKey = null;
-    $("#logs-range-caption").textContent = usageCaption(range, summary.earliest);
-    paintUsage();
-  }, () => {
-    if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
-    // Figures already drawn for this selection stay, as before; nothing drawn for it means the failure shows.
-    usageFailedKey = usage;
-    paintUsage();
-  });
-  const requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`).then(async (body) => {
-    await configured;
-    if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
-    requestsApplied = requestsSeqNow;
-    requestRows = Array.isArray(body.requests) ? body.requests : [];
-    requestsDrawnKey = provider;
-    requestsFailedKey = null;
-    paintRequests();
-  }, () => {
-    if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
-    requestsFailedKey = provider;
-    paintRequests();
-  });
+  let usageRead = Promise.resolve();
+  if (!poll || summaryReads === 0) {
+    const summarySeqNow = ++summarySeq;
+    summaryReads++;
+    usageRead = api(summaryPath).then(async (summary) => {
+      await configured;
+      if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
+      summaryApplied = summarySeqNow;
+      const signature = JSON.stringify({ ...summary, to: undefined });
+      const same = usageDrawnKey === usage && usageFailedKey === null && signature === lastSummarySignature;
+      lastSummary = summary;
+      lastSummarySignature = signature;
+      usageDrawnKey = usage;
+      usageFailedKey = null;
+      $("#logs-range-caption").textContent = usageCaption(range, summary.earliest);
+      if (!same) paintUsage();
+    }, () => {
+      if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
+      // Figures already drawn for this selection stay, as before; nothing drawn for it means the failure shows.
+      usageFailedKey = usage;
+      lastSummarySignature = "";
+      paintUsage();
+    }).finally(() => { summaryReads--; });
+  }
+  let requestsRead = Promise.resolve();
+  if (!poll || requestsReads === 0) {
+    const requestsSeqNow = ++requestsSeq;
+    requestsReads++;
+    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`).then(async (body) => {
+      await configured;
+      if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
+      requestsApplied = requestsSeqNow;
+      const rows = Array.isArray(body.requests) ? body.requests : [];
+      const signature = JSON.stringify(rows);
+      const same = requestsDrawnKey === provider && requestsFailedKey === null && signature === lastRowsSignature;
+      requestRows = rows;
+      lastRowsSignature = signature;
+      requestsDrawnKey = provider;
+      requestsFailedKey = null;
+      if (!same) paintRequests();
+    }, () => {
+      if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
+      requestsFailedKey = provider;
+      lastRowsSignature = "";
+      paintRequests();
+    }).finally(() => { requestsReads--; });
+  }
   await Promise.all([usageRead, requestsRead]);
   renderProviderFilter(lastSummary, requestRows);
 }
-async function refreshLogs() {
+let rawLogReading = false;
+async function refreshLogs(poll = false) {
   if (logsPanel !== "raw") return;
+  if (poll && (!logsInView() || rawLogReading)) return;
   const box = $("#logbox");
+  rawLogReading = true;
   try {
     const response = await fetch("/api/logs?n=200");
     const text = await response.text();
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
     box.replaceChildren(...text.split("\n").filter(Boolean).map(colorizeLogLine));
     if ($("#logs-autoscroll").checked || nearBottom) box.scrollTop = box.scrollHeight;
-  } catch { /* preserve the last contents */ }
+  } catch { /* preserve the last contents */ } finally { rawLogReading = false; }
 }
 void refreshRequests();
-setInterval(() => { void refreshRequests(); void refreshLogs(); }, 3000);
+// Only what is in front of the person is polled: not while another view is open or the tab is hidden
+// (showing the view, or the tab again, reads at once).
+setInterval(() => { void refreshRequests(true); void refreshLogs(true); }, 3000);
+document.addEventListener("visibilitychange", () => { if (logsInView()) { void refreshRequests(); void refreshLogs(); } });
