@@ -1458,6 +1458,9 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
       ...(deps.claudeCodeCredentialReaders ? { credentialReaders: deps.claudeCodeCredentialReaders } : {}),
     });
     claudeAuthStores.set(deps, store);
+    // The first read of Claude Code's login starts now, so the synchronous readers below find it
+    // after the first poll instead of answering "not signed in" while it is still being read.
+    void store.ready();
   }
   return store;
 }
@@ -1485,7 +1488,11 @@ async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, in
 }
 
 async function probeClaudeCodeAuth(deps: AdminDeps): Promise<{ ok: boolean; auth: "ok" | "missing"; source: "observed" | "env" | "keychain" | "credentials-file" | "token-file" | null; signedIn: "oauth" | "setup-token" | null; accountCount: number; models: ModelEntry[] }> {
-  const source = claudeAuthStore(deps).describeSource();
+  const store = claudeAuthStore(deps);
+  // The Keychain or credential file may be the only source, and it is read off the loop: the first check
+  // waits for that read rather than reporting "not signed in" for a login that is only not read yet.
+  await store.ready();
+  const source = store.describeSource();
   // Our own accounts are reported separately: a Claude Desktop session can outrank them, and without
   // this the screen would answer a finished sign-in with the source it was already showing.
   const accounts = listClaudeAccounts(homeDir());
