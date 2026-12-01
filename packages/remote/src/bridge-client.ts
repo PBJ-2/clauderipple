@@ -57,6 +57,8 @@ export const LOGIN_REFUSED = "이 컴퓨터의 Claude 로그인이 거절되었�
 // passes no credential, so the CLI's own "Not logged in · Please run /login" is the whole error a
 // phone sees; this says it in the host's words (issue #71).
 export const CLI_NOT_LOGGED_IN = "이 컴퓨터의 Claude Code에 로그인되어 있지 않습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요.";
+/** A session started on the phone could not move to the Claude app for the same reason (web/i18n.ts notice.desktop_handoff_login). */
+export const DESKTOP_HANDOFF_LOGIN = "이 컴퓨터의 Claude Code에 로그인되어 있지 않아 Claude 앱에서 대화를 열지 못했습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요. 휴대폰의 대화 기록은 유지됩니다.";
 /** The CLI's own words for the same thing, tolerant of the spacing around them. */
 export function isCliNotLoggedIn(text: string): boolean {
   return /^\s*not\s+logged\s+in\b/i.test(text);
@@ -64,10 +66,13 @@ export function isCliNotLoggedIn(text: string): boolean {
 /**
  * The CLI's words when its own login cannot be used, wherever they land in a longer message (a
  * result's `errors` are joined): "Not logged in · Please run /login", and the expired-OAuth line,
- * both of which tell the person to run /login.
+ * both of which tell the person to run /login. CLI 2.1.331 says "Failed to authenticate: OAuth session
+ * expired and could not be refreshed" with no /login (2026-12-01, a session started from the phone),
+ * and `--desktop` says "--desktop requires signing in with a Claude account".
  */
 export function isLoginRefusal(text: string): boolean {
-  return isCliNotLoggedIn(text) || /please\s+run\s+\/login\b/i.test(text);
+  return isCliNotLoggedIn(text) || /please\s+run\s+\/login\b/i.test(text)
+    || /\bfailed to authenticate\b/i.test(text) || /\boauth session expired\b/i.test(text) || /requires signing in with a claude account/i.test(text);
 }
 export interface BridgeAuth {
   accessToken: string; organizationUuid: string; accountUuid?: string; expiresAt: number;

@@ -22,7 +22,7 @@ import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
 import { DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
-import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
+import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
 import { isDirectory, macConsent, readableFolder } from "./folders.ts";
@@ -3984,6 +3984,9 @@ export class Sessions {
         const message = msg.message as { id?: string; model?: string; content?: { type: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> }[] } | undefined;
         if (!message) return;
         if (parent) { this.subAssistant(r, live, parent, message); return; }
+        // The CLI's own line for a login it cannot use ("Failed to authenticate: OAuth session expired…",
+        // a synthetic message marked authentication_failed): the turn's result says it in the person's words.
+        if (msg.error === "authentication_failed" || message.model === "<synthetic>" && (message.content ?? []).some(block => block.type === "text" && isLoginRefusal(block.text ?? ""))) return;
         this.flush(r.id, live);
         const id = message.id ?? randomUUID();
         if (!live.current || live.current.msg !== id) live.current = { msg: id, text: "", tools: [], model: message.model ?? this.effectiveSettings(r).model, thinkingBlocks: [], nextThinkingBlock: 0 };
@@ -4253,8 +4256,12 @@ export class Sessions {
         r.desktopHandoff = "failed";
         r.desktopHandoffError = error instanceof Error ? error.message : String(error);
         r.desktopHandoffRetryAt = this.now() + 30_000;
+        // `--desktop` without the CLI's own login fails the same way every time: say so once, and do not retry.
+        const login = isLoginRefusal(r.desktopHandoffError);
+        if (login) r.desktopHandoffAttempts = Math.max(r.desktopHandoffAttempts ?? 0, 3);
         this.save();
-        this.append(r.id, { kind: "notice", code: r.desktopHandoffAttempts! < 3 ? "desktop_handoff_retry" : "desktop_handoff_failed" }, false);
+        // The text is for an app that does not know the code yet (it shows a notice's text as is).
+        this.append(r.id, login ? { kind: "notice", code: "desktop_handoff_login", text: DESKTOP_HANDOFF_LOGIN } : { kind: "notice", code: r.desktopHandoffAttempts! < 3 ? "desktop_handoff_retry" : "desktop_handoff_failed" }, false);
         (this.opts.log ?? console.error)(`[desktop handoff ${r.id}] failed: ${r.desktopHandoffError} (attempt ${r.desktopHandoffAttempts}/3)`);
       } finally {
         this.handingOff.delete(r.id);

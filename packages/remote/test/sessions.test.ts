@@ -218,9 +218,22 @@ test("a host-run turn refused for the CLI's login announces it once, and a later
   await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
 
+  // CLI 2.1.331's wording (2026-12-01) names no /login, and comes with a synthetic assistant line:
+  // the person reads the host's sentence once, in the result, not the CLI's English twice.
+  await f.sessions.send(id, "login-expired", "again");
+  await waitFor(() => query.users.length === 3);
+  const expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+  query.emit({ type: "assistant", error: "authentication_failed", message: { id: "synthetic-1", model: "<synthetic>", content: [{ type: "text", text: expired }] } });
+  query.emit({ type: "result", subtype: "success", is_error: true, result: expired });
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
+  const events = f.sessions.log(id).tail().events;
+  assert.ok(!events.some(e => e.kind === "assistant" && JSON.stringify(e).includes("Failed to authenticate")), "no English assistant line");
+  assert.ok(events.some(e => e.kind === "result" && e.error === CLI_NOT_LOGGED_IN));
+  assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
+
   // A turn that works means the login is back.
   await f.sessions.send(id, "login-ok", "hello");
-  await waitFor(() => query.users.length === 3);
+  await waitFor(() => query.users.length === 4);
   query.emit({ type: "result", subtype: "success", is_error: false, duration_ms: 1, num_turns: 1 });
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN, null]);
@@ -1283,6 +1296,21 @@ test("desktop handoff failures persist and retry only at a later idle, at most t
   assert.match(logs[0]!, /failed: timeout/);
   assert.match(logs[2]!, /attempt 3\/3/);
   assert.ok(recovered.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_failed"));
+});
+
+test("a handoff the CLI refuses for want of its own login says so once and is not retried", async t => {
+  let calls = 0;
+  const logs: string[] = [];
+  // CLI 2.1.331's words (2026-12-01), behind the PTY's escape codes.
+  const handoff = async () => { calls++; throw new Error("exit 1 \u001b[31m--desktop requires signing in with a Claude account. Run `claude auth login` to sign in.\u001b[0m"); };
+  const f = fixture(t, {}, { handoff, log: line => logs.push(line) });
+  const id = await f.create();
+  await waitFor(() => logs.length === 1);
+  const notices = () => f.sessions.log(id).tail().events.filter(e => e.kind === "notice" && /^desktop_handoff_(login|retry|failed)$/.test(e.code));
+  assert.deepEqual(notices().map(e => e.kind === "notice" ? [e.code, e.text] : []), [["desktop_handoff_login", "이 컴퓨터의 Claude Code에 로그인되어 있지 않아 Claude 앱에서 대화를 열지 못했습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요. 휴대폰의 대화 기록은 유지됩니다."]]);
+  await f.sessions.send(id, "next-turn", "again");
+  await waitFor(() => f.fake.users.length === 2 && f.sessions.summaryOf(id)?.state === "idle");
+  assert.equal(calls, 1, "the same refusal would come back: no retry");
 });
 
 test("handoff closes an idle SDK writer and waits for real process exit before invoking the runner", async t => {
