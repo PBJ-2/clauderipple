@@ -98,7 +98,8 @@ test("the main turn starts at the person's message, not a compaction summary or 
   tasks.accept(line({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } }));
   assert.equal(tasks.turnStartedAt, null);
   user("2026-10-12T16:00:00.000Z", "again", { kind: "human" });
-  user("2026-10-12T16:00:05.000Z", "[Request interrupted by user]");
+  // The marker as the CLI writes it: one text block (every top-level marker in real transcripts, 2026-12-01).
+  user("2026-10-12T16:00:05.000Z", [{ type: "text", text: "[Request interrupted by user for tool use]" }]);
   assert.equal(tasks.turnStartedAt, null);
 });
 
@@ -371,7 +372,7 @@ test("live desktop states use fake ps and bounded cached filesystem reads", t =>
   }
   for (const ending of [completed, { type: "system", subtype: "turn_duration" }, { type: "result", subtype: "success" },
     { type: "system", subtype: "stop_hook_summary", preventedContinuation: false },
-    { type: "user", message: { content: "[Request interrupted by user]" } }]) {
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }]) {
     write([user, assistant, ending, { type: "custom-title", customTitle: "new title" }, { ...user, isSidechain: true }, { ...user, isMeta: true }]);
     desktop.poll();
     assert.equal(desktop.list()[0]?.state, "stopped");
@@ -1058,6 +1059,28 @@ test("an assistant's final reply is not the turn's end until its Stop hook repor
   fs.appendFileSync(file, line({ type: "system", subtype: "stop_hook_summary", timestamp: "2026-11-19T12:40:05.000Z" }));
   assert.equal(desktop.liveProcess(id)?.status, "idle", "the hook let the turn end");
   assert.equal(desktop.liveProcess(id)?.turnEndedAt, Date.parse("2026-11-19T12:40:05.000Z"));
+});
+
+test("an interrupted turn has ended: a registry busy from before the interruption is background work", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-test-"));
+  const projects = path.join(root, "projects");
+  const project = path.join(projects, "project");
+  fs.mkdirSync(project, { recursive: true });
+  const registry = new Map<string, DesktopProcess>();
+  const now = Date.parse("2026-11-19T12:45:00.000Z");
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: () => now, processes: () => "", registry: () => registry });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const file = path.join(project, `${id}.jsonl`);
+  fs.writeFileSync(file, line({ ...user, timestamp: "2026-11-19T12:30:00.000Z", origin: { kind: "human" } })
+    + line({ type: "assistant", timestamp: "2026-11-19T12:30:05.000Z", message: { id: "m-1", model: "test-model", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t-1", name: "Bash", input: { command: "sleep 600" } }] } })
+    // The CLI's marker, as written: a content array of one text block, not a string.
+    + line({ type: "user", isSidechain: false, timestamp: "2026-11-19T12:31:00.000Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }));
+  desktop.list();
+  registry.set(id, { sessionId: id, pid: 42, status: "busy", bridgeSessionId: "cse_x", statusAt: Date.parse("2026-11-19T12:30:00.000Z") });
+  const live = desktop.liveProcess(id);
+  assert.equal(live?.status, "idle", "the person stopped the turn");
+  assert.equal(live?.backgroundOnly, true);
+  assert.equal(desktop.turnStartedAt(id), null);
 });
 
 test("a wakeup past its time has fired, and a conversation no process holds runs nothing it started", t => {

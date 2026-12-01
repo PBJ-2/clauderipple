@@ -247,6 +247,15 @@ function humanPrompt(r: RecordValue): string {
   return body && !/^<task-notification>/.test(body) ? body : "";
 }
 function title(value: string): string { return value.trim().replace(/\s+/g, " ").slice(0, 160); }
+/** The text of a user line that may be the engine's interruption marker: a content array of exactly one
+ * text block, as every top-level and worker marker is written (170 top-level ones read 2026-12-01), or a
+ * plain string. Anything else (a tool result, a message with more blocks) is not a marker. */
+function markerText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
+}
+/** The person stopped the main turn (Esc or the stop button). */
+const interrupted = (r: RecordValue): boolean => r.type === "user" && /^\[Request interrupted/.test(markerText(object(r.message)?.content));
 
 /** A subagent's running state while its parent transcript is converted; `input` lets a terminal
  * event re-resolve its model once its own transcript has written one. */
@@ -559,7 +568,7 @@ function turnStep(r: RecordValue): boolean | null {
   if (r.type === "system" && r.subtype === "stop_hook_summary") return r.preventedContinuation === true;
   if (r.type === "user") {
     const content = object(r.message)?.content;
-    if (typeof content === "string" && /^\[Request interrupted/.test(content)) return false;
+    if (interrupted(r)) return false;
     return prompt(r) || (Array.isArray(content) && content.some(b => object(b)?.type === "tool_result")) ? true : null;
   }
   if (r.type === "assistant") {
@@ -588,10 +597,7 @@ type AgentTerminal = "done" | "stopped" | null;
 function agentTerminal(r: RecordValue | null): AgentTerminal {
   const message = object(r?.message);
   const content = message?.content;
-  if (r?.type === "user") {
-    const marker = typeof content === "string" ? content : Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
-    return /^\[Request interrupted by user(?: for tool use)?\]$/.test(marker) ? "stopped" : null;
-  }
+  if (r?.type === "user") return /^\[Request interrupted by user(?: for tool use)?\]$/.test(markerText(content)) ? "stopped" : null;
   return r?.type === "assistant" && ["end_turn", "stop_sequence"].includes(str(message?.stop_reason)) &&
     !(Array.isArray(content) && content.some(b => object(b)?.type === "tool_use")) ? "done" : null;
 }
@@ -697,7 +703,7 @@ export class BackgroundTasks {
       if (Number.isFinite(at)) this.turnStartedAt = at;
       this.planState.newTurn();
     }
-    else if (r.type === "user" && typeof content === "string" && /^\[Request interrupted/.test(content)) this.turnStartedAt = null;
+    else if (interrupted(r)) this.turnStartedAt = null;
     else if (r.type === "assistant" && Array.isArray(content) && !content.some(b => object(b)?.type === "tool_use") &&
       ["end_turn", "stop_sequence"].includes(str(object(r.message)?.stop_reason))) this.turnStartedAt = null;
     // A notification that arrives mid-turn is queued, not written as a user line: the transcript has it
