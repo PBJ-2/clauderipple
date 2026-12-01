@@ -59,7 +59,8 @@ export class BackgroundActivity {
         const job = record(value), taskId = idOf(job?.id);
         if (!job || !taskId) continue;
         listed.add(taskId);
-        this.put({ id: taskId, kind: "schedule", label: stringField(job, "prompt") || taskId, startedAt: at, state: "running", schedule: stringField(job, "cron") });
+        const durable = typeof job.durable === "boolean" ? job.durable : this.entries.get(taskId)?.durable === true;
+        this.put({ id: taskId, kind: "schedule", label: stringField(job, "prompt") || taskId, startedAt: at, state: "running", schedule: stringField(job, "cron"), ...(durable ? { durable: true as const } : {}) });
       }
       for (const task of this.active) if (task.kind === "schedule" && task.schedule && !listed.has(task.id)) this.end(task.id, "stopped", at);
       return;
@@ -70,7 +71,9 @@ export class BackgroundActivity {
       return;
     }
     if (name === "CronCreate" && typeof result.id === "string") {
-      this.put({ id: result.id, kind: "schedule", label: stringField(input, "prompt") || name, startedAt: at, schedule: stringField(input, "cron"), state: "running" }); return;
+      // The result says whether the job was written to disk (`durable`); the call's own choice stands in without it.
+      const durable = typeof result.durable === "boolean" ? result.durable : input.durable === true;
+      this.put({ id: result.id, kind: "schedule", label: stringField(input, "prompt") || name, startedAt: at, schedule: stringField(input, "cron"), state: "running", ...(durable ? { durable: true as const } : {}) }); return;
     }
     // Only a worker's own launch result says so: a shell's or monitor's output that quotes those words
     // (a test file, a log) launched nothing (2026-11-20: a sed of desktop.test.ts listed a running shell).

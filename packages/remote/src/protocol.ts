@@ -408,6 +408,8 @@ export interface BackgroundTask {
   id: string; kind: "agent" | "shell" | "monitor" | "schedule" | "subscription" | "other"; label: string; startedAt: number | null;
   sub?: string; state?: "running" | "done" | "failed" | "stopped" | "unknown";
   command?: string; schedule?: string; nextAt?: number; endedAt?: number; category?: string;
+  /** a schedule kept on disk, which outlives the process that made it (CronCreate's `durable`) */
+  durable?: true;
   /** a worker's model, as its card in the conversation names it */
   model?: string;
   /** what to show for `model` (a pinned worker's id as "Opus 5.5 · account"); absent on older hosts, then `workerModelLabel(model)` */

@@ -964,7 +964,8 @@ export class DesktopSessions {
     };
     // Work begun before the live process started cannot still run in it: a restarted app or CLI
     // lost it without writing an end to the transcript (#176). The registry's startedAt is the
-    // process's own start; schedules are left alone (a durable cron outlives its process).
+    // process's own start. Only a durable cron outlives its process: CronCreate answers `durable: false`
+    // for a session-only one ("dies when Claude exits", 2026-11-05), and that one goes with it.
     // A wakeup the model scheduled for itself (ScheduleWakeup) is one-shot and lives in its process, as
     // other work does; once its time is a few minutes past it has fired, and only a new call would
     // schedule another (2026-11-20: a 11-09 wakeup still read "running"). With no process holding the
@@ -973,7 +974,7 @@ export class DesktopSessions {
     const processStart = registered?.startedAt;
     const gone = !registered && !this.externalProcess(id);
     const now = (this.opts.now ?? Date.now)();
-    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.id === WAKEUP_ID;
+    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.durable !== true;
     const active: BackgroundTask[] = [], history = (tracker?.history ?? []).map(withEffort), lost: BackgroundTask[] = [];
     for (const task of (tracker?.list ?? []).map(withEffort)) {
       const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`), task.startedAt) : null;

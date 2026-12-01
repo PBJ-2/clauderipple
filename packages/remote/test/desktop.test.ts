@@ -1094,11 +1094,13 @@ test("a wakeup past its time has fired, and a conversation no process holds runs
   fs.writeFileSync(file, line(user)
     + call("ScheduleWakeup", "wake", new Date(wakeAt - 60_000).toISOString(), { reason: "Waiting on the publish job", prompt: "check" }, { scheduledFor: wakeAt })
     + call("Monitor", "mon", new Date(wakeAt).toISOString(), { description: "Rank check", command: "tail -f x" }, { taskId: "mon-1" })
-    + call("CronCreate", "cron", new Date(wakeAt).toISOString(), { prompt: "daily", cron: "0 9 * * *" }, { id: "cron-1" }));
+    // CronCreate's result as the CLI writes it (2026-11-05): `durable` says whether the job was kept on disk.
+    + call("CronCreate", "cron", new Date(wakeAt).toISOString(), { prompt: "daily", cron: "0 9 * * *", recurring: true, durable: true }, { id: "cron-1", humanSchedule: "0 9 * * *", recurring: true, durable: true, nextFireAt: wakeAt + 3_600_000 })
+    + call("CronCreate", "cron-s", new Date(wakeAt).toISOString(), { prompt: "watch the job", cron: "7,27,47 * * * *", recurring: true }, { id: "cron-2", humanSchedule: "7,27,47 * * * *", recurring: true, durable: false, nextFireAt: wakeAt + 600_000 }));
   f.desktop.list();
   f.live();
   // The turn that scheduled it still runs: its prompt waits for that turn, so it has not fired.
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["dynamic-wakeup", "mon-1", "cron-1"]);
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["dynamic-wakeup", "mon-1", "cron-1", "cron-2"]);
   const at = (ms: number) => new Date(wakeAt + ms).toISOString();
   const end = (when: string, hook = true) => line({ type: "assistant", timestamp: when, message: { id: `m-${when}`, model: "test-model", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } })
     + (hook ? line({ type: "system", subtype: "stop_hook_summary", timestamp: when }) : "");
@@ -1108,15 +1110,15 @@ test("a wakeup past its time has fired, and a conversation no process holds runs
   fs.appendFileSync(file, line({ type: "user", timestamp: at(1000), message: { content: "check" } }) + end(at(2000), false));
   assert.ok(f.desktop.backgroundTaskList(id).some(task => task.id === "dynamic-wakeup"));
   fs.appendFileSync(file, line({ type: "system", subtype: "stop_hook_summary", timestamp: at(2000) }));
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1"], "the fired wakeup left; the live process may still run the rest");
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1", "cron-2"], "the fired wakeup left; the live process may still run the rest");
   // A later turn does not bring it back.
   fs.appendFileSync(file, line({ type: "user", timestamp: at(3000), origin: { kind: "human" }, message: { content: "Next" } }));
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1"]);
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1", "cron-2"]);
   assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["dynamic-wakeup", "done"]]);
   f.registry.delete(id);
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["cron-1"], "a durable schedule outlives its process");
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["cron-1"], "a durable schedule outlives its process; a session-only one dies with it");
   // With the process gone, nothing says the wakeup fired: its outcome is unknown, however late it is.
-  assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["mon-1", "unknown"], ["dynamic-wakeup", "unknown"]]);
+  assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["mon-1", "unknown"], ["cron-2", "unknown"], ["dynamic-wakeup", "unknown"]]);
 });
 
 test("a worker the lead resumes with SendMessage runs again on the host list, the timeline row and the overview until its next notification", t => {
