@@ -19,7 +19,7 @@ import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
 import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
-import { DesktopSessions, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
+import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
 import { DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
 import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
@@ -412,6 +412,33 @@ const FIRST_SIGHTS_PER_POLL = 4;
 const UNARMED_TAIL_MS = 1000;
 /** A turn is under way: a queued message waits. */
 const BUSY = new Set<SessionState>(["starting", "running", "waiting"]);
+/** Streamed words wait at most this long for the lines of earlier messages (DesktopStream) before going out anyway. */
+const STREAM_ORDER_WAIT_MS = 2500;
+
+/**
+ * A Claude app session's live text, from Remote Control's `stream_event` frames (measured 2026-12-01:
+ * `text_delta` about every 420 ms while the words are written). The transcript gives the same words only
+ * when the whole message has ended, so without this the phone got each answer whole, seconds to tens of
+ * seconds late. The words go into the log as `delta` events under the block's stream key, and the
+ * transcript line replaces that row in place (desktop.ts MessageKeys); a phone of any version already
+ * draws deltas, as for its own sessions.
+ */
+interface DesktopStream {
+  /** The top-level message streaming now (its API id), and its text blocks by block index. */
+  message: string | null;
+  blocks: Map<number, { key: string; text: string; sent: number; uuid?: string }>;
+  /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
+   * A message's words go out only after the earlier messages' lines, or they would stand above them. */
+  awaiting: Map<string, string>;
+  /** Keys whose transcript line is in the log: no delta may follow it, or the words would show twice. */
+  written: Set<string>;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** When words first waited for earlier lines (STREAM_ORDER_WAIT_MS). */
+  heldSince: number | null;
+  /** Remote Control has named a block's line in this session: a streamed block left unnamed when the
+   * next message starts was given up (an API error the CLI retried), not merely announced late. */
+  lines: boolean;
+}
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
 
@@ -625,6 +652,8 @@ export class Sessions {
   private bridgeSends = new Map<string, Promise<string>>();
   /** uuids of prompts sent over Remote Control, so their transcript echo is not shown twice. */
   private bridgeEchoes = new Set<string>();
+  /** Live words of Claude app turns, by session (DesktopStream). */
+  private desktopStreams = new Map<string, DesktopStream>();
   /** Cap for bridgeEchoes: prompts are answered or superseded long before this many pile up. */
   private static readonly ECHO_CAP = 500;
   private static readonly PHOTO_ECHO_MS = 7 * 24 * 3600_000;
@@ -1101,7 +1130,14 @@ export class Sessions {
     // The log is the record of what was already emitted, so a reconnect that re-appends an old
     // block (same uuids) emits nothing, even across a host restart (issue #126, 2026-11-05).
     const log = this.log(r.id);
+    const stream = this.desktopStreams.get(r.id);
     r.transcriptOffset = this.desktop.tail(desktopId, before, body => {
+      if (stream) {
+        if (body.kind === "assistant") {
+          stream.written.add(body.msg);
+          if (stream.written.size > 256) stream.written.delete(stream.written.values().next().value!);
+        }
+      }
       if (body.kind === "result") {
         const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
@@ -1142,9 +1178,9 @@ export class Sessions {
     }, data => log.image(data), (src, hash) => {
       const seen = log.lineSeen(src, hash);
       // A line the log already holds never reaches the callback above, so its echo is retired here.
-      if (seen) this.bridgeEchoes.delete(src);
+      if (seen) { this.bridgeEchoes.delete(src); stream?.awaiting.delete(src); }
       return seen;
-    });
+    }, src => stream?.awaiting.delete(src));
     if (r.transcriptOffset !== before) {
       this.save();
       if (r.desktopBridge) {
@@ -3038,7 +3074,9 @@ export class Sessions {
       // the newest event, so anything requested before it connected would otherwise never card.
       void this.syncBridgeApprovals(id, bridgeId).catch(error => this.noteBridge(bridgeId, error, "bridge replay"));
     };
-    void this.bridge.stream(bridgeId, connection.abort.signal, frame => this.bridgeFrame(id, frame), replay).catch(error => {
+    // A (re)connected stream starts at the newest event: words streamed meanwhile are missed, so the
+    // live words start over (the transcript still brings every block whole).
+    void this.bridge.stream(bridgeId, connection.abort.signal, frame => this.bridgeFrame(id, frame), () => { this.dropDesktopStream(id); replay(); }).catch(error => {
       if (!connection.abort.signal.aborted) this.bridgeFailure(id, error);
     });
     replay();
@@ -3050,6 +3088,7 @@ export class Sessions {
     // keepWatch: the transcript watch of a phone-attached session outlives its bridge (see watchDesktop).
     if (!keepWatch) this.unwatchDesktop(id);
     const connection = this.bridges.get(id);
+    this.dropDesktopStream(id);
     if (!connection) return;
     // A stream reconnect is still the same worker: durable replies may settle its writes later.
     // A replacement/removal cannot confirm the old worker's writes and must release its lane.
@@ -3076,10 +3115,12 @@ export class Sessions {
   }
 
   private bridgeFrame(id: string, frame: BridgeFrame): void {
+    if (frame.event === "ephemeral_event") { this.bridgeStreamFrame(id, frame); return; }
     if (frame.event !== "client_event") return;
     const payload = object(frame.data.payload);
     const connection = this.bridges.get(id);
     if (!payload || !connection) return;
+    if (payload.type === "assistant") { this.bridgeAssistantLine(id, frame.data.source, payload); return; }
     // Worker setting replies never settle approval cards; client echoes never apply settings.
     if (this.bridge.controlResponse(connection.bridgeId, frame.data.source, payload)) return;
     // Responses from another client close a pending card during replay or live delivery.
@@ -3109,6 +3150,138 @@ export class Sessions {
     if (!r) return;
     this.openBridgePermission(id, connection, r, { requestId, tool: request.tool_name, input, toolUseId: request.tool_use_id,
       permissionSuggestions: request.permission_suggestions, suppressAlwaysAllowRule: permissionSuppression(request) });
+  }
+
+  private desktopStream(id: string): DesktopStream {
+    let stream = this.desktopStreams.get(id);
+    if (!stream) {
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false };
+      this.desktopStreams.set(id, stream);
+    }
+    return stream;
+  }
+
+  /** Forget a session's live words (its Remote Control stream ended or reconnected): a frame missed meanwhile cannot be filled in. */
+  private dropDesktopStream(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    if (!stream) return;
+    if (stream.timer) clearTimeout(stream.timer);
+    this.desktopStreams.delete(id);
+  }
+
+  /** A top-level message of a Claude app turn as Remote Control streams it (DesktopStream). A worker's
+   * own stream names its call (`parent_tool_use_id`) and is left out. */
+  private bridgeStreamFrame(id: string, frame: BridgeFrame): void {
+    const payload = object(frame.data.payload);
+    if (frame.data.source !== "worker" || payload?.type !== "stream_event" || payload.parent_tool_use_id) return;
+    if (!this.records.get(id)?.desktopBridge || !this.bridges.has(id)) return;
+    const event = object(payload.event);
+    const stream = this.desktopStream(id);
+    switch (event?.type) {
+      case "message_start": {
+        const message = object(event.message)?.id;
+        // Words the phones already show from a message that ended without a line (the request failed and
+        // the CLI started over) would stand for good above the retry's answer: their row is emptied, which
+        // the timeline does not draw. Only once Remote Control is known to name lines, so a CLI that never
+        // does keeps its words until the transcript brings them.
+        const abandoned = stream.lines && stream.message
+          ? [...stream.blocks].filter(([, block]) => block.sent > 0 && block.uuid === undefined && !stream.written.has(block.key)) : [];
+        for (const [index] of abandoned) stream.blocks.delete(index);
+        // What the last message could not send yet comes with its transcript line instead.
+        this.flushDesktopStream(id);
+        for (const [, block] of abandoned) {
+          try { this.append(id, { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
+        }
+        stream.message = typeof message === "string" && message ? message : null;
+        stream.blocks.clear();
+        stream.heldSince = null;
+        return;
+      }
+      case "content_block_start": {
+        const block = object(event.content_block);
+        if (stream.message && typeof event.index === "number" && block?.type === "text") {
+          stream.blocks.set(event.index, { key: streamKey(stream.message, event.index), text: typeof block.text === "string" ? block.text : "", sent: 0 });
+        }
+        return;
+      }
+      case "content_block_delta": {
+        const delta = object(event.delta);
+        const block = typeof event.index === "number" ? stream.blocks.get(event.index) : undefined;
+        if (!block || delta?.type !== "text_delta" || typeof delta.text !== "string" || !delta.text) return;
+        block.text += delta.text;
+        // The CLI sends a frame about every 420 ms; a short window only gathers frames that came together.
+        stream.timer ??= setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 40);
+        return;
+      }
+      case "content_block_stop":
+      case "message_stop":
+        this.flushDesktopStream(id);
+        return;
+    }
+  }
+
+  /**
+   * Remote Control's durable copy of a block, sent as the block closes; its uuid is the transcript
+   * line's. The line is awaited (the next message's words wait for it, see `flushDesktopStream`), and a
+   * text block that streamed hands its key to that line (desktop.ts MessageKeys).
+   */
+  private bridgeAssistantLine(id: string, source: unknown, payload: Record<string, unknown>): void {
+    const r = this.records.get(id);
+    const message = object(payload.message);
+    const uuid = payload.uuid;
+    if (source !== "worker" || payload.parent_tool_use_id || !r?.desktopBridge || typeof uuid !== "string" || !uuid || typeof message?.id !== "string") return;
+    const stream = this.desktopStream(id);
+    stream.lines = true;
+    if (!this.log(id).hasLine(uuid)) {
+      stream.awaiting.set(uuid, message.id);
+      if (stream.awaiting.size > 256) stream.awaiting.delete(stream.awaiting.keys().next().value!);
+    }
+    const content = Array.isArray(message.content) ? message.content : [];
+    if (message.id !== stream.message || !content.some(value => object(value)?.type === "text")) return;
+    const block = [...stream.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block).find(block => block.uuid === undefined);
+    if (!block) return;
+    block.uuid = uuid;
+    this.desktop?.nameStreamedLine(r.sdkSessionId ?? r.id, uuid, block.key);
+  }
+
+  /**
+   * Put the words streamed so far into the log, for the phones viewing the session. A message's words
+   * go out only once the lines of earlier messages are in the log (the Claude app writes a message's
+   * lines when it ends, and Remote Control announces each as it closes): words written first would
+   * stand above the work that came before them. That wait ends after STREAM_ORDER_WAIT_MS. A block
+   * whose transcript line is already in the log takes no more deltas.
+   */
+  private flushDesktopStream(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    const r = this.records.get(id);
+    if (!stream || !r?.desktopBridge || this.shuttingDown) return;
+    if (stream.timer) { clearTimeout(stream.timer); stream.timer = null; }
+    if (!this.attached.has(id) || ![...stream.blocks.values()].some(block => block.text.length > block.sent)) return;
+    const earlier = (): boolean => [...stream.awaiting.values()].some(message => message !== stream.message);
+    if (earlier()) {
+      try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); }
+      if (earlier()) {
+        const now = this.now();
+        stream.heldSince ??= now;
+        if (now - stream.heldSince < STREAM_ORDER_WAIT_MS) {
+          stream.timer = setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 120);
+          return;
+        }
+        // The lines did not come: let the words go rather than hold them for good.
+        for (const [uuid, message] of stream.awaiting) if (message !== stream.message) stream.awaiting.delete(uuid);
+      }
+    }
+    stream.heldSince = null;
+    for (const [, block] of [...stream.blocks.entries()].sort(([a], [b]) => a - b)) {
+      if (stream.written.has(block.key)) { block.sent = block.text.length; continue; }
+      if (block.text.length <= block.sent) continue;
+      const text = block.text.slice(block.sent);
+      block.sent = block.text.length;
+      // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
+      try { this.append(id, { kind: "delta", msg: block.key, text }); }
+      catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
+    }
   }
 
   /** A permission prompt from Remote Control, live or replayed: one record, one card, one decision. */

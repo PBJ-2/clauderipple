@@ -286,6 +286,46 @@ export interface SubagentContext {
   /** What a subagent's own transcript reports: the model that answered, its steps, its description
    * (meta.json), and its confirmed terminal state, if any. */
   resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; /** when its transcript's last record was written */ lastAt?: number | null };
+  /** Gives a text line the key its words streamed under (MessageKeys); without it a line keeps its uuid. */
+  keys?: MessageKeys;
+}
+
+/** The key a Claude app turn's text block streams under before its transcript line exists: the
+ * message's id and the block's index in it (`content_block_start.index`). */
+export const streamKey = (message: string, index: number): string => `${message}:${index}`;
+
+/**
+ * The key a text line's row takes, so its transcript line replaces the row its words streamed into
+ * (sessions.ts `DesktopStream`, measured 2026-12-01). Remote Control streams a turn's text as it is
+ * written, while the Claude app writes the message's lines only once the whole message has ended
+ * (a thinking line reached the file 23 s after its block closed, behind a long tool input). Every
+ * line holds exactly one content block, in the message's block order (495 and 1,008 lines checked), so
+ * a line's place among its message's lines is the block's stream index. The stream also names the
+ * line's uuid when the block closes (its durable `assistant` event); that pairing is kept as an alias
+ * and wins, so a block the transcript left out cannot shift the key. Both maps are bounded: a
+ * message's lines are written together, long before 512 others follow.
+ */
+export class MessageKeys {
+  private lines = new Map<string, string[]>();
+  private aliases = new Map<string, string>();
+  /** Record `uuid` as the next line of `message` (a line seen again keeps its place). */
+  note(message: string, uuid: string): void {
+    let list = this.lines.get(message);
+    if (!list) {
+      list = [];
+      this.lines.set(message, list);
+      if (this.lines.size > 512) this.lines.delete(this.lines.keys().next().value!);
+    }
+    if (!list.includes(uuid)) list.push(uuid);
+  }
+  /** The stream named the key of the block line `uuid` holds. */
+  alias(uuid: string, key: string): void {
+    this.aliases.set(uuid, key);
+    if (this.aliases.size > 512) this.aliases.delete(this.aliases.keys().next().value!);
+  }
+  key(message: string, uuid: string): string {
+    return this.aliases.get(uuid) ?? streamKey(message, Math.max(0, this.lines.get(message)?.indexOf(uuid) ?? 0));
+  }
 }
 
 /**
@@ -364,6 +404,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   // The line's uuid is the identity a re-append repeats; records without one keep today's behaviour.
   const src = str(r.uuid);
   const srcHash = src ? lineFingerprint(r) : 0;
+  // A line's place in its message counts lines the log already holds too, or a later line's key would shift.
+  const messageId = r.type === "assistant" ? str(object(r.message)?.id) : "";
+  if (subs?.keys && messageId && src && !sidechain) subs.keys.note(messageId, src);
   // A copy Remote Control re-appends after a reconnect is skipped before conversion, so it changes
   // no state: re-running it would replace a running worker's entry with a fresh one and lose the
   // `taskId` its result carried, leaving its completion unrecognised, and a finished worker's line
@@ -477,7 +520,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
     const delivered = tools.flatMap(tool => tool.files ?? []);
     body.images.push(...fileImages(delivered));
     body.files.push(...unshownFiles(delivered));
-    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
+    // A text line takes the key its words streamed under (MessageKeys), so it replaces that row in place.
+    const spoken = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "text");
+    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: spoken ? subs!.keys!.key(messageId, src) : str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
   } else if (r.type === "result") {
     const ok = r.subtype === "success" && r.is_error !== true;
     bodies.push({ kind: "result", ok, ...(!ok ? { error: str(r.result) || str(r.subtype) } : {}), ms: typeof r.duration_ms === "number" ? r.duration_ms : 0, turns: typeof r.num_turns === "number" ? r.num_turns : 0 });
@@ -694,6 +739,8 @@ export class DesktopSessions {
   private tailSubs = new Map<string, Map<string, SubagentState>>();
   /** Per-session record of the lines a tail's restart seed read, so a later copy of one is skipped. */
   private tailCopies = new Map<string, LineCopies>();
+  /** Per-session text-line keys (MessageKeys), shared by the tail and the stream that names them. */
+  private tailKeys = new Map<string, MessageKeys>();
   /** session → toolUseId → agentId, rebuilt when the subagents directory changes. */
   private agentMaps = new Map<string, { at: number; map: Map<string, string> }>();
   /** A worker's recorded effort by meta.json path: a found one never changes, a missing one is asked again after a while. */
@@ -835,7 +882,7 @@ export class DesktopSessions {
   /** Tail complete transcript lines into an existing host log; never write the transcript.
    * `seen` skips a line whose uuid the log already emitted (issue #126, 2026-11-05); the seed scan below
    * consults no log but skips a line a copy repeated inside the file itself. */
-  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean): number {
+  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean, read?: (src: string) => void): number {
     const source = this.sources.get(id);
     if (!source) return offset;
     const fd = this.open(source.file);
@@ -855,17 +902,22 @@ export class DesktopSessions {
         const seeded = state;
         const copies = new LineCopies();
         this.tailCopies.set(id, copies);
+        const keys = this.keysFor(id);
         scanLines(fd, Math.min(offset, size), line => {
           if (copies.copy(line)) return;
-          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve });
+          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve, keys });
         });
       }
       // The seeded span's lines may have no identity in the log (an SDK handoff writes its events
       // without one), so a copy of them after the offset is caught by the seed's own record (#126).
       const copies = this.tailCopies.get(id);
+      const keys = this.keysFor(id);
       const next = scanLines(fd, size, line => {
         if (copies?.recorded(line)) return;
-        for (const body of transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve }, seen).bodies) visit(body);
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve, keys }, seen);
+        for (const body of parsed.bodies) visit(body);
+        // Every line read is reported, with or without events (a blank text block makes none).
+        if (parsed.src) read?.(parsed.src);
       }, offset);
       // Worker transcripts grow independently of the parent, even once their model is known.
       for (const [toolUseId, running] of state) {
@@ -882,6 +934,14 @@ export class DesktopSessions {
       return next;
     } finally { fs.closeSync(fd); }
   }
+
+  private keysFor(id: string): MessageKeys {
+    let keys = this.tailKeys.get(id);
+    if (!keys) { keys = new MessageKeys(); this.tailKeys.set(id, keys); }
+    return keys;
+  }
+  /** Remote Control named the line `uuid` of a block that streamed under `key`: its row keeps that key. */
+  nameStreamedLine(id: string, uuid: string, key: string): void { this.keysFor(id).alias(uuid, key); }
 
   backgroundTasks(id: string): number { return this.backgroundTaskList(id).length; }
   backgroundTaskHistory(id: string): BackgroundTask[] { return this.backgroundState(id).history; }
@@ -1286,7 +1346,7 @@ export class DesktopSessions {
       source.size = scanLines(fd, fs.fstatSync(fd).size, line => {
         // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
         // old block into it: convert each uuid once, as the live tail does (#126).
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         at = parsed.at ?? at;
         for (const body of parsed.bodies) {
           if (body.kind !== "user") { log.append(body); continue; }
@@ -1386,6 +1446,7 @@ export class DesktopSessions {
     for (const id of this.tasks.keys()) if (!next.has(id)) this.tasks.delete(id);
     for (const id of this.tailSubs.keys()) if (!next.has(id)) this.tailSubs.delete(id);
     for (const id of this.tailCopies.keys()) if (!next.has(id)) this.tailCopies.delete(id);
+    for (const id of this.tailKeys.keys()) if (!next.has(id)) this.tailKeys.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
     for (const [id, cached] of this.imported) if (!next.has(id)) { this.dispose(cached); this.imported.delete(id); }
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
@@ -1478,6 +1539,7 @@ export class DesktopSessions {
     this.subImports.clear();
     this.tailSubs.clear();
     this.tailCopies.clear();
+    this.tailKeys.clear();
     this.agentMaps.clear();
     if (this.temp) fs.rmSync(this.temp, { recursive: true, force: true });
     this.temp = null;

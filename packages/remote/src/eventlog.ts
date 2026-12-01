@@ -232,6 +232,12 @@ export class EventLog {
     return versions !== undefined && (versions.includes(hash) || versions.includes(HOST_LINE));
   }
 
+  /** Whether any version of the transcript line `src` was shown in this log. */
+  hasLine(src: string): boolean {
+    this.assertOpen();
+    return this.lines.has(src);
+  }
+
   /** Note a transcript line as already shown without writing an event: only the in-memory index
    * `lineSeen` reads is updated, so a copy re-appended later in this run is skipped. Nothing goes to
    * disk, so after a host restart that line is unknown again and may be emitted once more
