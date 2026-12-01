@@ -679,6 +679,22 @@ test("a Mac session's worker log is readable and grows with its transcript", t =
   assert.equal(f.desktop.subLog(id, "sub-toolu_missing"), null, "an unknown worker has no log");
 });
 
+test("a worker's compaction summary is hidden in its log, as the app hides it, while its task prompt shows", t => {
+  const f = fixture(t);
+  subagent(f.project, "compacted", { toolUseId: "toolu_compacted", model: "sol@high", description: "sol·high · Task" }, [
+    line({ isSidechain: true, type: "user", uuid: "w-task", message: { role: "user", content: "Fix the drag list" } }),
+    assistantTurn("sol", "tool_use", [{ type: "tool_use", id: "t", name: "Read", input: {} }]),
+    // The worker's own compaction, as the CLI writes it (15 in 536 worker transcripts, 2026-12-01).
+    line({ parentUuid: "w-a", isSidechain: true, agentId: "compacted", type: "user", uuid: "w-summary", isCompactSummary: true, isVisibleInTranscriptOnly: true,
+      message: { role: "user", content: "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation." } }),
+    assistantTurn("sol", "end_turn", [{ type: "text", text: "done" }]),
+  ]);
+  fs.writeFileSync(path.join(f.project, `${id}.jsonl`), line(user));
+  f.desktop.list();
+  const users = f.desktop.subLog(id, "sub-toolu_compacted")!.readAfter(0, 1 << 20).events.flatMap(e => e.kind === "user" ? [e.text] : []);
+  assert.deepEqual(users, ["Fix the drag list"]);
+});
+
 test("sidechain records open children only inside their own worker conversation", () => {
   const nested = line({ isSidechain: true, type: "assistant", message: { model: "sol", content: [{ type: "tool_use", id: "nested", name: "Agent", input: { description: "nested" } }] } });
   const resolve = () => ({ model: "sol", steps: 1, description: "", terminal: null });

@@ -426,7 +426,10 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   const queued = r.type === "attachment" && object(r.attachment)?.type === "queued_command" ? str(object(r.attachment)?.prompt) : "";
   if (r.type === "user" || queued) {
     const content = text(message?.content).trim();
-    const p = queued || (content.startsWith("<task-notification>") || sidechain ? content : prompt(r));
+    // A worker's own compaction writes its summary as a user line the app hides, as at the top level
+    // (isCompactSummary, isVisibleInTranscriptOnly; 15 in 536 worker transcripts, 2026-12-01).
+    const hidden = sidechain && (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true);
+    const p = queued || (content.startsWith("<task-notification>") || sidechain ? hidden ? "" : content : prompt(r));
     const notification = /^<task-notification>[\s\S]*<\/task-notification>$/.test(p);
     if (notification) {
       for (const [notice] of p.matchAll(/<task-notification>[\s\S]*?<\/task-notification>/g)) {
