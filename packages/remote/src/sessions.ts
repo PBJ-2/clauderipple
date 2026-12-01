@@ -543,9 +543,11 @@ export class Sessions {
   private unarmedMs = 0;
   private unarmedLogAt = 0;
   private unarmedLoggedMs = 0;
-  /** The last state seen per non-bridged Mac session, for the away-alert transitions. The first
+  /** The last state seen per Mac session (bridged records too), for the away-alert transitions. The first
    * sight of a session only seeds it: a host start must not push for turns that ended before it. */
   private macStates = new Map<string, { state: SessionState; permission: boolean; background?: boolean }>();
+  /** Bridged records whose transcript wrote a `result` line this turn: that appended event pushed already. */
+  private bridgedResults = new Set<string>();
   /** Claude app conversation id → when the mod last submitted a phone message into it (modTurnUnseen). */
   private modSubmitted = new Map<string, number>();
   /** Claude app sessions: the status line read from the transcript at `size`. Recomputed only when
@@ -1204,6 +1206,7 @@ export class Sessions {
         }
       }
       if (body.kind === "result") {
+        this.bridgedResults.add(r.id);
         const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
       }
@@ -1384,6 +1387,7 @@ export class Sessions {
     if (!this.desktop) return;
     const seen = new Set<string>();
     for (const s of sessions) {
+      if (this.records.get(s.id)?.desktopBridge && !this.archived.has(s.id)) { seen.add(s.id); this.bridgedTurnAlert(s); continue; }
       if (s.origin !== "desktop" || this.records.has(s.id) || this.archived.has(s.id)) continue;
       seen.add(s.id);
       // A mod approval the phone holds is pushed as its own permission event; reading it as waiting here would push twice.
@@ -1412,6 +1416,28 @@ export class Sessions {
       }
     }
     for (const id of this.macStates.keys()) if (!seen.has(id)) this.macStates.delete(id);
+  }
+
+  /**
+   * The end of a bridged record's turn (a Claude app session the phone opened). Its approvals push as the
+   * permission events the host appends, but its turns leave no result event to push: a Claude app transcript
+   * has no result line (0 in 108 bridged logs, 2026-12-01), so a finished turn or its closing question
+   * reached no phone. The turn's end is read from the list's state, as for a session only the list knows.
+   */
+  private bridgedTurnAlert(s: SessionSummary): void {
+    const previous = this.macStates.get(s.id);
+    this.macStates.set(s.id, { state: s.state, permission: false });
+    // A result line belongs to the turn it ends: one left from an earlier turn does not hold this one's push.
+    if (BUSY.has(s.state) && !(previous && BUSY.has(previous.state))) this.bridgedResults.delete(s.id);
+    if (!previous || !BUSY.has(previous.state) || s.state !== "idle") return;
+    // The turn's last lines first: a result line among them pushes through its appended event instead.
+    const r = this.records.get(s.id)!;
+    try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${s.id}: ${String(error)}`); }
+    if (this.bridgedResults.delete(s.id)) return;
+    const wrap = this.desktopWrapUp(s.id);
+    const desktopId = r.sdkSessionId ?? s.id;
+    this.alert(s.id, wrap?.ask ? { kind: "question", ask: wrap.ask, blocked: wrap.blocked }
+      : { kind: "result", ok: (this.desktop?.has(desktopId) ? this.desktop.turnOutcome(desktopId) : null) ?? true });
   }
 
   /** Hand an alert to the pushes, but only when the Mac is away: the person at the desk sees it already. */

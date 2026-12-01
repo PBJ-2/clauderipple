@@ -57,6 +57,7 @@ function fixture(t: TestContext, opts: { status?: DesktopProcess["status"]; tail
   });
   return {
     registry, sessions, alerts,
+    write: (lines: unknown[]) => fs.appendFileSync(path.join(project, `${id}.jsonl`), lines.map(line).join("")),
     probes: () => probes,
     setStatus: (status: DesktopProcess["status"]) => { registry.get(id)!.status = status; },
     setAway: (value: boolean) => { awayNow = value; },
@@ -126,13 +127,38 @@ test("a host that starts while sessions are idle pushes nothing for their old tu
   assert.equal(f.alerts.length, 1, "only the turn that ran and ended after the start");
 });
 
-test("a bridged session's turns never come through this path", async t => {
+test("a bridged session pushes when its turn ends, as its transcript has no result line to push", async t => {
   const f = fixture(t, { bridgeId: "bridge-session" });
   f.sessions.log(id); // the phone opened it: the host now tails it as a bridged record
+  const listed = () => f.sessions.list().find(s => s.desktopBridge);
+  assert.ok(listed(), "the phone's session is a bridged record");
   f.advance();
   await f.poll();
-  assert.equal(f.alerts.length, 0);
+  assert.equal(f.alerts.length, 0, "the first sight only seeds it");
   f.advance(); f.setStatus("idle");
   await f.poll();
-  assert.equal(f.alerts.length, 0, "its appended result event pushes instead");
+  assert.deepEqual(f.alerts.map(a => a.body), [{ kind: "result", ok: true }], "2026-12-01: a finished Claude app turn reached no phone");
+  assert.equal(f.alerts[0]!.session, listed()!.id);
+  f.advance();
+  await f.poll();
+  assert.equal(f.alerts.length, 1, "an idle session does not alert again");
+});
+
+test("a bridged turn that closed on a wrap_up question pushes the question; a result line it wrote is not pushed twice", async t => {
+  const wrap = { type: "assistant", uuid: "a-wrap", message: { id: "m-wrap", model: "test-model", stop_reason: "tool_use",
+    content: [{ type: "tool_use", id: "toolu-wrap", name: "mcp__ccd_turn__wrap_up", input: { recap: "Installed.", ask: "Install it now?" } }] } };
+  const f = fixture(t, { bridgeId: "bridge-session", tail: [wrap] });
+  f.sessions.log(id);
+  await f.poll();
+  f.advance(); f.setStatus("idle");
+  await f.poll();
+  assert.deepEqual(f.alerts.map(a => a.body), [{ kind: "question", ask: "Install it now?", blocked: false }]);
+
+  const g = fixture(t, { bridgeId: "bridge-session" });
+  g.sessions.log(id);
+  await g.poll();
+  g.write([{ type: "result", subtype: "success", is_error: false }]);
+  g.advance(); g.setStatus("idle");
+  await g.poll();
+  assert.equal(g.alerts.length, 0, "the appended result event pushed this turn already");
 });
