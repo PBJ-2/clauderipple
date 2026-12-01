@@ -2847,6 +2847,30 @@ test("a /clear typed in the Code tab lists the new session naming the old id it 
   assert.deepEqual(f.sessions.list().find(s => s.id === next)?.supersedes, [APP_ID], "the new session names the id it took over");
 });
 
+test("a /clear typed in the Code tab takes a message the phone queued for the old id along to the new one, which sends it", async t => {
+  const f = appNativeModFixtureClocked(t, 500);
+  const projects = path.dirname(path.dirname(f.file));
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "queued-before-clear", "After the clear");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  // The person types /clear in the Code tab: the app writes a new transcript and re-keys its row, naming the old id.
+  const next = "acacacac-acac-acac-acac-acacacacacac";
+  fs.writeFileSync(path.join(projects, "project", `${next}.jsonl`), transcriptLine({ type: "user", uuid: "typed-clear-queued", cwd: f.cwd, message: { content: "fresh" } }));
+  f.app.row(2_000_000, next, [APP_ID]);
+  f.registry.delete(APP_ID);
+  f.registry.set(next, { sessionId: next, pid: 42, status: "idle" });
+  f.clock.advance(31_000);
+  await f.sessions.pollDesktop();
+  const listed = f.sessions.list();
+  assert.equal(listed.some(s => s.id === APP_ID), false, "the old transcript leaves the list");
+  assert.deepEqual(listed.find(s => s.id === next)?.supersedes, [APP_ID], "the new row is listed, naming the id it took over");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "nothing waits under the old id");
+  await waitFor(() => f.sessions.modInbox.pending(next).some(offer => offer.itemId === "queued-before-clear"));
+  assert.equal(f.sessions.modInbox.claim("queued-before-clear"), true);
+  assert.equal(f.sessions.modInbox.result("queued-before-clear", "submitted"), true);
+  assert.equal(f.boundary.queries.length, 0);
+});
+
 test("a claimed /clear that never reports its new session is a failure, not a clear", async t => {
   const f = appNativeModFixture(t, 500);
   f.sessions.modInbox.listen(APP_ID, Date.now());

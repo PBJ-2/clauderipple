@@ -984,6 +984,25 @@ export class Sessions {
       this.repoint(from, to);
       moved = true;
     }
+    // A session without a record is known by its CLI id, so what the host holds under the id the row left
+    // follows the row to its new id, as for a /clear from the phone (reportMoved): a message queued under the
+    // old id would wait where no list names it. Only an id with something under way moves: a queued message,
+    // an item the mod holds, or a read mark (pruned once the id leaves the list, so only a fresh move finds
+    // one). Attention and the archive flag are kept for every id a session ever had, so on their own they would
+    // carry an old conversation's state onto a row that moved on long ago; carryState moves them with the rest.
+    const owned = new Set([...this.modOwners.values(), ...this.clearFrom.values()]);
+    // A /clear the phone sent moves its own session when the mod reports it (reportMoved), which names the old id.
+    const clearing = new Set(this.clearFrom.values());
+    const underWay = (cliId: string) => this.sendQueue.items(cliId).length > 0 || this.readAt.has(cliId) || owned.has(cliId);
+    const recorded = (cliId: string) => [...this.records.values(), ...this.skippedRecords.values()].some(r => r.id === cliId || r.sdkSessionId === cliId);
+    for (const row of rows.sessions.values()) {
+      const to = row.cliSessionId;
+      for (const from of row.prior) {
+        if (from === to || this.moved.has(from) || rows.sessions.has(from) || clearing.has(from) || !underWay(from) || recorded(from) || recorded(to)) continue;
+        this.repoint(from, to);
+        moved = true;
+      }
+    }
     // Phones learn of the new epoch from the next session list; this one is being built from inside list().
     if (moved) setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
   }
@@ -1749,6 +1768,12 @@ export class Sessions {
   blob(id: string, blob: string): string | null {
     const data = this.log(id).blob(blob);
     if (data !== null) return data;
+    // A photo uploaded under the id a conversation had just before it moved (a /clear in place) is still its photo.
+    for (const [from, to] of this.moved) {
+      if (to !== id || !this.logs.has(from)) continue;
+      const moved = this.logs.get(from)!.blob(blob);
+      if (moved !== null) return moved;
+    }
     for (const [key, log] of this.logs) {
       if (!key.startsWith(`${id}/sub-`)) continue;
       const workerData = log.blob(blob);
@@ -2432,7 +2457,8 @@ export class Sessions {
     this.sendQueue.rekey(from, to);
     this.receipts.moveSession(from, to);
     const attention = this.attention.get(from);
-    if (attention) { this.attention.delete(from); this.attention.set(to, attention); }
+    // The new id's own attention, if it has one already, is newer than the old conversation's.
+    if (attention) { this.attention.delete(from); if (!this.attention.has(to)) this.attention.set(to, attention); }
     const read = this.readAt.get(from);
     if (read !== undefined) { this.readAt.delete(from); this.readAt.set(to, Math.max(read, this.readAt.get(to) ?? 0)); }
     if (this.archived.delete(from)) this.archived.add(to);
