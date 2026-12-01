@@ -481,7 +481,7 @@ export function timelineItems(view: Pick<SessionView, "items" | "state" | "settl
       continue;
     }
     if (item.type === "assistant") {
-      if (wrap && wrapSaid && (hasWords(item) && messageOf(item) !== wrapSaidBy || item.tools.some(tool => tool.name !== PLAN_TOOL && tool.name !== WRAP_TOOL))) flushWrap();
+      if (wrap && wrapSaid && messageOf(item) !== wrapSaidBy && (hasWords(item) || item.tools.some(tool => tool.name !== PLAN_TOOL && tool.name !== WRAP_TOOL))) flushWrap();
       // The host adds what a SendUserFile hands over to the message's own images and files; they belong
       // to the call's words, below, not to the message's text.
       const sent = new Map(item.tools.flatMap(tool => { const spoken = sentFiles(tool); return spoken ? [[tool.id, spoken] as const] : []; }));

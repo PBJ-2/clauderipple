@@ -99,6 +99,9 @@ test("the Code tab's own tools: the closing box waits for the turn's end, chapte
   // under all of them, and a later message still comes after it.
   const blocks = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "A worker reported", [])] });
   assert.deepEqual(blocks.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "And one more thing", "wrapUp", "A worker reported"]);
+  // A call between those blocks is the same message's work too.
+  const between = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:1", "", ["Bash"]), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "", ["Read"])] });
+  assert.deepEqual(between.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "toolGroup", "And one more thing", "wrapUp", "toolGroup"]);
   // A later turn's box replaces an earlier one's question.
   const again = call("w2", "mcp__ccd_turn__wrap_up", { recap: "Fixed.", ask: "Ship it?", actions: [{ label: "Ship" }] });
   const twice = timelineItems({ state: "idle", items: [wrap, assistant("closing", "Found it", []), again, assistant("closing2", "Fixed it", [])] });
