@@ -1233,10 +1233,12 @@ export class DesktopSessions {
     try { return fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
   }
 
-  /** Whether the transcript's newest turn ended ok, from the tail window; null when it holds no
-   * result record at all. A Mac session the host is not tailing offers no other word on how its
-   * turn ended, so this is what turns an alert's "finished" into "failed"; anything unreadable
-   * stays null and the caller says ok. */
+  /** Whether the transcript's newest turn ended ok, from the tail window; null when nothing in it
+   * says. A Mac session the host is not tailing offers no other word on how its turn ended, so this
+   * is what turns an alert's "finished" into "failed"; anything unreadable stays null and the caller
+   * says ok. A Claude app transcript has no result line: a turn the API failed ends on the CLI's own
+   * assistant line marked `isApiErrorMessage` (model `<synthetic>`, the error as its text; seen
+   * 2026-12-01), and only a later reply or a new prompt makes it not the newest turn's end. */
   turnOutcome(id: string): boolean | null {
     const source = this.sources.get(id);
     if (!source) return null;
@@ -1244,13 +1246,16 @@ export class DesktopSessions {
     try { fd = this.open(source.file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let outcome: boolean | null = null;
+      let apiError = false;
       for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
         const r = record(line);
         if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (r.type === "result") outcome = r.subtype === "success" && r.is_error !== true;
-        else if (r.type === "system" && r.subtype === "turn_duration") outcome = true;
+        if (r.type === "result") { outcome = r.subtype === "success" && r.is_error !== true; apiError = false; }
+        else if (r.type === "system" && r.subtype === "turn_duration") { outcome = true; apiError = false; }
+        else if (r.type === "assistant") apiError = r.isApiErrorMessage === true;
+        else if (prompt(r)) apiError = false;
       }
-      return outcome;
+      return apiError ? false : outcome;
     } finally { fs.closeSync(fd); }
   }
 

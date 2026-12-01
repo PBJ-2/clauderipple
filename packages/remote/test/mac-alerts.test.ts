@@ -14,7 +14,12 @@ const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
 const line = (value: unknown): string => JSON.stringify(value) + "\n";
 const user = { type: "user", uuid: "u1", cwd: "/synthetic/project", timestamp: "2026-10-12T01:00:00Z", message: { content: "First prompt" } };
 const assistant = { type: "assistant", uuid: "a1", message: { id: "m1", model: "test-model", stop_reason: "end_turn", content: [{ type: "text", text: "Answer" }] } };
-const failedResult = { type: "result", subtype: "error_during_execution", is_error: true, result: "boom" };
+/** A turn the API failed, as a Claude app transcript ends it (2026-12-01): no result line, but the CLI's own
+ * assistant line marked `isApiErrorMessage`, with the error as its text. */
+const apiError = { parentUuid: "a1", isSidechain: false, type: "assistant", uuid: "a-err", timestamp: "2026-10-12T01:01:00Z",
+  message: { id: "m-err", model: "<synthetic>", role: "assistant", stop_reason: "stop_sequence", stop_sequence: "", type: "message",
+    content: [{ type: "text", text: "API Error: Server error mid-response. The response above may be incomplete." }] },
+  error: "server_error", isApiErrorMessage: true, entrypoint: "claude-desktop" };
 
 /** A Remote Control transport that answers the cursor reads and holds its stream open until aborted. */
 const idleBridge = (status: () => DesktopProcess["status"] = () => "idle"): BridgeClient => new BridgeClient({
@@ -41,7 +46,7 @@ function fixture(t: TestContext, opts: { status?: DesktopProcess["status"]; tail
   let now = Date.now();
   let awayNow = opts.away ?? true;
   let probes = 0;
-  const sessions = new Sessions({
+  const make = () => new Sessions({
     dir: path.join(root, "host"), now: () => now,
     desktopProjects: path.join(root, "projects"), desktopRegistry: () => registry, desktopProcesses: () => "",
     permissions: PermissionQueue.open(path.join(root, "permissions.json")), bridgeClient: idleBridge(() => registry.get(id)!.status),
@@ -51,13 +56,22 @@ function fixture(t: TestContext, opts: { status?: DesktopProcess["status"]; tail
     onAlert: (session, body) => alerts.push({ session, body }),
     away: async () => { probes++; return awayNow; },
   });
+  let sessions = make();
   t.after(async () => {
     sessions.shutdown();
     await new Promise(resolve => setImmediate(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   });
   return {
-    registry, sessions, alerts,
+    registry, alerts,
+    get sessions() { return sessions; },
+    /** The host stops and starts again on the same files, as launchd restarts it. */
+    restart: async () => {
+      sessions.shutdown();
+      await new Promise(resolve => setImmediate(resolve));
+      sessions = make();
+      sessions.recover();
+    },
     write: (lines: unknown[]) => fs.appendFileSync(path.join(project, `${id}.jsonl`), lines.map(line).join("")),
     probes: () => probes,
     setStatus: (status: DesktopProcess["status"]) => { registry.get(id)!.status = status; },
@@ -92,12 +106,61 @@ test("a Mac session alerts once when its turn finishes and once when it newly wa
   assert.equal(f.alerts.length, 3, "the next finished turn alerts");
 });
 
-test("a turn whose transcript result failed alerts ok:false", async t => {
-  const f = fixture(t, { tail: [failedResult] });
+test("a Claude app turn that ended on an API error alerts ok:false, and a later reply or prompt is a turn of its own", async t => {
+  const f = fixture(t, { tail: [apiError] });
   await f.poll();
   f.advance(); f.setStatus("idle");
   await f.poll();
   assert.deepEqual(f.alerts, [{ session: id, body: { kind: "result", ok: false } }]);
+  // The person asks again and the model answers: that turn finished.
+  f.write([{ ...user, uuid: "u2", message: { content: "다시 시도해 주세요" } }, { ...assistant, uuid: "a2", message: { ...assistant.message, id: "m2" } }]);
+  f.advance(); f.setStatus("busy");
+  await f.poll();
+  f.advance(); f.setStatus("idle");
+  await f.poll();
+  assert.deepEqual(f.alerts.map(a => a.body), [{ kind: "result", ok: false }, { kind: "result", ok: true }]);
+});
+
+test("a bridged Claude app turn that ended on an API error pushes failed", async t => {
+  const f = fixture(t, { bridgeId: "bridge-session" });
+  f.sessions.log(id);
+  await f.poll();
+  f.write([{ ...user, uuid: "u2", message: { content: "Next" } }, apiError]);
+  f.advance(); f.setStatus("idle");
+  await f.poll();
+  assert.deepEqual(f.alerts.map(a => a.body), [{ kind: "result", ok: false }]);
+});
+
+test("a host restart leaves a bridged turn to the Claude app: no stop notice, and no push for a turn that ended while it was down", async t => {
+  const f = fixture(t, { bridgeId: "bridge-session" });
+  const recordId = () => f.sessions.list().find(s => s.desktopBridge)!.id;
+  f.sessions.log(id);
+  await f.poll();
+  const rid = recordId();
+  assert.equal(f.sessions.summaryOf(rid)?.state, "running");
+  // The app's turn goes on through the restart: no notice, and the record still reads as running.
+  await f.restart();
+  const notices = () => f.sessions.log(rid).readAfter(0).events.filter(e => e.kind === "notice" && e.code === "host_restarted");
+  assert.deepEqual(notices(), [], "the turn runs in the app, not in the host");
+  assert.equal(f.sessions.summaryOf(rid)?.state, "running", "the saved state stands until the app's is read");
+  f.advance();
+  await f.poll();
+  assert.equal(f.sessions.summaryOf(rid)?.state, "running");
+  f.advance(); f.setStatus("idle");
+  await f.poll();
+  assert.deepEqual(f.alerts.map(a => a.body), [{ kind: "result", ok: true }], "the turn that ended after the restart pushes");
+
+  // A turn that ended while the host was down is not announced when the first poll reads it idle.
+  f.advance(); f.setStatus("busy");
+  await f.poll();
+  assert.equal(f.sessions.summaryOf(rid)?.state, "running");
+  await f.restart();
+  f.setStatus("idle");
+  f.advance();
+  await f.poll();
+  assert.equal(f.sessions.summaryOf(rid)?.state, "idle");
+  assert.equal(f.alerts.length, 1, "no push for a turn that ended before this host started");
+  assert.deepEqual(notices(), []);
 });
 
 test("nothing is sent while the Mac is not away, and the transition is spent, not postponed", async t => {

@@ -878,6 +878,10 @@ export class Sessions {
       if (r.environmentCreateUnknown || r.environmentBridgeId) {
         for (const item of this.sendQueue.items(r.id)) if (item.error === ENVIRONMENT_STARTING) this.sendQueue.fail(r.id, item.id, ENVIRONMENT_UNKNOWN);
       }
+      // A bridged record's turn runs in the Claude app, which a host restart does not touch (86 such notices in
+      // bridged logs, 83 followed straight by running, 2026-12-01): its saved state stands until the first
+      // desktop poll reads the app's, and that poll pushes nothing for it (alertsArmed).
+      if (r.desktopBridge) continue;
       if (r.state === "running" || r.state === "starting" || r.state === "waiting") {
         this.append(r.id, { kind: "notice", code: "host_restarted", text: "호스트가 다시 시작되어 이 턴이 중단되었습니다" }, false);
         this.setState(r, "stopped", undefined, false);
@@ -1016,7 +1020,6 @@ export class Sessions {
     this.refreshStatuses();
     const sessions = this.list();
     this.pollMacAlerts(sessions);
-    this.alertsArmed = true;
     if (this.sidebar) {
       const fingerprint = JSON.stringify([this.groups(), sessions]);
       if (fingerprint !== this.sidebarFingerprint) { this.sidebarFingerprint = fingerprint; this.opts.onSessions(); }
@@ -1092,6 +1095,9 @@ export class Sessions {
       const state = process ? this.bridgeState(process, bridgeId) : bridgeId ? this.environmentState(r) : "stopped";
       if (!bridgeId || r.state !== "error") this.setState(r, state, undefined, !!process);
     }
+    // Only now has every record's saved state been replaced by the app's: a turn that ended while the host
+    // was down is not one that ended now.
+    this.alertsArmed = true;
     for (const id of this.attached) {
       this.watchDesktop(id);
       if (!this.records.get(id)?.desktopBridge) this.tailDesktop(id);
