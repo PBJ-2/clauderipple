@@ -105,6 +105,9 @@ interface SessionRecord {
   /** A create with no text whose environment start failed (its permission mode not confirmed, or its worker never
    * answered): the first message that follows is held in the queue with this reason, as a create's own text is. */
   environmentFirstHeld?: string;
+  /** The message that refusal went to, and when: the phone sends it again under the same id when the
+   * refusal was lost with its connection, and that replay is refused the same way (ENVIRONMENT_REPLAY_MS). */
+  environmentRefused?: { id: string; reason: string; at: number };
   appSettingsBirthRequested?: boolean;
   appSettingsGuard?: AppSettingsGuard;
   transcriptOffset?: number;
@@ -416,6 +419,10 @@ const FIRST_SIGHTS_PER_POLL = 4;
 const UNARMED_TAIL_MS = 1000;
 /** A turn is under way: a queued message waits. */
 const BUSY = new Set<SessionState>(["starting", "running", "waiting"]);
+/** How long a phone's unanswered send is replayed under its id (the app's SEND_RECEIPT_MS, 30 s, restarts
+ * with each reconnect's resend) plus a margin: a refused first message sent again within it is that replay,
+ * not the person's retry, which comes after the refusal is shown. */
+const ENVIRONMENT_REPLAY_MS = 40_000;
 /** Streamed words wait at most this long for the lines of earlier messages (DesktopStream) before going out anyway. */
 const STREAM_ORDER_WAIT_MS = 2500;
 
@@ -1846,12 +1853,17 @@ export class Sessions {
     void this.drainQueue(id);
   }
 
-  /** Throws the failed environment start's reason for the first new message after it, once. */
+  /** Throws the failed environment start's reason for the first new message after it, once; a replay of
+   * that same message shortly after (its refusal lost with the connection) is refused again. */
   private refuseEnvironmentFirst(id: string, clientMsgId: string): void {
     const r = this.records.get(id);
-    if (!r?.environmentFirstHeld || this.seen(id, clientMsgId)) return;
+    if (!r || this.seen(id, clientMsgId)) return;
+    const refused = r.environmentRefused;
+    if (refused?.id === clientMsgId && this.now() - refused.at < ENVIRONMENT_REPLAY_MS) throw new CodedError("environment_mode", refused.reason);
+    if (!r.environmentFirstHeld) return;
     const reason = r.environmentFirstHeld;
     delete r.environmentFirstHeld;
+    r.environmentRefused = { id: clientMsgId, reason, at: this.now() };
     this.save();
     throw new CodedError("environment_mode", reason);
   }

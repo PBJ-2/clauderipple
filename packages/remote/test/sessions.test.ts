@@ -1999,7 +1999,8 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
     await new Promise(resolve => setTimeout(resolve, 30));
     if (!applied) throw new Error("refused");
   };
-  const f = fixture(t, {}, { environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 200, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  let now = Date.now();
+  const f = fixture(t, {}, { now: () => now, environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 200, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
   fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
   fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
   const req = { clientMsgId: "create-photo", cwd: f.cwd, model: "claude-test", effort: "high" as const, text: "", hint: "shot.png", permissionMode: "plan" as const };
@@ -2022,6 +2023,14 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(sends, 0, "the photo is not posted under the mode the app started in");
   assert.equal(f.sessions.summaryOf(id)?.queue, undefined);
+  // The refusal was lost with the connection: the phone replays the same message on reconnect.
+  now += 25_000;
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해/, "a replay of the refused message is refused again");
+  assert.equal(sends, 0);
+  // The person's own retry, after the refusal showed, goes.
+  now += 60_000;
+  assert.equal(await photo(), id);
+  await waitFor(() => sends === 1);
 });
 
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
