@@ -49,6 +49,9 @@ export interface SessionView {
   /** when the current turn began, for the "working for" line */
   turnStartedAt: number | null;
   lastSeq: number;
+  /** The time of the newest event the log showed while no turn ran (or before any state was known):
+   * anything older belongs to a turn that has ended (timelineItems holds a closing box until then). */
+  settledAt?: number | null;
 }
 
 /** A message this phone is holding for the host. `error` is the host's reason for refusing it: the
@@ -83,20 +86,22 @@ interface Fold {
   /** How many turns have finished. Turns are numbered only when the conversation's first page is
    * loaded (atStart), so a scrolled window does not claim to be the whole story. */
   turns: number;
+  /** See SessionView.settledAt. */
+  settledAt: number | null;
 }
 
 function newFold(atStart: boolean): Fold {
   return {
     atStart, items: atStart ? [{ type: "start", key: "start", ver: "1" }] : [], byKey: new Map(atStart ? [["start", 0]] : []),
     toolOwner: new Map(), seenUser: new Set(), state: null, figures: null, model: null, effort: null, turnStartedAt: null, lastSeq: 0,
-    streamingKey: null, awaiting: [], turns: 0,
+    streamingKey: null, awaiting: [], turns: 0, settledAt: null,
   };
 }
 
 /** Fold events (ascending seq, past everything already folded; gaps allowed, duplicates ignored) into `fold`. */
 function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
   const { items, byKey, toolOwner, seenUser, atStart } = fold;
-  let { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns } = fold;
+  let { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns, settledAt } = fold;
   const finishStream = (): void => {
     if (streamingKey === null) return;
     const index = byKey.get(streamingKey);
@@ -241,8 +246,9 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         put({ type: "notice", key: `n${e.seq}`, ver: "1", code: e.code, ...(e.text ? { text: e.text } : {}) });
         break;
     }
+    if (state !== "running" && state !== "starting" && state !== "waiting") settledAt = e.at;
   }
-  Object.assign(fold, { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns });
+  Object.assign(fold, { state, figures, model, effort, turnStartedAt, lastSeq, streamingKey, awaiting, turns, settledAt });
 }
 
 /** What the folded events and the unacknowledged messages show. The fold itself is not touched. */
@@ -264,7 +270,7 @@ function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
     if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
   }
   const open = items.filter((i): i is Extract<Item, { type: "permission" }> => i.type === "permission" && i.decision === null);
-  return { items, state: fold.state, figures: fold.figures, model: fold.model, effort: fold.effort, open, turnStartedAt: fold.turnStartedAt, lastSeq: fold.lastSeq };
+  return { items, state: fold.state, figures: fold.figures, model: fold.model, effort: fold.effort, open, turnStartedAt: fold.turnStartedAt, lastSeq: fold.lastSeq, settledAt: fold.settledAt };
 }
 
 /**
@@ -337,6 +343,9 @@ function inputOf(tool: ToolView): Record<string, unknown> | null {
   } catch { return null; } // Untrusted model input.
 }
 const words = (value: unknown, max: number): string => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
+/** An assistant row that says or shows something of its own (not only calls). */
+const hasWords = (item: Extract<Item, { type: "assistant" }>): boolean =>
+  typeof item.text !== "string" || !!item.text.trim() || !!item.images?.length || !!item.files?.length || !!item.streaming;
 
 /** The closing box a wrap_up call draws, with the Claude app's limits (wrap-up.ts, which the host
  * reads its pushes and status line from too); null when it has no question (the app draws no box
@@ -390,14 +399,16 @@ export function dropItems<T extends { type: string }>(items: readonly T[], drop:
 }
 
 /** Presentation only: text, permissions and turn boundaries separate consecutive activity. */
-export function timelineItems(view: Pick<SessionView, "items" | "state">): TimelineItem[] {
+export function timelineItems(view: Pick<SessionView, "items" | "state" | "settledAt">): TimelineItem[] {
   const result: TimelineItem[] = [];
   const workers = new Map(view.items.flatMap(i => i.type === "subagent" ? [[i.toolUseId, i] as const] : []));
   const calls = new Map(view.items.flatMap(i => i.type === "assistant" ? i.tools.map(t => [t.id, t] as const) : []));
   const owned = new Set(calls.keys());
   // A background worker's end is a notice that arrives later, wherever the conversation is then: it
-  // is counted by the group that is open at that point (or the next one, if text came last), in
-  // the order the notices arrived.
+  // is counted by the group that is open at that point, in the order the notices arrived. With no
+  // group open it is a row of its own, and stays one: drawn last, it was already on screen, so a call
+  // that comes after it must not take it into a new row of another key (2026-12-01, measured: the row
+  // vanished under the next group 61 times in one day's session).
   const ends = new Map<number, FinishedAgent[]>();
   // Which notice of its worker each end is: a worker may tell its end again, and each row needs its own key.
   const nthOf = new WeakMap<FinishedAgent, number>();
@@ -436,9 +447,9 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
   };
   const add = (row: ActivityRow, key: string, ver: string): void => {
     if (!group) {
+      flushHeld();
       group = { type: "toolGroup", key: `g${key}`, ver: "", rows: [], tools: 0, workers: 0, running: false, latest: "" };
       result.push(group);
-      if (held.length) { note(group, held); held = []; }
     }
     group.rows.push(row);
     group.ver += ver;
@@ -450,9 +461,19 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
     else { group.workers++; group.latest = row.description; }
   };
   // The closing box sits under whatever the turn says after it, as in the Claude app: it is held until
-  // the turn ends (its result, or the person's next message).
+  // the turn ends (its result, or the person's next message), or until more work follows its closing
+  // words. A Claude app transcript has no result line, and the next turn may start without a message of
+  // the person's (a notification, a side session's report): that turn comes after the box (2026-12-01,
+  // a box answered long before sat under three later turns).
   let wrap: WrapUp | null = null;
-  const flushWrap = (): void => { flushHeld(); if (wrap) { group = null; result.push(wrap); wrap = null; } };
+  let wrapSaid = false;
+  /** The API message whose words closed the turn: its next text block (a Claude app line per block,
+   * keyed `<message>:<block>`) is more of the same answer, not a later turn. */
+  let wrapSaidBy = "";
+  const messageOf = (item: { key: string }): string => item.key.slice(1).replace(/:\d+$/, "");
+  /** When the call that drew the waiting box arrived. */
+  let wrapAt = 0;
+  const flushWrap = (): void => { flushHeld(); wrapSaid = false; if (wrap) { group = null; result.push(wrap); wrap = null; } };
   for (const [index, item] of view.items.entries()) {
     arrive(index);
     if (item.type === "subagent") {
@@ -460,6 +481,7 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
       continue;
     }
     if (item.type === "assistant") {
+      if (wrap && wrapSaid && (hasWords(item) && messageOf(item) !== wrapSaidBy || item.tools.some(tool => tool.name !== PLAN_TOOL && tool.name !== WRAP_TOOL))) flushWrap();
       // The host adds what a SendUserFile hands over to the message's own images and files; they belong
       // to the call's words, below, not to the message's text.
       const sent = new Map(item.tools.flatMap(tool => { const spoken = sentFiles(tool); return spoken ? [[tool.id, spoken] as const] : []; }));
@@ -469,14 +491,17 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
       const images = sent.size ? item.images?.filter(image => !image.blob || !blobs.has(image.blob)) : item.images;
       const files = sent.size ? item.files?.filter(file => !ids.has(file.id)) : item.files;
       if (typeof item.text !== "string" || item.text.trim() || images?.length || files?.length || item.streaming) {
-        // Words with no calls under them answer what arrived before them: an end still waiting for a group is told first.
-        if (!item.tools.length) flushHeld();
+        // An end no group took is told first: it arrived before these words.
+        flushHeld();
         group = null;
         result.push({ ...item, ...(images ? { images } : {}), ...(files ? { files } : {}), tools: [] });
+        // A progress sentence (narration, key "n…") is not the closing words: the answer still follows it.
+        if (wrap && !item.key.startsWith("n")) { wrapSaid = true; wrapSaidBy = messageOf(item); }
       }
       for (const tool of item.tools) {
         const spoken = sent.get(tool.id);
         if (spoken) {
+          flushHeld();
           group = null;
           result.push({ ...item, key: `${item.key}:${tool.id}`, ver: `${item.ver}:${tool.id}`, text: spoken.caption, images: spoken.images, files: spoken.files, streaming: false, tools: [] });
           continue;
@@ -485,10 +510,11 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
         if (tool.name === PLAN_TOOL) continue;
         if (tool.name === WRAP_TOOL) {
           const box = wrapUpOf(tool, item.ver);
-          if (box !== undefined) { if (box) wrap = box; continue; }
+          if (box !== undefined) { if (box) { if (wrap) flushWrap(); wrap = box; wrapSaid = false; wrapAt = item.at; } continue; }
         }
         const chapter = tool.name === CHAPTER_TOOL ? inputOf(tool) : null;
         if (chapter && words(chapter.title, 80)) {
+          flushHeld();
           group = null;
           result.push({ type: "chapter", key: `c${tool.id}`, ver: item.ver, title: words(chapter.title, 80), summary: words(chapter.summary, 300) });
           continue;
@@ -496,6 +522,7 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
         // A widget is something to look at, not activity: it stands on its own instead of folding away.
         // An artifact is a page to open, so it stands on its own too (its card shows once the result names the page).
         if (isWidgetTool(tool.name) || tool.name === ARTIFACT_TOOL) {
+          flushHeld();
           group = null;
           result.push({ ...item, key: `${item.key}:${tool.id}`, text: "", images: [], files: [], streaming: false, tools: [tool] });
           continue;
@@ -511,17 +538,28 @@ export function timelineItems(view: Pick<SessionView, "items" | "state">): Timel
     // row above. Only thinking still streaming at the very end shows, as a live line.
     if (item.type === "thinking") continue;
     if (item.type === "user" || item.type === "result" || item.type === "control") flushWrap();
+    flushHeld();
     group = null;
     result.push(item);
   }
   arrive(view.items.length);
+  // A box still waiting at the end is drawn once its turn has ended, not before: the turn's closing
+  // words come after the call that draws it, and would land above a box already on screen (2026-12-01,
+  // measured: each such box was pushed down by the words that followed). The end is read from the log
+  // (settledAt), not from the session's state now, so a drawn box stays drawn when the next turn starts.
+  // A view that does not say (settledAt undefined) draws it at once, as before.
+  if (wrap && view.settledAt !== undefined && (view.settledAt === null || view.settledAt < wrapAt)) { flushHeld(); wrap = null; }
   flushWrap();
-  // A box the person has answered (a message of theirs follows it) keeps its words but not its buttons.
+  // A box the person has answered (a message of theirs follows it) keeps its words but not its buttons;
+  // so does one a later box replaced (the Claude app asks only its latest question).
   let answered = false;
   for (let i = result.length - 1; i >= 0; i--) {
     const it = result[i]!;
     if (it.type === "user") answered = true;
-    else if (it.type === "wrapUp" && answered) result[i] = { ...it, answered: true, ver: `${it.ver}a` };
+    else if (it.type === "wrapUp") {
+      if (answered) result[i] = { ...it, answered: true, ver: `${it.ver}a` };
+      answered = true;
+    }
   }
   const tail = view.items.at(-1);
   if (tail?.type === "thinking" && tail.streaming) result.push(tail);
