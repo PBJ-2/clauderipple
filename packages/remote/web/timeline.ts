@@ -109,6 +109,14 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
     if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
     streamingKey = null;
   };
+  /** The commands that started the turn now ending are answered by its end, each in its own words. */
+  const settleCommands = (ok: boolean): void => {
+    for (const index of awaiting) {
+      const item = items[index];
+      if (item?.type === "control" && item.state === "running") items[index] = { ...item, state: ok ? "done" : "failed", ver: `${item.ver}:${ok ? "ok" : "no"}` };
+    }
+    awaiting = [];
+  };
   const put = (item: Item): void => {
     if (item.type === "assistant" || item.type === "thinking") {
       if (streamingKey !== item.key || !item.streaming) finishStream();
@@ -213,12 +221,7 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         turns++;
         const turn = atStart ? turns : undefined;
         put({ type: "result", key: `r${e.seq}`, ver: "1", ok: e.ok, ...(e.error ? { error: e.error } : {}), ms: e.ms, model: model ?? "", effort, ...(turn === undefined ? {} : { turn }) });
-        // The commands that started this turn are answered by its end, each in its own words.
-        for (const index of awaiting) {
-          const item = items[index];
-          if (item?.type === "control" && item.state === "running") items[index] = { ...item, state: e.ok ? "done" : "failed", ver: `${item.ver}:${e.ok ? "ok" : "no"}` };
-        }
-        awaiting = [];
+        settleCommands(e.ok);
         turnStartedAt = null;
         break;
       }
@@ -226,7 +229,8 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         state = e.state;
         if (state !== "running" && state !== "starting") finishStream();
         // Idle ends a Mac session's turn (it has no result event); "stopped" is a host restart's blip, not an end.
-        if (e.state === "idle" || e.state === "error") turnStartedAt = null;
+        // A host-run turn's result settled its commands already, so only a Claude app turn's are left here.
+        if (e.state === "idle" || e.state === "error") { turnStartedAt = null; settleCommands(e.state === "idle"); }
         else if (e.state === "running" && turnStartedAt === null) turnStartedAt = e.at;
         break;
       case "figures":
