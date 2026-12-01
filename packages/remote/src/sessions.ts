@@ -548,6 +548,8 @@ export class Sessions {
   private macStates = new Map<string, { state: SessionState; permission: boolean; background?: boolean }>();
   /** Bridged records whose transcript wrote a `result` line this turn: that appended event pushed already. */
   private bridgedResults = new Set<string>();
+  /** The first desktop poll has read every record's state: a state a stopped host left saved is not a turn that ended now. */
+  private alertsArmed = false;
   /** Claude app conversation id → when the mod last submitted a phone message into it (modTurnUnseen). */
   private modSubmitted = new Map<string, number>();
   /** Claude app sessions: the status line read from the transcript at `size`. Recomputed only when
@@ -1014,6 +1016,7 @@ export class Sessions {
     this.refreshStatuses();
     const sessions = this.list();
     this.pollMacAlerts(sessions);
+    this.alertsArmed = true;
     if (this.sidebar) {
       const fingerprint = JSON.stringify([this.groups(), sessions]);
       if (fingerprint !== this.sidebarFingerprint) { this.sidebarFingerprint = fingerprint; this.opts.onSessions(); }
@@ -1387,7 +1390,6 @@ export class Sessions {
     if (!this.desktop) return;
     const seen = new Set<string>();
     for (const s of sessions) {
-      if (this.records.get(s.id)?.desktopBridge && !this.archived.has(s.id)) { seen.add(s.id); this.bridgedTurnAlert(s); continue; }
       if (s.origin !== "desktop" || this.records.has(s.id) || this.archived.has(s.id)) continue;
       seen.add(s.id);
       // A mod approval the phone holds is pushed as its own permission event; reading it as waiting here would push twice.
@@ -1422,21 +1424,18 @@ export class Sessions {
    * The end of a bridged record's turn (a Claude app session the phone opened). Its approvals push as the
    * permission events the host appends, but its turns leave no result event to push: a Claude app transcript
    * has no result line (0 in 108 bridged logs, 2026-12-01), so a finished turn or its closing question
-   * reached no phone. The turn's end is read from the list's state, as for a session only the list knows.
+   * reached no phone. Called from setState, which both the Remote Control stream and the desktop poll
+   * drive, so a short turn between two polls is not missed.
    */
-  private bridgedTurnAlert(s: SessionSummary): void {
-    const previous = this.macStates.get(s.id);
-    this.macStates.set(s.id, { state: s.state, permission: false });
-    // A result line belongs to the turn it ends: one left from an earlier turn does not hold this one's push.
-    if (BUSY.has(s.state) && !(previous && BUSY.has(previous.state))) this.bridgedResults.delete(s.id);
-    if (!previous || !BUSY.has(previous.state) || s.state !== "idle") return;
+  private bridgedTurnEnded(r: SessionRecord): void {
+    if (!this.alertsArmed || this.archived.has(r.id)) return;
     // The turn's last lines first: a result line among them pushes through its appended event instead.
-    const r = this.records.get(s.id)!;
-    try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${s.id}: ${String(error)}`); }
-    if (this.bridgedResults.delete(s.id)) return;
-    const wrap = this.desktopWrapUp(s.id);
-    const desktopId = r.sdkSessionId ?? s.id;
-    this.alert(s.id, wrap?.ask ? { kind: "question", ask: wrap.ask, blocked: wrap.blocked }
+    try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${r.id}: ${String(error)}`); }
+    if (this.bridgedResults.delete(r.id)) return;
+    if (this.summaryOf(r.id)?.archived) return;
+    const wrap = this.desktopWrapUp(r.id);
+    const desktopId = r.sdkSessionId ?? r.id;
+    this.alert(r.id, wrap?.ask ? { kind: "question", ask: wrap.ask, blocked: wrap.blocked }
       : { kind: "result", ok: (this.desktop?.has(desktopId) ? this.desktop.turnOutcome(desktopId) : null) ?? true });
   }
 
@@ -1832,6 +1831,11 @@ export class Sessions {
     this.append(r.id, { kind: "state", state, ...(detail ? { detail } : {}) }, touch);
     this.save();
     this.opts.onSessions();
+    if (r.desktopBridge) {
+      // A result line belongs to the turn it ends: one left from an earlier turn does not hold this one's push.
+      if (BUSY.has(state) && !BUSY.has(from)) this.bridgedResults.delete(r.id);
+      else if (BUSY.has(from) && state === "idle") this.bridgedTurnEnded(r);
+    }
     if (!BUSY.has(state) && this.sendQueue.items(r.id).length) setImmediate(() => void this.drainQueue(r.id));
     if (!BUSY.has(state) && this.repairLater.has(r.id)) setImmediate(() => this.repairFiles(r.id));
   }

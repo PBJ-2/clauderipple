@@ -17,11 +17,12 @@ const assistant = { type: "assistant", uuid: "a1", message: { id: "m1", model: "
 const failedResult = { type: "result", subtype: "error_during_execution", is_error: true, result: "boom" };
 
 /** A Remote Control transport that answers the cursor reads and holds its stream open until aborted. */
-const idleBridge = (): BridgeClient => new BridgeClient({
+const idleBridge = (status: () => DesktopProcess["status"] = () => "idle"): BridgeClient => new BridgeClient({
   auth: () => ({ accessToken: "test", organizationUuid: "org", expiresAt: Date.now() + 60_000 }),
   fetch: async (url, options) => {
     if (String(url).includes("sort_order=")) return Response.json({ data: [] });
-    if (!String(url).includes("/events/stream")) return Response.json({ worker_status: "idle" });
+    // Remote Control reports the same run state the app's registry keeps.
+    if (!String(url).includes("/events/stream")) return Response.json({ worker_status: status() === "idle" ? "idle" : status() === "waiting" ? "requires_action" : "running" });
     return new Response(new ReadableStream<Uint8Array>({ start(controller) {
       options?.signal?.addEventListener("abort", () => { try { controller.close(); } catch { /* already closed */ } }, { once: true });
     } }));
@@ -43,7 +44,7 @@ function fixture(t: TestContext, opts: { status?: DesktopProcess["status"]; tail
   const sessions = new Sessions({
     dir: path.join(root, "host"), now: () => now,
     desktopProjects: path.join(root, "projects"), desktopRegistry: () => registry, desktopProcesses: () => "",
-    permissions: PermissionQueue.open(path.join(root, "permissions.json")), bridgeClient: idleBridge(),
+    permissions: PermissionQueue.open(path.join(root, "permissions.json")), bridgeClient: idleBridge(() => registry.get(id)!.status),
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: () => { throw new Error("no SDK is spawned for a Mac session"); },
     log: () => {}, onEvent: () => {}, onSessions: () => {},
