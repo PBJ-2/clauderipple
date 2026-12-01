@@ -1978,6 +1978,52 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   else assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
 });
 
+// A first message of photos follows a create with no text: when the mode did not take, it is held exactly as the
+// create's own text is above (same reason, queue held), never posted to the app's worker in the mode it started in.
+for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} a photo-first message`, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let sends = 0;
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    // The app takes a moment to answer, so a resend can arrive while the start still waits on it.
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (!applied) throw new Error("refused");
+  };
+  const f = fixture(t, {}, { environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 200, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const req = { clientMsgId: "create-photo", cwd: f.cwd, model: "claude-test", effort: "high" as const, text: "", hint: "shot.png", permissionMode: "plan" as const };
+  const first = f.sessions.create(req);
+  // A phone that reconnects mid-start resends the create: it is answered when the start has finished,
+  // so the photo cannot arrive before a refused mode is known.
+  let early = false;
+  const resent = f.sessions.create(req).then(id => { early = true; return id; });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(early, false, "no ack while the mode check runs");
+  const id = await first;
+  assert.equal(await resent, id);
+  assert.equal(sends, 0, "a create with no text posts nothing");
+  const blob = f.sessions.log(id).image(Buffer.from("photo").toString("base64"));
+  const photo = async () => f.sessions.send(id, "first-photo", "", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  if (applied) { assert.equal(await photo(), id); await waitFor(() => sends === 1); assert.equal(f.sessions.summaryOf(id)?.queue, undefined); return; }
+  // Refused with the text-first wording, never queued: the socket resumes a session's queue after every send.
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다/);
+  f.sessions.resumeQueue(id);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sends, 0, "the photo is not posted under the mode the app started in");
+  assert.equal(f.sessions.summaryOf(id)?.queue, undefined);
+});
+
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
@@ -2579,6 +2625,49 @@ test("a new session keeps one idempotent create per content", async t => {
   const first = await f.create("create-content");
   assert.equal(await f.create("create-content"), first);
   await assert.rejects(f.create("create-content", "claude-other"), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
+});
+
+// A first message with photos: the create makes the session and waits (no empty prompt reaches Claude), the photos go up
+// to the new session, and the first send carries them. An older host ignores `hint`, so the same flow works there.
+test("a create without text waits for its first message; the photos sent next are that first prompt", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-photos", cwd: f.cwd, model: "claude-test", effort: "high", text: "", hint: "Fix the login screen" });
+  assert.equal(f.sessions.summaryOf(id)?.state, "idle", "the session waits for its first message");
+  assert.equal(f.sessions.summaryOf(id)?.title, "Fix the login screen", "the hint names it");
+  assert.equal(f.fake.users.length, 0, "nothing went to Claude");
+  assert.equal(f.fake.options.length, 0, "no query was even started");
+  const data = Buffer.from("first photo").toString("base64");
+  const blob = f.sessions.log(id).image(data);
+  await f.sessions.send(id, "first-message", "what is wrong here?", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  assert.deepEqual(f.fake.users[0]!.message.content, [{ type: "text", text: "what is wrong here?" }, { type: "image", source: { type: "base64", media_type: "image/png", data } }]);
+});
+
+test("photos alone are a first prompt: the host adds a plain line, never an empty text block", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-only-photos", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "shot.png" });
+  assert.equal(f.fake.users.length, 0);
+  const data = Buffer.from("only photo").toString("base64");
+  await f.sessions.send(id, "first-only-photos", "", [{ blob: f.sessions.log(id).image(data), name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  const content = f.fake.users[0]!.message.content as { type: string; text?: string }[];
+  assert.ok(Array.isArray(content) && content.some(block => block.type === "image"));
+  assert.ok(content.every(block => block.type !== "text" || block.text!.trim() !== ""), "no empty text block");
+});
+
+test("a create with text still sends it as the first prompt, and a hint beside text changes nothing", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-text", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", hint: "ignored" });
+  await waitFor(() => f.fake.users.length === 1);
+  assert.equal(f.sessions.summaryOf(id)?.title, "ping");
+  assert.equal(f.fake.users[0]!.message.content, "ping");
+});
+
+test("the same create id with another hint is refused as other content; a create without a hint keeps its old fingerprint", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const first = await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" });
+  assert.equal(await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" }), first);
+  await assert.rejects(f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "b" }), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
 });
 
 // ---- the mod in a Claude app session with no Remote Control: approvals, clear in place, send-now ----

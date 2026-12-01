@@ -102,6 +102,9 @@ interface SessionRecord {
   /** Environment-created sessions have a bridge identity before Desktop assigns a CLI id. */
   environmentBridgeId?: string;
   environmentCreateUnknown?: boolean;
+  /** A create with no text whose environment start failed (its permission mode not confirmed, or its worker never
+   * answered): the first message that follows is held in the queue with this reason, as a create's own text is. */
+  environmentFirstHeld?: string;
   appSettingsBirthRequested?: boolean;
   appSettingsGuard?: AppSettingsGuard;
   transcriptOffset?: number;
@@ -374,8 +377,9 @@ const digest = (value: unknown): string => createHash("sha256").update(JSON.stri
 function sendFingerprint(text: string, attachments: Attachment[]): string {
   return digest({ text, attachments: attachments.map(a => [a.name, a.mediaType, a.blob.length]) });
 }
-function createFingerprint(req: { cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }): string {
-  return digest({ cwd: req.cwd, model: req.model, effort: req.effort, text: req.text, mode: req.permissionMode ?? "auto", isolation: req.isolation ?? "local", branch: req.baseBranch ?? null });
+function createFingerprint(req: { cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }): string {
+  // A create without a hint keeps the fingerprint it always had, so a receipt from before this field still matches its resend.
+  return digest({ cwd: req.cwd, model: req.model, effort: req.effort, text: req.text, ...(req.hint ? { hint: req.hint } : {}), mode: req.permissionMode ?? "auto", isolation: req.isolation ?? "local", branch: req.baseBranch ?? null });
 }
 /** A stable v4-shaped UUID for a phone message id. */
 export function uuidFrom(text: string): string {
@@ -1832,11 +1836,24 @@ export class Sessions {
     // would wait there for good (#171). The phone's queue button comes here, not through send().
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (!this.live.has(id) && this.desktop?.externalProcess(desktopId)) throw new CodedError("desktop_external", DESKTOP_EXTERNAL);
+    // The first message after an environment start that failed with no text (createInEnvironment) is refused
+    // with that start's reason (refuseEnvironmentFirst), as from send().
+    if (!this.sendQueue.items(id).some(item => item.id === clientMsgId)) this.refuseEnvironmentFirst(id, clientMsgId);
     if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files }, this.now(), desktopId, front)) return;
     this.noteQueued(id, clientMsgId);
     this.watchQueueRegistry();
     this.opts.onSessions();
     void this.drainQueue(id);
+  }
+
+  /** Throws the failed environment start's reason for the first new message after it, once. */
+  private refuseEnvironmentFirst(id: string, clientMsgId: string): void {
+    const r = this.records.get(id);
+    if (!r?.environmentFirstHeld || this.seen(id, clientMsgId)) return;
+    const reason = r.environmentFirstHeld;
+    delete r.environmentFirstHeld;
+    this.save();
+    throw new CodedError("environment_mode", reason);
   }
 
   /** The ack for a send says `queued` when the host kept the message instead of delivering it. */
@@ -2691,10 +2708,15 @@ export class Sessions {
   /** Idempotent on clientMsgId: a phone that resends after a dropped ack gets the same session.
    * A resend that finds a pending receipt left from before a host restart throws
    * OutcomeUnknownError instead of running again: the first attempt may or may not have run. */
-  create(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
+  create(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
     const key = `create:${req.clientMsgId}`;
     const status = this.receipts.status(key);
     if (status !== null && this.receipts.conflict(key, createFingerprint(req))) return Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
+    // A resend while the first create still runs (a reconnect during an environment start's mode check) is
+    // answered when that create finishes, not as soon as its record exists: an early ack would let the
+    // photo-first message in before a refused permission mode is known (red team 2026-12-01).
+    const running = this.creating.get(req.clientMsgId);
+    if (running) return running;
     for (const r of this.records.values()) if (r.createdBy === req.clientMsgId) return Promise.resolve(r.id);
     if (status === "completed") {
       const session = this.receipts.sessionOf(key);
@@ -2740,21 +2762,23 @@ export class Sessions {
     } catch { return null; } // Missing, unreadable or ambiguous app/login state cannot select an environment.
   }
 
-  private async createNew(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
+  private async createNew(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
     const mode = req.permissionMode ?? "auto";
     if (!PERMISSION_MODES.includes(mode)) throw new Error("invalid permission mode");
     const isolation = req.isolation ?? "local";
     if (isolation !== "local" && isolation !== "worktree") throw new Error("invalid isolation");
+    // What names the session when no text goes with the create (the first message follows as a send with its photos).
+    const named = req.text.trim() ? req.text : typeof req.hint === "string" ? req.hint : "";
     // Read first, so a folder macOS guards says so now rather than holding the session at "starting".
     await macConsent(path.resolve(req.cwd), () => readableFolder(path.resolve(req.cwd)));
     // A worktree session runs in a fresh branch under the repo's parent; the picked folder itself is
     // never modified. The host validates everything (worktree.ts), refusing a folder that is not a repo.
     const cwd = isolation === "worktree"
-      ? (await createWorktree({ cwd: path.resolve(req.cwd), text: req.text, ...(req.baseBranch ? { baseBranch: req.baseBranch } : {}), now: this.now })).dir
+      ? (await createWorktree({ cwd: path.resolve(req.cwd), text: named, ...(req.baseBranch ? { baseBranch: req.baseBranch } : {}), now: this.now })).dir
       : path.resolve(req.cwd);
     if (!(await isDirectory(cwd))) throw new Error(`not a folder: ${cwd}`);
     const now = this.now();
-    const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: req.model, effort: req.effort, permissionMode: mode, title: title?.trim() || oneLine(req.text, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: req.clientMsgId, contextWindow: null, desktopHandoff: "pending" };
+    const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: req.model, effort: req.effort, permissionMode: mode, title: title?.trim() || oneLine(named, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: req.clientMsgId, contextWindow: null, desktopHandoff: "pending" };
     this.records.set(r.id, r);
     this.save();
     this.append(r.id, { kind: "state", state: "starting" });
@@ -2834,6 +2858,9 @@ export class Sessions {
     } catch (error) {
       const reason = error instanceof EnvironmentModeError ? ENVIRONMENT_MODE : failure;
       if (text.trim()) this.sendQueue.fail(r.id, clientMsgId, reason);
+      // No text: the first message (photos the phone uploads once the session exists) has not arrived yet. It is
+      // held when it does, with the same reason, so it never runs under a mode the person did not pick.
+      else { r.environmentFirstHeld = reason; this.save(); }
       this.append(r.id, { kind: "result", ok: false, error: reason, ms: 0, turns: 0 });
       this.setState(r, "error", reason);
     }
@@ -2857,6 +2884,11 @@ export class Sessions {
       return id;
     }
     if (!this.seen(id, clientMsgId)) this.refuseWithdrawn(id, clientMsgId);
+    // A photo-first session whose environment start failed: its first message is refused with the start's
+    // reason, never posted to the bridge under the mode the app started in. Refused, not queued as failed:
+    // the socket resumes the queue right after a send, which would release a failed item (red team 2026-12-01).
+    // The phone keeps it as a failed message; sending it again is the person's choice, as for a text-first start.
+    this.refuseEnvironmentFirst(id, clientMsgId);
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     // Refused up front, not queued: a message waiting on a CLI outside the app is stranded when that
     // CLI exits and the row leaves the list, and resuming beside it would fork the conversation.

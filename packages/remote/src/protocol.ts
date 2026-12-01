@@ -475,7 +475,9 @@ export type ClientMsg =
   | { t: "detach"; session: string }
   /** The cursor belongs to epoch; omitted by older clients. */
   | { t: "history"; session: string; beforeSeq: number; reqId: string; epoch?: string }
-  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
+  /** `text` empty: the session is made and waits, nothing goes to Claude. `hint` then names it (its title, and the branch of a work-space copy) while the
+   * first message, photos and files, follows as an ordinary `send` once they are uploaded to the new session. An older host ignores `hint`. */
+  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
   /** The phone is looking at this session now; clears its attention (a permission request stays). */
   | { t: "seen"; session: string }
   /** Archive/unarchive: a flag only, the session's transcripts and files stay. */
