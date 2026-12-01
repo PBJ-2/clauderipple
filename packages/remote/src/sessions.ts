@@ -12,7 +12,7 @@ import { EventLog } from "./eventlog.ts";
 import { repairRefusedFiles } from "./file-repair.ts";
 import { narrationBody } from "./narration.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
-import { BackgroundActivity } from "./background-activity.ts";
+import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
@@ -3893,6 +3893,15 @@ export class Sessions {
           if (sub && !launch) {
             this.workerEvent(r, live, b.tool_use_id, b.is_error ? "failed" : "done");
             live.subs.delete(b.tool_use_id);
+          }
+          // A SendMessage that woke an ended worker runs it again under its first call, until its next notification.
+          const woken = !parent && !b.is_error ? resumedAgentId(msg.tool_use_result, resultText) : "";
+          const first = woken ? this.taskState(r.id).activity.active.find(task => task.id === woken)?.sub?.replace(/^sub-/, "") : undefined;
+          const ended = first ? live.ended.get(first) : undefined;
+          if (first && ended && !live.subs.has(first)) {
+            live.ended.delete(first);
+            live.subs.set(first, ended);
+            this.workerEvent(r, live, first, "running");
           }
         }
         return;

@@ -1095,3 +1095,53 @@ test("a wakeup past its time has fired, and a conversation no process holds runs
   // With the process gone, nothing says the wakeup fired: its outcome is unknown, however late it is.
   assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["mon-1", "unknown"], ["dynamic-wakeup", "unknown"]]);
 });
+
+test("a worker the lead resumes with SendMessage runs again on the host list, the timeline row and the overview until its next notification", t => {
+  const f = fixture(t);
+  f.live();
+  const time = (s: number) => new Date(Date.UTC(2026, 11, 1, 1, 0, s)).toISOString();
+  // The worker's own transcript: it answered once (10s) and was resumed at 40s.
+  const answered = (s: number, stop: string) => line({ isSidechain: true, type: "assistant", timestamp: time(s), message: { model: "sol", stop_reason: stop, content: stop === "end_turn" ? [{ type: "text", text: "report" }] : [{ type: "tool_use", id: `r${s}`, name: "Read", input: {} }] } });
+  subagent(f.project, "w", { toolUseId: "toolu_w", model: "sol" }, [answered(5, "tool_use"), answered(10, "end_turn")]);
+  const workerFile = path.join(f.project, id, "subagents", "agent-w.jsonl");
+  const file = path.join(f.project, `${id}.jsonl`);
+  const call = (tid: string, name: string, input: Record<string, unknown>, s: number) => line({ type: "assistant", timestamp: time(s), message: { id: `m-${tid}`, model: "m", content: [{ type: "tool_use", id: tid, name, input }] } });
+  const reply = (tid: string, result: Record<string, unknown>, s: number) => line({ type: "user", timestamp: time(s), toolUseResult: result, message: { content: [{ type: "tool_result", tool_use_id: tid, content: [{ type: "text", text: JSON.stringify(result) }] }] } });
+  const notice = (status: string, s: number) => line({ type: "user", timestamp: time(s), message: { content: `<task-notification>\n<task-id>w</task-id>\n<tool-use-id>toolu_w</tool-use-id>\n<status>${status}</status>\n<result>report</result>\n</task-notification>` } });
+  const launch = call("toolu_w", "Agent", { description: "Review", run_in_background: true }, 1) + reply("toolu_w", { isAsync: true, agentId: "w" }, 2) + notice("completed", 12);
+  const resume = call("send", "SendMessage", { to: "w", message: "go on" }, 39) + reply("send", { success: true, message: "Resuming agent w", resumedAgentId: "w", revivedAgentId: "w" }, 40);
+  const states = () => {
+    const log = f.desktop.log(id);
+    const view = reduce(log.tail(1 << 20).events);
+    const row = view.items.flatMap(item => item.type === "subagent" ? [item] : []);
+    const overview = activityOverview(view.items, f.desktop.backgroundTaskList(id), f.desktop.backgroundTaskHistory(id));
+    return { events: subagentEvents(log).map(e => e.status), row: row.map(item => item.status), active: overview.active.map(task => task.sub), history: f.desktop.backgroundTaskHistory(id).map(task => task.state), list: f.desktop.backgroundTaskList(id).map(task => [task.id, task.startedAt]), counts: overview.counts.running };
+  };
+  fs.writeFileSync(file, line(user) + launch);
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  // The message reaches a worker that is already running: nothing changes.
+  fs.appendFileSync(file, call("early", "SendMessage", { to: "w" }, 20) + reply("early", { success: true, message: "Message queued" }, 21));
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  // The resume wakes it: its transcript still ends on the earlier answer, which is not the new run's end.
+  fs.appendFileSync(file, resume);
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done", "running"], row: ["running"], active: ["sub-toolu_w"], history: [], list: [["w", Date.parse(time(40))]], counts: 1 });
+  // Its own transcript grows under the same agent id: steps keep counting while it runs.
+  fs.appendFileSync(workerFile, answered(45, "tool_use"));
+  const seen: import("../src/protocol.ts").EventBody[] = [];
+  f.desktop.tail(id, fs.statSync(file).size, body => seen.push(body));
+  assert.deepEqual(seen.filter(e => e.kind === "subagent").map(e => e.kind === "subagent" ? [e.status, e.steps] : null), [["running", 3]]);
+  // A replay of the whole transcript from scratch (a restarted host) gives the same state.
+  const restarted = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "", registry: () => new Map([[id, { sessionId: id, pid: 42, status: "idle" }]]) });
+  t.after(() => restarted.close());
+  assert.equal(subagentEvents(restarted.log(id)).at(-1)?.status, "running");
+  assert.deepEqual(restarted.backgroundTaskList(id).map(task => task.id), ["w"]);
+  // Its later notification ends it again.
+  fs.appendFileSync(workerFile, answered(60, "end_turn"));
+  fs.appendFileSync(file, notice("completed", 61));
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done", "running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  assert.equal(subagentEvents(new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "" }).log(id)).at(-1)?.status, "done");
+});

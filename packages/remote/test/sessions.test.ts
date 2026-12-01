@@ -3842,3 +3842,33 @@ test("a handed-off session whose /clear moved it to a shorter transcript tails t
   assert.ok(events.some(e => e.kind === "user" && e.text === "fresh"), "the new conversation's first prompt reaches the phone");
   assert.equal(events.filter(e => e.kind === "assistant" && e.text === "fresh answer after the clear").length, 1, "the new answer arrives once");
 });
+
+test("a host-run worker the lead resumes with SendMessage shows as running again until its next notification", async t => {
+  const boundary = controlledQueries();
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, handoff: async () => "opened", log() {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  const query = boundary.queries[0]!;
+  query.emit({ type: "system", subtype: "init", session_id: "sdk-resume" });
+  query.emit({ type: "assistant", message: { id: "launch", content: [{ type: "tool_use", id: "agent", name: "Agent", input: { description: "Review", run_in_background: true } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "agent", content: '{"isAsync":true,"agentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  const notice = "<task-notification><task-id>worker</task-id><tool-use-id>agent</tool-use-id><status>completed</status><result>done</result></task-notification>";
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  const status = () => reduce(f.sessions.log(id).readAfter(0).events).items.find(item => item.type === "subagent")?.status;
+  assert.equal(status(), "done");
+  // A message to a worker that is not asleep changes nothing.
+  query.emit({ type: "assistant", message: { id: "early", content: [{ type: "tool_use", id: "early", name: "SendMessage", input: { to: "worker", message: "hi" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "early", content: '{"success":true,"message":"queued"}' }] } });
+  await nextTick();
+  assert.equal(f.sessions.summaryOf(id)?.tasks, 0);
+  assert.equal(status(), "done");
+  query.emit({ type: "assistant", message: { id: "wake", content: [{ type: "tool_use", id: "send", name: "SendMessage", input: { to: "worker", message: "go on" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "send", content: '{"success":true,"message":"Resuming agent worker","resumedAgentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  assert.equal(status(), "running");
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  assert.equal(status(), "done");
+});

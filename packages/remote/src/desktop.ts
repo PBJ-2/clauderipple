@@ -15,7 +15,7 @@ import { artifactOf } from "./artifact.ts";
 import { PERMISSION_MODES, type BackgroundTask, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
-import { BackgroundActivity } from "./background-activity.ts";
+import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
 export { nextPlan } from "./task-plan.ts";
 
@@ -250,11 +250,32 @@ function title(value: string): string { return value.trim().replace(/\s+/g, " ")
 
 /** A subagent's running state while its parent transcript is converted; `input` lets a terminal
  * event re-resolve its model once its own transcript has written one. */
-export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean }
+export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean; /** when a SendMessage resumed it: a stop the worker's transcript shows from before this is the earlier run's */ resumedAt?: number }
 /** Workers a notification has ended, by call id and by task id, for the notifications that repeat
  * (keyed by the scan's state map, which lives as long as the scan or the live tail does). */
 type EndedWorker = SubagentState & { toolUseId: string };
 const endedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** Workers that finished at their own tool result (no notification), by agent id, so a SendMessage can resume one. */
+const finishedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** A worker's terminal state from its own transcript counts only if the transcript was written after
+ * the resume that started this run: until then its last record is the earlier run's final answer. */
+/** A worker leaves the running state: kept by agent id (its task id, or the id its sync result gave) in
+ * case a SendMessage wakes it again. */
+function retireWorker(state: Map<string, SubagentState> | undefined, toolUseId: string, agentId?: string): void {
+  const gone = state?.get(toolUseId);
+  if (!state || !gone) return;
+  const id = agentId || gone.taskId;
+  if (id) {
+    const kept = finishedWorkers.get(state) ?? new Map<string, EndedWorker>();
+    kept.set(id, { ...gone, taskId: id, toolUseId });
+    finishedWorkers.set(state, kept);
+  }
+  state.delete(toolUseId);
+}
+function settledTerminal<T extends { terminal: AgentTerminal; lastAt?: number | null }>(running: SubagentState, info: T): AgentTerminal {
+  if (!info.terminal || running.resumedAt === undefined) return info.terminal;
+  return (info.lastAt ?? 0) > running.resumedAt ? info.terminal : null;
+}
 /** How to convert one transcript. Omitting it is the top-level session: sidechain records are skipped
  * and no subagent events are produced. The sub pass reads a subagent's own transcript instead. */
 export interface SubagentContext {
@@ -264,7 +285,7 @@ export interface SubagentContext {
   state?: Map<string, SubagentState>;
   /** What a subagent's own transcript reports: the model that answered, its steps, its description
    * (meta.json), and its confirmed terminal state, if any. */
-  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number };
+  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; /** when its transcript's last record was written */ lastAt?: number | null };
 }
 
 /**
@@ -384,7 +405,7 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
           if (gone.taskId) kept.set(gone.taskId, worker);
           endedWorkers.set(state, kept);
         }
-        state?.delete(toolUseId);
+        retireWorker(state, toolUseId);
       }
     } else if (p && r.type === "user") {
       const converted = messageContent(humanContent(message?.content), sink, scope);
@@ -409,7 +430,21 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         if (running && resolve && !launched) {
           const info = resolve(b.tool_use_id, running.input);
           bodies.push({ kind: "subagent", toolUseId: b.tool_use_id, sub: `sub-${b.tool_use_id}`, description: running.description, model: info.model ?? running.model, ...effortField(info), status: b.is_error === true ? "failed" : "done", steps: info.steps });
-          state?.delete(b.tool_use_id);
+          retireWorker(state, b.tool_use_id, str(result?.agentId));
+        }
+        // A SendMessage that woke a finished worker (`resumedAgentId`) runs it again, under its first call, until its next notification.
+        const resumedId = b.is_error === true ? "" : resumedAgentId(result);
+        const finished = resumedId && state && resolve ? finishedWorkers.get(state)?.get(resumedId) : undefined;
+        if (finished && state && resolve && !state.has(finished.toolUseId)) {
+          const { toolUseId, resumedAt: _earlier, ...worker } = finished;
+          const info = resolve(toolUseId, worker.input);
+          const revived: SubagentState = { ...worker, taskId: resumedId, background: true, model: info.model ?? worker.model, steps: info.steps, bytes: info.bytes ?? 0, ...(at !== null ? { resumedAt: at } : {}) };
+          state.set(toolUseId, revived);
+          finishedWorkers.get(state)?.delete(resumedId);
+          // The end it had is over: its next notification is a new report, not a repeat of the old one.
+          const kept = endedWorkers.get(state);
+          kept?.delete(toolUseId); kept?.delete(resumedId);
+          bodies.push({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: revived.description, model: revived.model, ...effortField(info), ...backgroundField(revived), status: "running", steps: info.steps });
         }
       }
     }
@@ -515,7 +550,8 @@ function agentTerminal(r: RecordValue | null): AgentTerminal {
   return r?.type === "assistant" && ["end_turn", "stop_sequence"].includes(str(message?.stop_reason)) &&
     !(Array.isArray(content) && content.some(b => object(b)?.type === "tool_use")) ? "done" : null;
 }
-function agentStatus(file: string): AgentTerminal {
+/** `after`: when this run began (a SendMessage resume); a stop written at or before it is the earlier run's. */
+function agentStatus(file: string, after?: number | null): AgentTerminal {
   let fd: number;
   try { fd = fs.openSync(file, "r"); } catch { return null; }
   try {
@@ -524,7 +560,10 @@ function agentStatus(file: string): AgentTerminal {
     const end = Buffer.alloc(1);
     if (!size || fs.readSync(fd, end, 0, 1, size - 1) !== 1 || end[0] !== 10) return null;
     const last = windowLines(fd, size, true).filter(Boolean).at(-1);
-    return agentTerminal(last ? record(last) : null);
+    const lastRecord = last ? record(last) : null;
+    const wrote = typeof lastRecord?.timestamp === "string" ? Date.parse(lastRecord.timestamp) : NaN;
+    if (typeof after === "number" && Number.isFinite(wrote) && wrote <= after) return null;
+    return agentTerminal(lastRecord);
   } finally { fs.closeSync(fd); }
 }
 /** Whether a worker has a confirmed terminal record, notification or not. */
@@ -832,12 +871,13 @@ export class DesktopSessions {
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
         const model = info.model ?? running.model;
-        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !info.terminal) continue;
+        const terminal = settledTerminal(running, info);
+        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !terminal) continue;
         running.model = model;
         running.steps = info.steps;
         running.bytes = info.bytes ?? 0;
-        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: info.terminal ?? "running", steps: info.steps });
-        if (info.terminal) state.delete(toolUseId);
+        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
+        if (terminal) retireWorker(state, toolUseId);
       }
       return next;
     } finally { fs.closeSync(fd); }
@@ -870,7 +910,7 @@ export class DesktopSessions {
     const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.id === WAKEUP_ID;
     const active: BackgroundTask[] = [], history = (tracker?.history ?? []).map(withEffort), lost: BackgroundTask[] = [];
     for (const task of (tracker?.list ?? []).map(withEffort)) {
-      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`)) : null;
+      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`), task.startedAt) : null;
       if (state) history.unshift({ ...task, state });
       else if (inProcess(task) && (gone || processStart !== undefined && task.startedAt !== null && task.startedAt < processStart)) lost.push({ ...task, state: "unknown" });
       // Its prompt waits for a running turn, then runs as the next one: that turn's end says it fired.
@@ -932,11 +972,11 @@ export class DesktopSessions {
   }
 
   /** What a worker's own transcript reports, for its parent's subagent events. */
-  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number } {
+  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; lastAt?: number | null } {
     const source = this.sources.get(id);
     const agentId = source ? this.agentMap(id).get(toolUseId) : undefined;
     let model = "", steps = 0, description = "", bytes = 0, effort = "";
-    let terminal: AgentTerminal = null;
+    let terminal: AgentTerminal = null, lastAt: number | null = null;
     if (source && agentId) {
       const dir = this.subagentsDir(source);
       const meta = record(safeRead(path.join(dir, `agent-${agentId}.meta.json`)));
@@ -950,14 +990,15 @@ export class DesktopSessions {
       steps = read.steps;
       terminal = read.terminal;
       bytes = read.bytes;
+      lastAt = read.lastAt;
     }
-    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes };
+    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes, lastAt };
   }
 
   /** The model that answered, its step count and terminal state, streamed without a full-file buffer. */
-  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number } {
+  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number; lastAt: number | null } {
     let fd: number;
-    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0 }; }
+    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0, lastAt: null }; }
     try {
       let model = "", steps = 0;
       let last: RecordValue | null = null;
@@ -973,7 +1014,8 @@ export class DesktopSessions {
         }
       });
       const terminal = bytes === size ? agentTerminal(last) : null;
-      return { model, steps, terminal, bytes };
+      const wrote = typeof (last as RecordValue | null)?.timestamp === "string" ? Date.parse((last as unknown as RecordValue).timestamp as string) : NaN;
+      return { model, steps, terminal, bytes, lastAt: Number.isFinite(wrote) ? wrote : null };
     } finally { fs.closeSync(fd); }
   }
 
@@ -1026,9 +1068,10 @@ export class DesktopSessions {
       });
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       return log;
@@ -1257,9 +1300,10 @@ export class DesktopSessions {
       // a notification; preserve stopped versus done rather than inventing a successful result.
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       // An attached timeline starts tailing after this import, not from the worker's launch line.
@@ -1394,7 +1438,7 @@ export class DesktopSessions {
   private childrenUnchanged(id: string, children?: Map<string, SubagentState>): boolean {
     return [...(children ?? [])].every(([toolUseId, child]) => {
       const info = this.subInfo(id, toolUseId, child.input);
-      return !info.terminal && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
+      return !settledTerminal(child, info) && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
     });
   }
 
