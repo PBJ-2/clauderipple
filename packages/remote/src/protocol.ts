@@ -384,6 +384,10 @@ export interface SessionSummary {
   /** Client message ids that left this queue by removal or edit (never by delivery), newest last, for ten minutes:
    * a phone that drew a bubble for one of them takes it back. Absent when none. */
   withdrawn?: string[];
+  /** Client message ids of slash commands (a /clear in place included) the Claude app ran through the mod, newest
+   * last, for ten minutes. They leave no line in the conversation to match, so a phone drops its bubble for one
+   * (the Claude app shows nothing for them either). Absent when none and on older hosts. */
+  ran?: string[];
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;

@@ -510,6 +510,9 @@ export class Sessions {
   private queuedAcks = new Set<string>();
   /** CLI session id → the id it became after a /clear in place (`list-state.json`), never followed back. */
   private moved = new Map<string, string>();
+  /** Session → the phone ids of slash commands (a /clear in place included) the mod ran, newest last, with
+   * when: they leave no line in the conversation for a phone's bubble to match (`SessionSummary.ran`). */
+  private ranCommands = new Map<string, { id: string; at: number }[]>();
   /** In-flight turns keyed by receipt key, so a concurrent resend rides the first attempt. */
   private sending = new Map<string, Promise<string>>();
   private desktop: DesktopSessions | null;
@@ -869,6 +872,7 @@ export class Sessions {
 
   list(): SessionSummary[] {
     this.adoptEnvironmentSessions();
+    this.followAppMoves();
     // A session an approval waits on at the Mac reads as waiting, whatever the registry says.
     const waiting = (s: SessionSummary): SessionSummary => this.approvals.active(s.id).length && s.state !== "waiting" ? { ...s, state: "waiting" } : s;
     const host = Array.from(this.records.values()).sort((a, b) => b.updatedAt - a.updatedAt).map((r) => waiting(this.summary(r)));
@@ -880,7 +884,8 @@ export class Sessions {
       const appSessionId = this.desktopSettings?.appSessionIdFor(s.id);
       return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
-    const listed = this.sidebar?.join(sessions, id => this.records.get(id)?.sdkSessionId ?? id, id => !!this.records.get(id)?.environmentBridgeId, new Set(this.moved.keys())) ?? sessions;
+    const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
+    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId, new Set(this.moved.keys())) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
@@ -893,13 +898,18 @@ export class Sessions {
     const takenOver = new Map<string, string[]>();
     for (const from of this.moved.keys()) {
       const to = this.followed(from);
-      takenOver.set(to, [...(takenOver.get(to) ?? []), from]);
+      // A record keeps its own id through a move: it takes nothing over from itself.
+      if (to !== from) takenOver.set(to, [...(takenOver.get(to) ?? []), from]);
     }
     return listed.map(s => {
       const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
       const taken = takenOver.get(s.id);
-      // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`.
-      return taken ? { ...read, supersedes: [...new Set([...taken, ...(read.supersedes ?? [])])] } : read;
+      // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
+      // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
+      const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id);
+      if (!taken && supersedes.length === (read.supersedes?.length ?? 0)) return read;
+      const { supersedes: _, ...rest } = read;
+      return supersedes.length ? { ...rest, supersedes } : rest;
     });
   }
 
@@ -913,6 +923,50 @@ export class Sessions {
       const process = this.desktop?.processForBridge(r.environmentBridgeId);
       if (process) { r.sdkSessionId = process.sessionId; this.save(); }
     }
+  }
+
+  /**
+   * The CLI id the Claude app's sidebar row holds for a session known now by `cliId`. The host hears of a
+   * /clear in place (reportMoved) before the app's row is re-keyed and before the sidebar (read at most every
+   * 3 s) is read again; until then the row still holds the id the session moved on from, and a lookup by the
+   * new id alone found no row and dropped the session from the list. The phone then showed "세션을 찾을 수
+   * 없습니다" for a moment (2026-12-01, a recorded session after two /clears from the phone).
+   */
+  private sidebarCliId(cliId: string, movedFrom: ReadonlyMap<string, string>): string {
+    const rows = this.sidebar?.read().sessions;
+    if (!rows || rows.has(cliId)) return cliId;
+    let current = cliId;
+    for (let hops = 0; hops < 16; hops++) {
+      const prior = movedFrom.get(current);
+      if (!prior) break;
+      if (rows.has(prior)) return prior;
+      current = prior;
+    }
+    return cliId;
+  }
+
+  /**
+   * A /clear typed in the Code tab reports nothing to the host: the app re-keys its sidebar row to the new
+   * CLI id and names the old one in `priorCliSessionIds`. A session the host keeps a record for follows the
+   * row there, as for a /clear from the phone (repoint), instead of leaving the list with its old transcript.
+   * Only a record the app holds (Remote Control, or handed off and tailed); a session the host drives itself is its own.
+   */
+  private followAppMoves(): void {
+    if (!this.sidebar) return;
+    const rows = this.sidebar.read();
+    if (!rows.superseded.size) return;
+    let moved = false;
+    for (const r of [...this.records.values()]) {
+      const from = r.sdkSessionId;
+      if (!from || !rows.superseded.has(from) || rows.sessions.has(from) || this.live.has(r.id)) continue;
+      if (!r.desktopBridge && r.desktopHandoff !== "attempted") continue;
+      const to = [...rows.sessions.values()].find(row => row.prior.includes(from))?.cliSessionId;
+      if (!to || to === from || [...this.records.values()].some(o => o.id === to || o.sdkSessionId === to)) continue;
+      this.repoint(from, to);
+      moved = true;
+    }
+    // Phones learn of the new epoch from the next session list; this one is being built from inside list().
+    if (moved) setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
   }
 
   private pollEnvironmentAdoption(r: SessionRecord): void {
@@ -1906,12 +1960,15 @@ export class Sessions {
   /** A message on its way into the app (offered to or claimed by the mod) is listed as `sending`: the phone
    * does not draw it as waiting (it flashed in the queue for a moment before the chat, 2026-10-27), yet the
    * list keeps its place, so a second message behind it is seen as waiting. A failure lists it as failed. */
-  private queueSummary(id: string): ReturnType<SendQueue["summary"]> & { withdrawn?: string[] } {
+  private queueSummary(id: string): ReturnType<SendQueue["summary"]> & { withdrawn?: string[]; ran?: string[] } {
     const summary = this.sendQueue.summary(id);
     // Ids taken out of the queue by removal or edit stay listed for as long as a phone keeps a bubble for them,
     // also after a host restart (the store is saved). The host refuses the same id for longer (queue.ts).
     const kept = this.sendQueue.withdrawnSince(id, this.now(), WITHDRAWN_KEEP_MS, WITHDRAWN_MAX);
-    const withdrawn = kept.length ? { withdrawn: kept } : {};
+    // Commands the mod ran, as long as a phone keeps a bubble (in memory: a host restart ends a phone's wait anyway).
+    const now = this.now();
+    const ran = (this.ranCommands.get(id) ?? []).filter(entry => now - entry.at < WITHDRAWN_KEEP_MS).map(entry => entry.id);
+    const withdrawn = { ...(kept.length ? { withdrawn: kept } : {}), ...(ran.length ? { ran } : {}) };
     if (!summary.queue) return { ...summary, ...withdrawn };
     const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
     return { ...summary, queue, ...withdrawn };
@@ -2230,28 +2287,64 @@ export class Sessions {
     if (!this.modInbox.claimed(itemId) || this.clearFrom.get(itemId) !== from || !CLI_ID.test(to) || to === from) return false;
     this.movedClears.add(itemId);
     this.repoint(from, to);
-    // The new transcript is listed now; the phone follows the list's drop of `from` to `to`.
-    this.desktop?.rediscover(to);
+    // A recorded session's new log holds the /clear's own id as an empty user event, drawn as nothing: the app
+    // shows nothing for a /clear and the transcript has no line for it, so this is what takes the phone's bubble
+    // back (an app that predates `SessionSummary.ran` included). A phone's resend of the id is then a duplicate.
+    const owner = this.modOwners.get(itemId);
+    const record = owner ? this.records.get(owner) : undefined;
+    if (record?.sdkSessionId === to && !this.seen(record.id, itemId)) {
+      this.append(record.id, { kind: "user", text: "", clientMsgId: itemId });
+      this.rememberClientMsgId(record.id, itemId);
+    }
     this.opts.onSessions();
     return true;
   }
 
   /** The CLI session `from` is `to` now: a record follows to it, the old transcript leaves the list. */
   private repoint(from: string, to: string): void {
+    // The new transcript is listed now (a session without a record), and a record's tail can find it.
+    this.desktop?.rediscover(to);
     let changed = false;
     for (const r of this.records.values()) {
       if (r.sdkSessionId !== from) continue;
       r.sdkSessionId = to;
-      // The tail offset counted bytes of the old transcript; the new one starts from its own beginning.
-      if (r.transcriptOffset !== undefined) r.transcriptOffset = 0;
+      // Saved before the old log goes: a host that stops in between comes back to the new transcript
+      // from its start, never to an empty log paired with the old transcript's cursor.
+      r.transcriptOffset = 0;
+      this.save();
+      this.restartLog(r);
       changed = true;
     }
     const settings = this.desktopModels.get(from);
     if (settings) { this.desktopModels.set(to, settings); this.desktopModels.delete(from); }
     this.moved.set(from, to);
-    if (!this.records.has(from)) this.carryState(from, to);
+    // What the host holds under a recordless session's CLI id moves with it; a record keeps its own id.
+    if (!changed && !this.records.has(from)) this.carryState(from, to);
     this.saveListState();
     if (changed) this.save();
+  }
+
+  /**
+   * A record whose conversation the Claude app moved on to a new transcript (a /clear in place) starts its
+   * log over: an empty one under a new epoch, so phones replace their copy instead of keeping the old turns
+   * with the new conversation under them, and the new transcript is tailed from its start. The record's id,
+   * queue, receipts, attention and settings stay. Settings outcomes are not replayed into the new log: they
+   * belong to the old conversation, and one still under way publishes into the new log when it settles.
+   */
+  private restartLog(r: SessionRecord): void {
+    this.unwatchDesktop(r.id);
+    for (const [key, log] of [...this.logs]) {
+      if (key !== r.id && !key.startsWith(`${r.id}/`)) continue;
+      log.close();
+      this.logs.delete(key);
+    }
+    this.seenIds.delete(r.id);
+    fs.rmSync(path.join(this.opts.dir, "sessions", r.id), { recursive: true, force: true });
+    this.log(r.id);
+    r.transcriptOffset = 0;
+    r.contextWindow = null;
+    this.bridgeTitleSize.delete(r.id);
+    this.watchDesktop(r.id);
   }
 
   /**
@@ -2281,6 +2374,15 @@ export class Sessions {
     for (const [itemId, session] of [...this.modOwners]) if (session === from) this.modOwners.set(itemId, to);
     for (const [itemId, session] of [...this.clearFrom]) if (session === from) this.clearFrom.set(itemId, to);
     for (const key of [...this.queuedAcks]) if (key.startsWith(`${from}/`)) { this.queuedAcks.delete(key); this.queuedAcks.add(`${to}/${key.slice(from.length + 1)}`); }
+    const ran = this.ranCommands.get(from);
+    if (ran) { this.ranCommands.delete(from); this.ranCommands.set(to, [...(this.ranCommands.get(to) ?? []), ...ran]); }
+  }
+
+  /** A slash command (or /clear) the mod ran for this phone id: no conversation line will match its bubble. */
+  private noteRan(id: string, itemId: string): void {
+    const now = this.now();
+    const kept = (this.ranCommands.get(id) ?? []).filter(entry => entry.id !== itemId && now - entry.at < WITHDRAWN_KEEP_MS);
+    this.ranCommands.set(id, [...kept, { id: itemId, at: now }].slice(-WITHDRAWN_MAX));
   }
 
   private withdrawMod(id: string, itemId: string): void {
@@ -2357,6 +2459,7 @@ export class Sessions {
       // It may have run: not held, not marked sent. The item leaves the queue and the timeline says so; a resend is the person's call.
       this.dropModEcho(offer.itemId);
       this.sendQueue.remove(id, offer.itemId);
+      this.noteRan(id, offer.itemId);
       this.append(id, { kind: "notice", code: "desktop_settings_failed", text: modCommandUnknown(offer.command ?? "") }, false);
     } else if (outcome !== "submitted") {
       this.dropModEcho(offer.itemId);
@@ -2383,6 +2486,9 @@ export class Sessions {
         this.tailDesktop(id);
       }
       this.receipts.complete(key, id);
+      // A command leaves no user line in the app's transcript (desktop.ts drops `<command-name>` lines), so a
+      // session without a record has nothing to match the phone's bubble with: the list names it as run.
+      if (offer.kind === "command") this.noteRan(id, offer.itemId);
       // No "awaiting" settle: an app-run turn leaves no result in this log (the tail does not write
       // one), so the next message stuck in the queue until a manual send (2026-10-27). The app's
       // registry status (appBusy) already holds the next message while this turn runs.
@@ -2406,6 +2512,8 @@ export class Sessions {
       if (this.receipts.status(key) === null) this.receipts.begin(key, id, sendFingerprint(offer.text, []));
       this.receipts.complete(key, id);
       this.sendQueue.remove(id, offer.itemId);
+      // The new conversation has no line for the /clear: the list names it as run so phones drop its bubble.
+      this.noteRan(id, offer.itemId);
     }
     this.opts.onSessions();
     if (outcome === "submitted" && this.sendQueue.items(id).length) setImmediate(() => void this.drainQueue(id));
