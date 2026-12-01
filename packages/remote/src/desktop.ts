@@ -207,13 +207,36 @@ function text(content: unknown): string {
     return block?.type === "text" ? [str(block.text)] : block?.type === "image" ? ["[image]"] : [];
   }).join("\n\n");
 }
+/** The Claude app puts its own context (a side session's report, a hook's note) in system-reminder
+ * blocks ahead of the person's words in the same message (2026-12-01: a reply to a closing box,
+ * "사다리 고쳤어", came after a side session's report and was dropped with it). The words after are theirs. */
+const LEADING_REMINDER = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/;
+function withoutLeadingReminders(body: string): string {
+  let rest = body;
+  while (LEADING_REMINDER.test(rest)) rest = rest.replace(LEADING_REMINDER, "");
+  return rest.trim();
+}
+/** The message's content with those leading reminders taken off, as the person's bubble shows it. */
+function humanContent(content: unknown): unknown {
+  if (typeof content === "string") return withoutLeadingReminders(content);
+  if (!Array.isArray(content)) return content;
+  const blocks = [...content];
+  while (blocks.length) {
+    const block = object(blocks[0]);
+    if (block?.type !== "text") break;
+    const rest = withoutLeadingReminders(str(block.text));
+    if (rest) { blocks[0] = { ...block, text: rest }; break; }
+    blocks.shift();
+  }
+  return blocks;
+}
 function prompt(r: RecordValue): string {
   if (r.type !== "user" || r.isSidechain === true || r.isMeta === true) return "";
   // The summary compaction writes is a user line the app hides (isCompactSummary, isVisibleInTranscriptOnly;
   // seen 2026-11-19): it is neither the person's words nor the start of a turn.
   if (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true) return "";
   const message = object(r.message);
-  const body = text(message?.content).trim();
+  const body = withoutLeadingReminders(text(message?.content).trim());
   // CLI-generated command/context messages are not the person's first prompt.
   return /^(<local-command-|<command-name>|<system-reminder>|\[Request interrupted)/.test(body) ? "" : body;
 }
@@ -364,7 +387,7 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         state?.delete(toolUseId);
       }
     } else if (p && r.type === "user") {
-      const converted = messageContent(message?.content, sink, scope);
+      const converted = messageContent(humanContent(message?.content), sink, scope);
       bodies.push({ kind: "user", ...converted, clientMsgId: str(r.uuid) });
     }
     for (const value of Array.isArray(message?.content) ? message.content : []) {

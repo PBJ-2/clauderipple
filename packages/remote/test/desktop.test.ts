@@ -189,6 +189,13 @@ test("defensive transcript conversion preserves users, tools, failure and result
   assert.equal(transcriptEvents(line({ ...user, isMeta: true }), "", summarize).bodies.length, 0);
   // The summary compaction writes is hidden in the app, so it is not drawn on the phone either.
   assert.equal(transcriptEvents(line({ ...user, isCompactSummary: true, isVisibleInTranscriptOnly: true }), "", summarize).bodies.length, 0);
+  // The app's own context ahead of the person's words in one message: the words are still theirs
+  // (2026-12-01: a reply to a closing box sent after a side session's report was dropped with it).
+  const reminder = "<system-reminder>\nThe session \"x\" you started finished a turn.\n</system-reminder>\n\n";
+  const reply = transcriptEvents(line({ ...user, message: { content: [{ type: "text", text: reminder }, { type: "text", text: "사다리 고쳤어" }] } }), "", summarize).bodies;
+  assert.deepEqual(reply.map(b => b.kind === "user" ? b.text : b.kind), ["사다리 고쳤어"]);
+  assert.equal(transcriptEvents(line({ ...user, message: { content: [{ type: "text", text: reminder }] } }), "", summarize).bodies.length, 0);
+  assert.equal(transcriptEvents(line({ ...user, message: { content: `${reminder}${reminder}` } }), "", summarize).bodies.length, 0);
 });
 
 test("desktop Agent and Task calls preserve prompts behind compact descriptions", () => {
