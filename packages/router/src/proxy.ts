@@ -616,11 +616,11 @@ export class Proxy {
     return this.minimaxUsage.windows(credential ? `${name}/${credential.id}` : name, cfg.url, credential?.headers ?? cfg.headers ?? {});
   }
 
-  /** A Command Code provider's plan windows (five-hour, weekly, monthly). Empty without a saved key. */
+  /** A Command Code provider's plan windows (five-hour, weekly, monthly). Empty when opted out, in Provider API mode, or without a CLI key. */
   commandCodeLimits(name: string): Promise<UsageWindow[]> {
     const cfg = this.deps.config().providers[name];
-    if (!cfg || cfg.type !== "command-code") return Promise.resolve([]);
-    return this.commandCodeUsage.windows(name, cfg.url);
+    if (!cfg || cfg.type !== "command-code" || cfg.limits === false) return Promise.resolve([]);
+    return this.commandCodeUsage.windows(name, cfg);
   }
 
   /** Dashboard action: put one resting Google account back into rotation now.

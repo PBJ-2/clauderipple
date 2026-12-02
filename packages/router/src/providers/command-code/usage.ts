@@ -12,6 +12,7 @@
 // in either answer; the CLI keeps it per plan (PLAN_CREDITS below), and this period's spend
 // (`/alpha/usage/summary`: 3.39 used + 6.60 left) agrees with Go's 10.
 
+import type { CommandCodeProvider } from "../../config.ts";
 import type { FetchLike } from "../google/antigravity.ts";
 import { UsageCache, type UsageWindow } from "../usage-cache.ts";
 import { readCommandCodeKey } from "./api.ts";
@@ -67,17 +68,22 @@ export function commandCodeWindowsFromBody(body: unknown): UsageWindow[] | null 
   }
   const balance = record(credits.credits);
   const left = num(balance?.monthlyCredits);
+  const hasCredits = (num(balance?.purchasedCredits) ?? 0) + (num(balance?.freeCredits) ?? 0) > 0;
   const sub = record(record(both?.subscription)?.data);
   const total = typeof sub?.planId === "string" ? planCredits(sub.planId) : undefined;
   if (left !== undefined && total !== undefined && total > 0) {
-    let percent = Math.min(100, Math.max(0, ((total - left) / total) * 100));
-    // Purchased and free credits are spent after the month's allowance runs out, so the plan is not
-    // spent while either is left: the picker would otherwise skip a provider that still answers.
-    if ((num(balance?.purchasedCredits) ?? 0) + (num(balance?.freeCredits) ?? 0) > 0) percent = Math.min(percent, 99);
+    const percent = Math.min(100, Math.max(0, ((total - left) / total) * 100));
     const end = typeof sub?.currentPeriodEnd === "string" ? Date.parse(sub.currentPeriodEnd) : NaN;
     const start = typeof sub?.currentPeriodStart === "string" ? Date.parse(sub.currentPeriodStart) : NaN;
     const minutes = Number.isFinite(end) && Number.isFinite(start) && end > start ? Math.round((end - start) / 60_000) : MONTH;
-    out.push({ kind: "window", used_percent: percent, window_minutes: minutes, ...(Number.isFinite(end) ? { reset_at: Math.round(end / 1000) } : {}) });
+    // Keep the honest 100% monthly usage for display while tagging extra credits so routing keeps using it.
+    out.push({
+      kind: "window",
+      used_percent: percent,
+      window_minutes: minutes,
+      ...(Number.isFinite(end) ? { reset_at: Math.round(end / 1000) } : {}),
+      ...(hasCredits ? { has_credits: true } : {}),
+    });
   }
   return out.length ? out : null;
 }
@@ -108,8 +114,16 @@ export class CommandCodeUsage {
     this.home = opts.home;
   }
 
-  /** The provider's windows; none without a saved key. */
-  async windows(name: string, base = COMMAND_CODE_API): Promise<UsageWindow[]> {
+  /** The provider's windows; empty when opted out, in documented `provider` mode, or without a saved CLI key. */
+  async windows(name: string, baseOrCfg: string | CommandCodeProvider = COMMAND_CODE_API): Promise<UsageWindow[]> {
+    let base = COMMAND_CODE_API;
+    if (typeof baseOrCfg === "object") {
+      if (baseOrCfg.limits === false) return [];
+      if (baseOrCfg.transport !== "api" && baseOrCfg.transport !== "cli") return [];
+      base = baseOrCfg.url ?? COMMAND_CODE_API;
+    } else {
+      base = baseOrCfg;
+    }
     const key = await readCommandCodeKey(this.home);
     if (!key) return [];
     return this.cache.windows(name, `${base.replace(/\/+$/, "")}${CREDITS}`, { authorization: `Bearer ${key}`, "user-agent": "cli" }, commandCodeWindowsFromBody);

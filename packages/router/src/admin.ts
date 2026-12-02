@@ -28,8 +28,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { commandCodeReady, listCommandCodeModels } from "./providers/command-code/index.ts";
+import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./providers/command-code/index.ts";
 import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
+import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
+import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
 import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
@@ -599,9 +601,9 @@ function readingTime(items: readonly { read_at?: number }[]): number {
   return oldest ?? Date.now();
 }
 
-/** The windows as `/api/limits` sends them: a reader's internal `read_at` is stripped. */
-function withoutReadAt<T extends { read_at?: number }>(windows: readonly T[]): Omit<T, "read_at">[] {
-  return windows.map(({ read_at: _readAt, ...w }) => w);
+/** The windows as `/api/limits` sends them: internal `read_at` and routing `has_credits` are stripped. */
+function withoutReadAt<T extends { read_at?: number; has_credits?: boolean }>(windows: readonly T[]): Omit<T, "read_at" | "has_credits">[] {
+  return windows.map(({ read_at: _readAt, has_credits: _hasCredits, ...w }) => w);
 }
 
 /** Every Antigravity account's windows (Gemini, Argon and selected third-party ones), paused left out. */
@@ -658,7 +660,7 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
         return { account, ...(credential?.label !== undefined ? { label: credential.label } : {}), windows: withoutReadAt(windows), at: readingTime(windows) };
       }));
       if (rows.some((row) => row.windows.length)) providers.push({ provider: name, type: "minimax", title: "MiniMax", accounts: rows });
-    } else if (p.type === "command-code") {
+    } else if (p.type === "command-code" && (p.transport === "api" || p.transport === "cli")) {
       const windows = (await deps.commandCodeUsage?.(name)) ?? [];
       if (windows.length) providers.push({ provider: name, type: "command-code", title: "Command", accounts: [{ account: 0, windows: withoutReadAt(windows), at: readingTime(windows) }] });
     } else if (p.type === "grok") {
@@ -996,7 +998,7 @@ async function spentWindowsOut(
       return undefined;
     }
     if (!windows.length) return undefined;
-    const full = windows.filter((w) => w.used_percent >= 100);
+    const full = windows.filter((w) => w.used_percent >= 100 && !(w as { has_credits?: boolean }).has_credits);
     if (!full.length) return undefined;
     // Every window must have room again, so the latest full one is when this key returns. The
     // subscription's own reset is the honest answer; without one, the runtime default applies.
@@ -1037,16 +1039,22 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = p.auth === "api-key" ? !!(p.apiKey || process.env.ANTHROPIC_API_KEY)
         : (claudeAuthStore(deps).describeSource() !== null && !isCurrentClaudeAccountPaused(homeDir())) || listClaudeAccounts(homeDir()).some(a => !a.paused && !a.needsReauth);
     } else if (p.type === "openai-compatible" && isOpenCodeGo(p)) {
-      usageOut = await spentWindowsOut(deps.opencodeUsage, name, p.credentials, now);
-      if (usageOut) usable = false;
+      if (p.limits !== false) {
+        usageOut = await spentWindowsOut(deps.opencodeUsage, name, p.credentials, now);
+        if (usageOut) usable = false;
+      }
     } else if (p.type === "anthropic-compatible" && isMiniMaxPlan(p)) {
-      usageOut = await spentWindowsOut(deps.minimaxUsage, name, p.credentials, now);
-      if (usageOut) usable = false;
+      if (p.limits !== false) {
+        usageOut = await spentWindowsOut(deps.minimaxUsage, name, p.credentials, now);
+        if (usageOut) usable = false;
+      }
     } else if (p.type === "command-code") {
       // A spent five-hour, weekly or monthly window, so the picker skips it until the reset.
-      const read = deps.commandCodeUsage;
-      usageOut = await spentWindowsOut(read ? (provider) => read(provider) : undefined, name, undefined, now);
-      if (usageOut) usable = false;
+      if (p.limits !== false && (p.transport === "api" || p.transport === "cli")) {
+        const read = deps.commandCodeUsage;
+        usageOut = await spentWindowsOut(read ? (provider) => read(provider) : undefined, name, undefined, now);
+        if (usageOut) usable = false;
+      }
     }
     if (credentials[name]) usable = usable && credentials[name]!.some(c => c.state === "ready" && !c.paused);
     const exhausted = health[name];
@@ -1167,12 +1175,13 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (p.transport === "cli" ? (p.cli ?? "commandcode") : (p.url ?? COMMAND_CODE_API)) : p.url;
+      const ccMode = p.type === "command-code" ? (p.transport ?? "provider") : undefined;
+      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (ccMode === "cli" ? (p.cli ?? "commandcode") : (p.url ?? COMMAND_CODE_API)) : p.url;
       let reachable = false;
       try {
-        if (p.type === "command-code" && p.transport === "cli") reachable = (await commandCodeReady(p)).ok;
+        if (p.type === "command-code" && ccMode === "cli") reachable = (await commandCodeReady(p)).ok;
         else if (p.type === "command-code") {
-          // The API transport needs the saved key as well as the host.
+          // Both HTTP transports need a valid key as well as the host.
           const u = new URL(url);
           reachable = (await commandCodeReady(p)).ok && await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
         } else {
@@ -2744,20 +2753,46 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         if (probe.type === "command-code") {
           // Executable overrides only come from saved configuration. A probe never runs
           // a path supplied by the caller.
-          const provider = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
+          const saved = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
+          const ccSaved = saved?.type === "command-code" ? saved : undefined;
+          const transport = probe.transport === "provider" || probe.transport === "api" || probe.transport === "cli"
+            ? probe.transport
+            : (ccSaved?.transport ?? "provider");
+          if (transport === "provider") {
+            const url = typeof probe.url === "string" && /^https?:\/\//.test(probe.url) ? probe.url : ccSaved?.url;
+            const apiKey = typeof probe.apiKey === "string" ? (probe.apiKey.trim() || undefined) : ccSaved?.apiKey;
+            const probeModel = typeof probe.probeModel === "string" && probe.probeModel ? probe.probeModel : ccSaved?.models?.[0]?.id;
+            const result = await probeCommandCodeProvider(
+              {
+                ...(url !== undefined ? { url } : {}),
+                ...(apiKey !== undefined ? { apiKey } : {}),
+                ...(probeModel !== undefined ? { probeModel } : {}),
+              },
+              { ...(deps.probeFetch ? { fetch: deps.probeFetch } : {}) },
+            );
+            sendJson(res, 200, result);
+            return;
+          }
           try {
-            const models = await listCommandCodeModels(provider?.type === "command-code" ? provider.cli : undefined);
-            // The default API transport answers with the key `commandcode login` saved. The form
+            const models = await listCommandCodeModels(ccSaved?.cli);
+            // The CLI-key transport answers with the key `commandcode login` saved. The form
             // sends the connection it shows, which may not be saved yet.
-            const transport = probe.transport === "cli" || probe.transport === "api" ? probe.transport
-              : provider?.type === "command-code" ? provider.transport : undefined;
-            if (transport !== "cli" && !(await readCommandCodeKey())) {
-              sendJson(res, 200, { ok: false, models, error: "Command Code is not signed in. Run commandcode login, then try again." });
-              return;
+            if (transport === "api") {
+              const key = await readCommandCodeKey();
+              if (!key) {
+                sendJson(res, 200, { ok: false, auth: "missing", errorCode: "not_signed_in", models, error: "Command Code is not signed in. Run commandcode login, then try again." });
+                return;
+              }
+              const problem = validateCommandCodeKey(key);
+              if (problem) {
+                sendJson(res, 200, { ok: false, auth: "bad-key", errorCode: "invalid_api_key", models, error: `Command Code API key cannot be sent as an HTTP header (${problem}).` });
+                return;
+              }
             }
-            sendJson(res, 200, { ok: true, models });
+            sendJson(res, 200, { ok: true, auth: "ok", models });
           } catch (error) {
-            sendJson(res, 200, { ok: false, models: [], error: (error as Error).message });
+            const code = error instanceof CommandCodeCliError ? error.code : "cli_exec_failed";
+            sendJson(res, 200, { ok: false, auth: "unknown", errorCode: code, models: [], error: (error as Error).message });
           }
           return;
         }
