@@ -3103,7 +3103,7 @@ async function probeProvider(name, provider, onComplete) {
       // The name says whose catalogue to read: an Antigravity provider learns its models from its own.
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "command-code"
-      ? { type: "command-code", name }
+      ? { type: "command-code", name, ...(provider.transport ? { transport: provider.transport } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
       : {
@@ -3238,7 +3238,7 @@ function providerKind(name, provider) {
   if (provider.type === "chatgpt") return t("providers.chatgpt");
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
-  if (provider.type === "command-code") return provider.transport === "cli" ? "Command Code CLI" : "Command Code API";
+  if (provider.type === "command-code") return provider.transport === "cli" ? t("providers.commandCodeKindCli") : provider.transport === "api" ? t("providers.commandCodeKindApi") : t("providers.commandCodeKindProvider");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -3412,7 +3412,11 @@ function providerOverview(name, provider) {
     // The kind is already under the page title; this line is only the verdict and what to do about it.
     providerFact(t("health.connection"), [
       providerState(name, provider),
-      state && !state.ok && state.error ? el("span", { class: "cell-sub bad-text", text: shortError(state.error), title: state.error }) : null,
+      state && !state.ok && (state.errorCode || state.error) ? el("span", {
+        class: "cell-sub bad-text",
+        text: provider.type === "command-code" && state.errorCode ? commandCodeErrorText(state) : shortError(state.error),
+        title: state.error || "",
+      }) : null,
       live && live.needsLogin && provider.type === "chatgpt" ? el("div", { class: "cell-actions" }, [chatgptLoginButton(renderProviderDetail)]) : null,
     ]),
     used ? providerFact(t("providers.usedBy"), [
@@ -5186,56 +5190,175 @@ function openGoogleProviderForm(options) {
   // the full list is shown straight away.
   if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
 }
+function commandCodeErrorText(response) {
+  switch (response && response.errorCode) {
+    case "missing_api_key": return t("providers.commandCodeErrMissingKey");
+    case "invalid_api_key": return t("providers.commandCodeErrInvalidKey");
+    case "provider_api_plan_required": return t("providers.commandCodeErrPlanRequired");
+    case "not_signed_in": return t("providers.commandCodeSignIn");
+    case "cli_not_found": return t("providers.commandCodeErrCliNotFound");
+    case "cli_exec_failed": return t("providers.commandCodeErrCliExec");
+    case "cli_no_models": return t("providers.commandCodeErrCliNoModels");
+    case "no_credits": return t("providers.probeNoCredits");
+    case "unreachable": return t("providers.commandCodeErrUnreachable");
+    default: return (response && response.error) || t("providers.probeFailed");
+  }
+}
+
 function openCommandCodeProviderForm({ name, provider }) {
   let active = true;
   const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
   const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
-  // How requests reach Command Code, chosen here like ChatGPT's sign-in source (ARCHITECTURE §4f).
-  const transport = el("select", {}, [selectOption("api", t("providers.commandCodeTransportApi")), selectOption("cli", t("providers.commandCodeTransportCli"))]);
-  transport.value = provider?.transport === "cli" ? "cli" : "api";
+  const initialTransport = provider?.transport === "cli" ? "cli" : provider?.transport === "api" ? "api" : "provider";
+  const transport = el("select", {}, [
+    selectOption("provider", t("providers.commandCodeTransportProvider")),
+    selectOption("api", t("providers.commandCodeTransportApi")),
+    selectOption("cli", t("providers.commandCodeTransportCli")),
+  ]);
+  transport.value = initialTransport;
+  let lastTransport = initialTransport;
+  let acceptedApiWarning = initialTransport === "api";
+
+  const keyInput = el("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: provider?.apiKey ? t("providers.keySaved") : t("providers.keyPlaceholder"),
+  });
+  const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
+  showKey.addEventListener("click", () => {
+    const show = keyInput.type === "password";
+    keyInput.type = show ? "text" : "password";
+    showKey.textContent = show ? t("common.hide") : t("common.show");
+  });
+  const keyField = el("div", { class: "form-field key-field" }, [
+    el("span", { text: t("providers.apiKey") }),
+    el("div", { class: "key-control" }, [keyInput, showKey]),
+    el("small", { text: t("providers.commandCodeKeyHelp") }),
+  ]);
+  const apiWarnNote = el("p", { class: "hint warn-text", text: t("providers.commandCodeApiWarningShort") });
+  const transportHelp = el("small", { class: "small" });
+  const modeLimitsNote = el("p", { class: "hint" });
+  const cliField = inputRow(t("providers.commandCodeCli"), command, t("providers.commandCodeCliHelp"));
+  const signInNote = el("p", { class: "small", text: t("providers.commandCodeSignIn") });
+
   const refresh = el("button", { class: "btn secondary", type: "button", text: t("providers.commandCodeRefresh") });
-  const status = el("p", { class: "small", role: "status" });
+  const status = el("div", { class: "probe-result", role: "status" });
   const modelArea = el("div", { class: "form-field" });
   let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
+  let modelsRefreshed = false;
   modelArea.append(el("span", { text: t("providers.models") }), checklist);
+
+  function syncTransportFields() {
+    const mode = transport.value;
+    keyField.hidden = mode !== "provider";
+    apiWarnNote.hidden = mode !== "api";
+    cliField.hidden = mode === "provider";
+    signInNote.hidden = mode === "provider";
+    const helpKey = mode === "cli"
+      ? "providers.commandCodeTransportHelpCli"
+      : mode === "api"
+        ? "providers.commandCodeTransportHelpApi"
+        : "providers.commandCodeTransportHelp";
+    transportHelp.textContent = t(helpKey);
+    const limitsKey = mode === "cli"
+      ? "providers.commandCodeLimitsCli"
+      : mode === "api"
+        ? "providers.commandCodeLimitsApi"
+        : "providers.commandCodeLimitsProvider";
+    modeLimitsNote.textContent = `${t("providers.commandCodeLimitsLabel")}: ${t(limitsKey)}`;
+    status.textContent = "";
+  }
+  transport.addEventListener("change", () => {
+    if (transport.value === "api" && !acceptedApiWarning) {
+      if (!confirm(t("providers.commandCodeApiWarning"))) {
+        transport.value = lastTransport;
+        return;
+      }
+      acceptedApiWarning = true;
+    }
+    lastTransport = transport.value;
+    syncTransportFields();
+  });
+  syncTransportFields();
 
   async function loadModels() {
     refresh.disabled = true;
     status.textContent = t("providers.checking");
     try {
+      const candidateKey = keyInput.value.trim() || (provider && provider.apiKey);
       const response = await api("/api/providers/probe", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ type: "command-code", name, transport: transport.value }),
+        body: JSON.stringify({
+          type: "command-code",
+          ...(name ? { name } : {}),
+          transport: transport.value,
+          ...(transport.value === "provider" && candidateKey ? { apiKey: candidateKey } : {}),
+          ...(provider?.url ? { url: provider.url } : {}),
+        }),
       });
       if (!active) return;
-      if (!response.ok) throw new Error(response.error || t("providers.probeFailed"));
-      const selected = checklist.selected();
-      const catalog = new Map(response.models.map((model) => [model.id, model]));
-      // A saved model keeps its name, and the catalog's effort levels replace the saved ones.
-      for (const model of modelsOf(provider)) {
-        if (catalog.has(model.id)) catalog.set(model.id, { ...model, ...catalog.get(model.id) });
+      if (Array.isArray(response.models) && response.models.length) {
+        modelsRefreshed = true;
+        const selected = checklist.selected();
+        const catalog = new Map(response.models.map((model) => [model.id, model]));
+        // Saved models keep display names while freshly discovered wire/effortLevels/contextWindow win.
+        for (const model of modelsOf(provider)) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          }
+        }
+        // A temporarily unavailable model remains selected until the user removes it.
+        for (const model of selected) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          } else {
+            catalog.set(model.id, model);
+          }
+        }
+        const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
+        checklist.replaceWith(next);
+        checklist = next;
       }
-      // A temporarily unavailable model can remain selected until the user removes it.
-      for (const model of selected) catalog.set(model.id, catalog.has(model.id) ? { ...model, ...catalog.get(model.id) } : model);
-      const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
-      checklist.replaceWith(next);
-      checklist = next;
-      status.textContent = "";
+      if (!response.ok) {
+        status.replaceChildren(el("span", { class: "bad-text", text: commandCodeErrorText(response) }));
+        return;
+      }
+      const noCredits = response.errorCode === "no_credits" || /^no-credits:/.test(response.error || "");
+      status.replaceChildren(...[
+        el("span", { class: noCredits ? "warn-text" : "ok-text", text: noCredits ? t("providers.probeNoCredits") : t("providers.probeOk") }),
+        noCredits && response.error ? el("div", { class: "small", text: response.error.replace(/^no-credits:\s*/, "") }) : null,
+      ].filter(Boolean));
     } catch (error) {
-      if (active) status.textContent = error.message;
+      if (active) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
     } finally {
       if (active) refresh.disabled = false;
     }
   }
 
+  const advanced = el("details", { class: "details" }, [el("summary", { text: t("common.advanced") })]);
+  const identity = el("input", { type: "checkbox", checked: !(provider && provider.identity === false) });
+  const limitsInput = el("input", { type: "checkbox", checked: !(provider && provider.limits === false) });
+  const append = el("textarea", { rows: "2", value: (provider && provider.instructionsAppend) || "" });
+  advanced.appendChild(el("div", { class: "advanced-content" }, [
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [identity, el("span", { text: t("providers.identity") })]), el("small", { text: t("providers.identityHelp") })]),
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [limitsInput, el("span", { text: t("providers.limits") })]), el("small", { text: t("providers.limitsHelp") })]),
+    inputRow(t("providers.append"), append, t("providers.appendHelp")),
+  ]));
+
   const save = el("button", { class: "btn primary", type: "submit", text: t("common.save") });
   const form = el("form", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: "Command Code" }),
     inputRow(t("providers.name"), label),
-    inputRow(t("providers.commandCodeTransport"), transport, t("providers.commandCodeTransportHelp")),
-    inputRow(t("providers.commandCodeCli"), command, t("providers.commandCodeCliHelp")),
-    el("p", { class: "small", text: t("providers.commandCodeSignIn") }),
+    el("label", { class: "form-field" }, [el("span", { text: t("providers.commandCodeTransport") }), transport, transportHelp]),
+    modeLimitsNote,
+    apiWarnNote,
+    keyField,
+    cliField,
+    signInNote,
     refresh, status, modelArea,
+    advanced,
     el("div", { class: "actions end" }, [
       el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
       save,
@@ -5250,14 +5373,24 @@ function openCommandCodeProviderForm({ name, provider }) {
     try {
       const next = clone(await latestConfig());
       const key = name ?? uniqueName("command-code", next.providers);
+      const savedKey = next.providers[key]?.apiKey;
+      const enteredKey = keyInput.value.trim();
+      const apiKey = transport.value === "provider" ? (enteredKey || savedKey) : undefined;
+      const selectedModels = checklist.selected();
+      // Live refreshes update effortLevels / wire / contextWindow directly; do not overwrite them
+      // with stale saved fields via withSavedModelFields when the user explicitly refreshed.
+      const models = modelsRefreshed ? selectedModels : withSavedModelFields(selectedModels, next.providers[key]);
+      const addendum = append.value.trim();
       next.providers[key] = {
         type: "command-code", label: typedName,
-        // The API connection is the default and is left implicit. The URL is set in the config file only.
-        ...(transport.value === "cli" ? { transport: "cli" } : {}),
+        ...(transport.value !== "provider" ? { transport: transport.value } : {}),
+        ...(apiKey ? { apiKey } : {}),
         ...(next.providers[key]?.url ? { url: next.providers[key].url } : {}),
-        ...(typeof next.providers[key]?.limits === "boolean" ? { limits: next.providers[key].limits } : {}),
-        ...(command.value.trim() ? { cli: command.value.trim() } : {}),
-        models: withSavedModelFields(checklist.selected(), next.providers[key]),
+        ...(identity.checked ? {} : { identity: false }),
+        ...(addendum ? { instructionsAppend: addendum } : {}),
+        ...(limitsInput.checked ? {} : { limits: false }),
+        ...(transport.value !== "provider" && command.value.trim() ? { cli: command.value.trim() } : {}),
+        models,
       };
       const result = await configRequest(next);
       currentConfig = next;
