@@ -71,15 +71,34 @@ test("an official cache-read price is used for the model it names; its cache wri
   assert.deepEqual(priceOf("openai", "gpt-5.5@high", 10), { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, cacheReadOfficial: true, cacheWriteOfficial: false });
 });
 
-test("GPT-6.2 Astra and Sol carry OpenAI's cached-input price, so a cached token is not charged as fresh input", () => {
+test("GPT-6.2 Astra and Sol carry OpenAI's tiered cached-input price, switching above 272K input tokens", () => {
   setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }, { base: "gpt-6-2-sol", priceIn: 2, priceOut: 10 }]));
+  // Short context (≤ 272K input tokens): $0.40 Astra, $0.10 Sol.
   assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-astra@max", 10), { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 8, cacheReadOfficial: true, cacheWriteOfficial: false });
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-astra", 272_000), { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 8, cacheReadOfficial: true, cacheWriteOfficial: false });
   assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-sol", 10), { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2, cacheReadOfficial: true, cacheWriteOfficial: false });
-  // The rate is the point: 10,000 cached tokens cost 0.004 USD, not 0.08 at the input price, and the
-  // request is no longer an estimate.
-  const price = priceOf("chatgpt-2", "gpt-6.2-astra", 10)!;
-  assert.equal(chargeOf(price, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).usd, 0.004);
-  assert.equal(chargeOf(price, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).estimated, false);
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-sol", 272_000), { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2, cacheReadOfficial: true, cacheWriteOfficial: false });
+
+  // Long context (> 272K input tokens): double cached-input rate ($0.80 Astra, $0.20 Sol).
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-astra", 272_001), { input: 8, output: 40, cacheRead: 0.8, cacheWrite: 8, cacheReadOfficial: true, cacheWriteOfficial: false });
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-astra", 300_000), { input: 8, output: 40, cacheRead: 0.8, cacheWrite: 8, cacheReadOfficial: true, cacheWriteOfficial: false });
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-sol", 272_001), { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, cacheReadOfficial: true, cacheWriteOfficial: false });
+  assert.deepEqual(priceOf("chatgpt-2", "gpt-6.2-sol", 300_000), { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, cacheReadOfficial: true, cacheWriteOfficial: false });
+
+  // Short vs long-context charge: 10K cached Astra costs $0.004; 300K cached Astra costs $0.24 (not $0.12),
+  // 300K cached Sol costs $0.06 (not $0.03), and neither is an estimate unless a cache write happened.
+  const astraShort = priceOf("chatgpt-2", "gpt-6.2-astra", 10)!;
+  assert.equal(chargeOf(astraShort, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).usd, 0.004);
+  assert.equal(chargeOf(astraShort, { input: 0, cached: 10_000, cacheWrite: 0, output: 0 }).estimated, false);
+
+  const astraLong = priceOf("chatgpt-2", "gpt-6.2-astra", 300_000)!;
+  assert.equal(chargeOf(astraLong, { input: 0, cached: 300_000, cacheWrite: 0, output: 0 }).usd, 0.24);
+  assert.equal(chargeOf(astraLong, { input: 0, cached: 300_000, cacheWrite: 0, output: 0 }).estimated, false);
+  assert.equal(chargeOf(astraLong, { input: 0, cached: 300_000, cacheWrite: 10, output: 0 }).estimated, true);
+
+  const solLong = priceOf("chatgpt-2", "gpt-6.2-sol", 300_000)!;
+  assert.equal(chargeOf(solLong, { input: 0, cached: 300_000, cacheWrite: 0, output: 0 }).usd, 0.06);
+  assert.equal(chargeOf(solLong, { input: 0, cached: 300_000, cacheWrite: 0, output: 0 }).estimated, false);
 });
 
 test("a tiered official cache-read price switches at its threshold (xAI: 200k)", () => {
