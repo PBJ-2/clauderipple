@@ -6796,11 +6796,12 @@ function modLookCard() {
 // ---- Logs ---------------------------------------------------------------------------
 
 let logsPanel = "requests";
-let requestRows = [];
+const recentRequests = { id: "requests", records: [], open: false, expandedId: null };
+const failedRequests = { id: "failed-requests", records: [], open: false, expandedId: null };
+const requestLists = [recentRequests, failedRequests];
 let knownRequestProviders = new Set();
 let requestProvider = "";
 let showCountTokens = false;
-let expandedRequestId = null;
 // The usage period. "hour" is the exact rolling hour; every other period reads the hourly history.
 const USAGE_PERIODS = ["hour", "today", "7d", "30d", "month", "all", "custom"];
 const USAGE_STORE = "clauderipple_logs_usage";
@@ -7182,8 +7183,8 @@ function requestDetail(record) {
   if (record.note) cells.push(el("div", { class: "request-note" }, [el("span", { class: "detail-label", text: t("logs.detail.note") }), el("span", { class: "detail-value", text: record.note })]));
   return el("tr", { class: "request-detail" }, [el("td", { colspan: "7" }, [el("div", { class: "request-detail-grid" }, cells)])]);
 }
-function requestRow(record) {
-  const row = el("tr", { class: "request-row", title: record.note || "", onclick: () => { expandedRequestId = expandedRequestId === record.id ? null : record.id; renderRequests(requestRows); } });
+function requestRow(record, onClick) {
+  const row = el("tr", { class: "request-row", title: record.note || "", onclick: onClick });
   // The requested name's `@effort` is the agent file's default, not what was sent: a marker can
   // override it, and `gpt-6-sol@medium` beside an effort of high read as a contradiction
   // (2026-09-23). The effort column is the sent value, so the source is shown without it.
@@ -7260,20 +7261,42 @@ function reusingRows() {
     return nodes;
   };
 }
-const requestRowsFor = reusingRows();
-function renderRequests(records) {
-  const scroll = $("#requests-table").closest(".logs-table-card");
+const requestRowsFor = new Map();
+function renderRequests(list) {
+  const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
   const left = scroll.scrollLeft;
-  const tbody = $("#requests-table tbody");
-  setChildrenIfChanged(tbody, requestRowsFor(
+  const tbody = $(`#${list.id}-table tbody`);
+  const collapsedLimit = 5;
+  const expandable = list.records.length > collapsedLimit;
+  const open = expandable && list.open;
+  const records = open ? list.records : list.records.slice(0, collapsedLimit);
+  let rowsFor = requestRowsFor.get(list.id);
+  if (!rowsFor) {
+    rowsFor = reusingRows();
+    requestRowsFor.set(list.id, rowsFor);
+  }
+  setChildrenIfChanged(tbody, rowsFor(
     records,
     (record) => record.id,
     // The provider's shown name is part of the row, and it can change when the configuration does.
-    (record) => `${expandedRequestId === record.id ? 1 : 0}\u0000${providerDisplayName(record.provider)}\u0000${JSON.stringify(record)}`,
-    (record) => expandedRequestId === record.id ? [requestRow(record), requestDetail(record)] : [requestRow(record)],
+    (record) => `${list.expandedId === record.id ? 1 : 0}\u0000${providerDisplayName(record.provider)}\u0000${JSON.stringify(record)}`,
+    (record) => {
+      const row = requestRow(record, () => {
+        list.expandedId = list.expandedId === record.id ? null : record.id;
+        renderRequests(list);
+      });
+      return list.expandedId === record.id ? [row, requestDetail(record)] : [row];
+    },
   ));
   scroll.hidden = records.length === 0;
-  $("#requests-empty").hidden = records.length !== 0;
+  $(`#${list.id}-empty`).hidden = records.length !== 0;
+  const note = $(`#${list.id}-note`);
+  note.hidden = !expandable;
+  note.textContent = expandable ? t("logs.recentNote", { count: records.length }) : "";
+  const toggle = $(`#${list.id}-toggle`);
+  toggle.hidden = !expandable;
+  toggle.textContent = t(open ? "logs.collapseRequests" : "logs.expandRequests");
+  toggle.setAttribute("aria-expanded", String(open));
   scroll.scrollLeft = left;
 }
 /** A region whose first read has not landed: a few bars in the shape of its rows (every page uses it). */
@@ -7345,21 +7368,21 @@ function paintRequests() {
   const state = readState(requestsDrawnKey, requestsFailedKey, provider);
   const failed = state === "failed";
   const figures = state === "current" || state === "dimmed";
-  const scroll = $("#requests-table").closest(".logs-table-card");
-  const tbody = $("#requests-table tbody");
-  $("#requests-error").hidden = !failed;
-  if (figures) {
-    renderRequests(requestRows);
-  } else if (failed) {
-    tbody.replaceChildren();
-    scroll.hidden = true;
-    $("#requests-empty").hidden = true;
-  } else {
-    tbody.replaceChildren(...skeletonRows(7, 5));
-    scroll.hidden = false;
-    $("#requests-empty").hidden = true;
+  for (const list of requestLists) {
+    const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
+    $(`#${list.id}-error`).hidden = !failed;
+    if (figures) {
+      renderRequests(list);
+    } else {
+      const tbody = $(`#${list.id}-table tbody`);
+      tbody.replaceChildren(...(failed ? [] : skeletonRows(7, 5)));
+      scroll.hidden = failed;
+      $(`#${list.id}-empty`).hidden = true;
+      $(`#${list.id}-note`).hidden = true;
+      $(`#${list.id}-toggle`).hidden = true;
+    }
+    scroll.classList.toggle("is-updating", state === "dimmed");
   }
-  scroll.classList.toggle("is-updating", state === "dimmed");
   paintLoadingLine();
 }
 /** The one line that says a read is in flight: shown while an area waits for its selection's figures, and not while a failure is what shows. */
@@ -7431,14 +7454,16 @@ async function refreshRequests(poll = false) {
   if (!poll || requestsReads === 0) {
     const requestsSeqNow = ++requestsSeq;
     requestsReads++;
-    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (body) => {
+    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image&includeFailed=1`, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (body) => {
       await configured;
       if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
       requestsApplied = requestsSeqNow;
       const rows = Array.isArray(body.requests) ? body.requests : [];
-      const signature = JSON.stringify(rows);
+      const failed = Array.isArray(body.failedRequests) ? body.failedRequests : rows.filter((record) => !record.ok && !record.resent);
+      const signature = JSON.stringify([rows, failed]);
       const same = requestsDrawnKey === provider && requestsFailedKey === null && signature === lastRowsSignature;
-      requestRows = rows;
+      recentRequests.records = rows;
+      failedRequests.records = failed;
       lastRowsSignature = signature;
       requestsDrawnKey = provider;
       requestsFailedKey = null;
@@ -7451,7 +7476,7 @@ async function refreshRequests(poll = false) {
     }).finally(() => { requestsReads--; });
   }
   await Promise.all([usageRead, requestsRead]);
-  renderProviderFilter(lastSummary, requestRows);
+  renderProviderFilter(lastSummary, recentRequests.records);
 }
 let rawLogReading = false;
 async function refreshLogs(poll = false) {
@@ -7466,6 +7491,12 @@ async function refreshLogs(poll = false) {
     box.replaceChildren(...text.split("\n").filter(Boolean).map(colorizeLogLine));
     if ($("#logs-autoscroll").checked || nearBottom) box.scrollTop = box.scrollHeight;
   } catch { /* preserve the last contents */ } finally { rawLogReading = false; }
+}
+for (const list of requestLists) {
+  $(`#${list.id}-toggle`).addEventListener("click", () => {
+    list.open = !list.open;
+    renderRequests(list);
+  });
 }
 void refreshRequests();
 // Only what is in front of the person is polled: not while another view is open or the tab is hidden

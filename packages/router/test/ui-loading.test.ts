@@ -67,8 +67,17 @@ test("a newer read does not discard an older one that is still in flight", () =>
 });
 
 test("every element the loading code names is in the markup", () => {
-  for (const id of ["logs-updating", "logs-usage-error", "models-error", "requests-error", "clients-status", "logs-summary", "models-table", "requests-table"]) {
+  for (const id of ["logs-updating", "logs-usage-error", "models-error", "clients-status", "logs-summary", "models-table"]) {
     assert.ok(indexSource.includes(`id="${id}"`), `index.html has no #${id}`);
     assert.ok(appSource.includes(`#${id}`) || appSource.includes(`"${id}"`), `app.js does not use #${id}`);
   }
+  assert.ok(!indexSource.includes('data-i18n="logs.recentNote"'), "index.html must not render a static logs.recentNote caption");
+  for (const list of ["requests", "failed-requests"]) {
+    assert.ok(appSource.includes(`id: "${list}"`));
+    for (const part of ["table", "empty", "error", "note", "toggle"]) {
+      assert.ok(indexSource.includes(`id="${list}-${part}"`), `index.html has no #${list}-${part}`);
+    }
+    assert.ok(indexSource.includes(`aria-controls="${list}-table" aria-expanded="false"`));
+  }
+  assert.ok(appSource.includes("$(`#${list.id}-note`).hidden = true"), "paintRequests does not hide the caption while loading or failed");
 });
