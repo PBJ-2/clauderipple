@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { RequestRecord } from "./requestlog.ts";
+import { normalizeAaBase } from "./model-scores.ts";
 import { chargeOf, priceOf } from "./prices.ts";
 
 const HOUR_MS = 3_600_000;
@@ -206,20 +207,42 @@ function legacyCost(bucket: HourBucket): Priced {
  * A stored line with any priced request (cost or estimated above zero) holds priced and unpriced
  * requests of one model, which happens when the price arrives mid-hour. Its tokens are summed across
  * both, so they cannot be split, and it stays as stored. Pricing it again would count its priced cost twice.
+ *
+ * Pre-existing estimated GPT-6.2 Astra/Sol hours with cached reads (and no cache writes or unpriced
+ * requests) are also repriced at read time at the base tier while remaining marked as estimated.
  */
 function whollyUnpriced(bucket: HourBucket): boolean {
   return bucket.unpriced > 0 && bucket.cost === 0 && bucket.estimated === 0 && bucket.m !== "image" && accounted(bucket);
 }
 
+const REPRICED_CACHE_MODELS = new Set(["gpt-6-2-astra", "gpt-6-2-sol"]);
+
+/**
+ * A stored hour written before GPT-6.2 Astra/Sol had official cache-read rates
+ * (cached tokens were charged at the full input rate and counted as estimated).
+ * Hours with unpriced requests or cache writes cannot isolate that old estimate.
+ */
+function estimatedCacheRead(bucket: HourBucket): boolean {
+  return bucket.estimated > 0 && bucket.unpriced === 0 && bucket.cached > 0 && bucket.cacheWrite === 0
+    && REPRICED_CACHE_MODELS.has(normalizeAaBase(bucket.m));
+}
+
 /** Whether a summary prices this bucket at read time, so its figures can change without the bucket changing. */
 function priceDependent(bucket: HourBucket): boolean {
-  return bucket.legacy === true || whollyUnpriced(bucket);
+  return bucket.legacy === true || whollyUnpriced(bucket) || estimatedCacheRead(bucket);
 }
 
 function totalsOf(bucket: HourBucket): BucketTotals {
   if (bucket.legacy) return { ...bucket, ...legacyCost(bucket) };
   const priced = whollyUnpriced(bucket) ? priceHour(bucket, bucket.unpriced) : null;
-  return priced ? { ...bucket, ...priced } : bucket;
+  if (priced) return { ...bucket, ...priced };
+  if (!estimatedCacheRead(bucket)) return bucket;
+  const price = priceOf(bucket.p, bucket.m, 0);
+  if (!price?.cacheReadOfficial) return bucket;
+  // Repriced at the base tier using current rates: aggregate hour buckets do not keep
+  // per-request prompt sizes (to separate >272K long-context turns) or historical input/output
+  // rates, so keep the hour marked as estimated rather than claiming it is exact.
+  return { ...bucket, cost: chargeOf(price, bucket).usd };
 }
 
 /** The same counting rules as `RequestLog.summary`, for one record. */
