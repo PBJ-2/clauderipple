@@ -7266,7 +7266,10 @@ function renderRequests(list) {
   const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
   const left = scroll.scrollLeft;
   const tbody = $(`#${list.id}-table tbody`);
-  const records = list.open ? list.records : list.records.slice(0, 5);
+  const collapsedLimit = 5;
+  const expandable = list.records.length > collapsedLimit;
+  const open = expandable && list.open;
+  const records = open ? list.records : list.records.slice(0, collapsedLimit);
   let rowsFor = requestRowsFor.get(list.id);
   if (!rowsFor) {
     rowsFor = reusingRows();
@@ -7287,10 +7290,13 @@ function renderRequests(list) {
   ));
   scroll.hidden = records.length === 0;
   $(`#${list.id}-empty`).hidden = records.length !== 0;
+  const note = $(`#${list.id}-note`);
+  note.hidden = !expandable;
+  note.textContent = expandable ? t("logs.recentNote", { count: records.length }) : "";
   const toggle = $(`#${list.id}-toggle`);
-  toggle.hidden = list.records.length <= 5;
-  toggle.textContent = t(list.open ? "logs.collapseRequests" : "logs.expandRequests");
-  toggle.setAttribute("aria-expanded", String(list.open));
+  toggle.hidden = !expandable;
+  toggle.textContent = t(open ? "logs.collapseRequests" : "logs.expandRequests");
+  toggle.setAttribute("aria-expanded", String(open));
   scroll.scrollLeft = left;
 }
 /** A region whose first read has not landed: a few bars in the shape of its rows (every page uses it). */
@@ -7372,6 +7378,7 @@ function paintRequests() {
       tbody.replaceChildren(...(failed ? [] : skeletonRows(7, 5)));
       scroll.hidden = failed;
       $(`#${list.id}-empty`).hidden = true;
+      $(`#${list.id}-note`).hidden = true;
       $(`#${list.id}-toggle`).hidden = true;
     }
     scroll.classList.toggle("is-updating", state === "dimmed");
