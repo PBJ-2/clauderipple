@@ -1,11 +1,12 @@
-// Google Gemini adapter. Two backends, one translation:
+// Google Gemini adapter. The two HTTP backends share a translation:
 //
 //   auth "api-key"     AI Studio: Anthropic Messages in, Gemini `generateContent` (or its SSE stream)
 //                      out, translated back. Key on `x-goog-api-key`.
 //   auth "antigravity" Cloud Code Assist / Antigravity: a Google subscription OAuth token, the same
 //                      Gemini body wrapped in the CCA envelope, several accounts rotating.
 //
-// The transport lives in transport.ts, the translation in translate.ts, the account store in
+// A third mode, "antigravity-acp", launches the local CLI as an ACP agent (acp.ts).
+// The HTTP transport lives in transport.ts, the translation in translate.ts, the account store in
 // accounts.ts, the sign-in in login.ts, and the CCA wire facts in antigravity.ts.
 //
 // The same reliability rules the other translated adapters follow apply here: the turn is retried
@@ -765,6 +766,10 @@ export class GoogleAdapter {
     const key = conversationKey(json);
     const startInput = this.startInputs.start(key, estimateTokens(json));
 
+    if (this.cfg.auth === "antigravity-acp") {
+      const { handleAcp } = await import("./acp.ts");
+      return handleAcp(res, json, upstreamRequest, model, useEffort);
+    }
     const transport = createTransport(this.cfg.auth, {
       ...(this.cfg.apiKey ? { apiKey: this.cfg.apiKey } : {}),
       ...(this.cfg.url ? { url: this.cfg.url } : {}),

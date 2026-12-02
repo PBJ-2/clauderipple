@@ -2184,7 +2184,7 @@ adapter lives in `packages/router/src/providers/google/` and separates translati
 (`translate.ts`), the wire (`transport.ts`) and the signature store
 (`thoughtSignatures.ts`) so Stage 2 (Antigravity Code Assist) is a new transport only.
 
-Both modes are implemented: `api-key` (AI Studio) below, and `auth: "antigravity"` (Cloud
+The two HTTP modes are implemented: `api-key` (AI Studio) below, and `auth: "antigravity"` (Cloud
 Code Assist) in its own subsection. At the original implementation on 2026-10-01, no live
 key or Antigravity subscription was available in the implementation environment, so those
 initial facts were doc- and source-derived, **not measured**. Later dated observations,
@@ -2639,6 +2639,29 @@ They were not live-tested during the original implementation. Files are under `s
   /api/google-login/cancel`, `POST /api/google-logout`, `GET /api/google-accounts`,
   `PATCH/DELETE /api/google-accounts/:id`, and `POST /api/providers/probe` with
   `{type:"google", auth:"antigravity"}`. CLI: `clauderipple google-login` / `google-logout`.
+
+### 4d-iii. Google `auth: "antigravity-acp"`
+
+The router runs the installed `agy acp` over stdio. The CLI owns its login.
+The dashboard probe initializes an ACP v1 session and reads its model selector.
+At request time the router selects the routed model, then applies a supported
+thinking level from that model's updated session options. [Google ACP guide](https://antigravity.google/docs/ide/extensions/acp)
+
+Each Messages turn starts in a private temporary directory with a custom main
+agent. The agent receives the system instructions in its definition, the message
+history in the prompt, and only `send_message` on its built-in tool allowlist.
+For a turn with client tools, a loopback MCP server advertises their schemas to
+agy's per-session worker. The first valid call ends the turn with an Anthropic
+`tool_use`. Claude Code handles approval and execution and supplies the result on
+the next request. The router closes the process and listener and removes the
+workspace on completion, disconnect or timeout.
+
+This path supports streaming and buffered replies. Several tool calls take
+successive turns. Token usage comes from agy's final prompt response when
+available. Ending a turn at a tool call can precede that report. ACP prompt
+requests expose no per-turn generation controls for temperature, output-token
+budget or stop sequences. Account selection and billing follow the local CLI
+configuration. The worker ladder conservatively classifies this path as pay-as-you-go.
 
 ### 4e. `grok` providers (implemented 2026-10-08)
 

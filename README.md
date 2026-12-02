@@ -170,8 +170,12 @@ terms. Only Anthropic can say how an account is treated, so nothing here is a pr
 
 ### What about Gemini through a Google account?
 
-An AI Studio API key is the way Google supports, and the safe one. The Google account
-sign-in (Antigravity) is different: Google's [Antigravity terms](https://antigravity.google/terms)
+To use the account signed in to **Antigravity CLI (ACP)**, install Antigravity CLI on the
+router host and run `agy acp --login` there. In **Providers → Google Gemini**, choose
+**Antigravity CLI (ACP)**, check the connection, select a model and save. The CLI handles
+authentication. [Google’s ACP setup guide](https://antigravity.google/docs/cli/acp)
+
+The separate **Antigravity sign-in** option sends OAuth credentials directly from the router: Google's [Antigravity terms](https://antigravity.google/terms)
 (section 6) and the [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) name using
 those credentials from another program as a breach. In February 2026 Google suspended
 accounts used this way — the suspension also cut off Gemini CLI and Code Assist — and
@@ -703,6 +707,7 @@ provider you configured is available the same way.
 |---|---|---|---|---|
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
+| Google Gemini | Antigravity CLI (ACP) | Local CLI login with `agy acp --login` | discovered | Streamed replies and client tool calls |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Anthropic-compatible | API key | preset | verified against vendor docs |

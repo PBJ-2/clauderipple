@@ -530,3 +530,56 @@ test("a thread: continue to a google provider is refused 400, not forwarded", as
     await r.stop();
   }
 });
+
+test("Antigravity ACP discovers models, hands a client tool back, and streams the next turn through the proxy", { skip: process.platform === "win32" && "fixture uses a POSIX executable shebang", timeout: 20_000 }, async t => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fake-agy-"));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  const exe = path.join(bin, "agy");
+  fs.copyFileSync(new URL("./fixtures/agy-acp.mjs", import.meta.url), exe);
+  fs.chmodSync(exe, 0o700);
+  const original = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + original;
+  t.after(() => { process.env.PATH = original; });
+  const { probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const probe = await probeAcp();
+  assert.equal(probe.ok, true, probe.error);
+  assert.deepEqual(probe.models, [{ id: "gemini-acp", name: "Test Gemini" }]);
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: probe.models }) });
+  t.after(() => r.stop());
+  const model = "gemini-acp";
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const first = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+  assert.equal(first.status, 200, first.body);
+  const response = JSON.parse(first.body);
+  assert.equal(response.stop_reason, "tool_use");
+  const [call] = response.content;
+  assert.equal(call.name, "Lookup");
+  assert.deepEqual(call.input, { key: "abc" });
+  const next = await r.send({ model, stream: true, messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "from-client" }] }] });
+  assert.match(next.body, /"text":"done"/);
+  assert.match(next.body, /"input_tokens":12/);
+  assert.match(next.body, /event: message_stop/);
+  assert.equal(r.seen.length, 0);
+});
+
+test("ACP tool handoff accepts only the current bridge's declared tools and restores long names", async t => {
+  const { openToolBridge } = await import("../src/providers/google/acp-tools.ts");
+  const name = "lookup_" + "a".repeat(56);
+  const bridge = await openToolBridge([{ name, description: "Lookup", parametersJsonSchema: { type: "object" } }]);
+  t.after(() => bridge.close());
+  const rpc = (method: string, params: unknown = {}) => fetch(bridge.mcp.url, {
+    method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  assert.equal((await fetch(bridge.mcp.url + "wrong")).status, 403);
+  const list = await (await rpc("tools/list")).json() as { result: { tools: { name: string }[] } };
+  const wire = list.result.tools[0]!.name;
+  assert.ok(("mcp_client_" + wire).length <= 64);
+  assert.ok(bridge.allows("Run mcp_client_" + wire));
+  assert.equal(bridge.allows("Run mcp_client_absent"), false);
+  const invalid = await (await rpc("tools/call", { name: "absent" })).json() as { error: { code: number } };
+  assert.equal(invalid.error.code, -32602);
+  const waiting = rpc("tools/call", { name: wire, arguments: { key: "123" } }).catch(() => {});
+  assert.deepEqual(await bridge.call, { name, args: { key: "123" } });
+  bridge.close();
+  await waiting;
+});

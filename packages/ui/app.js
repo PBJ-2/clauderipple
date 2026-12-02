@@ -3260,7 +3260,7 @@ let providerDetailGeneration = 0;
 function providerKind(name, provider) {
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "chatgpt") return t("providers.chatgpt");
-  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
+  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity-acp" ? "Antigravity CLI (ACP)" : provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
@@ -5109,7 +5109,7 @@ function openGoogleProviderForm(options) {
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
   showKey.addEventListener("click", () => { const show = keyInput.type === "password"; keyInput.type = show ? "text" : "password"; showKey.textContent = show ? t("common.hide") : t("common.show"); });
   const keyField = el("div", { class: "form-field key-field" }, [el("span", { text: t("providers.apiKey") }), el("div", { class: "key-control" }, [keyInput, showKey]), el("small", { text: t("providers.googleKeyHelp") })]);
-  const auth = el("select", {}, [selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity"))]);
+  const auth = el("select", {}, [selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity")), selectOption("antigravity-acp", "Antigravity CLI (ACP)")]);
   auth.value = (existing && existing.auth) || "api-key";
   const authField = inputRow(t("providers.credentials"), auth, t("providers.googleAuthHelp"));
   const login = el("button", { class: "btn secondary", type: "button", text: t("providers.addGoogleAccount") });
@@ -5119,11 +5119,22 @@ function openGoogleProviderForm(options) {
     if (formActive) login.disabled = false;
   });
   const loginField = el("div", { class: "form-field" }, [el("span", { text: t("providers.googleLogin") }), login, el("small", { class: "warn-text", text: t("providers.googleWarningShort") })]);
+  const acpHelp = hint(t("providers.googleAcpHelp"));
   function syncAuth() {
+    acpHelp.hidden = auth.value !== "antigravity-acp";
+    authField.querySelector("small").hidden = auth.value === "antigravity-acp";
     keyField.hidden = auth.value !== "api-key";
     loginField.hidden = auth.value !== "antigravity";
   }
-  auth.addEventListener("change", syncAuth);
+  let probeGeneration = 0;
+  auth.addEventListener("change", () => {
+    probeGeneration++;
+    syncAuth();
+    result.replaceChildren();
+    probeButton.disabled = false;
+    foundModels = auth.value === existing?.auth ? modelsOf(existing) : [];
+    renderModels(new Set(foundModels.map(model => model.id)));
+  });
   syncAuth();
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
@@ -5137,11 +5148,17 @@ function openGoogleProviderForm(options) {
   async function runProbe() {
     probeButton.disabled = true;
     result.textContent = t("providers.checking");
+    const generation = ++probeGeneration;
     try {
       // The provider being edited and its pinned host, so the list is its own catalogue's and not another Antigravity provider's.
-      const body = auth.value === "antigravity" ? { type: "google", auth: "antigravity", ...(options.name ? { name: options.name } : {}), ...(existing && existing.url ? { url: existing.url } : {}) } : { type: "google", auth: "api-key", apiKey: keyInput.value.trim() || (existing && existing.apiKey) };
+      const body = { type: "google", auth: auth.value };
+      if (auth.value === "api-key") body.apiKey = keyInput.value.trim() || existing?.apiKey;
+      if (auth.value === "antigravity") {
+        body.name = options.name;
+        body.url = existing?.url;
+      }
       const response = await api("/api/providers/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      if (!formActive) return;
+      if (!formActive || generation !== probeGeneration) return;
       const failed = response.auth === "bad-key" ? t("providers.probeBadKey") : response.auth === "missing" && auth.value === "antigravity" ? t("providers.googleSignInFirst") : t("providers.probeFailed");
       result.replaceChildren(...[
         el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
@@ -5157,8 +5174,8 @@ function openGoogleProviderForm(options) {
         foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
         renderModels(keep, t("providers.modelsFoundMany"));
       }
-    } catch (error) { if (formActive) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
-    finally { if (formActive) probeButton.disabled = false; }
+    } catch (error) { if (formActive && generation === probeGeneration) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
+    finally { if (formActive && generation === probeGeneration) probeButton.disabled = false; }
   }
   probeButton.addEventListener("click", () => void runProbe());
   const advanced = el("details", { class: "details" }, [el("summary", { text: t("common.advanced") })]);
@@ -5173,7 +5190,7 @@ function openGoogleProviderForm(options) {
   const pickerInput = el("input", { type: "checkbox", checked: Boolean(existing && modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id))) });
   const form = el("div", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
-    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")), authField, keyField, loginField, probeButton, result, modelArea,
+    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")), authField, keyField, loginField, acpHelp, probeButton, result, modelArea,
     el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
     pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
     advanced,
@@ -5191,13 +5208,15 @@ function openGoogleProviderForm(options) {
     const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
     // Fields this form has no control for (defaultEffort, a hand-written setting) survive the save.
     const formKeys = new Set(["type", "auth", "apiKey", "identity", "limits", "instructionsAppend", "models"]);
+    if (auth.value === "antigravity-acp") {
+      for (const key of ["url", "headers", "credentials", "sessionHeader", "preset"]) formKeys.add(key);
+    }
     const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => !formKeys.has(key))) : {};
     next.providers[providerName] = {
       ...kept,
       type: "google",
       auth: auth.value,
       ...(apiKey ? { apiKey } : {}),
-      ...(existing && existing.url ? { url: existing.url } : {}),
       identity: identity.checked,
       limits: limitsInput.checked,
       ...(append.value.trim() ? { instructionsAppend: append.value.trim() } : {}),
@@ -5216,7 +5235,7 @@ function openGoogleProviderForm(options) {
   showModal(form, () => { formActive = false; });
   // An existing provider can already reach its catalogue (a stored key or a signed-in account), so
   // the full list is shown straight away.
-  if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
+  if (existing && (existing.apiKey || existing.auth !== "api-key")) void runProbe();
 }
 function openProviderForm(options) {
   const existing = options.provider;

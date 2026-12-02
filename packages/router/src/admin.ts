@@ -83,6 +83,7 @@ import { isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts
 import { isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
+import { findAgy, probeAcp } from "./providers/google/acp-session.ts";
 import { ANTIGRAVITY_WARNING, staticAntigravityModels } from "./providers/google/antigravity.ts";
 import { readGoogleAccounts, removeGoogleAccount, summarize as summarizeGoogleAccount, updateGoogleAccount } from "./providers/google/accounts.ts";
 import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/login.ts";
@@ -1022,7 +1023,8 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota, now, true, a.usageCap))
         : chatgpt.signedIn[name] === true && !exhaustedForMs(chatgpt.quota[name]);
     } else if (p.type === "google") {
-      usable = p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
+      usable = p.auth === "antigravity-acp" ? !!findAgy()
+        : p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
         : !!(p.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
     } else if (p.type === "anthropic") {
       // Stored accounts serve the turn when Claude Code's own login is not seen; the pool refreshes a
@@ -1155,11 +1157,15 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
+      const acp = p.type === "google" && p.auth === "antigravity-acp";
+      const url = acp ? "agy acp" : p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
       let reachable = false;
       try {
-        const u = new URL(url);
-        reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        if (acp) reachable = !!findAgy();
+        else {
+          const u = new URL(url);
+          reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        }
       } catch {
         reachable = false;
       }
@@ -2734,6 +2740,10 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           return;
         }
         if (probe.type === "google") {
+          if (probe.auth === "antigravity-acp") {
+            sendJson(res, 200, await probeAcp());
+            return;
+          }
           if (probe.auth === "antigravity") {
             sendJson(res, 200, await probeGoogleAntigravity(deps, probe));
             return;
