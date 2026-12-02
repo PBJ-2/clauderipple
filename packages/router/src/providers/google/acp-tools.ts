@@ -1,13 +1,37 @@
-// A turn-local MCP server advertises the caller's tools to agy. A call completes the
+// A session-local MCP server advertises the caller's tools to agy. A call completes the
 // Anthropic turn as tool_use. Only the original client has the tool and can execute it.
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import { toolNameForResponses } from "../chatgpt/translate.ts";
+import { documentFile, documentText, toolNameForResponses, type AnthropicBlock } from "../chatgpt/translate.ts";
 import type { FunctionDeclaration } from "./translate.ts";
 
-export async function openToolBridge(declarations: FunctionDeclaration[]) {
+export type ClientToolResult = Extract<AnthropicBlock, { type: "tool_result" }>;
+export type ClientToolCall = {
+  name: string;
+  args: Record<string, unknown>;
+  signal: AbortSignal;
+  reply(result: ClientToolResult): boolean;
+};
+
+function resultContent(result: ClientToolResult) {
+  if (typeof result.content === "string") return [{ type: "text", text: result.content }];
+  return (result.content ?? []).map(block => {
+    if (block.type === "text") return { type: "text", text: block.text };
+    if (block.type === "image") {
+      const image = block.source as { type: string; data?: string; media_type?: string };
+      if (image?.type === "base64") return { type: "image", data: image.data, mimeType: image.media_type };
+    }
+    if (block.type === "document") {
+      const file = documentFile(block);
+      return file ? { type: "resource", resource: { uri: "file:///attachment", mimeType: file.mimeType, blob: file.data } } : { type: "text", text: documentText(block) };
+    }
+    return { type: "text", text: JSON.stringify(block) };
+  });
+}
+
+export async function openToolBridge(declarations: FunctionDeclaration[], onCall: (call: ClientToolCall) => void) {
   const prefix = "mcp_client_";
   const names = new Map<string, string>();
   const tools = declarations.map(tool => {
@@ -15,7 +39,7 @@ export async function openToolBridge(declarations: FunctionDeclaration[]) {
     names.set(name, tool.name);
     return { name, description: tool.description, inputSchema: tool.parametersJsonSchema };
   });
-  const call = Promise.withResolvers<{ name: string; args: Record<string, unknown> }>();
+  let allowed = new Set(names.values());
   const endpoint = "/" + randomUUID();
   const server = http.createServer(async (req, res) => {
     if (req.url !== endpoint || req.headers.origin) { res.writeHead(403).end(); return; }
@@ -40,13 +64,20 @@ export async function openToolBridge(declarations: FunctionDeclaration[]) {
         case "tools/list": result = { tools }; break;
         case "tools/call": {
           const args = params?.arguments ?? {};
-          if (!names.has(params?.name) || typeof args !== "object" || !args || Array.isArray(args)) {
+          const name = names.get(params?.name);
+          if (!name || !allowed.has(name) || typeof args !== "object" || !args || Array.isArray(args)) {
             error = { code: -32602, message: "Invalid client tool call" };
             break;
           }
-          call.resolve({ name: names.get(params.name)!, args });
-          // Hold this request until the turn ends. Giving the agent a made-up tool
-          // result here would let it continue ahead of the real client's approval.
+          const closed = new AbortController();
+          res.once("close", () => closed.abort());
+          onCall({ name, args, signal: closed.signal, reply(value) {
+            if (res.destroyed || res.writableEnded) return false;
+            res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+              jsonrpc: "2.0", id, result: { content: resultContent(value), isError: value.is_error === true },
+            }));
+            return true;
+          } });
           return;
         }
         default: error = { code: -32601, message: "Method not found" };
@@ -60,10 +91,10 @@ export async function openToolBridge(declarations: FunctionDeclaration[]) {
   await once(server, "listening");
   return {
     mcp: { type: "http" as const, name: "client", url: `http://127.0.0.1:${(server.address() as AddressInfo).port}${endpoint}`, headers: [] },
-    call: call.promise,
+    allow(available: string[]) { allowed = new Set(available); },
     allows(title: string | null | undefined) {
       const titlePrefix = "Run " + prefix;
-      return Boolean(title?.startsWith(titlePrefix) && names.has(title.slice(titlePrefix.length)));
+      return Boolean(title?.startsWith(titlePrefix) && allowed.has(names.get(title.slice(titlePrefix.length)) ?? ""));
     },
     close() { server.close(); server.closeAllConnections(); },
   };

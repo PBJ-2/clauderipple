@@ -2647,19 +2647,41 @@ The dashboard probe initializes an ACP v1 session and reads its model selector.
 At request time the router selects the routed model, then applies a supported
 thinking level from that model's updated session options. [Google ACP guide](https://antigravity.google/docs/ide/extensions/acp)
 
-Each Messages turn starts in a private temporary directory with a custom main
-agent. The agent receives the system instructions in its definition, the message
-history in the prompt, and only `send_message` on its built-in tool allowlist.
-For a turn with client tools, a loopback MCP server advertises their schemas to
-agy's per-session worker. The first valid call ends the turn with an Anthropic
-`tool_use`. Claude Code handles approval and execution and supplies the result on
-the next request. The router closes the process and listener and removes the
-workspace on completion, disconnect or timeout.
+Each conversation uses a private workspace and a custom agent with only
+`send_message` on its built-in tool allowlist. A new ACP session receives the
+system instructions and full visible history. For a continuation the router
+matches the client conversation/worker identity, provider, model, thinking level,
+system instructions and a digest of the history including its last assistant reply.
+It sends only the added user messages on the same ACP session. A changed prefix
+or ambiguous match starts a separate session. Anonymous clients can continue a
+tool exchange via its router-issued call ID. An anonymous text-only request has
+no reliable conversation identity and uses its submitted history.
 
-This path supports streaming and buffered replies. Several tool calls take
-successive turns. Token usage comes from agy's final prompt response when
-available. A client tool call or a local output limit can end the turn before
-agy reports usage. The router matches stop sequences across text chunks and returns
+Client tools are served by a session-local loopback MCP server. When agy requests
+a tool, the router returns Anthropic `tool_use` and holds the MCP request open.
+The matching `tool_result` answers that request, including error status and
+attachments, and the original ACP prompt continues. Concurrent tool calls are
+delivered to Claude Code one at a time. Additional user text accompanying a
+result is sent as user input after the agent finishes the outstanding prompt.
+When the client changes tool definitions, an outstanding call can still receive
+its result. The next ordinary prompt restores the same session with the new
+definitions.
+
+Completed boundaries are checkpointed in a private directory under
+`<router home>/acp-sessions`. The checkpoint stores a session ID and transcript
+digest. The workspace contains the custom agent instructions. A checkpoint is
+claimed before advancing the session. Up to eight completed workers stay warm
+for ten minutes. Their checkpoints remain available for later native recovery,
+including after a router restart. Up to 32 tool exchanges can wait for the
+client while their original MCP connections remain open. If the session cannot be restored, the router starts a
+fresh session with the client's history. A lost pending MCP socket requires this
+replay because only its original worker can receive the result. Disconnects or
+local output truncation discard an unfinished request. A stream that already
+delivered content reports interruption to the client.
+
+This path supports streamed and buffered replies. Token usage comes from agy's
+final prompt response. A tool handoff or local output limit can precede this
+report. The router matches stop sequences across text chunks and returns
 the matched delimiter in `stop_sequence`. ACP v1 exposes no per-turn tokenizer
 or output budget. The router therefore bounds visible text using its local
 four-UTF-16-unit token estimate and reports `max_tokens` on truncation.

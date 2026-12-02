@@ -566,6 +566,7 @@ export class Proxy {
     // A rebuilt adapter keeps what the one it replaces learned from the catalogue: the provider form
     // has just shown those models, and saving the form is what rebuilds the adapter.
     const adapter = new GoogleAdapter(name, cfg, this.deps.home, this.deps.log, this.pool, undefined, cur?.adapter.learnedLists());
+    void cur?.adapter.close().catch(() => this.deps.log.warn("Could not close the replaced Google adapter"));
     this.googleAdapters.set(name, { key, adapter });
     return adapter;
   }
@@ -737,10 +738,11 @@ export class Proxy {
     });
   }
 
-  close(): void {
+  async close(): Promise<void> {
     this.server.close();
     this.httpServer.close();
     for (const s of this.inFlightSockets) s.destroy();
+    await Promise.all([...this.googleAdapters.values()].map(({ adapter }) => adapter.close()));
   }
 
   /**
@@ -770,7 +772,7 @@ export class Proxy {
     // Bounded: this runs after the call budget, and a stalled disk must not carry the restart past the
     // time `clauderipple restart` waits; the exit hook then writes whatever is still queued.
     if (!await flushWithin(flushMs, this.deps.requests, this.deps.log)) this.deps.log.warn(`drain: the log and request history were not on disk after ${flushMs}ms; the exit writes what is queued`);
-    this.close();
+    await this.close();
   }
 
   // ---- CONNECT handling -------------------------------------------------------------
@@ -1685,7 +1687,7 @@ export class Proxy {
               return candidate.headers;
             } : undefined;
             try {
-              const o = await this.google(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, using ? { headers: provider.credentials?.length ? using.headers : {}, ...(next ? { next } : {}) } : undefined, { kind: route.kind, ...(route.accountPin ? { accountPin: route.accountPin } : {}) });
+              const o = await this.google(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, using ? { headers: provider.credentials?.length ? using.headers : {}, ...(next ? { next } : {}) } : undefined, { kind: route.kind, ...(record.conversation ? { conversation: record.conversation } : {}), ...(route.accountPin ? { accountPin: route.accountPin } : {}) });
               if (o.kind === "prompt-incompatible" || o.kind === "model-capacity") {
                 const why = o.kind === "prompt-incompatible" ? "prompt" : "capacity";
                 const alreadyRetried = unwrittenSeen;

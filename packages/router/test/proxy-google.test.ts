@@ -32,7 +32,7 @@ function freePort(): Promise<number> {
   });
 }
 
-type Rig = { health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
+type Rig = { restart: () => Promise<void>; health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
 
 /** What the fake upstream answers: fixed, or decided per request (1-based) — a credential differs per key. */
 type Reply = { status: number; body: string; headers?: Record<string, string> };
@@ -113,7 +113,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     cfg.routes["claude-opus-4-8"] = { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "backup", model: "gemini-backup" }] };
   }
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
-  const proxy = new Proxy({
+  const makeProxy = () => new Proxy({
     config: () => cfg,
     log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
     certs: new CertStore(home),
@@ -122,6 +122,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     requests,
     agentDir: path.join(home, "agents"),
   });
+  let proxy = makeProxy();
   await proxy.listen();
   if (promptRefusal) {
     const originalFetch = globalThis.fetch;
@@ -184,13 +185,14 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
 
   return {
     home,
+    restart: async () => { await proxy.close(); proxy = makeProxy(); await proxy.listen(); },
     health: () => proxy.credentialHealth(),
     logs: () => readLogged(path.join(home, "router.log")),
     send,
     records: () => requests.list(20),
     seen,
     stop: async () => {
-      proxy.close();
+      await proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       fs.rmSync(home, { recursive: true, force: true });
     },
@@ -590,11 +592,104 @@ test("Antigravity ACP discovers models, hands a client tool back, and streams th
   const [call] = response.content;
   assert.equal(call.name, "Lookup");
   assert.deepEqual(call.input, { key: "abc" });
-  const next = await r.send({ model, stream: true, messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "from-client" }] }] });
-  assert.match(next.body, /"text":"done"/);
+  // An edited result id forks off the visible transcript and cannot consume
+  // the MCP socket waiting for the authentic id.
+  const fork = await r.send({ model, messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "another-id", content: "from-client" }] }] });
+  assert.equal(JSON.parse(fork.body).content[0].text, "done");
+  const next = await r.send({ model, stream: true, tools: [{ name: "AnotherTool", input_schema: { type: "object" } }], messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "from-client" }] }] });
+  assert.match(next.body, /"text":"done in original prompt"/);
   assert.match(next.body, /"input_tokens":12/);
   assert.match(next.body, /event: message_stop/);
   assert.equal(r.seen.length, 0);
+});
+
+test("ACP rebuilds the visible tool exchange if the router loses the pending MCP connection", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const first = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+  const answer = JSON.parse(first.body);
+  assert.equal(answer.stop_reason, "tool_use");
+  await r.restart();
+  const result = { type: "tool_result", tool_use_id: answer.content[0].id, content: "from-client" };
+  const replay = await r.send({ model, messages: [...messages, { role: "assistant", content: answer.content }, { role: "user", content: [result] }] });
+  assert.equal(replay.status, 200, replay.body);
+  assert.equal(JSON.parse(replay.body).content[0].text, "done");
+});
+
+test("ACP returns parallel MCP results to their own requests and delivers accompanying user text separately", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages: { role: string; content: unknown }[] = [{ role: "user", content: "parallel lookup" }];
+  const send = async () => {
+    const response = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+    assert.equal(response.status, 200, response.body);
+    return JSON.parse(response.body);
+  };
+  const keys = [];
+  for (let i = 0; i < 2; i++) {
+    const answer = await send();
+    assert.equal(answer.stop_reason, "tool_use");
+    const [call] = answer.content;
+    keys.push(call.input.key);
+    const result = { type: "tool_result", tool_use_id: call.id, content: call.input.key, is_error: call.input.key === "left" };
+    messages.push({ role: "assistant", content: answer.content }, { role: "user", content: i === 0 ? [result] : [result, { type: "text", text: "history extra" }] });
+  }
+  assert.deepEqual(keys.sort(), ["left", "right"]);
+  const answer = await send();
+  assert.equal(answer.stop_reason, "end_turn");
+  assert.match(answer.content[0].text, /both tools completed.*"prompts":1/);
+});
+
+test("ACP sends only new messages on continuation, forks edited history, and recovers a disconnected session", { timeout: 30_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  type Message = { role: string; content: string };
+  const user = (content: string): Message => ({ role: "user", content: "history " + content });
+  const send = async (messages: Message[], owner = "thread-1", toolNames: string[] = []) => {
+    const tools = toolNames.map(name => ({ name, input_schema: { type: "object" } }));
+    const { body, status } = await r.send({ model, metadata: { user_id: owner }, messages, tools });
+    assert.equal(status, 200, body);
+    const content = JSON.parse(body).content[0].text;
+    return { ...JSON.parse(content), messages: [...messages, { role: "assistant", content }] };
+  };
+  const first = await send([user("one")]);
+  const next = await send([...first.messages, user("two")]);
+  assert.equal(next.sessionId, first.sessionId);
+  assert.equal(next.prompts, 1, "only the suffix reaches the live agent");
+  const sibling = await send([...first.messages, user("branch")]);
+  assert.notEqual(sibling.sessionId, next.sessionId);
+  assert.equal(sibling.prompts, 2, "the fork receives its own full history");
+  const other = await send([...next.messages, user("two")], "thread-2");
+  assert.notEqual(other.sessionId, next.sessionId);
+  const edited = await send([...next.messages.slice(0, -1), { role: "assistant", content: "edited" }, user("edit")]);
+  assert.notEqual(edited.sessionId, next.sessionId);
+
+  const offline = await send([...next.messages, user("disconnect")]);
+  assert.equal(offline.sessionId, next.sessionId);
+  const restored = await send([...offline.messages, user("resume")]);
+  assert.equal(restored.opened, "resumed");
+  assert.equal(restored.sessionId, next.sessionId);
+  assert.equal(restored.prompts, 1);
+  await r.restart();
+  const restarted = await send([...restored.messages, user("router-restart")]);
+  assert.equal(restarted.opened, "loaded");
+  assert.equal(restarted.sessionId, next.sessionId);
+  assert.equal(restarted.prompts, 1);
+  const changedTools = await send([...restarted.messages, user("new tools")], "thread-1", ["AnotherTool"]);
+  assert.equal(changedTools.sessionId, restarted.sessionId);
+  assert.equal(changedTools.opened, "loaded");
+  assert.equal(changedTools.prompts, 1);
+  const missing = await send([...changedTools.messages, user("lose")]);
+  const rebuilt = await send([...missing.messages, user("rebuild")]);
+  assert.notEqual(rebuilt.sessionId, missing.sessionId);
+  assert.equal(rebuilt.prompts, missing.messages.filter((m: Message) => m.role === "user").length + 1);
 });
 
 test("ACP enforces text limits, preserves terminal reasons, and sends exhausted workers to their fallback", { timeout: 30_000 }, async t => {
@@ -649,7 +744,8 @@ test("ACP enforces text limits, preserves terminal reasons, and sends exhausted 
 test("ACP tool handoff accepts only the current bridge's declared tools and restores long names", async t => {
   const { openToolBridge } = await import("../src/providers/google/acp-tools.ts");
   const name = "lookup_" + "a".repeat(56);
-  const bridge = await openToolBridge([{ name, description: "Lookup", parametersJsonSchema: { type: "object" } }]);
+  const pending = Promise.withResolvers<import("../src/providers/google/acp-tools.ts").ClientToolCall>();
+  const bridge = await openToolBridge([{ name, description: "Lookup", parametersJsonSchema: { type: "object" } }], pending.resolve);
   t.after(() => bridge.close());
   const rpc = (method: string, params: unknown = {}) => fetch(bridge.mcp.url, {
     method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -662,8 +758,10 @@ test("ACP tool handoff accepts only the current bridge's declared tools and rest
   assert.equal(bridge.allows("Run mcp_client_absent"), false);
   const invalid = await (await rpc("tools/call", { name: "absent" })).json() as { error: { code: number } };
   assert.equal(invalid.error.code, -32602);
-  const waiting = rpc("tools/call", { name: wire, arguments: { key: "123" } }).catch(() => {});
-  assert.deepEqual(await bridge.call, { name, args: { key: "123" } });
-  bridge.close();
-  await waiting;
+  const waiting = rpc("tools/call", { name: wire, arguments: { key: "123" } });
+  const call = await pending.promise;
+  assert.equal(call.name, name);
+  assert.deepEqual(call.args, { key: "123" });
+  assert.ok(call.reply({ type: "tool_result", tool_use_id: "t", is_error: true, content: "lookup failed" }));
+  assert.deepEqual(((await (await waiting).json()) as { result: unknown }).result, { isError: true, content: [{ type: "text", text: "lookup failed" }] });
 });

@@ -32,6 +32,7 @@ import { StartInputs } from "../start-input.ts";
 import { estimateTokens, formatSse, GoogleStreamMapper, toGeminiRequest, type GeminiRequest } from "./translate.ts";
 import { antigravityBaseUrl, createTransport, credentialParts, googleBaseUrl, resolveApiKey, type GoogleTransport } from "./transport.ts";
 import { ThoughtSignatureStore, type ThoughtSignatureSink } from "./thoughtSignatures.ts";
+import { AcpConversations } from "./acp-conversations.ts";
 import { conversationKey, serverToolNames, toolNameRestoreMap, type AnthropicRequest } from "../chatgpt/translate.ts";
 import { GoogleAccountPool, type GoogleAccountSummary, type GoogleCredential, type FetchLike } from "./accounts.ts";
 import { fetchAvailableModels, LearnedCatalogue, mergeHostCatalogues, resolveAntigravityWireModel, staticAntigravityModels, GOOGLE_OAUTH, type HostMap, type MergedCatalogue, type ParsedHostCatalogue } from "./antigravity.ts";
@@ -338,6 +339,8 @@ type SendResult =
   | { kind: "aborted" };
 
 export class GoogleAdapter {
+  private readonly acpSessions: AcpConversations;
+  close() { return this.acpSessions.close(); }
   readonly name: string;
   private readonly cfg: GoogleProvider;
   private readonly log: Logger;
@@ -385,6 +388,7 @@ export class GoogleAdapter {
    */
   constructor(name: string, cfg: GoogleProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike, inherit?: unknown) {
     this.name = name;
+    this.acpSessions = new AcpConversations(home, name, message => log.warn(message));
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
@@ -721,7 +725,7 @@ export class GoogleAdapter {
   }
 
   /** Handle a fully-read Messages request. Model/effort have already been resolved by routing. */
-  async handle(req: http.IncomingMessage, res: http.ServerResponse, path: string, json: AnthropicRequest, model: string, effort: string | undefined, credential?: GoogleCredentialHandoff, options?: { kind?: RequestKind; accountPin?: string }): Promise<GoogleOutcome> {
+  async handle(req: http.IncomingMessage, res: http.ServerResponse, path: string, json: AnthropicRequest, model: string, effort: string | undefined, credential?: GoogleCredentialHandoff, options?: { kind?: RequestKind; accountPin?: string; conversation?: string }): Promise<GoogleOutcome> {
     if (path.startsWith("/v1/messages/count_tokens")) {
       const body = JSON.stringify({ input_tokens: estimateTokens(json) });
       res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
@@ -768,7 +772,7 @@ export class GoogleAdapter {
 
     if (this.cfg.auth === "antigravity-acp") {
       const { handleAcp } = await import("./acp.ts");
-      return handleAcp(res, json, upstreamRequest, model, useEffort);
+      return handleAcp(this.acpSessions, options?.conversation, res, json, upstreamRequest, model, useEffort);
     }
     const transport = createTransport(this.cfg.auth, {
       ...(this.cfg.apiKey ? { apiKey: this.cfg.apiKey } : {}),
