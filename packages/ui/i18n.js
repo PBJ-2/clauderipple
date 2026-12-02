@@ -2,6 +2,7 @@
 
 const I18N = {
   ko: {
+    "quota.creditsBalance": "남은 크레딧 {balance}", "quota.creditsUnlimited": "크레딧 무제한",
     "quota.remainingLine": "{window} {percent}% 남음", "quota.showUsed": "사용량으로 보기", "quota.showRemaining": "남은 한도로 보기",
     "limits.active": "사용 중", "limits.stale": "오래된 정보",
     "limits.fiveHour": "5시간", "limits.weekly": "주간", "limits.resetUnknown": "초기화 시간을 알 수 없습니다",
@@ -286,6 +287,7 @@ const I18N = {
     "mod.modeRemoveConfirm": "‘{name}’ 모드를 삭제하시겠습니까?",
   },
   en: {
+    "quota.creditsBalance": "{balance} credits remaining", "quota.creditsUnlimited": "Unlimited credits",
     "quota.remainingLine": "{window} {percent}% remaining", "quota.showUsed": "Show usage", "quota.showRemaining": "Show remaining limits",
     "limits.active": "Active", "limits.stale": "Stale",
     "limits.fiveHour": "5-hour", "limits.weekly": "Weekly", "limits.resetUnknown": "Reset time unknown",
@@ -570,6 +572,7 @@ const I18N = {
     "mod.modeRemoveConfirm": "Delete the mode “{name}”?",
   },
   zh: {
+    "quota.creditsBalance": "剩余积分 {balance}", "quota.creditsUnlimited": "积分不限",
     "quota.remainingLine": "{window} 剩余 {percent}%", "quota.showUsed": "显示用量", "quota.showRemaining": "显示剩余额度",
     "limits.active": "使用中", "limits.stale": "数据已过期",
     "limits.fiveHour": "5 小时", "limits.weekly": "每周", "limits.resetUnknown": "重置时间未知",
@@ -1157,6 +1160,7 @@ const I18N = {
     "mod.modeRemoveConfirm": "要删除模式“{name}”吗？",
   },
   ja: {
+    "quota.creditsBalance": "残りクレジット {balance}", "quota.creditsUnlimited": "クレジット無制限",
     "quota.remainingLine": "{window} 残り {percent}%", "quota.showUsed": "使用量を表示", "quota.showRemaining": "残りの上限を表示",
     "limits.active": "使用中", "limits.stale": "古い情報",
     "limits.fiveHour": "5時間", "limits.weekly": "週間", "limits.resetUnknown": "リセット時刻は不明です",
@@ -1744,6 +1748,7 @@ const I18N = {
     "mod.modeRemoveConfirm": "モード「{name}」を削除しますか？",
   },
   es: {
+    "quota.creditsBalance": "{balance} créditos restantes", "quota.creditsUnlimited": "Créditos ilimitados",
     "quota.remainingLine": "{window} {percent}% restante", "quota.showUsed": "Mostrar uso", "quota.showRemaining": "Mostrar límites restantes",
     "limits.active": "En uso", "limits.stale": "Datos desactualizados",
     "limits.fiveHour": "5 horas", "limits.weekly": "semanal", "limits.resetUnknown": "Hora de reinicio desconocida",
@@ -2331,6 +2336,7 @@ const I18N = {
     "mod.modeRemoveConfirm": "¿Quieres eliminar el modo «{name}»?",
   },
   pt: {
+    "quota.creditsBalance": "{balance} créditos restantes", "quota.creditsUnlimited": "Créditos ilimitados",
     "quota.remainingLine": "{window} {percent}% restante", "quota.showUsed": "Mostrar uso", "quota.showRemaining": "Mostrar limites restantes",
     "limits.active": "Em uso", "limits.stale": "Dados desatualizados",
     "limits.fiveHour": "5 horas", "limits.weekly": "semanal", "limits.resetUnknown": "Horário de redefinição desconhecido",

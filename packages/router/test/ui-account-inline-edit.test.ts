@@ -305,7 +305,7 @@ function listRig(initial: { id: string; label: string; usageCap?: number }[]) {
     let providerDetailGeneration = 0;
     let selectedProviderName = "chatgpt", providerDetailTab = "accounts";
     const confirm = () => true, $ = (selector) => selector === "#chatgpt-account-rows" ? state.target : null, hint = (text) => el("p", { class: "hint", text }, []);
-    const accountPoolActions = () => [], startChatgptLogin = async () => {}, chatgptQuotaText = () => "", quotaMeters = () => null, quotaWindowName = () => "weekly";
+    const accountPoolActions = () => [], startChatgptLogin = async () => {}, chatgptQuotaText = () => "", quotaCreditsText = () => "", quotaMeters = () => null, quotaWindowName = () => "weekly";
     const accountPoolBadges = (account) => [el("span", { class: "badge", text: account.state + ":" + (account.cooldownSeconds || 0) }, [])];
     ${block("const accountRowsDrawn = new WeakMap();", "async function refreshClaudeAccountPanel(")}
     ${block("async function refreshChatgptAccountPanel(", "function chatgptAccountsPanel(")}
