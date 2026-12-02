@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Logger } from "../src/log.ts";
-import { commandCodeEffort, handleCommandCodeApi, toGenerateParams } from "../src/providers/command-code/api.ts";
+import { cliVersion, commandCodeEffort, handleCommandCodeApi, toGenerateParams } from "../src/providers/command-code/api.ts";
+import { redactorFor } from "../src/providers/command-code/shared.ts";
 import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { catalogFile } from "../src/providers/command-code/catalog.ts";
 
@@ -164,7 +165,7 @@ test("Command Code API: a stream without a finish event is an error, not a final
   assert.match(frames, /event: error/);
   assert.match(frames, /overloaded_error/);
   assert.doesNotMatch(frames, /message_stop/);
-  assert.equal(outcomes[0]!.status, 502);
+  assert.equal(outcomes[0]!.status, 529);
 });
 
 test("Command Code API: a mid-stream error event ends the turn with that error", async (t) => {
@@ -259,4 +260,161 @@ test("Command Code API: the model goes out with the catalog's own spelling", asy
   assert.equal(seen[0]!.body.params.model, "Z-AI/GLM-5.3-Flash");
   // Claude Code still sees the id it asked for.
   assert.equal((await response.json() as { model: string }).model, model);
+});
+
+test("Command Code API: normalized finishReason wins over rawFinishReason and non-completion finishes fail", async (t) => {
+  const { send } = await fixture(t, [
+    () => ({ lines: [{ type: "text-delta", text: "cap" }, finish("length", "STOP")] }),
+    () => ({ lines: [{ type: "text-delta", text: "err" }, finish("error", "STOP")] }),
+    () => ({ lines: [{ type: "text-delta", text: "oth" }, finish("other", "STOP")] }),
+  ]);
+  const maxed = await send({});
+  assert.equal(maxed.status, 200);
+  assert.equal((await maxed.json() as { stop_reason: string }).stop_reason, "max_tokens");
+
+  const errTurn = await send({ stream: true });
+  const errSse = await errTurn.text();
+  assert.match(errSse, /event: error/);
+  assert.match(errSse, /overloaded_error/);
+  assert.doesNotMatch(errSse, /message_stop/);
+
+  const otherTurn = await send({ stream: true });
+  const otherSse = await otherTurn.text();
+  assert.match(otherSse, /event: error/);
+  assert.doesNotMatch(otherSse, /message_stop/);
+});
+
+test("Command Code API: post-finish socket truncation keeps completed turn without emitting error", async (t) => {
+  const saved = process.env.COMMAND_CODE_API_KEY;
+  delete process.env.COMMAND_CODE_API_KEY;
+  t.after(() => { if (saved !== undefined) process.env.COMMAND_CODE_API_KEY = saved; });
+  const home = await mkdtemp(join(tmpdir(), "clauderipple-command-code-reset-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await writeFile(join(home, "auth.json"), JSON.stringify({ apiKey: KEY }));
+
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/x-ndjson", "transfer-encoding": "chunked" });
+    res.write(`${JSON.stringify({ type: "text-delta", text: "done answer" })}\n`);
+    res.write(`${JSON.stringify(finish("stop", "stop"))}\n`);
+    // Prematurely tear down the underlying socket without closing chunked terminator cleanly.
+    setTimeout(() => { res.socket?.destroy(); }, 20);
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+  const up = upstream.address();
+  assert(up && typeof up !== "string");
+
+  const outcomes: Awaited<ReturnType<typeof handleCommandCodeApi>>[] = [];
+  const front = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c: string) => { body += c; });
+    req.on("end", () => {
+      void handleCommandCodeApi(res, req.url!, JSON.parse(body) as AnthropicRequest, model, "command-code", { type: "command-code", url: `http://127.0.0.1:${up.port}` }, new Logger(null, 1e6, 1, false), "turn", { home })
+        .then((o) => outcomes.push(o));
+    });
+  });
+  await new Promise<void>((r) => front.listen(0, "127.0.0.1", r));
+  t.after(() => { front.close(); front.closeAllConnections(); });
+  const addr = front.address();
+  assert(addr && typeof addr !== "string");
+
+  const response = await fetch(`http://127.0.0.1:${addr.port}/v1/messages`, {
+    method: "POST",
+    body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  const sse = await response.text();
+  assert.match(sse, /done answer/);
+  assert.match(sse, /event: message_stop/);
+  assert.doesNotMatch(sse, /event: error/);
+  assert.equal(outcomes[0]!.status, 200);
+});
+
+test("Command Code API: forwards stop_sequences and enforces split stop sequences", async (t) => {
+  const seenParams: { stop?: string[] }[] = [];
+  const { send, outcomes } = await fixture(t, [
+    (s) => {
+      seenParams.push(s.body.params as { stop?: string[] });
+      return { lines: [
+        { type: "text-delta", text: "<block>safe</blo" },
+        { type: "text-delta", text: "ck>trailing text" },
+        finish("stop", "stop"),
+      ] };
+    },
+    (s) => {
+      seenParams.push(s.body.params as { stop?: string[] });
+      return { status: 400, raw: JSON.stringify({ error: { message: "unknown field stop" } }) };
+    },
+    (s) => {
+      seenParams.push(s.body.params as { stop?: string[] });
+      return { lines: [{ type: "text-delta", text: "yes</block>nope" }, finish("stop", "stop")] };
+    },
+  ]);
+
+  const first = await send({ stream: true, stop_sequences: ["</block>"] });
+  const sse = await first.text();
+  assert.deepEqual(seenParams[0]!.stop, ["</block>"]);
+  assert.match(sse, /"stop_reason":"stop_sequence"/);
+  assert.match(sse, /"stop_sequence":"<\/block>"/);
+  const streamedText = sse.split("\n\n").flatMap((frame) => {
+    const line = frame.split("\n").find((l) => l.startsWith("data:"));
+    if (!line) return [];
+    const parsed = JSON.parse(line.slice(5).trim()) as { type?: string; delta?: { type?: string; text?: string } };
+    return parsed.type === "content_block_delta" && parsed.delta?.type === "text_delta" ? [parsed.delta.text ?? ""] : [];
+  }).join("");
+  assert.equal(streamedText, "<block>safe");
+  assert.doesNotMatch(streamedText, /trailing text/);
+  assert.equal(outcomes[0]!.status, 200);
+
+  // If upstream rejects params.stop with 400, retries once without stop and still truncates cleanly.
+  const second = await send({ stop_sequences: ["</block>"] });
+  assert.equal(second.status, 200);
+  assert.deepEqual(seenParams[1]!.stop, ["</block>"]);
+  assert.equal(seenParams[2]!.stop, undefined);
+  const body = await second.json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string };
+  assert.equal(body.content[0]!.text, "yes");
+  assert.equal(body.stop_reason, "stop_sequence");
+  assert.equal(body.stop_sequence, "</block>");
+});
+
+test("Command Code API: cacheWriteTokens flows into cache_creation_input_tokens and usage", async (t) => {
+  const { send, outcomes } = await fixture(t, [
+    () => ({ lines: [
+      { type: "text-delta", text: "ok" },
+      { type: "cache-write-tokens", cacheWriteTokens: 40 },
+      { type: "finish", finishReason: "stop", rawFinishReason: "stop", totalUsage: { inputTokens: 100, outputTokens: 5, inputTokenDetails: { cacheReadTokens: 30, cacheWriteTokens: 40 } } },
+    ] }),
+  ]);
+  const res = await send({});
+  assert.equal(res.status, 200);
+  const msg = await res.json() as { usage: { input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number; output_tokens: number } };
+  assert.deepEqual(msg.usage, { input_tokens: 30, output_tokens: 5, cache_read_input_tokens: 30, cache_creation_input_tokens: 40 });
+  assert.equal(outcomes[0]!.usage?.cacheWrite, 40);
+});
+
+test("Command Code API: malformed key fails before fetch and redacts multiline secrets", async (t) => {
+  const { send, seen, outcomes } = await fixture(t, []);
+  const badKey = "user_secret_top\nbottom_token";
+  process.env.COMMAND_CODE_API_KEY = badKey;
+  const response = await send({});
+  assert.equal(response.status, 401);
+  const body = await response.text();
+  assert.match(body, /HTTP header/);
+  assert.doesNotMatch(body, /user_secret_top/);
+  assert.doesNotMatch(body, /bottom_token/);
+  assert.equal(seen.length, 0);
+  assert.equal(outcomes[0]!.upstreamCalled, false);
+
+  const redact = redactorFor([badKey]);
+  assert.doesNotMatch(redact(`Invalid header "Bearer user_secret_top\nbottom_token"`), /user_secret_top/);
+  assert.doesNotMatch(redact(`Collapsed "Bearer user_secret_top bottom_token"`), /bottom_token/);
+});
+
+test("Command Code API: cliVersion resolves package.json from Windows .cmd npm layout", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "clauderipple-win-ver-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "node_modules", "command-code"), { recursive: true });
+  await writeFile(join(root, "commandcode.cmd"), "@echo off\r\n");
+  await writeFile(join(root, "node_modules", "command-code", "package.json"), JSON.stringify({ name: "command-code", version: "2.3.4" }));
+  assert.equal(await cliVersion(join(root, "commandcode.cmd")), "2.3.4");
 });

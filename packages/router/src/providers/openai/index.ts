@@ -370,7 +370,7 @@ export class OpenAiCompatibleAdapter {
 
     if (controller.signal.aborted) {
       const usage = mapper.usage;
-      return { status: 0, bytes, note: "client closed", usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, output: usage.output_tokens } };
+      return { status: 0, bytes, note: "client closed", usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, ...(usage.cache_creation_input_tokens > 0 ? { cacheWrite: usage.cache_creation_input_tokens } : {}), output: usage.output_tokens } };
     }
 
     const failure = mapper.failure;
@@ -394,7 +394,7 @@ export class OpenAiCompatibleAdapter {
       note: failure
         ? `${wantStream ? "mid-stream " : ""}${failure.type}: ${failure.message} (in=${usage.input_tokens} cached=${usage.cache_read_input_tokens} out=${usage.output_tokens} replayed=${carried.replayed} reasoning=${mapper.reasoningCount})`
         : `in=${usage.input_tokens} cached=${usage.cache_read_input_tokens} out=${usage.output_tokens} stop=${mapper.stopReason} replayed=${carried.replayed} reasoning=${mapper.reasoningCount}`,
-      usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, output: usage.output_tokens },
+      usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, ...(usage.cache_creation_input_tokens > 0 ? { cacheWrite: usage.cache_creation_input_tokens } : {}), output: usage.output_tokens },
       stopReason: mapper.stopReason,
       ...(wantStream || !failure ? { messageId: mapper.messageId } : {}),
       ...(mapper.servedTier !== undefined ? { servedTier: mapper.servedTier } : {}),

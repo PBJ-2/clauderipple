@@ -10,65 +10,64 @@ import path from "node:path";
 import type http from "node:http";
 import type { CommandCodeProvider } from "../../config.ts";
 import { clampEffort } from "../../compat.ts";
-import { providerExhaustion } from "../../health.ts";
+import { exhaustionHeaders, modelDeprecation, providerExhaustion } from "../../health.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { Logger } from "../../log.ts";
 import { retryAfterMs } from "../../pool.ts";
 import { envelopeFor } from "../../reasoning.ts";
-import { redactErrorText } from "../../redact.ts";
 import { effortOf, type RequestKind } from "../../routing.ts";
 import { conversationKey, declaredTools, documentText, estimateTokens, isServerTool, normalizeSchema, serverToolNames, toolNameForResponses, type AnthropicBlock, type AnthropicRequest } from "../chatgpt/translate.ts";
 import { mapHttpError, type OpenAiOutcome } from "../openai/index.ts";
 import { formatSse, OpenAiStreamMapper, toChatMessages } from "../openai/translate.ts";
 import { fetchWithRetry } from "../retry.ts";
 import { COMMAND_CODE_API, wireModelId } from "./catalog.ts";
+import {
+  chatFinish,
+  COMMAND_CODE_AUTH_HINT,
+  failureStatus,
+  normalizeStopSequences,
+  readCommandCodeKey,
+  redactorFor,
+  StopSequenceFilter,
+  validateCommandCodeKey,
+  zeroDataRetention,
+} from "./shared.ts";
 
 export { COMMAND_CODE_API } from "./catalog.ts";
+export { readCommandCodeKey } from "./shared.ts";
 const GENERATE = "/alpha/generate";
 /** Sent when the installed CLI's version cannot be read. The server checks the header is present. */
 const FALLBACK_CLI_VERSION = "1.93.5";
 const DEFAULT_MAX_TOKENS = 64_000;
 const PING_MS = 10_000;
-const AUTH_HINT = "run `commandcode login` and try again";
-
-function commandCodeHome(): string {
-  return path.join(os.homedir(), ".commandcode");
-}
-
-/** The key the CLI signed in with. `COMMAND_CODE_API_KEY` wins, as it does for the CLI. */
-export async function readCommandCodeKey(home = commandCodeHome()): Promise<string | undefined> {
-  const env = process.env.COMMAND_CODE_API_KEY?.trim();
-  if (env) return env;
-  try {
-    const json = JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")) as { apiKey?: unknown };
-    return typeof json.apiKey === "string" && json.apiKey.trim() ? json.apiKey.trim() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** CMD_ZDR=1 enforces ZDR; otherwise use the CLI's saved choice. */
-async function zeroDataRetention(home = commandCodeHome()): Promise<boolean> {
-  if (process.env.CMD_ZDR === "1") return true;
-  try {
-    return (JSON.parse(await readFile(path.join(home, "zero-data-retention.json"), "utf8")) as { enabled?: unknown }).enabled === true;
-  } catch {
-    return false;
-  }
-}
 
 let versionCache: { executable: string; version: string } | undefined;
 
 /** The installed CLI's own version, so the header tracks what `commandcode update` installed. */
-async function cliVersion(executable: string | undefined): Promise<string> {
+export async function cliVersion(executable: string | undefined): Promise<string> {
   if (!executable) return FALLBACK_CLI_VERSION;
   if (versionCache?.executable === executable) return versionCache.version;
   let version = FALLBACK_CLI_VERSION;
-  try {
-    const entry = await realpath(executable);
-    const pkg = JSON.parse(await readFile(path.join(path.dirname(entry), "..", "package.json"), "utf8")) as { name?: unknown; version?: unknown };
-    if (pkg.name === "command-code" && typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) version = pkg.version;
-  } catch { /* A path we cannot read keeps the fallback. */ }
+  const dirs = new Set<string>([path.dirname(executable)]);
+  try { dirs.add(path.dirname(await realpath(executable))); } catch { /* broken/unresolvable path uses the raw dir */ }
+  const candidates: string[] = [];
+  for (const dir of dirs) {
+    candidates.push(
+      path.join(dir, "..", "package.json"),
+      path.join(dir, "node_modules", "command-code", "package.json"),
+      path.join(dir, "..", "node_modules", "command-code", "package.json"),
+      path.join(dir, "..", "lib", "node_modules", "command-code", "package.json"),
+    );
+  }
+  for (const candidate of candidates) {
+    try {
+      const pkg = JSON.parse(await readFile(candidate, "utf8")) as { name?: unknown; version?: unknown };
+      if (pkg.name === "command-code" && typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+        version = pkg.version;
+        break;
+      }
+    } catch { /* try next candidate layout */ }
+  }
   versionCache = { executable, version };
   return version;
 }
@@ -98,6 +97,7 @@ export type GenerateParams = {
   system: { type: "text"; text: string; cache_control?: { type: "ephemeral" } }[];
   max_tokens: number;
   stream: true;
+  stop?: string[];
   tool_choice?: { type: "auto" | "any" | "tool"; name?: string; disable_parallel_tool_use?: true };
   reasoning_effort?: string;
 };
@@ -139,7 +139,13 @@ function toolOutput(result: Extract<AnthropicBlock, { type: "tool_result" }>): W
  * Claude Code's request as Command Code's body `params`. Tool names are sanitised the same way as for
  * the other translated providers and restored by the stream mapper; `aliases` maps them back.
  */
-export function toGenerateParams(req: AnthropicRequest, env: { p: string; m: string }, kind: RequestKind, effort?: string): { params: GenerateParams; aliases: Map<string, string> } {
+export function toGenerateParams(
+  req: AnthropicRequest,
+  env: { p: string; m: string },
+  kind: RequestKind,
+  effort?: string,
+  cfg: Pick<CommandCodeProvider, "identity" | "instructionsAppend"> = {},
+): { params: GenerateParams; aliases: Map<string, string> } {
   const choice = req.tool_choice;
   const aliases = new Map<string, string>();
   const tools = choice?.type === "none" ? [] : declaredTools(req).filter((tool) => !isServerTool(tool)).map((tool) => {
@@ -147,7 +153,7 @@ export function toGenerateParams(req: AnthropicRequest, env: { p: string; m: str
     aliases.set(name, tool.name);
     return { name, description: tool.description ?? "", input_schema: normalizeSchema(tool.input_schema ?? { type: "object", properties: {} }) };
   });
-  const system = toChatMessages({ ...req, messages: [] }, { model: env.m, wire: "chat", ...(effort ? { effort, caps: { reasoning: "effort" as const, effortLevels: [effort] } } : {}), ...promptAdditions(kind, {}) })[0]?.content;
+  const system = toChatMessages({ ...req, messages: [] }, { model: env.m, wire: "chat", ...(effort ? { effort, caps: { reasoning: "effort" as const, effortLevels: [effort] } } : {}), ...promptAdditions(kind, cfg) })[0]?.content;
   const systemText = typeof system === "string" ? system : "";
 
   const messages: WireMessage[] = [];
@@ -204,6 +210,7 @@ export function toGenerateParams(req: AnthropicRequest, env: { p: string; m: str
     push("user", user);
   }
 
+  const stopSequences = normalizeStopSequences(req.stop_sequences);
   const toolChoice: GenerateParams["tool_choice"] = !tools.length || !choice || choice.type === "none" ? undefined
     : choice.type === "tool" && choice.name ? { type: "tool", name: toolNameForResponses(choice.name), ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}) }
     : choice.type === "any" || choice.type === "auto" ? { type: choice.type, ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}) }
@@ -218,6 +225,7 @@ export function toGenerateParams(req: AnthropicRequest, env: { p: string; m: str
       system: systemText ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }] : [],
       max_tokens: typeof req.max_tokens === "number" && req.max_tokens > 0 ? req.max_tokens : DEFAULT_MAX_TOKENS,
       stream: true,
+      ...(stopSequences.length ? { stop: stopSequences } : {}),
       ...(toolChoice ? { tool_choice: toolChoice } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
     },
@@ -241,21 +249,15 @@ type StreamEvent = {
   providerExecuted?: boolean;
   finishReason?: string;
   rawFinishReason?: string;
+  cacheWriteTokens?: number;
   totalUsage?: { inputTokens?: number; outputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number } };
   error?: string | { message?: string; statusCode?: number; isRetryable?: boolean };
 };
 
-function jsonResponse(res: http.ServerResponse, status: number, body: string): number {
+function jsonResponse(res: http.ServerResponse, status: number, body: string, extraHeaders: Record<string, string> = {}): number {
   const bytes = Buffer.byteLength(body);
-  res.writeHead(status, { "content-type": "application/json", "content-length": String(bytes) }).end(body);
+  res.writeHead(status, { "content-type": "application/json", "content-length": String(bytes), ...extraHeaders }).end(body);
   return bytes;
-}
-
-/** The finish reason as the Chat mapper reads it. */
-function chatFinish(event: StreamEvent): string {
-  const reason = (event.rawFinishReason ?? event.finishReason ?? "").toLowerCase();
-  return reason === "tool-calls" || reason === "tool_calls" || reason === "tool_use" ? "tool_calls"
-    : reason === "length" || reason === "max_tokens" ? "length" : "stop";
 }
 
 /** A mid-stream error as the mapper's codes, so Claude Code retries what is worth retrying. */
@@ -284,12 +286,17 @@ export async function handleCommandCodeApi(
 
   const key = await readCommandCodeKey(deps.home);
   if (!key) {
-    const message = `Command Code is not signed in: ${AUTH_HINT}.`;
+    const message = `Command Code is not signed in: ${COMMAND_CODE_AUTH_HINT}.`;
     return { status: 401, bytes: jsonResponse(res, 401, JSON.stringify({ type: "error", error: { type: "authentication_error", message } })), note: "no Command Code key", upstreamCalled: false };
   }
-  const redact = (text: string): string => redactErrorText(text, [key]);
+  const keyProblem = validateCommandCodeKey(key);
+  if (keyProblem) {
+    const message = `Command Code API key cannot be sent as an HTTP header (${keyProblem}).`;
+    return { status: 401, bytes: jsonResponse(res, 401, JSON.stringify({ type: "error", error: { type: "authentication_error", message } })), note: "invalid Command Code key", upstreamCalled: false };
+  }
+  const redact = redactorFor([key]);
   const env = { p: provider, m: model };
-  const { params, aliases } = toGenerateParams(req, env, kind, commandCodeEffort(effortOf(req as unknown as Record<string, unknown>), cfg, model));
+  const { params, aliases } = toGenerateParams(req, env, kind, commandCodeEffort(effortOf(req as unknown as Record<string, unknown>), cfg, model), cfg);
   // The API matches ids case-sensitively; the configured id is the CLI listing's lower-cased one.
   params.model = await wireModelId(model, deps.home);
   const serverTools = serverToolNames(req.tools);
@@ -306,11 +313,15 @@ export async function handleCommandCodeApi(
     authorization: `Bearer ${key}`,
     ...(await zeroDataRetention(deps.home) ? { "x-cmd-zdr": "1" } : {}),
   };
-  const body = JSON.stringify({ config: serverConfig(), memory: null, taste: null, skills: null, permissionMode: "standard", params });
+  const payload = (p: GenerateParams): string => JSON.stringify({ config: serverConfig(), memory: null, taste: null, skills: null, permissionMode: "standard", params: p });
 
   const controller = new AbortController();
-  const stop = (): void => controller.abort();
-  res.once("close", stop);
+  let clientClosed = false;
+  const onClose = (): void => {
+    clientClosed = true;
+    controller.abort();
+  };
+  res.once("close", onClose);
   const mapper = new OpenAiStreamMapper(model, 0, aliases, env);
   mapper.redactError = redact;
   let bytes = 0;
@@ -324,29 +335,52 @@ export async function handleCommandCodeApi(
     }
   };
   const feed = (data: Record<string, unknown>): void => emit(mapper.feed(data, "chat"));
+  const stopFilter = new StopSequenceFilter(params.stop ?? []);
+  let stopMatched: string | undefined;
+  let cacheWriteTokens = 0;
+  const currentUsage = () => ({
+    input: mapper.usage.input_tokens,
+    output: mapper.usage.output_tokens,
+    cached: mapper.usage.cache_read_input_tokens,
+    ...(mapper.usage.cache_creation_input_tokens > 0 ? { cacheWrite: mapper.usage.cache_creation_input_tokens } : {}),
+  });
+
   try {
     const url = `${(cfg.url ?? COMMAND_CODE_API).replace(/\/+$/, "")}${GENERATE}`;
+    const ask = (requestParams: GenerateParams): Promise<Response> => fetchWithRetry(
+      url,
+      { method: "POST", headers, body: payload(requestParams), signal: controller.signal },
+      { log: (line) => log.info(`command-code ${provider}: ${redact(line)}`) },
+    );
     let upstream: Response;
+    let firstErrorText: string | undefined;
     try {
-      upstream = await fetchWithRetry(url, { method: "POST", headers, body, signal: controller.signal }, {
-        log: (line) => log.info(`command-code ${provider}: ${line}`),
-      });
+      upstream = await ask(params);
+      if (upstream.status === 400 && params.stop && !controller.signal.aborted) {
+        const text = await upstream.text().catch(() => "");
+        if (/\bstop\b|unrecognized|unknown|additional/i.test(text)) {
+          const { stop: _omitted, ...withoutStop } = params;
+          upstream = await ask(withoutStop);
+        } else {
+          firstErrorText = text;
+        }
+      }
     } catch (error) {
-      if (res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
+      if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
       const message = `Command Code could not be reached: ${redact((error as Error).message)}`;
       return { status: 502, bytes: jsonResponse(res, 502, JSON.stringify({ type: "error", error: { type: "api_error", message } })), note: "connect failed", upstreamCalled: false };
     }
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => "");
+      const text = firstErrorText ?? await upstream.text().catch(() => "");
       const retryMs = retryAfterMs(Object.fromEntries(upstream.headers));
-      const out = mapHttpError(upstream.status, text, "Command Code", AUTH_HINT, redact);
-      if (res.destroyed) return { status: 0, bytes: 0, note: "client closed" };
-      const extra: Record<string, string> = retryMs !== undefined ? { "retry-after": String(Math.ceil(retryMs / 1000)) } : {};
-      const outBytes = Buffer.byteLength(out.body);
-      res.writeHead(out.status, { "content-type": "application/json", "content-length": String(outBytes), ...extra }).end(out.body);
+      const out = mapHttpError(upstream.status, text, "Command Code", COMMAND_CODE_AUTH_HINT, redact);
+      if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed" };
+      const exhaustion = providerExhaustion(upstream.status, text, retryMs);
+      const modelUnavailable = modelDeprecation(upstream.status, text);
+      const outBytes = jsonResponse(res, out.status, out.body, exhaustion ? exhaustionHeaders(exhaustion) : {});
       return {
         upstreamStatus: upstream.status, retryAfterMs: retryMs, errorBody: redact(text), status: out.status, bytes: outBytes,
-        note: `upstream ${upstream.status}`, exhaustion: providerExhaustion(upstream.status, text, retryMs),
+        note: `upstream ${upstream.status}`, exhaustion, modelUnavailable,
       };
     }
     if (!upstream.body) throw new Error("Command Code returned an empty stream.");
@@ -360,39 +394,76 @@ export async function handleCommandCodeApi(
     let finished = false;
     let pending = "";
     const decoder = new TextDecoder();
+    const flushBufferedText = (): void => {
+      if (stopMatched !== undefined || mapper.isFinished) return;
+      const rest = stopFilter.flush();
+      if (rest) feed({ choices: [{ delta: { content: rest } }] });
+    };
     const handle = (line: string): void => {
-      if (!line.trim()) return;
+      if (!line.trim() || mapper.isFinished) return;
       let event: StreamEvent;
       try { event = JSON.parse(line) as StreamEvent; } catch { return; }
       switch (event.type) {
         case "text-delta":
-          if (event.text) feed({ choices: [{ delta: { content: event.text } }] });
+          if (event.text) {
+            const { emit: chunkText, matched } = stopFilter.push(event.text);
+            if (chunkText) feed({ choices: [{ delta: { content: chunkText } }] });
+            if (matched !== undefined) {
+              stopMatched = matched;
+              finished = true;
+              emit(mapper.finish(matched));
+              controller.abort();
+            }
+          }
           break;
         case "reasoning-delta":
-          if (event.text) feed({ choices: [{ delta: { reasoning_content: event.text } }] });
+          if (event.text) {
+            flushBufferedText();
+            feed({ choices: [{ delta: { reasoning_content: event.text } }] });
+          }
           break;
         case "tool-call": {
           // Calls the server ran itself (its web tools) are not Claude Code's to run.
           if (event.providerExecuted || !event.toolCallId || !event.toolName) break;
+          flushBufferedText();
           const index = toolIndex.size;
           toolIndex.set(event.toolCallId, index);
           const input = typeof event.input === "string" ? event.input : JSON.stringify(event.input && typeof event.input === "object" ? event.input : {});
           feed({ choices: [{ delta: { tool_calls: [{ index, id: event.toolCallId, function: { name: event.toolName, arguments: input } }] } }] });
           break;
         }
+        case "cache-write-tokens":
+          if (typeof event.cacheWriteTokens === "number" && Number.isFinite(event.cacheWriteTokens) && event.cacheWriteTokens > 0) {
+            cacheWriteTokens += event.cacheWriteTokens;
+          }
+          break;
         case "finish": {
           finished = true;
+          const mapped = chatFinish(event.finishReason, event.rawFinishReason);
+          if ("error" in mapped) {
+            flushBufferedText();
+            emit(mapper.fail(mapped.error, mapped.code));
+            break;
+          }
+          flushBufferedText();
           const usage = event.totalUsage;
+          const writeTokens = typeof usage?.inputTokenDetails?.cacheWriteTokens === "number" ? usage.inputTokenDetails.cacheWriteTokens : cacheWriteTokens;
           feed({
-            choices: [{ delta: {}, finish_reason: chatFinish(event) }],
+            choices: [{ delta: {}, finish_reason: mapped.finishReason }],
             usage: {
-              prompt_tokens: usage?.inputTokens ?? 0, completion_tokens: usage?.outputTokens ?? 0,
-              prompt_tokens_details: { cached_tokens: usage?.inputTokenDetails?.cacheReadTokens ?? 0 },
+              prompt_tokens: usage?.inputTokens ?? 0,
+              completion_tokens: usage?.outputTokens ?? 0,
+              prompt_tokens_details: {
+                cached_tokens: usage?.inputTokenDetails?.cacheReadTokens ?? 0,
+                cache_write_tokens: writeTokens,
+              },
             },
           });
+          emit(mapper.finish());
           break;
         }
         case "error": {
+          flushBufferedText();
           const message = typeof event.error === "string" ? event.error : event.error?.message ?? "Command Code stream error";
           emit(mapper.fail(`Command Code: ${message}`, streamErrorCode(event)));
           break;
@@ -405,42 +476,60 @@ export async function handleCommandCodeApi(
       while ((newline = pending.indexOf("\n")) >= 0) {
         handle(pending.slice(0, newline));
         pending = pending.slice(newline + 1);
+        if (mapper.isFinished) break;
       }
       if (mapper.isFinished) break;
     }
-    handle(pending + decoder.decode());
+    if (!mapper.isFinished) handle(pending + decoder.decode());
     if (!mapper.isFinished) {
-      if (finished) emit(mapper.finish());
-      // No finish event: the answer was cut off. Finishing it as end_turn would hand Claude Code half
-      // an answer it accepts as final (§5), so it is an error Claude Code retries.
-      else emit(mapper.fail("Command Code stream ended before the answer finished.", "server_is_overloaded"));
+      if (finished) {
+        flushBufferedText();
+        emit(mapper.finish());
+      } else {
+        // No finish event: the answer was cut off. Finishing it as end_turn would hand Claude Code half
+        // an answer it accepts as final (§5), so it is an error Claude Code retries.
+        emit(mapper.fail("Command Code stream ended before the answer finished.", "server_is_overloaded"));
+      }
     }
-    if (res.destroyed) return { status: 0, bytes, note: "client closed" };
-    const usage = { input: mapper.usage.input_tokens, output: mapper.usage.output_tokens, cached: mapper.usage.cache_read_input_tokens };
+    if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed" };
+    const usage = currentUsage();
     if (mapper.failure) {
+      const status = failureStatus(mapper.failure);
+      const exhaustion = mapper.failure.type === "rate_limit_error" ? providerExhaustion(429, mapper.failure.message) : undefined;
       if (req.stream === true) res.end();
       else {
-        const status = mapper.failure.type === "rate_limit_error" ? 429 : mapper.failure.type === "overloaded_error" ? 529 : 502;
-        bytes = jsonResponse(res, status, JSON.stringify({ type: "error", error: { type: mapper.failure.type, message: mapper.failure.message } }));
-        return { status, bytes, note: mapper.failure.message, usage };
+        bytes = jsonResponse(
+          res,
+          status,
+          JSON.stringify({ type: "error", error: { type: mapper.failure.type, message: mapper.failure.message } }),
+          exhaustion && status === 429 ? exhaustionHeaders(exhaustion) : {},
+        );
       }
-      return { status: 502, bytes, note: mapper.failure.message, usage };
+      return { status, ...(exhaustion ? { exhaustion } : {}), bytes, note: mapper.failure.message, usage };
     }
     if (req.stream === true) res.end();
     else bytes = jsonResponse(res, 200, JSON.stringify(mapper.message()));
     return { status: 200, bytes, messageId: mapper.messageId, stopReason: mapper.stopReason, usage };
   } catch (error) {
-    if (res.destroyed) return { status: 0, bytes, note: "client closed" };
+    if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed" };
+    // If a complete `finish` record (or matched stop sequence) already finished and sent `message_stop`,
+    // a subsequent socket reset / abort error must not invalidate the completed response.
+    if (mapper.isFinished && !mapper.failure) {
+      if (req.stream === true) { if (!res.writableEnded) res.end(); }
+      else bytes = jsonResponse(res, 200, JSON.stringify(mapper.message()));
+      return { status: 200, bytes, messageId: mapper.messageId, stopReason: mapper.stopReason, usage: currentUsage() };
+    }
     const note = redact((error as Error).message || "Command Code request failed.");
+    const usage = currentUsage();
     if (res.headersSent) {
       emit(mapper.fail(note, "server_is_overloaded"));
-      res.end();
-    } else {
-      bytes = jsonResponse(res, 502, JSON.stringify({ type: "error", error: { type: "api_error", message: note } }));
+      if (!res.writableEnded) res.end();
+      return { status: 529, bytes, note, usage };
     }
-    return { status: 502, bytes, note };
+    bytes = jsonResponse(res, 502, JSON.stringify({ type: "error", error: { type: "api_error", message: note } }));
+    return { status: 502, bytes, note, usage };
   } finally {
     if (ping) clearInterval(ping);
-    res.off("close", stop);
+    res.off("close", onClose);
   }
 }
