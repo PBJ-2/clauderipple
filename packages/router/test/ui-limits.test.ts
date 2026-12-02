@@ -143,6 +143,7 @@ test("Status's header toggle stays mounted and changes figures, not account stat
     assert.equal(button.title, t(remaining ? "quota.showUsed" : "quota.showRemaining"));
     const values = remaining ? [7, 0] : [93, 100];
     assert.deepEqual(findAll(ui.card, (node) => node.attrs.role === "progressbar").map((node) => node.attrs["aria-valuenow"]), values);
+    assert.deepEqual(findAll(ui.card, hasClass("limits-window-figure")).map(text), remaining ? ["7% remaining", "0% remaining"] : ["93% used", "100% used"]);
     assert.deepEqual(findAll(meters, hasClass("meter-fill")).map((node) => node.style.width), values.map((n) => `${n}%`));
     assert.equal(meters.attrs["aria-label"], ui.quotaWindowsText(accounts.flatMap((account) => account.windows)));
     assert.deepEqual(markers(), originalMarkers);
@@ -181,7 +182,7 @@ test("toggling account meters keeps their original reset instants as the clock a
     assert.deepEqual(resets(), initialResets, "toggling must not move a full window's reset into the future");
     assert.ok(String(meters.title).includes(expectedReset));
     assert.equal(meters.attrs["aria-label"], meters.title);
-    assert.deepEqual(findAll(meters, hasClass("account-meter-figure")).map(text), remaining ? ["0% remaining", "0% remaining", "18% remaining", "0% remaining"] : ["100%", "100%", "82%", "100%"]);
+    assert.deepEqual(findAll(meters, hasClass("account-meter-figure")).map(text), remaining ? ["0% remaining", "0% remaining", "18% remaining", "0% remaining"] : ["100% used", "100% used", "82% used", "100% used"]);
     assert.deepEqual(findAll(meters, hasClass("account-meter")).map((node) => node.attrs.class), tones);
     assert.equal(meters.dataset.quotaWindows, stored);
   }
@@ -278,8 +279,12 @@ test("quota display preference persists locally, tolerates blocked storage and f
   assert.equal(blocked.quotaMeters([{ used_percent: NaN }, { used_percent: Infinity }]), null);
   assert.match(text(blocked.quotaMeters([{ used_percent: 125 }])!), /0% remaining/);
   for (const dict of Object.values(dictionaries)) {
-    for (const key of ["quota.remainingLine", "quota.showUsed", "quota.showRemaining", "providers.usage", "providers.remaining"]) assert.ok(dict[key]);
+    for (const key of ["quota.line", "quota.remainingLine", "quota.showUsed", "quota.showRemaining", "providers.usage", "providers.remaining"]) assert.ok(dict[key]);
   }
+  const ko = dictionaries.ko!;
+  assert.equal(ko["quota.line"]?.replace("{window}", "").replace("{percent}", "100").trim(), "100% 사용");
+  assert.equal(ko["quota.remainingLine"]?.replace("{window}", "").replace("{percent}", "100").trim(), "100% 남음");
+  assert.equal(ko["health.quota"]?.replace("{percent}", "100").replace("{reset}", ""), "100% 사용");
 });
 
 test("the used/remaining toggle reaches the one-line quota text and the overview's usage heading, and redraws the open overview", () => {
@@ -330,7 +335,7 @@ test("Status replaces subscription text lines with per-account gauges, leaving o
   assert.deepEqual(findAll(gpt, (node) => node.attrs.role === "progressbar").map((bar) => bar.attrs["aria-label"]), ["GPT · Weekly", "GPT · 5-hour"]);
   assert.equal(findAll(ui.card, (node) => node.attrs.text === "Active").length, 1);
   assert.match(text(ui.card.children[0]!), /23%/);
-  assert.doesNotMatch(text(ui.card.children[1]!), /used/);
+  assert.equal(findAll(ui.card.children[1]!, (node) => node.attrs.text === "23% used").length, 1, "the gauge replaces the duplicate text quota");
   assert.match(text(ui.card.children[2]!), /23%/, "a provider outside the view keeps its text quota");
   assert.equal(findAll(ui.card, (node) => node.attrs.text === "Connected").length, 3);
 });
