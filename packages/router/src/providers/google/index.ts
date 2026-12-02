@@ -1,11 +1,12 @@
-// Google Gemini adapter. Two backends, one translation:
+// Google Gemini adapter. The two HTTP backends share a translation:
 //
 //   auth "api-key"     AI Studio: Anthropic Messages in, Gemini `generateContent` (or its SSE stream)
 //                      out, translated back. Key on `x-goog-api-key`.
 //   auth "antigravity" Cloud Code Assist / Antigravity: a Google subscription OAuth token, the same
 //                      Gemini body wrapped in the CCA envelope, several accounts rotating.
 //
-// The transport lives in transport.ts, the translation in translate.ts, the account store in
+// A third mode, "antigravity-acp", launches the local CLI as an ACP agent (acp.ts).
+// The HTTP transport lives in transport.ts, the translation in translate.ts, the account store in
 // accounts.ts, the sign-in in login.ts, and the CCA wire facts in antigravity.ts.
 //
 // The same reliability rules the other translated adapters follow apply here: the turn is retried
@@ -31,6 +32,7 @@ import { StartInputs } from "../start-input.ts";
 import { estimateTokens, formatSse, GoogleStreamMapper, toGeminiRequest, type GeminiRequest } from "./translate.ts";
 import { antigravityBaseUrl, createTransport, credentialParts, googleBaseUrl, resolveApiKey, type GoogleTransport } from "./transport.ts";
 import { ThoughtSignatureStore, type ThoughtSignatureSink } from "./thoughtSignatures.ts";
+import { AcpConversations } from "./acp-conversations.ts";
 import { conversationKey, serverToolNames, toolNameRestoreMap, type AnthropicRequest } from "../chatgpt/translate.ts";
 import { GoogleAccountPool, type GoogleAccountSummary, type GoogleCredential, type FetchLike } from "./accounts.ts";
 import { fetchAvailableModels, LearnedCatalogue, mergeHostCatalogues, resolveAntigravityWireModel, staticAntigravityModels, GOOGLE_OAUTH, type HostMap, type MergedCatalogue, type ParsedHostCatalogue } from "./antigravity.ts";
@@ -337,6 +339,8 @@ type SendResult =
   | { kind: "aborted" };
 
 export class GoogleAdapter {
+  private readonly acpSessions: AcpConversations;
+  close() { return this.acpSessions.close(); }
   readonly name: string;
   private readonly cfg: GoogleProvider;
   private readonly log: Logger;
@@ -384,6 +388,7 @@ export class GoogleAdapter {
    */
   constructor(name: string, cfg: GoogleProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike, inherit?: unknown) {
     this.name = name;
+    this.acpSessions = new AcpConversations(home, name, message => log.warn(message));
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
@@ -720,7 +725,7 @@ export class GoogleAdapter {
   }
 
   /** Handle a fully-read Messages request. Model/effort have already been resolved by routing. */
-  async handle(req: http.IncomingMessage, res: http.ServerResponse, path: string, json: AnthropicRequest, model: string, effort: string | undefined, credential?: GoogleCredentialHandoff, options?: { kind?: RequestKind; accountPin?: string }): Promise<GoogleOutcome> {
+  async handle(req: http.IncomingMessage, res: http.ServerResponse, path: string, json: AnthropicRequest, model: string, effort: string | undefined, credential?: GoogleCredentialHandoff, options?: { kind?: RequestKind; accountPin?: string; conversation?: string }): Promise<GoogleOutcome> {
     if (path.startsWith("/v1/messages/count_tokens")) {
       const body = JSON.stringify({ input_tokens: estimateTokens(json) });
       res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
@@ -765,6 +770,10 @@ export class GoogleAdapter {
     const key = conversationKey(json);
     const startInput = this.startInputs.start(key, estimateTokens(json));
 
+    if (this.cfg.auth === "antigravity-acp") {
+      const { handleAcp } = await import("./acp.ts");
+      return handleAcp(this.acpSessions, options?.conversation, res, json, upstreamRequest, model, useEffort);
+    }
     const transport = createTransport(this.cfg.auth, {
       ...(this.cfg.apiKey ? { apiKey: this.cfg.apiKey } : {}),
       ...(this.cfg.url ? { url: this.cfg.url } : {}),
