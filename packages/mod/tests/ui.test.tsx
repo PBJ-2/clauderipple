@@ -400,7 +400,7 @@ test('리플이 greets in setup and quick settings and waits in empty panes, nev
   drawPane(on, 'm-quick', (el, surface) => renderSettings(el, frameOf(surface), { settings: SETTINGS, jev: { source: null, test: { state: 'idle' } } }, QUICK_ACTIONS))
   drawPane(on, 'm-agents', (el, surface) => renderAgents(el, frameOf(surface, 64), { agents: AGENTS, now: NOW, showDone: true }, { ...AGENT_NOOP, toggleDone: noop }))
   drawPane(on, 'm-agents-empty', (el, surface) => renderAgents(el, frameOf(surface, 64), { agents: [], now: NOW, showDone: false }, { ...AGENT_NOOP, toggleDone: noop }))
-  drawPane(on, 'm-log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: noop }))
+  drawPane(on, 'm-log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: noop, close: noop }))
   // It greets and waits at 56 px, and heads the quick settings at 48.
   const expected: [string, number, string, number][] = [['m-setup-1', 1, 'var(--accent)', 56], ['m-setup-4', 1, 'var(--ok)', 56], ['m-quick', 1, 'var(--accent)', 48], ['m-agents', 0, '', 0], ['m-agents-empty', 1, 'var(--accent)', 56], ['m-log-empty', 1, 'var(--accent)', 56]]
   for (const [id, count, tone, size] of expected) {
@@ -535,7 +535,7 @@ test('band, settings and log pictures stay within the SVG limit on every surface
     const variants: [string, Draw][] = [
       ['band', (el, surface) => renderBand(el, frame(surface), { ...DASH, effortMenu: true }, BAND_ACTIONS)],
       ['settings', (el, surface) => renderSettings(el, frame(surface), { settings: SETTINGS, jev: { source: null, test: { state: 'idle' } } }, QUICK_ACTIONS)],
-      ['log', (el, surface) => renderLog(el, frame(surface), { rows: logRows, mineOnly: false }, { toggleScope: () => undefined })],
+      ['log', (el, surface) => renderLog(el, frame(surface), { rows: logRows, mineOnly: false }, { toggleScope: () => undefined, close: () => undefined })],
     ]
     for (const [name, draw] of variants) {
       const id = [name, skin, appearance, columns].join('-')
@@ -1046,8 +1046,8 @@ test('the log pane lists this session\'s verdicts among its requests, a fallback
     { at: Date.parse('2026-10-10T13:19:09'), for: 'prompt' as const, asked: 'jev' as const, by: 'jev' as const, ms: 610, effort: 'low' as const, sure: 0.94 },
     { at: Date.parse('2026-10-10T13:20:00'), for: 'prompt' as const, asked: 'jev' as const, by: 'haiku' as const, ms: 3400, effort: 'medium' as const, error: 'Jev timed out' },
   ]
-  drawPane(on, 'log-judges', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true, judges }, { toggleScope: () => undefined }))
-  drawPane(on, 'log-all', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: false, judges }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-judges', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true, judges }, { toggleScope: () => undefined, close: () => undefined }))
+  drawPane(on, 'log-all', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: false, judges }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-judges', surface, 80)
     expect(await ui.find({ type: 'Text', text: 'Effort judge' }), surface).toBeDefined()
@@ -1070,8 +1070,8 @@ test('the log pane keeps its content', async ($, on) => {
     { at: '2026-10-10T13:19:10', source: 'gpt-6-1-sol@high', target: 'gpt-6.1-sol', provider: 'chatgpt', status: 200, ok: true, ms: 2140, effort: 'high', usage: { input: 3000, cached: 41_000, output: 900 }, mine: true },
     { at: '2026-10-10T13:18:55', source: 'deepseek-v4.1-flash', target: 'deepseek-v4.1-flash', provider: 'opencode-go', status: 429, ok: false, ms: 310, note: 'rate limited', mine: false },
   ]
-  drawPane(on, 'log', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: false }, { toggleScope: fn('scope') }))
-  drawPane(on, 'log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: fn('scope') }))
+  drawPane(on, 'log', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: false }, { toggleScope: fn('scope'), close: fn('close') }))
+  drawPane(on, 'log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: fn('scope'), close: fn('close') }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log', surface, 64)
     expect(await ui.find({ type: 'Text', text: 'gpt-6.1-sol (gpt-6-1-sol)' })).toBeDefined()
@@ -1080,10 +1080,12 @@ test('the log pane keeps its content', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: '✕ 429' }), "ui { type: 'Text', text: '✕ 429' } " + surface).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'rate limited' }), "ui { type: 'Text', text: 'rate limited' } " + surface).toBeDefined()
     await ui.press({ key: 'scope' })
+    await ui.press({ key: 'log-close' })
     const empty = await mount($, 'log-empty', surface, 64)
     expect(await empty.find({ type: 'Text', text: 'No model requests yet.' }), "empty { type: 'Text', text: 'No model requests yet.' } " + surface).toBeDefined()
+    await empty.press({ key: 'log-close' })
   }
-  expect(calls).toEqual(['scope', 'scope'])
+  expect(calls).toEqual(['scope', 'close', 'close', 'scope', 'close', 'close'])
 })
 
 test('a log row names its account by the local part of the email, as the limits pane does', async ($, on) => {
@@ -1091,7 +1093,7 @@ test('a log row names its account by the local part of the email, as the limits 
     { at: '2026-11-10T09:00:00', source: 'claude-opus-5-5', target: 'claude-opus-5-5', provider: 'anthropic', status: 200, ok: true, ms: 1200, accountLabel: 'work@example.com', mine: true },
     { at: '2026-11-10T08:59:00', source: 'claude-opus-5-5', target: 'claude-opus-5-5', provider: 'anthropic', status: 200, ok: true, ms: 1200, accountLabel: 'Claude account 2', mine: true },
   ]
-  drawPane(on, 'log-accounts', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-accounts', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-accounts', surface, 80)
     expect(await ui.find({ type: 'Text', text: 'work' }), surface).toBeDefined()
@@ -1108,8 +1110,8 @@ test('a request made on the Fast tier shows FAST beside its effort, and no other
     { ...base, at: '2026-10-10T13:18:55' },
     { ...base, at: '2026-10-10T13:18:40', requestedTier: 'flex' },
   ]
-  drawPane(on, 'log-fast', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: true }, { toggleScope: () => undefined }))
-  drawPane(on, 'log-fast-none', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: rows.slice(1), mineOnly: true }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-fast', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
+  drawPane(on, 'log-fast-none', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: rows.slice(1), mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-fast', surface, 64)
     // One badge for the one priority request, on the effort line (the line after the model's).
@@ -1215,7 +1217,7 @@ test('no drawing cuts its text, but for the agent card\'s title and model name, 
   const settingsActions = QUICK_ACTIONS
   const cases: [string, Draw][] = [
     ['cut-quick', (el, surface) => renderSettings(el, frameOf(surface, 60, 30), { settings: SETTINGS, jev: { source: null, test: { state: 'fail', message: 'key rejected (401) '.repeat(4) } } }, settingsActions)],
-    ['cut-log', (el, surface) => renderLog(el, frameOf(surface, 40), { rows: [{ at: '2026-10-10T13:19:10', source: 'a-very-long-requested-model-name@high', target: 'another-very-long-routed-model-name', provider: 'opencode-go', status: 200, ok: true, ms: 2140 }], mineOnly: false }, { toggleScope: noop })],
+    ['cut-log', (el, surface) => renderLog(el, frameOf(surface, 40), { rows: [{ at: '2026-10-10T13:19:10', source: 'a-very-long-requested-model-name@high', target: 'another-very-long-routed-model-name', provider: 'opencode-go', status: 200, ok: true, ms: 2140 }], mineOnly: false }, { toggleScope: noop, close: noop })],
     ...ALERTS.map((alert, i): [string, Draw] => ['cut-alert-' + i, (el, surface) => renderAlert(el, frameOf(surface, 40), alert, { compact: noop, clear: noop, dismiss: noop, toggleSave: noop, openSettings: noop, noteInput: noop, toggleTidy: noop, pickCompactModel: noop, copy: noop })]),
   ]
   for (const [id, draw] of cases) drawPane(on, id, draw)

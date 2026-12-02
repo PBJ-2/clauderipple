@@ -3316,6 +3316,12 @@ test('log queries by session and reopening follows engine panes, not stale atoms
   b.panes.clear() // Host reload closed the pane without ui.close.
   await $.command.run({ command: 'ripple-log', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: '' })
   expect(b.panes.has('ripple-log')).toBe(true)
+  b.panes.add('ripple-limits')
+  const log = await $.ui.mount({ plugin: 'ripple', component: 'Pane', requestId: 'ripple-log', surface: 'desktop', props: { title: 'ClaudeRipple', isFocused: true, bodyColumns: 50, placement: 'inline', scroll: { offset: 0, bodyRows: 30 }, view: {} } })
+  await log.press({ key: 'log-close' })
+  expect(b.panes.has('ripple-log')).toBe(false)
+  expect(b.panes.has('ripple-limits')).toBe(true)
+  await log.unmount()
 })
 
 test('clear reloads router settings and resume restores cache age', async ($, on) => {

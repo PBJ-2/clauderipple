@@ -267,6 +267,7 @@ export type LogView = {
 
 export type LogActions = {
   toggleScope: () => void
+  close: () => void
 }
 
 /** The limits pane: every plan window the router answered, grouped by provider account. */
