@@ -24,6 +24,7 @@ import { CLAUDE_CODE_IDENTITY, nativeAnthropicHeaders, type ClaudeCodeCredential
 import { ToolTranslation, ToolTranslationError } from "./tools.ts";
 import { ClaudeAccountAuthPool } from "../providers/anthropic-account-pool.ts";
 import { ObservedClaudeCodeAuth } from "../providers/anthropic-observed.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "../append-writer.ts";
 import { LoginEmailWatch, PendingRowWrites } from "../providers/anthropic-identity.ts";
 import type { ChatGptAdapter } from "../providers/chatgpt/index.ts";
 import type { Credential } from "../pool.ts";
@@ -251,7 +252,7 @@ export class OpenAiIngress {
   }
 
   /** Stop new connections, reject new model work on keep-alive sockets, then close after model calls drain. */
-  async drain(maxMs: number, onProgress?: (n: number) => void): Promise<void> {
+  async drain(maxMs: number, onProgress?: (n: number) => void, flushMs = DRAIN_FLUSH_MS): Promise<void> {
     this.draining = true;
     // As in the proxy: a call held for a network switch goes on now, meets the 503, and is waited for.
     const released = this.deps.hold?.close() ?? 0;
@@ -264,6 +265,10 @@ export class OpenAiIngress {
     }
     // A finished call's row may still wait for its login's email (at most FINAL_WAIT_MS): it is written first.
     await this.rows.settled();
+    // Queued is not persisted: the request history is written off the loop, and the process may go as
+    // soon as this returns, so the rows just handed over are waited for until they are in the file.
+    // Bounded; the exit hook writes what a stalled disk left queued.
+    if (!await flushWithin(flushMs, this.deps.requests)) this.deps.log.warn(`OPENAI drain: the request history was not on disk after ${flushMs}ms; the exit writes what is queued`);
     for (const socket of this.sockets) socket.destroy();
   }
 
@@ -530,6 +535,10 @@ export class OpenAiIngress {
         return { status: 401, bytes: sendJson(res, 401, openAiError((error as Error).message, "authentication_error")), note: "Anthropic API key unavailable" };
       }
     } else authentication = provider.headers ?? {};
+    // The credential read above can take a while (the Keychain). A client that left meanwhile has already
+    // had its close handled, and the close listener below would be installed after it fired: nothing
+    // would stop this turn, so it does not start an upstream call.
+    if (res.destroyed || res.socket?.destroyed) return { status: 499, bytes: 0, note: "client closed", ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}) };
     const headers: Record<string, string> = { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", "content-length": String(body.length), ...authentication };
     const lib = protocol === "https:" ? https : http;
     const response = await new Promise<http.IncomingMessage>((resolveP, reject) => {

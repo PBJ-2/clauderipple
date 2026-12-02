@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readLogged } from "./logged.ts";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -325,7 +326,7 @@ test('a ladder worker that moved to its fallback stays there after the primary r
     proxy.reconcileConfig(cfg);
     assert.equal(await send(task('Continue again')), 200);
     assert.equal(seen.at(-1)?.model, 'approved', 'no return to the primary while the fallback works');
-    assert.match(fs.readFileSync(path.join(home, 'router.log'), 'utf8'), /LADDER pick=pick-a p\/primary → q\/approved reason=sticky/);
+    assert.match(await readLogged(path.join(home, 'router.log')), /LADDER pick=pick-a p\/primary → q\/approved reason=sticky/);
     assert.equal(await send(task(snapshot()), 'worker-new'), 200);
     assert.equal(seen.at(-1)?.model, 'primary', 'stickiness is per worker');
     assert.equal(await send(task('Main session'), ''), 200);

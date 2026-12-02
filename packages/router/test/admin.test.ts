@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -1802,6 +1803,25 @@ test("POST /api/providers/probe accepts native Claude Code auth and reports only
   });
 });
 
+// The Keychain is read off the loop, so the dashboard's first check used to find nothing read yet and
+// report "not signed in" for a login that was only not read yet.
+test("the first Claude sign-in check waits for the Keychain read instead of reporting not signed in", async () => {
+  const login = JSON.stringify({ claudeAiOauth: { accessToken: "fake-keychain", expiresAt: Date.now() + 3_600_000 } });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "anthropic", auth: "claude-code" }) });
+    const body = await res.json() as { ok: boolean; auth: string; source: string | null };
+    assert.equal(body.source, "keychain");
+    assert.equal(body.ok, true);
+    assert.equal(body.auth, "ok");
+  }, {
+    claudeCodeCredentialReaders: {
+      keychain: () => null,
+      credentialsFile: () => null,
+      keychainAsync: async () => { await new Promise((resolve) => setTimeout(resolve, 80)); return login; },
+    },
+  });
+});
+
 test("the probe names our own stored sign-in even while a Claude Desktop session outranks it", async () => {
   const observed = new ObservedClaudeCodeAuth();
   observed.observe(["authorization", "Bearer desktop-token", "anthropic-beta", "oauth-2025-04-20", "user-agent", "claude-cli/2.1.272"]);
@@ -2441,7 +2461,7 @@ test("GET /api/requests resolves account names at read time without changing the
     for (const [provider, account] of [["claude", claude.id], ["claude", "current"], ["gpt", gpt.id], ["google", gemini.id], ["gpt", removed.id]] as const) {
       requests.add({ ...old, id: account, provider, account });
     }
-    const persisted = fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8");
+    const persisted = await readLogged(path.join(home, "logs", "requests.jsonl"));
     const cfg = makeCfg({ providers: {
       claude: { type: "anthropic", auth: "claude-code", accountPool: true },
       gpt: { type: "chatgpt", auth: "own" },
@@ -2481,7 +2501,7 @@ test("GET /api/requests resolves account names at read time without changing the
       assert.equal(label(gpt.id), "Renamed ChatGPT");
       assert.equal(label("snapshot"), "was@example.test", "a later login does not move the row");
       assert.equal(requests.list(10).some((record) => "accountLabel" in record), false, "the in-memory records are not enriched in place");
-      assert.equal(fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8"), persisted);
+      assert.equal(await readLogged(path.join(home, "logs", "requests.jsonl")), persisted);
       assert.doesNotMatch(persisted, /claude@example\.test|google@example\.test|codex@example\.test|today@example\.test|test-claude-token|test-gpt-token|test-workspace|test-google-token|test-project/);
     } finally { extra.close(); }
   });

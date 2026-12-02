@@ -2,6 +2,7 @@
 // Codex backend that answers per bearer token. Nobody here has three real subscriptions to spend,
 // so these tests are what stands behind the rotation.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -284,7 +285,7 @@ const reading = (used: { fiveHour?: number; weekly?: number }, resetAfter = { fi
   },
 });
 
-const capLines = (file: string): string[] => fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes("(cap "));
+const capLines = async (file: string): Promise<string[]> => (await readLogged(file)).split("\n").filter((line) => line.includes("(cap "));
 
 const usageLimit = (resetAfter: number): Behaviour => ({
   status: 429,
@@ -434,7 +435,7 @@ test("usage cap: an account at its cap rests until the window resets, and is not
   await call("conv-a", "again");
   await call("conv-b");
   assert.deepEqual(hits.slice(1).map((h) => h.token), ["tok-1", "tok-1"], "the capped account is skipped, and the held conversation moves");
-  const lines = capLines(r.logFile);
+  const lines = (await capLines(r.logFile));
   assert.equal(lines.length, 1, "one line for the transition, not one per answer");
   assert.match(lines[0]!, /chatgpt chatgpt: account [0-9a-f]{8} at 72% of weekly \(cap 70%\); resting until \d{4}-\d\d-\d\dT[\d:.]+Z, next account$/);
   assert.equal(/@|tok-|rt-/.test(lines[0]!), false, "no email or token in the line");
@@ -449,7 +450,7 @@ test("usage cap: an account at its cap rests until the window resets, and is not
   assert.equal(hits.at(-1)!.token, "tok-0", "the window has reset: back in rotation");
   assert.equal(adapter.accountStatus()[0]!.capRest, undefined);
   assert.equal(adapter.accountStatus()[0]!.state, "ready");
-  assert.equal(capLines(r.logFile).length, 1);
+  assert.equal((await capLines(r.logFile)).length, 1);
 });
 
 test("usage cap: without a cap the same reading changes nothing; credits do not carry a capped account", async () => {
@@ -478,7 +479,7 @@ test("usage cap: the five-hour window counts too, and a reading under the cap ke
   await call("conv-a", "third");
   await call("conv-a", "fourth");
   assert.deepEqual(hits.slice(2).map((h) => h.token), ["tok-0", "tok-1"]);
-  assert.match(capLines(r.logFile)[0]!, /at 55% of 5-hour \(cap 50%\)/);
+  assert.match((await capLines(r.logFile))[0]!, /at 55% of 5-hour \(cap 50%\)/);
   assert.ok((adapter.accountStatus()[0]!.cooldownSeconds ?? 0) <= 3600);
 });
 
@@ -491,7 +492,7 @@ test("usage cap: changing or clearing it takes effect at once; a genuine 429 res
   adapter.usageCapChanged(r.ids[0]!);
   assert.equal(adapter.accountStatus()[0]!.state, "cooling", "lowering the cap rests the account from the reading already held");
   assert.equal(adapter.accountStatus()[0]!.usageCap, 70);
-  assert.equal(capLines(r.logFile).length, 1);
+  assert.equal((await capLines(r.logFile)).length, 1);
   await call("conv-b");
   assert.equal(hits.at(-1)!.token, "tok-1");
   updateChatGptAccount(r.home, r.ids[0]!, { usageCap: 90 });
@@ -542,7 +543,7 @@ test("usage cap: a turn in flight is judged by the cap as it stands when its ans
   assert.equal(adapter.accountStatus()[0]!.capRest, undefined);
   await call("conv-b", "more");
   assert.equal(hits.at(-1)!.token, "tok-0", "no cap, so the account keeps serving at 85%");
-  assert.equal(capLines(s.logFile).length, 0, "and nothing was logged as a transition");
+  assert.equal((await capLines(s.logFile)).length, 0, "and nothing was logged as a transition");
 });
 
 test("usage cap: a hold set by the cap has no 'use now'; a backend refusal keeps its own, and ending it leaves the cap hold", async () => {
@@ -618,7 +619,7 @@ test("usage cap: the hold is the account's, so every provider on it honours it, 
   adapter = other;
   await call("conv-b");
   assert.equal(hits.at(-1)!.token, "tok-1", "and does not send its turn there");
-  assert.equal(capLines(r.logFile).length, 1, "one transition, one line");
+  assert.equal((await capLines(r.logFile)).length, 1, "one transition, one line");
 
   // A provider edit rebuilds the adapter; the hold is still there, and clearing the cap still lifts it.
   const rebuilt = build("chatgpt");
@@ -635,7 +636,7 @@ test("usage cap: the hold is the account's, so every provider on it honours it, 
   rebuilt.usageCapChanged(r.ids[0]!);
   assert.equal(rebuilt.accountStatus()[0]!.state, "cooling");
   assert.equal(other.accountStatus()[0]!.state, "cooling");
-  assert.equal(capLines(r.logFile).length, 2);
+  assert.equal((await capLines(r.logFile)).length, 2);
 });
 
 test("usage cap: a provider on the borrowed Codex login keeps no store, so it never sets or releases a hold, whichever is configured first", async () => {
@@ -832,7 +833,7 @@ test("usage cap: a window is named by its length, so a weekly-only plan's weekly
   await call("conv-a");
   assert.equal(adapter.accountStatus()[0]!.capRest?.window, "weekly");
   assert.equal(adapter.accountStatus()[0]!.capRest?.windowMinutes, 10_080);
-  assert.match(capLines(r.logFile)[0]!, /at 72% of weekly \(cap 70%\)/);
+  assert.match((await capLines(r.logFile))[0]!, /at 72% of weekly \(cap 70%\)/);
 });
 
 test("exhaustedForMs: under a cap a reading whose reset has passed is not over the cap; without a cap nothing changes", () => {

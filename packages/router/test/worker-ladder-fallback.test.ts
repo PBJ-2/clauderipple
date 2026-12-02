@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readLogged } from "./logged.ts";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -92,7 +93,7 @@ for (const type of ['anthropic-compatible', 'openai-compatible', 'google'] as co
           assert.equal(await send('compacted task'), 200, 'agent identity retains its ladder after compaction');
           assert.equal(await send('Task', 'worker-b'), failure === 'deprecated' ? (type === 'anthropic-compatible' ? 410 : 400) : 429, 'another worker never inherits this ladder');
           assert.equal(await send(`${line}\nTask`, ''), failure === 'deprecated' ? (type === 'anthropic-compatible' ? 410 : 400) : 429, 'main-session traffic is not rerouted');
-          assert.match(fs.readFileSync(path.join(home, 'router.log'), 'utf8'), failure === 'rate'
+          assert.match(await readLogged(path.join(home, 'router.log')), failure === 'rate'
             ? /LADDER.*p\/retired.*q\/next.*provider_unusable/ : /LADDER.*p\/retired.*q\/next.*(?:billing_exhausted|model_deprecated)/);
           const record = requests.list(20).find(r => r.provider === 'q');
           assert.equal(record?.target, 'next');
