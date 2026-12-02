@@ -130,18 +130,24 @@ test("a rejected credential is parked; a rate-limited one is only paused", () =>
   assert.equal(huge.retryable && huge.cooldownMs, 6 * 60 * 60_000);
 });
 
-test("the Codex edge at capacity is transient, never an account usage limit (2026-11-30)", () => {
+test("the Codex edge at capacity takes a short Retry-After-capped cooldown, never a weekly quota park (2026-11-30)", () => {
   const bodies = [
     '{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}',
     '{"error":{"message":"Server is temporarily limiting requests (not your usage limit)"}}',
   ];
   for (const body of bodies) {
-    // Even with a reset six hours away, a capacity refusal takes no cooldown.
-    assert.deepEqual(classify(429, 6 * 60 * 60_000, body), { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false }, body);
+    assert.deepEqual(classify(429, undefined, body), { retryable: true, kind: "rate-limit", cooldownMs: 10_000, quarantine: false }, body);
+    assert.deepEqual(classify(429, 15_000, body), { retryable: true, kind: "rate-limit", cooldownMs: 15_000, quarantine: false }, body);
+    assert.deepEqual(classify(429, 205_000, body), { retryable: true, kind: "rate-limit", cooldownMs: 60_000, quarantine: false }, body);
+    assert.deepEqual(classify(429, 6 * 60 * 60_000, body), { retryable: true, kind: "rate-limit", cooldownMs: 60_000, quarantine: false }, body);
+    assert.deepEqual(classify(429, 0, body), { retryable: true, kind: "rate-limit", cooldownMs: 1_000, quarantine: false }, body);
     assert.equal(providerExhaustion(429, body, 6 * 60 * 60_000), undefined, body);
   }
-  // A genuine usage-limit refusal still rests the account.
-  assert.deepEqual(classify(429, undefined, '{"error":{"type":"usage_limit_reached"}}'), { retryable: true, kind: "rate-limit", cooldownMs: 60_000, quarantine: false });
+  // A genuine usage-limit refusal still rests the account for the full window and marks exhaustion.
+  const usageBody = '{"error":{"type":"usage_limit_reached"}}';
+  assert.deepEqual(classify(429, undefined, usageBody), { retryable: true, kind: "rate-limit", cooldownMs: 60_000, quarantine: false });
+  assert.deepEqual(classify(429, 6 * 60 * 60_000, usageBody), { retryable: true, kind: "rate-limit", cooldownMs: 6 * 60 * 60_000, quarantine: false });
+  assert.equal(providerExhaustion(429, usageBody, 6 * 60 * 60_000)?.reason, "quota_exhausted");
 });
 
 test("a conversation keeps its credential — moving it would cost the prompt cache", () => {

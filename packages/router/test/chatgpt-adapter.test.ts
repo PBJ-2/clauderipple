@@ -25,6 +25,7 @@ let usageHits = 0;
 const usageAuth: string[] = [];
 let usageDelayMs = 0;
 let turnStates = 0;
+let capacityRetryAfter: string | undefined;
 const usageBody = {
   plan_type: "prolite",
   rate_limit: {
@@ -111,10 +112,11 @@ const backend = http.createServer((req, res) => {
     }
     if (mode === "capacity429") {
       // Measured 2026-11-30: the Codex edge out of capacity, carrying the same 100%-window headers
-      // a quota refusal does. It says the limit is not the account's and must not rest it.
+      // a quota refusal does. It cools briefly instead of parking until the weekly reset.
       res
         .writeHead(429, {
           "content-type": "application/json",
+          ...(capacityRetryAfter !== undefined ? { "retry-after": capacityRetryAfter } : {}),
           "x-codex-plan-type": "prolite",
           "x-codex-primary-used-percent": "100",
           "x-codex-primary-window-minutes": "10080",
@@ -354,18 +356,41 @@ test("HTTP 429 upstream → Anthropic rate_limit_error 429", async () => {
   adapter.clearCooldown("legacy");
 });
 
-test("a capacity refusal from the Codex edge → 429 but the account stays in rotation", async () => {
-  mode = "capacity429";
-  const r = await call(request);
-  assert.equal(r.status, 429);
-  assert.equal(adapter.accountStatus()[0]?.state, "ready", "a capacity refusal is not the account's limit");
-  // The next turn is sent to the backend again instead of being answered locally as "all resting".
-  const before = seen.length;
-  const again = await call(request);
-  assert.equal(again.status, 429);
-  assert.ok(seen.length > before, "the account is still in rotation");
-  assert.equal(adapter.accountStatus()[0]?.state, "ready");
-  adapter.clearCooldown("legacy");
+test("a capacity refusal from the Codex edge → short Retry-After-capped cooldown without recording the 100% quota window", async () => {
+  try {
+    // Give the account a normal 40% quota snapshot first so we can verify capacity 429 does not overwrite it with 100%.
+    usageMode = "ok";
+    await adapter.fetchRateLimits();
+
+    mode = "capacity429";
+    capacityRetryAfter = undefined;
+    const before = seen.length;
+    const r = await call(request);
+    assert.equal(r.status, 429);
+    assert.equal(seen.length, before + 1, "one upstream attempt, no 10-attempt transient retry ladder");
+    assert.equal(r.headers["x-should-retry"], undefined);
+    assert.equal(r.headers["retry-after"], "10", "defaults to 10s rather than the 535755s plan reset");
+    const status = adapter.accountStatus()[0];
+    assert.equal(status?.state, "cooling", "steps aside so another account or fallback can take over");
+    assert.ok((status?.cooldownSeconds ?? 0) > 0 && (status?.cooldownSeconds ?? 0) <= 10);
+    assert.equal(adapter.hasUsable(), false);
+    const quota = status?.quota as { rate_limits?: { primary?: { used_percent?: number } } } | null;
+    assert.equal(quota?.rate_limits?.primary?.used_percent, 40, "capacity 429's 100% headers are not recorded");
+
+    adapter.clearCooldown("legacy");
+    capacityRetryAfter = "205";
+    const beforeCapped = seen.length;
+    const capped = await call(request);
+    assert.equal(capped.status, 429);
+    assert.equal(seen.length, beforeCapped + 1, "one upstream attempt even with Retry-After: 205");
+    assert.equal(capped.headers["retry-after"], "60", "Retry-After is capped at 60s");
+    const cappedStatus = adapter.accountStatus()[0];
+    assert.equal(cappedStatus?.state, "cooling");
+    assert.ok((cappedStatus?.cooldownSeconds ?? 0) > 0 && (cappedStatus?.cooldownSeconds ?? 0) <= 60);
+  } finally {
+    capacityRetryAfter = undefined;
+    adapter.clearCooldown("legacy");
+  }
 });
 
 test("a usage lookup that finds room ends a usage-limit cooldown (limit reset or plan topped up)", async () => {
