@@ -487,7 +487,8 @@ async function status(): Promise<void> {
   rows.push(["probe", `${p.ok ? "ok" : "FAIL"}: ${p.detail} (${p.ms}ms)`]);
   for (const [name, p2] of Object.entries(cfg.providers)) {
     if (p2.type === "command-code") {
-      rows.push([`provider ${name}`, `${p2.transport === "cli" ? "cli" : "api"}: ${(await commandCodeReady(p2)).detail}`]);
+      const mode = p2.transport === "cli" ? "cli" : p2.transport === "api" ? "api" : "provider";
+      rows.push([`provider ${name}`, `${mode}: ${(await commandCodeReady(p2)).detail}`]);
       continue;
     }
     const providerUrl = p2.type === "chatgpt" ? (p2.url ?? "https://chatgpt.com") : p2.type === "anthropic" ? "https://api.anthropic.com" : p2.type === "google" ? (p2.url ?? "https://generativelanguage.googleapis.com") : p2.type === "grok" ? (p2.url ?? GROK_DEFAULT_URL) : p2.url;

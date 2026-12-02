@@ -263,16 +263,24 @@ export type GrokProvider = ProviderLabel & {
 export type CommandCodeProvider = ProviderLabel & {
   type: "command-code";
   /**
-   * `api` (default) calls Command Code's HTTP API with the key `commandcode login` saved in
-   * ~/.commandcode/auth.json. `cli` starts `commandcode -p` per request instead (ARCHITECTURE §4f).
+   * How requests reach Command Code (ARCHITECTURE §4f):
+   * - `"provider"` (default): documented Provider API (`/provider/v1/...`) with a Studio API key (`apiKey` or `COMMAND_CODE_API_KEY`).
+   * - `"api"` (opt-in): direct `/alpha/generate` transport with the CLI key `commandcode login` saved in ~/.commandcode/auth.json.
+   * - `"cli"` (opt-in): spawns `commandcode -p` per request with a mod.
    */
-  transport?: "api" | "cli";
+  transport?: "provider" | "api" | "cli";
+  /** Studio API key for the `"provider"` transport (optional if COMMAND_CODE_API_KEY is set). Never logged. */
+  apiKey?: string;
   /** API base URL. Defaults to https://api.commandcode.ai. */
   url?: string;
   /** Official Command Code executable: model list, version header, and the `cli` transport. Set an absolute path for a background service. */
   cli?: string;
   /** Read the plan's five-hour, weekly and monthly usage for the limits row (default true). */
   limits?: boolean;
+  /** Prefix the system prompt with a one-line identity so the model knows what it is. Default true. */
+  identity?: boolean;
+  /** Fixed text appended to the system prompt. Must stay constant across turns or the prompt cache breaks. */
+  instructionsAppend?: string;
   models?: ProviderModel[];
 };
 
@@ -349,6 +357,7 @@ function googleKeyed(headers: Record<string, string>): Record<string, string> {
  * ordinary path pays for this.
  */
 export function providerFor(provider: Provider, model: string | undefined): Provider {
+  if (provider.type === "command-code") return provider;
   if (!model || !("models" in provider) || !provider.models) return provider;
   const entry = provider.models.find((m) => m.id === model)
     ?? provider.models.find((m) => m.id.replace(/-\d{8}$/, "") === model.replace(/-\d{8}$/, ""));
@@ -1028,12 +1037,21 @@ export function validate(c: Config): string[] {
       }
     } else if (p.type === "command-code") {
       if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli.trim())) errors.push(`provider ${name}: cli must be a non-empty string`);
-      if (p.transport !== undefined && p.transport !== "api" && p.transport !== "cli") errors.push(`provider ${name}: transport must be "api" or "cli"`);
+      if (p.transport !== undefined && p.transport !== "provider" && p.transport !== "api" && p.transport !== "cli") {
+        errors.push(`provider ${name}: transport must be "provider", "api" or "cli"`);
+      }
+      if (p.apiKey !== undefined) {
+        if (typeof p.apiKey !== "string") errors.push(`provider ${name}: apiKey must be a string`);
+        else if (p.apiKey.trim()) {
+          const problem = headerValueProblem(p.apiKey.trim());
+          if (problem) errors.push(`provider ${name}: apiKey cannot be sent as a header: ${problem}`);
+        }
+      }
       if (p.url !== undefined && (typeof p.url !== "string" || !/^https?:\/\//.test(p.url))) errors.push(`provider ${name}: url must start with http:// or https://`);
       if (p.models !== undefined) {
         if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
-        else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
-          errors.push(`provider ${name}: a command-code model cannot set wire, url or authHeader`);
+        else if (p.models.some((m) => (m.wire !== undefined && m.wire !== "chat" && m.wire !== "responses" && m.wire !== "anthropic") || m.url !== undefined || m.authHeader !== undefined)) {
+          errors.push(`provider ${name}: a command-code model cannot set url, authHeader or wire "google"`);
         }
       }
     } else if (p.type === "grok") {

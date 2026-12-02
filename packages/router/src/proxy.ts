@@ -14,9 +14,11 @@
 //   - connect-level upstream failures feed UpstreamHealth
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import type { Duplex } from "node:stream";
@@ -44,6 +46,7 @@ import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/op
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import { handleCommandCode } from "./providers/command-code/index.ts";
 import { commandCodeEffort } from "./providers/command-code/api.ts";
+import { commandCodeHome } from "./providers/command-code/shared.ts";
 import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
@@ -648,7 +651,7 @@ export class Proxy {
     const digest = (value: unknown): string => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
     for (const [name, provider] of Object.entries(cfg.providers)) {
       const authentication = Object.entries(provider).filter(([field]) =>
-        ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home"].includes(field));
+        ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home", "transport", "cli"].includes(field));
       const credentials = digest(authentication);
       const config = digest([...authentication, ...Object.entries(provider).filter(([field]) =>
         ["url", "models", "wire"].includes(field))]);
@@ -1699,7 +1702,7 @@ export class Proxy {
             if (td === "refuse") {
               const out = JSON.stringify(THREAD_UNSUPPORTED);
               res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
-              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true });
+              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true, ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "thread-continue" });
               return;
             }
             if (td === "strip") stripThreadFields(json);
@@ -1708,11 +1711,22 @@ export class Proxy {
             const routeEffort = commandCodeEffort(effortOf(json), provider, route.model);
             if (routeEffort) record.effort = routeEffort;
             else delete record.effort;
-            tag = `COMMAND CODE ${route.tag} effort=${routeEffort ?? "-"}`;
+            const mode = provider.transport === "cli" ? "cli" : provider.transport === "api" ? "api" : "provider";
+            tag = `COMMAND CODE ${route.tag} mode=${mode} effort=${routeEffort ?? "-"}`;
             try {
-              const outcome = await handleCommandCode(res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
-              finish(String(outcome.status), outcome.bytes, outcome.note, outcome.status >= 400, outcome);
+              const o = await handleCommandCode(req, res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
+              if (o.status >= 400) {
+                this.pool.penalise(route.provider, "default", o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
+              } else if (o.status > 0) {
+                this.pool.succeed(route.provider, "default");
+              }
+              if (!path.startsWith("/v1/messages/count_tokens")) {
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
+              }
+              finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...o, ...(searchAttempted ? { upstreamCalled: undefined } : {}) });
             } catch (error) {
+              if (!res.destroyed && !req.aborted) this.recordOutcome(route.provider, 0);
               const out = JSON.stringify({ type: "error", error: { type: "api_error", message: "ClaudeRipple could not prepare the Command Code request." } });
               if (!res.headersSent && !res.destroyed) res.writeHead(502, { "content-type": "application/json" }).end(out);
               else if (!res.destroyed) res.destroy();
@@ -2785,11 +2799,24 @@ export class Proxy {
     const headers = ("headers" in provider && provider.headers) || {};
     const configured = this.deps.config().providers[name] ?? provider;
     const configuredHeaders = ("headers" in configured && configured.headers) || {};
-    const fingerprint = crypto.createHash("sha256").update(JSON.stringify(
-      Object.entries(configuredHeaders).map(([key, value]): [string, string] => [key.toLowerCase(), value]).sort(([a], [b]) => a.localeCompare(b)),
-    )).digest("hex");
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
+      headers: Object.entries(configuredHeaders).map(([key, value]): [string, string] => [key.toLowerCase(), value]).sort(([a], [b]) => a.localeCompare(b)),
+      ...(configured.type === "command-code" ? {
+        transport: configured.transport ?? "provider",
+        apiKey: configured.apiKey ?? "",
+        cli: configured.cli ?? "",
+        envKey: configured.transport === "cli" ? "" : (process.env.COMMAND_CODE_API_KEY ?? ""),
+        authMtime: configured.transport === "api" ? (() => {
+          try { return String(fs.statSync(path.join(commandCodeHome(), "auth.json")).mtimeMs); }
+          catch { return ""; }
+        })() : "",
+      } : {}),
+    })).digest("hex");
     const previous = this.implicitCredentialHeaders.get(name);
-    if (previous !== undefined && previous !== fingerprint) this.pool.clear(name, "default");
+    if (previous !== undefined && previous !== fingerprint) {
+      this.pool.clear(name, "default");
+      if (configured.type === "command-code") this.providerHealth.clear(name);
+    }
     this.implicitCredentialHeaders.set(name, fingerprint);
     return [{ id: "default", headers }];
   }
