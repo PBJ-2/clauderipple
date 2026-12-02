@@ -9,14 +9,14 @@ import http from "node:http";
 import { allowLongSilences, fetchWithRetry } from "../src/providers/retry.ts";
 
 /** A server that answers from a script, recording how many times it was asked. */
-async function server(replies: { status: number; body?: string }[]): Promise<{ url: string; calls: () => number; close: () => Promise<void> }> {
+async function server(replies: { status: number; headers?: Record<string, string>; body?: string }[]): Promise<{ url: string; calls: () => number; close: () => Promise<void> }> {
   let n = 0;
   const s = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       const r = replies[Math.min(n, replies.length - 1)]!;
       n++;
-      res.writeHead(r.status, { "content-type": "application/json" }).end(r.body ?? "{}");
+      res.writeHead(r.status, { "content-type": "application/json", ...(r.headers ?? {}) }).end(r.body ?? "{}");
     });
   });
   await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", resolve));
@@ -82,6 +82,24 @@ test("a 401, 429 or 400 is not retried — the same provider refuses the identic
       assert.equal(res.status, status);
       assert.equal(s.calls(), 1, `a ${status} is asked once, not until the ceiling`);
     } finally { await s.close(); }
+  }
+});
+
+test("Codex capacity 429 stops after one attempt instead of running the 10-attempt transient retry ladder", async () => {
+  const bodies = [
+    JSON.stringify({ error: { type: "rate_limit_error", code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" } }),
+    JSON.stringify({ error: { message: "Server is temporarily limiting requests (not your usage limit)" } }),
+  ];
+  for (const body of bodies) {
+    for (const headers of [undefined, { "retry-after": "205" }]) {
+      const s = await server([{ status: 429, ...(headers ? { headers } : {}), body }, { status: 200 }]);
+      try {
+        const res = await fetchWithRetry(s.url, { method: "POST", body: "{}" }, { log: noop, attempts: 10 });
+        assert.equal(res.status, 429);
+        assert.equal(await res.text(), body);
+        assert.equal(s.calls(), 1, "capacity 429 steps aside immediately without retrying on the same account");
+      } finally { await s.close(); }
+    }
   }
 });
 

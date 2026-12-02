@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { ChatGptProvider, ProviderModel } from "../../config.ts";
 import type { Logger } from "../../log.ts";
-import { CredentialPool, pinnedCredential, retryAfterMs } from "../../pool.ts";
+import { CredentialPool, pinnedCredential, retryAfterMs, UPSTREAM_AT_CAPACITY } from "../../pool.ts";
 import { CODEX_LOGIN_ID, ChatGptAccountPool, type ChatGptAccountSummary, type ChatGptCredential, type FetchLike } from "./accounts.ts";
 import { SseParser } from "./sse.ts";
 import { fetchWithRetry } from "../retry.ts";
@@ -1018,9 +1018,8 @@ export class ChatGptAdapter {
         continue;
       }
 
-      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
-
       if (upstream.ok && upstream.body) {
+        this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
         this.pool.succeed(this.name, credential.id);
         this.activeOwner = credential.ownerId;
         return { kind: "ok", upstream, credential };
@@ -1031,6 +1030,13 @@ export class ChatGptAdapter {
       const safeText = redactErrorText(text, [...credentialHeaderValues(Object.entries(upstreamHeaders)), credential.accountId]);
       const status = upstream.status;
       this.log.warn(`chatgpt ${this.name}: account ${credential.ownerId.slice(0, 8)} answered ${status}: ${safeText.slice(0, 400)}`);
+      const capacityRefusal = status === 429 && UPSTREAM_AT_CAPACITY.test(text);
+      const snapshot = rateLimitsFromHeaders(upstream.headers);
+      // Record the window even on a refusal, except on a backend-capacity 429: its 100%-window
+      // headers describe the plan window rather than this refusal, so recording them would park the
+      // account, trip usage-cap holds, or leave `/api/mod-options` marking the provider unusable
+      // once the short capacity cooldown expires.
+      if (!capacityRefusal) this.noteRateLimits(credential, snapshot);
       const credentialRefused = status === 401 || (status === 403 && looksLikeAuth(text));
 
       if (credentialRefused) {
@@ -1051,14 +1057,18 @@ export class ChatGptAdapter {
       }
 
       const headerRecord = Object.fromEntries(upstream.headers.entries());
-      const snapshot = rateLimitsFromHeaders(upstream.headers);
       const retryHeader = headerRecord["retry-after"] ? retryAfterMs({ "retry-after": headerRecord["retry-after"] }) : undefined;
       // The account was refused, so whatever credits the headers report did not carry it past the window.
-      const waitMs = retryHeader ?? exhaustedForMs(snapshot, Date.now(), false) ?? retryAfterMs(headerRecord);
+      // For a capacity 429, ignore the plan-window reset headers and honour only an explicit Retry-After
+      // (capped by `classify` so the account steps aside briefly and comes back quickly).
+      const waitMs = capacityRefusal
+        ? retryHeader
+        : retryHeader ?? exhaustedForMs(snapshot, Date.now(), false) ?? retryAfterMs(headerRecord);
       // A refusal here is a rest, never a pool quarantine: "sign in again" is the store's to say
       // (needsReauth, above), and a quarantine would outlive the new token a sign-in brings.
       const verdict = this.pool.penalise(this.name, credential.id, credentialRefused ? 403 : status, waitMs, text);
-      last = { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}), ...(status === 429 && waitMs ? { retryAfterSeconds: Math.ceil(waitMs / 1000) } : {}) };
+      const replyWaitMs = capacityRefusal ? (verdict.retryable ? verdict.cooldownMs : undefined) : waitMs;
+      last = { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}), ...(status === 429 && replyWaitMs ? { retryAfterSeconds: Math.ceil(replyWaitMs / 1000) } : {}) };
       if (!verdict.retryable) return last;
       tried.add(credential.ownerId);
     }
