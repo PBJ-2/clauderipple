@@ -101,8 +101,8 @@ test('keyed iOS/Android encrypt localized private content, authenticate it, pers
     assert.notEqual(sent[0]!.data.e, sent[1]!.data.e, 'random nonce per device');
     sent.length = 0;
     await restored.onEvent('s', permission);
-    assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `승인 필요 · ${secret}: ${secret}`);
-    assert.equal((decrypt(sent[1]!.data.e!, key) as { body: string }).body, `Needs approval · ${secret}: ${secret}`);
+    assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `승인 요청 · Private prompt output path error: ${secret}`);
+    assert.equal((decrypt(sent[1]!.data.e!, key) as { body: string }).body, `Approval needed · Private prompt output path error: ${secret}`);
     sent.length = 0;
     await restored.onEvent('s', failed);
     assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `실패 · ${secret}`);
@@ -123,7 +123,7 @@ test('private copy clips unicode, flattens markdown, uses folder and fixed-copy 
   assert.equal(Array.from(clipped.body).length, 180);
   assert.ok(!clipped.title.includes('�'));
   assert.equal(pushContent(done, 'en', {}, 'Work finished').body, 'Work finished');
-  assert.equal(pushContent({ kind: 'permission' }, 'ko', { tool: 'Bash', summary: 'npm test' }, '승인을 기다립니다').body, '승인 필요 · Bash: npm test');
+  assert.equal(pushContent({ kind: 'permission' }, 'ko', { tool: 'Bash', summary: 'npm test' }, '승인을 기다립니다').body, '승인 요청 · 명령 실행: npm test');
   assert.equal(pushContent({ kind: 'result', ok: false }, 'en', { error: 'timeout' }, 'Work failed').body, 'Failed · timeout');
 });
 

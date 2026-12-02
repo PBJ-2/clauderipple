@@ -1,6 +1,6 @@
 // Downgrade at the connection boundary only: logs and other clients retain the full truth.
 import { handoffUnavailableText } from "./handoff.ts";
-import { CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SettingsResult } from "./protocol.ts";
+import { CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SessionSummary, type SettingsResult } from "./protocol.ts";
 
 export function clientFeatures(value: unknown): Set<ClientFeature> {
   return new Set(CLIENT_FEATURES.filter(feature => Array.isArray(value) && value.includes(feature)));
@@ -28,6 +28,20 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
   // Replace unsupported metadata instead of inflating a page beyond the event log's frame budget.
   const { files: _files, ...legacy } = next;
   return { ...legacy, images: [...(next.images ?? []), ...placeholders] };
+}
+
+/**
+ * An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
+ * that is running now (`sending`) is left out of its list: it sees the queue as it was before such items were listed.
+ */
+export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
+  if (features.has("queueSending")) return sessions;
+  return sessions.map(session => {
+    if (!session.queue?.some(item => item.sending)) return session;
+    const { queue, ...rest } = session;
+    const waiting = queue.filter(item => !item.sending);
+    return waiting.length ? { ...rest, queue: waiting } : rest;
+  });
 }
 
 export function settingsResponse(reqId: string, result: SettingsResult, features: ReadonlySet<ClientFeature>): HostMsg {

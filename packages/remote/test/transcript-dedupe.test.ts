@@ -68,7 +68,8 @@ test("a re-appended block after a bridge-session line emits no duplicate events"
     line({ type: "assistant", uuid: "a2", message: { id: "m2", model: "model", content: [{ type: "text", text: "new answer" }] } }));
   await sessions.pollDesktop();
   const events = f.events(sessions);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1", "a2"]);
+  // A text line's row is keyed by its message and its block's place there (desktop.ts MessageKeys).
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0", "m2:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1, "the copied prompt is not shown twice");
 });
 
@@ -83,7 +84,8 @@ test("the dedupe survives a host restart", async t => {
   const second = f.open();
   await second.pollDesktop();
   const events = f.events(second);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1", "a2"]);
+  // A text line's row is keyed by its message and its block's place there (desktop.ts MessageKeys).
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0", "m2:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1);
 });
 
@@ -93,7 +95,7 @@ test("an import of a transcript that already holds a re-appended block emits eac
   const sessions = f.open();
   sessions.log(id);
   const events = f.events(sessions);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1"]);
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1);
 });
 
@@ -151,7 +153,7 @@ test("both versions of one line replayed after a reconnect are copies, and a new
   // A reconnect re-appends the same block: both versions were emitted once and neither is new.
   fs.appendFileSync(f.file, line({ type: "bridge-session" }) + line(partial) + line(completed));
   await sessions.pollDesktop();
-  const texts = () => f.events(sessions).filter(e => e.kind === "assistant" && e.msg === "a3").map(e => e.kind === "assistant" ? e.text : "");
+  const texts = () => f.events(sessions).filter(e => e.kind === "assistant" && e.msg === "m3:0").map(e => e.kind === "assistant" ? e.text : "");
   assert.deepEqual(texts(), ["half an answer", "half an answer, finished"]);
   // A third version under that uuid is a real rewrite and is emitted.
   fs.appendFileSync(f.file, line({ ...partial, message: { ...partial.message, content: [{ type: "text", text: "the whole answer" }] } }));

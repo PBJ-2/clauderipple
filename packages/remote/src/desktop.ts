@@ -15,7 +15,7 @@ import { artifactOf } from "./artifact.ts";
 import { PERMISSION_MODES, type BackgroundTask, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
-import { BackgroundActivity } from "./background-activity.ts";
+import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
 export { nextPlan } from "./task-plan.ts";
 
@@ -228,13 +228,36 @@ function text(content: unknown): string {
     return block?.type === "text" ? [str(block.text)] : block?.type === "image" ? ["[image]"] : [];
   }).join("\n\n");
 }
+/** The Claude app puts its own context (a side session's report, a hook's note) in system-reminder
+ * blocks ahead of the person's words in the same message (2026-12-01: a reply to a closing box,
+ * "사다리 고쳤어", came after a side session's report and was dropped with it). The words after are theirs. */
+const LEADING_REMINDER = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/;
+function withoutLeadingReminders(body: string): string {
+  let rest = body;
+  while (LEADING_REMINDER.test(rest)) rest = rest.replace(LEADING_REMINDER, "");
+  return rest.trim();
+}
+/** The message's content with those leading reminders taken off, as the person's bubble shows it. */
+function humanContent(content: unknown): unknown {
+  if (typeof content === "string") return withoutLeadingReminders(content);
+  if (!Array.isArray(content)) return content;
+  const blocks = [...content];
+  while (blocks.length) {
+    const block = object(blocks[0]);
+    if (block?.type !== "text") break;
+    const rest = withoutLeadingReminders(str(block.text));
+    if (rest) { blocks[0] = { ...block, text: rest }; break; }
+    blocks.shift();
+  }
+  return blocks;
+}
 function prompt(r: RecordValue): string {
   if (r.type !== "user" || r.isSidechain === true || r.isMeta === true) return "";
   // The summary compaction writes is a user line the app hides (isCompactSummary, isVisibleInTranscriptOnly;
   // seen 2026-11-19): it is neither the person's words nor the start of a turn.
   if (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true) return "";
   const message = object(r.message);
-  const body = text(message?.content).trim();
+  const body = withoutLeadingReminders(text(message?.content).trim());
   // CLI-generated command/context messages are not the person's first prompt.
   return /^(<local-command-|<command-name>|<system-reminder>|\[Request interrupted)/.test(body) ? "" : body;
 }
@@ -245,14 +268,44 @@ function humanPrompt(r: RecordValue): string {
   return body && !/^<task-notification>/.test(body) ? body : "";
 }
 function title(value: string): string { return value.trim().replace(/\s+/g, " ").slice(0, 160); }
+/** The text of a user line that may be the engine's interruption marker: a content array of exactly one
+ * text block, as every top-level and worker marker is written (170 top-level ones read 2026-12-01), or a
+ * plain string. Anything else (a tool result, a message with more blocks) is not a marker. */
+function markerText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
+}
+/** The person stopped the main turn (Esc or the stop button). */
+const interrupted = (r: RecordValue): boolean => r.type === "user" && /^\[Request interrupted/.test(markerText(object(r.message)?.content));
 
 /** A subagent's running state while its parent transcript is converted; `input` lets a terminal
  * event re-resolve its model once its own transcript has written one. */
-export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean }
+export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean; /** when a SendMessage resumed it: a stop the worker's transcript shows from before this is the earlier run's */ resumedAt?: number }
 /** Workers a notification has ended, by call id and by task id, for the notifications that repeat
  * (keyed by the scan's state map, which lives as long as the scan or the live tail does). */
 type EndedWorker = SubagentState & { toolUseId: string };
 const endedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** Workers that finished at their own tool result (no notification), by agent id, so a SendMessage can resume one. */
+const finishedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** A worker's terminal state from its own transcript counts only if the transcript was written after
+ * the resume that started this run: until then its last record is the earlier run's final answer. */
+/** A worker leaves the running state: kept by agent id (its task id, or the id its sync result gave) in
+ * case a SendMessage wakes it again. */
+function retireWorker(state: Map<string, SubagentState> | undefined, toolUseId: string, agentId?: string): void {
+  const gone = state?.get(toolUseId);
+  if (!state || !gone) return;
+  const id = agentId || gone.taskId;
+  if (id) {
+    const kept = finishedWorkers.get(state) ?? new Map<string, EndedWorker>();
+    kept.set(id, { ...gone, taskId: id, toolUseId });
+    finishedWorkers.set(state, kept);
+  }
+  state.delete(toolUseId);
+}
+function settledTerminal<T extends { terminal: AgentTerminal; lastAt?: number | null }>(running: SubagentState, info: T): AgentTerminal {
+  if (!info.terminal || running.resumedAt === undefined) return info.terminal;
+  return (info.lastAt ?? 0) > running.resumedAt ? info.terminal : null;
+}
 /** How to convert one transcript. Omitting it is the top-level session: sidechain records are skipped
  * and no subagent events are produced. The sub pass reads a subagent's own transcript instead. */
 export interface SubagentContext {
@@ -262,7 +315,47 @@ export interface SubagentContext {
   state?: Map<string, SubagentState>;
   /** What a subagent's own transcript reports: the model that answered, its steps, its description
    * (meta.json), and its confirmed terminal state, if any. */
-  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number };
+  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; /** when its transcript's last record was written */ lastAt?: number | null };
+  /** Gives a text line the key its words streamed under (MessageKeys); without it a line keeps its uuid. */
+  keys?: MessageKeys;
+}
+
+/** The key a Claude app turn's text block streams under before its transcript line exists: the
+ * message's id and the block's index in it (`content_block_start.index`). */
+export const streamKey = (message: string, index: number): string => `${message}:${index}`;
+
+/**
+ * The key a text line's row takes, so its transcript line replaces the row its words streamed into
+ * (sessions.ts `DesktopStream`, measured 2026-12-01). Remote Control streams a turn's text as it is
+ * written, while the Claude app writes the message's lines only once the whole message has ended
+ * (a thinking line reached the file 23 s after its block closed, behind a long tool input). Every
+ * line holds exactly one content block, in the message's block order (495 and 1,008 lines checked), so
+ * a line's place among its message's lines is the block's stream index. The stream also names the
+ * line's uuid when the block closes (its durable `assistant` event); that pairing is kept as an alias
+ * and wins, so a block the transcript left out cannot shift the key. Both maps are bounded: a
+ * message's lines are written together, long before 512 others follow.
+ */
+export class MessageKeys {
+  private lines = new Map<string, string[]>();
+  private aliases = new Map<string, string>();
+  /** Record `uuid` as the next line of `message` (a line seen again keeps its place). */
+  note(message: string, uuid: string): void {
+    let list = this.lines.get(message);
+    if (!list) {
+      list = [];
+      this.lines.set(message, list);
+      if (this.lines.size > 512) this.lines.delete(this.lines.keys().next().value!);
+    }
+    if (!list.includes(uuid)) list.push(uuid);
+  }
+  /** The stream named the key of the block line `uuid` holds. */
+  alias(uuid: string, key: string): void {
+    this.aliases.set(uuid, key);
+    if (this.aliases.size > 512) this.aliases.delete(this.aliases.keys().next().value!);
+  }
+  key(message: string, uuid: string): string {
+    return this.aliases.get(uuid) ?? streamKey(message, Math.max(0, this.lines.get(message)?.indexOf(uuid) ?? 0));
+  }
 }
 
 /**
@@ -341,6 +434,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   // The line's uuid is the identity a re-append repeats; records without one keep today's behaviour.
   const src = str(r.uuid);
   const srcHash = src ? lineFingerprint(r) : 0;
+  // A line's place in its message counts lines the log already holds too, or a later line's key would shift.
+  const messageId = r.type === "assistant" ? str(object(r.message)?.id) : "";
+  if (subs?.keys && messageId && src && !sidechain) subs.keys.note(messageId, src);
   // A copy Remote Control re-appends after a reconnect is skipped before conversion, so it changes
   // no state: re-running it would replace a running worker's entry with a fresh one and lose the
   // `taskId` its result carried, leaving its completion unrecognised, and a finished worker's line
@@ -351,7 +447,10 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   const queued = r.type === "attachment" && object(r.attachment)?.type === "queued_command" ? str(object(r.attachment)?.prompt) : "";
   if (r.type === "user" || queued) {
     const content = text(message?.content).trim();
-    const p = queued || (content.startsWith("<task-notification>") || sidechain ? content : prompt(r));
+    // A worker's own compaction writes its summary as a user line the app hides, as at the top level
+    // (isCompactSummary, isVisibleInTranscriptOnly; 15 in 536 worker transcripts, 2026-12-01).
+    const hidden = sidechain && (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true);
+    const p = queued || (content.startsWith("<task-notification>") || sidechain ? hidden ? "" : content : prompt(r));
     const notification = /^<task-notification>[\s\S]*<\/task-notification>$/.test(p);
     if (notification) {
       for (const [notice] of p.matchAll(/<task-notification>[\s\S]*?<\/task-notification>/g)) {
@@ -382,10 +481,10 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
           if (gone.taskId) kept.set(gone.taskId, worker);
           endedWorkers.set(state, kept);
         }
-        state?.delete(toolUseId);
+        retireWorker(state, toolUseId);
       }
     } else if (p && r.type === "user") {
-      const converted = messageContent(message?.content, sink, scope);
+      const converted = messageContent(humanContent(message?.content), sink, scope);
       bodies.push({ kind: "user", ...converted, clientMsgId: str(r.uuid) });
     }
     for (const value of Array.isArray(message?.content) ? message.content : []) {
@@ -407,7 +506,21 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         if (running && resolve && !launched) {
           const info = resolve(b.tool_use_id, running.input);
           bodies.push({ kind: "subagent", toolUseId: b.tool_use_id, sub: `sub-${b.tool_use_id}`, description: running.description, model: info.model ?? running.model, ...effortField(info), status: b.is_error === true ? "failed" : "done", steps: info.steps });
-          state?.delete(b.tool_use_id);
+          retireWorker(state, b.tool_use_id, str(result?.agentId));
+        }
+        // A SendMessage that woke a finished worker (`resumedAgentId`) runs it again, under its first call, until its next notification.
+        const resumedId = b.is_error === true ? "" : resumedAgentId(result);
+        const finished = resumedId && state && resolve ? finishedWorkers.get(state)?.get(resumedId) : undefined;
+        if (finished && state && resolve && !state.has(finished.toolUseId)) {
+          const { toolUseId, resumedAt: _earlier, ...worker } = finished;
+          const info = resolve(toolUseId, worker.input);
+          const revived: SubagentState = { ...worker, taskId: resumedId, background: true, model: info.model ?? worker.model, steps: info.steps, bytes: info.bytes ?? 0, ...(at !== null ? { resumedAt: at } : {}) };
+          state.set(toolUseId, revived);
+          finishedWorkers.get(state)?.delete(resumedId);
+          // The end it had is over: its next notification is a new report, not a repeat of the old one.
+          const kept = endedWorkers.get(state);
+          kept?.delete(toolUseId); kept?.delete(resumedId);
+          bodies.push({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: revived.description, model: revived.model, ...effortField(info), ...backgroundField(revived), status: "running", steps: info.steps });
         }
       }
     }
@@ -440,7 +553,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
     const delivered = tools.flatMap(tool => tool.files ?? []);
     body.images.push(...fileImages(delivered));
     body.files.push(...unshownFiles(delivered));
-    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
+    // A text line takes the key its words streamed under (MessageKeys), so it replaces that row in place.
+    const spoken = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "text");
+    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: spoken ? subs!.keys!.key(messageId, src) : str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
   } else if (r.type === "result") {
     const ok = r.subtype === "success" && r.is_error !== true;
     bodies.push({ kind: "result", ok, ...(!ok ? { error: str(r.result) || str(r.subtype) } : {}), ms: typeof r.duration_ms === "number" ? r.duration_ms : 0, turns: typeof r.num_turns === "number" ? r.num_turns : 0 });
@@ -477,7 +592,7 @@ function turnStep(r: RecordValue): boolean | null {
   if (r.type === "system" && r.subtype === "stop_hook_summary") return r.preventedContinuation === true;
   if (r.type === "user") {
     const content = object(r.message)?.content;
-    if (typeof content === "string" && /^\[Request interrupted/.test(content)) return false;
+    if (interrupted(r)) return false;
     return prompt(r) || (Array.isArray(content) && content.some(b => object(b)?.type === "tool_result")) ? true : null;
   }
   if (r.type === "assistant") {
@@ -506,14 +621,12 @@ type AgentTerminal = "done" | "stopped" | null;
 function agentTerminal(r: RecordValue | null): AgentTerminal {
   const message = object(r?.message);
   const content = message?.content;
-  if (r?.type === "user") {
-    const marker = typeof content === "string" ? content : Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
-    return /^\[Request interrupted by user(?: for tool use)?\]$/.test(marker) ? "stopped" : null;
-  }
+  if (r?.type === "user") return /^\[Request interrupted by user(?: for tool use)?\]$/.test(markerText(content)) ? "stopped" : null;
   return r?.type === "assistant" && ["end_turn", "stop_sequence"].includes(str(message?.stop_reason)) &&
     !(Array.isArray(content) && content.some(b => object(b)?.type === "tool_use")) ? "done" : null;
 }
-function agentStatus(file: string): AgentTerminal {
+/** `after`: when this run began (a SendMessage resume); a stop written at or before it is the earlier run's. */
+function agentStatus(file: string, after?: number | null): AgentTerminal {
   let fd: number;
   try { fd = fs.openSync(file, "r"); } catch { return null; }
   try {
@@ -522,7 +635,10 @@ function agentStatus(file: string): AgentTerminal {
     const end = Buffer.alloc(1);
     if (!size || fs.readSync(fd, end, 0, 1, size - 1) !== 1 || end[0] !== 10) return null;
     const last = windowLines(fd, size, true).filter(Boolean).at(-1);
-    return agentTerminal(last ? record(last) : null);
+    const lastRecord = last ? record(last) : null;
+    const wrote = typeof lastRecord?.timestamp === "string" ? Date.parse(lastRecord.timestamp) : NaN;
+    if (typeof after === "number" && Number.isFinite(wrote) && wrote <= after) return null;
+    return agentTerminal(lastRecord);
   } finally { fs.closeSync(fd); }
 }
 /** Whether a worker has a confirmed terminal record, notification or not. */
@@ -611,7 +727,7 @@ export class BackgroundTasks {
       if (Number.isFinite(at)) this.turnStartedAt = at;
       this.planState.newTurn();
     }
-    else if (r.type === "user" && typeof content === "string" && /^\[Request interrupted/.test(content)) this.turnStartedAt = null;
+    else if (interrupted(r)) this.turnStartedAt = null;
     else if (r.type === "assistant" && Array.isArray(content) && !content.some(b => object(b)?.type === "tool_use") &&
       ["end_turn", "stop_sequence"].includes(str(object(r.message)?.stop_reason))) this.turnStartedAt = null;
     // A notification that arrives mid-turn is queued, not written as a user line: the transcript has it
@@ -653,6 +769,8 @@ export class DesktopSessions {
   private tailSubs = new Map<string, Map<string, SubagentState>>();
   /** Per-session record of the lines a tail's restart seed read, so a later copy of one is skipped. */
   private tailCopies = new Map<string, LineCopies>();
+  /** Per-session text-line keys (MessageKeys), shared by the tail and the stream that names them. */
+  private tailKeys = new Map<string, MessageKeys>();
   /** session → toolUseId → agentId, rebuilt when the subagents directory changes. */
   private agentMaps = new Map<string, { at: number; map: Map<string, string> }>();
   /** Per worker transcript: how far it was read and what that read found, so a pass resumes (see readSubTranscript). */
@@ -798,7 +916,7 @@ export class DesktopSessions {
   /** Tail complete transcript lines into an existing host log; never write the transcript.
    * `seen` skips a line whose uuid the log already emitted (issue #126, 2026-11-05); the seed scan below
    * consults no log but skips a line a copy repeated inside the file itself. */
-  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean): number {
+  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean, read?: (src: string) => void): number {
     const source = this.sources.get(id);
     if (!source) return offset;
     const fd = this.open(source.file);
@@ -818,32 +936,46 @@ export class DesktopSessions {
         const seeded = state;
         const copies = new LineCopies();
         this.tailCopies.set(id, copies);
+        const keys = this.keysFor(id);
         scanLines(fd, Math.min(offset, size), line => {
           if (copies.copy(line)) return;
-          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve });
+          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve, keys });
         });
       }
       // The seeded span's lines may have no identity in the log (an SDK handoff writes its events
       // without one), so a copy of them after the offset is caught by the seed's own record (#126).
       const copies = this.tailCopies.get(id);
+      const keys = this.keysFor(id);
       const next = scanLines(fd, size, line => {
         if (copies?.recorded(line)) return;
-        for (const body of transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve }, seen).bodies) visit(body);
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve, keys }, seen);
+        for (const body of parsed.bodies) visit(body);
+        // Every line read is reported, with or without events (a blank text block makes none).
+        if (parsed.src) read?.(parsed.src);
       }, offset);
       // Worker transcripts grow independently of the parent, even once their model is known.
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
         const model = info.model ?? running.model;
-        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !info.terminal) continue;
+        const terminal = settledTerminal(running, info);
+        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !terminal) continue;
         running.model = model;
         running.steps = info.steps;
         running.bytes = info.bytes ?? 0;
-        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: info.terminal ?? "running", steps: info.steps });
-        if (info.terminal) state.delete(toolUseId);
+        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
+        if (terminal) retireWorker(state, toolUseId);
       }
       return next;
     } finally { fs.closeSync(fd); }
   }
+
+  private keysFor(id: string): MessageKeys {
+    let keys = this.tailKeys.get(id);
+    if (!keys) { keys = new MessageKeys(); this.tailKeys.set(id, keys); }
+    return keys;
+  }
+  /** Remote Control named the line `uuid` of a block that streamed under `key`: its row keeps that key. */
+  nameStreamedLine(id: string, uuid: string, key: string): void { this.keysFor(id).alias(uuid, key); }
 
   backgroundTasks(id: string): number { return this.backgroundTaskList(id).length; }
   backgroundTaskHistory(id: string): BackgroundTask[] { return this.backgroundState(id).history; }
@@ -860,7 +992,8 @@ export class DesktopSessions {
     };
     // Work begun before the live process started cannot still run in it: a restarted app or CLI
     // lost it without writing an end to the transcript (#176). The registry's startedAt is the
-    // process's own start; schedules are left alone (a durable cron outlives its process).
+    // process's own start. Only a durable cron outlives its process: CronCreate answers `durable: false`
+    // for a session-only one ("dies when Claude exits", 2026-11-05), and that one goes with it.
     // A wakeup the model scheduled for itself (ScheduleWakeup) is one-shot and lives in its process, as
     // other work does; once its time is a few minutes past it has fired, and only a new call would
     // schedule another (2026-11-20: a 11-09 wakeup still read "running"). With no process holding the
@@ -869,10 +1002,10 @@ export class DesktopSessions {
     const processStart = registered?.startedAt;
     const gone = !registered && !this.externalProcess(id);
     const now = (this.opts.now ?? Date.now)();
-    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.id === WAKEUP_ID;
+    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.durable !== true;
     const active: BackgroundTask[] = [], history = (tracker?.history ?? []).map(withEffort), lost: BackgroundTask[] = [];
     for (const task of (tracker?.list ?? []).map(withEffort)) {
-      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`)) : null;
+      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`), task.startedAt) : null;
       if (state) history.unshift({ ...task, state });
       else if (inProcess(task) && (gone || processStart !== undefined && task.startedAt !== null && task.startedAt < processStart)) lost.push({ ...task, state: "unknown" });
       // Its prompt waits for a running turn, then runs as the next one: that turn's end says it fired.
@@ -934,11 +1067,11 @@ export class DesktopSessions {
   }
 
   /** What a worker's own transcript reports, for its parent's subagent events. */
-  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number } {
+  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; lastAt?: number | null } {
     const source = this.sources.get(id);
     const agentId = source ? this.agentMap(id).get(toolUseId) : undefined;
     let model = "", steps = 0, description = "", bytes = 0, effort = "";
-    let terminal: AgentTerminal = null;
+    let terminal: AgentTerminal = null, lastAt: number | null = null;
     if (source && agentId) {
       const dir = this.subagentsDir(source);
       const meta = record(safeRead(path.join(dir, `agent-${agentId}.meta.json`)));
@@ -952,14 +1085,15 @@ export class DesktopSessions {
       steps = read.steps;
       terminal = read.terminal;
       bytes = read.bytes;
+      lastAt = read.lastAt;
     }
-    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes };
+    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes, lastAt };
   }
 
   /** The model that answered, its step count and terminal state, streamed without a full-file buffer. */
-  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number } {
+  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number; lastAt: number | null } {
     let fd: number;
-    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0 }; }
+    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0, lastAt: null }; }
     try {
       const stat = fs.fstatSync(fd);
       const size = stat.size;
@@ -982,7 +1116,8 @@ export class DesktopSessions {
       this.subScans.set(file, resumed);
       if (this.subScans.size > 500) this.subScans.delete(this.subScans.keys().next().value!);
       const terminal = resumed.bytes === size ? agentTerminal(resumed.last) : null;
-      return { model: resumed.model, steps: resumed.steps, terminal, bytes: resumed.bytes };
+      const wrote = typeof resumed.last?.timestamp === "string" ? Date.parse(resumed.last.timestamp) : NaN;
+      return { model: resumed.model, steps: resumed.steps, terminal, bytes: resumed.bytes, lastAt: Number.isFinite(wrote) ? wrote : null };
     } finally { fs.closeSync(fd); }
   }
 
@@ -1035,9 +1170,10 @@ export class DesktopSessions {
       });
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       return log;
@@ -1162,10 +1298,12 @@ export class DesktopSessions {
     try { return fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
   }
 
-  /** Whether the transcript's newest turn ended ok, from the tail window; null when it holds no
-   * result record at all. A Mac session the host is not tailing offers no other word on how its
-   * turn ended, so this is what turns an alert's "finished" into "failed"; anything unreadable
-   * stays null and the caller says ok. */
+  /** Whether the transcript's newest turn ended ok, from the tail window; null when nothing in it
+   * says. A Mac session the host is not tailing offers no other word on how its turn ended, so this
+   * is what turns an alert's "finished" into "failed"; anything unreadable stays null and the caller
+   * says ok. A Claude app transcript has no result line: a turn the API failed ends on the CLI's own
+   * assistant line marked `isApiErrorMessage` (model `<synthetic>`, the error as its text; seen
+   * 2026-12-01), and only a later reply or a new prompt makes it not the newest turn's end. */
   turnOutcome(id: string): boolean | null {
     const source = this.sources.get(id);
     if (!source) return null;
@@ -1173,13 +1311,16 @@ export class DesktopSessions {
     try { fd = this.open(source.file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let outcome: boolean | null = null;
+      let apiError = false;
       for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
         const r = record(line);
         if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (r.type === "result") outcome = r.subtype === "success" && r.is_error !== true;
-        else if (r.type === "system" && r.subtype === "turn_duration") outcome = true;
+        if (r.type === "result") { outcome = r.subtype === "success" && r.is_error !== true; apiError = false; }
+        else if (r.type === "system" && r.subtype === "turn_duration") { outcome = true; apiError = false; }
+        else if (r.type === "assistant") apiError = r.isApiErrorMessage === true;
+        else if (prompt(r)) apiError = false;
       }
-      return outcome;
+      return apiError ? false : outcome;
     } finally { fs.closeSync(fd); }
   }
 
@@ -1290,7 +1431,7 @@ export class DesktopSessions {
       source.size = scanLines(fd, stat.size, line => {
         // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
         // old block into it: convert each uuid once, as the live tail does (#126).
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         clock.at = parsed.at ?? clock.at;
         for (const body of parsed.bodies) this.appendConverted(id, log, body);
       });
@@ -1299,9 +1440,10 @@ export class DesktopSessions {
       // a notification; preserve stopped versus done rather than inventing a successful result.
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       // An attached timeline starts tailing after this import, not from the worker's launch line.
@@ -1440,6 +1582,7 @@ export class DesktopSessions {
     for (const id of this.tasks.keys()) if (!next.has(id)) this.tasks.delete(id);
     for (const id of this.tailSubs.keys()) if (!next.has(id)) this.tailSubs.delete(id);
     for (const id of this.tailCopies.keys()) if (!next.has(id)) this.tailCopies.delete(id);
+    for (const id of this.tailKeys.keys()) if (!next.has(id)) this.tailKeys.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
     for (const [id, cached] of this.imported) if (!next.has(id)) { this.dispose(cached); this.imported.delete(id); }
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
@@ -1492,7 +1635,7 @@ export class DesktopSessions {
   private childrenUnchanged(id: string, children?: Map<string, SubagentState>): boolean {
     return [...(children ?? [])].every(([toolUseId, child]) => {
       const info = this.subInfo(id, toolUseId, child.input);
-      return !info.terminal && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
+      return !settledTerminal(child, info) && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
     });
   }
 
@@ -1535,6 +1678,7 @@ export class DesktopSessions {
     this.subImports.clear();
     this.tailSubs.clear();
     this.tailCopies.clear();
+    this.tailKeys.clear();
     this.agentMaps.clear();
     this.subScans.clear();
     if (this.temp) fs.rmSync(this.temp, { recursive: true, force: true });

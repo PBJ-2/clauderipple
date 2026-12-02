@@ -8,6 +8,7 @@ import { setTimeout as delay, setImmediate as nextTick } from "node:timers/promi
 import { PermissionQueue } from "../src/permissions.ts";
 import { EventLog } from "../src/eventlog.ts";
 import { MessageReceipts } from "../src/receipts.ts";
+import { SendQueue, WithdrawnError } from "../src/queue.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { sessionGroup, sidebarState } from "../web/sidebar.ts";
 import { INLINE_CAP, WATCH_IDLE_MS } from "../src/protocol.ts";
@@ -217,9 +218,22 @@ test("a host-run turn refused for the CLI's login announces it once, and a later
   await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
 
+  // CLI 2.1.331's wording (2026-12-01) names no /login, and comes with a synthetic assistant line:
+  // the person reads the host's sentence once, in the result, not the CLI's English twice.
+  await f.sessions.send(id, "login-expired", "again");
+  await waitFor(() => query.users.length === 3);
+  const expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+  query.emit({ type: "assistant", error: "authentication_failed", message: { id: "synthetic-1", model: "<synthetic>", content: [{ type: "text", text: expired }] } });
+  query.emit({ type: "result", subtype: "success", is_error: true, result: expired });
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
+  const events = f.sessions.log(id).tail().events;
+  assert.ok(!events.some(e => e.kind === "assistant" && JSON.stringify(e).includes("Failed to authenticate")), "no English assistant line");
+  assert.ok(events.some(e => e.kind === "result" && e.error === CLI_NOT_LOGGED_IN));
+  assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
+
   // A turn that works means the login is back.
   await f.sessions.send(id, "login-ok", "hello");
-  await waitFor(() => query.users.length === 3);
+  await waitFor(() => query.users.length === 4);
   query.emit({ type: "result", subtype: "success", is_error: false, duration_ms: 1, num_turns: 1 });
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN, null]);
@@ -1284,6 +1298,21 @@ test("desktop handoff failures persist and retry only at a later idle, at most t
   assert.ok(recovered.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_failed"));
 });
 
+test("a handoff the CLI refuses for want of its own login says so once and is not retried", async t => {
+  let calls = 0;
+  const logs: string[] = [];
+  // CLI 2.1.331's words (2026-12-01), behind the PTY's escape codes.
+  const handoff = async () => { calls++; throw new Error("exit 1 \u001b[31m--desktop requires signing in with a Claude account. Run `claude auth login` to sign in.\u001b[0m"); };
+  const f = fixture(t, {}, { handoff, log: line => logs.push(line) });
+  const id = await f.create();
+  await waitFor(() => logs.length === 1);
+  const notices = () => f.sessions.log(id).tail().events.filter(e => e.kind === "notice" && /^desktop_handoff_(login|retry|failed)$/.test(e.code));
+  assert.deepEqual(notices().map(e => e.kind === "notice" ? [e.code, e.text] : []), [["desktop_handoff_login", "이 컴퓨터의 Claude Code에 로그인되어 있지 않아 Claude 앱에서 대화를 열지 못했습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요. 휴대폰의 대화 기록은 유지됩니다."]]);
+  await f.sessions.send(id, "next-turn", "again");
+  await waitFor(() => f.fake.users.length === 2 && f.sessions.summaryOf(id)?.state === "idle");
+  assert.equal(calls, 1, "the same refusal would come back: no retry");
+});
+
 test("handoff closes an idle SDK writer and waits for real process exit before invoking the runner", async t => {
   const exited = Promise.withResolvers<void>();
   const boundary = controlledQueries();
@@ -2014,6 +2043,61 @@ test("a withheld first message is held to its mode on every retry, and a refused
   assert.ok(!(f.sessions.summaryOf(id)?.queue ?? []).some(item => item.id === "create-1"));
 });
 
+// A first message of photos follows a create with no text: when the mode did not take, it is held exactly as the
+// create's own text is above (same reason, queue held), never posted to the app's worker in the mode it started in.
+for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} a photo-first message`, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let sends = 0;
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    // The app takes a moment to answer, so a resend can arrive while the start still waits on it.
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (!applied) throw new Error("refused");
+  };
+  let now = Date.now();
+  const f = fixture(t, {}, { now: () => now, environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 200, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const req = { clientMsgId: "create-photo", cwd: f.cwd, model: "claude-test", effort: "high" as const, text: "", hint: "shot.png", permissionMode: "plan" as const };
+  const first = f.sessions.create(req);
+  // A phone that reconnects mid-start resends the create: it is answered when the start has finished,
+  // so the photo cannot arrive before a refused mode is known.
+  let early = false;
+  const resent = f.sessions.create(req).then(id => { early = true; return id; });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(early, false, "no ack while the mode check runs");
+  const id = await first;
+  assert.equal(await resent, id);
+  assert.equal(sends, 0, "a create with no text posts nothing");
+  const blob = f.sessions.log(id).image(Buffer.from("photo").toString("base64"));
+  const photo = async () => f.sessions.send(id, "first-photo", "", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  if (applied) { assert.equal(await photo(), id); await waitFor(() => sends === 1); assert.equal(f.sessions.summaryOf(id)?.queue, undefined); return; }
+  // Refused with the text-first wording, never queued: the socket resumes a session's queue after every send.
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다/);
+  f.sessions.resumeQueue(id);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sends, 0, "the photo is not posted under the mode the app started in");
+  assert.equal(f.sessions.summaryOf(id)?.queue, undefined);
+  // The refusal was lost with the connection: the phone replays the same message on reconnect.
+  now += 25_000;
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해/, "a replay of the refused message is refused again");
+  assert.equal(sends, 0);
+  // The person's own retry, after the refusal showed, goes.
+  now += 60_000;
+  assert.equal(await photo(), id);
+  await waitFor(() => sends === 1);
+});
+
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
@@ -2159,6 +2243,17 @@ test("an app-created session queues while busy and offers once the registry beco
   assert.equal(f.sessions.modInbox.claim("busy-native"), true);
   assert.equal(f.sessions.modInbox.result("busy-native", "submitted"), true);
   assert.equal(f.boundary.queries.length, 0);
+});
+
+test("a message the mod is running stays listed as sending, so a second one behind it is listed after it", async t => {
+  const f = appNativeModFixture(t);
+  assert.equal(await f.sessions.send(f.id, "first-native", "First"), f.id);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true]], "offered to the mod: on its way, not waiting");
+  assert.equal(f.sessions.modInbox.claim("first-native"), true);
+  f.sessions.enqueue(f.id, "second-native", "Second");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true], ["second-native", undefined]],
+    "the claimed head keeps its place: the phone sees the second message waiting behind it");
+  assert.equal(f.sessions.modInbox.result("first-native", "submitted"), true);
 });
 
 test("an unclaimed app-created offer stays queued with Remote Control guidance, including send-now", async t => {
@@ -2451,10 +2546,11 @@ test("mod claim persists before success, refuses queue actions, and submitted is
 test("after a mod-delivered turn the next message is offered at once, and offered messages are not shown as queued", async t => {
   const f = await modFixture(t, 500, 500);
   await f.sessions.send(f.id, "first", "first words");
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "an offered message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "an offered message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.claim("first"), true);
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "a claimed message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "a claimed message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.result("first", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "once its turn has it, it leaves the list");
   await f.sessions.send(f.id, "second", "second words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "second"));
   assert.equal(f.boundary.queries.length, 1, "the host did not run either message");
@@ -2474,7 +2570,7 @@ test("an awaiting mark left by an app-run turn settles once the app is idle, and
   assert.equal(f.sessions.summaryOf(f.id)?.state, "idle");
   await f.sessions.send(f.id, "next", "next words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "next"));
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["next", true]], "on its way into the app, not waiting");
 });
 
 test("a background shell the app's transcript never ended is not work once the app holds no process for it", async t => {
@@ -2689,6 +2785,49 @@ test("a new session keeps one idempotent create per content", async t => {
   await assert.rejects(f.create("create-content", "claude-other"), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
 });
 
+// A first message with photos: the create makes the session and waits (no empty prompt reaches Claude), the photos go up
+// to the new session, and the first send carries them. An older host ignores `hint`, so the same flow works there.
+test("a create without text waits for its first message; the photos sent next are that first prompt", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-photos", cwd: f.cwd, model: "claude-test", effort: "high", text: "", hint: "Fix the login screen" });
+  assert.equal(f.sessions.summaryOf(id)?.state, "idle", "the session waits for its first message");
+  assert.equal(f.sessions.summaryOf(id)?.title, "Fix the login screen", "the hint names it");
+  assert.equal(f.fake.users.length, 0, "nothing went to Claude");
+  assert.equal(f.fake.options.length, 0, "no query was even started");
+  const data = Buffer.from("first photo").toString("base64");
+  const blob = f.sessions.log(id).image(data);
+  await f.sessions.send(id, "first-message", "what is wrong here?", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  assert.deepEqual(f.fake.users[0]!.message.content, [{ type: "text", text: "what is wrong here?" }, { type: "image", source: { type: "base64", media_type: "image/png", data } }]);
+});
+
+test("photos alone are a first prompt: the host adds a plain line, never an empty text block", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-only-photos", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "shot.png" });
+  assert.equal(f.fake.users.length, 0);
+  const data = Buffer.from("only photo").toString("base64");
+  await f.sessions.send(id, "first-only-photos", "", [{ blob: f.sessions.log(id).image(data), name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  const content = f.fake.users[0]!.message.content as { type: string; text?: string }[];
+  assert.ok(Array.isArray(content) && content.some(block => block.type === "image"));
+  assert.ok(content.every(block => block.type !== "text" || block.text!.trim() !== ""), "no empty text block");
+});
+
+test("a create with text still sends it as the first prompt, and a hint beside text changes nothing", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-text", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", hint: "ignored" });
+  await waitFor(() => f.fake.users.length === 1);
+  assert.equal(f.sessions.summaryOf(id)?.title, "ping");
+  assert.equal(f.fake.users[0]!.message.content, "ping");
+});
+
+test("the same create id with another hint is refused as other content; a create without a hint keeps its old fingerprint", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const first = await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" });
+  assert.equal(await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" }), first);
+  await assert.rejects(f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "b" }), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
+});
+
 // ---- the mod in a Claude app session with no Remote Control: approvals, clear in place, send-now ----
 
 const APP_ID = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
@@ -2855,6 +2994,30 @@ test("a /clear typed in the Code tab lists the new session naming the old id it 
   await f.sessions.pollDesktop();
   assert.equal(f.sessions.list().some(s => s.id === APP_ID), false, "the old transcript leaves the list");
   assert.deepEqual(f.sessions.list().find(s => s.id === next)?.supersedes, [APP_ID], "the new session names the id it took over");
+});
+
+test("a /clear typed in the Code tab takes a message the phone queued for the old id along to the new one, which sends it", async t => {
+  const f = appNativeModFixtureClocked(t, 500);
+  const projects = path.dirname(path.dirname(f.file));
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "queued-before-clear", "After the clear");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  // The person types /clear in the Code tab: the app writes a new transcript and re-keys its row, naming the old id.
+  const next = "acacacac-acac-acac-acac-acacacacacac";
+  fs.writeFileSync(path.join(projects, "project", `${next}.jsonl`), transcriptLine({ type: "user", uuid: "typed-clear-queued", cwd: f.cwd, message: { content: "fresh" } }));
+  f.app.row(2_000_000, next, [APP_ID]);
+  f.registry.delete(APP_ID);
+  f.registry.set(next, { sessionId: next, pid: 42, status: "idle" });
+  f.clock.advance(31_000);
+  await f.sessions.pollDesktop();
+  const listed = f.sessions.list();
+  assert.equal(listed.some(s => s.id === APP_ID), false, "the old transcript leaves the list");
+  assert.deepEqual(listed.find(s => s.id === next)?.supersedes, [APP_ID], "the new row is listed, naming the id it took over");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "nothing waits under the old id");
+  await waitFor(() => f.sessions.modInbox.pending(next).some(offer => offer.itemId === "queued-before-clear"));
+  assert.equal(f.sessions.modInbox.claim("queued-before-clear"), true);
+  assert.equal(f.sessions.modInbox.result("queued-before-clear", "submitted"), true);
+  assert.equal(f.boundary.queries.length, 0);
 });
 
 test("a claimed /clear that never reports its new session is a failure, not a clear", async t => {
@@ -3069,6 +3232,81 @@ test("a session Ripple created in a Remote Control environment keeps its bridge 
   assert.equal(userEvents(f).filter(event => event.clientMsgId === "env-send").length, 1);
 });
 
+test("a queued item whose bridge post is in flight is listed as sending and is not the person's to edit, remove or send now", async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const posts: string[] = [];
+  const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    if (String(url).includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    if (options?.method === "POST") { posts.push(String(options.body)); await gate; return Response.json({}); }
+    return Response.json({ data: [], worker_status: "idle" });
+  } });
+  bridgeClient.control = async () => {};
+  const f = appNativeModFixture(t, 500, { bridgeClient });
+  f.registry.get(f.id)!.bridgeSessionId = "session_rc";
+  f.sessions.log(f.id);
+  (f.sessions as unknown as { records: Map<string, { environmentBridgeId?: string }> }).records.get(f.id)!.environmentBridgeId = "session_rc";
+  f.sessions.enqueue(f.id, "in-flight", "Through the bridge");
+  await waitFor(() => posts.length === 1);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["in-flight", true]], "on its way, like a claimed item");
+  assert.throws(() => f.sessions.removeQueued(f.id, "in-flight"), /처리하고 있습니다/, "neither Remove nor Edit takes it back");
+  await assert.rejects(f.sessions.sendQueued(f.id, "in-flight"), /처리하고 있습니다/, "nor Send Now");
+  assert.equal(f.sessions.summaryOf(f.id)?.queue?.length, 1, "it is still the one in flight, and no copy exists");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a refused removal withdraws nothing");
+  release();
+  await waitFor(() => f.sessions.summaryOf(f.id)?.queue === undefined);
+  assert.equal(posts.length, 1, "posted once");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a delivered item is never reported as withdrawn");
+  assert.equal(f.sessions.removeQueued(f.id, "in-flight"), null);
+});
+
+test("an item removed or taken back for editing is listed as withdrawn; one that was delivered is not", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "gone-1", "Remove me");
+  await f.sessions.send(f.id, "gone-2", "Edit me");
+  await f.sessions.send(f.id, "stays", "Stay queued");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-1")?.text, "Remove me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1"]);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-2")?.text, "Edit me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
+  assert.equal(f.sessions.removeQueued(f.id, "no-such"), null);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"], "an id the queue never had is not withdrawn");
+  // The same id resent (a phone that lost the answer) is refused: it stays withdrawn and is not queued again.
+  assert.throws(() => f.sessions.enqueue(f.id, "gone-1", "Remove me"), WithdrawnError);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
+  assert.ok(f.sessions.list().find(s => s.id === f.id)?.withdrawn?.includes("gone-2"), "the list every phone gets carries it");
+});
+
+test("an id another phone took back out of the queue is refused when the first phone resends it, by enqueue and by send", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "lost-ack", "Original");
+  await f.sessions.send(f.id, "edited", "Original two");
+  assert.equal(f.sessions.removeQueued(f.id, "lost-ack")?.text, "Original");
+  assert.equal(f.sessions.removeQueued(f.id, "edited")?.text, "Original two");
+  // Phone A reconnects and resends before it has read the withdrawal list.
+  assert.throws(() => f.sessions.enqueue(f.id, "lost-ack", "Original"), WithdrawnError);
+  await assert.rejects(async () => f.sessions.orderedSend(f.id, "edited", "Original two"), WithdrawnError);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "neither came back");
+  assert.deepEqual(f.sessions.modInbox.pending(f.id), [], "nothing was offered to run");
+  // A new id (the edited text sent again from the field) is a different message.
+  await f.sessions.send(f.id, "edited-again", "Edited");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["edited-again"]);
+});
+
+test("a withdrawn id is still refused and listed after a host restart", async t => {
+  const f = fixture(t);
+  const id = await f.create();
+  await waitFor(() => f.sessions.list()[0]?.state === "idle");
+  (f.sessions as unknown as { sendQueue: SendQueue }).sendQueue.withdraw(id, "taken", Date.now());
+  const { recovered } = reopen(t, f);
+  assert.deepEqual(recovered.summaryOf(id)?.withdrawn, ["taken"], "a phone that was away still hears of it");
+  assert.throws(() => recovered.enqueue(id, "taken", "Again"), WithdrawnError);
+  assert.throws(() => recovered.send(id, "taken", "Again"), WithdrawnError);
+});
+
 test("a /clear to a Remote Control app session with no mod is not refused: it never posts to the bridge", async t => {
   const f = appRcModFixture(t);
   const fresh = await f.sessions.send(APP_ID, "rc-clear-nomod", "/clear");
@@ -3250,7 +3488,7 @@ test("a claimed slash command is waited for past the prompt's two-minute window,
   assert.equal(f.sessions.modInbox.claim("cmd-slow"), true);
   await delay(700); // the fixture's prompt result window is 500 ms
   assert.equal(f.sessions.modInbox.claimed("cmd-slow"), true, "still running: not given up on");
-  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), undefined);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), false);
   assert.equal(f.sessions.modInbox.result("cmd-slow", "failed"), true, "a failure after a long run is reported as it is");
   assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /\/compact/);
 });
@@ -3821,7 +4059,7 @@ test("a mode-only always-allow names the mode it sets, so the phone offers it wi
   await f.sessions.modApprovalStart(askOf("mode-named", { tool: "Edit", input: { file_path: "a.txt" }, suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] }));
   const card = cardOf(f);
   assert.equal(card.canAlways, true);
-  assert.equal(card.alwaysAllow?.summary, "권한 모드: 수정 수락 (Accept edits)");
+  assert.equal(card.alwaysAllow?.summary, "권한 모드: 편집 자동 승인 (Accept edits)");
 });
 
 test("a message queued across a /clear in place follows the session to its new id, and a send to the old id lands there", async t => {
@@ -3841,10 +4079,10 @@ test("a message queued across a /clear in place follows the session to its new i
   f.clock.advance(31_000);
   await f.sessions.pollDesktop();
   assert.equal(f.sessions.list().some(s => s.id === APP_ID), false, "the old transcript leaves the list");
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear"], "the message moved with the session");
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear"], "the message moved with the session, behind the clear");
   // The phone still has the old id open: its next send lands on the new one, and the ack names it.
   assert.equal(await f.sessions.orderedSend(APP_ID, "stale-id", "Still on the old id"), next);
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear", "stale-id"]);
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear", "stale-id"]);
   assert.equal(f.sessions.modInbox.result("clear-2", "submitted"), true);
   assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "clear-2"), false, "the queued /clear is done");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
@@ -3874,7 +4112,7 @@ test("a resend of a message the app already ran is acknowledged after a /clear m
   assert.equal(await f.sessions.orderedSend(APP_ID, "ran-1", "Ran once"), next, "the resend is acknowledged at the new id");
   await delay(20);
   assert.deepEqual(f.sessions.modInbox.pending(next), [], "the app is not offered the message a second time");
-  assert.equal(f.sessions.summaryOf(next)?.queue, undefined, "nothing is queued for the resend");
+  assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "ran-1") ?? false, false, "nothing is queued for the resend");
   assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${next}:ran-1`), "completed");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
 });
@@ -3904,4 +4142,34 @@ test("a handed-off session whose /clear moved it to a shorter transcript tails t
   const events = f.sessions.log(f.id).readAfter(0).events;
   assert.ok(events.some(e => e.kind === "user" && e.text === "fresh"), "the new conversation's first prompt reaches the phone");
   assert.equal(events.filter(e => e.kind === "assistant" && e.text === "fresh answer after the clear").length, 1, "the new answer arrives once");
+});
+
+test("a host-run worker the lead resumes with SendMessage shows as running again until its next notification", async t => {
+  const boundary = controlledQueries();
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, handoff: async () => "opened", log() {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  const query = boundary.queries[0]!;
+  query.emit({ type: "system", subtype: "init", session_id: "sdk-resume" });
+  query.emit({ type: "assistant", message: { id: "launch", content: [{ type: "tool_use", id: "agent", name: "Agent", input: { description: "Review", run_in_background: true } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "agent", content: '{"isAsync":true,"agentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  const notice = "<task-notification><task-id>worker</task-id><tool-use-id>agent</tool-use-id><status>completed</status><result>done</result></task-notification>";
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  const status = () => reduce(f.sessions.log(id).readAfter(0).events).items.find(item => item.type === "subagent")?.status;
+  assert.equal(status(), "done");
+  // A message to a worker that is not asleep changes nothing.
+  query.emit({ type: "assistant", message: { id: "early", content: [{ type: "tool_use", id: "early", name: "SendMessage", input: { to: "worker", message: "hi" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "early", content: '{"success":true,"message":"queued"}' }] } });
+  await nextTick();
+  assert.equal(f.sessions.summaryOf(id)?.tasks, 0);
+  assert.equal(status(), "done");
+  query.emit({ type: "assistant", message: { id: "wake", content: [{ type: "tool_use", id: "send", name: "SendMessage", input: { to: "worker", message: "go on" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "send", content: '{"success":true,"message":"Resuming agent worker","resumedAgentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  assert.equal(status(), "running");
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  assert.equal(status(), "done");
 });

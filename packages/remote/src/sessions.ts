@@ -12,17 +12,17 @@ import { EventLog } from "./eventlog.ts";
 import { repairRefusedFiles } from "./file-repair.ts";
 import { narrationBody } from "./narration.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
-import { BackgroundActivity } from "./background-activity.ts";
+import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
 import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
-import { DesktopSessions, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
+import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
 import { DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
-import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
+import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
 import { isDirectory, macConsent, readableFolder } from "./folders.ts";
@@ -37,7 +37,7 @@ interface BridgePending {
   id: string; input: Record<string, unknown>; toolUseId: string;
   rules: ReturnType<typeof sessionPermissionRules>;
 }
-import { SendQueue, type QueueItem } from "./queue.ts";
+import { SendQueue, WithdrawnError, type QueueItem } from "./queue.ts";
 import { ModInbox, type ModOffer, type ModOutcome } from "./mod-inbox.ts";
 import { modPhotoText, readModPhotoText, removeModPhotos, writeModPhotos } from "./mod-photos.ts";
 import { SettingsJobs, settingsEffort, settingsModel, type SettingsJob, type SettingsJobOutcome } from "./settings-jobs.ts";
@@ -102,6 +102,12 @@ interface SessionRecord {
   /** Environment-created sessions have a bridge identity before Desktop assigns a CLI id. */
   environmentBridgeId?: string;
   environmentCreateUnknown?: boolean;
+  /** A create with no text whose environment start failed (its permission mode not confirmed, or its worker never
+   * answered): the first message that follows is held in the queue with this reason, as a create's own text is. */
+  environmentFirstHeld?: string;
+  /** The message that refusal went to, and when: the phone sends it again under the same id when the
+   * refusal was lost with its connection, and that replay is refused the same way (ENVIRONMENT_REPLAY_MS). */
+  environmentRefused?: { id: string; reason: string; at: number };
   appSettingsBirthRequested?: boolean;
   appSettingsGuard?: AppSettingsGuard;
   transcriptOffset?: number;
@@ -297,7 +303,10 @@ const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
 class EnvironmentModeError extends Error {}
-const MOD_CLAIMED = "Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
+/** How long (and how many) ids a session lists as withdrawn from its queue: as long as a phone keeps the bubble (its 10 minutes). */
+const WITHDRAWN_KEEP_MS = 10 * 60_000;
+const WITHDRAWN_MAX = 20;
+const MOD_CLAIMED ="Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
 /** A Claude Code CLI outside the app (a terminal, Paseo) holds the session: nothing may queue for it or resume it (#171). */
 const DESKTOP_EXTERNAL = "이 세션은 터미널 등 Claude 앱 외부에서 실행 중이어서 메시지를 보낼 수 없습니다. 해당 프로그램에서 실행 중인 Claude Code를 종료한 뒤 다시 시도해 주세요.";
 /** A /clear the mod ran in place failed before the app reported its new session. */
@@ -354,7 +363,8 @@ export function alwaysUpdates(tool: string, suggestions: readonly unknown[]): Al
   return modes.length ? modes : sessionPermissionRules(tool, suggestions, false);
 }
 /** The names the Claude app's Code tab gives each mode (the phone uses the same names), Korean and English. */
-const MODE_NAMES: Partial<Record<PermissionMode, string>> = { default: "수동 (Ask)", acceptEdits: "수정 수락 (Accept edits)", auto: "자동 (Auto)", plan: "계획 (Plan)" };
+// The phone app's names (apps/ripple-remote/src/mode.tsx modeLabel), one verb 승인 for the modes that approve by themselves.
+const MODE_NAMES: Partial<Record<PermissionMode, string>> = { default: "수동 (Ask)", acceptEdits: "편집 자동 승인 (Accept edits)", auto: "자동 (Auto)", plan: "계획 (Plan)", bypassPermissions: "권한 무시 (Bypass)" };
 /** What an always-allow would add, in words the phone shows: each rule, or the mode it sets. Empty when there is nothing to show. */
 function alwaysSummary(updates: readonly AlwaysUpdate[]): string {
   return updates.flatMap(update => "rules" in update ? update.rules.map(rule => `${rule.toolName}(${rule.ruleContent})`) : [`권한 모드: ${MODE_NAMES[update.mode] ?? update.mode}`]).join("\n");
@@ -370,8 +380,9 @@ const digest = (value: unknown): string => createHash("sha256").update(JSON.stri
 function sendFingerprint(text: string, attachments: Attachment[]): string {
   return digest({ text, attachments: attachments.map(a => [a.name, a.mediaType, a.blob.length]) });
 }
-function createFingerprint(req: { cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }): string {
-  return digest({ cwd: req.cwd, model: req.model, effort: req.effort, text: req.text, mode: req.permissionMode ?? "auto", isolation: req.isolation ?? "local", branch: req.baseBranch ?? null });
+function createFingerprint(req: { cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }): string {
+  // A create without a hint keeps the fingerprint it always had, so a receipt from before this field still matches its resend.
+  return digest({ cwd: req.cwd, model: req.model, effort: req.effort, text: req.text, ...(req.hint ? { hint: req.hint } : {}), mode: req.permissionMode ?? "auto", isolation: req.isolation ?? "local", branch: req.baseBranch ?? null });
 }
 /** A stable v4-shaped UUID for a phone message id. */
 export function uuidFrom(text: string): string {
@@ -408,6 +419,37 @@ const FIRST_SIGHTS_PER_POLL = 4;
 const UNARMED_TAIL_MS = 1000;
 /** A turn is under way: a queued message waits. */
 const BUSY = new Set<SessionState>(["starting", "running", "waiting"]);
+/** How long a phone's unanswered send is replayed under its id (the app's SEND_RECEIPT_MS, 30 s, restarts
+ * with each reconnect's resend) plus a margin: a refused first message sent again within it is that replay,
+ * not the person's retry, which comes after the refusal is shown. */
+const ENVIRONMENT_REPLAY_MS = 40_000;
+/** Streamed words wait at most this long for the lines of earlier messages (DesktopStream) before going out anyway. */
+const STREAM_ORDER_WAIT_MS = 2500;
+
+/**
+ * A Claude app session's live text, from Remote Control's `stream_event` frames (measured 2026-12-01:
+ * `text_delta` about every 420 ms while the words are written). The transcript gives the same words only
+ * when the whole message has ended, so without this the phone got each answer whole, seconds to tens of
+ * seconds late. The words go into the log as `delta` events under the block's stream key, and the
+ * transcript line replaces that row in place (desktop.ts MessageKeys); a phone of any version already
+ * draws deltas, as for its own sessions.
+ */
+interface DesktopStream {
+  /** The top-level message streaming now (its API id), and its text blocks by block index. */
+  message: string | null;
+  blocks: Map<number, { key: string; text: string; sent: number; uuid?: string }>;
+  /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
+   * A message's words go out only after the earlier messages' lines, or they would stand above them. */
+  awaiting: Map<string, string>;
+  /** Keys whose transcript line is in the log: no delta may follow it, or the words would show twice. */
+  written: Set<string>;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** When words first waited for earlier lines (STREAM_ORDER_WAIT_MS). */
+  heldSince: number | null;
+  /** Remote Control has named a block's line in this session: a streamed block left unnamed when the
+   * next message starts was given up (an API error the CLI retried), not merely announced late. */
+  lines: boolean;
+}
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
 
@@ -481,6 +523,9 @@ export class Sessions {
   private modOwners = new Map<string, string>();
   /** Queue items whose required mode the app confirmed in this run (a restart forgets: the next send asks again). */
   private modeConfirmed = new Set<string>();
+  /** Queued items whose dispatch is in flight now (a Remote Control bridge post, say). Like a mod claim, such an item is
+   * running: it is listed as `sending` and cannot be edited, removed or sent now, or the copy and the original both run. */
+  private dispatching = new Set<string>();
   /** Mod asks (no Remote Control): the hold or local decision for each classic.PermissionRequest. */
   private approvals: Approvals;
   /** The phone-visible event an ask shows for a session with no record (its card, then its decision), by
@@ -496,6 +541,9 @@ export class Sessions {
   private queuedAcks = new Set<string>();
   /** CLI session id → the id it became after a /clear in place (`list-state.json`), never followed back. */
   private moved = new Map<string, string>();
+  /** Session → the phone ids of slash commands (a /clear in place included) the mod ran, newest last, with
+   * when: they leave no line in the conversation for a phone's bubble to match (`SessionSummary.ran`). */
+  private ranCommands = new Map<string, { id: string; at: number }[]>();
   /** In-flight turns keyed by receipt key, so a concurrent resend rides the first attempt. */
   private sending = new Map<string, Promise<string>>();
   private desktop: DesktopSessions | null;
@@ -515,9 +563,13 @@ export class Sessions {
   private unarmedMs = 0;
   private unarmedLogAt = 0;
   private unarmedLoggedMs = 0;
-  /** The last state seen per non-bridged Mac session, for the away-alert transitions. The first
+  /** The last state seen per Mac session (bridged records too), for the away-alert transitions. The first
    * sight of a session only seeds it: a host start must not push for turns that ended before it. */
   private macStates = new Map<string, { state: SessionState; permission: boolean; background?: boolean }>();
+  /** Bridged records whose transcript wrote a `result` line this turn: that appended event pushed already. */
+  private bridgedResults = new Set<string>();
+  /** The first desktop poll has read every record's state: a state a stopped host left saved is not a turn that ended now. */
+  private alertsArmed = false;
   /** Claude app conversation id → when the mod last submitted a phone message into it (modTurnUnseen). */
   private modSubmitted = new Map<string, number>();
   /** Claude app sessions: the status line read from the transcript at `size`. Recomputed only when
@@ -638,6 +690,8 @@ export class Sessions {
   private bridgeSends = new Map<string, Promise<string>>();
   /** uuids of prompts sent over Remote Control, so their transcript echo is not shown twice. */
   private bridgeEchoes = new Set<string>();
+  /** Live words of Claude app turns, by session (DesktopStream). */
+  private desktopStreams = new Map<string, DesktopStream>();
   /** Cap for bridgeEchoes: prompts are answered or superseded long before this many pile up. */
   private static readonly ECHO_CAP = 500;
   private static readonly PHOTO_ECHO_MS = 7 * 24 * 3600_000;
@@ -867,6 +921,10 @@ export class Sessions {
       if (r.environmentCreateUnknown || r.environmentBridgeId) {
         for (const item of this.sendQueue.items(r.id)) if (item.error === ENVIRONMENT_STARTING) this.sendQueue.fail(r.id, item.id, ENVIRONMENT_UNKNOWN);
       }
+      // A bridged record's turn runs in the Claude app, which a host restart does not touch (86 such notices in
+      // bridged logs, 83 followed straight by running, 2026-12-01): its saved state stands until the first
+      // desktop poll reads the app's, and that poll pushes nothing for it (alertsArmed).
+      if (r.desktopBridge) continue;
       if (r.state === "running" || r.state === "starting" || r.state === "waiting") {
         this.append(r.id, { kind: "notice", code: "host_restarted", text: "호스트가 다시 시작되어 이 턴이 중단되었습니다" }, false);
         this.setState(r, "stopped", undefined, false);
@@ -876,6 +934,7 @@ export class Sessions {
 
   list(): SessionSummary[] {
     this.adoptEnvironmentSessions();
+    this.followAppMoves();
     // A session an approval waits on at the Mac reads as waiting, whatever the registry says.
     const waiting = (s: SessionSummary): SessionSummary => this.approvals.active(s.id).length && s.state !== "waiting" ? { ...s, state: "waiting" } : s;
     const host = Array.from(this.records.values()).sort((a, b) => b.updatedAt - a.updatedAt).map((r) => waiting(this.summary(r)));
@@ -887,7 +946,8 @@ export class Sessions {
       const appSessionId = this.desktopSettings?.appSessionIdFor(s.id);
       return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
-    const listed = this.sidebar?.join(sessions, id => this.records.get(id)?.sdkSessionId ?? id, id => !!this.records.get(id)?.environmentBridgeId, new Set(this.moved.keys())) ?? sessions;
+    const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
+    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId, new Set(this.moved.keys())) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
@@ -900,13 +960,18 @@ export class Sessions {
     const takenOver = new Map<string, string[]>();
     for (const from of this.moved.keys()) {
       const to = this.followed(from);
-      takenOver.set(to, [...(takenOver.get(to) ?? []), from]);
+      // A record keeps its own id through a move: it takes nothing over from itself.
+      if (to !== from) takenOver.set(to, [...(takenOver.get(to) ?? []), from]);
     }
     return listed.map(s => {
       const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
       const taken = takenOver.get(s.id);
-      // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`.
-      return taken ? { ...read, supersedes: [...new Set([...taken, ...(read.supersedes ?? [])])] } : read;
+      // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
+      // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
+      const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id);
+      if (!taken && supersedes.length === (read.supersedes?.length ?? 0)) return read;
+      const { supersedes: _, ...rest } = read;
+      return supersedes.length ? { ...rest, supersedes } : rest;
     });
   }
 
@@ -920,6 +985,69 @@ export class Sessions {
       const process = this.desktop?.processForBridge(r.environmentBridgeId);
       if (process) { r.sdkSessionId = process.sessionId; this.save(); }
     }
+  }
+
+  /**
+   * The CLI id the Claude app's sidebar row holds for a session known now by `cliId`. The host hears of a
+   * /clear in place (reportMoved) before the app's row is re-keyed and before the sidebar (read at most every
+   * 3 s) is read again; until then the row still holds the id the session moved on from, and a lookup by the
+   * new id alone found no row and dropped the session from the list. The phone then showed "세션을 찾을 수
+   * 없습니다" for a moment (2026-12-01, a recorded session after two /clears from the phone).
+   */
+  private sidebarCliId(cliId: string, movedFrom: ReadonlyMap<string, string>): string {
+    const rows = this.sidebar?.read().sessions;
+    if (!rows || rows.has(cliId)) return cliId;
+    let current = cliId;
+    for (let hops = 0; hops < 16; hops++) {
+      const prior = movedFrom.get(current);
+      if (!prior) break;
+      if (rows.has(prior)) return prior;
+      current = prior;
+    }
+    return cliId;
+  }
+
+  /**
+   * A /clear typed in the Code tab reports nothing to the host: the app re-keys its sidebar row to the new
+   * CLI id and names the old one in `priorCliSessionIds`. A session the host keeps a record for follows the
+   * row there, as for a /clear from the phone (repoint), instead of leaving the list with its old transcript.
+   * Only a record the app holds (Remote Control, or handed off and tailed); a session the host drives itself is its own.
+   */
+  private followAppMoves(): void {
+    if (!this.sidebar) return;
+    const rows = this.sidebar.read();
+    if (!rows.superseded.size) return;
+    let moved = false;
+    for (const r of [...this.records.values()]) {
+      const from = r.sdkSessionId;
+      if (!from || !rows.superseded.has(from) || rows.sessions.has(from) || this.live.has(r.id)) continue;
+      if (!r.desktopBridge && r.desktopHandoff !== "attempted") continue;
+      const to = [...rows.sessions.values()].find(row => row.prior.includes(from))?.cliSessionId;
+      if (!to || to === from || [...this.records.values()].some(o => o.id === to || o.sdkSessionId === to)) continue;
+      this.repoint(from, to);
+      moved = true;
+    }
+    // A session without a record is known by its CLI id, so what the host holds under the id the row left
+    // follows the row to its new id, as for a /clear from the phone (reportMoved): a message queued under the
+    // old id would wait where no list names it. Only an id with something under way moves: a queued message,
+    // an item the mod holds, or a read mark (pruned once the id leaves the list, so only a fresh move finds
+    // one). Attention and the archive flag are kept for every id a session ever had, so on their own they would
+    // carry an old conversation's state onto a row that moved on long ago; carryState moves them with the rest.
+    const owned = new Set([...this.modOwners.values(), ...this.clearFrom.values()]);
+    // A /clear the phone sent moves its own session when the mod reports it (reportMoved), which names the old id.
+    const clearing = new Set(this.clearFrom.values());
+    const underWay = (cliId: string) => this.sendQueue.items(cliId).length > 0 || this.readAt.has(cliId) || owned.has(cliId);
+    const recorded = (cliId: string) => [...this.records.values(), ...this.skippedRecords.values()].some(r => r.id === cliId || r.sdkSessionId === cliId);
+    for (const row of rows.sessions.values()) {
+      const to = row.cliSessionId;
+      for (const from of row.prior) {
+        if (from === to || this.moved.has(from) || rows.sessions.has(from) || clearing.has(from) || !underWay(from) || recorded(from) || recorded(to)) continue;
+        this.repoint(from, to);
+        moved = true;
+      }
+    }
+    // Phones learn of the new epoch from the next session list; this one is being built from inside list().
+    if (moved) setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
   }
 
   private pollEnvironmentAdoption(r: SessionRecord): void {
@@ -1029,6 +1157,9 @@ export class Sessions {
       const state = process ? this.bridgeState(process, bridgeId) : bridgeId ? this.environmentState(r) : "stopped";
       if (!bridgeId || r.state !== "error") this.setState(r, state, undefined, !!process);
     }
+    // Only now has every record's saved state been replaced by the app's: a turn that ended while the host
+    // was down is not one that ended now.
+    this.alertsArmed = true;
     for (const id of this.attached) {
       this.watchDesktop(id);
       if (!this.records.get(id)?.desktopBridge) this.tailDesktop(id);
@@ -1140,8 +1271,16 @@ export class Sessions {
     // The log is the record of what was already emitted, so a reconnect that re-appends an old
     // block (same uuids) emits nothing, even across a host restart (issue #126, 2026-11-05).
     const log = this.log(r.id);
+    const stream = this.desktopStreams.get(r.id);
     r.transcriptOffset = this.desktop.tail(desktopId, before, body => {
+      if (stream) {
+        if (body.kind === "assistant") {
+          stream.written.add(body.msg);
+          if (stream.written.size > 256) stream.written.delete(stream.written.values().next().value!);
+        }
+      }
       if (body.kind === "result") {
+        this.bridgedResults.add(r.id);
         const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
       }
@@ -1181,9 +1320,9 @@ export class Sessions {
     }, data => log.image(data), (src, hash) => {
       const seen = log.lineSeen(src, hash);
       // A line the log already holds never reaches the callback above, so its echo is retired here.
-      if (seen) this.bridgeEchoes.delete(src);
+      if (seen) { this.bridgeEchoes.delete(src); stream?.awaiting.delete(src); }
       return seen;
-    });
+    }, src => stream?.awaiting.delete(src));
     if (r.transcriptOffset !== before) {
       this.saveCursor(r);
       if (r.desktopBridge) {
@@ -1353,6 +1492,25 @@ export class Sessions {
       }
     }
     for (const id of this.macStates.keys()) if (!seen.has(id)) this.macStates.delete(id);
+  }
+
+  /**
+   * The end of a bridged record's turn (a Claude app session the phone opened). Its approvals push as the
+   * permission events the host appends, but its turns leave no result event to push: a Claude app transcript
+   * has no result line (0 in 108 bridged logs, 2026-12-01), so a finished turn or its closing question
+   * reached no phone. Called from setState, which both the Remote Control stream and the desktop poll
+   * drive, so a short turn between two polls is not missed.
+   */
+  private bridgedTurnEnded(r: SessionRecord): void {
+    if (!this.alertsArmed || this.archived.has(r.id)) return;
+    // The turn's last lines first: a result line among them pushes through its appended event instead.
+    try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${r.id}: ${String(error)}`); }
+    if (this.bridgedResults.delete(r.id)) return;
+    if (this.summaryOf(r.id)?.archived) return;
+    const wrap = this.desktopWrapUp(r.id);
+    const desktopId = r.sdkSessionId ?? r.id;
+    this.alert(r.id, wrap?.ask ? { kind: "question", ask: wrap.ask, blocked: wrap.blocked }
+      : { kind: "result", ok: (this.desktop?.has(desktopId) ? this.desktop.turnOutcome(desktopId) : null) ?? true });
   }
 
   /** Hand an alert to the pushes, but only when the Mac is away: the person at the desk sees it already. */
@@ -1659,6 +1817,12 @@ export class Sessions {
   blob(id: string, blob: string): string | null {
     const data = this.log(id).blob(blob);
     if (data !== null) return data;
+    // A photo uploaded under the id a conversation had just before it moved (a /clear in place) is still its photo.
+    for (const [from, to] of this.moved) {
+      if (to !== id || !this.logs.has(from)) continue;
+      const moved = this.logs.get(from)!.blob(blob);
+      if (moved !== null) return moved;
+    }
     for (const [key, log] of this.logs) {
       if (!key.startsWith(`${id}/sub-`)) continue;
       const workerData = log.blob(blob);
@@ -1806,6 +1970,11 @@ export class Sessions {
     this.append(r.id, { kind: "state", state, ...(detail ? { detail } : {}) }, touch);
     this.save();
     this.opts.onSessions();
+    if (r.desktopBridge) {
+      // A result line belongs to the turn it ends: one left from an earlier turn does not hold this one's push.
+      if (BUSY.has(state) && !BUSY.has(from)) this.bridgedResults.delete(r.id);
+      else if (BUSY.has(from) && state === "idle") this.bridgedTurnEnded(r);
+    }
     if (!BUSY.has(state) && this.sendQueue.items(r.id).length) setImmediate(() => void this.drainQueue(r.id));
     if (!BUSY.has(state) && this.repairLater.has(r.id)) setImmediate(() => this.repairFiles(r.id));
   }
@@ -1838,15 +2007,34 @@ export class Sessions {
       return Promise.resolve(riding).then(() => {});
     }
     if (this.seen(id, clientMsgId)) return;
+    this.refuseWithdrawn(id, clientMsgId);
     // Never queued for a CLI outside the app: once it exits its row leaves the list and the message
     // would wait there for good (#171). The phone's queue button comes here, not through send().
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (!this.live.has(id) && this.desktop?.externalProcess(desktopId)) throw new CodedError("desktop_external", DESKTOP_EXTERNAL);
+    // The first message after an environment start that failed with no text (createInEnvironment) is refused
+    // with that start's reason (refuseEnvironmentFirst), as from send().
+    if (!this.sendQueue.items(id).some(item => item.id === clientMsgId)) this.refuseEnvironmentFirst(id, clientMsgId);
     if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files }, this.now(), desktopId, front)) return;
     this.noteQueued(id, clientMsgId);
     this.watchQueueRegistry();
     this.opts.onSessions();
     void this.drainQueue(id);
+  }
+
+  /** Throws the failed environment start's reason for the first new message after it, once; a replay of
+   * that same message shortly after (its refusal lost with the connection) is refused again. */
+  private refuseEnvironmentFirst(id: string, clientMsgId: string): void {
+    const r = this.records.get(id);
+    if (!r || this.seen(id, clientMsgId)) return;
+    const refused = r.environmentRefused;
+    if (refused?.id === clientMsgId && this.now() - refused.at < ENVIRONMENT_REPLAY_MS) throw new CodedError("environment_mode", refused.reason);
+    if (!r.environmentFirstHeld) return;
+    const reason = r.environmentFirstHeld;
+    delete r.environmentFirstHeld;
+    r.environmentRefused = { id: clientMsgId, reason, at: this.now() };
+    this.save();
+    throw new CodedError("environment_mode", reason);
   }
 
   /** The ack for a send says `queued` when the host kept the message instead of delivering it. */
@@ -1865,12 +2053,28 @@ export class Sessions {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(item => item.id === itemId);
     if (!item) return null;
-    if (item.claimedBy) throw new Error(MOD_CLAIMED);
+    if (this.running(item)) throw new Error(MOD_CLAIMED);
     this.withdrawMod(id, itemId);
     const attachments = this.restoreQueuedAttachments(id, item);
     this.sendQueue.remove(id, itemId, attachments);
+    this.noteWithdrawn(id, itemId);
     this.opts.onSessions();
     return { text: item.text, attachments };
+  }
+
+  /** An item the mod has claimed or whose dispatch is in flight: it is running, so it is not the person's to change. */
+  private running(item: QueueItem): boolean {
+    return !!item.claimedBy || this.dispatching.has(item.id);
+  }
+
+  /** The id left the queue by removal or edit: say so in the list, so a phone that drew it as sent takes the bubble back. */
+  private noteWithdrawn(id: string, itemId: string): void {
+    this.sendQueue.withdraw(id, itemId, this.now());
+  }
+
+  /** A phone resent an id another phone took back out of the queue (it lost the answer): never queued or run again. */
+  private refuseWithdrawn(id: string, clientMsgId: string): void {
+    if (this.sendQueue.isWithdrawn(id, clientMsgId, this.now())) throw new WithdrawnError();
   }
 
   private restoreQueuedAttachments(id: string, item: QueueItem): Attachment[] {
@@ -1903,7 +2107,7 @@ export class Sessions {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(queued => queued.id === itemId);
     if (!item) throw new Error("That message is no longer queued.");
-    if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
+    if (this.sendQueue.items(id).some(queued => this.running(queued))) throw new Error(MOD_CLAIMED);
     for (const queued of this.sendQueue.items(id)) this.withdrawMod(id, queued.id);
     // Send Now sends this one message. It does not lift the queue's hold (the person's Stop, or the
     // failure that stopped the head): a send that is refused (busy, no mod, mode) must leave the others
@@ -1920,7 +2124,7 @@ export class Sessions {
         token.check();
         const now = this.sendQueue.items(id).find(queued => queued.id === itemId);
         if (now !== item) throw new Error("That message is no longer queued.");
-        if (this.sendQueue.items(id).some(queued => queued.claimedBy)) throw new Error(MOD_CLAIMED);
+        if (this.sendQueue.items(id).some(queued => this.running(queued))) throw new Error(MOD_CLAIMED);
         // A hold that was there when Send Now began lets it through; one asked for since (a Stop while it waited) stops it.
         if (this.sendQueue.held(id) && (!heldAtStart || this.sendQueue.holdCount(id) !== holdsAtStart)) throw new Error("대기열이 멈춰 메시지를 보내지 않았습니다. 대기열을 다시 시작한 후 보내 주세요.");
       };
@@ -1982,13 +2186,21 @@ export class Sessions {
     return sent;
   }
 
-  /** A message on its way into the app (offered to or claimed by the mod) is not shown as queued: it
-   * flashed in the queue for a moment before the chat (2026-10-27). A failure shows it again. */
-  private queueSummary(id: string): ReturnType<SendQueue["summary"]> {
+  /** A message on its way into the app (offered to or claimed by the mod) is listed as `sending`: the phone
+   * does not draw it as waiting (it flashed in the queue for a moment before the chat, 2026-10-27), yet the
+   * list keeps its place, so a second message behind it is seen as waiting. A failure lists it as failed. */
+  private queueSummary(id: string): ReturnType<SendQueue["summary"]> & { withdrawn?: string[]; ran?: string[] } {
     const summary = this.sendQueue.summary(id);
-    if (!summary.queue) return summary;
-    const queue = summary.queue.filter(item => item.error || !this.modOwners.has(item.id) && !this.sendQueue.items(id).find(q => q.id === item.id)?.claimedBy);
-    return queue.length ? { ...summary, queue } : {};
+    // Ids taken out of the queue by removal or edit stay listed for as long as a phone keeps a bubble for them,
+    // also after a host restart (the store is saved). The host refuses the same id for longer (queue.ts).
+    const kept = this.sendQueue.withdrawnSince(id, this.now(), WITHDRAWN_KEEP_MS, WITHDRAWN_MAX);
+    // Commands the mod ran, as long as a phone keeps a bubble (in memory: a host restart ends a phone's wait anyway).
+    const now = this.now();
+    const ran = (this.ranCommands.get(id) ?? []).filter(entry => now - entry.at < WITHDRAWN_KEEP_MS).map(entry => entry.id);
+    const withdrawn = { ...(kept.length ? { withdrawn: kept } : {}), ...(ran.length ? { ran } : {}) };
+    if (!summary.queue) return { ...summary, ...withdrawn };
+    const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
+    return { ...summary, queue, ...withdrawn };
   }
 
   /** The app owns the writer, independently of where the conversation was created. */
@@ -2248,15 +2460,20 @@ export class Sessions {
     }
     let before = 0;
     try { before = this.log(id).lastSeq; } catch { /* the send below creates it */ }
+    // From here until the answer, the item is running (see `dispatching`): the list says `sending` and nothing may take it back.
+    this.dispatching.add(item.id);
+    this.opts.onSessions();
     try {
       token?.check();
       const sent = await this.deliver(id, item.id, item.text, attachments, "steer", true, token);
+      this.dispatching.delete(item.id);
       this.sendQueue.remove(id, item.id);
       // Only a message sent from here waits for its own turn; one sent now rides the running turn.
       if (fromQueue) this.sendQueue.sent(id, before, this.now());
       this.opts.onSessions();
       return sent;
     } catch (error) {
+      this.dispatching.delete(item.id);
       if (error instanceof DesktopBusyError) this.sendQueue.wait(id, item.id, "desktop_busy");
       else if (error instanceof DesktopBlockedError) this.sendQueue.wait(id, item.id, "desktop_waiting");
       else this.sendQueue.fail(id, item.id, error instanceof Error ? error.message : String(error));
@@ -2341,28 +2558,64 @@ export class Sessions {
     if (!this.modInbox.claimed(itemId) || this.clearFrom.get(itemId) !== from || !CLI_ID.test(to) || to === from) return false;
     this.movedClears.add(itemId);
     this.repoint(from, to);
-    // The new transcript is listed now; the phone follows the list's drop of `from` to `to`.
-    this.desktop?.rediscover(to);
+    // A recorded session's new log holds the /clear's own id as an empty user event, drawn as nothing: the app
+    // shows nothing for a /clear and the transcript has no line for it, so this is what takes the phone's bubble
+    // back (an app that predates `SessionSummary.ran` included). A phone's resend of the id is then a duplicate.
+    const owner = this.modOwners.get(itemId);
+    const record = owner ? this.records.get(owner) : undefined;
+    if (record?.sdkSessionId === to && !this.seen(record.id, itemId)) {
+      this.append(record.id, { kind: "user", text: "", clientMsgId: itemId });
+      this.rememberClientMsgId(record.id, itemId);
+    }
     this.opts.onSessions();
     return true;
   }
 
   /** The CLI session `from` is `to` now: a record follows to it, the old transcript leaves the list. */
   private repoint(from: string, to: string): void {
+    // The new transcript is listed now (a session without a record), and a record's tail can find it.
+    this.desktop?.rediscover(to);
     let changed = false;
     for (const r of this.records.values()) {
       if (r.sdkSessionId !== from) continue;
       r.sdkSessionId = to;
-      // The tail offset counted bytes of the old transcript; the new one starts from its own beginning.
-      if (r.transcriptOffset !== undefined) r.transcriptOffset = 0;
+      // Saved before the old log goes: a host that stops in between comes back to the new transcript
+      // from its start, never to an empty log paired with the old transcript's cursor.
+      r.transcriptOffset = 0;
+      this.save();
+      this.restartLog(r);
       changed = true;
     }
     const settings = this.desktopModels.get(from);
     if (settings) { this.desktopModels.set(to, settings); this.desktopModels.delete(from); }
     this.moved.set(from, to);
-    if (!this.records.has(from)) this.carryState(from, to);
+    // What the host holds under a recordless session's CLI id moves with it; a record keeps its own id.
+    if (!changed && !this.records.has(from)) this.carryState(from, to);
     this.saveListState();
     if (changed) this.save();
+  }
+
+  /**
+   * A record whose conversation the Claude app moved on to a new transcript (a /clear in place) starts its
+   * log over: an empty one under a new epoch, so phones replace their copy instead of keeping the old turns
+   * with the new conversation under them, and the new transcript is tailed from its start. The record's id,
+   * queue, receipts, attention and settings stay. Settings outcomes are not replayed into the new log: they
+   * belong to the old conversation, and one still under way publishes into the new log when it settles.
+   */
+  private restartLog(r: SessionRecord): void {
+    this.unwatchDesktop(r.id);
+    for (const [key, log] of [...this.logs]) {
+      if (key !== r.id && !key.startsWith(`${r.id}/`)) continue;
+      log.close();
+      this.logs.delete(key);
+    }
+    this.seenIds.delete(r.id);
+    fs.rmSync(path.join(this.opts.dir, "sessions", r.id), { recursive: true, force: true });
+    this.log(r.id);
+    r.transcriptOffset = 0;
+    r.contextWindow = null;
+    this.bridgeTitleSize.delete(r.id);
+    this.watchDesktop(r.id);
   }
 
   /**
@@ -2385,13 +2638,23 @@ export class Sessions {
     this.sendQueue.rekey(from, to);
     this.receipts.moveSession(from, to);
     const attention = this.attention.get(from);
-    if (attention) { this.attention.delete(from); this.attention.set(to, attention); }
+    // The new id's own attention, if it has one already, is newer than the old conversation's.
+    if (attention) { this.attention.delete(from); if (!this.attention.has(to)) this.attention.set(to, attention); }
     const read = this.readAt.get(from);
     if (read !== undefined) { this.readAt.delete(from); this.readAt.set(to, Math.max(read, this.readAt.get(to) ?? 0)); }
     if (this.archived.delete(from)) this.archived.add(to);
     for (const [itemId, session] of [...this.modOwners]) if (session === from) this.modOwners.set(itemId, to);
     for (const [itemId, session] of [...this.clearFrom]) if (session === from) this.clearFrom.set(itemId, to);
     for (const key of [...this.queuedAcks]) if (key.startsWith(`${from}/`)) { this.queuedAcks.delete(key); this.queuedAcks.add(`${to}/${key.slice(from.length + 1)}`); }
+    const ran = this.ranCommands.get(from);
+    if (ran) { this.ranCommands.delete(from); this.ranCommands.set(to, [...(this.ranCommands.get(to) ?? []), ...ran]); }
+  }
+
+  /** A slash command (or /clear) the mod ran for this phone id: no conversation line will match its bubble. */
+  private noteRan(id: string, itemId: string): void {
+    const now = this.now();
+    const kept = (this.ranCommands.get(id) ?? []).filter(entry => entry.id !== itemId && now - entry.at < WITHDRAWN_KEEP_MS);
+    this.ranCommands.set(id, [...kept, { id: itemId, at: now }].slice(-WITHDRAWN_MAX));
   }
 
   private withdrawMod(id: string, itemId: string): void {
@@ -2468,6 +2731,7 @@ export class Sessions {
       // It may have run: not held, not marked sent. The item leaves the queue and the timeline says so; a resend is the person's call.
       this.dropModEcho(offer.itemId);
       this.sendQueue.remove(id, offer.itemId);
+      this.noteRan(id, offer.itemId);
       this.append(id, { kind: "notice", code: "desktop_settings_failed", text: modCommandUnknown(offer.command ?? "") }, false);
     } else if (outcome !== "submitted") {
       this.dropModEcho(offer.itemId);
@@ -2494,6 +2758,9 @@ export class Sessions {
         this.tailDesktop(id);
       }
       this.receipts.complete(key, id);
+      // A command leaves no user line in the app's transcript (desktop.ts drops `<command-name>` lines), so a
+      // session without a record has nothing to match the phone's bubble with: the list names it as run.
+      if (offer.kind === "command") this.noteRan(id, offer.itemId);
       // No "awaiting" settle: an app-run turn leaves no result in this log (the tail does not write
       // one), so the next message stuck in the queue until a manual send (2026-10-27). The app's
       // registry status (appBusy) already holds the next message while this turn runs.
@@ -2517,6 +2784,8 @@ export class Sessions {
       if (this.receipts.status(key) === null) this.receipts.begin(key, id, sendFingerprint(offer.text, []));
       this.receipts.complete(key, id);
       this.sendQueue.remove(id, offer.itemId);
+      // The new conversation has no line for the /clear: the list names it as run so phones drop its bubble.
+      this.noteRan(id, offer.itemId);
     }
     this.opts.onSessions();
     if (outcome === "submitted" && this.sendQueue.items(id).length) setImmediate(() => void this.drainQueue(id));
@@ -2694,10 +2963,15 @@ export class Sessions {
   /** Idempotent on clientMsgId: a phone that resends after a dropped ack gets the same session.
    * A resend that finds a pending receipt left from before a host restart throws
    * OutcomeUnknownError instead of running again: the first attempt may or may not have run. */
-  create(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
+  create(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
     const key = `create:${req.clientMsgId}`;
     const status = this.receipts.status(key);
     if (status !== null && this.receipts.conflict(key, createFingerprint(req))) return Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
+    // A resend while the first create still runs (a reconnect during an environment start's mode check) is
+    // answered when that create finishes, not as soon as its record exists: an early ack would let the
+    // photo-first message in before a refused permission mode is known (red team 2026-12-01).
+    const running = this.creating.get(req.clientMsgId);
+    if (running) return running;
     for (const r of this.records.values()) if (r.createdBy === req.clientMsgId) return Promise.resolve(r.id);
     if (status === "completed") {
       const session = this.receipts.sessionOf(key);
@@ -2743,21 +3017,23 @@ export class Sessions {
     } catch { return null; } // Missing, unreadable or ambiguous app/login state cannot select an environment.
   }
 
-  private async createNew(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
+  private async createNew(req: { clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }, title?: string): Promise<string> {
     const mode = req.permissionMode ?? "auto";
     if (!PERMISSION_MODES.includes(mode)) throw new Error("invalid permission mode");
     const isolation = req.isolation ?? "local";
     if (isolation !== "local" && isolation !== "worktree") throw new Error("invalid isolation");
+    // What names the session when no text goes with the create (the first message follows as a send with its photos).
+    const named = req.text.trim() ? req.text : typeof req.hint === "string" ? req.hint : "";
     // Read first, so a folder macOS guards says so now rather than holding the session at "starting".
     await macConsent(path.resolve(req.cwd), () => readableFolder(path.resolve(req.cwd)));
     // A worktree session runs in a fresh branch under the repo's parent; the picked folder itself is
     // never modified. The host validates everything (worktree.ts), refusing a folder that is not a repo.
     const cwd = isolation === "worktree"
-      ? (await createWorktree({ cwd: path.resolve(req.cwd), text: req.text, ...(req.baseBranch ? { baseBranch: req.baseBranch } : {}), now: this.now })).dir
+      ? (await createWorktree({ cwd: path.resolve(req.cwd), text: named, ...(req.baseBranch ? { baseBranch: req.baseBranch } : {}), now: this.now })).dir
       : path.resolve(req.cwd);
     if (!(await isDirectory(cwd))) throw new Error(`not a folder: ${cwd}`);
     const now = this.now();
-    const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: req.model, effort: req.effort, permissionMode: mode, title: title?.trim() || oneLine(req.text, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: req.clientMsgId, contextWindow: null, desktopHandoff: "pending" };
+    const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: req.model, effort: req.effort, permissionMode: mode, title: title?.trim() || oneLine(named, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: req.clientMsgId, contextWindow: null, desktopHandoff: "pending" };
     this.records.set(r.id, r);
     this.save();
     this.append(r.id, { kind: "state", state: "starting" });
@@ -2839,6 +3115,9 @@ export class Sessions {
     } catch (error) {
       const reason = error instanceof EnvironmentModeError ? ENVIRONMENT_MODE : failure;
       if (text.trim()) this.sendQueue.fail(r.id, clientMsgId, reason);
+      // No text: the first message (photos the phone uploads once the session exists) has not arrived yet. It is
+      // held when it does, with the same reason, so it never runs under a mode the person did not pick.
+      else { r.environmentFirstHeld = reason; this.save(); }
       this.append(r.id, { kind: "result", ok: false, error: reason, ms: 0, turns: 0 });
       this.setState(r, "error", reason);
     }
@@ -2861,6 +3140,12 @@ export class Sessions {
       this.noteQueued(id, clientMsgId);
       return id;
     }
+    if (!this.seen(id, clientMsgId)) this.refuseWithdrawn(id, clientMsgId);
+    // A photo-first session whose environment start failed: its first message is refused with the start's
+    // reason, never posted to the bridge under the mode the app started in. Refused, not queued as failed:
+    // the socket resumes the queue right after a send, which would release a failed item (red team 2026-12-01).
+    // The phone keeps it as a failed message; sending it again is the person's choice, as for a text-first start.
+    this.refuseEnvironmentFirst(id, clientMsgId);
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     // Refused up front, not queued: a message waiting on a CLI outside the app is stranded when that
     // CLI exits and the row leaves the list, and resuming beside it would fork the conversation.
@@ -3186,7 +3471,9 @@ export class Sessions {
       // the newest event, so anything requested before it connected would otherwise never card.
       void this.syncBridgeApprovals(id, bridgeId).catch(error => this.noteBridge(bridgeId, error, "bridge replay"));
     };
-    void this.bridge.stream(bridgeId, connection.abort.signal, frame => this.bridgeFrame(id, frame), replay).catch(error => {
+    // A (re)connected stream starts at the newest event: words streamed meanwhile are missed, so the
+    // live words start over (the transcript still brings every block whole).
+    void this.bridge.stream(bridgeId, connection.abort.signal, frame => this.bridgeFrame(id, frame), () => { this.dropDesktopStream(id); replay(); }).catch(error => {
       if (!connection.abort.signal.aborted) this.bridgeFailure(id, error);
     });
     replay();
@@ -3198,6 +3485,7 @@ export class Sessions {
     // keepWatch: the transcript watch of a phone-attached session outlives its bridge (see watchDesktop).
     if (!keepWatch) this.unwatchDesktop(id);
     const connection = this.bridges.get(id);
+    this.dropDesktopStream(id);
     if (!connection) return;
     // A stream reconnect is still the same worker: durable replies may settle its writes later.
     // A replacement/removal cannot confirm the old worker's writes and must release its lane.
@@ -3224,10 +3512,12 @@ export class Sessions {
   }
 
   private bridgeFrame(id: string, frame: BridgeFrame): void {
+    if (frame.event === "ephemeral_event") { this.bridgeStreamFrame(id, frame); return; }
     if (frame.event !== "client_event") return;
     const payload = object(frame.data.payload);
     const connection = this.bridges.get(id);
     if (!payload || !connection) return;
+    if (payload.type === "assistant") { this.bridgeAssistantLine(id, frame.data.source, payload); return; }
     // Worker setting replies never settle approval cards; client echoes never apply settings.
     if (this.bridge.controlResponse(connection.bridgeId, frame.data.source, payload)) return;
     // Responses from another client close a pending card during replay or live delivery.
@@ -3257,6 +3547,138 @@ export class Sessions {
     if (!r) return;
     this.openBridgePermission(id, connection, r, { requestId, tool: request.tool_name, input, toolUseId: request.tool_use_id,
       permissionSuggestions: request.permission_suggestions, suppressAlwaysAllowRule: permissionSuppression(request) });
+  }
+
+  private desktopStream(id: string): DesktopStream {
+    let stream = this.desktopStreams.get(id);
+    if (!stream) {
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false };
+      this.desktopStreams.set(id, stream);
+    }
+    return stream;
+  }
+
+  /** Forget a session's live words (its Remote Control stream ended or reconnected): a frame missed meanwhile cannot be filled in. */
+  private dropDesktopStream(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    if (!stream) return;
+    if (stream.timer) clearTimeout(stream.timer);
+    this.desktopStreams.delete(id);
+  }
+
+  /** A top-level message of a Claude app turn as Remote Control streams it (DesktopStream). A worker's
+   * own stream names its call (`parent_tool_use_id`) and is left out. */
+  private bridgeStreamFrame(id: string, frame: BridgeFrame): void {
+    const payload = object(frame.data.payload);
+    if (frame.data.source !== "worker" || payload?.type !== "stream_event" || payload.parent_tool_use_id) return;
+    if (!this.records.get(id)?.desktopBridge || !this.bridges.has(id)) return;
+    const event = object(payload.event);
+    const stream = this.desktopStream(id);
+    switch (event?.type) {
+      case "message_start": {
+        const message = object(event.message)?.id;
+        // Words the phones already show from a message that ended without a line (the request failed and
+        // the CLI started over) would stand for good above the retry's answer: their row is emptied, which
+        // the timeline does not draw. Only once Remote Control is known to name lines, so a CLI that never
+        // does keeps its words until the transcript brings them.
+        const abandoned = stream.lines && stream.message
+          ? [...stream.blocks].filter(([, block]) => block.sent > 0 && block.uuid === undefined && !stream.written.has(block.key)) : [];
+        for (const [index] of abandoned) stream.blocks.delete(index);
+        // What the last message could not send yet comes with its transcript line instead.
+        this.flushDesktopStream(id);
+        for (const [, block] of abandoned) {
+          try { this.append(id, { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
+        }
+        stream.message = typeof message === "string" && message ? message : null;
+        stream.blocks.clear();
+        stream.heldSince = null;
+        return;
+      }
+      case "content_block_start": {
+        const block = object(event.content_block);
+        if (stream.message && typeof event.index === "number" && block?.type === "text") {
+          stream.blocks.set(event.index, { key: streamKey(stream.message, event.index), text: typeof block.text === "string" ? block.text : "", sent: 0 });
+        }
+        return;
+      }
+      case "content_block_delta": {
+        const delta = object(event.delta);
+        const block = typeof event.index === "number" ? stream.blocks.get(event.index) : undefined;
+        if (!block || delta?.type !== "text_delta" || typeof delta.text !== "string" || !delta.text) return;
+        block.text += delta.text;
+        // The CLI sends a frame about every 420 ms; a short window only gathers frames that came together.
+        stream.timer ??= setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 40);
+        return;
+      }
+      case "content_block_stop":
+      case "message_stop":
+        this.flushDesktopStream(id);
+        return;
+    }
+  }
+
+  /**
+   * Remote Control's durable copy of a block, sent as the block closes; its uuid is the transcript
+   * line's. The line is awaited (the next message's words wait for it, see `flushDesktopStream`), and a
+   * text block that streamed hands its key to that line (desktop.ts MessageKeys).
+   */
+  private bridgeAssistantLine(id: string, source: unknown, payload: Record<string, unknown>): void {
+    const r = this.records.get(id);
+    const message = object(payload.message);
+    const uuid = payload.uuid;
+    if (source !== "worker" || payload.parent_tool_use_id || !r?.desktopBridge || typeof uuid !== "string" || !uuid || typeof message?.id !== "string") return;
+    const stream = this.desktopStream(id);
+    stream.lines = true;
+    if (!this.log(id).hasLine(uuid)) {
+      stream.awaiting.set(uuid, message.id);
+      if (stream.awaiting.size > 256) stream.awaiting.delete(stream.awaiting.keys().next().value!);
+    }
+    const content = Array.isArray(message.content) ? message.content : [];
+    if (message.id !== stream.message || !content.some(value => object(value)?.type === "text")) return;
+    const block = [...stream.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block).find(block => block.uuid === undefined);
+    if (!block) return;
+    block.uuid = uuid;
+    this.desktop?.nameStreamedLine(r.sdkSessionId ?? r.id, uuid, block.key);
+  }
+
+  /**
+   * Put the words streamed so far into the log, for the phones viewing the session. A message's words
+   * go out only once the lines of earlier messages are in the log (the Claude app writes a message's
+   * lines when it ends, and Remote Control announces each as it closes): words written first would
+   * stand above the work that came before them. That wait ends after STREAM_ORDER_WAIT_MS. A block
+   * whose transcript line is already in the log takes no more deltas.
+   */
+  private flushDesktopStream(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    const r = this.records.get(id);
+    if (!stream || !r?.desktopBridge || this.shuttingDown) return;
+    if (stream.timer) { clearTimeout(stream.timer); stream.timer = null; }
+    if (!this.attached.has(id) || ![...stream.blocks.values()].some(block => block.text.length > block.sent)) return;
+    const earlier = (): boolean => [...stream.awaiting.values()].some(message => message !== stream.message);
+    if (earlier()) {
+      try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); }
+      if (earlier()) {
+        const now = this.now();
+        stream.heldSince ??= now;
+        if (now - stream.heldSince < STREAM_ORDER_WAIT_MS) {
+          stream.timer = setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 120);
+          return;
+        }
+        // The lines did not come: let the words go rather than hold them for good.
+        for (const [uuid, message] of stream.awaiting) if (message !== stream.message) stream.awaiting.delete(uuid);
+      }
+    }
+    stream.heldSince = null;
+    for (const [, block] of [...stream.blocks.entries()].sort(([a], [b]) => a - b)) {
+      if (stream.written.has(block.key)) { block.sent = block.text.length; continue; }
+      if (block.text.length <= block.sent) continue;
+      const text = block.text.slice(block.sent);
+      block.sent = block.text.length;
+      // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
+      try { this.append(id, { kind: "delta", msg: block.key, text }); }
+      catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
+    }
   }
 
   /** A permission prompt from Remote Control, live or replayed: one record, one card, one decision. */
@@ -3962,6 +4384,9 @@ export class Sessions {
         const message = msg.message as { id?: string; model?: string; content?: { type: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> }[] } | undefined;
         if (!message) return;
         if (parent) { this.subAssistant(r, live, parent, message); return; }
+        // The CLI's own line for a login it cannot use ("Failed to authenticate: OAuth session expired…",
+        // a synthetic message marked authentication_failed): the turn's result says it in the person's words.
+        if (msg.error === "authentication_failed" || message.model === "<synthetic>" && (message.content ?? []).some(block => block.type === "text" && isLoginRefusal(block.text ?? ""))) return;
         this.flush(r.id, live);
         const id = message.id ?? randomUUID();
         if (!live.current || live.current.msg !== id) live.current = { msg: id, text: "", tools: [], model: message.model ?? this.effectiveSettings(r).model, thinkingBlocks: [], nextThinkingBlock: 0 };
@@ -4044,6 +4469,15 @@ export class Sessions {
           if (sub && !launch) {
             this.workerEvent(r, live, b.tool_use_id, b.is_error ? "failed" : "done");
             live.subs.delete(b.tool_use_id);
+          }
+          // A SendMessage that woke an ended worker runs it again under its first call, until its next notification.
+          const woken = !parent && !b.is_error ? resumedAgentId(msg.tool_use_result, resultText) : "";
+          const first = woken ? this.taskState(r.id).activity.active.find(task => task.id === woken)?.sub?.replace(/^sub-/, "") : undefined;
+          const ended = first ? live.ended.get(first) : undefined;
+          if (first && ended && !live.subs.has(first)) {
+            live.ended.delete(first);
+            live.subs.set(first, ended);
+            this.workerEvent(r, live, first, "running");
           }
         }
         return;
@@ -4222,8 +4656,12 @@ export class Sessions {
         r.desktopHandoff = "failed";
         r.desktopHandoffError = error instanceof Error ? error.message : String(error);
         r.desktopHandoffRetryAt = this.now() + 30_000;
+        // `--desktop` without the CLI's own login fails the same way every time: say so once, and do not retry.
+        const login = isLoginRefusal(r.desktopHandoffError);
+        if (login) r.desktopHandoffAttempts = Math.max(r.desktopHandoffAttempts ?? 0, 3);
         this.save();
-        this.append(r.id, { kind: "notice", code: r.desktopHandoffAttempts! < 3 ? "desktop_handoff_retry" : "desktop_handoff_failed" }, false);
+        // The text is for an app that does not know the code yet (it shows a notice's text as is).
+        this.append(r.id, login ? { kind: "notice", code: "desktop_handoff_login", text: DESKTOP_HANDOFF_LOGIN } : { kind: "notice", code: r.desktopHandoffAttempts! < 3 ? "desktop_handoff_retry" : "desktop_handoff_failed" }, false);
         (this.opts.log ?? console.error)(`[desktop handoff ${r.id}] failed: ${r.desktopHandoffError} (attempt ${r.desktopHandoffAttempts}/3)`);
       } finally {
         this.handingOff.delete(r.id);

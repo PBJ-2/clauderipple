@@ -59,6 +59,26 @@ test("a command is drawn as its state, answered by the end of the turn it starte
   assert.deepEqual(reduce([user(1, "/review the diff")]).items.map(item => item.type), ["user"]);
 });
 
+test("a Claude app session's command is answered by its turn going idle, as its transcript writes no result", () => {
+  const state = (seq: number, value: "running" | "idle" | "error" | "stopped") => ({ seq, at: seq, kind: "state" as const, state: value });
+  const control = (events: Parameters<typeof reduce>[0]) => reduce(events).items.find(item => item.type === "control");
+  const done = control([user(1, "/compact"), state(2, "running"), state(3, "idle")]);
+  assert.ok(done?.type === "control");
+  assert.equal(done.state, "done");
+  const failed = control([user(1, "/compact"), state(2, "running"), state(3, "error")]);
+  assert.ok(failed?.type === "control");
+  assert.equal(failed.state, "failed");
+  // A host restart's blip is not the turn's end: the app's turn goes on.
+  const blip = control([user(1, "/compact"), state(2, "running"), state(3, "stopped"), state(4, "running")]);
+  assert.ok(blip?.type === "control");
+  assert.equal(blip.state, "running");
+  // A host-run turn's result answers it; the idle after that changes nothing, a failure included.
+  const sdk = control([user(1, "/compact"), state(2, "running"), result(3, false), state(4, "idle")]);
+  assert.ok(sdk?.type === "control");
+  assert.equal(sdk.state, "failed");
+  assert.deepEqual(reduce([user(1, "/compact"), state(2, "running"), result(3), state(4, "idle")]).items.map(item => item.type), ["control", "result"]);
+});
+
 test("a finished turn says which turn it was, but only when the conversation's first page is loaded", () => {
   const counted = reduce([user(1, "one"), result(2), user(3, "two"), result(4)], [], true);
   const turns = counted.items.flatMap(item => item.type === "result" ? [item.turn] : []);

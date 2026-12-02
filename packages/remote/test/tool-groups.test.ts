@@ -81,6 +81,31 @@ test("the Code tab's own tools: the closing box waits for the turn's end, chapte
   assert.deepEqual(box.replies, [{ label: "Yes, fix it", message: "Fix the leak." }, { label: "Not now", message: "Not now" }], "app buttons stay on the Mac; at most two replies");
   const later = timelineItems({ state: "idle", items: [wrap, result, user] });
   assert.ok(later[0]?.type === "wrapUp" && later[0].answered);
+  // A Claude app transcript has no result line, and the next turns may start with no message of the
+  // person's (a worker's notification, a side session's report): they come after the box, which stays
+  // open until the person answers (2026-12-01).
+  const bridged = timelineItems({ state: "idle", items: [
+    wrap, assistant("closing", "Here is what I found", []), assistant("next", "", ["Bash"]), assistant("report", "The worker finished", []),
+  ] });
+  assert.deepEqual(bridged.map(r => r.type), ["assistant", "wrapUp", "toolGroup", "assistant"]);
+  assert.ok(bridged[1]?.type === "wrapUp" && !bridged[1].answered);
+  const replied = timelineItems({ state: "idle", items: [wrap, assistant("closing", "Here is what I found", []), assistant("report", "A side session finished", []), user] });
+  assert.deepEqual(replied.map(r => r.type), ["assistant", "wrapUp", "assistant", "user"]);
+  assert.ok(replied[1]?.type === "wrapUp" && replied[1].answered);
+  // A progress sentence between the box and the closing words does not push the box above them.
+  const narrated = timelineItems({ state: "idle", items: [wrap, { ...assistant("nmsg:0", "Checking once more", []), key: "nmsg:0" }, assistant("closing", "Here is what I found", []), result] });
+  assert.deepEqual(narrated.map(r => r.type), ["assistant", "assistant", "wrapUp", "result"]);
+  // A Claude app transcript writes each block of the closing message as its own line: the box stays
+  // under all of them, and a later message still comes after it.
+  const blocks = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "A worker reported", [])] });
+  assert.deepEqual(blocks.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "And one more thing", "wrapUp", "A worker reported"]);
+  // A call between those blocks is the same message's work too.
+  const between = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:1", "", ["Bash"]), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "", ["Read"])] });
+  assert.deepEqual(between.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "toolGroup", "And one more thing", "wrapUp", "toolGroup"]);
+  // A later turn's box replaces an earlier one's question.
+  const again = call("w2", "mcp__ccd_turn__wrap_up", { recap: "Fixed.", ask: "Ship it?", actions: [{ label: "Ship" }] });
+  const twice = timelineItems({ state: "idle", items: [wrap, assistant("closing", "Found it", []), again, assistant("closing2", "Fixed it", [])] });
+  assert.deepEqual(twice.map(r => r.type === "wrapUp" ? `box:${r.answered}` : r.type), ["assistant", "box:true", "assistant", "box:false"]);
   const recapOnly = timelineItems({ state: "idle", items: [call("x", "mcp__ccd_turn__wrap_up", { recap: "Done." }), assistant("y", "All set", [])] });
   assert.deepEqual(recapOnly.map(r => r.type), ["assistant"], "a box without a question is not drawn");
   const unreadable = timelineItems({ state: "idle", items: [{ ...call("z", "mcp__ccd_turn__wrap_up", {}), tools: [{ id: "z-0", name: "mcp__ccd_turn__wrap_up", summary: "", input: { preview: "{", blob: "b" } }] } as Item] });
