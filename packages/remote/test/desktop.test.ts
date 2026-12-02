@@ -272,7 +272,9 @@ test("tailing a snapshot by offset gives the same events as a full import, and o
   assert.notEqual(shorter.epoch, epoch);
   assert.equal(shorter.lastSeq, 1);
   fs.rmSync(file);
-  fs.writeFileSync(file, prompt(1) + prompt(9) + reply(9));
+  // The replacement rewrites what came before. One that began with the old bytes would be an append
+  // wherever the new file gets the old inode back (Linux does), and read as one, correctly.
+  fs.writeFileSync(file, prompt(8) + prompt(9) + reply(9));
   const replaced = f.desktop.log(id);
   assert.notEqual(replaced.epoch, shorter.epoch);
   assert.equal(replaced.lastSeq, 3);
