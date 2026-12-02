@@ -2717,17 +2717,34 @@ plan unless marked otherwise.
   `authHeader` (validation refuses it): `providerFor` would turn it into an openai-compatible
   provider without the session headers. Not available through the OpenAI ingress.
 
-### 4f. `command-code` providers (API transport 2026-11-29)
+### 4f. `command-code` providers (Provider API + opt-in CLI-key/CLI, updated 2026-12-02)
 
-Command Code models on the user's Command Code plan. Two transports. `transport: "api"` is the
-default (`packages/router/src/providers/command-code/api.ts`), and `transport: "cli"` is the
-first version, which starts `commandcode -p` with a mod per request (`index.ts`, `mod.ts`). The
-API transport removes the process start, the fd-3 hand-off, and the exit-9 tool-turn handling.
-It is the same channel the CLI uses. Measured 2026-11-29 against CLI 1.93.5 and
-`api.commandcode.ai`. The shapes below come from the CLI bundle's behavior and live probes, and
-no CLI code is used.
+Command Code models on the user's Command Code Studio key or plan. Three transports, chosen per
+provider:
 
-- **Credential.** `commandcode login` saves a long-lived API key (`user_…`, not an OAuth grant,
+1. **`transport: "provider"` (default, `provider.ts`).** The documented Command Code Provider API
+   (`https://api.commandcode.ai/provider/v1/...`), authenticated exclusively with a Studio API key
+   (`cfg.apiKey` or `COMMAND_CODE_API_KEY`; never reads `~/.commandcode/auth.json`). Models whose
+   `/provider/v1/models` `supported_endpoints` speak `/messages` (all `claude-*` models) forward as
+   sanitized Anthropic Messages to `/provider/v1/messages`; all other models route through
+   `OpenAiCompatibleAdapter` to `/provider/v1/chat/completions` or `/provider/v1/responses`.
+   Supports native `stop_sequences`, `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
+2. **`transport: "api"` (opt-in behind confirmation warning, `api.ts`).** Direct `/alpha/generate`
+   HTTP transport with the CLI login key `commandcode login` saved in `~/.commandcode/auth.json`
+   (or `COMMAND_CODE_API_KEY`). Emits `message_stop` immediately when a valid `finish` record
+   arrives (so post-finish socket resets never invalidate completed turns), prioritises normalised
+   `finishReason` over `rawFinishReason`, fails `error`/`content-filter`/unknown finishes instead
+   of mapping them to `end_turn`, validates `Authorization` header values before `fetch` with
+   secret-redacted retry logs, and enforces `stop_sequences` with `StopSequenceFilter` +
+   `stop_reason: "stop_sequence"`.
+3. **`transport: "cli"` (opt-in wrapper, `index.ts`, `mod.ts`).** Runs `commandcode -p` with a
+   per-request mod. Discovers `.exe`/`.cmd`/`.bat` shims on Windows (including `%APPDATA%\npm`),
+   spawns `.cmd`/`.bat` via `cmd.exe` with `CLAUDERIPPLE_COMMAND_CODE_INPUT` temp files in the
+   per-request `workDir` instead of CRT fd 3, enforces `stop_sequences`, emits `overloaded_error`
+   (`529`) on post-header stream failures so Claude Code retries instead of accepting half answers,
+   and forwards `cacheWriteTokens`.
+
+- **Credential (API / CLI-key mode).** `commandcode login` saves a long-lived API key (`user_…`, not an OAuth grant,
   no refresh token) in `~/.commandcode/auth.json` `{apiKey, userId, userName, keyName,
   authenticatedAt}`. The router reads `apiKey` read-only on every request, so a re-login applies
   without a restart. `COMMAND_CODE_API_KEY` wins, as it does for the CLI. If there is no key,
@@ -2809,24 +2826,27 @@ no CLI code is used.
   - Measured on a Go plan: 5-hour $0.074/$3, weekly $0.086/$6, $6.60 left of $10.
     `/alpha/usage/summary` agrees, reporting $3.39 spent this period.
 
-  The adapter turns this into three windows: `five_hour`, `seven_day`, and `window` (the billing
-  period, resetting at `currentPeriodEnd`). They feed `/api/limits` (type `command-code`, title
-  "Command") and the picker's spent-window check. The shared `UsageCache` reads at most once per
-  5 minutes. If the credits read fails, the last good windows are kept. If the subscription read
-  fails, only the monthly window is dropped. While purchased or free credits remain, the monthly
-  window is capped at 99%, because those credits are spent after the allowance and the provider
-  still answers. `limits: false` turns the read off.
-- **Provider form.** The form has a **Connection** select for API (the default, left implicit in
-  config) or CLI (saved as `transport: "cli"`), like the ChatGPT form's sign-in source. The
-  probe receives the selected value, so "not signed in" is judged by the form's choice even
-  before it is saved. Models are listed by the catalog's display label (`display.label`, else
-  `name`), because the ids differ only at their ends (`…-v4.1-flash`, `…-v4.1-flash-fast`,
-  `…-v4.1-flash-ultrafast`) and looked identical once cut to the checklist width. The full id is
-  the tooltip, and a checklist name may wrap to two lines. Saving keeps `url`, `limits`, each
-  model's `contextWindow`, and the other fields the form doesn't show.
-- Health checks the saved key plus TCP to the API host. The probe still lists models through
-  `commandcode --list-models`, and it fails with "not signed in" when there is no key. Not
-  available through the OpenAI ingress.
+  The adapter turns this into three windows (`api`/`cli` modes): `five_hour`, `seven_day`, and `window`
+  (the billing period, resetting at `currentPeriodEnd`). They feed `/api/limits` (type `command-code`,
+  title "Command") and the picker's spent-window check. The shared `UsageCache` reads at most once per
+  5 minutes. If the credits read fails, the last good windows are kept. If the subscription read fails,
+  only the monthly window is dropped. While purchased or free credits remain, the honest 100% monthly
+  percentage is preserved in `/api/limits` (`has_credits` stripped cleanly by `withoutReadAt`), while
+  routing/picker skip exhaustion (`spentWindowsOut`) ignores that spent monthly window. `limits: false`
+  turns the read off in both `/api/limits` and `modOptions`. Default `transport: "provider"` does not
+  poll CLI billing endpoints or read `~/.commandcode/auth.json`.
+- **Provider form & health.** The form has a **Connection** select defaulting to Provider API
+  (`transport` omitted), with opt-in choices for CLI-key direct HTTP (gated behind an explicit risk
+  confirmation dialog and inline warning) and CLI wrapper. Probe returns structured `errorCode`s
+  so the UI localises all auth/CLI/plan errors in all 6 languages; refreshing models updates saved
+  `effortLevels`, `wire`, and `contextWindow` without `withSavedModelFields` reverting them. Turn
+  outcomes report to `CredentialPool`, `ProviderHealth`, and `ModelHealth` in `proxy.ts` so failover
+  and recovery behave identically to OpenAI and Google providers. Not available through OpenAI ingress.
+- **Mode limitations (enforced & surfaced in UI):**
+  - **`provider` (Provider API, default):** Go plan monthly/5h/weekly quotas never pay Provider API requests (only purchased/free credits work; GOAT/Pro/Max/Team use plan credits). Official `/provider/v1/*` has no credits/balance endpoint, so status-bar usage gauges do not appear (check Studio > Billing or CLI `/usage`). Isolated from `~/.commandcode/auth.json` (`apiKey` or `COMMAND_CODE_API_KEY` only). With `x-cmd-zdr: 1`, models without a ZDR upstream fail with `422`. Non-supported document/audio parts or wrong endpoints return `400`.
+  - **`api` (CLI-key direct HTTP, opt-in):** Uses undocumented `/alpha/generate` and `~/.commandcode/auth.json`; CLI updates or service policy changes may break it or risk account restrictions. Server may reject `stop` (client-side `StopSequenceFilter` truncates the stream when rejected); `document` blocks flatten to text; server tools (`web_search`) are dropped.
+  - **`cli` (CLI wrapper, opt-in):** Spawns `commandcode -p` per turn (cold-start latency and higher memory; 5 min timeout; requires local `commandcode` install & login). `--max-turns 1` + `--permission-mode plan` + `--mod` cannot pass native `stop_sequences`, `max_tokens`, or `temperature` (`stop_sequences` truncate streamed text and kill the child), tool turns rely on CLI exit code `9`, and effort accepts only the catalog's listed levels for that model.
+  - **All modes:** Not exposed via OpenAI ingress (`ingress/server.ts`).
 
 ## 5. Failure modes that must not exist in the product (all observed)
 
