@@ -2658,10 +2658,13 @@ workspace on completion, disconnect or timeout.
 
 This path supports streaming and buffered replies. Several tool calls take
 successive turns. Token usage comes from agy's final prompt response when
-available. Ending a turn at a tool call can precede that report. ACP prompt
-requests expose no per-turn generation controls for temperature, output-token
-budget or stop sequences. Account selection and billing follow the local CLI
-configuration. The worker ladder conservatively classifies this path as pay-as-you-go.
+available. A client tool call or a local output limit can end the turn before
+agy reports usage. The router matches stop sequences across text chunks and returns
+the matched delimiter in `stop_sequence`. ACP v1 exposes no per-turn tokenizer
+or output budget. The router therefore bounds visible text using its local
+four-UTF-16-unit token estimate and reports `max_tokens` on truncation.
+This estimate excludes reasoning and tool arguments. Temperature, account selection
+and billing follow the local CLI configuration. The worker ladder conservatively classifies this path as pay-as-you-go.
 
 ### 4e. `grok` providers (implemented 2026-10-08)
 

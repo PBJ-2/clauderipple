@@ -3118,6 +3118,12 @@ async function saveSlots() {
 
 // ---- Providers ----------------------------------------------------------------------
 
+function probeErrorText(result) {
+  if (result.errorCode === "agy_missing") return t("providers.googleAcpMissing");
+  if (result.errorCode === "agy_login") return t("providers.googleAcpLogin");
+  return result.error;
+}
+
 async function probeProvider(name, provider, onComplete) {
   probeStates.set(name, { pending: true });
   renderHealthProviders();
@@ -3151,6 +3157,7 @@ async function probeProvider(name, provider, onComplete) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+    if (result.errorCode) result.error = probeErrorText(result);
     probeStates.set(name, { ...result, at: Date.now() });
     onComplete && onComplete(result);
     return result;
@@ -4820,9 +4827,13 @@ function modelOverrideFields(model) {
 }
 // A provider form holds the per-model fields from when it opened, and has no control for them; a
 // measurement may have landed since. So a model the router already has keeps the router's values.
-function withSavedModelFields(models, saved) {
+function withSavedModelFields(models, saved, refreshedEfforts) {
   const known = new Map(modelsOf(saved).map((model) => [model.id, model]));
-  return models.map((model) => known.has(model.id) ? { ...model, ...modelOverrideFields(known.get(model.id)) } : model);
+  return models.map(model => ({
+    ...model,
+    ...modelOverrideFields(known.get(model.id) || {}),
+    ...(refreshedEfforts?.has(model.id) ? { effortLevels: refreshedEfforts.get(model.id) } : {}),
+  }));
 }
 function modelChecklist(models, checked, options = {}) {
   models = [...models];
@@ -5127,8 +5138,10 @@ function openGoogleProviderForm(options) {
     loginField.hidden = auth.value !== "antigravity";
   }
   let probeGeneration = 0;
+  let refreshedEfforts = new Map();
   auth.addEventListener("change", () => {
     probeGeneration++;
+    refreshedEfforts.clear();
     syncAuth();
     result.replaceChildren();
     probeButton.disabled = false;
@@ -5162,7 +5175,7 @@ function openGoogleProviderForm(options) {
       const failed = response.auth === "bad-key" ? t("providers.probeBadKey") : response.auth === "missing" && auth.value === "antigravity" ? t("providers.googleSignInFirst") : t("providers.probeFailed");
       result.replaceChildren(...[
         el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
-        response.error ? el("div", { class: "small", text: response.error }) : null,
+        response.error ? el("div", { class: "small", text: probeErrorText(response) }) : null,
       ].filter(Boolean));
       if (Array.isArray(response.models) && response.models.length) {
         const ticked = modelArea.querySelector(".model-picker").selected();
@@ -5171,6 +5184,9 @@ function openGoogleProviderForm(options) {
         // now is the answer: merging the saved set back in re-ticked a model the user unchecked
         // while the listing was still in flight.
         const keep = new Set(ticked.map((model) => model.id));
+        if (auth.value === "antigravity-acp") {
+          refreshedEfforts = new Map(response.models.filter(m => Array.isArray(m.effortLevels)).map(m => [m.id, m.effortLevels]));
+        }
         foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
         renderModels(keep, t("providers.modelsFoundMany"));
       }
@@ -5205,7 +5221,7 @@ function openGoogleProviderForm(options) {
     const providerName = existing ? options.name : uniqueName(typedName, next.providers);
     const apiKey = auth.value === "api-key" ? keyInput.value.trim() || (existing && existing.apiKey) : undefined;
     const saved = existing && (next.providers[options.name] || existing);
-    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
+    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved?.auth === auth.value ? saved : undefined, refreshedEfforts);
     // Fields this form has no control for (defaultEffort, a hand-written setting) survive the save.
     const formKeys = new Set(["type", "auth", "apiKey", "identity", "limits", "instructionsAppend", "models"]);
     if (auth.value === "antigravity-acp") {

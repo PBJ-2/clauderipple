@@ -10,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -42,6 +43,7 @@ type RigOptions = {
   /** Which google wire the test drives: a native `google` provider, or OpenCode's folded `google` model. */
   argon?: "google" | "opencode";
   reply?: (n: number, headers: http.IncomingHttpHeaders) => Reply | undefined;
+  acpFallback?: boolean;
   provider?: (url: string) => Config["providers"][string];
   /** Several keys on the OpenCode provider, in configured order; `headers` mirrors the first. */
   credentials?: { id: string; label?: string; headers: Record<string, string> }[];
@@ -106,6 +108,10 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     aliases: {},
   };
   if (options.provider) cfg.providers = { google: options.provider(`http://127.0.0.1:${upstreamPort}`) };
+  if (options.acpFallback) {
+    cfg.providers.backup = { type: "google", auth: "api-key", apiKey: "test-key", url: `http://127.0.0.1:${upstreamPort}`, models: [{ id: "gemini-backup" }] };
+    cfg.routes["claude-opus-4-8"] = { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "backup", model: "gemini-backup" }] };
+  }
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const proxy = new Proxy({
     config: () => cfg,
@@ -531,16 +537,45 @@ test("a thread: continue to a google provider is refused 400, not forwarded", as
   }
 });
 
-test("Antigravity ACP discovers models, hands a client tool back, and streams the next turn through the proxy", { skip: process.platform === "win32" && "fixture uses a POSIX executable shebang", timeout: 20_000 }, async t => {
+function installTestAgy(t: import("node:test").TestContext) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fake-agy-"));
   t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
-  const exe = path.join(bin, "agy");
-  fs.copyFileSync(new URL("./fixtures/agy-acp.mjs", import.meta.url), exe);
-  fs.chmodSync(exe, 0o700);
-  const original = process.env.PATH;
-  process.env.PATH = bin + path.delimiter + original;
-  t.after(() => { process.env.PATH = original; });
+  const fixture = new URL("./fixtures/agy-acp.mjs", import.meta.url);
+  const env = (key: string, value: string) => {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  };
+  if (process.platform === "win32") {
+    // Exercise the native executable and the installer's path with a stale PATH.
+    const dir = path.join(bin, "agy", "bin");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(process.execPath, path.join(dir, "agy.exe"));
+    env("LOCALAPPDATA", bin);
+    env("PATH", path.dirname(process.execPath));
+    env("NODE_OPTIONS", `--import=${fixture.href}`);
+  } else {
+    const exe = path.join(bin, "agy");
+    fs.copyFileSync(fileURLToPath(fixture), exe);
+    fs.chmodSync(exe, 0o700);
+    env("PATH", bin + path.delimiter + process.env.PATH);
+  }
+}
+
+test("Antigravity ACP discovers models, hands a client tool back, and streams the next turn through the proxy", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
   const { probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const loginFlag = process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+  t.after(() => {
+    if (loginFlag === undefined) delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    else process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = loginFlag;
+  });
+  process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = "1";
+  const signedOut = await probeAcp();
+  assert.equal(signedOut.ok, false);
+  assert.equal(signedOut.errorCode, "agy_login");
+  delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+  assert.equal((await probeAcp(false)).ok, false);
   const probe = await probeAcp();
   assert.equal(probe.ok, true, probe.error);
   assert.deepEqual(probe.models, [{ id: "gemini-acp", name: "Test Gemini" }]);
@@ -560,6 +595,55 @@ test("Antigravity ACP discovers models, hands a client tool back, and streams th
   assert.match(next.body, /"input_tokens":12/);
   assert.match(next.body, /event: message_stop/);
   assert.equal(r.seen.length, 0);
+});
+
+test("ACP enforces text limits, preserves terminal reasons, and sends exhausted workers to their fallback", { timeout: 30_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const send = (content: string, options: Record<string, unknown> = {}) => r.send({
+    model: "gemini-acp", messages: [{ role: "user", content }], ...options,
+  });
+  for (const stream of [true, false]) {
+    const { body } = await send("stop", { stream, stop_sequences: ["</block>"] });
+    assert.doesNotMatch(body, /EXTRA|answer<\/bl/);
+    assert.match(body, /"text":"answer"/);
+    assert.match(body, /"stop_reason":"stop_sequence","stop_sequence":"<\/block>"/);
+    const limited = await send("budget", { stream, max_tokens: 1 });
+    assert.match(limited.body, /"text":"answ"/);
+    assert.match(limited.body, /"stop_reason":"max_tokens"/);
+  }
+  const partial = JSON.parse((await send("partial-stop", { stop_sequences: ["</block>"] })).body);
+  assert.equal(partial.content[0].text, "text</bl");
+  assert.equal(partial.stop_reason, "end_turn");
+  for (const [scenario, reason] of [["complete", "end_turn"], ["max_tokens", "max_tokens"]]) {
+    const result = await send(scenario!, { stream: true });
+    assert.match(result.body, /event: message_stop/);
+    assert.ok(result.body.includes(`"stop_reason":"${reason}"`));
+    assert.match(result.body, /"cache_creation_input_tokens":6/);
+  }
+  for (const [scenario, type] of [["refusal", "invalid_request_error"], ["drop", "overloaded_error"]]) {
+    const result = await send(scenario!, { stream: true });
+    assert.match(result.body, /"text":"partial"/);
+    assert.ok(result.body.includes(`"type":"${type}"`));
+    assert.doesNotMatch(result.body, /event: message_stop/);
+  }
+  assert.equal((await send("refusal")).status, 400);
+  assert.equal((await send("login")).status, 401);
+  assert.equal(r.health().google?.[0]?.state, "cooling");
+  const rate = await send("rate", { stream: true });
+  assert.equal(rate.status, 429);
+  assert.match(rate.headers, /retry-after: 180/i);
+  assert.doesNotMatch(rate.headers, /x-should-retry/i);
+  const quota = await send("quota");
+  assert.equal(quota.status, 429);
+  assert.equal(JSON.parse(quota.body).error.type, "rate_limit_error");
+  assert.match(quota.headers, /x-should-retry: false/i);
+  assert.ok((r.health().google?.[0]?.cooldownSeconds ?? 0) >= 179);
+  const backup = await send("quota", { model: "claude-opus-4-8", stream: true });
+  assert.equal(backup.status, 200, backup.body + "\n" + await r.logs());
+  assert.match(backup.body, /"model":"gemini-backup"/);
+  assert.match(backup.body, /"text":"Hi"/);
 });
 
 test("ACP tool handoff accepts only the current bridge's declared tools and restores long names", async t => {

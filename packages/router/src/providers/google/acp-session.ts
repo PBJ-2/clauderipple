@@ -24,6 +24,7 @@ The client provides any available tools through MCP. Use those tools for actions
 export function findAgy(): string | undefined {
   const exe = process.platform === "win32" ? "agy.exe" : "agy";
   const dirs = [...(process.env.PATH ?? "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".gemini", "bin")];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, "agy", "bin"));
   return dirs.filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, exe)).find(file => {
     try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
   });
@@ -36,7 +37,7 @@ export async function withSession<T>(instructions: string, signal: AbortSignal, 
   const { ClientApp, ndJsonStream, PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk");
   signal.throwIfAborted();
   const cli = findAgy();
-  if (!cli) throw new Error("Install Antigravity CLI (agy) on the router host, then run agy acp --login.");
+  if (!cli) throw new MissingAgyError("Install Antigravity CLI (agy) on the router host, then run agy acp --login.");
   const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "clauderipple-acp-"));
   try {
     const dir = path.join(cwd, ".agents", "agents", AGENT);
@@ -82,6 +83,8 @@ export function selector(options: SessionConfigOption[] | null | undefined, cate
   return { id: entry.id, current: entry.currentValue, values: entry.options.flatMap(o => "group" in o ? o.options : [o]) };
 }
 
+class MissingAgyError extends Error {}
+
 export function isAcpAuthError(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === -32000;
 }
@@ -91,16 +94,30 @@ export function errorDetail(error: unknown) {
   return error instanceof Error ? redactErrorText(redactTokenLike(error.message)) : "Antigravity ACP request failed";
 }
 
-export async function probeAcp() {
+async function readAcpModels() {
   try {
     const models = await withSession("", AbortSignal.timeout(30_000), undefined, () => {}, async (_, session) => {
       const model = selector(session.configOptions, "model");
       if (!model?.values.length) throw new Error("Antigravity ACP did not advertise a model selector. Check your agy version and login.");
       const effort = selector(session.configOptions, "thought_level");
-      return model.values.map((v): ProviderModel => ({ id: v.value, name: v.name, ...(v.value === model.current && effort ? { effortLevels: effort.values.map(e => e.value) } : {}) }));
+      return model.values.map((v): ProviderModel => ({ id: v.value, name: v.name, ...(v.value === model.current ? { effortLevels: effort?.values.map(e => e.value) ?? [] } : {}) }));
     });
     return { ok: true, auth: "ok", models };
   } catch (error) {
-    return { ok: false, auth: "missing", models: [], error: errorDetail(error) };
+    const errorCode = error instanceof MissingAgyError ? "agy_missing" : isAcpAuthError(error) ? "agy_login" : undefined;
+    return { ok: false, auth: errorCode ? "missing" : "unreachable", models: [], error: errorDetail(error), errorCode };
   }
+}
+
+// All ACP providers use the same local CLI login. Coalesce dashboard polls and
+// allow an explicit connection check to pick up a new login immediately.
+let pendingProbe: ReturnType<typeof readAcpModels> | undefined;
+let lastProbe: { at: number; result: Awaited<ReturnType<typeof readAcpModels>> } | undefined;
+export async function probeAcp(refresh = true) {
+  if (!refresh && lastProbe && Date.now() - lastProbe.at < 60_000) return lastProbe.result;
+  pendingProbe ??= readAcpModels().then(result => {
+    lastProbe = { at: Date.now(), result };
+    return result;
+  }).finally(() => { pendingProbe = undefined; });
+  return pendingProbe;
 }

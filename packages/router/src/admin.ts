@@ -83,7 +83,7 @@ import { isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts
 import { isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { findAgy, probeAcp } from "./providers/google/acp-session.ts";
+import { probeAcp } from "./providers/google/acp-session.ts";
 import { ANTIGRAVITY_WARNING, staticAntigravityModels } from "./providers/google/antigravity.ts";
 import { readGoogleAccounts, removeGoogleAccount, summarize as summarizeGoogleAccount, updateGoogleAccount } from "./providers/google/accounts.ts";
 import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/login.ts";
@@ -1023,7 +1023,7 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota, now, true, a.usageCap))
         : chatgpt.signedIn[name] === true && !exhaustedForMs(chatgpt.quota[name]);
     } else if (p.type === "google") {
-      usable = p.auth === "antigravity-acp" ? !!findAgy()
+      usable = p.auth === "antigravity-acp" ? (await probeAcp(false)).ok
         : p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
         : !!(p.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
     } else if (p.type === "anthropic") {
@@ -1161,7 +1161,7 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
       const url = acp ? "agy acp" : p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
       let reachable = false;
       try {
-        if (acp) reachable = !!findAgy();
+        if (acp) reachable = (await probeAcp(opts.refresh === true)).ok;
         else {
           const u = new URL(url);
           reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
@@ -1173,7 +1173,7 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
         url,
         type: p.type,
         reachable,
-        usable: reachable && !health[name],
+        usable: reachable && !health[name] && (!acp || !deps.credentials?.()[name]?.some(c => c.state !== "ready")),
         ...(health[name] ? { exhaustion: health[name] } : {}),
         ...(deps.modelHealth ? { models: Object.fromEntries(Object.entries(deps.modelHealth()[name] ?? {}).map(([model, state]) => [model, { usable: false, ...state }])) } : {}),
         // Whether the router could run a `WebSearch` side request through this provider, so the

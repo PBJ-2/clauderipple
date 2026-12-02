@@ -1714,6 +1714,10 @@ export class Proxy {
               if (using) {
                 if (o.status >= 400) this.pool.penalise(poolName, using.id, poolStatus(o.upstreamStatus ?? o.status, o.errorBody ?? ""), o.retryAfterMs, o.errorBody);
                 else if (o.status > 0) this.pool.succeed(poolName, using.id);
+              } else if (provider.auth === "antigravity-acp") {
+                // agy owns its login. A fresh external sign-in can recover without a config edit.
+                if (o.status >= 400) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs);
+                else if (o.status > 0 && !path.startsWith("/v1/messages/count_tokens")) this.pool.succeed(poolName, "default");
               } else this.recordOutcome(route.provider, o.status);
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
@@ -2932,7 +2936,8 @@ export class Proxy {
       const creds = provider.type === "anthropic" && provider.accountPool
         ? this.claudeAccounts.peekCredentials()
         : this.credentialsOf(name, provider, true);
-      if (!(provider.type === "anthropic" && provider.accountPool) && !("credentials" in provider && provider.credentials?.length)) continue;
+      const localAcp = provider.type === "google" && provider.auth === "antigravity-acp";
+      if (!localAcp && !(provider.type === "anthropic" && provider.accountPool) && !("credentials" in provider && provider.credentials?.length)) continue;
       const claudePool = provider.type === "anthropic" && provider.accountPool === true;
       out[name] = this.pool.report(name, creds).map((base) => {
         const credential = creds.find((candidate) => candidate.id === base.id);
