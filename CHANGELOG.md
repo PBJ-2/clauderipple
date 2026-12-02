@@ -1,9 +1,72 @@
 # Changelog
 
-## Unreleased
+## 0.12.48 — 2026-12-02
+
+### Added
+
+- **The dashboard shows each account's remaining credits (#197, thanks @BertranK).** An account
+  whose usage reading carries a credit balance now shows "N credits remaining" (or "Unlimited
+  credits") under its limits in the Status card and on its ChatGPT account row; a paused account or
+  one that needs a sign-in shows none.
+- **The model history pane has a close button (#199, thanks @BertranK).** The pane that lists the
+  recent requests had no control of its own to leave it; it now carries one beside the scope
+  toggle, also when the list is empty.
+- **A message queued from the phone can be sent now, or after stopping the running turn.** The
+  host takes the chosen message past the queue, delivers only that message, and says so when it
+  could not; a Stop asked for after Send Now wins, and a second tap joins the first instead of
+  sending twice.
+- **Codex lists a model once per provider when two providers declare it (#192, thanks
+  @gwanwoo11).** With two API keys on the same model (two Anthropic providers on Opus 5.5), the
+  Codex picker showed one row, so a conversation could not choose which API it used. The bare id
+  stays as it was, and each declaring provider now adds a `provider:model` row named after the
+  provider; the request goes upstream with the plain model id and the log names the provider.
+  Providers with the same name are told apart by their keys. A `provider:model` whose provider has
+  since been removed is refused instead of going to the first native login or to ChatGPT.
 
 ### Changed
 
+- **The dashboard says "used" next to a plan window's percentage (#196, thanks @BertranK).** A
+  window read "5h 32%", which could be taken for what is left; it now reads "5h 32% used" in
+  every dashboard language.
+- **A large pass-through upload is piped to the upstream as it arrives.** The proxy collected every
+  request body, up to 64 MiB, before it knew whether anything would read it, so a big upload to
+  claude.ai or another non-model path sat in memory and reached the upstream only after the last
+  byte. A POST, PUT or PATCH to anything but `/v1/messages` with a body of 256 KiB or more, or of
+  unknown length, is now piped with the client's own framing and the same 64 MiB cap. Small bodies
+  and every `/v1/messages` turn are collected as before, and a POST is still never resent.
+- **The router's hot path no longer blocks on the disk, the Keychain or repeated work.** Log lines
+  and request records are queued and written one at a time off the event loop (a lagging disk costs
+  the oldest queued lines, counted and reported, never memory); the Claude Code Keychain is read
+  with a background read instead of a synchronous call that froze every relayed stream for up to
+  five seconds; agent aliases and provider settings are derived once and rebuilt only when they
+  change, instead of listing `~/.claude/agents` and hashing every provider on each request; the
+  usage tap and its gzip, deflate, Brotli and zstd decoding run only for `/v1/messages` and
+  `count_tokens`; the SSE parser no longer rescans an unfinished frame from its start; and
+  translated streams (OpenAI, Google, ChatGPT, Codex) wait for a slow client to drain before
+  reading more upstream, so a stalled client no longer piles the model's output up in memory. A
+  restart still leaves every finished turn's row on disk, and a turn still waits for the Keychain
+  reread it is due, so the first turn after Claude Code refreshes its login does not go out with
+  the replaced token.
+- **Usage summaries and the Usage view are lighter.** Range summaries use an hour index and a kept
+  sum for closed hours, and the last hour is now exact: a busy hour's older requests were silently
+  dropped from it once the 2,000-record ring filled. The Logs poll runs only while the Logs view is
+  open in a visible tab, starts a read only when none of that kind is in flight, and gives up a read
+  after 20 seconds, so one stalled answer no longer freezes Usage until a reload.
+- **The phone host is much lighter on long sessions.** A watched Claude app transcript is tailed
+  by offset and its snapshot grows in place, instead of being rebuilt from the first byte on every
+  write with a new epoch and a full tail for every phone; sealed event-log segments are indexed
+  from a sidecar and hold no file handle, so a host with hundreds of history logs no longer parses
+  gigabytes at start; the tail's offset goes to a small `cursors.json` instead of rewriting the
+  whole session registry up to 12 times a second; a big image is served by positioned reads instead
+  of rereading the file for every chunk; and Git diff reads stop at a file's cap. The phone web
+  client folds only the events that arrived since the last batch, so a long conversation no longer
+  costs more with every word of an answer. Remote Control approval streams that lost their
+  connection back off with jitter, up to 30 seconds, instead of retrying every second from every
+  session at once.
+- **The phone web client reconnects at once when the phone's network returns.** A link waiting out
+  its backoff could take up to 30 seconds after the network came back, and could not tell a phone
+  without a network from a computer that did not answer. The app can now pass the platform's
+  reachability on: back means one immediate attempt, gone shows "offline" immediately.
 - **The mascot is gone.** 리플이 no longer appears in the band, the cards or the panels; a plain
   status glyph takes its place: a ring and a dot that wait, turn while a request is out, go amber
   or red with the plan window as their gauge, break on an error and fade with the cache. The band
@@ -26,6 +89,103 @@
   lands on it) and read as Wi-Fi, with nothing left; and an out-of-range hotspot is not joined,
   with the same retry timing as a failed join. When the scan cannot tell (cache, error, Location,
   an empty list), everything behaves as before. Mac and Windows.
+- **A tool call cut off by the output limit is no longer handed to Codex as a finished call
+  (#191, thanks @gwanwoo11).** Codex leaves its output ceiling out for its own models, where that
+  means the model's limit, but the ingress filled in 16,384, so long Opus 5.5 answers stopped
+  there. An omitted ceiling now takes the target Claude model's own limit (32,000 when it is not
+  known); a caller's ceiling is kept. A tool call cut by the ceiling or by a full context window
+  is marked incomplete (`response.incomplete`, or `finish_reason` "length" in Chat output) instead
+  of going out as a completed call with partial arguments, and the request log records the stop
+  reason Anthropic gave, so a cut answer no longer looks finished.
+- **An upstream error through the Codex and Chat ingress is a failure, and it no longer echoes the
+  credential.** An error envelope on a 200 became an empty success and a streamed error vanished
+  from Chat output; both forms and the request row now carry the failure. A client that cancels
+  during sign-in preflight no longer opens a billable turn, and the streamed error chunk and the
+  Responses error event carry the same redacted message as the log.
+- **A DeepSeek tool call keeps its name when later deltas repeat it empty (#187, thanks @qqeet).**
+  OpenCode Go's DeepSeek repeats a call's name and id as `""` in later Chat deltas, so the tool
+  call came out nameless: Claude Code answered "No such tool available", and the same session on a
+  native Claude model got HTTP 400. An empty value now counts as absent. A Chat tool call cut by
+  the output limit is dropped instead of becoming a `tool_use` with `{}`.
+- **An upload over the 64 MiB cap is refused before it is sent.** A body whose length was already
+  over the cap was partly sent upstream first, and the cut-off was reported as an upstream 502 and
+  counted against the upstream's health. It is now refused up front as the local limit (400).
+- **A turn whose client has already left no longer goes upstream, and a hung-up client is not
+  counted as having cancelled.** A cancel that arrived while the turn waited for the Keychain still
+  sent the request, and a client that closed right after receiving a whole compressed answer had
+  the turn recorded as aborted. A client leaving after the answer has ended cancels nothing.
+- **The dashboard's first Claude sign-in check waits for the Keychain read.** With the Keychain or
+  the credential file as the only source, the first check said "not signed in" because it ran
+  before the first read had finished.
+- **The dashboard sign-in no longer stalls the router if the browser launcher hangs.** It opens
+  the browser asynchronously with a 10-second deadline, and the dashboard shows the sign-in URL when
+  the launch fails.
+- **Awake setup no longer quits or trashes Kong's Insomnia (#188, thanks @RedBoardDev).** Both
+  apps are `Insomnia.app` with a process named Insomnia, and setup closed any of them with
+  `killall`. It now acts only on the keep-awake Insomnia, identified by its bundle identifier, and
+  says why when it leaves another app alone.
+- **Turning hotspot switching off during the forced return no longer drops the hotspot.** The
+  return read the settings before waiting up to 60 seconds for running calls, so a person who
+  disabled switching or chose another hotspot in that time was still disconnected. The settings
+  are read again after the wait.
+- **A phone message that waits behind a stop goes in on the same inbox read.** The mod took a Send
+  now's message on its next read, 1.5 seconds after the stop, leaving the phone between the stopped
+  turn and the next one. After a stop, a `/clear` or a message, the mod now reads the inbox again
+  at once, three rounds at most.
+- **A Claude app session opened on the phone pushes when its turn ends, and says how it ended.**
+  A bridged session's transcript has no result line, so a finished turn or its closing question
+  sent no push, short turns between two list polls were missed, and a turn that ended on an API
+  error was pushed as "finished". The turn end is now read from the record's own state, an API error
+  reads as failed, a session archived in the Claude app pushes nothing, and a host restart no
+  longer appends "the turn was stopped" to turns that run on in the app.
+- **Approval pushes say what is asked, and keep secrets and the account name off the lock
+  screen.** The watch showed a raw tool id and the whole prompt; the body is now "Approval needed ·
+  verb: short object" with the phone app's own verbs. A password after `curl --user`, `docker login
+  -p`, `sshpass -p` or `mysql -p`, a bearer token, `KEY=value` and a long hex or base64 string are
+  masked before the text is cut, a git commit id is shown as its first 7 characters, a file in the
+  home folder reads `~/name` rather than carrying the account name, and files of the same name are
+  told apart by their folder.
+- **Messages queued from the phone show their real state.** A message the Claude app is running
+  is listed as sending instead of waiting, so a second message sent behind it stays queued after
+  it and keeps its controls; an item whose post to Remote Control is in flight can no longer be
+  edited or removed into a second run; a message taken back or edited on one phone leaves no false
+  "delivered" bubble on another, and its id is refused if a phone resends it, also after a restart;
+  and a first message refused for its permission mode is refused again when replayed after a lost
+  connection, not run under the wrong mode. Only an app that announces `queueSending` is shown the
+  sending item.
+- **A session can start from the phone with photos alone, and a `/clear` keeps it open.** A
+  create needed text, so people sent a stray letter to get past it; it may now carry only photos,
+  and nothing reaches Claude until the first message follows. A `/clear` the mod runs in place
+  moves the Claude app's conversation to a new transcript: the session now follows it instead of
+  showing "session deleted or not found", the `/clear` bubble leaves, and a message the phone had
+  queued before a `/clear` typed in the Code tab goes under the new id. A saved tail position is
+  used only for the transcript it was taken from, so a second `/clear` no longer skips the new
+  reply's first lines.
+- **A Claude app answer reaches the phone as it is written.** The phone got an answer only when
+  its whole message reached the transcript, in chunks and sometimes above or below earlier work.
+  The text deltas Remote Control streams every 420 ms now fill the row in place, after the lines of
+  earlier messages so they never stand above that work.
+- **The phone's timeline keeps a Claude app turn in order.** The closing question box stays under
+  its answer instead of sinking below later turns and showing as unanswered; a finished worker's
+  notice keeps its own row so rows no longer blink and reorder; a worker woken by SendMessage shows
+  as running again; a reply sent after the app's own context is no longer dropped, so a closing box
+  closes; an interruption in the form the app writes ends the turn instead of leaving it running;
+  `/compact` and other commands settle when the turn goes idle; a worker's compaction summary is
+  not shown as the person's message; a session-only cron no longer stays listed after its process
+  exits; and a background worker that finishes under a parent whose transcript is unchanged now
+  stops showing as running.
+- **The phone shows a cut diff as cut, and an untracked file keeps its counts.** A patch clipped at
+  the display limit looked like the whole change, and once the answer's byte budget was spent an
+  untracked file lost its line counts and a binary showed as text.
+- **An expired Claude Code login is told once, in words the person can act on.** CLI 2.1.331
+  reports it as "OAuth session expired and could not be refreshed", which was not recognised: the
+  phone showed the raw line and a session made there retried its move to the Claude app for good.
+  The move is no longer retried and a single notice says to run Claude Code and `/login` on the
+  computer.
+- **The host's notices use the phone app's own words.** Permission modes that approve by
+  themselves, bypass included, read the same on the phone and in the host's notices, the login
+  sentences ask the way the rest of the app does, and a task the session set to run later is called
+  a scheduled run on the phone and in the web dashboard.
 
 ## 0.12.47 — 2026-11-24
 
