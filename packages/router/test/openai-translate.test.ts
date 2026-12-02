@@ -812,3 +812,30 @@ test("a preset that keys its prompt cache on the conversation gets it on both wi
     assert.equal("prompt_cache_key" in toOpenAiRequest(request, { model: "m", wire }), false, `${wire}: a vendor that does not know the field may refuse it`);
   }
 });
+
+test("a Chat tool call cut by the output limit is not handed over as a tool_use, in the stream or the message", () => {
+  const cut = (arguments_: string) => [
+    { id: "c1", choices: [{ delta: { content: "Reading" }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "Read", arguments: arguments_ } }] }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: {}, finish_reason: "length" }] },
+  ];
+  const run = (events: object[]) => {
+    const mapper = new OpenAiStreamMapper("m");
+    const out = [...events.flatMap((event) => mapper.feed(event as Record<string, unknown>, "chat")), ...mapper.finish()];
+    return { mapper, out };
+  };
+  const partial = run(cut('{"path":"a.'));
+  assert.equal(partial.mapper.stopReason, "max_tokens", "the cut is kept as the stop reason");
+  assert.equal(partial.out.some((event) => event.event === "content_block_start" && (event.data.content_block as { type: string }).type === "tool_use"), false);
+  assert.deepEqual(partial.mapper.message().content, [{ type: "text", text: "Reading" }]);
+  // Arguments that parse as whole JSON are a finished call even when the turn then hit the limit.
+  const whole = run(cut('{"path":"a.ts"}'));
+  assert.deepEqual(whole.mapper.message().content, [{ type: "text", text: "Reading" }, { type: "tool_use", id: "call_1", name: "Read", input: { path: "a.ts" } }]);
+  // The Responses wire holds the cut call in the message the same way (its stream cannot take back an opened block).
+  const responses = new OpenAiStreamMapper("m");
+  responses.feed({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "Read", arguments: "" } }, "responses");
+  responses.feed({ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"path":' }, "responses");
+  responses.feed({ type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" } } }, "responses");
+  assert.equal(responses.stopReason, "max_tokens");
+  assert.deepEqual(responses.message().content, []);
+});

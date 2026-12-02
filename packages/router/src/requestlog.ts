@@ -176,7 +176,8 @@ export class RequestLog {
     const providerConversations = new Map<string, ReturnType<typeof emptyConversations>>();
     const providers = new Map<string, BucketTotals>();
     const models = new Map<string, { totals: BucketTotals; provider: string; model: string; purpose?: "web-search" }>();
-    for (const record of this.records) {
+    // The last hour is read from the history's exact window; the 2,000-record ring dropped a busy hour's older requests.
+    for (const record of this.history.lastHour(sinceMs) ?? this.records) {
       const at = Date.parse(record.at);
       if (!Number.isFinite(at) || at < sinceMs) continue;
       const accounting = recordConversations(record);

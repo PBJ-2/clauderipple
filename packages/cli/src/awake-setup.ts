@@ -48,6 +48,11 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** A literal path as an extended regular expression (what `pkill -f` matches the command line against). */
+function regexEscape(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** An AppleScript string literal. */
 export function asString(s: string): string {
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
@@ -133,7 +138,9 @@ export function insomniaCleanupSteps(o: { uid: number; home: string; exists: (p:
   const steps: CleanupStep[] = [{ label: "stop Insomnia's backstop agent", kind: "run", file: "/bin/launchctl", args: ["bootout", `gui/${o.uid}/${INSOMNIA_LABEL}`] }];
   if (o.exists(p.plist)) steps.push({ label: "move the backstop agent's plist to the Trash", kind: "trash", path: p.plist });
   if (o.insomniaApp) {
-    steps.push({ label: "quit Insomnia", kind: "run", file: "/usr/bin/killall", args: ["-TERM", "Insomnia"] });
+    // Not `killall Insomnia`, which ends every process of that name, Kong's API client included:
+    // only a process started from the verified bundle's own executable directory is quit.
+    steps.push({ label: "quit Insomnia", kind: "run", file: "/usr/bin/pkill", args: ["-TERM", "-f", `^${regexEscape(path.join(p.app, "Contents", "MacOS"))}/`] });
     steps.push({ label: "move Insomnia.app to the Trash", kind: "trash", path: p.app });
   }
   steps.push({ label: "delete Insomnia's hotspot password from the keychain", kind: "run", file: "/usr/bin/security", args: ["delete-generic-password", "-s", INSOMNIA_KEYCHAIN_SERVICE] });

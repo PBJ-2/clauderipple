@@ -1233,6 +1233,13 @@ export class TetherController {
       // The drain is an await too: a Wi-Fi joined during it must not be disassociated by the leave
       // that was decided before it arrived.
       if (this.networkMovedBeforeLeave("while the drain waited for running calls")) return;
+      // Up to RETURN_DRAIN_WAIT_MS passed: switching turned off, or another hotspot chosen, meanwhile
+      // means this leave was decided for settings that are gone (tryReturn checks the same after its scan).
+      const now = this.deps.settings();
+      if (!now.enabled || now.hotspotSsid !== settings.hotspotSsid) {
+        this.step(`Wi-Fi return dropped: hotspot switching was ${now.enabled ? `pointed at "${now.hotspotSsid}"` : "turned off"} while waiting for running calls; staying on the hotspot`);
+        return;
+      }
       await this.leaveHotspot(settings, gateEngagedAt);
     } finally {
       this.releaseHold();

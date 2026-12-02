@@ -1309,6 +1309,31 @@ test("a Wi-Fi joined while calls drain is not disassociated by the return", asyn
   assert.equal(r.c.status().lastSwitch, null, "no switch was recorded");
 });
 
+// Red team 2026-11-30: switching turned off (or another hotspot chosen) while the held gap waited
+// for running calls still left the hotspot, because the settings were read before the drain only.
+for (const change of ["turned off", "another hotspot"] as const) {
+  test(`hotspot switching ${change} during the drain keeps the hotspot`, async () => {
+    let changedAt: number | null = null;
+    const r: ReturnType<typeof gapRig> = gapRig({
+      quietAfterMs: 58_000,
+      onEngagedTick: (since, rr) => {
+        if (changedAt === null && since >= 30_000) {
+          changedAt = since;
+          rr.set(change === "turned off" ? { enabled: false } : { hotspotSsid: "Other" });
+        }
+      },
+    });
+    await r.ticks(43);
+    await r.held();
+    assert.equal(changedAt, 30_000, "the setting changed mid-drain");
+    assert.equal(r.returns(), 0, "the hotspot was not left");
+    assert.ok(!r.events.some((e) => e.startsWith("leave")), r.events.join(", "));
+    assert.equal(r.hold.engaged, false);
+    assert.equal(r.hold.waiting, 0);
+    assert.match(r.lines.join("\n"), /Wi-Fi return dropped: hotspot switching was .* while waiting for running calls; staying on the hotspot/);
+  });
+}
+
 test("an address change during the last probe is not lost to the old deadline", async () => {
   let aProbes = 0;
   const r: ReturnType<typeof rig> = rig({

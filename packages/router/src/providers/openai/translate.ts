@@ -893,6 +893,14 @@ export class OpenAiStreamMapper {
     this.stopReason = this.finishReason === "length" || this.finishReason === "max_output_tokens" ? "max_tokens" : this.sawTool || this.finishReason === "tool_calls" ? "tool_use" : "end_turn";
     const out = [...this.start(), ...this.closeBlock()];
     if (this.wire === "chat") {
+      // Chat holds every call's arguments until now. A call the output ceiling cut off is not handed
+      // over as a tool_use (its input would be partial JSON or {}): the stop reason says why.
+      if (this.stopReason === "max_tokens") {
+        for (let i = this.content.length - 1; i >= 0; i--) {
+          const block = this.content[i]!;
+          if (block.type === "tool_use" && !wholeJson(block.args)) this.content.splice(i, 1);
+        }
+      }
       for (const tool of this.content) {
         if (tool.type !== "tool_use") continue;
         out.push(...this.openBlock("tool", { type: "tool_use", id: tool.id, name: tool.name, input: {} }, tool.index));
@@ -921,13 +929,27 @@ export class OpenAiStreamMapper {
   }
 
   message(): Record<string, unknown> {
-    const content = this.content.map((block) => {
+    // A tool call cut off by the output ceiling has partial arguments: it is left out rather than
+    // handed over as a tool_use with {} (Anthropic's guidance for a max_tokens stop).
+    const cut = this.stopReason === "max_tokens";
+    const content = this.content.filter((block) => !(cut && block.type === "tool_use" && !wholeJson(block.args))).map((block) => {
       if (block.type !== "tool_use") return block;
       let input: unknown = {};
       try { input = block.args ? JSON.parse(block.args) : {}; } catch { /* malformed vendor arguments become an empty tool input */ }
       return { type: "tool_use", id: block.id, name: block.name, input };
     });
     return { id: this.messageId, type: "message", role: "assistant", model: this.model, content, stop_reason: this.stopReason, stop_sequence: null, usage: this.usage };
+  }
+}
+
+/** Tool arguments that parse as JSON are whole: a cut can only leave them unparseable (or empty). */
+function wholeJson(value: string): boolean {
+  if (!value.trim()) return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
   }
 }
 

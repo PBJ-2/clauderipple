@@ -65,7 +65,7 @@ import { ClaudeCodeAuthStore, nativeAnthropicHeaders, type ClaudeCodeCredentialR
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
 import { fetchClaudeModels, newClaudeReleases, type ClaudeModel } from "./providers/anthropic-models.ts";
 import { codexEnabled, codexHome } from "../../cli/src/codex.ts";
-import { openBrowser } from "../../cli/src/browser.ts";
+import { openBrowserAsync } from "../../cli/src/browser.ts";
 import { caTrustedAsync, currentAppProxy } from "../../cli/src/picker.ts";
 import { PickerTrust } from "./picker-trust.ts";
 import { certPaths } from "../../cli/src/certs.ts";
@@ -222,7 +222,7 @@ export type AdminDeps = {
   modelScoresFetch?: typeof fetch;
   /** Test seams for the Claude subscription sign-in: the token endpoint and the browser. */
   claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
-  openBrowser?: (url: string) => boolean;
+  openBrowser?: (url: string) => boolean | Promise<boolean>;
   /** Begin a graceful drain and exit. Supplied by the router; absent in tests. */
   shutdown?: () => void;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
@@ -3185,7 +3185,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const session = new ClaudeOAuthSession({ home: homeDir(), manual, ...(replaceId ? { replaceId } : {}), ...(deps.claudeOAuthFetch ? { fetch: deps.claudeOAuthFetch } : {}) });
         claudeOAuth = session;
         const { url, manual: needsCode } = await session.start();
-        const opened = deps.openBrowser ? deps.openBrowser(url) : openBrowser(url);
+        // Awaited with its own deadline: a launcher that hangs must not stall the router's other requests.
+        const opened = await (deps.openBrowser ? deps.openBrowser(url) : openBrowserAsync(url));
         deps.log.info(`admin: claude sign-in via GUI -> started (${needsCode ? "paste the code" : "loopback callback"}, browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {
@@ -3256,7 +3257,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 500, { ...session.snapshot, error: (error as Error).message });
           return;
         }
-        const opened = deps.openBrowser ? deps.openBrowser(started.url) : openBrowser(started.url);
+        const opened = await (deps.openBrowser ? deps.openBrowser(started.url) : openBrowserAsync(started.url));
         deps.log.info(`admin: google sign-in via GUI -> started (browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {
