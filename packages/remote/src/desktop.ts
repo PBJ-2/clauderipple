@@ -1477,7 +1477,7 @@ export class DesktopSessions {
     try {
       clock.importing = true;
       cursor.offset = scanLines(fd, stat.size, line => {
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         clock.at = parsed.at ?? clock.at;
         for (const body of parsed.bodies) this.appendConverted(id, log, body);
       }, cursor.offset);
@@ -1486,12 +1486,13 @@ export class DesktopSessions {
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
         const model = info.model ?? running.model;
-        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !info.terminal) continue;
+        const terminal = settledTerminal(running, info);
+        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !terminal) continue;
         running.model = model;
         running.steps = info.steps;
         running.bytes = info.bytes ?? 0;
-        log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: info.terminal ?? "running", steps: info.steps });
-        if (info.terminal) state.delete(toolUseId);
+        log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
+        if (terminal) retireWorker(state, toolUseId);
       }
       cursor.edge = edgeBytes(fd, cursor.offset);
       cached.size = stat.size;

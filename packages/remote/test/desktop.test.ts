@@ -1241,10 +1241,13 @@ test("a worker the lead resumes with SendMessage runs again on the host list, th
   fs.appendFileSync(file, resume);
   f.advance();
   assert.deepEqual(states(), { events: ["running", "done", "running"], row: ["running"], active: ["sub-toolu_w"], history: [], list: [["w", Date.parse(time(40))]], counts: 1 });
-  // Its own transcript grows under the same agent id: steps keep counting while it runs.
-  fs.appendFileSync(workerFile, answered(45, "tool_use"));
+  // Its own transcript grows under the same agent id: steps keep counting while it runs. A snapshot keeps its
+  // own worker state (it is extended by its cursor), so the live tail is seeded first, as a host record's is.
   const seen: import("../src/protocol.ts").EventBody[] = [];
-  f.desktop.tail(id, fs.statSync(file).size, body => seen.push(body));
+  const tailAt = f.desktop.tail(id, fs.statSync(file).size, body => seen.push(body));
+  assert.equal(seen.length, 0, "seeding the tail repeats nothing");
+  fs.appendFileSync(workerFile, answered(45, "tool_use"));
+  f.desktop.tail(id, tailAt, body => seen.push(body));
   assert.deepEqual(seen.filter(e => e.kind === "subagent").map(e => e.kind === "subagent" ? [e.status, e.steps] : null), [["running", 3]]);
   // A replay of the whole transcript from scratch (a restarted host) gives the same state.
   const restarted = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "", registry: () => new Map([[id, { sessionId: id, pid: 42, status: "idle" }]]) });
