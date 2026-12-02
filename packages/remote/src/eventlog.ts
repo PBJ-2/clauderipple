@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, writeFileAtomic, writeFileAtomicAsync } from "./fsutil.ts";
 import { FRAME_CAP, INLINE_CAP } from "./protocol.ts";
@@ -21,7 +21,37 @@ const PAGE_CAP = FRAME_CAP - 4096;
  * echo): any transcript line carrying that uuid is that same message, whatever its content (#126). */
 const HOST_LINE = -1;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-interface Segment { fd: number; bytes: number; number: number }
+/**
+ * One log file. Only the newest segment keeps a handle open (it is the one appended to); an older one
+ * is read through a process-wide handful of handles (`sealedHandle`), so a host with hundreds of
+ * session logs holds hundreds of handles, not thousands. `rows` are what the newest segment's
+ * events contributed to the index, kept to write its sidecar (`events-N.idx`) when it is sealed.
+ */
+interface Segment { fd: number; bytes: number; number: number; file: string; rows: Row[] | null }
+/** What one event adds to the index: [offset, length, kind, msg, refKey, refused, src, srcHash]. Null where absent. */
+type Row = [number, number, EventBody["kind"], string | null, string | null, 0 | 1, string | null, number | null];
+const SIDECAR_VERSION = 1;
+/** Handles on sealed segments, least recently read first. */
+const SEALED_HANDLES = 48;
+const sealedHandles = new Map<Segment, number>();
+function sealedHandle(segment: Segment): number {
+  if (segment.fd >= 0) return segment.fd;
+  const known = sealedHandles.get(segment);
+  if (known !== undefined) { sealedHandles.delete(segment); sealedHandles.set(segment, known); return known; }
+  const fd = openSync(segment.file, "r");
+  sealedHandles.set(segment, fd);
+  while (sealedHandles.size > SEALED_HANDLES) {
+    const [oldest, handle] = sealedHandles.entries().next().value!;
+    sealedHandles.delete(oldest);
+    closeSync(handle);
+  }
+  return fd;
+}
+function releaseSegment(segment: Segment): void {
+  if (segment.fd >= 0) { closeSync(segment.fd); segment.fd = -1; return; }
+  const handle = sealedHandles.get(segment);
+  if (handle !== undefined) { sealedHandles.delete(segment); closeSync(handle); }
+}
 interface Entry { seq: number; segment: Segment; offset: number; length: number; kind: EventBody["kind"]; msg?: string }
 
 /** Whether an event lists a file that was not delivered, on the message or on one of its tool calls. */
@@ -151,15 +181,54 @@ export class EventLog {
   get lastSeq(): number { return this.entries.length; }
 
   private newSegment(): Segment {
-    const number = (this.segments.at(-1)?.number ?? 0) + 1;
+    const previous = this.segments.at(-1);
+    if (previous) this.seal(previous);
+    const number = (previous?.number ?? 0) + 1;
     const file = join(this.dir, `events-${String(number).padStart(6, "0")}.jsonl`);
-    const segment = { fd: openSync(file, "ax+", 0o600), bytes: 0, number };
+    const segment: Segment = { fd: openSync(file, "ax+", 0o600), bytes: 0, number, file, rows: [] };
     this.segments.push(segment);
     return segment;
   }
 
+  /** The segment is full: its index goes to a sidecar (so the next start does not parse it again) and its handle is let go. */
+  private seal(segment: Segment): void {
+    if (segment.rows) this.writeSidecar(segment, segment.rows);
+    segment.rows = null;
+    if (segment.fd >= 0) { closeSync(segment.fd); segment.fd = -1; }
+  }
+
+  private sidecarFile(segment: Segment): string { return segment.file.replace(/\.jsonl$/, ".idx"); }
+
+  private writeSidecar(segment: Segment, rows: Row[]): void {
+    try { writeFileAtomic(this.sidecarFile(segment), JSON.stringify({ v: SIDECAR_VERSION, size: segment.bytes, rows })); }
+    catch { /* the sidecar is only a shortcut; the segment is parsed again next time */ }
+  }
+
+  /** The rows a sealed segment's sidecar holds, or null when it is missing, damaged, or not for this file as it is now. */
+  private readSidecar(segment: Segment, size: number): Row[] | null {
+    let parsed: { v?: unknown; size?: unknown; rows?: unknown };
+    try { parsed = JSON.parse(readFileSync(this.sidecarFile(segment), "utf8")) as typeof parsed; } catch { return null; }
+    if (parsed?.v !== SIDECAR_VERSION || parsed.size !== size || !Array.isArray(parsed.rows)) return null;
+    let end = 0;
+    for (const row of parsed.rows as unknown[]) {
+      if (!Array.isArray(row) || row.length !== 8 || row[0] !== end || typeof row[1] !== "number" || row[1] <= 0 || typeof row[2] !== "string") return null;
+      end += row[1];
+    }
+    return end === size ? parsed.rows as Row[] : null;
+  }
+
   private scan(name: string, last: boolean): void {
     const file = join(this.dir, name);
+    if (!last) {
+      // A sealed segment with a sidecar that matches it is indexed from that, without reading the segment.
+      const segment: Segment = { fd: -1, bytes: statSync(file).size, number: Number(name.slice(7, -6)), file, rows: null };
+      const rows = this.readSidecar(segment, segment.bytes);
+      if (rows) {
+        this.segments.push(segment);
+        for (const row of rows) this.indexRow(row, segment);
+        return;
+      }
+    }
     const data = readFileSync(file);
     const entries: { event: SessionEvent; offset: number; length: number }[] = [];
     let offset = 0;
@@ -184,30 +253,45 @@ export class EventLog {
     }
     // Windows cannot truncate through an append-only handle, so repair before opening that handle.
     if (offset !== data.length) truncateSync(file, offset);
-    const segment: Segment = { fd: openSync(file, "a+", 0o600), bytes: offset, number: Number(name.slice(7, -6)) };
+    // Only the newest segment keeps a handle (it is appended to); an older one is opened when read.
+    const segment: Segment = { fd: last ? openSync(file, "a+", 0o600) : -1, bytes: offset, number: Number(name.slice(7, -6)), file, rows: last ? [] : null };
     this.segments.push(segment);
-    for (const entry of entries) this.index(entry.event, segment, entry.offset, entry.length);
+    const rows: Row[] = [];
+    for (const entry of entries) rows.push(this.index(entry.event, segment, entry.offset, entry.length));
+    if (!last) this.writeSidecar(segment, rows);
   }
 
-  private index(event: SessionEvent, segment: Segment, offset: number, length: number): void {
-    const entry: Entry = { seq: event.seq, segment, offset, length, kind: event.kind };
-    if (event.kind === "assistant" || event.kind === "delta") {
-      entry.msg = event.msg;
-      if (event.kind === "assistant") this.finalized.add(event.msg);
+  /** The row `event` adds to the index (see `indexRow`). */
+  private rowOf(event: SessionEvent, offset: number, length: number): Row {
+    const msg = event.kind === "assistant" || event.kind === "delta" ? event.msg : null;
+    // The timeline replaces an assistant message, and a tool's result, by these keys: a later event
+    // with the same key is the current state, so only a key whose newest event still holds a refused
+    // file is a candidate for repair.
+    const key = event.kind === "assistant" ? `a${event.msg}` : event.kind === "tool_result" ? `r${event.toolUseId}` : null;
+    return [offset, length, event.kind, msg, key, key !== null && hasRefusedFile(event) ? 1 : 0, event.src ?? null, event.src ? (typeof event.srcHash === "number" ? event.srcHash : HOST_LINE) : null];
+  }
+
+  private index(event: SessionEvent, segment: Segment, offset: number, length: number): Row {
+    const row = this.rowOf(event, offset, length);
+    this.indexRow(row, segment);
+    segment.rows?.push(row);
+    return row;
+  }
+
+  private indexRow(row: Row, segment: Segment): void {
+    const [offset, length, kind, msg, key, refused, src, srcHash] = row;
+    const entry: Entry = { seq: this.entries.length + 1, segment, offset, length, kind };
+    if (msg !== null) {
+      entry.msg = msg;
+      if (kind === "assistant") this.finalized.add(msg);
     }
-    if (event.kind === "assistant" || event.kind === "tool_result") {
-      // The timeline replaces an assistant message, and a tool's result, by these keys: a later event
-      // with the same key is the current state, so only a key whose newest event still holds a refused
-      // file is a candidate for repair.
-      const key = event.kind === "assistant" ? `a${event.msg}` : `r${event.toolUseId}`;
-      if (hasRefusedFile(event)) this.refusedLatest.set(key, this.entries.length);
+    if (key !== null) {
+      if (refused) this.refusedLatest.set(key, this.entries.length);
       else this.refusedLatest.delete(key);
     }
-    if (event.src) {
-      // A missing fingerprint marks the uuid itself as shown (a prompt the host sent), matching any
-      // line that carries it.
-      this.noteLine(event.src, typeof event.srcHash === "number" ? event.srcHash : HOST_LINE);
-    }
+    // A missing fingerprint marks the uuid itself as shown (a prompt the host sent), matching any
+    // line that carries it.
+    if (src !== null && srcHash !== null) this.noteLine(src, srcHash);
     this.entries.push(entry);
   }
 
@@ -409,7 +493,7 @@ export class EventLog {
     const buffer = Buffer.allocUnsafe(entry.length);
     let bytes = 0;
     while (bytes < buffer.length) {
-      const n = readSync(entry.segment.fd, buffer, bytes, buffer.length - bytes, entry.offset + bytes);
+      const n = readSync(sealedHandle(entry.segment), buffer, bytes, buffer.length - bytes, entry.offset + bytes);
       if (n === 0) throw new Error("Event log was truncated while open");
       bytes += n;
     }
@@ -524,9 +608,52 @@ export class EventLog {
     return null;
   }
 
+  /** What is known of a blob file once it was read whole: its size, and whether chars and bytes coincide (plain ASCII, as base64 is). */
+  private blobShapes = new Map<string, { size: number; chars: number; ascii: boolean }>();
+
+  /**
+   * One slice of a blob, `max` characters from `offset`, with the blob's total byte size. A big
+   * blob is fetched slice by slice: an ASCII one (every image, which is base64) is read at the
+   * offset with its length remembered from the first read, so a slice costs its own bytes, not the
+   * file's. A blob with multi-byte text has no byte offset for a character offset and is read whole,
+   * as before. Null when there is no such blob; a RangeError when `offset` is past its end.
+   */
+  blobChunk(id: string, offset: number, max: number): { text: string; offset: number; next: number | null; bytes: number } | null {
+    this.assertOpen();
+    if (!UUID.test(id)) return null;
+    const dirs = [this.dir, ...readdirSync(this.dir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^sub-[\w-]{1,80}$/.test(entry.name))
+      .map(entry => join(this.dir, entry.name))];
+    for (const dir of dirs) {
+      const file = join(dir, "blobs", `${id}.txt`);
+      let fd: number;
+      try { fd = openSync(file, "r"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; continue; }
+      try {
+        const size = fstatSync(fd).size;
+        const shape = this.blobShapes.get(file);
+        if (shape && shape.size === size && shape.ascii) {
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > shape.chars) throw new RangeError("Invalid blob offset.");
+          const end = Math.min(shape.chars, offset + max);
+          const buffer = Buffer.alloc(end - offset);
+          const n = buffer.length ? readSync(fd, buffer, 0, buffer.length, offset) : 0;
+          return { text: buffer.toString("latin1", 0, n), offset, next: end < shape.chars ? end : null, bytes: size };
+        }
+        const text = readFileSync(fd, "utf8");
+        const ascii = Buffer.byteLength(text) === text.length;
+        this.blobShapes.set(file, { size, chars: text.length, ascii });
+        if (this.blobShapes.size > 64) this.blobShapes.delete(this.blobShapes.keys().next().value!);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new RangeError("Invalid blob offset.");
+        const end = Math.min(text.length, offset + max);
+        return { text: text.slice(offset, end), offset, next: end < text.length ? end : null, bytes: Buffer.byteLength(text) };
+      } finally { closeSync(fd); }
+    }
+    return null;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const segment of this.segments) closeSync(segment.fd);
+    for (const segment of this.segments) releaseSegment(segment);
   }
 }

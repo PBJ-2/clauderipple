@@ -200,15 +200,38 @@ export function slashCommands(init: Record<string, unknown>): string[] | null {
   return init.slash_commands.filter((c): c is string => typeof c === "string" && !!c && !terminal.has(c));
 }
 
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+/** A connection that stayed up this long, or delivered a frame, was healthy: its next drop starts over at the base delay. */
+const HEALTHY_MS = 30_000;
+
+/**
+ * How long a Remote Control stream waits before reconnecting: 1 s doubling to 30 s with each
+ * consecutive failure of that stream, never below half the time the whole client has been in an
+ * outage (so a stream that starts late in one does not begin again at 1 s), jittered between half
+ * and all of it so streams that dropped together do not return together.
+ */
+export function reconnectDelay(failures: number, outageMs: number, random: () => number = Math.random): number {
+  const backoff = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(Math.max(0, failures), 10));
+  const shared = Math.min(RECONNECT_MAX_MS, Math.max(0, outageMs) / 2);
+  return Math.round(Math.max(backoff, shared) * (0.5 + 0.5 * random()));
+}
+
 export class BridgeClient {
   private fetchFn: typeof fetch;
   private loadAuth: () => BridgeAuth;
+  /** When the streams last all went unhealthy, shared by every stream of this client; null while one is healthy. */
+  private outageSince: number | null = null;
+  private random: () => number = Math.random;
+  private sleep: (ms: number, signal: AbortSignal) => Promise<unknown> = (ms, signal) => delay(ms, undefined, { signal });
   private cached: BridgeAuth | null = null;
   private readAt = 0;
   /** What the last read threw, kept with `readAt` so the same failure answers requests for one window. */
   private readFailure: { error: unknown } | null = null;
   private now: () => number;
-  constructor(options: { fetch?: typeof fetch; auth?: () => BridgeAuth; now?: () => number } = {}) {
+  constructor(options: { fetch?: typeof fetch; auth?: () => BridgeAuth; now?: () => number; random?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<unknown> } = {}) {
+    if (options.random) this.random = options.random;
+    if (options.sleep) this.sleep = options.sleep;
     this.fetchFn = options.fetch ?? fetch;
     this.loadAuth = options.auth ?? loadBridgeAuth;
     this.now = options.now ?? Date.now;
@@ -467,13 +490,22 @@ export class BridgeClient {
   }
   async stream(id: string, signal: AbortSignal, handle: (frame: BridgeFrame) => void, onConnect?: () => void): Promise<void> {
     let sequence: number | null = null;
+    // Consecutive drops of this stream; the outage itself is shared with the client's other streams.
+    let failures = 0;
+    const pause = async (): Promise<void> => {
+      const now = this.now();
+      this.outageSince ??= now;
+      const wait = reconnectDelay(failures, now - this.outageSince, this.random);
+      failures++;
+      await this.sleep(wait, signal).catch(error => { if (!signal.aborted) throw error; });
+    };
     while (!signal.aborted) {
       if (sequence === null) {
         try { sequence = await this.latest(id, signal); }
         catch (error) {
           if (signal.aborted) return;
           if (!(error instanceof BridgeNetworkError)) throw error;
-          await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+          await pause();
           continue;
         }
       }
@@ -482,16 +514,19 @@ export class BridgeClient {
       catch (error) {
         if (signal.aborted) return;
         if (!(error instanceof BridgeNetworkError)) throw error;
-        await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+        await pause();
         continue;
       }
       if (!response.body) throw new Error("Remote Control stream is empty.");
       // Connected (or reconnected): the caller replays approvals already waiting, which the
       // newest-event cursor above would otherwise skip.
       onConnect?.();
+      const connectedAt = this.now();
+      let delivered = false;
       let handling = false;
       try {
         for await (const frame of decodeSse(response.body)) {
+          delivered = true;
           handling = true;
           // Only live permission prompts come from here; the conversation itself is read from the transcript.
           if (frame.event === "catch_up_truncated") { handling = false; continue; }
@@ -508,7 +543,10 @@ export class BridgeClient {
         if (handling) throw error;
         // A broken read reconnects; HTTP rejection above is terminal. Writes are never retried.
       }
-      await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+      // A connection that delivered something or stayed up was healthy: the outage, if any, is over, and
+      // this drop is a fresh one. One that came and went at once is another failure of the same outage.
+      if (delivered || this.now() - connectedAt >= HEALTHY_MS) { failures = 0; this.outageSince = null; }
+      await pause();
     }
   }
 }

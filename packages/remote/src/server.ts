@@ -308,9 +308,14 @@ export class HostServer {
   onEvent(session: string, event?: SessionEvent): void {
     const snapshot = this.opts.sessions.summaryOf(session)?.origin === "desktop";
     const urgent = !event || URGENT_EVENTS.has(event.kind);
+    // A snapshot log keeps its epoch while the transcript only grows, so a phone already on that
+    // epoch is sent just the new events; only a rebuilt snapshot (new epoch) restarts from its tail.
+    let epoch: string | undefined;
+    if (snapshot) { try { epoch = this.opts.sessions.log(session).epoch; } catch { /* attach below says why */ } }
     for (const c of this.clients) {
       if (!c.authed || !c.attached.has(session)) continue;
-      if (snapshot) this.attach(c, session, undefined, undefined);
+      if (snapshot && c.attached.get(session)?.epoch !== epoch) this.attach(c, session, undefined, undefined);
+      else if (snapshot) { this.markSeen(c, session); if (urgent) this.pumpNow(c, session); else this.pumpLater(c, session); }
       else if (urgent) this.pumpNow(c, session);
       else this.pumpLater(c, session);
     }
@@ -361,10 +366,11 @@ export class HostServer {
         if (latest) this.sendSessions(c, latest);
       }, 200);
     } else this.send(c, msg);
-    // A rebase can replace the log without appending an event afterward.
+    // A rebase can replace the log without appending an event afterward, and a snapshot can grow under its
+    // own epoch (a background worker's end is appended to its parent) with no onEvent call to announce it.
     for (const [id, cursor] of c.attached) {
-      const epoch = msg.sessions.find(session => session.id === id)?.epoch;
-      if (epoch && epoch !== cursor.epoch) this.pump(c, id);
+      const summary = msg.sessions.find(session => session.id === id);
+      if (summary?.epoch && (summary.epoch !== cursor.epoch || summary.lastSeq > cursor.seq)) this.pump(c, id);
     }
   }
 
@@ -566,12 +572,13 @@ export class HostServer {
         const mismatch = msg.epoch !== undefined && msg.epoch !== log.epoch;
         const page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
         this.send(c, { t: "history", session: msg.session, reqId: msg.reqId, epoch: log.epoch, events: page.events, hasOlder: page.hasOlder });
-        // Reading can rebuild a desktop snapshot before its watcher notices. Notify every reader,
+        // Reading can rebuild a desktop snapshot before its watcher notices, or extend it under its own
+        // epoch (a finished background worker's `done`): notify every reader whose cursor is behind it,
         // even when the requester is an older client that did not send an epoch.
         const requesterCursor = c.attached.get(msg.session);
         for (const peer of this.clients) {
           const cursor = peer.attached.get(msg.session);
-          if (peer.authed && cursor && cursor.epoch !== log.epoch) this.pump(peer, msg.session);
+          if (peer.authed && cursor && (cursor.epoch !== log.epoch || log.lastSeq > cursor.seq)) this.pump(peer, msg.session);
         }
         if (mismatch && !requesterCursor) this.attach(c, msg.session, undefined, undefined);
         else if (mismatch && requesterCursor?.epoch === log.epoch) this.sendTail(c, msg.session, log);
@@ -726,12 +733,12 @@ export class HostServer {
       case "queue_resume": s.resumeQueue(op.session); return null;
       case "blob": {
         if (!s.has(op.session)) throw new Error("no such session");
-        const text = s.blob(op.session, op.id);
-        if (text === null) throw new Error("no such blob");
         const offset = op.offset ?? 0;
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new Error("Invalid blob offset.");
-        const end = Math.min(text.length, offset + BLOB_CHUNK_CHARS);
-        const chunk: BlobChunk = { text: text.slice(offset, end), offset, next: end < text.length ? end : null, bytes: Buffer.byteLength(text) };
+        if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid blob offset.");
+        let chunk: BlobChunk | null;
+        try { chunk = s.blobChunk(op.session, op.id, offset, BLOB_CHUNK_CHARS); }
+        catch (error) { if (error instanceof RangeError) throw new Error("Invalid blob offset."); throw error; }
+        if (chunk === null) throw new Error("no such blob");
         return chunk;
       }
       case "sub": {

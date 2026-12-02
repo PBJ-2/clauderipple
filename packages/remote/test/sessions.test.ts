@@ -1785,6 +1785,28 @@ test("an idle session takes a queued message at once; Stop holds the queue until
   f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
 });
 
+test("Send Now sends only the chosen message; the Stop hold stays on the rest", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.enqueue(id, "now-a", "first");
+  f.sessions.enqueue(id, "now-b", "second");
+  await f.sessions.interrupt(id);
+  f.sessions.holdQueue(id);
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const before = f.fake.users.length;
+  await f.sessions.sendQueued(id, "now-b");
+  await waitFor(() => f.fake.users.length === before + 1);
+  assert.equal(f.fake.users[before]!.message.content, "second");
+  const summary = f.sessions.summaryOf(id);
+  assert.equal(summary?.queueHeld, true, "the hold stays");
+  assert.deepEqual(summary?.queue?.map(item => item.id), ["now-a"]);
+  await delay(30);
+  assert.equal(f.fake.users.length, before + 1, "the held message did not follow on its own");
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
+});
+
 test("taking a queued message back restores upload-shaped attachments and retains bytes until the edited send", async t => {
   const f = fixture(t, { permission: true });
   const id = await f.create();
@@ -1949,6 +1971,49 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   else assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
 });
 
+test("a withheld first message is held to its mode on every retry, and a refused Send Now leaves the rest of the queue held", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let sends = 0, applied = false;
+  const modes: string[] = [];
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    modes.push(`${request.mode}:${applied}`);
+    if (!applied) throw new Error("refused");
+  };
+  const f = fixture(t, {}, { environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 50, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const id = await f.sessions.create({ clientMsgId: "create-1", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", permissionMode: "plan" });
+  assert.equal(sends, 0);
+  await f.sessions.enqueue(id, "second", "later");
+  assert.equal(f.sessions.summaryOf(id)?.queueHeld, true, "the failure holds the queue");
+  // Send Now while the app still refuses the mode: nothing is sent, the first message stays withheld, the hold stays.
+  await assert.rejects(f.sessions.sendQueued(id, "create-1"));
+  assert.equal(sends, 0, "a retry cannot send the first prompt without its mode");
+  assert.ok(modes.at(-1)?.startsWith("plan:"), "the retry asked for Plan again");
+  const held = f.sessions.summaryOf(id);
+  assert.equal(held?.queueHeld, true, "a refused Send Now leaves the queue held");
+  assert.deepEqual(held?.queue?.map(item => item.id), ["create-1", "second"]);
+  assert.match(held?.queue?.[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(sends, 0, "the second message did not go on its own");
+  // Once the app confirms the mode, Send Now sends the first message.
+  applied = true;
+  await f.sessions.sendQueued(id, "create-1");
+  assert.ok(sends >= 1);
+  assert.ok(!(f.sessions.summaryOf(id)?.queue ?? []).some(item => item.id === "create-1"));
+});
+
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
@@ -2066,8 +2131,8 @@ for (const order of ["report-first", "transcript-first"] as const) test(`an app-
   assert.deepEqual(f.sessions.modInbox.pending(f.id), []);
   fs.appendFileSync(f.file, transcriptLine({ type: "assistant", uuid: "more", message: { model: "test", content: [{ type: "text", text: "More response" }] } }));
   await f.sessions.pollDesktop();
-  assert.notEqual(f.sessions.log(f.id).epoch, epoch);
-  assert.deepEqual(phoneIds(), ["native-send"], "a rebuild keeps the phone's id on the same line");
+  assert.equal(f.sessions.log(f.id).epoch, epoch, "transcript growth extends the snapshot in place");
+  assert.deepEqual(phoneIds(), ["native-send"], "growth keeps the phone's id on the same line");
   assert.equal(f.sessions.summaryOf(f.id)?.origin, "desktop", "delivery never creates a host-owned record");
   assert.equal(fs.existsSync(path.join(f.dir, "sessions.json")), false);
   assert.equal(f.boundary.queries.length, 0);
@@ -2224,6 +2289,14 @@ test("desktop bridge adoption replaces SDK permission confirmation with desktop 
   assert.equal(active.summaryOf(f.id)?.permissionMode, "plan");
   await active.setMode(f.id, "default");
   assert.equal(active.summaryOf(f.id)?.permissionMode, "default", "a desktop-confirmed control can still override historical transcript settings");
+});
+
+test("a Claude app session with no host record that the app is running cannot be stopped from here, and says so", async t => {
+  const f = appNativeModFixture(t, 500);
+  f.registry.get(APP_ID)!.status = "busy";
+  await assert.rejects(f.sessions.interrupt(APP_ID), /Claude 앱에서 직접 중지해 주세요/);
+  f.registry.get(APP_ID)!.status = "idle";
+  await f.sessions.interrupt(APP_ID);
 });
 
 test("a handed-off session the app is running shows the app's state, and a stop says to use the app", async t => {
@@ -2448,6 +2521,82 @@ test("pressing send on a queued message offers it to the app's mod first", async
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held"));
   assert.equal(f.sessions.modInbox.claim("held"), true);
   assert.equal(await sending, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
+test("send-now of a message the Stop hold keeps back is claimed by the mod and delivered", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "other", "another message");
+  f.sessions.enqueue(f.id, "held-now", "held words");
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-now");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held-now"));
+  assert.equal(f.sessions.modInbox.claim("held-now"), true, "the hold does not make the mod refuse the one message the person sent now");
+  assert.equal(await sending, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true, "the hold stays for the rest");
+});
+
+test("send-now whose offer is taken back by a Stop is refused, not reported as sent", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "stopped-now", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "stopped-now");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["stopped-now"], "the message is still queued, and the answer said so");
+});
+
+test("a Stop on a queue that was held already still takes back a send-now offer before the mod claims it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "held-twice", "words");
+  f.sessions.holdQueue(f.id);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-twice");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.modInbox.claim("held-twice"), false, "the mod cannot take what the second Stop took back");
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["held-twice"]);
+});
+
+test("a second send-now on the same message joins the first instead of withdrawing it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "twice", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "twice");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  const second = f.sessions.sendQueued(f.id, "twice");
+  assert.equal(f.sessions.modInbox.pending(f.sdkId).length, 1, "the offer was not withdrawn");
+  assert.equal(f.sessions.modInbox.claim("twice"), true);
+  assert.equal(await first, f.id);
+  assert.equal(await second, f.id, "the second tap answers what the first did");
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
+test("a send-now tapped again after a Stop is a new choice, not a join to the attempt that Stop refused", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "again", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "again");
+  const refused = assert.rejects(first, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  const second = f.sessions.sendQueued(f.id, "again");
+  await refused;
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "again"));
+  assert.equal(f.sessions.modInbox.claim("again"), true, "the tap after the Stop may be claimed");
+  assert.equal(await second, f.id);
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
 
@@ -3563,7 +3712,9 @@ test("a held approval's card and its decision survive a rebuild of the app sessi
   fs.appendFileSync(f.file, transcriptLine({ type: "user", uuid: "rebuild-u", cwd: f.cwd, message: { content: "next prompt" } }));
   const events = f.sessions.log(APP_ID).readAfter(0).events;
   assert.ok(events.some(event => event.kind === "permission_decided" && event.id === card.id && event.decision === "allow"), "the rebuilt snapshot shows the decision");
-  assert.equal(events.some(event => event.kind === "permission" && event.id === card.id), false, "a decided card is not shown as open");
+  // The snapshot grew in place, so the open card stays in the log with its decision after it; the timeline shows it decided.
+  assert.equal(reduce(events).items.some(item => item.type === "permission" && item.id === card.id && item.decision === null), false, "a decided card is not shown as open");
+  assert.equal(reduce(events).items.filter(item => item.type === "permission" && item.id === card.id).length, 1, "the card is shown once");
   assert.deepEqual(await f.sessions.modApprovalPoll("rebuild-card", 20), { state: "answered", answer: { behavior: "allow" } });
 });
 
