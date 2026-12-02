@@ -401,10 +401,11 @@ request went, and a `Pane` holds the request log.
   or with `isInteractive` a sandboxed `<iframe srcdoc>` that paints blank until
   loaded. Only the frame blinks on a redraw: a plain `Svg` image does not, and
   CSS `@keyframes` inside the SVG run in it (seen by the owner in the desktop
-  app on 2026-10-11 at commit 8d43b97, 리플이 moving in the band and the quick
-  settings with no flicker; Effortless animates its band the same way). A
-  redraw still starts the motion over, so the mod's loops all open on a rest
-  pose (`packages/mod/hooks/ui/ripple.ts`).
+  app on 2026-10-11 at commit 8d43b97, the then mascot moving in the band and
+  the quick settings with no flicker; Effortless animates its band the same
+  way). A redraw still starts the motion over, so the mod's loops all open on
+  their drawn pose and nothing plays once (`packages/mod/hooks/ui/signal.ts`,
+  the status glyph that replaced the mascot on 2026-11-30).
 - **A pane's open state is the engine's.** A module reload drops its pane
   without a `ui.close` the module hears, while `$.state` survives the reload: a
   flag kept there stuck the Log button on "Close log" (2026-10-05). The mod asks

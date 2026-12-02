@@ -7,7 +7,7 @@ import { DISPLAY, displayChars, displayText } from './display'
 import type { RenderNode } from 'claude-code'
 
 import type { JudgeRun, StatusRequest } from '../../types'
-import { GREET_SIZE, action, actions as actions_, speak } from './parts'
+import { action, actions as actions_, speak } from './parts'
 import type { Els } from './parts'
 import { closeButton } from './kit'
 import { cacheTone, providerColor, textTone } from './theme'
@@ -132,9 +132,7 @@ export function renderLog(el: Els, frame: Frame, view: LogView, actions: LogActi
     ? closeButton(el, frame, 'log-close', closeLabel, actions.close)
     : action(el, frame, 'log-close', closeLabel, actions.close, { hotkey: 'x' })
   const legend = !view.mineOnly ? <Text key="legend" dimColor wrap="wrap">{t(frame.lang, 'log.legend')}</Text> : ''
-  // Empty, the pane has nothing to redraw it, so 리플이 can live out its idle loops here; with
-  // requests every poll redraws it and would start its motion over, so the list has no picture.
-  if (items.length === 0) return speak(el, frame, { key: 'log', face: 'calm', size: GREET_SIZE, title: scopeName, line: t(frame.lang, 'log.empty'), blocks: [legend, actions_(el, frame, [scope, close])] })
+  if (items.length === 0) return speak(el, frame, { key: 'log', title: scopeName, line: t(frame.lang, 'log.empty'), blocks: [legend, actions_(el, frame, [scope, close])] })
   return (
     <Box flexDirection="column" gap={1} width="100%">
       <Box flexDirection="row" alignItems="center" columnGap={1}>

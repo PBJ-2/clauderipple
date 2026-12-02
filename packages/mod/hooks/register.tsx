@@ -37,6 +37,14 @@ import { EFFORTS, isRich, modelName, nextMinuteChange, routeOf, targetLabel } fr
 import type { AgentTalk, AgentsActions, AlertActions, AlertView, BandActions, DashboardView, Frame, LimitsActions, SettingsActions, SettingsView, SetupActions } from './ui/view'
 
 const line = atom({ plugin: 'ripple', key: 'line' } as const, null)
+/** Which state the band's notice (`line`) is, so the glyph reads the state and not the notice's words: the router not answering, or restarted. */
+const lineKind = atom({ plugin: 'ripple', key: 'lineKind' } as const, null)
+/** Writes the router notice and its kind together; null for both clears it. */
+async function setNotice($: EngineInterface, kind: 'down' | 'restart' | null): Promise<void> {
+  const text = kind === 'down' ? t(await read($, lang), 'band.routerDown') : kind === 'restart' ? t(await read($, lang), 'band.routerRestart') : null
+  if (text !== await read($, line)) await update($, line, () => text)
+  if (kind !== await read($, lineKind)) await update($, lineKind, () => kind)
+}
 const phoneQueue = atom({ plugin: 'ripple', key: 'phoneQueue' } as const, null)
 const last = atom({ plugin: 'ripple', key: 'last' } as const, null)
 const requests = atom({ plugin: 'ripple', key: 'requests' } as const, [])
@@ -359,8 +367,7 @@ function settingsSnapshot(text: string): ModSettingsSnapshot {
   return { settings: normalizeSettings(value.settings), revision: Number(value.revision), stored: value.stored, compactAt: typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null }
 }
 async function routerSettingsDown($: EngineInterface, error: unknown): Promise<void> {
-  const notice = t(await read($, lang), 'band.routerDown')
-  if (await read($, line) !== notice) await update($, line, () => notice)
+  await setNotice($, 'down')
   await report($, 'router settings', error)
 }
 async function acceptSettings($: EngineInterface, snapshot: ModSettingsSnapshot, sent = 0): Promise<void> {
@@ -660,16 +667,16 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     // Read even with the band hidden: the strip shows over whatever is above the prompt.
     await refreshPhoneQueue($, session)
     const open = await isLogUp($)
-    if (!open && await read($, bandHidden)) { await update($, line, () => null); return }
+    if (!open && await read($, bandHidden)) { await setNotice($, null); return }
     const own = await $.http.fetch(`${admin}/api/requests?kind=messages&n=${open ? 60 : 20}&session=${encodeURIComponent(session)}`)
     if (!own.ok) throw new Error(t(language, 'commands.routerHttp', { status: own.status }))
     const mine = (object(JSON.parse(own.text)).requests ?? []) as StatusRequest[]
     const newest = mine[0] ?? null
-    const notice = newest && newest.session === undefined ? t(language, 'band.routerRestart') : null
-    if (notice !== await read($, line)) await update($, line, () => notice)
+    const notice = newest && newest.session === undefined ? 'restart' : null
+    await setNotice($, notice)
     // Do not show a route belonging to another chat from a router without session support. The
     // route is this chat's own: subagents share its session id, and a route that moved with each
-    // worker request redrew the band every poll, starting 리플이's motion over each time.
+    // worker request redrew the band every poll, starting the glyph's motion over each time.
     const route = notice ? null : mine.find(r => !r.subagent) ?? await read($, last)
     if (JSON.stringify(route) !== JSON.stringify(await read($, last))) await update($, last, () => route)
     if (!open) return
@@ -682,7 +689,7 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     const rows = shown.map(record => ({ ...record, mine: record.session === session }))
     if (JSON.stringify(rows) !== JSON.stringify(await read($, requests))) await update($, requests, () => rows)
   } catch (error) {
-    if (await read($, line) !== t(language, 'band.routerDown')) await update($, line, () => t(language, 'band.routerDown'))
+    await setNotice($, 'down')
     await report($, 'router poll', error)
   } finally { polling = false }
 }
@@ -2199,7 +2206,7 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
       ...(p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p.why, by: p.by } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
-    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line),
+    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line), noticeKind: await read($, lineKind),
     limits: await read($, limits) ?? [],
     claudeProviders: await read($, limitsClaude),
     auto: s.effortAuto,

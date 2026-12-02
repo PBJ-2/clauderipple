@@ -1,10 +1,11 @@
 // First run: three short steps (who judges, workers on the dashboard, keep warm) and a
 // done card. Shown once, in the band; detailed settings live on the router dashboard.
 //
-// 리플이 asks each step as a card asks: the step's question is the title, the steps beside it, one
-// line of why, the step's control, then Next and the quiet ways back or out. It asks who should
-// judge, waits calmly, and is pleased when all is set. The terminal draws 리플이's column (parts.tsx
-// `speak`); the desktop a capsule of the deep, its controls the quick settings' own tiles.
+// Each step asks as a card asks: the step's question is the title, the steps beside it, one line of
+// why, the step's control, then Next and the quiet ways back or out. On the desktop the state glyph
+// heads it, waiting while a step is open and done when all is set. The terminal draws one column of
+// words (parts.tsx `speak`); the desktop a capsule of the deep, its controls the quick settings'
+// own tiles.
 
 import { t } from '../i18n'
 import type { RenderNode } from 'claude-code'
@@ -13,8 +14,8 @@ import { RUNGS } from '../settings'
 import { CELL_PX } from './art'
 import { DISPLAY, displayText } from './display'
 import { lookOf } from './look'
-import { capsule, pic, pill, ripple } from './kit'
-import { GREET_SIZE, action, actions, canDraw, speak } from './parts'
+import { capsule, pic, pill, signal } from './kit'
+import { action, actions, canDraw, speak } from './parts'
 import type { Els } from './parts'
 import { judgeRows, judgeTile, keepWarmRow, row, warmTile } from './settings'
 import { chOf } from './theme'
@@ -32,6 +33,9 @@ export function workersSummary(lang: Frame['lang'], d: SetupView['draft']): stri
   const general = d.rules.general
   return displayText(RUNGS.map(rung => general.rungs[rung]?.map(step => targetLabel(step.target, lang)).join(' → ') || '—').join(' · '), DISPLAY.detail)
 }
+
+/** The state glyph at the head of setup, px. */
+const HEAD_SIGNAL = 32
 
 /** The steps as rings, the current one filled: ● ○ ○. */
 function dots(step: number): string {
@@ -67,7 +71,6 @@ export function renderSetup(el: Els, frame: Frame, view: SetupView, a: SetupActi
         view.step > 1 ? action(el, frame, 'back', t(frame.lang, 'setup.back'), a.back, { hotkey: 'b' }) : '',
         action(el, frame, 'skip', t(frame.lang, 'setup.skip'), a.skip, { hotkey: 'k' }),
       ]
-  const face = done ? 'pleased' : view.step === 1 ? 'asking' : 'calm'
   // It greets first; the first step's question is its one row (who judges).
   const title = done ? t(frame.lang, 'setup.ready') : view.step === 1 ? t(frame.lang, 'setup.welcome') : t(frame.lang, step!.title)
   const line = done ? t(frame.lang, 'setup.changeDashboard') : t(frame.lang, step!.blurb)
@@ -87,7 +90,7 @@ export function renderSetup(el: Els, frame: Frame, view: SetupView, a: SetupActi
     const nameCells = Math.ceil(Math.max(0, ...summary.map(([name]) => chOf(name!)))) + 1
     const content = done
       ? [
-          <Box key="summary" flexDirection="column" rowGap={1} paddingLeft={Math.ceil(GREET_SIZE / CELL_PX) + 2}>
+          <Box key="summary" flexDirection="column" rowGap={1} paddingLeft={Math.ceil(HEAD_SIGNAL / CELL_PX) + 2}>
             {summary.map(([name, value], i) => (
               <Box key={'sum-' + i} flexDirection="row" columnGap={2} alignItems="flex-start">
                 <Box width={nameCells} flexShrink={0}><Text {...k.mute}>{name}</Text></Box>
@@ -106,13 +109,13 @@ export function renderSetup(el: Els, frame: Frame, view: SetupView, a: SetupActi
     const next = done ? pill(el, frame, 'finish', t(L, 'setup.start'), 'primary', a.finish, 'green', 'next') : pill(el, frame, 'next', view.step === 3 ? t(L, 'setup.finish') : t(L, 'setup.next'), 'primary', a.next, 'violet', 'next')
     return capsule(el, frame, {
       key: 'setup',
-      sea: { tone: done ? 'green' : 'violet', ripples: 'calm', reach: 170, motes: true, wave: 19 * 0.5 + GREET_SIZE + 9, ...(done ? { tick: true, weather: 'sparkles' as const } : {}), at: { x: 1.5 * CELL_PX + GREET_SIZE / 2, y: 19 * 0.5 + GREET_SIZE / 2 } },
+      sea: { tone: done ? 'green' : 'violet', ripples: 'calm', reach: 170, motes: true, wave: 19 * 0.5 + Math.max(HEAD_SIGNAL, 2 * 19) + 9, ...(done ? { tick: true, weather: 'sparkles' as const } : {}), at: { x: 1.5 * CELL_PX + HEAD_SIGNAL / 2, y: 19 * 0.5 + HEAD_SIGNAL / 2 } },
       rows: 8 + (done ? 6 : view.step === 1 ? 12 : view.step === 3 ? 8 : 0) + (frame.columns < 70 ? 4 : 0),
       paddingY: 1,
       gap: 1,
       children: [
         <Box key="setup-head" flexDirection="row" alignItems="center" columnGap={2} width="100%" minWidth={0}>
-          {ripple(el, frame, 'setup', face, title, GREET_SIZE)}
+          {signal(el, frame, 'setup', done ? 'done' : 'waiting', title, HEAD_SIGNAL)}
           <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
             <Box flexDirection="row" alignItems="center" columnGap={2} flexWrap="wrap">
               <Text bold {...(done ? { color: k.tone('green') } : k.ink)} wrap="wrap">{title}</Text>
@@ -133,9 +136,6 @@ export function renderSetup(el: Els, frame: Frame, view: SetupView, a: SetupActi
   }
   return speak(el, frame, {
     key: 'setup',
-    face,
-    // It greets here, the first thing a new session shows: at its greeting size.
-    size: GREET_SIZE,
     title,
     aside: done ? '' : dots(view.step),
     line,

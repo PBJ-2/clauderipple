@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- **The mascot is gone.** 리플이 no longer appears in the band, the cards or the panels; a plain
+  status glyph takes its place: a ring and a dot that wait, turn while a request is out, go amber
+  or red with the plan window as their gauge, break on an error and fade with the cache. The band
+  now also shows when the router is not answering or the last request failed, and when the hottest
+  plan window passes 80%. The quick settings, the Agents pane and the empty panes carry no picture.
+  The README, the dashboard's favicon, the social preview and the phone web client wear the Ripple
+  Remote app icon.
+
 ### Fixed
 
 - **Hotspot failover no longer mistakes the office Wi-Fi for the phone's hotspot, and no longer
