@@ -13,6 +13,7 @@ import { providerFor } from "../config.ts";
 import type { Logger } from "../log.ts";
 import type { HoldGate } from "../hold.ts";
 import { resolve } from "../routing.ts";
+import { ingressOnly, qualifiedModel } from "../targets.ts";
 import { PRESETS } from "../presets.ts";
 import { resolveCompatibleCaps, sanitizeForCompatible } from "../compat.ts";
 import { SseParser } from "../providers/chatgpt/sse.ts";
@@ -92,6 +93,9 @@ export function decodeRequestBody(raw: Buffer, encoding: string | string[] | und
 
 /** A model Codex means for OpenAI: in the chatgpt provider's list, or named the way OpenAI names them. */
 export function isChatGptModel(model: string, cfg: Config): boolean {
+  // A `provider:model` that did not resolve names a provider that is gone, whatever its key looks
+  // like (`codex-team:claude-opus-5-5`); it is refused below, not sent to ChatGPT.
+  if (model.includes(":")) return false;
   if (/^(gpt-|codex-|chatgpt-|o\d)/i.test(model)) return true;
   return Object.values(cfg.providers).some((p) => p.type === "chatgpt" && (p.models ?? []).some((m) => m.id === model));
 }
@@ -390,7 +394,12 @@ export class OpenAiIngress {
       }
       const requested = typeof body.model === "string" ? body.model : "";
       const cfg = this.deps.config();
-      const explicit = resolve(requested, {}, cfg);
+      // `resolve` leaves out a provider that only serves this ingress (a native login), yet the picker
+      // lists `provider:model` for it when two providers declare the id; that spelling names the provider.
+      const named = qualifiedModel(requested, cfg);
+      const explicit = resolve(requested, {}, cfg) ?? (named && !named.accountPin && ingressOnly(cfg, named.provider)
+        ? { provider: named.provider, model: named.model, effort: requested.split("@")[1] || undefined, tag: `${requested}->${named.model}`, kind: "turn" as const, asked: requested }
+        : null);
       const explicitProvider = explicit ? cfg.providers[explicit.provider] : undefined;
       // Codex's own GPT traffic (its OpenAI provider pointed here): passed through to the ChatGPT
       // backend on one of the signed-in accounts. A GPT model routed elsewhere on purpose is not.
@@ -419,7 +428,9 @@ export class OpenAiIngress {
       // Unmapped models default to the native `anthropic` provider when one is configured, so a
       // Codex user can name any Claude model directly (`-m claude-sonnet-5`) without a mapping.
       const fallback = Object.entries(cfg.providers).find(([, p]) => p.type === "anthropic");
-      const route = explicit ?? (fallback && requested ? { provider: fallback[0], model: requested, effort: undefined, tag: `${requested}->${requested}`, kind: "turn" as const, asked: requested } : null);
+      // A `provider:model` that no longer resolves (that provider was removed while Codex kept the
+      // selection) is refused, not sent to whichever native login comes first: the user chose an API.
+      const route = explicit ?? (fallback && requested && !requested.includes(":") ? { provider: fallback[0], model: requested, effort: undefined, tag: `${requested}->${requested}`, kind: "turn" as const, asked: requested } : null);
       if (!route) {
         const bytes = sendJson(res, 400, openAiError(`No ClaudeRipple route for model ${requested || "(missing)"}`, "invalid_request_error", "model_not_found"));
         finish(400, bytes);
