@@ -162,9 +162,25 @@ test("the working directory comes from the environment block, in either spelling
   assert.equal(workingDirectory("nothing here"), undefined);
 });
 
-test("agy gets an allow-listed environment, never the router's credentials", () => {
-  const env = agyEnvironment({ PATH: "/bin", Path: "C:\\x", HOME: "/h", ANTHROPIC_API_KEY: "sk-ant-x", OPENAI_API_KEY: "k", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a", LC_ALL: "C", HTTPS_PROXY: "http://p" });
-  assert.deepEqual(Object.keys(env).sort(), ["AGY_DEBUG", "ANTIGRAVITY_HOME", "HOME", "HTTPS_PROXY", "LC_ALL", "PATH", "Path"]);
+test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
+  const kept = {
+    PATH: "/bin", Path: "C:\\x", HOME: "/h", LC_ALL: "C", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a",
+    JAVA_HOME: "/jdk", NVM_DIR: "/nvm", CARGO_HOME: "/cargo", GOPATH: "/go", ANDROID_HOME: "/android", npm_config_cache: "/npm",
+    HTTPS_PROXY: "http://corp-proxy:3128", http_proxy: "http://127.0.0.1:7890", NO_PROXY: "localhost", NODE_EXTRA_CA_CERTS: "/ca.pem",
+  };
+  const denied = {
+    ANTHROPIC_API_KEY: "sk-ant-x", ANTHROPIC_AUTH_TOKEN: "t", ANTHROPIC_BASE_URL: "http://127.0.0.1:8791", OPENAI_API_KEY: "k", OPENAI_ORG_ID: "o",
+    GEMINI_API_KEY: "g", GOOGLE_API_KEY: "g", COMMAND_CODE_API_KEY: "c", CLAUDE_CODE_OAUTH_TOKEN: "o", GITHUB_TOKEN: "gh",
+    DEEPSEEK_API_KEY: "d", SOME_SECRET: "s", DB_PASSWORD: "p", my_service_apikey: "a",
+    CLAUDERIPPLE_HOME: "/cr", CLAUDERIPPLE_ANTIGRAVITY_USER_AGENT: "ua",
+    ALL_PROXY: "http://localhost:8791",
+  };
+  const env = agyEnvironment({ ...kept, ...denied, HTTPS_PROXY: kept.HTTPS_PROXY }, 8791);
+  assert.deepEqual(Object.keys(env).sort(), Object.keys(kept).sort());
+  // A proxy variable naming the router's own port is dropped; another port on loopback is the user's.
+  assert.equal(agyEnvironment({ HTTPS_PROXY: "http://127.0.0.1:8791" }, 8791).HTTPS_PROXY, undefined);
+  assert.equal(agyEnvironment({ https_proxy: "127.0.0.1:8791" }, 8791).https_proxy, undefined);
+  assert.equal(agyEnvironment({ HTTPS_PROXY: "http://127.0.0.1:8791" }, 9000).HTTPS_PROXY, "http://127.0.0.1:8791");
 });
 
 // ---- Runs against a fake agy -------------------------------------------------------------------
@@ -174,6 +190,7 @@ test("a worker turn runs one agy task in its working directory and answers one e
   const cwd = workdir();
   process.env.ANTHROPIC_API_KEY_TEST_LEAK = "sk-ant-must-not-leak";
   process.env.AGY_TEST_PASSTHROUGH = "yes";
+  process.env.CR_TEST_JAVA_HOME = "/jdk";
   try {
     const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "[[ripple: agy-gemini-4-hydrogen@xhigh]]\nWrite the report." }], { stream: true }), { effort: "xhigh", conversation: "k1" });
     assert.equal(served.status, 200);
@@ -192,9 +209,11 @@ test("a worker turn runs one agy task in its working directory and answers one e
     assert.ok(!call!.args.join(" ").includes("SECRET"), "Claude Code's system prompt and tools are not passed");
     assert.equal(call!.env.ANTHROPIC_API_KEY_TEST_LEAK, undefined);
     assert.equal(call!.env.AGY_TEST_PASSTHROUGH, "yes");
+    assert.equal(call!.env.CR_TEST_JAVA_HOME, "/jdk", "a build tool's variable reaches agy's commands");
   } finally {
     delete process.env.ANTHROPIC_API_KEY_TEST_LEAK;
     delete process.env.AGY_TEST_PASSTHROUGH;
+    delete process.env.CR_TEST_JAVA_HOME;
   }
 });
 

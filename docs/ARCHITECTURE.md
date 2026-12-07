@@ -2718,8 +2718,15 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
   follow-up runs `--conversation <id>`. Unknown (router restarted) → a fresh task with the follow-up
   text and a one-line note that the earlier context was lost.
-- **Environment:** an allow-list (PATH, home/user dirs, locale, temp dirs, Windows system dirs, the
-  session bus, proxy/CA variables, `LC_*`, `XDG_*`, `ANTIGRAVITY_*`, `AGY_*`); never the router's keys.
+- **Environment: a deny-list** (owner, 2026-12-07; an allow-list until then). agy runs the task's
+  commands unsandboxed in the worker's folder, so it gets the router's environment as a shell there
+  would — `JAVA_HOME`, `NVM_DIR`, `CARGO_HOME`, `GOPATH`, `ANDROID_HOME` and the rest a build needs —
+  less (case-insensitively) credentials the router holds or could hold: `ANTHROPIC_*`, `OPENAI_*`,
+  `GEMINI_*`, `GOOGLE_API_KEY`, `COMMAND_CODE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and any
+  `*_API_KEY`, `*_APIKEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`; ClaudeRipple's own `CLAUDERIPPLE_*`;
+  and an `HTTP(S)_PROXY`/`ALL_PROXY` that points at this router's listener (loopback, `listen.port`),
+  which would send every command's HTTPS through the router. A user's own proxy is kept.
+  (`agyEnvironment`; the dashboard probe's `agy models` uses the same.)
 - **Limits:** no streaming of intermediate steps (one answer when the task ends); edits land
   directly in the worker's cwd, so workers that change files want worktree isolation; a task's
   prompt travels as one argv element (Windows caps a command line at 32 K characters).

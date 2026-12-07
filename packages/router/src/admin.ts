@@ -1631,12 +1631,12 @@ type GrokProbeResult = { ok: boolean; auth: ProbeAuth; models: ModelEntry[]; mod
  * lists (one entry per model, its effort variants as `effortLevels`). Listing runs no task; a CLI
  * that is not signed in fails it, and says so.
  */
-export async function probeAntigravityCli(body: { cli?: unknown }): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
+export async function probeAntigravityCli(body: { cli?: unknown }, routerPort?: number): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
   const explicit = typeof body.cli === "string" && body.cli ? body.cli : undefined;
   const cli = findAgy(explicit);
   if (!cli) return { ok: false, auth: "missing-cli", models: [], error: explicit ? `${explicit} is not an executable file` : "Antigravity CLI (agy) is not installed on the router host" };
   try {
-    const models = await listAgyModels(cli);
+    const models = await listAgyModels(cli, undefined, routerPort);
     return models.length ? { ok: true, auth: "ok", models } : { ok: false, auth: "unknown", models: [], error: "agy models listed no models" };
   } catch (error) {
     const text = errorText(error);
@@ -2833,7 +2833,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           return;
         }
         if (probe.type === "antigravity-cli") {
-          sendJson(res, 200, await probeAntigravityCli(probe));
+          sendJson(res, 200, await probeAntigravityCli(probe, deps.config().listen.port));
           return;
         }
         if (probe.type === "google") {

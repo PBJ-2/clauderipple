@@ -73,22 +73,42 @@ export function findAgy(explicit?: string, env: NodeJS.ProcessEnv = process.env)
   return dirs.map((dir) => path.join(dir, name)).find(executable) ?? null;
 }
 
-// agy gets only what a CLI needs to find itself, its sign-in and the network on macOS, Windows and
-// Linux, never the router's own credentials (an env-backed Anthropic key, other providers' keys).
+// agy runs the task's commands itself, unsandboxed, in the worker's folder, so it gets the router's
+// environment as a shell there would — JAVA_HOME, NVM_DIR, CARGO_HOME, GOPATH, ANDROID_HOME and the
+// rest a build needs — less two kinds of variable (owner, 2026-12-07):
+// - credentials the router holds or could hold: provider keys and tokens (an env-backed Anthropic,
+//   OpenAI, Gemini or Command Code key, Claude Code's OAuth token) and anything named like a key,
+//   token, secret or password. agy keeps its own sign-in and needs none of them;
+// - ClaudeRipple's own variables (`CLAUDERIPPLE_*`), and a proxy variable that points at this router,
+//   which would send the HTTPS of every command agy runs through the router. A proxy of the user's
+//   own (another host or port) is kept.
 // Matched case-insensitively: Windows spells the same variable `Path` or `PATH`.
-const AGY_ENVIRONMENT_NAMES = new Set([
-  "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "LOGNAME", "SHELL",
-  "LANG", "LANGUAGE", "TZ", "TERM", "TMPDIR", "TMP", "TEMP",
-  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
-  "DBUS_SESSION_BUS_ADDRESS",
-  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-]);
-const AGY_ENVIRONMENT_PREFIXES = ["LC_", "XDG_", "ANTIGRAVITY_", "AGY_"];
+const AGY_DENIED_PREFIXES = ["ANTHROPIC_", "OPENAI_", "GEMINI_", "CLAUDERIPPLE_"];
+const AGY_DENIED_NAMES = new Set(["GOOGLE_API_KEY", "COMMAND_CODE_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]);
+const AGY_DENIED_SUFFIXES = ["_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD"];
+const PROXY_NAMES = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"]);
 
-export function agyEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/** Whether a proxy URL is this router's own listener (`http://127.0.0.1:<port>` or the like). */
+function pointsAtRouter(value: string, routerPort: number | undefined): boolean {
+  if (routerPort === undefined) return false;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `http://${value}`);
+    return LOOPBACK.has(url.hostname.toLowerCase()) && Number(url.port || (url.protocol === "https:" ? 443 : 80)) === routerPort;
+  } catch {
+    return false;
+  }
+}
+
+export function agyEnvironment(env: NodeJS.ProcessEnv = process.env, routerPort?: number): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name, value]) => {
+    if (value === undefined) return false;
     const upper = name.toUpperCase();
-    return value !== undefined && (AGY_ENVIRONMENT_NAMES.has(upper) || AGY_ENVIRONMENT_PREFIXES.some((prefix) => upper.startsWith(prefix)));
+    if (AGY_DENIED_NAMES.has(upper)) return false;
+    if (AGY_DENIED_PREFIXES.some((prefix) => upper.startsWith(prefix))) return false;
+    if (AGY_DENIED_SUFFIXES.some((suffix) => upper.endsWith(suffix))) return false;
+    if (PROXY_NAMES.has(upper) && pointsAtRouter(value, routerPort)) return false;
+    return true;
   }));
 }
 
@@ -143,9 +163,9 @@ export function parseAgyModels(stdout: string): ProviderModel[] {
 }
 
 /** `agy models`, parsed. Throws with agy's (redacted) words when it fails. */
-export function listAgyModels(cli: string, timeoutMs = 60_000): Promise<ProviderModel[]> {
+export function listAgyModels(cli: string, timeoutMs = 60_000, routerPort?: number): Promise<ProviderModel[]> {
   return new Promise((resolve, reject) => {
-    execFile(cli, ["models"], { env: agyEnvironment(), timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(cli, ["models"], { env: agyEnvironment(process.env, routerPort), timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(redactErrorText(redactTokenLike(`${String(stderr)} ${String(stdout)}`.trim() || error.message), [], 400)));
         return;
@@ -333,14 +353,14 @@ function killTree(child: ChildProcess): void {
   hard.unref();
 }
 
-export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs: number; signal: AbortSignal }): Promise<AgyRun> {
+export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs: number; signal: AbortSignal; routerPort?: number }): Promise<AgyRun> {
   return new Promise((resolve) => {
     const run: AgyRun = { code: null, stderr: "", stalled: false, aborted: false };
     let child: ChildProcess;
     try {
       // Its own process group (POSIX), so a stall or a cancelled worker stops the tools it started too.
       // Detached also leaves it without a controlling terminal: a sign-in it cannot do fails at once.
-      child = spawn(cli, args, { cwd, env: agyEnvironment(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true });
+      child = spawn(cli, args, { cwd, env: agyEnvironment(process.env, opts.routerPort), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true });
     } catch (error) {
       resolve({ ...run, spawnError: error as NodeJS.ErrnoException });
       return;
@@ -548,7 +568,13 @@ export type AgyOutcome = {
   unwritten?: { status: number; body: string; headers: Record<string, string> };
 };
 
-export type AntigravityCliOptions = { stallMs?: number; commitMs?: number; pingMs?: number };
+export type AntigravityCliOptions = {
+  stallMs?: number;
+  commitMs?: number;
+  pingMs?: number;
+  /** This router's listening port: a proxy variable pointing at it is not passed to agy. */
+  routerPort?: number;
+};
 
 export class AntigravityCliAdapter {
   readonly name: string;
@@ -557,6 +583,7 @@ export class AntigravityCliAdapter {
   private readonly stallMs: number;
   private readonly commitMs: number;
   private readonly pingMs: number;
+  private readonly routerPort: number | undefined;
   /**
    * Claude Code conversation key → agy conversation id, so a SendMessage follow-up continues it.
    * Handed in by the caller so it outlives an adapter rebuilt by a config save.
@@ -571,6 +598,7 @@ export class AntigravityCliAdapter {
     this.stallMs = options.stallMs ?? AGY_STALL_MS;
     this.commitMs = options.commitMs ?? COMMIT_MS;
     this.pingMs = options.pingMs ?? PING_MS;
+    this.routerPort = options.routerPort;
   }
 
   private remember(key: string, id: string): void {
@@ -646,7 +674,7 @@ export class AntigravityCliAdapter {
     let run: AgyRun;
     try {
       run = cli
-        ? await runAgy(cli, args, cwd, { stallMs: this.stallMs, signal: controller.signal })
+        ? await runAgy(cli, args, cwd, { stallMs: this.stallMs, signal: controller.signal, ...(this.routerPort !== undefined ? { routerPort: this.routerPort } : {}) })
         : { code: null, stderr: "", stalled: false, aborted: false, spawnError: Object.assign(new Error("agy not found"), { code: "ENOENT" }) };
     } finally {
       if (commitTimer) clearTimeout(commitTimer);

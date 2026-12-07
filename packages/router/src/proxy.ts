@@ -580,7 +580,7 @@ export class Proxy {
     if (cur && cur.key === key) return cur.adapter;
     let conversations = this.agyConversations.get(name);
     if (!conversations) this.agyConversations.set(name, conversations = new Map());
-    const adapter = new AntigravityCliAdapter(name, cfg, this.deps.log, this.deps.antigravityCli ?? {}, conversations);
+    const adapter = new AntigravityCliAdapter(name, cfg, this.deps.log, { routerPort: this.deps.config().listen.port, ...(this.deps.antigravityCli ?? {}) }, conversations);
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }

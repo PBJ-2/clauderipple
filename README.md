@@ -190,7 +190,8 @@ comes back as the worker's single answer, followed by `git status --short` and
 turn by turn: its system prompt and tools are not passed on, no tool call is relayed, and the
 main session's requests are refused. The sign-in stays inside `agy` (run `agy` once on the
 router host to sign in); ClaudeRipple holds no Google credential for it and starts `agy`
-with an allow-listed environment. Limits: no streaming of the intermediate steps (the worker
+with the router's environment, so build tools work, but without the provider keys, tokens
+and other secrets it holds and without a proxy setting that points at the router. Limits: no streaming of the intermediate steps (the worker
 shows one answer when the task ends), and edits land directly in the worker's working
 directory, so give workers that change files worktree isolation. A SendMessage follow-up
 continues the same Antigravity conversation.
