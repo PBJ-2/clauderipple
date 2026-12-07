@@ -2122,6 +2122,8 @@ export class Sessions {
    * stops the app's running turn and the message goes next (`desktop_mod_offline` when no mod answers).
    */
   sendQueued(id0: string, itemId: string, options: { interrupt?: boolean } = {}): Promise<string> {
+    // The phone waits 15 s for the answer from when it asked: Send Now's whole budget counts from here.
+    const receivedAt = this.now();
     // A second tap on the same message joins the attempt in flight (same result): starting another would
     // withdraw the first one's offer and make both fail. A tap after a newer Stop is a new choice: the
     // earlier attempt is refused by that Stop, so this one starts on its own.
@@ -2129,12 +2131,12 @@ export class Sessions {
     const flying = this.sendingNow.get(itemId);
     if (flying && flying.holds === holds) return flying.result;
     const flight = { holds, result: undefined as unknown as Promise<string> };
-    flight.result = this.sendQueuedOnce(id0, itemId, options).finally(() => { if (this.sendingNow.get(itemId) === flight) this.sendingNow.delete(itemId); });
+    flight.result = this.sendQueuedOnce(id0, itemId, options, receivedAt).finally(() => { if (this.sendingNow.get(itemId) === flight) this.sendingNow.delete(itemId); });
     this.sendingNow.set(itemId, flight);
     return flight.result;
   }
 
-  private async sendQueuedOnce(id0: string, itemId: string, options: { interrupt?: boolean }): Promise<string> {
+  private async sendQueuedOnce(id0: string, itemId: string, options: { interrupt?: boolean }, receivedAt: number): Promise<string> {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(queued => queued.id === itemId);
     if (!item) throw new Error("That message is no longer queued.");
@@ -2216,7 +2218,21 @@ export class Sessions {
     });
     // The mod's result is waited for outside the session's lane: a mod that claimed and went quiet must not
     // hold every other send to this session until its result window ends.
-    if (typeof lane !== "string") await this.sendNowResult(lane);
+    if (typeof lane !== "string") {
+      try { await this.sendNowResult(lane, receivedAt + (this.opts.sendNowResultMs ?? SEND_NOW_RESULT_MS)); }
+      catch (error) {
+        // Not delivered, yet nothing failed (`late`, a Stop's refusal): the message is queued again with no error
+        // and waits, its row says why. The failure hold Send Now was for has no failure left, so it ends; left on,
+        // the queue stayed paused with no row to say so.
+        const again = this.sendQueue.items(id).find(queued => queued.id === itemId);
+        if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && again && !again.error && !again.claimedBy) {
+          this.sendQueue.resume(id);
+          this.opts.onSessions();
+          void this.drainQueue(id);
+        }
+        throw error;
+      }
+    }
     const sent = typeof lane === "string" ? lane : id;
     // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
     if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
@@ -2615,15 +2631,16 @@ export class Sessions {
   }
 
   /**
-   * Waits for the mod's result for Send Now, but only SEND_NOW_RESULT_MS: the phone gives up on an answer after
-   * 15 s (its request timeout) and then shows a failure for a message that may still go in (a submit hook can
+   * Waits for the mod's result for Send Now, but only until `deadline`: SEND_NOW_RESULT_MS after the host received
+   * the request, the session's lane, the offer and the claim included. The phone gives up on an answer 15 s after
+   * it asked (its request timeout) and then shows a failure for a message that may still go in (a submit hook can
    * take minutes; the host waits two). With no result by then, Send Now answers as for a message the mod took
    * (the phone draws it as handed over, and its row stays `sending` while the mod owns it): the outcome reaches
    * the phone through the queue list, where a failure shows on the row. Never a failure for what may still run.
    */
-  private async sendNowResult(lane: ModDelivery): Promise<void> {
+  private async sendNowResult(lane: ModDelivery, deadline: number): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const pending = new Promise<"pending">(resolve => { timer = setTimeout(() => resolve("pending"), this.opts.sendNowResultMs ?? SEND_NOW_RESULT_MS); });
+    const pending = new Promise<"pending">(resolve => { timer = setTimeout(() => resolve("pending"), Math.max(0, deadline - this.now())); });
     try {
       if (await Promise.race([lane.delivered, pending]) === "pending") lane.delivered.catch(() => {});
     } finally { clearTimeout(timer); }

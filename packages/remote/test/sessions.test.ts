@@ -4574,3 +4574,43 @@ test("the send ack says queued only for a message that waits", async t => {
   await f.sessions.send(APP_ID, "behind", "After it");
   assert.equal(f.sessions.takeQueued(APP_ID, "behind"), true, "behind the message on its way in");
 });
+
+// ---- Round 2 of the red team (2026-12-08) ------------------------------------------------------
+
+test("Send Now's wait for the mod's result counts from when the host received it, the offer and the claim included", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now, sendNowResultMs: 5_000 });
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "budget", "Slow claim");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "budget");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "budget"));
+  // The claim comes after the whole budget went by: no second window of its own, the answer goes at once.
+  now += 6_000;
+  f.sessions.modInbox.listen(APP_ID, now);
+  assert.equal(f.sessions.modInbox.claim("budget"), true);
+  const answered = await Promise.race([sending, delay(1_000).then(() => "still waiting")]);
+  assert.equal(answered, APP_ID, "answered as handed over, before the phone gives up");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  assert.equal(f.sessions.modInbox.result("budget", "submitted"), true);
+});
+
+test("Send Now of a failed head the mod answers too late ends the failure hold, so the queue goes on", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "head", "First");
+  await answerOffer(f, "head", "failed", "threw");
+  await f.sessions.enqueue(APP_ID, "next", "Second");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, true);
+  const sending = f.sessions.sendQueued(APP_ID, "head");
+  await answerOffer(f, "head", "failed", "late");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_blocked");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined, "no failure is left to hold the queue for");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // Offered again by the queue itself, and the next after it.
+  await answerOffer(f, "head", "submitted");
+  await answerOffer(f, "next", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
