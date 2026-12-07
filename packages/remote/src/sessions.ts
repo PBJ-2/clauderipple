@@ -1370,8 +1370,9 @@ export class Sessions {
         const text = launch.prompt ?? body.text;
         launch.echoed = true;
         delete launch.prompt;
-        // Bound, but said unknown when its first message was late: it came, so the create is the child's after all.
-        if (launch.phase === "unknown" && r.sdkSessionId) {
+        // Bound, but said unknown when its first message was late (or then reported started again by a late result,
+        // which no adoption binds anew: the row already has its CLI): it came, so the create is the child's after all.
+        if ((launch.phase === "unknown" || launch.phase === "started") && r.sdkSessionId) {
           launch.phase = "bound";
           delete launch.reason;
           setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
@@ -3670,7 +3671,8 @@ export class Sessions {
     if (body.outcome === "started") {
       if (launch.phase === "refused" || launch.childAppId && launch.childAppId !== body.childId) return false;
       const late = launch.phase === "unknown";
-      if (launch.phase === "claimed" || late) { launch.phase = "started"; delete launch.reason; }
+      // A row already bound to the child's CLI before it was said unknown stays bound: adoption never binds it again.
+      if (launch.phase === "claimed" || late) { launch.phase = r.sdkSessionId ? "bound" : "started"; delete launch.reason; }
       launch.childAppId = body.childId!;
       if (body.detached !== undefined) launch.detached = body.detached;
       if (body.model !== undefined || body.effort !== undefined || body.permissionMode !== undefined) this.applyLaunchSettings(r, body);

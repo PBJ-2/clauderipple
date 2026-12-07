@@ -700,3 +700,29 @@ test("a session begun after the claim in the launch's folder, whose fresh record
   assert.equal(await f.sessions.send(CHILD, "raw-26", "hello"), CHILD);
   await waitFor(() => f.boundary.starts.length === 1, "an unrelated session resumes as it always did");
 });
+
+test("a late started result after a bound child was said unknown keeps it bound: its first message makes the create ready", async t => {
+  const f = fixture(t, { launchAdoptionMs: 150 });
+  f.mod();
+  const created = f.create("create-27");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1, "offer");
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  f.child({ transcript: false });
+  fs.writeFileSync(f.transcript(CHILD), line({ type: "system", uuid: "c-0", cwd: f.cwd, subtype: "init" }));
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "unknown", "said unknown");
+  // The mod's result again (the detach answered late): not a second binding, and not stuck short of ready.
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP, detached: false }), true);
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate?.phase, "started");
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate?.nested, true);
+  fs.appendFileSync(f.transcript(CHILD), line({ type: "user", uuid: "c-1", cwd: f.cwd, message: { content: `Background:\n${LAUNCH_BACKGROUND}\n\nTask:\nfix the failing tests` } }));
+  await f.sessions.pollDesktop();
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "ready once the first message shows");
+  // The late detach answer moves it to top level.
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP, detached: true }), true);
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate?.nested, undefined);
+  assert.equal(f.userLines(id).length, 1);
+  assert.equal(f.boundary.starts.length, 0);
+});
