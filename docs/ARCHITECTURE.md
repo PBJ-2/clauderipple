@@ -3772,12 +3772,20 @@ negotiated so every old/new mix of relay, host and phone keeps today's behavior:
   (`sysctl kern.sleeptime kern.waketime`, macOS, ~3 ms per 10 s tick; only a change counts — they are
   written before the calendar resyncs, so their values sit near the sleep's start), wall time
   `WATCH_SLEEP_SKEW_MS` (5 s) ahead of `performance.now()` (Linux, whose monotonic clock stops in
-  suspend), or the old 90 s gap. Not checked on Windows.
+  suspend; only on readings without the kernel stamps, and the host passes that clock only off
+  macOS — there it would see nothing but a forward NTP step, which must not read as a sleep), or the
+  old 90 s gap. Not checked on Windows. A real wake is not held: on macOS, keyboard or pointer input
+  after the wake was seen (`HIDIdleTime` from `ioreg -c IOHIDSystem`, below the time since then)
+  counts as settled at once, so a lid shut for 20 s during a long turn re-arms as soon as someone
+  works again and a network lost then is still reported; dark wakes have no input and keep the
+  120 s hold (Linux, Windows: every wake keeps it).
 - *A deliberate sleep left the watch armed.* An asleep host cannot send `unwatch`, so a lid closed
   during work or its 120 s idle tail was reported (~8). The tray passes Electron's
   `powerMonitor` `suspend` to the host (`POST /local/sleeping`, local secret, 1.5 s timeout,
   `packages/app/src/host-sleep.ts`); `RelayWatch.sleeping()` sends `unwatch` at once and counts the
-  computer as just woken, so nothing re-arms before it has been awake 120 s. `suspend` is a real
+  computer as just woken, so nothing re-arms before it has been awake 120 s. It answers
+  `unwatched: true` only once the frame has left the control socket's send buffer
+  (`RelayHost.flushed`, at most 1 s): a frame merely queued may die with the network. `suspend` is a real
   sleep only: a Mac kept awake with its lid closed (external display, a sleep hold) keeps its alerts.
   Best effort; without the tray the dark-wake fix above still holds the chain to one alert.
 - *Phantom work.* Above: a blocked question counts for 30 min, not until answered.
