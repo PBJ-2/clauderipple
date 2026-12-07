@@ -17,6 +17,7 @@ import type { FetchLike } from "../google/antigravity.ts";
 import { UsageCache, type UsageWindow } from "../usage-cache.ts";
 import { readCommandCodeKey } from "./api.ts";
 import { COMMAND_CODE_API } from "./catalog.ts";
+import { validateCommandCodeKey } from "./shared.ts";
 
 const CREDITS = "/alpha/billing/credits";
 const SUBSCRIPTIONS = "/alpha/billing/subscriptions";
@@ -125,7 +126,8 @@ export class CommandCodeUsage {
       base = baseOrCfg;
     }
     const key = await readCommandCodeKey(this.home);
-    if (!key) return [];
+    // A key that cannot be a header value would make fetch throw with the key in its message.
+    if (!key || validateCommandCodeKey(key)) return [];
     return this.cache.windows(name, `${base.replace(/\/+$/, "")}${CREDITS}`, { authorization: `Bearer ${key}`, "user-agent": "cli" }, commandCodeWindowsFromBody);
   }
 }

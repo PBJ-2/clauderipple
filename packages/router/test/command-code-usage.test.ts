@@ -100,6 +100,16 @@ test("Command Code usage: no saved key reads nothing", async (t) => {
   assert.equal(called, false);
 });
 
+test("Command Code usage: a key that cannot be a header value is never sent", async (t) => {
+  let called = false;
+  const saved = process.env.COMMAND_CODE_API_KEY;
+  t.after(() => { if (saved === undefined) delete process.env.COMMAND_CODE_API_KEY; else process.env.COMMAND_CODE_API_KEY = saved; });
+  const usage = new CommandCodeUsage({ home: await home(t, false), fetch: async () => { called = true; return Response.json({}); } });
+  process.env.COMMAND_CODE_API_KEY = "user_secret_head\nuser_secret_tail";
+  assert.deepEqual(await usage.windows("command-code", { type: "command-code", transport: "api" }), []);
+  assert.equal(called, false);
+});
+
 test("Command Code usage & admin: honors limits: false, strips internal has_credits, keeps credit-backed providers usable, and localizes probe codes", async (t) => {
   const saved = process.env.COMMAND_CODE_API_KEY;
   delete process.env.COMMAND_CODE_API_KEY;
