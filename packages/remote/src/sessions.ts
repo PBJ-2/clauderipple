@@ -42,7 +42,7 @@ import { ModInbox, type ModOffer, type ModOutcome, type ModReason } from "./mod-
 import { modPhotoText, readModPhotoText, removeModPhotos, writeModPhotos } from "./mod-photos.ts";
 import { SettingsJobs, settingsEffort, settingsModel, type SettingsJob, type SettingsJobOutcome } from "./settings-jobs.ts";
 import { DesktopSettings, type AppSettings } from "./desktop-settings.ts";
-import { DESKTOP_STARTING, LAUNCH_BACKGROUND, LAUNCH_CAP, LAUNCH_OFFER_MS, LAUNCH_PROMPT_MAX, LAUNCH_REFUSED, LAUNCH_REFUSED_COOLDOWN_MS, LAUNCH_RESTARTED, LAUNCH_RESULT_MS, LAUNCH_SETTINGS_DIFFER, LAUNCH_TITLE_MAX, LAUNCH_UNKNOWN, LaunchOffers, launchEnded, launchSummary, type LaunchDecline, type LaunchOffer, type LaunchResultBody, type LaunchState } from "./desktop-create.ts";
+import { DESKTOP_STARTING, LAUNCH_BACKGROUND, LAUNCH_CAP, LAUNCH_OFFER_MS, LAUNCH_PROMPT_MAX, LAUNCH_REFUSED, LAUNCH_REFUSED_COOLDOWN_MS, LAUNCH_RESTARTED, LAUNCH_RESULT_MS, LAUNCH_SETTINGS_DIFFER, LAUNCH_TITLE_MAX, LAUNCH_UNKNOWN, LAUNCH_ADOPTION_MS, LAUNCH_ADOPTION_GIVE_UP_MS, LaunchOffers, launchEnded, launchSummary, type LaunchDecline, type LaunchOffer, type LaunchResultBody, type LaunchState } from "./desktop-create.ts";
 import type { Decision, PermissionQueue } from "./permissions.ts";
 import { PERMISSION_MODES, type AlertBody, type Attention, type AttentionReason, type PermissionMode, type Question, type Effort, type EventBody, type Figures, type Isolation, type SessionEvent, type SessionState, type SessionSummary, type ToolCall } from "./protocol.ts";
 import type { RouterClient } from "./router.ts";
@@ -180,6 +180,8 @@ export interface SessionsOptions {
   /** Desktop-first create: how long a launch offer waits for its parent's mod, and a claimed launch for its result. */
   launchOfferMs?: number;
   launchResultMs?: number;
+  /** How long a started child may take to show its CLI and first message before the create is said unknown. */
+  launchAdoptionMs?: number;
   /** How long Send Now waits for the mod's result before it answers that the message is on its way (default 12 s). */
   sendNowResultMs?: number;
   /** How long a mode change through the bridge waits for the mod to read the new mode back (default 4 s). */
@@ -229,6 +231,13 @@ export function modelArg(model: string, effort: Effort | null): { model: string;
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const oneLine = (s: string, n = 200): string => { const l = s.split("\n").find((x) => x.trim()) ?? ""; return l.length > n ? l.slice(0, n - 1) + "…" : l; };
+/** Whether a folder is `base` itself: the same path, or the same real folder (another spelling or a link to it). */
+function sameFolder(base: string): (other: string) => boolean {
+  const real = (value: string): string | null => { try { return fs.realpathSync(value); } catch { return null; } };
+  const resolved = path.resolve(base);
+  const baseReal = real(resolved);
+  return other => { const value = path.resolve(other); return value === resolved || baseReal !== null && real(value) === baseReal; };
+}
 
 function relativeToCwd(file: string, cwd: string): string {
   if (!file || !path.isAbsolute(file)) return file;
@@ -1669,6 +1678,8 @@ export class Sessions {
 
   private continueDesktop(id: string, clientMsgId: string, bridgeMode = false, settingsOnly = false): SessionRecord {
     if (!this.desktop) throw new Error("no such session");
+    // A desktop-first create's child is that create's row (mergeLaunchChild): never a second one under its CLI id.
+    if ([...this.records.values()].some(r => r.desktopLaunch && r.sdkSessionId === id)) throw new Error("no such session");
     const { summary: s, open } = this.desktop.continuation(id);
     if (open && !bridgeMode) throw new DesktopBlockedError();
     const log = this.desktop.importInto(id, path.join(this.opts.dir, "sessions", id), this.now);
@@ -2205,6 +2216,9 @@ export class Sessions {
     const id = this.followed(id0);
     const item = this.sendQueue.items(id).find(queued => queued.id === itemId);
     if (!item) throw new Error("That message is no longer queued.");
+    // A desktop-first create with no writer (its child starting, refused, or unknown): Send Now says why, and the
+    // message stays as it was (its failure kept), never answered as sent.
+    this.refuseWhileLaunching(id);
     if (this.sendQueue.items(id).some(queued => this.running(queued))) throw new Error(MOD_CLAIMED);
     for (const queued of this.sendQueue.items(id)) this.withdrawMod(id, queued.id);
     // Send Now sends this one message. It does not lift the queue's hold (the person's Stop, or the
@@ -2215,7 +2229,9 @@ export class Sessions {
     const releasesFailure = heldAtStart && this.sendQueue.heldBy(id) === "failure" && item.error !== undefined;
     this.sendQueue.clearError(id, itemId);
     const lane = await this.inSessionLane<string | ModDelivery>(id, async token => {
-      if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "") || this.launchUnbound(id)) { this.opts.onSessions(); return id; }
+      if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "") && !this.records.get(id)?.desktopLaunch) { this.opts.onSessions(); return id; }
+      // It may have ended while this waited for the lane.
+      this.refuseWhileLaunching(id);
       // Only a completed dispatch, not an edit/removal, can satisfy this send while it waits.
       if (!this.sendQueue.items(id).some(queued => queued.id === itemId) && this.receipts.status(`send:${id}:${itemId}`) === "completed") return id;
       const mayGo = (): void => {
@@ -2555,7 +2571,7 @@ export class Sessions {
 
   /** Recheck after a lane wait, without reserving a busy session on the cheap polling path. */
   private queueHead(id: string, registryIdle: boolean): QueueItem | undefined {
-    if (this.handingOff.has(id) || this.closing.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "") || this.launchUnbound(id) || this.sendQueue.held(id)) return;
+    if (this.handingOff.has(id) || this.closing.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "") || this.launchWaiting(id) || this.sendQueue.held(id)) return;
     const head = this.sendQueue.items(id)[0];
     if (!head || head.claimedBy) return;
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
@@ -3409,7 +3425,7 @@ export class Sessions {
     const now = this.now();
     // Who writes this session is chosen before anything is made, and kept: a Claude app that opens or closes while
     // the create runs does not switch it (desktop-create.ts).
-    const parent = this.launchParent(req, mode);
+    const parent = this.launchParent(req, cwd, mode);
     const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: req.model, effort: req.effort, permissionMode: mode, title: title?.trim() || oneLine(named, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: req.clientMsgId, contextWindow: null,
       ...(parent ? { desktopHandoff: "excluded" as const, desktopLaunch: { launchId: randomUUID(), parent: parent.id, phase: "offered" as const, at: now, prompt: req.text } } : { desktopHandoff: "pending" as const }) };
     this.records.set(r.id, r);
@@ -3518,33 +3534,35 @@ export class Sessions {
   /**
    * The Claude app session whose mod is asked to start this create in the app, or null for the existing create path.
    * Only a text-first create (start_session refuses an empty prompt; a slash command in its wrapped prompt is prose),
-   * and only a parent whose own settings are the ones asked for: the child inherits them, which is the one
-   * combination measured to hold on the first turn (experiment 2). Anything else (no app, no mod, an older mod, a
-   * stale mode report, other settings) goes the way it always went, never a new block.
+   * and only a parent whose own settings are the ones asked for (the child is started with that model and mode named,
+   * which the app holds on the first turn; experiment 2). Only a parent that works in the very folder the session is
+   * to run in, as the app's own record and the process registry say, with no worktree, branch or shared checkout of
+   * its own: the app runs a child that names its parent's project in the parent's folder (its worktree, when it has
+   * one), so any other parent could start the child somewhere else. A worktree create's folder is new, so it never
+   * matches. Anything else (no app, no mod, an older mod, a stale mode report, other settings, another folder) goes the
+   * way it always went, never a new block.
    */
-  private launchParent(req: { text: string; model: string; effort: Effort | null; cwd: string }, mode: PermissionMode): { id: string; expect: { model?: string; mode?: string } } | null {
+  private launchParent(req: { text: string; model: string; effort: Effort | null }, cwd: string, mode: PermissionMode): { id: string; expect: { model: string; mode: string } } | null {
     if (!this.desktop || !this.desktopSettings || this.shuttingDown) return null;
     const text = req.text;
     if (!text.trim() || text.trimStart().startsWith("/") || text.length > LAUNCH_PROMPT_MAX) return null;
     const now = this.now();
-    let listed: SessionSummary[] | null = null;
-    const candidates: { id: string; same: boolean; model: string }[] = [];
+    const folder = sameFolder(cwd);
+    const candidates: { id: string; model: string }[] = [];
     for (const id of this.modInbox.listeners(now)) {
       if (!this.modInbox.connected(id, now) || !this.modInbox.supports(id, LAUNCH_CAP, now) || !this.modInbox.reportsMode(id, now)) continue;
       if ((this.launchCooldown.get(id) ?? 0) > now) continue;
       const process = this.desktop.liveProcess(id);
       if (!process || this.desktop.externalProcess(id)) continue;
-      // The app's own record of the session's settings first (what a child inherits), the transcript's second.
+      // The app's own record, never the transcript's: the model is passed to start_session as the app spells it.
       const app = this.desktopSettings.appSettingsFor(id);
-      listed ??= this.desktop.list();
-      const shown = this.desktopModels.get(id) ?? listed.find(s => s.id === id);
-      const model = app?.model ?? shown?.model;
-      const effort = app?.effort ?? shown?.effort ?? null;
-      if (!model || model !== req.model || effort !== (req.effort ?? null) || this.modInbox.lastMode(id) !== mode) continue;
-      candidates.push({ id, same: !!process.cwd && path.resolve(process.cwd) === path.resolve(req.cwd), model });
+      const place = this.desktopSettings.appPlaceFor(id);
+      if (!app?.model || app.model !== req.model || (app.effort ?? null) !== (req.effort ?? null) || this.modInbox.lastMode(id) !== mode) continue;
+      if (!place?.cwd || place.worktree || place.shared || place.remote || !folder(place.cwd) || place.originCwd !== undefined && !folder(place.originCwd) || !process.cwd || !folder(process.cwd)) continue;
+      candidates.push({ id, model: app.model });
     }
-    // The same checkout first, then a fixed order: never a guess that changes between two reads.
-    candidates.sort((a, b) => Number(b.same) - Number(a.same) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    // A fixed order: never a guess that changes between two reads.
+    candidates.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const chosen = candidates[0];
     return chosen ? { id: chosen.id, expect: { model: chosen.model, mode } } : null;
   }
@@ -3571,20 +3589,30 @@ export class Sessions {
     }
     if (this.shuttingDown) throw new OutcomeUnknownError();
     if (launch.phase === "refused") {
-      this.launchCooldown.set(launch.parent, this.now() + LAUNCH_REFUSED_COOLDOWN_MS);
-      this.append(r.id, { kind: "result", ok: false, error: LAUNCH_REFUSED, ms: 0, turns: 0 });
-      this.setState(r, "error", LAUNCH_REFUSED);
-      this.opts.onSessions();
+      // The parent's settings moving under the offer says nothing against its next one.
+      if (launch.reason !== "changed") this.launchCooldown.set(launch.parent, this.now() + LAUNCH_REFUSED_COOLDOWN_MS);
+      this.endLaunch(r, "refused", LAUNCH_REFUSED);
       throw new CodedError("desktop_create_refused", LAUNCH_REFUSED);
     }
     // No result in time, or the mod itself could not tell: the app may hold a session it started.
-    launch.phase = "unknown";
     launch.reason ??= "timeout";
-    this.save();
-    this.append(r.id, { kind: "result", ok: false, error: LAUNCH_UNKNOWN, ms: 0, turns: 0 });
-    this.setState(r, "error", LAUNCH_UNKNOWN);
-    this.opts.onSessions();
+    this.endLaunch(r, "unknown", LAUNCH_UNKNOWN);
     throw new OutcomeUnknownError();
+  }
+
+  /**
+   * A launch that will have no child here as far as anyone can tell: refused by the app (or by its parent's mod before
+   * any call), or of unknown outcome. Said in the session, and every message queued for the child fails with the same
+   * words (kept, as any failed message is, for the person to send again or remove): none waits for a writer that may
+   * never come. `publish` false: during recovery, before any phone is listening.
+   */
+  private endLaunch(r: SessionRecord, phase: "refused" | "unknown" | null, error: string, publish = true): void {
+    if (phase) r.desktopLaunch!.phase = phase;
+    this.save();
+    this.append(r.id, { kind: "result", ok: false, error, ms: 0, turns: 0 }, publish);
+    this.setState(r, "error", error, publish);
+    for (const item of this.sendQueue.items(r.id)) if (!item.claimedBy && item.error === undefined) this.sendQueue.fail(r.id, item.id, error);
+    if (publish) this.opts.onSessions();
   }
 
   /** Resolves once the claimed launch has an outcome (it may already have one), or after `ms`. */
@@ -3643,6 +3671,14 @@ export class Sessions {
       this.opts.onSessions();
       return true;
     }
+    // A refusal that comes after the create was answered as unknown (the host stopped waiting, or restarted) is the
+    // truth too: nothing was started, and the session says so instead of leaving the person to look in the app.
+    if (body.outcome === "refused" && launch.phase === "unknown") {
+      if (body.reason) launch.reason = body.reason;
+      if (body.reason !== "changed") this.launchCooldown.set(launch.parent, this.now() + LAUNCH_REFUSED_COOLDOWN_MS);
+      this.endLaunch(r, "refused", LAUNCH_REFUSED);
+      return true;
+    }
     // The same answer again (sent twice) is taken; a different one after the first is not.
     if (launch.phase !== "claimed") return launch.phase === body.outcome;
     launch.phase = body.outcome;
@@ -3683,27 +3719,60 @@ export class Sessions {
     if (!this.desktopSettings) return;
     for (const r of this.records.values()) {
       const launch = r.desktopLaunch;
-      if (!launch?.childAppId || launch.phase !== "started" || r.sdkSessionId) continue;
+      // A child reported started, or one whose start was given up on (adoption expired) but named by the app.
+      if (!launch?.childAppId || launch.phase !== "started" && launch.phase !== "unknown" || r.sdkSessionId) continue;
       const cli = this.desktopSettings.cliSessionIdFor(launch.childAppId);
       if (!cli) continue;
-      if ([...this.records.values()].some(other => other !== r && (other.id === cli || other.sdkSessionId === cli))) {
+      const other = [...this.records.values()].find(record => record !== r && (record.id === cli || record.sdkSessionId === cli));
+      if (other && !this.mergeLaunchChild(r, other, cli)) {
         (this.opts.log ?? console.error)(`[desktop create] ${r.id}: the child's CLI id already has a record; not bound`);
         continue;
       }
+      const late = launch.phase === "unknown";
       r.sdkSessionId = cli;
       r.desktopBridge = true;
       launch.phase = "bound";
+      delete launch.reason;
       this.save();
+      if (late) { this.setState(r, "starting"); this.pollLaunchAdoption(r); this.opts.onSessions(); }
     }
+  }
+
+  /**
+   * The child's CLI got a row of its own before the launch named it (a phone opened it from the list as any Claude
+   * app session, between the start and the mod's result): that row is folded into the create's, so the person has one
+   * row, under the id the phone created. Only a row the host made for that app session itself, which no SDK query
+   * writes: anything else is a real conflict, and nothing is bound.
+   */
+  private mergeLaunchChild(r: SessionRecord, other: SessionRecord, cli: string): boolean {
+    if (other.id !== cli || other.sdkSessionId !== cli || other.desktopLaunch || this.live.has(cli) || this.handingOff.has(cli) || this.closing.has(cli)) return false;
+    if (this.sendQueue.items(cli).some(item => item.claimedBy)) return false;
+    this.closeBridge(cli);
+    for (const [key, log] of [...this.logs]) {
+      if (key !== cli && !key.startsWith(`${cli}/`)) continue;
+      log.close();
+      this.logs.delete(key);
+    }
+    this.seenIds.delete(cli);
+    this.records.delete(cli);
+    this.carryState(cli, r.id);
+    // A phone that has the child's row open follows it to the create's.
+    this.moved.set(cli, r.id);
+    this.saveListState();
+    this.save();
+    (this.opts.log ?? console.error)(`[desktop create] ${r.id}: folded the child's own row ${cli.slice(0, 8)} into the create's`);
+    return true;
   }
 
   /** Right after a start, binds and tails the child sooner than the 3 s desktop poll would. */
   private pollLaunchAdoption(r: SessionRecord): void {
     if (this.launchTimers.has(r.id) || this.shuttingDown) return;
-    const deadline = performance.now() + 60_000;
+    const began = performance.now();
+    let said = false;
     const tick = (): void => {
       this.launchTimers.delete(r.id);
-      if (this.shuttingDown || performance.now() >= deadline || !this.records.has(r.id)) return;
+      const launch = r.desktopLaunch;
+      if (this.shuttingDown || !launch || !this.records.has(r.id) || performance.now() - began >= LAUNCH_ADOPTION_GIVE_UP_MS) return;
       try {
         const before = r.sdkSessionId;
         this.adoptLaunches();
@@ -3715,30 +3784,51 @@ export class Sessions {
           this.opts.onSessions();
           return;
         }
+        // The app named the child, but no CLI for it, or no conversation in it, came: its start or its first message
+        // may have failed in the app. Said once (never started again); a child that turns up later is still followed.
+        if (!said && performance.now() - began >= (this.opts.launchAdoptionMs ?? LAUNCH_ADOPTION_MS)) {
+          said = true;
+          if (launch.phase === "started") { launch.reason = "adoption"; this.endLaunch(r, "unknown", LAUNCH_UNKNOWN); }
+          else if (launch.phase === "bound") this.endLaunch(r, null, LAUNCH_UNKNOWN);
+        }
       } catch (error) { (this.opts.log ?? console.error)(`[desktop create] ${r.id}: ${String(error)}`); }
-      const timer = setTimeout(tick, 300);
+      const timer = setTimeout(tick, said ? 3_000 : 300);
       timer.unref();
       this.launchTimers.set(r.id, timer);
     };
     tick();
   }
 
-  /** A desktop-first create whose child has no row of its own yet (or never will). */
-  private launchUnbound(id: string): boolean {
-    const launch = this.records.get(id)?.desktopLaunch;
-    return !!launch && launch.phase !== "bound";
+  /**
+   * A desktop-first create with no writer to take a message now: its child not bound yet (or never to be), or bound but
+   * not yet seen by the app's process registry. Such a row is never resumed or written through the SDK: what is sent
+   * waits for the child's mod, as for any Claude app session the host did not start.
+   */
+  private launchWaiting(id: string): boolean {
+    const r = this.records.get(id);
+    const launch = r?.desktopLaunch;
+    if (!r || !launch) return false;
+    if (launch.phase !== "bound") return true;
+    // Seen by the app's registry (or open in it), with Remote Control on or off: from then on its own paths apply.
+    const desktopId = r.sdkSessionId ?? id;
+    if (!this.appModSession(id, desktopId) && !this.rcAppSession(id, desktopId)) return true;
+    if (!launch.live) { launch.live = true; this.save(); }
+    return false;
   }
 
+  /** Throws what a desktop-first create without a writer answers (launchWaiting); nothing for any other session. */
   private refuseWhileLaunching(id: string): void {
     const launch = this.records.get(id)?.desktopLaunch;
-    if (!launch || launch.phase === "bound") return;
+    if (!launch || !this.launchWaiting(id)) return;
     if (launch.phase === "refused") throw new CodedError("desktop_create_refused", LAUNCH_REFUSED);
     if (launch.phase === "unknown") throw new CodedError("desktop_create_unknown", LAUNCH_UNKNOWN);
     if (launchEnded(launch)) throw new CodedError("desktop_create_failed", LAUNCH_RESTARTED);
+    // Seen running before: its app session is closed now, or its mod away.
+    if (launch.live) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE_SEND);
     throw new CodedError("desktop_starting", DESKTOP_STARTING);
   }
 
-  /** A message for a desktop-first create before its child is bound: queued for the child, or refused (refuseWhileLaunching). */
+  /** A message for a desktop-first create with no writer now (launchWaiting): queued for the child, or refused once it ended. */
   private sendWhileLaunching(id: string, clientMsgId: string, text: string, attachments: Attachment[], receivedAt: number): string | Promise<string> {
     const launch = this.records.get(id)!.desktopLaunch!;
     if (launchEnded(launch)) this.refuseWhileLaunching(id);
@@ -3763,18 +3853,13 @@ export class Sessions {
     if (launch.phase === "offered" || launch.phase === "declined") {
       // The offer lived in memory: nobody can claim it now, so nothing was or will be started for it.
       launch.reason = "restarted";
-      this.save();
-      this.append(r.id, { kind: "result", ok: false, error: LAUNCH_RESTARTED, ms: 0, turns: 0 }, false);
-      this.setState(r, "error", LAUNCH_RESTARTED, false);
+      this.endLaunch(r, null, LAUNCH_RESTARTED, false);
       return true;
     }
     if (launch.phase === "claimed") {
       // Claimed before the restart: the app may have started it. A result the mod sends again still settles it.
-      launch.phase = "unknown";
       launch.reason = "restarted";
-      this.save();
-      this.append(r.id, { kind: "result", ok: false, error: LAUNCH_UNKNOWN, ms: 0, turns: 0 }, false);
-      this.setState(r, "error", LAUNCH_UNKNOWN, false);
+      this.endLaunch(r, "unknown", LAUNCH_UNKNOWN, false);
       return true;
     }
     return true;
@@ -3789,7 +3874,7 @@ export class Sessions {
     token?.check();
     // A desktop-first create whose child is not bound yet has no writer to take a message: it waits in the queue
     // for the child (never an SDK start beside it), or is refused once the start failed or its outcome is unknown.
-    if (this.launchUnbound(id)) return this.sendWhileLaunching(id, clientMsgId, text, attachments, receivedAt);
+    if (this.launchWaiting(id)) return this.sendWhileLaunching(id, clientMsgId, text, attachments, receivedAt);
     const key = `send:${id}:${clientMsgId}`;
     if (this.receipts.status(key) !== null) return this.deliver(id, clientMsgId, text, attachments, behavior ?? "steer", false, token, receivedAt);
     const existing = this.sendQueue.items(id).find(item => item.id === clientMsgId);
@@ -3957,6 +4042,9 @@ export class Sessions {
     if (this.live.get(id)?.interrupted) throw new Error("Session interrupt is still in progress. Try again.");
     const existing = this.records.get(id);
     if (existing?.environmentCreateUnknown) throw new OutcomeUnknownError();
+    // A desktop-first create is the Claude app's session from its first message: never resumed or written through
+    // the SDK here, whatever the app's state (send queues for it while it has no writer: launchWaiting).
+    if (existing?.desktopLaunch && this.launchWaiting(id)) this.refuseWhileLaunching(id);
     if (existing?.environmentBridgeId) return this.sendBridge(id, clientMsgId, text, attachments, existing.environmentBridgeId, token).then(sent => {
       if (!existing.sdkSessionId) this.pollEnvironmentAdoption(existing);
       return sent;

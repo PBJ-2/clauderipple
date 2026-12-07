@@ -54,7 +54,9 @@ function sdk() {
   return { starts, users, queryFn };
 }
 
-interface FixtureOptions { parentModel?: string; parentEffort?: string; dir?: string; root?: string; now?: { value: number } }
+interface FixtureOptions { parentModel?: string; parentEffort?: string; dir?: string; root?: string; now?: { value: number }; launchAdoptionMs?: number;
+  /** The parent's own app record beyond its settings (where it works: cwd, originCwd, worktreePath, spawnedFrom). */
+  parentPlace?: (cwd: string) => Record<string, unknown> }
 
 /** One Claude app session (PARENT) with the mod, in an app data folder the host only reads. */
 function fixture(t: TestContext, options: FixtureOptions = {}) {
@@ -68,9 +70,9 @@ function fixture(t: TestContext, options: FixtureOptions = {}) {
   })();
   const appRecord = (appId: string, cli: string | undefined, extra: Record<string, unknown> = {}) =>
     fs.writeFileSync(path.join(scopeDir, `${appId}.json`), JSON.stringify({ sessionId: appId, ...(cli ? { cliSessionId: cli } : {}), title: "앱 세션", lastActivityAt: 2_000_000, lastFocusedAt: 1, ...extra }));
-  appRecord(`local_${PARENT}`, PARENT, { model: options.parentModel ?? MODEL, effort: options.parentEffort ?? "high" });
   const projects = path.join(root, "projects");
   const cwd = path.join(root, "work");
+  appRecord(`local_${PARENT}`, PARENT, { model: options.parentModel ?? MODEL, effort: options.parentEffort ?? "high", ...(options.parentPlace ? options.parentPlace(cwd) : { cwd, originCwd: cwd }) });
   fs.mkdirSync(path.join(projects, "project"), { recursive: true });
   fs.mkdirSync(cwd, { recursive: true });
   const transcript = (id: string) => path.join(projects, "project", `${id}.jsonl`);
@@ -83,7 +85,7 @@ function fixture(t: TestContext, options: FixtureOptions = {}) {
   const sessions: Sessions = new Sessions({ dir: options.dir ?? path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", desktopSidebar: { root: app.root },
-    launchOfferMs: 300, launchResultMs: 300, modOfferMs: 300, modResultMs: 500, now: () => clock.value, log() {},
+    launchOfferMs: 300, launchResultMs: 300, ...(options.launchAdoptionMs !== undefined ? { launchAdoptionMs: options.launchAdoptionMs } : {}), modOfferMs: 300, modResultMs: 500, now: () => clock.value, log() {},
     onEvent() {}, onSessions: () => { lists.push(sessions.list()); } });
   t.after(async () => { sessions.shutdown(); await nextTick(); });
   /** The parent's mod reads its inbox, announcing what it can do and the mode its engine holds. */
@@ -379,4 +381,179 @@ test("a host restart: an unclaimed offer was never called (failed, not retried);
   await waitFor(() => after.sessions.summaryOf(id)?.desktopCreate?.phase === "ready");
   assert.equal(await after.create("claimed-1"), id);
   assert.equal(after.boundary.starts.length, 0);
+});
+
+/** Offers the create, has the mod claim it and report it started; resolves to the row's id once the create answered. */
+async function started(f: ReturnType<typeof fixture>, clientMsgId: string): Promise<{ id: string; launchId: string }> {
+  f.mod();
+  const created = f.create(clientMsgId);
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1, "offer");
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  assert.equal(f.sessions.launchClaim(offer!.launchId, offer!.rev), true);
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP }), true);
+  return { id: await created, launchId: offer!.launchId };
+}
+
+// The app runs a child that names its parent's own project in the parent's folder as the parent holds it (its
+// worktree, when it has one): only a parent the app's record and the registry put in the very folder asked for.
+for (const [label, place, processCwd] of [
+  ["the parent works in a worktree of its own", (cwd: string) => ({ cwd: `${cwd}-wt`, originCwd: cwd, worktreePath: `${cwd}-wt`, branch: "claude/x" }), undefined],
+  ["the parent's record names a worktree even in the folder asked for", (cwd: string) => ({ cwd, originCwd: cwd, worktreePath: cwd }), undefined],
+  ["the parent shares another session's checkout", (cwd: string) => ({ cwd, originCwd: cwd, spawnedFrom: { sessionId: "local_host", sharedCheckout: true } }), undefined],
+  ["the parent started in another folder", (cwd: string) => ({ cwd, originCwd: path.dirname(cwd) }), undefined],
+  ["the parent runs over SSH", (cwd: string) => ({ cwd, originCwd: cwd, sshConfig: { sshHost: "box" } }), undefined],
+  ["the parent's record names no folder", () => ({}), undefined],
+  ["the registry puts the parent's process in another folder", (cwd: string) => ({ cwd, originCwd: cwd }), "elsewhere"],
+] as const) test(`today's create path when ${label}: no offer, one SDK start`, async t => {
+  const f = fixture(t, { parentPlace: place });
+  if (processCwd) f.registry.set(PARENT, { sessionId: PARENT, pid: 41, status: "idle", cwd: path.join(f.root, processCwd) });
+  f.mod();
+  const id = await f.create("create-place");
+  assert.equal(f.sessions.launchOffers.pending(PARENT).length, 0);
+  assert.equal(f.boundary.starts.length, 1);
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate, undefined);
+});
+
+test("the model is offered as the app's own record spells it; a parent whose model only its transcript shows is not offered", async t => {
+  const f = fixture(t, { parentPlace: cwd => ({ cwd, originCwd: cwd }) });
+  const scope = path.dirname(fs.readdirSync(path.join(f.app.root, "claude-code-sessions"), { recursive: true }).map(String).map(name => path.join(f.app.root, "claude-code-sessions", name)).find(file => file.endsWith(`local_${PARENT}.json`))!);
+  fs.writeFileSync(path.join(scope, `local_${PARENT}.json`), JSON.stringify({ sessionId: `local_${PARENT}`, cliSessionId: PARENT, effort: "high", cwd: f.cwd, originCwd: f.cwd, lastActivityAt: 2_000_000, lastFocusedAt: 1 }));
+  f.clock.value += 3_001;
+  f.mod();
+  await f.create("create-no-model");
+  assert.equal(f.sessions.launchOffers.pending(PARENT).length, 0);
+  assert.equal(f.boundary.starts.length, 1);
+});
+
+test("a bound child its app's registry has not seen yet takes no SDK write: a follow-up waits for its mod, Send Now says it is starting", async t => {
+  const f = fixture(t);
+  const { id } = await started(f, "create-10");
+  f.child();
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound");
+  // The app's record named the CLI before its process registered.
+  f.registry.delete(CHILD);
+  assert.equal(await f.sessions.send(id, "follow-1", "and the docs too"), id);
+  assert.deepEqual(f.sessions.summaryOf(id)?.queue?.map(item => item.id), ["follow-1"]);
+  f.sessions.pollQueued();
+  await f.sessions.pollDesktop();
+  await assert.rejects(f.sessions.sendQueued(id, "follow-1"), /시작되는 중/);
+  assert.deepEqual(f.sessions.summaryOf(id)?.queue?.map(item => item.id), ["follow-1"], "still queued");
+  assert.equal(f.boundary.starts.length, 0, "never an SDK resume on the child's CLI id");
+  // The child registers and its mod reads: the follow-up goes to the mod.
+  f.registry.set(CHILD, { sessionId: CHILD, pid: 42, status: "idle", cwd: f.cwd });
+  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "launch"], "auto");
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "follow-1"), "offered to the child's mod");
+  // Seen running, then gone (the app closed): still no SDK; a message waits, Send Now names the mod.
+  f.registry.delete(CHILD);
+  assert.equal(await f.sessions.send(id, "follow-2", "still there?"), id);
+  await assert.rejects(f.sessions.sendQueued(id, "follow-2"), /리플 모드가 응답하지 않아/);
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("the child's own row, opened before the result named it, is folded into the create's: one row", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-11");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  f.child();
+  f.clock.value += 3_001;
+  // A phone picks the child's model from the list as for any app session: the host makes a record under its CLI id.
+  await f.sessions.setModel(CHILD, MODEL, "high");
+  const saved = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(f.root, "host", "sessions.json"), "utf8")));
+  assert.ok(saved().includes(`"id":"${CHILD}"`), "the child's own record");
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound despite the other record");
+  assert.deepEqual(f.rows(id), { record: 1, child: 0 }, "one row");
+  assert.equal(saved().includes(`"id":"${CHILD}"`), false, "no second record under the CLI id");
+  assert.equal(f.sessions.log(id).readAfter(0).events.filter(e => e.kind === "user").length, 1, "the first message once");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a child the app named but whose CLI never came is said unknown once its time is up, its follow-ups fail; one that turns up later is followed", async t => {
+  const f = fixture(t, { launchAdoptionMs: 50 });
+  const { id } = await started(f, "create-12");
+  assert.equal(await f.sessions.send(id, "follow-3", "and then?"), id);
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "unknown", "said unknown");
+  assert.equal(f.sessions.summaryOf(id)?.state, "error");
+  assert.ok(f.sessions.log(id).readAfter(0).events.some(e => e.kind === "result" && !e.ok && /알 수 없습니다/.test(e.error ?? "")));
+  assert.match(f.sessions.summaryOf(id)?.queue?.find(item => item.id === "follow-3")?.error ?? "", /알 수 없습니다/, "the follow-up fails with the same words, kept");
+  await assert.rejects(f.sessions.sendQueued(id, "follow-3"), /알 수 없습니다/);
+  assert.equal(f.sessions.launchOffers.pending(PARENT).length, 0, "never offered again");
+  f.child();
+  await f.sessions.pollDesktop();
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "followed when it turns up");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a follow-up queued while the child starts fails with the app's refusal, and Send Now answers it", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-13");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const id = f.sessions.list().find(s => s.origin === "host")!.id;
+  assert.equal(await f.sessions.send(id, "follow-4", "and the docs"), id);
+  await assert.rejects(f.sessions.sendQueued(id, "follow-4"), /시작되는 중/, "Send Now while it starts says so, never a success");
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "tool-error" });
+  await assert.rejects(created, /시작하지 못했습니다/);
+  const item = f.sessions.summaryOf(id)?.queue?.find(queued => queued.id === "follow-4");
+  assert.match(item?.error ?? "", /시작하지 못했습니다/, "kept, failed with the refusal");
+  await assert.rejects(f.sessions.sendQueued(id, "follow-4"), /시작하지 못했습니다/);
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a refusal that comes after the host stopped waiting is taken: the create reads failed, not unknown", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-14");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  await assert.rejects(created, OutcomeUnknownError);
+  const id = f.sessions.list().find(s => s.origin === "host")!.id;
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "deny" }), true);
+  assert.deepEqual(f.sessions.summaryOf(id)?.desktopCreate, { phase: "failed" });
+  await assert.rejects(f.create("create-14"), /시작하지 못했습니다/);
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "deny" }), true, "the same answer again is taken");
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP }), false);
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a mod that called nothing because its session's settings changed after the claim: failed, and that parent is offered the next create", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-15");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "changed" }), true);
+  await assert.rejects(created, /시작하지 못했습니다/);
+  f.mod();
+  void f.create("create-16").catch(() => {});
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1, "offered again: no cooldown for a changed mode");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("the wire takes the new declines and the changed reason", () => {
+  assert.equal(validLaunchClaim({ launchId: "l-1", rev: 1, decline: "cwd" }), true);
+  assert.equal(validLaunchClaim({ launchId: "l-1", rev: 1, decline: "images" }), true);
+  assert.equal(validLaunchResult({ launchId: "l-1", outcome: "refused", reason: "changed" }), true);
+});
+
+test("a bound child with Remote Control on is not left waiting: its follow-up goes to its mod", async t => {
+  const f = fixture(t);
+  const { id } = await started(f, "create-17");
+  f.child();
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound");
+  f.registry.set(CHILD, { sessionId: CHILD, pid: 42, status: "idle", cwd: f.cwd, bridgeSessionId: "cse_child" });
+  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "launch"], "auto");
+  assert.equal(await f.sessions.send(id, "follow-5", "and the docs"), id);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "follow-5"), "offered to the child's mod");
+  assert.equal(f.boundary.starts.length, 0);
 });

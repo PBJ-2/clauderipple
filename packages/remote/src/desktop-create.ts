@@ -26,6 +26,10 @@ export const LAUNCH_OFFER_MS = 6_000;
 export const LAUNCH_RESULT_MS = 30_000;
 /** A first message longer than this goes the existing way: the offer travels in an inbox read. */
 export const LAUNCH_PROMPT_MAX = 32_000;
+/** How long a started child may take to show its CLI and its first message before the create is said unknown. */
+export const LAUNCH_ADOPTION_MS = 60_000;
+/** How long the host keeps looking for a started child after that, to follow one that turns up late. */
+export const LAUNCH_ADOPTION_GIVE_UP_MS = 10 * 60_000;
 /** After the app refused a launch from this parent, its next creates go the existing way for this long. */
 export const LAUNCH_REFUSED_COOLDOWN_MS = 10 * 60_000;
 /** start_session's title limit ("Under 60 chars"). */
@@ -45,12 +49,15 @@ export const LAUNCH_RESTARTED = "새 세션을 시작하기 전에 호스트가 
 export const DESKTOP_STARTING = "새 세션이 아직 시작되는 중입니다. 잠시 후 다시 시도해 주세요.";
 export const LAUNCH_SETTINGS_DIFFER ="새 세션이 요청한 것과 다른 모델이나 추론 강도로 시작되었습니다. Claude 앱에서 확인해 주세요.";
 
-/** Why a mod declined an offer before claiming it (nothing was called). */
-export const LAUNCH_DECLINES = ["model", "mode", "tool", "session", "invalid"] as const;
+/** Why a mod declined an offer before claiming it (nothing was called). `cwd`: the parent does not run, or did not
+ * start, in the folder asked for. `images`: the parent's latest person input carried an image, which the app would
+ * hand to the child. */
+export const LAUNCH_DECLINES = ["model", "mode", "tool", "session", "invalid", "cwd", "images"] as const;
 export type LaunchDecline = typeof LAUNCH_DECLINES[number];
-/** `refused`: the app answered that it did not start a session (a deny or a tool error). `unknown`: the call threw, or answered with no session id. */
+/** `refused`: the app answered that it did not start a session (a deny or a tool error), or the parent's mode or model
+ * changed between the claim and the call so the mod called nothing (`changed`). `unknown`: the call threw, or answered with no session id. */
 export type LaunchOutcome = "started" | "refused" | "unknown";
-export const LAUNCH_REASONS = ["deny", "tool-error", "threw", "malformed", "late"] as const;
+export const LAUNCH_REASONS = ["deny", "tool-error", "changed", "threw", "malformed", "late"] as const;
 export type LaunchReason = typeof LAUNCH_REASONS[number];
 
 export type LaunchPhase = "offered" | "claimed" | "started" | "bound" | "declined" | "refused" | "unknown";
@@ -72,6 +79,8 @@ export interface LaunchState {
   reason?: string;
   /** The child's first user line (its start_session prompt) has been shown as the person's message. */
   echoed?: true;
+  /** The bound child has been seen running in the app (its process registered): from then on it is any app session. */
+  live?: true;
 }
 
 /** What the mod reads: everything it needs to make the one call, nothing it must decide on its own. */
@@ -85,7 +94,7 @@ export interface LaunchOffer {
   title: string;
   prompt: string;
   background: string;
-  /** The settings the child inherits from the parent, as the host read them: the mod declines when its engine says otherwise. */
+  /** The parent's model (as the app's record spells it) and mode: the mod names both in start_session, and declines when its engine says otherwise. */
   expect: { model?: string; mode?: string };
 }
 

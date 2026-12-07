@@ -7,13 +7,21 @@ import { settingsId } from "./settings-jobs.ts";
 
 export interface AppSettings { appSessionId: string; model: string | undefined; effort: string | undefined }
 
-interface ParsedRecord { cliSessionId: string; settings: AppSettings }
+/**
+ * Where the app's record says a session works: its folder (`cwd`), the folder it started from (`originCwd`), whether
+ * it has a worktree or branch of its own (or one set up to be made), whether it shares another session's checkout, and
+ * whether it runs elsewhere (SSH, WSL). Read only for a desktop-first create's parent (desktop-create.ts).
+ */
+export interface AppPlace { cwd: string | undefined; originCwd: string | undefined; worktree: boolean; shared: boolean; remote: boolean }
+
+interface ParsedRecord { cliSessionId: string; settings: AppSettings; place: AppPlace }
 interface CachedFile { size: number; mtimeMs: number; ctimeMs: number; record: ParsedRecord | null }
 
 export class DesktopSettings {
   private root: string;
   private at = -Infinity;
   private current = new Map<string, AppSettings>();
+  private places = new Map<string, AppPlace>();
   private files = new Map<string, CachedFile>();
   private now: () => number;
   constructor(root = path.join(os.homedir(), "Library", "Application Support", "Claude"), now: () => number = Date.now) {
@@ -34,6 +42,13 @@ export class DesktopSettings {
     if (found || this.now() - this.at < 250) return found;
     this.refresh();
     return find();
+  }
+
+  /** The app's record of where the session works (AppPlace), or undefined without one. */
+  appPlaceFor(cliSessionId: string): AppPlace | undefined {
+    if (this.now() - this.at >= 3000) this.refresh();
+    const value = this.places.get(cliSessionId);
+    return value && { ...value };
   }
 
   appSettingsFor(cliSessionId: string): AppSettings | undefined {
@@ -60,7 +75,10 @@ export class DesktopSettings {
     const row = object(parsed);
     if (!row || !settingsId(row.cliSessionId)) return null;
     if (row.sessionId !== undefined && row.sessionId !== appSessionId) return null;
-    return { cliSessionId: row.cliSessionId, settings: { appSessionId, model: typeof row.model === "string" ? row.model : undefined, effort: typeof row.effort === "string" ? row.effort : undefined } };
+    const text = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
+    const place: AppPlace = { cwd: text(row.cwd), originCwd: text(row.originCwd), worktree: !!(row.worktreePath || row.branch || row.worktreeLazy),
+      shared: object(row.spawnedFrom)?.sharedCheckout === true, remote: !!(row.sshConfig || row.wslConfig || row.remoteTarget) };
+    return { cliSessionId: row.cliSessionId, settings: { appSessionId, model: typeof row.model === "string" ? row.model : undefined, effort: typeof row.effort === "string" ? row.effort : undefined }, place };
   }
 
   /** One record the app is mid-write on, or two records naming one CLI id, leaves that record (or id)
@@ -69,6 +87,7 @@ export class DesktopSettings {
    * before the read, so a write landing in between is seen as a change on the next refresh). */
   private refresh(): void {
     const next = new Map<string, AppSettings>();
+    const places = new Map<string, AppPlace>();
     const ambiguous = new Set<string>();
     const seen = new Set<string>();
     for (const account of this.directories(this.root)) for (const scope of this.directories(account)) {
@@ -92,10 +111,11 @@ export class DesktopSettings {
         if (!cached.record) continue;
         if (next.has(cached.record.cliSessionId)) { ambiguous.add(cached.record.cliSessionId); continue; }
         next.set(cached.record.cliSessionId, cached.record.settings);
+        places.set(cached.record.cliSessionId, cached.record.place);
       }
     }
     for (const file of this.files.keys()) if (!seen.has(file)) this.files.delete(file);
-    for (const id of ambiguous) next.delete(id);
-    this.current = next; this.at = this.now();
+    for (const id of ambiguous) { next.delete(id); places.delete(id); }
+    this.current = next; this.places = places; this.at = this.now();
   }
 }
