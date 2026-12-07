@@ -253,6 +253,17 @@ export function extractTask(messages: unknown): string | undefined {
   return undefined;
 }
 
+/** Whether the newest user turn returns tool results: a model's agent loop in progress, not a task. */
+export function answersToolCalls(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as Message | null;
+    if (!message || message.role !== "user") continue;
+    return Array.isArray(message.content) && message.content.some((block: Block) => block?.type === "tool_result");
+  }
+  return false;
+}
+
 /** Whether Claude Code already holds an answer of this conversation: a later turn, not the first. */
 function laterTurn(messages: unknown): boolean {
   return Array.isArray(messages) && messages.some((message: Message | null) => message?.role === "assistant");
@@ -685,6 +696,12 @@ export class AntigravityCliAdapter {
     if (this.conversations.size > MAX_CONVERSATIONS) this.conversations.delete(this.conversations.keys().next().value!);
   }
 
+  /** Nothing ran and nothing is written: the caller may offer the turn to a fallback, or write `body`. */
+  private decline(status: number, type: string, message: string, note: string): AgyOutcome {
+    const body = errorBody(type, message);
+    return { status, bytes: 0, note, unwritten: { status, body, headers: { "content-type": "application/json" } } };
+  }
+
   /** Answer before anything ran: a request this delegate cannot take. Never a fallback. */
   private refuse(res: http.ServerResponse, status: number, type: string, message: string, note: string): AgyOutcome {
     const body = errorBody(type, message);
@@ -700,8 +717,15 @@ export class AntigravityCliAdapter {
       res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
       return { status: 200, bytes: Buffer.byteLength(body), note: "estimated" };
     }
+    // A turn that answers tool calls is another model's agent loop in progress — a conventional
+    // worker whose own provider gave out mid-task, now on a ladder rung that is this delegate. agy
+    // never makes a tool call, so it cannot take that loop up. Declined unwritten, like a provider
+    // that cannot answer: the proxy offers the turn to the ladder's next rung (red-team, 2026-12-07).
     const task = extractTask(json.messages);
-    if (!task) return this.refuse(res, 400, "invalid_request_error", "Antigravity CLI delegate: the newest user turn has no text to hand to Antigravity.", "no task text");
+    if (answersToolCalls(json.messages)) {
+      return this.decline(400, "invalid_request_error", "Antigravity CLI delegate: this turn returns tool results to a model's tool calls, which an Antigravity task cannot continue; nothing was run.", "tool results, not a task");
+    }
+    if (!task) return this.decline(400, "invalid_request_error", "Antigravity CLI delegate: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     const cwd = workingDirectory(json.system);
     let cwdOk = false;
     try { cwdOk = !!cwd && path.isAbsolute(cwd) && fs.statSync(cwd).isDirectory(); } catch { cwdOk = false; }

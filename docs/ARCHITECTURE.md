@@ -2676,6 +2676,11 @@ the worker's working directory — and Claude Code gets back one assistant text 
   follow-up), with `<system-reminder>` sections, `[[ripple: …]]` marker lines and the mod's
   `clauderipple-ladder` line removed. Claude Code's system prompt and tool definitions are never
   passed on. A `thread: continue` is refused (THREAD_UNSUPPORTED) like on the translated providers.
+  A turn whose newest user message returns `tool_result`s is another model's agent loop in progress
+  (a conventional worker whose provider gave out mid-task, landing on this rung of its ladder); agy
+  makes no tool calls and cannot take it up, so it is **declined unwritten** (400, no health
+  penalty), like a provider that cannot answer, and the proxy offers it to the ladder's next rung;
+  only with none left is the 400 written. A newest user turn with no text is declined the same way.
 - **Working directory:** ` - Primary working directory: <path>` (or `Working directory:`) from the
   environment block of the worker's system prompt: the first such line under the last `# Environment`
   heading or `<env>` tag, else the last such line anywhere. Claude Code appends that block after the

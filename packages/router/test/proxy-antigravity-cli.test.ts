@@ -46,7 +46,7 @@ function fakeAgy(name: string, body: string): { cli: string; calls: string } {
   return { cli, calls };
 }
 
-type Rig = { send: (model: string, agentId?: string) => Promise<{ status: number; body: string; head: string }>; records: () => RequestRecord[]; stop: () => void };
+type Rig = { send: (model: string, agentId?: string, after?: unknown[]) => Promise<{ status: number; body: string; head: string }>; records: () => RequestRecord[]; stop: () => void };
 
 async function rig(providers: Config["providers"], routes: Config["routes"] = {}): Promise<Rig> {
   const home = fs.mkdtempSync(path.join(root, "home-"));
@@ -67,7 +67,8 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     agentDir: path.join(home, "agents"),
   });
   await proxy.listen();
-  const send = async (model: string, agentId?: string): Promise<{ status: number; body: string; head: string }> => {
+  /** `after`: messages that follow the brief, for a conversation already under way. */
+  const send = async (model: string, agentId?: string, after: unknown[] = []): Promise<{ status: number; body: string; head: string }> => {
     const sock = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((r) => sock.once("connect", () => r()));
     sock.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n");
@@ -77,7 +78,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const body = JSON.stringify({
       model, max_tokens: 100,
       system: [{ type: "text", text: `You are Claude Code.\n - Primary working directory: ${work}` }],
-      messages: [{ role: "user", content: `[[ripple: ${model}]]\nDo the task.` }],
+      messages: [{ role: "user", content: `[[ripple: ${model}]]\nDo the task.` }, ...after],
     });
     secure.write(`POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\ncontent-type: application/json\r\nconnection: close\r\nx-claude-code-session-id: s1\r\n${agentId ? `x-claude-code-agent-id: ${agentId}\r\n` : ""}content-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
     const chunks: Buffer[] = [];
@@ -197,6 +198,45 @@ test("one model's spent quota rests that model only; the connection's other mode
     assert.equal(other.status, 200);
     assert.match(other.body, /Report from Antigravity\./);
     assert.equal(fallbackCalls, 2);
+  } finally {
+    r.stop();
+    upstream.close();
+  }
+});
+
+test("another model's tool loop that lands on the delegate is declined unwritten, so the ladder's next rung takes it", async () => {
+  const fake = fakeAgy("loop", SUCCESS);
+  let fallbackCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    fallbackCalls++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as net.AddressInfo).port;
+  const r = await rig(
+    { agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-hydrogen", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const loop = [
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/x" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "file text" }] },
+    ];
+    const served = await r.send("gem", "agent-7", loop);
+    assert.equal(served.status, 200);
+    assert.match(served.body, /from fallback/);
+    assert.equal(fallbackCalls, 1);
+    assert.equal(fs.existsSync(fake.calls), false, "no agy task ran for a tool result");
+    // With no rung left, the turn is answered with the reason, and the delegate's health is untouched.
+    const alone = await rig({ agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] } });
+    try {
+      const refused = await alone.send("agy-gemini-4-hydrogen", "agent-8", loop);
+      assert.equal(refused.status, 400);
+      assert.match(refused.body, /cannot continue/);
+    } finally {
+      alone.stop();
+    }
   } finally {
     r.stop();
     upstream.close();
