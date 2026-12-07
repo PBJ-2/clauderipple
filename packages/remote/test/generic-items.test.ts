@@ -145,6 +145,10 @@ test("a known record of the wrong shape says so as a diagnostic instead of vanis
   const turn = strip(convert({ type: "system", subtype: "turn_duration", uuid: uuid(62), durationMs: "1200" }));
   assert.deepEqual(turn, [{ kind: "generic_item", sourceKind: "system:turn_duration", sourceId: uuid(62), scope: "main", visibility: "diagnostic", detail: "unexpected shape" }]);
   assert.ok(!JSON.stringify(assistant).includes("plain string"), "never the record's content");
+  // A meta line is never drawn: the filter comes before the shape is judged, so a misshapen one says nothing.
+  assert.deepEqual(convert({ type: "assistant", uuid: uuid(64), isMeta: true, message: { id: "m64", model: "m", content: "a plain string" } }), []);
+  assert.deepEqual(convert({ type: "assistant", uuid: uuid(65), isMeta: true }), []);
+  assert.deepEqual(convert({ type: "system", subtype: "turn_duration", uuid: uuid(66), isMeta: true, durationMs: "1200" }), []);
   // The right shapes convert as before.
   assert.deepEqual(strip(convert({ type: "system", subtype: "turn_duration", uuid: uuid(63), durationMs: 1200 })), [{ kind: "result", ok: true, ms: 1200, turns: 1 }]);
 });
@@ -161,6 +165,9 @@ test("a banner rewritten under the same uuid is a new version; bookkeeping alone
   const hash = (value: unknown): number | undefined => transcriptEvents(line(value), "/synthetic/project", summarize).srcHash;
   const banner = { type: "system", subtype: "future_banner", uuid: uuid(70), level: "info", content: "First words" };
   assert.notEqual(hash(banner), hash({ ...banner, content: "Second words" }));
-  assert.notEqual(hash(banner), hash({ ...banner, level: "warning" }));
+  // The level only decides whether the words are drawn: a rewrite of the level alone draws the same notice, so it is
+  // not a second one (an app that keys its rows by seq would show it twice).
+  assert.equal(hash(banner), hash({ ...banner, level: "warning" }));
+  assert.notEqual(hash(banner), hash({ ...banner, level: undefined }), "without a level the words are not drawn at all");
   assert.equal(hash(banner), hash({ ...banner, cwd: "/elsewhere", gitBranch: "other" }));
 });

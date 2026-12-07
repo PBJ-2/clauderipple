@@ -406,8 +406,10 @@ function lineFingerprint(r: RecordValue): number {
     typeof r.result === "string" ? r.result : null,
     typeof r.num_turns === "number" ? r.num_turns : null,
     // A record's own top-level words (a `system` line drawn as a generic item): only when it has them, so every
-    // other line keeps the fingerprint the log already holds for it.
-    ...(typeof r.content === "string" || typeof r.level === "string" ? [typeof r.content === "string" ? r.content : null, typeof r.level === "string" ? r.level : null] : []),
+    // other line keeps the fingerprint the log already holds for it. The level is only whether it is there (it decides
+    // whether the words are drawn, generic-items.ts), not its value: a rewrite that changes the level alone draws the
+    // same notice, and would be a second one to an app that keys its rows by seq.
+    ...(typeof r.content === "string" || typeof r.level === "string" ? [typeof r.content === "string" ? r.content : null, typeof r.level === "string"] : []),
   ]);
   let hash = 0x811c9dc5;
   for (let i = 0; i < identity.length; i++) hash = Math.imul(hash ^ identity.charCodeAt(i), 0x01000193);
@@ -455,7 +457,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   try { return convertLine(line, cwd, summarize, sink, subs, seen); }
   catch (error) {
     const r = record(line);
-    if (!r || (r.isSidechain === true && !subs?.allowSidechain)) return { at: null, bodies: [] };
+    // A meta line is never drawn (but for another session's message, which is one), so neither is a note that it
+    // could not be read.
+    if (!r || (r.isSidechain === true && !subs?.allowSidechain) || r.isMeta === true && object(r.origin)?.kind !== "peer") return { at: null, bodies: [] };
     const time = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
     const src = str(r.uuid);
     const srcHash = src ? lineFingerprint(r) : 0;
@@ -620,8 +624,9 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
     bodies.push({ kind: "result", ok: true, ms: r.durationMs, turns: 1 });
   } else if (r.type === "assistant" || r.type === "system" && r.subtype === "turn_duration") {
     // A known kind whose shape is not the one read above (an assistant line without a content list, a turn's end
-    // without its duration) says so rather than vanishing: never with its content.
-    bodies.push(genericShapeDiagnostic(r));
+    // without its duration) says so rather than vanishing: never with its content. A meta line is never drawn, so the
+    // filter comes before the shape is judged.
+    if (r.isMeta !== true) bodies.push(genericShapeDiagnostic(r));
   } else {
     const generic = genericRecord(r);
     if (generic) bodies.push(generic);
