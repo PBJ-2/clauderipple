@@ -2699,12 +2699,13 @@ the worker's working directory — and Claude Code gets back one assistant text 
   watcher) inherits stdout/stderr, and `close` would wait for it (§5, the inherited-pipe failure). On
   POSIX a stop signals the group even after agy has exited, so what it left is stopped too; on
   Windows `taskkill /T` is sent only while agy runs (pid reuse).
-- **stream-json shape (assumed, from agy's changelog and `agy usage --json`; not measured on a real
-  task):** NDJSON with typed `init`, `step_update` and terminal `result` events; the result is taken
-  to be the `--output-format json` object (`conversation_id`, `status: "SUCCESS"`, `response`,
-  `usage{input_tokens, output_tokens, thinking_tokens, cache_read_tokens}`, `finished_reason` only
-  when a turn ended early). Read tolerantly in `runAgy`/`resultOf`: the `result`-typed event, else the
-  last untyped object with a string `response`; the conversation id from any event's
+- **stream-json shape (measured on agy 1.5.25, 2026-12-07):** NDJSON, each object named by `event`
+  and carrying its body under that name: `{"event":"init","conversation_id":…}`,
+  `{"event":"step_update","step_update":{…,"text_delta","usage"}}`, and the terminal
+  `{"event":"result","result":{"conversation_id","status":"SUCCESS","response","usage":{input_tokens,
+  output_tokens,thinking_tokens,cache_read_tokens,total_tokens}}}` (`finished_reason` only when a turn
+  ended early). Read tolerantly in `runAgy`/`resultOf`: that nested result, else a `result`-typed
+  event, else the last untyped object with a string `response`; the conversation id from any event's
   `conversation_id`/`session_id`. Failures also print `AGY_ERROR: {…}` on stderr and exit 3.
 - **Keepalive:** for up to 15 s the answer stays unwritten, so a fast failure is a clean HTTP error;
   after that the SSE stream opens (`message_start`) and pings every 15 s, like the translated adapters.
@@ -2727,8 +2728,11 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `git diff --stat` taken after the run (each git call through `execBounded`, 30 s, its process
   group killed and its pipes let go at the deadline; a call that fails or times out shows as
   "failed"), then a footer naming the agy conversation id, the model
-  variant and the elapsed time. Usage is agy's own numbers (thinking counted as output); with none
-  reported the request log says `usage unreported`.
+  variant and the elapsed time. Usage is agy's own numbers in Anthropic's split: agy's `input_tokens`
+  already includes the cached reads (measured: `total_tokens = input_tokens + output_tokens`,
+  15665 + 62 = 15727), so input = `input_tokens − cache_read_tokens` (floor 0), cached =
+  `cache_read_tokens`, output = `output_tokens + thinking_tokens`; with none reported the request log
+  says `usage unreported`.
 - **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
   `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
   follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, so a
