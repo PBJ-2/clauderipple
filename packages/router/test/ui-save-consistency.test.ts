@@ -513,3 +513,18 @@ test('the dashboard recognises Ollama so an empty ladder there is measured, not 
     assert.equal(isOllama(provider), false, JSON.stringify(provider));
   }
 });
+
+test('saving refreshed ACP effort levels keeps other measured fields and custom models', () => {
+  const merge = new Function(`
+    ${block('function modelsOf(', 'function labelOf(')}
+    ${block('function modelOverrideFields(', 'function modelChecklist(')}
+    return withSavedModelFields;
+  `)();
+  const picked = [{ id: 'a', effortLevels: ['low', 'high'] }, { id: 'b' }, { id: 'custom' }];
+  const saved = { models: [{ id: 'a', effortLevels: ['low'], contextWindow: 100_000 }, { id: 'b', effortLevels: ['medium'] }] };
+  const refreshed = new Map([['a', ['low', 'high']], ['b', []]]);
+  assert.deepEqual(merge(picked, saved, refreshed), [
+    { id: 'a', effortLevels: ['low', 'high'], contextWindow: 100_000 }, { id: 'b', effortLevels: [] }, { id: 'custom' },
+  ]);
+  assert.deepEqual(merge(picked, saved)[0].effortLevels, ['low']);
+});

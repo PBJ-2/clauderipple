@@ -43,6 +43,7 @@ import { PRESETS, presetUserAgent, withDefaultUserAgent } from "./presets.ts";
 import { ChatGptAdapter, type ChatGptAccountStatus, type ImageRequest, type ImageResult } from "./providers/chatgpt/index.ts";
 import { OpenAiCompatibleAdapter } from "./providers/openai/index.ts";
 import { GoogleAdapter, googleKeyRejected, type GoogleAccountStatus } from "./providers/google/index.ts";
+import { expireAcpSessions, pruneAcpSessions, removeAcpSessions } from "./providers/google/acp-conversations.ts";
 import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
@@ -370,6 +371,10 @@ export class Proxy {
   private photoBlocked: PhotoBlocklist | undefined;
   /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
   private readonly reconciledProviders = new Map<string, string>();
+  /** The ACP providers as last reconciled (see reconcileAcp); unset before the first. */
+  private acpProviders: { key: string; names: string[] } | undefined;
+  /** Expires configured ACP providers' checkpoints while the router runs (see reconcileAcp). */
+  private acpExpiry: NodeJS.Timeout | undefined;
   private readonly healthConfig = new Map<string, { config: string; credentials: string; keys: Record<string, string> }>();
   /** Agent/session-scoped spawn snapshots survive compaction, never shared by model id. */
   private readonly workerLadders = new Map<string, WorkerLadderRoute>();
@@ -574,7 +579,11 @@ export class Proxy {
     if (cur && cur.key === key) return cur.adapter;
     // A rebuilt adapter keeps what the one it replaces learned from the catalogue: the provider form
     // has just shown those models, and saving the form is what rebuilds the adapter.
-    const adapter = new GoogleAdapter(name, cfg, this.deps.home, this.deps.log, this.pool, undefined, cur?.adapter.learnedLists());
+    // An ACP reply streaming while the form is saved must finish: an ACP adapter carries the old
+    // one's workers on, and any other replacement retires them only once their requests end.
+    const acp = cfg.auth === "antigravity-acp" ? cur?.adapter.acpConversations() : undefined;
+    const adapter = new GoogleAdapter(name, cfg, this.deps.home, this.deps.log, this.pool, undefined, cur?.adapter.learnedLists(), acp);
+    if (cur && !acp) cur.adapter.closeWhenIdle();
     this.googleAdapters.set(name, { key, adapter });
     return adapter;
   }
@@ -660,6 +669,34 @@ export class Proxy {
     return "unknown";
   }
 
+  /**
+   * An ACP provider's workspaces hold its conversations' system instructions: when the provider is
+   * removed (or leaves ACP) they are deleted, after any reply still streaming on them. At start,
+   * what providers removed while the router was down left behind goes too.
+   */
+  private reconcileAcp(cfg: Config): void {
+    const names = Object.entries(cfg.providers).filter(([, p]) => p.type === "google" && p.auth === "antigravity-acp").map(([name]) => name);
+    const key = names.join("\0");
+    if (this.acpProviders?.key === key) return;
+    const warn = (e: unknown) => this.deps.log.warn(`ACP session cleanup failed: ${(e as Error)?.message ?? e}`);
+    if (!this.acpProviders) {
+      void pruneAcpSessions(this.deps.home, names).catch(warn);
+      // A configured provider nobody uses never reads its store, so its expiry runs here too:
+      // now and every hour, never opening a session.
+      const expire = () => void expireAcpSessions(this.deps.home, this.acpProviders?.names ?? []).catch(warn);
+      void expireAcpSessions(this.deps.home, names).catch(warn);
+      this.acpExpiry = setInterval(expire, 60 * 60_000).unref();
+    } else for (const name of this.acpProviders.names) {
+      if (names.includes(name)) continue;
+      const cur = this.googleAdapters.get(name);
+      if (cur) {
+        this.googleAdapters.delete(name);
+        cur.adapter.closeWhenIdle(true);
+      } else void removeAcpSessions(this.deps.home, name).catch(warn);
+    }
+    this.acpProviders = { key, names };
+  }
+
   /** ConfigStore calls this on reload; requests also reconcile injected/mutable configs. */
   reconcileConfig(cfg: Config): void {
     const digest = (value: unknown): string => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -688,6 +725,7 @@ export class Proxy {
       }
       this.healthConfig.set(name, { config, credentials, keys });
     }
+    this.reconcileAcp(cfg);
     for (const name of this.healthConfig.keys()) {
       if (cfg.providers[name]) continue;
       this.healthConfig.delete(name);
@@ -754,10 +792,18 @@ export class Proxy {
     });
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    clearInterval(this.acpExpiry);
     this.server.close();
     this.httpServer.close();
     for (const s of this.inFlightSockets) s.destroy();
+    // Cleanup that fails (a locked workspace on Windows) is logged; it must not stop the others or
+    // keep a draining router from exiting.
+    const closed = await Promise.allSettled([...this.googleAdapters.entries()].map(async ([name, { adapter }]) => {
+      try { await adapter.close(); }
+      catch (e) { throw new Error(`${name}: ${(e as Error)?.message ?? e}`); }
+    }));
+    for (const c of closed) if (c.status === "rejected") this.deps.log.warn(`close: Google adapter cleanup failed: ${(c.reason as Error).message}`);
   }
 
   /**
@@ -787,7 +833,7 @@ export class Proxy {
     // Bounded: this runs after the call budget, and a stalled disk must not carry the restart past the
     // time `clauderipple restart` waits; the exit hook then writes whatever is still queued.
     if (!await flushWithin(flushMs, this.deps.requests, this.deps.log)) this.deps.log.warn(`drain: the log and request history were not on disk after ${flushMs}ms; the exit writes what is queued`);
-    this.close();
+    await this.close();
   }
 
   // ---- CONNECT handling -------------------------------------------------------------
@@ -1702,7 +1748,31 @@ export class Proxy {
               return candidate.headers;
             } : undefined;
             try {
-              const o = await this.google(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, using ? { headers: provider.credentials?.length ? using.headers : {}, ...(next ? { next } : {}) } : undefined, { kind: route.kind, ...(route.accountPin ? { accountPin: route.accountPin } : {}) });
+              const o = await this.google(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, using ? { headers: provider.credentials?.length ? using.headers : {}, ...(next ? { next } : {}) } : undefined, { kind: route.kind, ...(record.conversation ? { conversation: record.conversation } : {}), ...(route.accountPin ? { accountPin: route.accountPin } : {}) });
+              if (o.kind === "rate-limited") {
+                // The local ACP agent's limit is the provider's: charge it as any answer is, so later
+                // turns start on the fallback, and let this turn take that fallback too while nothing
+                // has been written.
+                this.pool.penalise(poolName, "default", o.status, o.retryAfterMs);
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                const alreadyRetried = unwrittenSeen;
+                unwrittenSeen = true;
+                if (res.destroyed || res.writableEnded || res.headersSent) {
+                  finish("0", 0, "client closed before quota fallback", true);
+                  if (!res.destroyed && !res.writableEnded) res.destroy();
+                  return;
+                }
+                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota") : null;
+                if (fallback) {
+                  unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  route = fallback;
+                  continue;
+                }
+                res.writeHead(o.status, { "content-type": "application/json", ...o.headers }).end(o.errorBody);
+                finish(String(o.status), Buffer.byteLength(o.errorBody), o.note, true);
+                return;
+              }
               if (o.kind === "prompt-incompatible" || o.kind === "model-capacity") {
                 const why = o.kind === "prompt-incompatible" ? "prompt" : "capacity";
                 const alreadyRetried = unwrittenSeen;
@@ -1731,6 +1801,10 @@ export class Proxy {
               if (using) {
                 if (o.status >= 400) this.pool.penalise(poolName, using.id, poolStatus(o.upstreamStatus ?? o.status, o.errorBody ?? ""), o.retryAfterMs, o.errorBody);
                 else if (o.status > 0) this.pool.succeed(poolName, using.id);
+              } else if (provider.auth === "antigravity-acp") {
+                // agy owns its login. A fresh external sign-in can recover without a config edit.
+                if (o.status >= 400) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs);
+                else if (o.status > 0 && !path.startsWith("/v1/messages/count_tokens")) this.pool.succeed(poolName, "default");
               } else this.recordOutcome(route.provider, o.status);
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
@@ -2819,7 +2893,7 @@ export class Proxy {
   }
 
   /** Only configured route fallbacks, not another account or an invented provider. */
-  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity"): Resolved | null {
+  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota"): Resolved | null {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === attempted.provider && f.model === attempted.model) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
@@ -2999,7 +3073,8 @@ export class Proxy {
       const creds = provider.type === "anthropic" && provider.accountPool
         ? this.claudeAccounts.peekCredentials()
         : this.credentialsOf(name, provider, true);
-      if (!(provider.type === "anthropic" && provider.accountPool) && !("credentials" in provider && provider.credentials?.length)) continue;
+      const localAcp = provider.type === "google" && provider.auth === "antigravity-acp";
+      if (!localAcp && !(provider.type === "anthropic" && provider.accountPool) && !("credentials" in provider && provider.credentials?.length)) continue;
       const claudePool = provider.type === "anthropic" && provider.accountPool === true;
       out[name] = this.pool.report(name, creds).map((base) => {
         const credential = creds.find((candidate) => candidate.id === base.id);
