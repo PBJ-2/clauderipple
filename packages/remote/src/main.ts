@@ -206,9 +206,10 @@ async function runHost(): Promise<void> {
     recover: (minutes) => expoNotifier.system((lang) => recoveredBody(lang, minutes), WATCH_TTL_S),
     stateFile: path.join(dir, "watch.json"),
     // Every sleep, a dark wake's few seconds included, must reset the settle time (watch.ts `clock`).
-    monotonic: () => performance.now(),
-    // A wake followed by keyboard or pointer input is a person opening the lid: re-armed at once.
-    ...(process.platform === "darwin" ? { lastWake: macLastWake, userIdle: macUserIdle } : {}),
+    // macOS: the kernel's sleep record (its clocks count sleep, so the skew test there would only see
+    // wall-clock steps); a wake followed by keyboard or pointer input is a person opening the lid.
+    // Elsewhere: wall time against a clock that stops in sleep.
+    ...(process.platform === "darwin" ? { lastWake: macLastWake, userIdle: macUserIdle } : { monotonic: () => performance.now() }),
     log,
   });
   // Mac sessions the host is not tailing push only while the Mac is away (screen locked or idle).

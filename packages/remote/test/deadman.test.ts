@@ -42,6 +42,8 @@ function fakeWatch(overrides: { [K in keyof WatchDeps]?: WatchDeps[K] | undefine
     advance: (ms: number) => { now += ms; mono += ms; },
     /** Asleep for `ms`: wall time moves, the kernel stamps the sleep, and `monotonic` stops unless told it counts sleep (macOS). */
     sleep: (ms: number, monoCountsSleep = false) => { now += ms; if (monoCountsSleep) mono += ms; wakeRecord += 1_000; },
+    /** The wall clock is set forward by `ms` (an NTP correction): no clock but the calendar moves. */
+    step: (ms: number) => { now += ms; },
     now: () => now,
     tick: () => watch.tick(),
   };
@@ -203,6 +205,25 @@ test("a sleep the OS announces takes the watch away at once, and nothing re-arms
   // With the socket closed it says so, and the watch stays as the room last heard it.
   const closed = fakeWatch({ send: () => false });
   assert.equal(closed.watch.sleeping(), false);
+});
+
+test("a forward wall-clock step during a turn is not a sleep where the kernel keeps a sleep record", () => {
+  const f = fakeWatch();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // NTP sets the calendar 10 s forward between two ticks; the kernel's sleep record does not move.
+  f.advance(WATCH_TICK_MS);
+  f.step(10_000);
+  f.tick();
+  awake(f, WATCH_RENEW_MS);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "the watch stays armed through the correction");
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // Without a kernel record (Linux) the same skew is still how a sleep is seen.
+  const linux = fakeWatch({ lastWake: undefined });
+  linux.tick();
+  linux.sleep(20_000);
+  linux.tick();
+  assert.deepEqual(linux.sent.at(-1), { t: "unwatch" });
 });
 
 test("a lid opened and used re-arms the watch at once; a dark wake with no input keeps the hold (macOS)", () => {

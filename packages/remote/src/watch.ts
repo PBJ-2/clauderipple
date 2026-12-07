@@ -33,7 +33,8 @@ export interface WatchDeps {
    * reads there): wall time running ahead of it by WATCH_SLEEP_SKEW_MS between two readings is a
    * sleep. Left out, only the other two tests apply. On macOS Node's clocks keep counting through
    * sleep (measured 2026-12-08: `process.hrtime` matched wall time since boot across 48 h of sleep),
-   * so there this test sees nothing and `lastWake` does the work.
+   * so there this test sees nothing and `lastWake` does the work. Ignored on any reading where
+   * `lastWake` answers: a forward wall-clock step (an NTP correction) would otherwise read as a sleep.
    */
   monotonic?: () => number;
   /** The kernel's record of the last sleep/wake (macOS `kern.sleeptime`/`kern.waketime`, macLastWake),
@@ -218,7 +219,8 @@ export class RelayWatch {
    * — 17 false pairs in five days. And a timer whose deadline passes during a short sleep fires on
    * time on a clock that counts sleep, so lateness proves nothing either way; a stalled event loop
    * is late without sleeping. So three tests, any one enough: the kernel's wake record changed
-   * (macOS), wall time ran ahead of a clock that stops in sleep (Linux), or the old long gap.
+   * (macOS), wall time ran ahead of a clock that stops in sleep (Linux, only without the kernel
+   * record), or the old long gap.
    */
   private clock(now: number): void {
     const mono = this.deps.monotonic?.() ?? null;
@@ -226,7 +228,9 @@ export class RelayWatch {
     try { wake = this.deps.lastWake?.() ?? null; } catch { /* unreadable: the other tests remain */ }
     if (this.lastClockAt !== null) {
       const gap = now - this.lastClockAt;
-      const skew = mono !== null && this.lastMonoAt !== null ? gap - (mono - this.lastMonoAt) : 0;
+      // Where the kernel keeps a sleep record its change is the test: a forward wall-clock step
+      // (an NTP correction) also runs ahead of the monotonic clock, and must not read as a sleep.
+      const skew = wake === null && mono !== null && this.lastMonoAt !== null ? gap - (mono - this.lastMonoAt) : 0;
       const woke = wake !== null && this.wakeMark !== null && wake !== this.wakeMark;
       if (gap >= WATCH_WAKE_GAP_MS || skew >= WATCH_SLEEP_SKEW_MS || woke) this.wokeAt = now;
     }
