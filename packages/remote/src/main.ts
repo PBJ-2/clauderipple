@@ -270,6 +270,8 @@ async function runHost(): Promise<void> {
       settingsJobs: live.settingsJobs,
       mod: live,
       launches: live,
+      // Exactly the conversation the push names (activityTarget follows no /clear move): rows tagged for one
+      // conversation never land under the next one's id.
       activity: body => activity.push(live.activityTarget(body.session), body),
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),

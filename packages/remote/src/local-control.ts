@@ -32,7 +32,7 @@ export interface LocalControlOptions {
   launches?: LaunchHost;
   /** Live activity (activityV1): a Claude app session's mod reports what its engine does. Not ok: an older producer's
    * late push; `reset`: nothing earlier of this producer is held (activity-projection.ts PushOutcome). */
-  activity?(body: ActivityPush): { ok: boolean; reset?: boolean };
+  activity?(body: ActivityPush): { ok: boolean; reset?: boolean; running?: number };
   /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
    * True once the `unwatch` has left this process, not when it was only queued. */
   sleeping?(): boolean | Promise<boolean>;
@@ -227,7 +227,8 @@ export class LocalControl {
         // 409 tells the mod that a newer producer (or a later push of its own) is in force: it drops this one.
         // `reset`: the host holds nothing earlier of this producer (it restarted): the mod sends its live rows again.
         const outcome = this.opts.activity(raw);
-        json(res, outcome.ok ? 200 : 409, outcome.ok ? { ok: true, ...(outcome.reset ? { reset: true } : {}) } : { error: "stale activity" });
+        // `running`: the rows the host now holds as running for the session; a mod that counts more sends them again.
+        json(res, outcome.ok ? 200 : 409, outcome.ok ? { ok: true, ...(outcome.reset ? { reset: true } : {}), ...(outcome.running !== undefined ? { running: outcome.running } : {}) } : { error: "stale activity" });
         return;
       }
       if (route === "/local/status" && req.method === "GET") {

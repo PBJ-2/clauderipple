@@ -136,6 +136,23 @@ export function redactSecrets(text: string): string {
   return held.length ? out.replace(/(\d+)/g, (_, n: string) => held[Number(n)]!) : out;
 }
 
+// A credential-like key, with words joined to it by `_` or `-` (db_password, x-api-key, GITHUB_TOKEN, client-secret).
+// Whole words only: `tokens`, `author`, `passes` are not keys of a secret.
+const CREDENTIAL_KEY = String.raw`(?:[A-Za-z0-9]+[_-])*(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|credentials?|cookie|session[_-]?id)(?:[_-][A-Za-z0-9]+)*`;
+// key: value, "key": "value", 'key' => 'value', key=value, and JSON escaped inside a string (\"key\":\"value\").
+const KEYED_SECRET = new RegExp(String.raw`(?<![A-Za-z0-9_-])(\\?["']?)(${CREDENTIAL_KEY})(\\?["']?)(\s*(?:=>|[:=])\s*)(\\"[^"\\]*(?:\\"|$)|"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;}&"'\\]+)`, "gi");
+
+/**
+ * redactSecrets, and also the value of any credential-like key however it is written (`"password":"hunter2"`,
+ * `token: abc`, `api_key=…`). For words that go to every list watcher (the live line's caption, a call's summary).
+ */
+export function redactCredentials(text: string): string {
+  return redactSecrets(text).replace(KEYED_SECRET, (_all, open: string, key: string, close: string, gap: string, value: string) => {
+    const quote = value.startsWith('\\"') ? '\\"' : value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
+    return `${open}${key}${close}${gap}${quote}${MASK}${quote}`;
+  });
+}
+
 /** A file as the folder-relative path (the host already made it so); the last segments when it is long or outside the folder. */
 function fileTarget(line: string, max: number): string {
   // The home folder is `~`, never the account's name: a file directly in it reads `~/.zshrc`.

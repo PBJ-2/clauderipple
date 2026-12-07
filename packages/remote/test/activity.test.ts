@@ -13,11 +13,12 @@ import { LocalControl, localSecret } from "../src/local-control.ts";
 import { HostServer } from "../src/server.ts";
 import { ActivityStore, CAPTION_CHARS, type ActivityChange } from "../src/activity-projection.ts";
 import { validActivityPush, ACTIVITY_TOOLS_MAX, type ActivityPush, type ActivityToolPush } from "../src/desktop-observation.ts";
-import { summarize } from "../src/sessions.ts";
+import { Sessions, summarize } from "../src/sessions.ts";
 import { clientSessions } from "../src/client-compat.ts";
 import { activityLine, activitySummary, liveToolMeta } from "../src/tool-details.ts";
+import { redactCredentials } from "../src/tool-labels.ts";
 import { applyActivityFrame, liveElapsedMs, reduce, timelineItems, withToolActivity, workerConversationItems, workerScope, type LiveActivity } from "../web/timeline.ts";
-import type { ActivityFrame, SessionEvent, SessionSummary } from "../src/protocol.ts";
+import type { ActivityFrame, SessionEvent, SessionSummary, ToolActivity } from "../src/protocol.ts";
 import { phoneRequest } from "../../router/src/phone.ts";
 
 const push = (over: Partial<ActivityPush> = {}): ActivityPush => ({ v: 1, session: "cli-1", producer: "p-one", generation: 0, seq: 1, sentAt: 1_000, cwd: "/work", ...over });
@@ -86,15 +87,15 @@ test("parallel calls and the same id in another scope keep rows of their own", (
 test("an older producer's or an earlier push is refused; a new generation starts with no status", () => {
   const { s } = store();
   const status = { turnId: "turn-1", phase: "thinking" as const, startedAt: 1_000, phaseAt: 1_100 };
-  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000, status })), { ok: true, reset: true });
+  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000, status })), { ok: true, reset: true, running: 0 });
   assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000 })), { ok: false, reason: "stale" });
   assert.deepEqual(s.push("cli-1", push({ seq: 4, sentAt: 2_100 })), { ok: false, reason: "stale" });
   // Another process (a restarted CLI) takes over only with a newer clock; the old one is then refused.
   assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 1_900 })), { ok: false, reason: "stale" });
-  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 2_500, status: { ...status, turnId: "turn-9" } })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 2_500, status: { ...status, turnId: "turn-9" } })), { ok: true, running: 0 });
   assert.deepEqual(s.push("cli-1", push({ producer: "p-one", seq: 6, sentAt: 2_400, status })), { ok: false, reason: "stale" });
   assert.equal(s.activity("cli-1")!.turnId, "turn-9");
-  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 2, generation: 1, sentAt: 2_600 })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 2, generation: 1, sentAt: 2_600 })), { ok: true, running: 0 });
   assert.equal(s.activity("cli-1"), undefined);
   assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 3, generation: 0, sentAt: 2_700 })), { ok: false, reason: "stale" });
 });
@@ -153,7 +154,12 @@ test("the live line is the desktop's own words when given, else the Claude app's
 const ev = (seq: number, body: Record<string, unknown>): SessionEvent => ({ seq, at: seq * 100, ...body }) as SessionEvent;
 const frame = (over: Partial<ActivityFrame>): ActivityFrame => ({ t: "activity", session: "s", activity: null, tools: [], at: 5_000, ...over });
 const activity = (turnId = "turn-1") => ({ turnId, phase: "tool" as const, startedAt: 1_000, phaseAt: 1_000, revision: 1, at: 5_000 });
-const row = (over: Partial<import("../src/protocol.ts").ToolActivity> = {}) => ({ id: "toolu_1", name: "Read", scope: "main", turnId: "turn-1", state: "running" as const, summary: "notes.md", meta: "notes.md", startedAt: 1_000, ...over });
+/** A host row; a key given as undefined is left out (as the host leaves it out). */
+const row = (over: { [K in keyof ToolActivity]?: ToolActivity[K] | undefined } = {}): ToolActivity => {
+  const out: Record<string, unknown> = { id: "toolu_1", name: "Read", scope: "main", turnId: "turn-1", state: "running", summary: "notes.md", meta: "notes.md", startedAt: 1_000, ...over };
+  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
+  return out as unknown as ToolActivity;
+};
 
 test("a live call is drawn before the transcript has it, keeps its row key when it does, and shows how it ended before its result", () => {
   let live: LiveActivity | undefined = applyActivityFrame(undefined, frame({ activity: activity(), tools: [row()], reset: true }), 10_000);
@@ -211,7 +217,10 @@ test("a client that did not announce activityV1 gets the summary it always had",
 
 // ---- host: routes, frames, compatibility, latency --------------------------------------------------------------------
 
-interface Fixture { base: string; port: number; token: string; secret: string; dir: string; store: ActivityStore; host: HostServer }
+/** The one log every session reads in the fixture: a test may give it events to send. */
+interface FixtureLog { epoch: string; lastSeq: number; tail: () => { events: SessionEvent[]; hasOlder: boolean }; readAfter: (seq: number) => { events: SessionEvent[]; more: boolean } }
+interface Fixture { base: string; port: number; token: string; secret: string; dir: string; store: ActivityStore; host: HostServer; log: FixtureLog }
+/** `listed`: the ids the phones' list holds, read at every list (a test may change it). */
 async function fixture(t: import("node:test").TestContext, opts: { listed?: string[] } = {}): Promise<Fixture> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-activity-"));
   const cfg = loadConfig(dir);
@@ -219,7 +228,7 @@ async function fixture(t: import("node:test").TestContext, opts: { listed?: stri
   let host: HostServer | null = null;
   const activityStore = new ActivityStore({ summarize, onChange: (session, change) => host?.onActivity(session, change) });
   const summary = (id: string): SessionSummary => ({ id, title: id, cwd: "/work", model: "m", effort: null, state: "running", pending: 0, createdAt: 1, updatedAt: 1, lastSeq: 0, epoch: "e1" });
-  const log = { epoch: "e1", lastSeq: 0, tail: () => ({ events: [], hasOlder: false }), readAfter: () => ({ events: [], more: false }) };
+  const log: FixtureLog = { epoch: "e1", lastSeq: 0, tail: () => ({ events: [], hasOlder: false }), readAfter: () => ({ events: [], more: false }) };
   const sessions = {
     list: () => (opts.listed ?? ["cli-1", "cli-2"]).map(summary), groups: () => undefined, has: (id: string) => id === "cli-1" || id === "cli-2", log: () => log,
     syncBridge: async () => {}, repairFiles: () => {}, summaryOf: (id: string) => summary(id),
@@ -234,7 +243,7 @@ async function fixture(t: import("node:test").TestContext, opts: { listed?: stri
   await host.listen();
   t.after(async () => { await host!.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const port = host.address().port;
-  return { base: `http://127.0.0.1:${port}`, port, token: cfg.token, secret: localSecret(dir), dir, store: activityStore, host };
+  return { base: `http://127.0.0.1:${port}`, port, token: cfg.token, secret: localSecret(dir), dir, store: activityStore, host, log };
 }
 
 /** A phone socket: every frame it receives, with the time it arrived. */
@@ -389,14 +398,14 @@ test("an end of any turn ends the turn shown: A shown, then A ends and B starts 
 
 test("a host that holds nothing earlier of a producer says so (reset), over the local route too; an oversized push is 413", async t => {
   const { s } = store();
-  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 1 })), { ok: true });
-  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 2 })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 1 })), { ok: true, running: 0 });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 2 })), { ok: true, running: 0 });
   // A restarted host: a producer heard first at seq 7 has sent rows this host never got.
-  assert.deepEqual(s.push("cli-2", push({ session: "cli-2", producer: "p-a", seq: 7 })), { ok: true, reset: true });
+  assert.deepEqual(s.push("cli-2", push({ session: "cli-2", producer: "p-a", seq: 7 })), { ok: true, reset: true, running: 0 });
   const f = await fixture(t);
   const first = await post(f, push({ seq: 9 }));
-  assert.deepEqual(await first.json(), { ok: true, reset: true });
-  assert.deepEqual(await (await post(f, push({ seq: 10 }))).json(), { ok: true });
+  assert.deepEqual(await first.json(), { ok: true, reset: true, running: 0 });
+  assert.deepEqual(await (await post(f, push({ seq: 10 }))).json(), { ok: true, running: 0 });
   assert.equal((await post(f, { ...push({ seq: 11 }), cwd: "x".repeat(70_000) })).status, 413);
 });
 
@@ -480,4 +489,139 @@ test("a folded group whose call ended (refused, failed) before its result arrive
   assert.equal(ended.failed, true);
   const open = activitySummary([{ type: "tool", tool: { ...rows[0]!.tool, live: { state: "running" as const } } }], true, "en");
   assert.match(open.text, /^Running/);
+});
+
+// ---- round-2 review fixes ----------------------------------------------------------------------------------------------
+
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const thinking = { turnId: "turn-1", phase: "thinking" as const, startedAt: 1, phaseAt: 2 };
+
+test("a push is filed under exactly the conversation it names, never the id a /clear in place moved it to", () => {
+  // `followed` would forward the old conversation's id to the new one's: activity does not use it.
+  const self = { records: new Map([["rec-1", { id: "rec-1", sdkSessionId: "cli-rec" }]]), followed: () => "cli-B" };
+  const target = (id: string): string => Sessions.prototype.activityTarget.call(self as never, id);
+  assert.equal(target("cli-A"), "cli-A");
+  assert.equal(target("cli-B"), "cli-B");
+  assert.equal(target("cli-rec"), "rec-1");
+});
+
+test("a new conversation (or process) of a session starts from no rows, and its watchers replace theirs", () => {
+  const { s, changes } = store();
+  s.push("cli-1", push({ seq: 1, generation: 0, status: { ...thinking, phase: "tool" }, tools: [tool()] }));
+  s.push("cli-1", push({ seq: 2, generation: 1, tools: [tool({ id: "toolu_b", turnId: "turn-2" })] }));
+  assert.deepEqual(s.snapshot("cli-1").tools.map(row => row.id), ["toolu_b"]);
+  assert.equal(s.activity("cli-1"), undefined);
+  assert.equal(changes.at(-1)!.change.reset, true);
+  // The conversation before cannot put its rows back.
+  assert.equal(s.push("cli-1", push({ seq: 3, generation: 0, tools: [tool({ id: "toolu_late" })] })).ok, false);
+  // Another process takes the session: what the one before held is dropped too (its calls would run on forever).
+  s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 5_000, generation: 0, tools: [tool({ id: "toolu_c" })] }));
+  assert.deepEqual(s.snapshot("cli-1").tools.map(row => row.id), ["toolu_c"]);
+  assert.equal(changes.at(-1)!.change.reset, true);
+});
+
+test("an attached phone is sent the new conversation's set (reset) when the session's conversation changes", async t => {
+  const f = await fixture(t);
+  const p = await phone(t, f, ["activityV1"], "phone");
+  p.send({ t: "attach", session: "cli-1" });
+  await p.next(m => m.t === "activity" && m.reset === true);
+  assert.equal((await post(f, push({ seq: 1, tools: [tool()] }))).status, 200);
+  await p.next(m => m.t === "activity" && (m.tools as unknown[]).length === 1);
+  const mark = p.frames.length;
+  assert.equal((await post(f, push({ seq: 2, generation: 1, tools: [tool({ id: "toolu_b" })] }))).status, 200);
+  const reset = await p.next(m => m.t === "activity" && m.reset === true, mark);
+  assert.deepEqual((reset.msg.tools as { id: string }[]).map(row => row.id), ["toolu_b"]);
+});
+
+test("held activity is checked again when it goes: a session hidden meanwhile sends nothing, one detached sends no rows", async t => {
+  const listed = ["cli-1", "cli-2"];
+  const f = await fixture(t, { listed });
+  const slow = socket(f, ["activityV1"]);
+  slow.say({ t: "attach", session: "cli-1" });
+  slow.say({ t: "attach", session: "cli-2" });
+  await pause(50);
+  const from = slow.sent.length;
+  slow.peer.bufferedAmount = 2 * 1024 * 1024;
+  f.store.push("cli-1", push({ seq: 1, status: thinking, tools: [tool()] }));
+  f.store.push("cli-2", push({ session: "cli-2", producer: "p-two", seq: 1, status: thinking, tools: [tool()] }));
+  await pause(250);
+  listed.splice(1, 1);
+  f.host.onSessions();
+  slow.say({ t: "detach", session: "cli-1" });
+  slow.peer.bufferedAmount = 0;
+  await pause(300);
+  const frames = slow.sent.slice(from).filter(m => m.t === "activity");
+  assert.equal(frames.some(m => m.session === "cli-2"), false);
+  const left = frames.filter(m => m.session === "cli-1");
+  assert.equal(left.length, 1);
+  assert.deepEqual(left[0]!.tools, []);
+  assert.equal(left[0]!.reset, undefined);
+  assert.equal((left[0]!.activity as { phase: string }).phase, "thinking");
+});
+
+test("a session hidden from the list stops sending at once (the list change refreshes what is published)", async t => {
+  const listed = ["cli-1", "cli-2"];
+  const f = await fixture(t, { listed });
+  const p = await phone(t, f, ["activityV1"], "phone");
+  assert.equal((await post(f, push({ session: "cli-2", seq: 1, status: thinking }))).status, 200);
+  await p.next(m => m.t === "activity" && m.session === "cli-2");
+  listed.splice(1, 1);
+  f.host.onSessions();
+  const mark = p.frames.length;
+  assert.equal((await post(f, push({ session: "cli-2", seq: 2, status: { ...thinking, phase: "responding", phaseAt: 3 } }))).status, 200);
+  await pause(250);
+  assert.equal(p.frames.slice(mark).some(fr => fr.msg.t === "activity" && fr.msg.session === "cli-2"), false);
+});
+
+test("live activity never overtakes transcript events still in their window: it follows them out", async t => {
+  const f = await fixture(t);
+  const slow = socket(f, ["activityV1"]);
+  slow.say({ t: "attach", session: "cli-1" });
+  await pause(50);
+  const from = slow.sent.length;
+  const event = ev(1, { kind: "assistant", msg: "m", model: "m", text: "Reading", tools: [{ id: "toolu_1", name: "Read", summary: "notes.md" }] });
+  f.log.lastSeq = 1;
+  f.log.readAfter = seq => ({ events: seq < 1 ? [event] : [], more: false });
+  f.host.onEvent("cli-1", event);
+  f.store.push("cli-1", push({ seq: 1, tools: [tool()] }));
+  assert.equal(slow.sent.slice(from).some(m => m.t === "activity"), false);
+  await pause(150);
+  const order = slow.sent.slice(from).map(m => m.t).filter(kind => kind === "events" || kind === "activity");
+  assert.deepEqual(order, ["events", "activity"]);
+});
+
+test("a credential written as a key and its value is hidden however it is quoted, in the caption and a call's words", () => {
+  const leaks = [
+    `Posting {"password":"hunter2"}`, `{"password": "hunter2"}`, `password: hunter2`, `PASSWORD=hunter2 npm start`,
+    `'api_key' => 'hunter2'`, `curl -d '{\\"token\\":\\"hunter2\\"}'`, `secret=hunter2&x=1`, `{"client_secret":"hunter2","user":"bob"}`,
+    `Cookie: session=hunter2`, `x-api-key: hunter2`, `"db_passwd":'hunter2'`, `authorization="hunter2"`,
+  ];
+  for (const text of leaks) assert.doesNotMatch(redactCredentials(text), /hunter2/, text);
+  assert.equal(redactCredentials(`{"client_secret":"hunter2","user":"bob"}`), `{"client_secret":"***","user":"bob"}`);
+  // Words that only look like a key are left alone.
+  for (const text of ["Counting tokens: 500", "author: kim", "OAuth: on", "Reading src/auth/token.ts"]) assert.equal(redactCredentials(text), text);
+  const { s } = store();
+  s.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1, phaseAt: 1, caption: `Posting {"password":"hunter2"}` }, tools: [tool({ name: "Bash", input: { command: `curl -d '{"password":"hunter2"}' https://example.com` } })] }));
+  assert.doesNotMatch(JSON.stringify([s.activity("cli-1"), s.snapshot("cli-1")]), /hunter2/);
+});
+
+test("a pause and a restart that reach the host in one push time the call from the restart, and the line follows", () => {
+  const { s, changes } = store();
+  const status = { turnId: "turn-1", phase: "tool" as const, startedAt: 1_000, phaseAt: 1_000, tool: { id: "toolu_1", name: "Read", input: { file_path: "/work/notes.md" } } };
+  s.push("cli-1", push({ seq: 1, status, tools: [tool({ startedAt: 1_000 })] }));
+  const before = changes.length;
+  s.push("cli-1", push({ seq: 2, tools: [tool({ startedAt: 3_000 })] }));
+  assert.equal(s.snapshot("cli-1").tools[0]!.startedAt, 3_000);
+  assert.equal(s.activity("cli-1")!.tool!.startedAt, 3_000);
+  assert.equal(changes.slice(before).some(c => c.change.summary), true);
+  s.push("cli-1", push({ seq: 3, tools: [tool({ startedAt: 3_000, state: "done", endedAt: 4_000 })] }));
+  assert.equal(s.snapshot("cli-1").tools[0]!.durationMs, 1_000);
+});
+
+test("every answer counts the rows the host holds as running, so a mod can tell it lost some", async t => {
+  const { s } = store();
+  assert.deepEqual(s.push("cli-1", push({ seq: 1, tools: [tool(), tool({ id: "toolu_2" })] })), { ok: true, running: 2 });
+  assert.deepEqual(s.push("cli-1", push({ seq: 2, tools: [tool({ state: "done", endedAt: 1_500 })] })), { ok: true, running: 1 });
+  const f = await fixture(t);
+  assert.deepEqual(await (await post(f, push({ seq: 1, tools: [tool()] }))).json(), { ok: true, running: 1 });
 });

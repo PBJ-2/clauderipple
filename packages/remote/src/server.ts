@@ -45,6 +45,8 @@ const LIMITS_MS = 60_000;
 const BLOB_CHUNK_CHARS = 60_000;
 /** A session's status line goes to list watchers at most this often; the newest one always follows (activityV1). */
 const ACTIVITY_LIST_MS = 100;
+/** Held activity waits behind open event windows (BATCH_MS each) at most this long. */
+const ACTIVITY_HOLD_MS = 1_000;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".ts": "text/javascript; charset=utf-8",
@@ -123,6 +125,8 @@ interface Client {
    * newest state of each changed row, and whether the client's rows are to be replaced (`reset`). Sent once it drains. */
   activityOut?: Map<string, { tools: Map<string, ToolActivity>; reset: boolean }>;
   activityRetry?: ReturnType<typeof setTimeout> | null;
+  /** when the oldest activity still held was held */
+  activityHeldAt?: number;
 }
 
 export class HostServer {
@@ -343,10 +347,14 @@ export class HostServer {
     if (timer) clearTimeout(timer);
     c.batches.delete(session);
     this.pump(c, session);
+    // Live activity held behind this window goes right after it, never before it.
+    if (c.activityOut?.size) this.drainActivity(c);
   }
 
   /** Session list changed (state, pending count, a new one). Coalesced; lists are small but frequent. */
   onSessions(): void {
+    // Which sessions are published may have changed (a section hidden, a record superseded): read it again.
+    this.published = null;
     if (this.sessionsTimer) return;
     this.sessionsTimer = setTimeout(() => {
       this.sessionsTimer = null;
@@ -366,8 +374,10 @@ export class HostServer {
     if (!source) return;
     // A session the phone's list leaves out (a hidden sidebar section, a superseded record) tells nobody what it does.
     if (!this.isPublished(session)) return;
-    if (change.tools.length) {
-      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, change.tools, false);
+    // `reset`: the rows held were another conversation's (or process's): attached clients replace theirs with the set now.
+    const rows = change.reset ? source.snapshot(session).tools : change.tools;
+    if (rows.length || change.reset) {
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, rows, !!change.reset);
     }
     if (!change.summary) return;
     if (this.activityTimers.has(session)) return;
@@ -409,6 +419,7 @@ export class HostServer {
       return;
     }
     const out = c.activityOut ??= new Map();
+    if (!out.size) c.activityHeldAt = this.now();
     const entry = reset || !held ? { tools: new Map<string, ToolActivity>(), reset: reset || false } : held;
     for (const row of tools) { const key = `${row.scope}\u0000${row.id}`; entry.tools.delete(key); entry.tools.set(key, row); }
     out.delete(session);
@@ -416,22 +427,36 @@ export class HostServer {
     this.retryActivity(c);
   }
 
+  /**
+   * Transcript the client is owed goes first: a full socket, a pump or tail waiting to retry, or an event window still
+   * open (its events are older than the activity). A window holds activity for at most ACTIVITY_HOLD_MS, so sessions
+   * that keep streaming in turn never starve it (each window that closes sends what is held right after it: pumpNow).
+   */
   private activityBlocked(c: Client): boolean {
-    return c.ws.bufferedAmount >= HIGH_WATER || c.retries.size > 0 || c.pendingTail.size > 0 || c.pumping.size > 0;
+    if (c.ws.bufferedAmount >= HIGH_WATER || c.retries.size > 0 || c.pendingTail.size > 0 || c.pumping.size > 0) return true;
+    return c.batches.size > 0 && (!c.activityOut?.size || this.now() - (c.activityHeldAt ?? 0) < ACTIVITY_HOLD_MS);
   }
 
   private retryActivity(c: Client): void {
     if (c.activityRetry) return;
-    c.activityRetry = setTimeout(() => {
-      c.activityRetry = null;
-      const out = c.activityOut;
-      if (!out?.size || c.ws.readyState !== c.ws.OPEN) return;
-      for (const [session, entry] of out) {
-        if (this.activityBlocked(c)) { this.retryActivity(c); return; }
-        out.delete(session);
-        this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: [...entry.tools.values()], ...(entry.reset ? { reset: true as const } : {}), at: this.now() });
-      }
-    }, 200);
+    c.activityRetry = setTimeout(() => { c.activityRetry = null; this.drainActivity(c); }, 200);
+  }
+
+  /**
+   * Sends what is held, once nothing owed goes before it. Visibility and attachment are read again now, not as they
+   * were when the frame was held: a session hidden meanwhile sends nothing, and one the client detached from meanwhile
+   * sends only its status line (its rows are for attached clients).
+   */
+  private drainActivity(c: Client): void {
+    const out = c.activityOut;
+    if (!out?.size || c.ws.readyState !== c.ws.OPEN) return;
+    for (const [session, entry] of out) {
+      if (this.activityBlocked(c)) { this.retryActivity(c); return; }
+      out.delete(session);
+      if (!this.isPublished(session)) continue;
+      const attached = c.attached.has(session);
+      this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: attached ? [...entry.tools.values()] : [], ...(attached && entry.reset ? { reset: true as const } : {}), at: this.now() });
+    }
   }
 
   /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */

@@ -1784,11 +1784,13 @@ export class Sessions {
 
   /**
    * The listed id a Claude app session's mod means by its CLI session id (`$.session.id()`): the record that holds
-   * that CLI (a phone-created session handed to the app), else the id a /clear in place moved it to, else itself.
+   * that CLI (a phone-created session handed to the app), else the CLI id itself. Never the id a /clear in place moved
+   * it to: a late push of the conversation before the /clear names that conversation's own id, and its rows are not
+   * the next one's (the old id is no longer listed, so nothing of it is sent).
    */
   activityTarget(cliId: string): string {
     for (const r of this.records.values()) if (r.sdkSessionId === cliId) return r.id;
-    return this.followed(cliId);
+    return cliId;
   }
 
   summaryOf(id: string): SessionSummary | undefined {

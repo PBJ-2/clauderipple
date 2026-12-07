@@ -10,7 +10,7 @@
 import type { SessionActivity, ToolActivity, ToolActivityState } from "./protocol.ts";
 import type { ActivityInput, ActivityPush, ActivityStatusPush, ActivityToolPush } from "./desktop-observation.ts";
 import { liveToolMeta } from "./tool-details.ts";
-import { cutAtWord, redactSecrets } from "./tool-labels.ts";
+import { cutAtWord, redactCredentials } from "./tool-labels.ts";
 
 /** The mod renews an active status at least this often (desktop-activity.ts HEARTBEAT_MS is 5 s). */
 export const ACTIVITY_STALE_MS = 15_000;
@@ -29,6 +29,9 @@ export interface ActivityChange {
   summary: boolean;
   /** the tool rows that changed, newest state each */
   tools: ToolActivity[];
+  /** the rows held before were dropped (another conversation or producer took the session): a watcher replaces its
+   * rows with the whole set (`snapshot`) rather than adding `tools` to them */
+  reset?: true;
 }
 
 export interface ActivityStoreOptions {
@@ -58,8 +61,10 @@ interface Entry {
 }
 
 /** `reset`: the host held nothing earlier of this producer for the session (it restarted, or dropped the session), so
- * the mod sends again the rows it had already sent. */
-export type PushOutcome = { ok: true; reset?: true } | { ok: false; reason: "stale" };
+ * the mod sends again the rows it had already sent. `running`: how many rows the host now holds as running for the
+ * session (all of this producer's conversation): a mod that counts more of its own as sent and running resends them
+ * (a lost answer to an earlier push, a dropped session). */
+export type PushOutcome = { ok: true; reset?: true; running: number } | { ok: false; reason: "stale" };
 
 const terminal = (state: ToolActivityState): boolean => state !== "running";
 const keyOf = (scope: string, id: string): string => `${scope}\u0000${id}`;
@@ -91,26 +96,38 @@ export class ActivityStore {
     }
     // A newer producer (a restarted CLI, a reloaded mod) takes over: the one it replaced is refused from now on, so a
     // late flush of the outgoing one never takes the session back.
-    if (entry.producer !== body.producer) entry.retired = [...entry.retired.filter(p => p !== entry!.producer), entry.producer].slice(-RETIRED_KEPT);
-    // A new conversation generation of the same producer (a /clear in place, a resume) starts from no status.
-    const restarted = entry.producer === body.producer && body.generation > entry.generation;
+    const replaced = entry.producer !== body.producer;
+    if (replaced) entry.retired = [...entry.retired.filter(p => p !== entry!.producer), entry.producer].slice(-RETIRED_KEPT);
+    // A new conversation generation of the same producer (a /clear in place, a resume) starts from nothing.
+    const restarted = !replaced && body.generation > entry.generation;
     Object.assign(entry, { producer: body.producer, generation: body.generation, seq: body.seq, sentAt: Math.max(entry.sentAt, body.sentAt), heardAt: now });
     if (body.cwd) entry.cwd = body.cwd;
     // Re-key the entry as most recently heard (the bound drops the least recently heard first).
     this.entries.delete(session);
     this.entries.set(session, entry);
     let summary = false;
-    if (restarted && entry.status) { entry.status = null; summary = true; }
+    // The rows and status held are of a conversation (or a process) that is no longer this session's current one:
+    // they are dropped, never shown in the next one (a call left running there would run on forever).
+    const dropped = (restarted || replaced) && entry.tools.size > 0;
+    if (restarted || replaced) {
+      entry.tools.clear();
+      if (restarted) entry.ended = [];
+      if (entry.status) { entry.status = null; summary = true; }
+    }
     if (entry.status?.stale) { const { stale: _, ...fresh } = entry.status; entry.status = fresh; summary = true; }
     if (body.status !== undefined) summary = this.foldStatus(entry, body.status, now) || summary;
+    const clock = entry.status?.tool?.startedAt;
     const tools: ToolActivity[] = [];
     for (const row of body.tools ?? []) {
       const changed = this.foldTool(entry, row);
       if (changed) tools.push(changed);
     }
+    // The line's clock stopped (an ask holds its call) or started again: list watchers need the new line.
+    if (entry.status && entry.status.tool?.startedAt !== clock) summary = true;
     if (summary) { entry.revision++; if (entry.status) entry.status = { ...entry.status, revision: entry.revision }; }
-    if (summary || tools.length) this.opts.onChange(session, { summary, tools });
-    return reset ? { ok: true, reset: true } : { ok: true };
+    if (summary || tools.length || dropped) this.opts.onChange(session, { summary, tools, ...(dropped ? { reset: true as const } : {}) });
+    const running = [...entry.tools.values()].filter(row => row.state === "running").length;
+    return reset ? { ok: true, reset: true, running } : { ok: true, running };
   }
 
   /** The session's status line as list watchers see it, timed now; undefined when no main turn is observed. */
@@ -166,7 +183,7 @@ export class ActivityStore {
     const running = status.tool ? entry.tools.get(keyOf("main", status.tool.id)) : undefined;
     // The spinner's words can quote a command or a path: they go to every list watcher, so they are redacted and cut
     // as a call's own words are.
-    const caption = status.caption ? cutAtWord(redactSecrets(status.caption), CAPTION_CHARS) : "";
+    const caption = status.caption ? cutAtWord(redactCredentials(status.caption), CAPTION_CHARS) : "";
     const next: SessionActivity = {
       turnId: status.turnId, phase: status.phase, startedAt: status.startedAt, phaseAt: status.phaseAt,
       ...(status.tool && tool ? { tool: { id: status.tool.id, name: status.tool.name, ...tool, ...(running?.startedAt !== undefined ? { startedAt: running.startedAt } : {}) } } : {}),
@@ -183,8 +200,8 @@ export class ActivityStore {
     if (!input) return { summary: "", meta: "" };
     let summary = "";
     try { summary = this.opts.summarize(name, input, entry.cwd); } catch { summary = ""; }
-    summary = cutAtWord(redactSecrets(summary), SUMMARY_CHARS);
-    const meta = cutAtWord(redactSecrets(liveToolMeta(name, input, summary)), META_CHARS);
+    summary = cutAtWord(redactCredentials(summary), SUMMARY_CHARS);
+    const meta = cutAtWord(redactCredentials(liveToolMeta(name, input, summary)), META_CHARS);
     return { summary, meta };
   }
 
@@ -203,8 +220,10 @@ export class ActivityStore {
       entry.tools.set(key, next);
       return next;
     }
-    // `untimed`: a permission ask holds the call, or it was refused: whatever start was held is not its run's.
-    const startedAt = row.untimed ? undefined : old?.startedAt ?? row.startedAt;
+    // `untimed`: a permission ask holds the call, or it was refused: whatever start was held is not its run's. Otherwise
+    // the start the mod sends is the call's (after an ask it is when the call started again, even when the pause and
+    // the restart reach the host in one push); a row that names none keeps the one held.
+    const startedAt = row.untimed ? undefined : row.startedAt ?? old?.startedAt;
     const turnId = row.turnId ?? old?.turnId;
     const next = this.timed({
       id: row.id, name: row.name, scope: row.scope, ...(turnId !== undefined ? { turnId } : {}),
@@ -214,8 +233,8 @@ export class ActivityStore {
     if (old && JSON.stringify(old) === JSON.stringify(next)) return null;
     entry.tools.set(key, next);
     if (!old) this.trim(entry);
-    // The status line names the running call: its start, once known, is the line's clock.
-    if (entry.status?.tool?.id === row.id && row.scope === "main" && next.startedAt !== entry.status.tool.startedAt && (next.startedAt === undefined || entry.status.tool.startedAt === undefined)) {
+    // The status line names the running call: its start is the line's clock (none while an ask holds the call).
+    if (entry.status?.tool?.id === row.id && row.scope === "main" && next.startedAt !== entry.status.tool.startedAt) {
       const { startedAt: _start, ...tool } = entry.status.tool;
       entry.status = { ...entry.status, tool: { ...tool, ...(next.startedAt !== undefined ? { startedAt: next.startedAt } : {}) } };
     }
