@@ -4612,6 +4612,52 @@ test('a result the host did not take is sent again on later ticks, and every rea
     'result', 'read:holding=', 'read:holding=', 'read:holding=',
   ])
 })
+test('a result carries the number the host gave its claim, and one unsent for an earlier claim is not sent after the item is claimed anew', async ($, on) => {
+  const events: string[] = []
+  let submit: unknown = { drop: 'a hook refused it' }
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => submit as 'submitted' })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'item-c', text: 'again', offeredAt: NOW, rev: 1 }]
+  let claims = 0
+  let results = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; events.push(`read:holding=${url.searchParams.get('holding')}`); return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    if (url.pathname.endsWith('/claim')) return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ ok: true, claim: ++claims }) } }
+    // The host takes the first result, but its answer is lost on the way back.
+    if (++results === 1) throw new Error('reply lost')
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['read:holding=', 'claim:{"itemId":"item-c","rev":1}', 'result:{"itemId":"item-c","outcome":"failed","reason":"drop:other","claim":1}'])
+  // The person pressed Send Now: the item is offered again, and this time it goes in.
+  submit = 'submitted'
+  listed = [{ sessionId: 'session-test', itemId: 'item-c', text: 'again', offeredAt: NOW + 1, rev: 2 }]
+  events.length = 0
+  await b.clock.advance(1500)
+  expect(events).toEqual(['read:holding=item-c', 'claim:{"itemId":"item-c","rev":2}', 'result:{"itemId":"item-c","outcome":"submitted","claim":2}', 'read:holding='])
+  // Nothing of the first claim is sent again after the second one settled.
+  events.length = 0
+  for (let tick = 0; tick < 8; tick++) await b.clock.advance(1500)
+  expect(events.filter(e => e.startsWith('result:') || e.startsWith('claim:'))).toEqual([])
+})
+test('a result sent without a claim number by a host that gives none carries none', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'item-n', text: 'hi', offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-n"}', 'result:{"itemId":"item-n","outcome":"submitted"}'])
+})
 test('a result the host never takes is sent again for ten minutes, then let go: the host decides it as unknown', async ($, on) => {
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
   let offered = true

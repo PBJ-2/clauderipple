@@ -98,6 +98,12 @@ test("inbox routes validate, forward only their own requests and preserve host r
   assert.deepEqual(calls[4], { url: "http://127.0.0.1:18797/local/inbox/claim", method: "POST", body: '{"itemId":"one","rev":3}' });
   for (const body of ['{"itemId":"a","rev":0}', '{"itemId":"a","rev":1.5}', '{"itemId":"a","rev":"3"}']) assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body })).status, 400);
   assert.equal(calls.length, 5);
+  // A result may name the claim it answers (a positive whole number), and goes to the host as sent.
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body: '{"itemId":"one","outcome":"failed","claim":4}' })).status, 200);
+  assert.deepEqual(calls[5], { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"failed","claim":4}' });
+  for (const body of ['{"itemId":"a","outcome":"failed","claim":0}', '{"itemId":"a","outcome":"failed","claim":1.5}', '{"itemId":"a","outcome":"failed","claim":"4"}', '{"itemId":"a","claim":4}']) assert.equal((await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body })).status, 400);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body: '{"itemId":"a","claim":4}' })).status, 400);
+  assert.equal(calls.length, 6);
 });
 
 test("the inbox poll forwards what the mod announced, and nothing else", async t => {

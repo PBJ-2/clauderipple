@@ -185,8 +185,10 @@ export class LocalControl {
         try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid inbox request" }); return; }
         const result = route.endsWith("/result");
         if (!validInboxAction(raw, result)) { json(res, 400, { error: "invalid inbox request" }); return; }
-        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason) : this.opts.inbox.claim(raw.itemId, raw.rev);
-        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "offer unavailable" });
+        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason, raw.claim) : this.opts.inbox.claim(raw.itemId, raw.rev);
+        // A claim's answer carries its number: the mod echoes it on the result, so a result sent again cannot settle a later claim.
+        const claim = ok && !result ? this.opts.inbox.claimToken(raw.itemId) : undefined;
+        json(res, ok ? 200 : 409, ok ? { ok: true, ...(claim !== undefined ? { claim } : {}) } : { error: "offer unavailable" });
         return;
       }
       if (route === "/local/status" && req.method === "GET") {

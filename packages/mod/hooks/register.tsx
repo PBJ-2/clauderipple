@@ -1854,10 +1854,14 @@ function sameOffer(a: Record<string, unknown>, b: Record<string, unknown>): bool
  * the field only for the offer as the inbox holds it now, unchanged since it was read (`reread`); one replaced
  * meanwhile is not claimed (`superseded`), and the next read takes the new one, never the payload read before it.
  */
-async function claimOffer($: EngineInterface, admin: string, offer: Record<string, unknown>, reread: () => Promise<unknown[]>): Promise<{ status: number; superseded?: true }> {
+async function claimOffer($: EngineInterface, admin: string, offer: Record<string, unknown>, reread: () => Promise<unknown[]>): Promise<{ status: number; superseded?: true; claim?: number }> {
   const itemId = offer.itemId as string
   const rev = offer.rev
-  const post = (body: Record<string, unknown>) => $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const post = async (body: Record<string, unknown>) => {
+    const answer = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    const claim = answer.status === 200 ? claimNumber(answer.text) : undefined
+    return { status: answer.status, ...(claim !== undefined ? { claim } : {}) }
+  }
   const withRev = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0
   const claim = await post(withRev ? { itemId, rev } : { itemId })
   if (claim.status !== 400 || !withRev) return claim
@@ -1867,14 +1871,26 @@ async function claimOffer($: EngineInterface, admin: string, offer: Record<strin
   return post({ itemId })
 }
 /**
+ * The number the host gave this claim in its answer (a host that predates it gives none). The result echoes it: a
+ * result sent again after the item was offered and claimed anew must not settle the new claim.
+ */
+function claimNumber(text: string): number | undefined {
+  try {
+    const claim = object(JSON.parse(text)).claim
+    return typeof claim === 'number' && Number.isSafeInteger(claim) && claim > 0 ? claim : undefined
+  } catch { return undefined }
+}
+/**
  * Offers this mod claimed and has not yet answered, by item id → the session it claimed them for: in its engine (a
  * steer held behind the running turn), running (a command), or a result the host has not taken yet. Every inbox read
  * names the session's (`holding`): the host waits on a claimed steer only while the mod says it holds it, so one this
  * mod no longer holds (it restarted, or gave up sending the result) becomes the person's to decide, never a resend.
  */
 const inboxHeld = new Map<string, string>()
+/** Item id → the number the host gave the claim this mod holds (absent when the host gave none). */
+const inboxClaims = new Map<string, number>()
 /** Results the host did not take (no answer, or one neither 200 nor 409), sent again on later ticks for UNSENT_RESULT_MS. */
-const unsentResults = new Map<string, { outcome: 'submitted' | 'failed'; reason?: InboxReason; since: number; retryAt: number }>()
+const unsentResults = new Map<string, { outcome: 'submitted' | 'failed'; reason?: InboxReason; claim?: number; since: number; retryAt: number }>()
 /** How long a result the host did not take is sent again: well past the host's own window, which it renews meanwhile. */
 const UNSENT_RESULT_MS = 10 * 60_000
 /** How often an unsent result goes again. */
@@ -1890,29 +1906,45 @@ function holdingParam(session: string): string {
  * (sendUnsentResults): an accepted steer whose result was lost would otherwise end, once the host's window runs out,
  * as unknown though it went in. False when it was not taken.
  */
-async function deliverResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason): Promise<boolean> {
+async function deliverResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason, claim?: number): Promise<boolean> {
   let status = 0
-  try { status = await postInboxResult($, admin, itemId, outcome, reason) } catch { /* kept to send again below */ }
-  if (status === 200 || status === 409) { unsentResults.delete(itemId); inboxHeld.delete(itemId); return true }
+  try { status = await postInboxResult($, admin, itemId, outcome, reason, claim) } catch { /* kept to send again below */ }
+  // The item was claimed anew since this claim (the host offered it again): what is held and unsent now is the new claim's.
+  const current = inboxClaims.get(itemId)
+  const replaced = claim !== undefined && current !== undefined && current !== claim
+  if (status === 200 || status === 409) {
+    if (!replaced) { unsentResults.delete(itemId); inboxHeld.delete(itemId); inboxClaims.delete(itemId) }
+    return true
+  }
+  // A result for a claim since replaced is not kept to send again: the new claim has its own.
+  if (replaced) return false
   const now = await $.clock.now()
   const unsent = unsentResults.get(itemId)
-  unsentResults.set(itemId, { outcome, ...(reason !== undefined ? { reason } : {}), since: unsent?.since ?? now, retryAt: now + UNSENT_RESULT_RETRY_MS })
+  unsentResults.set(itemId, { outcome, ...(reason !== undefined ? { reason } : {}), ...(claim !== undefined ? { claim } : {}), since: unsent?.since ?? now, retryAt: now + UNSENT_RESULT_RETRY_MS })
   return false
+}
+/** This mod now holds a claim: a result still unsent for an earlier claim of the item is moot (the host offered it again). */
+function holdClaim(itemId: string, session: string, claim?: number): void {
+  unsentResults.delete(itemId)
+  inboxHeld.set(itemId, session)
+  if (claim !== undefined) inboxClaims.set(itemId, claim); else inboxClaims.delete(itemId)
 }
 /** Sends again the results the host has not taken, each at most every UNSENT_RESULT_RETRY_MS; one past UNSENT_RESULT_MS is let go. */
 async function sendUnsentResults($: EngineInterface, admin: string): Promise<void> {
   for (const [itemId, unsent] of [...unsentResults]) {
     const now = await $.clock.now()
-    if (now - unsent.since > UNSENT_RESULT_MS) { unsentResults.delete(itemId); inboxHeld.delete(itemId); continue }
+    if (now - unsent.since > UNSENT_RESULT_MS) { unsentResults.delete(itemId); inboxHeld.delete(itemId); inboxClaims.delete(itemId); continue }
     if (now < unsent.retryAt) continue
-    await deliverResult($, admin, itemId, unsent.outcome, unsent.reason)
+    await deliverResult($, admin, itemId, unsent.outcome, unsent.reason, unsent.claim)
   }
 }
-async function postInboxResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason): Promise<number> {
-  const post = (body: Record<string, string>) => $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+async function postInboxResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason, claim?: number): Promise<number> {
+  const post = (body: Record<string, string | number>) => $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const withReason = outcome === 'failed' && reason !== undefined
-  const result = await post({ itemId, outcome, ...(withReason ? { reason } : {}) })
-  if (result.status === 400 && withReason) return (await post({ itemId, outcome })).status
+  // `claim` says which claim of the item this answers: the host ignores a result for one it has since replaced.
+  const named: Record<string, number> = claim !== undefined ? { claim } : {}
+  const result = await post({ itemId, outcome, ...(withReason ? { reason } : {}), ...named })
+  if (result.status === 400 && withReason) return (await post({ itemId, outcome, ...named })).status
   return result.status
 }
 /** The command a claimed phone offer is running, until it settles: the inbox poll goes on meanwhile (it is the host's heartbeat). */
@@ -1924,7 +1956,7 @@ let phoneCommandRunning = false
  * or it threw. The caller does not wait for it, so a slow command (/compact) never stops the inbox poll; the
  * host waits for the result much longer than for a prompt's submit.
  */
-async function runPhoneCommand($: EngineInterface, admin: string, itemId: string, command: string, args: string): Promise<void> {
+async function runPhoneCommand($: EngineInterface, admin: string, itemId: string, command: string, args: string, claim?: number): Promise<void> {
   let outcome: 'submitted' | 'failed' = 'failed'
   try {
     await $.command.run({ command, args })
@@ -1932,7 +1964,7 @@ async function runPhoneCommand($: EngineInterface, admin: string, itemId: string
   } catch { /* the host shows the failed item for a deliberate resend */ }
   try {
     // A result the host did not take goes again on later ticks; the inbox poll goes on meanwhile.
-    if (!await deliverResult($, admin, itemId, outcome, outcome === 'failed' ? 'threw' : undefined)) await report($, 'phone inbox', 'request failed')
+    if (!await deliverResult($, admin, itemId, outcome, outcome === 'failed' ? 'threw' : undefined, claim)) await report($, 'phone inbox', 'request failed')
   } finally { phoneCommandRunning = false }
 }
 
@@ -1947,7 +1979,8 @@ async function takePhoneStop($: EngineInterface, admin: string, session: string,
   const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId }) })
   if (claim.status === 409) return false
   if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
-  inboxHeld.set(itemId, session)
+  const claimed = claimNumber(claim.text)
+  holdClaim(itemId, session, claimed)
   let outcome: 'submitted' | 'failed' = 'failed'
   let reason: InboxReason = 'late'
   try {
@@ -1959,7 +1992,7 @@ async function takePhoneStop($: EngineInterface, admin: string, session: string,
     }
   } catch { /* `reason` stays `threw` (or `late`) */ }
   // A result the host did not take goes again on later ticks (deliverResult).
-  if (!await deliverResult($, admin, itemId, outcome, reason)) await report($, 'phone inbox', 'request failed')
+  if (!await deliverResult($, admin, itemId, outcome, reason, claimed)) await report($, 'phone inbox', 'request failed')
   return true
 }
 
@@ -2043,7 +2076,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         // Replaced since it was read (a router that predates revisions): read again, and take the new offer as it is.
         if (claim.status === 409) { if (claim.superseded) took = true; continue }
         if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
-        inboxHeld.set(offer.itemId, session)
+        holdClaim(offer.itemId, session, claim.claim)
         let outcome: 'submitted' | 'failed' = 'failed'
         // Why it failed, sent with the result: the host retries only what surely did not enter.
         let reason: InboxReason = 'late'
@@ -2054,7 +2087,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
             if (kind === 'command') {
               // Run beside the poll, not inside it: the host reads a silent inbox as a mod that left. It gets the result when the command settles.
               phoneCommandRunning = true
-              void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text)
+              void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text, claim.claim)
               continue
             }
             reason = 'threw'
@@ -2074,7 +2107,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         took = true
         // 409: the host already gave this offer up; that is no poll failure, so polling goes on. A result the host did
         // not take is sent again on later ticks, and the reads meanwhile name the item as held, so the host waits for it.
-        if (!await deliverResult($, admin, offer.itemId, outcome, reason)) { await report($, 'phone inbox', 'request failed'); took = false; break }
+        if (!await deliverResult($, admin, offer.itemId, outcome, reason, claim.claim)) { await report($, 'phone inbox', 'request failed'); took = false; break }
       }
     }
     inboxRetryAt = 0

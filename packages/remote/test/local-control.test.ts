@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { loadConfig, saveConfig } from "../src/config.ts";
@@ -197,7 +198,8 @@ test("inbox routes authenticate, validate and enforce first-wins without logging
   for (const bad of [null, [], {}, { itemId: "bad id" }, { itemId: "item-1", extra: true }]) assert.equal((await f.call("inbox/claim", bad)).status, 400);
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "other" })).status, 400);
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "submitted" })).status, 409);
-  assert.deepEqual(await (await f.call("inbox/claim", { itemId: "item-1" })).json(), { ok: true });
+  // The claim's answer carries the claim's number, for the mod to echo on its result.
+  assert.deepEqual(await (await f.call("inbox/claim", { itemId: "item-1" })).json(), { ok: true, claim: 1 });
   assert.equal(await offered, "claimed");
   assert.equal((await f.call("inbox/claim", { itemId: "item-1" })).status, 409);
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "submitted" })).status, 200);
@@ -205,6 +207,58 @@ test("inbox routes authenticate, validate and enforce first-wins without logging
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "submitted" })).status, 409);
   assert.equal((await fetch(`${f.base}/local/inbox/claim`, { method: "POST", headers: { "x-ripple-local": f.secret }, body: "x".repeat(4097) })).status, 400);
   assert.equal(f.logs.join("\n").includes("private inbox text"), false);
+});
+
+test("a result sent again for an earlier claim of an item never settles its later claim", async t => {
+  const f = await fixture(t);
+  void f.inbox.offer({ sessionId: "cli-1", itemId: "item-r", text: "x", offeredAt: 1 }, 1000);
+  const first = await (await f.call("inbox/claim", { itemId: "item-r" })).json() as { claim: number };
+  assert.equal(typeof first.claim, "number");
+  // The host recorded the failure; the mod's copy of that answer was lost.
+  assert.equal((await f.call("inbox/result", { itemId: "item-r", outcome: "failed", reason: "threw", claim: first.claim })).status, 200);
+  // The person sent it now: offered and claimed again.
+  void f.inbox.offer({ sessionId: "cli-1", itemId: "item-r", text: "x", offeredAt: 2 }, 1000);
+  const second = await (await f.call("inbox/claim", { itemId: "item-r" })).json() as { claim: number };
+  assert.notEqual(second.claim, first.claim);
+  // The mod sends the first result again: refused, and the new claim stays open.
+  assert.equal((await f.call("inbox/result", { itemId: "item-r", outcome: "failed", reason: "threw", claim: first.claim })).status, 409);
+  assert.equal(f.inbox.claimed("item-r"), true);
+  assert.deepEqual(f.outcomes, ["failed:threw"]);
+  // The real result of the new claim is taken.
+  assert.equal((await f.call("inbox/result", { itemId: "item-r", outcome: "submitted", claim: second.claim })).status, 200);
+  assert.deepEqual(f.outcomes, ["failed:threw", "submitted"]);
+  // A result without a number (a mod that predates it) settles the current claim as before.
+  void f.inbox.offer({ sessionId: "cli-1", itemId: "item-r", text: "x", offeredAt: 3 }, 1000);
+  assert.equal((await f.call("inbox/claim", { itemId: "item-r" })).status, 200);
+  assert.equal((await f.call("inbox/result", { itemId: "item-r", outcome: "submitted" })).status, 200);
+  for (const claim of [0, -1, 1.5, "3", null]) assert.equal((await f.call("inbox/result", { itemId: "item-r", outcome: "submitted", claim })).status, 400);
+  assert.equal((await f.call("inbox/claim", { itemId: "item-r", claim: 1 })).status, 400);
+});
+
+test("a result for a claim whose window ran out still settles it by its own number, and not a later claim", async () => {
+  const now = 1_000;
+  const outcomes: string[] = [];
+  const inbox = new ModInbox(() => true, (_offer, outcome, reason) => outcomes.push(reason ? `${outcome}:${reason}` : outcome), 20, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  void inbox.offer({ sessionId: "s1", itemId: "lapse", text: "", offeredAt: now }, 1000);
+  assert.equal(inbox.claim("lapse"), true);
+  const old = inbox.claimToken("lapse")!;
+  await delay(60);
+  assert.deepEqual(outcomes, ["failed:timeout"]);
+  void inbox.offer({ sessionId: "s1", itemId: "lapse", text: "", offeredAt: now }, 1000);
+  assert.equal(inbox.claim("lapse"), true);
+  const current = inbox.claimToken("lapse")!;
+  assert.notEqual(current, old);
+  // The old claim's own late result is still taken (it settles that item as it always did); the new claim is not touched.
+  const late: string[] = [];
+  inbox.late = (_offer, outcome) => late.push(outcome);
+  assert.equal(inbox.result("lapse", "submitted", undefined, old + 100), false);
+  assert.equal(inbox.result("lapse", "submitted", undefined, old), true);
+  assert.deepEqual(late, ["submitted"]);
+  assert.equal(inbox.claimed("lapse"), true);
+  assert.deepEqual(outcomes, ["failed:timeout"]);
+  assert.equal(inbox.result("lapse", "submitted", undefined, current), true);
+  inbox.close();
 });
 
 test("an inbox read may carry the mode the mod read from its engine, and nothing but a mode's letters", async t => {

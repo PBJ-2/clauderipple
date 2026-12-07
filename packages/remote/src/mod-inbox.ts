@@ -50,13 +50,15 @@ export type ModReason = "drop:stopped" | "drop:other" | "threw" | "late" | "no-t
 export const MOD_REASONS: readonly string[] = ["drop:stopped", "drop:other", "threw", "late", "no-turn"];
 
 /** A mod's claim or result body, as the router and the host's local API both accept it. */
-export function validInboxAction(raw: unknown, result: boolean): raw is { itemId: string; rev?: number; outcome?: "submitted" | "failed"; reason?: ModReason } {
+export function validInboxAction(raw: unknown, result: boolean): raw is { itemId: string; rev?: number; claim?: number; outcome?: "submitted" | "failed"; reason?: ModReason } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
   if (typeof body.itemId !== "string" || !/^[\w-]{1,100}$/.test(body.itemId)) return false;
   // A claim may name the offer's revision (a mod that predates it names none).
   if (!result) return Object.keys(body).every(key => key === "itemId" || key === "rev") && (body.rev === undefined || Number.isSafeInteger(body.rev) && (body.rev as number) > 0);
-  if (!Object.keys(body).every(key => key === "itemId" || key === "outcome" || key === "reason")) return false;
+  // A result may name the claim it answers (the number the host gave in its claim answer): a result for a claim since replaced is refused.
+  if (!Object.keys(body).every(key => key === "itemId" || key === "outcome" || key === "reason" || key === "claim")) return false;
+  if (body.claim !== undefined && !(Number.isSafeInteger(body.claim) && (body.claim as number) > 0)) return false;
   if (body.outcome !== "submitted" && body.outcome !== "failed") return false;
   return body.reason === undefined || typeof body.reason === "string" && MOD_REASONS.includes(body.reason);
 }
@@ -67,7 +69,7 @@ export const MOD_CONNECTED_MS = 6_000;
 /** Failed messages in a row (a Stop's refusal aside) after which a session's mod is not trusted with the next one. */
 export const MOD_UNHEALTHY_AFTER = 3;
 
-type OfferState = { offer: ModOffer; claimed: boolean; resolve: (state: "claimed" | "withdrawn" | "expired") => void; timer: ReturnType<typeof setTimeout> };
+type OfferState = { offer: ModOffer; claimed: boolean; /** The number this claim was given (`claimToken`); set once claimed. */ claim?: number; resolve: (state: "claimed" | "withdrawn" | "expired") => void; timer: ReturnType<typeof setTimeout> };
 
 /** In-memory arbitration; the claim callback must persist before the winner is told. */
 export class ModInbox {
@@ -107,7 +109,9 @@ export class ModInbox {
    * Claimed prompts whose result window ran out (`timeout`), by item id: the mod may still report on them. A steer
    * the engine held past the window enters once the turn ends, and its result must settle the item (`late`).
    */
-  private lapsed = new Map<string, { offer: ModOffer }>();
+  private lapsed = new Map<string, { offer: ModOffer; claim?: number }>();
+  /** The last number given to a claim: each claim of an item has its own, so a result can say which claim it answers. */
+  private claimSeq = 0;
   /**
    * Session → the items its mod said on its last read it still holds (MOD_HOLDING). Absent: the mod (or the router
    * between) predates the report, and a held steer is waited for by the session's turn alone, as before.
@@ -148,7 +152,7 @@ export class ModInbox {
         // an item given up on is the person's to send again, which ran it twice once the held one went in (red team 2026-12-08).
         if (state?.claimed && state.offer === offer && offer.steer && this.keepWaiting(offer)) { state.timer = this.giveUp(itemId, offer); return; }
         if ((offer.kind === undefined || offer.kind === "prompt") && state?.claimed) {
-          this.lapsed.set(itemId, { offer: state.offer });
+          this.lapsed.set(itemId, { offer: state.offer, ...(state.claim !== undefined ? { claim: state.claim } : {}) });
           while (this.lapsed.size > 200) this.lapsed.delete(this.lapsed.keys().next().value!);
         }
         this.result(itemId, command ? "unknown" : "failed", "timeout");
@@ -323,12 +327,14 @@ export class ModInbox {
     if (!state || state.claimed) return false;
     if (rev !== undefined && state.offer.rev !== rev) { this.note(state.offer, `claim superseded rev=${rev}`); return false; }
     state.claimed = true;
+    state.claim = ++this.claimSeq;
     clearTimeout(state.timer);
     this.quiet.delete(itemId);
     this.touch(state.offer.sessionId);
     try {
       if (!this.persist(state.offer)) {
         state.claimed = false;
+        delete state.claim;
         this.offers.delete(itemId);
         this.note(state.offer, "claim refused");
         state.resolve("withdrawn");
@@ -347,6 +353,16 @@ export class ModInbox {
     return true;
   }
 
+  /**
+   * The number the item's current claim was given, told to the mod in the claim's answer. Its result may echo it: a
+   * result for an earlier claim of the same item (the mod sends an unsent result again, and the item was offered and
+   * claimed anew meanwhile) is then refused rather than settling the new claim. Undefined when the item is not claimed.
+   */
+  claimToken(itemId: string): number | undefined {
+    const state = this.offers.get(itemId);
+    return state?.claimed ? state.claim : undefined;
+  }
+
   withdraw(itemId: string): boolean {
     const state = this.offers.get(itemId);
     if (!state || state.claimed) return false;
@@ -357,9 +373,19 @@ export class ModInbox {
     return true;
   }
 
-  /** The claimed offer's outcome; `reason` says why a failure failed (a mod that predates reasons gives none). */
-  result(itemId: string, outcome: ModOutcome, reason?: ModReason): boolean {
+  /**
+   * The claimed offer's outcome; `reason` says why a failure failed (a mod that predates reasons gives none). With
+   * `claim` the result answers that claim alone: one for a claim since replaced changes nothing (a mod that predates
+   * claim numbers names none, and its result answers the item's current claim, as before).
+   */
+  result(itemId: string, outcome: ModOutcome, reason?: ModReason, claim?: number): boolean {
     const state = this.offers.get(itemId);
+    if (claim !== undefined && !(state?.claimed && state.claim === claim)) {
+      // Not the current claim: only the claim given up on (`lapsed`) may still be answered, by that claim's own number.
+      if (this.lapsed.get(itemId)?.claim === claim) return this.lateResult(itemId, outcome, reason);
+      if (state?.claimed) this.note(state.offer, `result for an earlier claim ignored claim=${claim}`);
+      return false;
+    }
     if (!state?.claimed) return reason === "timeout" ? false : this.lateResult(itemId, outcome, reason);
     if (reason !== "timeout") this.lapsed.delete(itemId);
     // `timeout` is the host's own (giveUp): no word from the mod.
