@@ -274,13 +274,20 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
       if (typeof attrs.value === "string") this.value = attrs.value;
       if (typeof attrs.text === "string") this.textContent = attrs.text;
       if (typeof attrs.checked === "boolean") this.checked = attrs.checked;
-      for (const c of children) if (c instanceof FakeEl) this.children.push(c);
+      for (const c of children) if (c instanceof FakeEl) this.adopt(c);
     }
-    append(...nodes: unknown[]) { for (const n of nodes) if (n instanceof FakeEl) this.children.push(n); }
-    appendChild(n: unknown) { if (n instanceof FakeEl) this.children.push(n); }
-    replaceChildren(...nodes: unknown[]) { this.children = nodes.filter((n): n is FakeEl => n instanceof FakeEl); }
-    replaceWith(n: FakeEl) { this.parentReplace?.(n); }
-    parentReplace?: (n: FakeEl) => void;
+    parent: FakeEl | undefined;
+    adopt(n: FakeEl) { n.parent = this; this.children.push(n); }
+    append(...nodes: unknown[]) { for (const n of nodes) if (n instanceof FakeEl) this.adopt(n); }
+    appendChild(n: unknown) { if (n instanceof FakeEl) this.adopt(n); }
+    replaceChildren(...nodes: unknown[]) { this.children = []; this.append(...nodes); }
+    replaceWith(n: FakeEl) {
+      const parent = this.parent;
+      if (!parent) return;
+      parent.children[parent.children.indexOf(this)] = n;
+      n.parent = parent;
+      this.parent = undefined;
+    }
     addEventListener(name: string, fn: (ev?: unknown) => void) { (this.listeners[name] ??= []).push(fn); }
     trigger(name: string, ev: unknown = { preventDefault() {} }) { return Promise.all((this.listeners[name] ?? []).map((fn) => fn(ev))); }
     selected() { return this.selectedImpl?.() ?? []; }
@@ -462,4 +469,26 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
   await form5.trigger("submit");
   const savedResponses = (savedPayload!.providers as Record<string, { models: { id: string; wire?: string }[] }>).cc!;
   assert.deepEqual(savedResponses.models.map((m) => [m.id, m.wire]), [["gpt-5.4-pro", "responses"]]);
+
+  // (c) Each mode keeps its own list: a Provider API refresh and the user's checks survive a trip to
+  // CLI and back, so saving keeps the newly checked model and the freshly discovered `wire`.
+  savedProvider = { type: "command-code", label: "Command Code", apiKey: "cmd_saved", models: [{ id: "m-fresh", name: "Fresh Model" }] };
+  apiImpl = async () => ({ ok: true, models: [{ id: "m-fresh", name: "Fresh Model", wire: "responses" }, { id: "m-other", name: "Other" }] });
+  savedPayload = undefined;
+  openCommandCodeProviderForm({ name: "cc", provider: savedProvider });
+  const form6 = modalForm!;
+  await new Promise((r) => setTimeout(r, 15));
+  const other = all(form6).find((n) => n.tag === "input" && n.dataset.model === "m-other")!;
+  other.checked = true;
+  await other.trigger("change");
+  const select6 = all(form6).find((n) => n.tag === "select")!;
+  select6.value = "cli";
+  await select6.trigger("change");
+  // CLI was never probed: it starts from the saved models, not from Provider API's list.
+  assert.deepEqual(all(form6).filter((n) => n.tag === "input" && n.dataset.model).map((n) => n.dataset.model), ["m-fresh"]);
+  select6.value = "provider";
+  await select6.trigger("change");
+  await form6.trigger("submit");
+  const savedBack = (savedPayload!.providers as Record<string, { models: { id: string; wire?: string }[] }>).cc!;
+  assert.deepEqual(savedBack.models.map((m) => [m.id, m.wire]), [["m-fresh", "responses"], ["m-other", undefined]]);
 });

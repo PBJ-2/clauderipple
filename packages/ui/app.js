@@ -5282,6 +5282,8 @@ function openCommandCodeProviderForm({ name, provider }) {
   const modelArea = el("div", { class: "form-field" });
   let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
   let modelsRefreshed = false;
+  // The checklist (probe result and checks) of each mode left behind, restored when it is switched back to.
+  const modeModels = new Map();
   modelArea.append(el("span", { text: t("providers.models") }), checklist);
   // Only the latest probe's answer is applied. A mode switch or a key edit makes any probe still in
   // flight answer for a connection that is no longer the one on screen.
@@ -5323,15 +5325,22 @@ function openCommandCodeProviderForm({ name, provider }) {
       }
       acceptedApiWarning = true;
     }
+    const leaving = lastTransport;
     lastTransport = transport.value;
     dropPendingProbe();
-    // Models probed in another mode carry that mode's routing (`wire`); saving them here would send a
-    // Responses-only model over Chat Completions. Go back to the saved models until this mode is probed.
-    const saved = modelsOf(provider);
-    const next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+    // Models probed in another mode carry that mode's routing (`wire`), so each mode keeps its own list:
+    // the last applied probe and the user's checks. Coming back restores them; a mode not seen yet
+    // starts from the saved models until it is probed.
+    modeModels.set(leaving, { checklist, refreshed: modelsRefreshed });
+    const restored = modeModels.get(transport.value);
+    let next = restored && restored.checklist;
+    if (!next) {
+      const saved = modelsOf(provider);
+      next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+    }
     checklist.replaceWith(next);
     checklist = next;
-    modelsRefreshed = false;
+    modelsRefreshed = restored ? restored.refreshed : false;
     syncTransportFields();
   });
   syncTransportFields();
