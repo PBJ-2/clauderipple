@@ -982,6 +982,8 @@ export class Sessions {
     for (const r of this.records.values()) {
       // A desktop-first create the restart cut short: never resumed as an SDK session, never started again.
       if (r.desktopLaunch && r.desktopLaunch.phase !== "bound" && this.recoverLaunch(r)) continue;
+      // Bound before the restart, its first message not seen yet: still waited for, and said unknown if it never comes.
+      if (r.desktopLaunch?.phase === "bound" && !r.desktopLaunch.echoed) this.pollLaunchAdoption(r);
       if (!r.desktopBridge && r.desktopHandoff !== "attempted") this.invalidateActivity(r.id);
       // A host exit during the launcher call did not confirm delivery to Desktop.
       if (r.desktopHandoff === "opening") {
@@ -1366,6 +1368,12 @@ export class Sessions {
         const text = launch.prompt ?? body.text;
         launch.echoed = true;
         delete launch.prompt;
+        // Bound, but said unknown when its first message was late: it came, so the create is the child's after all.
+        if (launch.phase === "unknown" && r.sdkSessionId) {
+          launch.phase = "bound";
+          delete launch.reason;
+          setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
+        }
         this.save();
         this.personMessage(r.id);
         this.append(r.id, { ...body, text, clientMsgId: r.createdBy });
@@ -1680,6 +1688,9 @@ export class Sessions {
     if (!this.desktop) throw new Error("no such session");
     // A desktop-first create's child is that create's row (mergeLaunchChild): never a second one under its CLI id.
     if ([...this.records.values()].some(r => r.desktopLaunch && r.sdkSessionId === id)) throw new Error("no such session");
+    // A pending launch's child, before it is bound: never resumed through the SDK (bridgeMode records only follow the
+    // app's own session, and are folded into the create's row once bound).
+    if (!bridgeMode && this.launchOwnsCli(id)) throw new CodedError("desktop_starting", DESKTOP_STARTING);
     const { summary: s, open } = this.desktop.continuation(id);
     if (open && !bridgeMode) throw new DesktopBlockedError();
     const log = this.desktop.importInto(id, path.join(this.opts.dir, "sessions", id), this.now);
@@ -3611,7 +3622,9 @@ export class Sessions {
     this.save();
     this.append(r.id, { kind: "result", ok: false, error, ms: 0, turns: 0 }, publish);
     this.setState(r, "error", error, publish);
-    for (const item of this.sendQueue.items(r.id)) if (!item.claimedBy && item.error === undefined) this.sendQueue.fail(r.id, item.id, error);
+    // An item an earlier ending failed (unknown, then the app's late refusal) takes the newer words: they are the truth now.
+    const earlier = new Set([LAUNCH_UNKNOWN, LAUNCH_REFUSED, LAUNCH_RESTARTED]);
+    for (const item of this.sendQueue.items(r.id)) if (!item.claimedBy && (item.error === undefined || earlier.has(item.error) && item.error !== error)) this.sendQueue.fail(r.id, item.id, error);
     if (publish) this.opts.onSessions();
   }
 
@@ -3745,30 +3758,51 @@ export class Sessions {
    * writes: anything else is a real conflict, and nothing is bound.
    */
   private mergeLaunchChild(r: SessionRecord, other: SessionRecord, cli: string): boolean {
-    if (other.id !== cli || other.sdkSessionId !== cli || other.desktopLaunch || this.live.has(cli) || this.handingOff.has(cli) || this.closing.has(cli)) return false;
-    if (this.sendQueue.items(cli).some(item => item.claimedBy)) return false;
-    this.closeBridge(cli);
+    // The row follows the child's app session now (its CLI id is the one the app's record of the child names), and
+    // its own id is one that session held: the same id, or an earlier one it moved on from (a /clear in place).
+    const own = other.id;
+    if (other.sdkSessionId !== cli || own !== cli && !this.cliHistory(cli).has(own)) return false;
+    if (other.desktopLaunch || this.live.has(own) || this.handingOff.has(own) || this.closing.has(own)) return false;
+    if (this.sendQueue.items(own).some(item => item.claimedBy)) return false;
+    this.closeBridge(own);
     for (const [key, log] of [...this.logs]) {
-      if (key !== cli && !key.startsWith(`${cli}/`)) continue;
+      if (key !== own && !key.startsWith(`${own}/`)) continue;
       log.close();
       this.logs.delete(key);
     }
-    this.seenIds.delete(cli);
-    this.records.delete(cli);
-    this.carryState(cli, r.id);
-    // A phone that has the child's row open follows it to the create's.
-    this.moved.set(cli, r.id);
+    this.seenIds.delete(own);
+    this.records.delete(own);
+    this.carryState(own, r.id);
+    // A phone that has the child's row open, under either id, follows it to the create's.
+    this.moved.set(own, r.id);
+    if (own !== cli) this.moved.set(cli, r.id);
     this.saveListState();
     this.save();
-    (this.opts.log ?? console.error)(`[desktop create] ${r.id}: folded the child's own row ${cli.slice(0, 8)} into the create's`);
+    (this.opts.log ?? console.error)(`[desktop create] ${r.id}: folded the child's own row ${own.slice(0, 8)} into the create's`);
     return true;
   }
 
-  /** Right after a start, binds and tails the child sooner than the 3 s desktop poll would. */
+  /** The CLI ids the app session now at `cli` held before: the app's own `priorCliSessionIds`, and the moves the host followed. */
+  private cliHistory(cli: string): Set<string> {
+    const ids = new Set<string>();
+    for (const row of this.sidebar?.read().sessions.values() ?? []) if (row.cliSessionId === cli) for (const prior of row.prior) ids.add(prior);
+    for (let changed = true, rounds = 0; changed && rounds < 32; rounds++) {
+      changed = false;
+      for (const [from, to] of this.moved) if ((to === cli || ids.has(to)) && !ids.has(from) && from !== cli) { ids.add(from); changed = true; }
+    }
+    return ids;
+  }
+
+  /**
+   * Right after a start, binds and tails the child sooner than the 3 s desktop poll would, until the child's
+   * transcript shows its first message (the start_session prompt): only then is the create ready. A child that binds
+   * but never shows it is said unknown once its time is up, as one that never binds; either still followed later.
+   */
   private pollLaunchAdoption(r: SessionRecord): void {
     if (this.launchTimers.has(r.id) || this.shuttingDown) return;
     const began = performance.now();
     let said = false;
+    let tailing: string | undefined;
     const tick = (): void => {
       this.launchTimers.delete(r.id);
       const launch = r.desktopLaunch;
@@ -3777,19 +3811,20 @@ export class Sessions {
         const before = r.sdkSessionId;
         this.adoptLaunches();
         if (r.sdkSessionId && !before) this.opts.onSessions();
-        if (r.sdkSessionId && this.desktop?.transcriptEnd(r.sdkSessionId) !== undefined) {
+        if (r.sdkSessionId && tailing !== r.sdkSessionId && this.desktop?.transcriptEnd(r.sdkSessionId) !== undefined) {
+          tailing = r.sdkSessionId;
           this.syncDesktopSettings();
           this.watchDesktop(r.id);
           this.tailBridge(r);
           this.opts.onSessions();
-          return;
         }
-        // The app named the child, but no CLI for it, or no conversation in it, came: its start or its first message
-        // may have failed in the app. Said once (never started again); a child that turns up later is still followed.
+        if (launch.echoed && r.sdkSessionId) return;
+        // The app named the child, but no CLI for it, no conversation in it, or not its first message came: its start
+        // or its first message may have failed in the app. Said once (never started again); a child whose first
+        // message turns up later is still followed (transcriptEvents).
         if (!said && performance.now() - began >= (this.opts.launchAdoptionMs ?? LAUNCH_ADOPTION_MS)) {
           said = true;
-          if (launch.phase === "started") { launch.reason = "adoption"; this.endLaunch(r, "unknown", LAUNCH_UNKNOWN); }
-          else if (launch.phase === "bound") this.endLaunch(r, null, LAUNCH_UNKNOWN);
+          if (launch.phase === "started" || launch.phase === "bound") { launch.reason = "adoption"; this.endLaunch(r, "unknown", LAUNCH_UNKNOWN); }
         }
       } catch (error) { (this.opts.log ?? console.error)(`[desktop create] ${r.id}: ${String(error)}`); }
       const timer = setTimeout(tick, said ? 3_000 : 300);
@@ -3813,6 +3848,27 @@ export class Sessions {
     const desktopId = r.sdkSessionId ?? id;
     if (!this.appModSession(id, desktopId) && !this.rcAppSession(id, desktopId)) return true;
     if (!launch.live) { launch.live = true; this.save(); }
+    return false;
+  }
+
+  /**
+   * Whether a CLI id is, or may be, the child of a launch not bound yet: the app's own record of the launch's child
+   * names it, or (no child named yet: claimed, or of unknown outcome) its app record says the launch's parent started
+   * it. Such an id is written only through the app (its mod, the queue), never resumed through the SDK: the app may
+   * be running it, and the create's row takes it over once bound. A session the parent started otherwise is held the
+   * same way while the launch is pending (ten minutes after its claim at most): the app's records cannot tell the two apart.
+   */
+  private launchOwnsCli(cli: string): boolean {
+    if (!this.desktopSettings) return false;
+    for (const r of this.records.values()) {
+      const launch = r.desktopLaunch;
+      if (!launch || r.sdkSessionId || launch.phase !== "claimed" && launch.phase !== "started" && launch.phase !== "unknown") continue;
+      if (launch.childAppId) { if (this.desktopSettings.cliSessionIdFor(launch.childAppId) === cli) return true; continue; }
+      // No child named: only while a late result may still name one (the mod sends it again for ten minutes at most).
+      if (this.now() - launch.at > LAUNCH_ADOPTION_GIVE_UP_MS) continue;
+      const parentApp = this.desktopSettings.appSessionIdFor(launch.parent);
+      if (parentApp && this.desktopSettings.appPlaceFor(cli)?.spawnedFrom === parentApp) return true;
+    }
     return false;
   }
 
@@ -3862,6 +3918,8 @@ export class Sessions {
       this.endLaunch(r, "unknown", LAUNCH_UNKNOWN, false);
       return true;
     }
+    // Said unknown with a child the app named (bound or not): still followed, as before the restart.
+    if (launch.phase === "unknown" && (r.sdkSessionId || launch.childAppId) && !launch.echoed) this.pollLaunchAdoption(r);
     return true;
   }
 
@@ -4050,6 +4108,9 @@ export class Sessions {
       return sent;
     });
     const desktopId = existing?.sdkSessionId ?? id;
+    // A pending launch's child, under its own CLI id (a row the phone opened from the list before the launch bound
+    // it): only the app's own paths (its mod, the queue) write it, never an SDK resume beside the app's process.
+    if (!this.live.has(id) && !existing?.desktopLaunch && this.launchOwnsCli(desktopId)) throw new CodedError("desktop_starting", DESKTOP_STARTING);
     if (this.desktop && !this.live.has(id) && !this.handingOff.has(id) && (existing?.sdkSessionId || this.desktop.has(id))) {
       const process = this.desktop.liveProcess(desktopId);
       // A Remote Control app session (rcAppSession): the bridge accepts a host post but the CLI drops it,

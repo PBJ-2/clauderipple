@@ -91,10 +91,10 @@ function fixture(t: TestContext, options: FixtureOptions = {}) {
   /** The parent's mod reads its inbox, announcing what it can do and the mode its engine holds. */
   const mod = (caps = ["command", "steer", "applaunch"], mode = "auto") => sessions.modInbox.listen(PARENT, clock.value, caps, mode);
   /** The app started the child: its own record of it, its CLI in the registry, its transcript's first lines. */
-  const child = (opts: { record?: boolean; transcript?: boolean } = {}) => {
+  const child = (opts: { record?: boolean; transcript?: boolean; extra?: Record<string, unknown> } = {}) => {
     // The app's records are read again on a miss at most every 250 ms (DesktopSettings.cliSessionIdFor).
     clock.value += 300;
-    if (opts.record !== false) appRecord(CHILD_APP, CHILD, { model: MODEL, effort: "high" });
+    if (opts.record !== false) appRecord(CHILD_APP, CHILD, { model: MODEL, effort: "high", ...opts.extra });
     registry.set(CHILD, { sessionId: CHILD, pid: 42, status: "idle", cwd });
     if (opts.transcript !== false) fs.writeFileSync(transcript(CHILD), line({ type: "user", uuid: "c-1", cwd, message: { content: `Background:\n${LAUNCH_BACKGROUND}\n\nTask:\nfix the failing tests` } }) +
       line({ type: "assistant", uuid: "c-2", message: { model: MODEL, content: [{ type: "text", text: "Fixed." }] } }));
@@ -120,7 +120,8 @@ test("the launch wire validates claims and results on their own, never with the 
   assert.equal(validLaunchResult({ launchId: "l-1", outcome: "started", childId: "local_abc", detached: false, model: MODEL, effort: "high", permissionMode: "auto" }), true);
   assert.equal(validLaunchResult({ launchId: "l-1", outcome: "started", childId: "local_abc", text: "private" }), false);
   assert.ok(LAUNCH_BACKGROUND.length >= 80, "start_session refuses a fresh background under 80 characters");
-  assert.deepEqual(launchSummary({ launchId: "l", parent: "p", phase: "bound", at: 0, detached: false }), { phase: "ready", nested: true });
+  assert.deepEqual(launchSummary({ launchId: "l", parent: "p", phase: "bound", at: 0, detached: false, echoed: true }), { phase: "ready", nested: true });
+  assert.deepEqual(launchSummary({ launchId: "l", parent: "p", phase: "bound", at: 0 }), { phase: "started" }, "bound alone, its first message not seen: not ready");
 });
 
 test("an offer claimed twice is claimed once; an unclaimed one expires; a claim that cannot be saved calls nothing", async () => {
@@ -555,5 +556,101 @@ test("a bound child with Remote Control on is not left waiting: its follow-up go
   assert.equal(await f.sessions.send(id, "follow-5", "and the docs"), id);
   f.sessions.pollQueued();
   await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "follow-5"), "offered to the child's mod");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+// Round-2 review (2026-12-08).
+test("a mod that announces only the older `launch` capability is offered no launch: today's create path", async t => {
+  const f = fixture(t);
+  f.mod(["command", "steer", "launch"]);
+  const id = await f.create("create-20");
+  assert.equal(f.sessions.launchOffers.pending(PARENT).length, 0, "never offered");
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate, undefined, "not a desktop-first create");
+  await waitFor(() => f.boundary.starts.length === 1, "today's SDK start");
+});
+
+test("a pending launch's child under its own CLI id is never resumed through the SDK before it is bound", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-21");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  // The app started it (its record says this parent did), but the mod's result has not come; its process has not registered.
+  f.child({ extra: { spawnedFrom: { sessionId: `local_${PARENT}` } } });
+  f.registry.delete(CHILD);
+  f.clock.value += 3_001;
+  await assert.rejects(Promise.resolve().then(() => f.sessions.send(CHILD, "raw-1", "hello from the list")), /시작되는 중/);
+  await assert.rejects(f.sessions.setMode(CHILD, "default"), /시작되는 중/);
+  assert.equal(f.boundary.starts.length, 0, "no SDK resume on the child's CLI id");
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a bound child whose first message never shows is not ready: said unknown once its time is up, ready when it comes", async t => {
+  const f = fixture(t, { launchAdoptionMs: 150 });
+  f.mod();
+  const created = f.create("create-22");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1, "offer");
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  // The child's CLI wrote a transcript, but not the start_session prompt.
+  f.child({ transcript: false });
+  fs.writeFileSync(f.transcript(CHILD), line({ type: "system", uuid: "c-0", cwd: f.cwd, subtype: "init" }));
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  assert.ok(JSON.stringify(JSON.parse(fs.readFileSync(path.join(f.root, "host", "sessions.json"), "utf8"))).includes(`"sdkSessionId":"${CHILD}"`), "bound at once");
+  assert.equal(f.sessions.summaryOf(id)?.desktopCreate?.phase, "started", "bound alone is not ready");
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "unknown", "said unknown");
+  fs.appendFileSync(f.transcript(CHILD), line({ type: "user", uuid: "c-1", cwd: f.cwd, message: { content: `Background:\n${LAUNCH_BACKGROUND}\n\nTask:\nfix the failing tests` } }));
+  await f.sessions.pollDesktop();
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "ready once the first message shows");
+  assert.equal(f.userLines(id).length, 1);
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a child row imported, then moved on by a /clear in the app, is still folded into the create's: matched by the ids it held", async t => {
+  const f = fixture(t);
+  const CHILD2 = "eeeeeeee-4444-4444-8444-eeeeeeeeeeee";
+  f.mod();
+  const created = f.create("create-23");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  f.child();
+  f.clock.value += 3_001;
+  await f.sessions.setModel(CHILD, MODEL, "high");
+  // The app clears in place: its record of the child names a new CLI id and the one it left.
+  f.appRecord(CHILD_APP, CHILD2, { model: MODEL, effort: "high", priorCliSessionIds: [CHILD] });
+  f.registry.delete(CHILD);
+  f.registry.set(CHILD2, { sessionId: CHILD2, pid: 43, status: "idle", cwd: f.cwd });
+  fs.writeFileSync(f.transcript(CHILD2), line({ type: "user", uuid: "d-1", cwd: f.cwd, message: { content: "after the clear" } }));
+  f.clock.value += 3_001;
+  f.sessions.list();
+  const saved = () => JSON.parse(fs.readFileSync(path.join(f.root, "host", "sessions.json"), "utf8")) as unknown;
+  assert.ok(JSON.stringify(saved()).includes(`"sdkSessionId":"${CHILD2}"`), "the imported row followed the clear");
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  await waitFor(() => JSON.stringify(saved()).includes(`"id":"${CHILD}"`) === false, "folded");
+  assert.equal(f.sessions.list().filter(s => s.id === CHILD || s.id === CHILD2).length, 0, "one row, the create's");
+  assert.notEqual(f.sessions.summaryOf(id)?.desktopCreate?.phase, "unknown");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a refusal after the create was said unknown replaces the follow-ups' unknown error with the refusal", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-24");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const id = f.sessions.list().find(s => s.origin === "host")!.id;
+  assert.equal(await f.sessions.send(id, "follow-24", "and the docs"), id);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  await assert.rejects(created, OutcomeUnknownError);
+  assert.match(f.sessions.summaryOf(id)?.queue?.find(item => item.id === "follow-24")?.error ?? "", /알 수 없습니다/);
+  assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "deny" }), true);
+  assert.match(f.sessions.summaryOf(id)?.queue?.find(item => item.id === "follow-24")?.error ?? "", /시작하지 못했습니다/, "the refusal, not the stale unknown");
   assert.equal(f.boundary.starts.length, 0);
 });

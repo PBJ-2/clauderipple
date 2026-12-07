@@ -10,9 +10,10 @@ export interface AppSettings { appSessionId: string; model: string | undefined; 
 /**
  * Where the app's record says a session works: its folder (`cwd`), the folder it started from (`originCwd`), whether
  * it has a worktree or branch of its own (or one set up to be made), whether it shares another session's checkout, and
- * whether it runs elsewhere (SSH, WSL). Read only for a desktop-first create's parent (desktop-create.ts).
+ * whether it runs elsewhere (SSH, WSL). `spawnedFrom`: the app id of the session that started it, when one did. Read
+ * only for a desktop-first create's parent and its child (desktop-create.ts).
  */
-export interface AppPlace { cwd: string | undefined; originCwd: string | undefined; worktree: boolean; shared: boolean; remote: boolean }
+export interface AppPlace { cwd: string | undefined; originCwd: string | undefined; worktree: boolean; shared: boolean; remote: boolean; spawnedFrom: string | undefined }
 
 interface ParsedRecord { cliSessionId: string; settings: AppSettings; place: AppPlace }
 interface CachedFile { size: number; mtimeMs: number; ctimeMs: number; record: ParsedRecord | null }
@@ -77,7 +78,7 @@ export class DesktopSettings {
     if (row.sessionId !== undefined && row.sessionId !== appSessionId) return null;
     const text = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
     const place: AppPlace = { cwd: text(row.cwd), originCwd: text(row.originCwd), worktree: !!(row.worktreePath || row.branch || row.worktreeLazy),
-      shared: object(row.spawnedFrom)?.sharedCheckout === true, remote: !!(row.sshConfig || row.wslConfig || row.remoteTarget) };
+      shared: object(row.spawnedFrom)?.sharedCheckout === true, remote: !!(row.sshConfig || row.wslConfig || row.remoteTarget), spawnedFrom: text(object(row.spawnedFrom)?.sessionId) };
     return { cliSessionId: row.cliSessionId, settings: { appSessionId, model: typeof row.model === "string" ? row.model : undefined, effort: typeof row.effort === "string" ? row.effort : undefined }, place };
   }
 

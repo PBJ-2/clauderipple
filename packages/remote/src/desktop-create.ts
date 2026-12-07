@@ -134,11 +134,13 @@ export function launchEnded(launch: LaunchState): boolean {
 
 /**
  * The phone-facing state of a desktop-first create (SessionSummary.desktopCreate). `starting`: offered or claimed, no
- * child yet. `started`: the app started the child, its row not bound yet. `ready`: the row is the child's. `failed`: the
+ * child yet. `started`: the app started the child, its first message not yet seen in its transcript. `ready`: the row
+ * is the child's and shows that first message. `failed`: the
  * app refused. `unknown`: nobody can tell whether the app started one. `nested`: the child stays under its parent.
  */
 export function launchSummary(launch: LaunchState): { phase: "starting" | "started" | "ready" | "failed" | "unknown"; nested?: true } {
-  const phase = launch.phase === "bound" ? "ready" : launch.phase === "started" ? "started" : launch.phase === "unknown" ? "unknown"
+  // Bound but its first message not seen in the child's transcript yet: still `started`, never `ready` on the binding alone.
+  const phase = launch.phase === "bound" ? launch.echoed ? "ready" : "started" : launch.phase === "started" ? "started" : launch.phase === "unknown" ? "unknown"
     : launch.phase === "refused" || launch.reason === "restarted" ? "failed" : "starting";
   return { phase, ...(launch.detached === false ? { nested: true as const } : {}) };
 }
