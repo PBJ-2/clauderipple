@@ -2850,7 +2850,9 @@ function claudeSelect(selected) {
 function targetSelect(route) {
   const select = el("select", {});
   select.appendChild(selectOption("", t("slots.passthrough")));
-  for (const group of groupedModels(currentConfig)) {
+  // A link answers every turn of its Claude model, the main session's included, which a worker-only
+  // delegate refuses; so the delegate's models are not offered as a target.
+  for (const group of sessionModelGroups(currentConfig)) {
     const optgroup = el("optgroup", { label: providerDisplayName(group.name, group.provider) });
     for (const model of group.models) optgroup.appendChild(selectOption(JSON.stringify([group.name, model.id]), labelOf(model)));
     select.appendChild(optgroup);

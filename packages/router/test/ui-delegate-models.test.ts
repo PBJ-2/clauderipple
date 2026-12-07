@@ -57,6 +57,14 @@ test("the slots, the Claude picker, the classifier and the web search backend dr
   assert.match(body("renderWebSearchSlot"), /sessionModelGroups\(currentConfig\)/);
 });
 
+test("a Model Links row cannot send a Claude model to the delegate", () => {
+  // A link answers every turn of that Claude model, the main session's included, which the delegate refuses.
+  assert.match(body("targetSelect"), /for \(const group of sessionModelGroups\(currentConfig\)\)/);
+  assert.doesNotMatch(body("targetSelect"), /groupedModels\(/);
+  // A target saved before stays shown, marked "(?)", so it can still be removed.
+  assert.match(body("targetSelect"), /\(\?\)/);
+});
+
 test("the compaction choices leave the delegate's models out", () => {
   const make = new Function(
     "modState", "MOD_CLAUDE_IDS", "modCap", "t", "providerDisplayName", "isDelegateProvider",
