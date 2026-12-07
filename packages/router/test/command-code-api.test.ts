@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Logger } from "../src/log.ts";
 import { cliVersion, commandCodeEffort, handleCommandCodeApi, toGenerateParams } from "../src/providers/command-code/api.ts";
+import { STOP_USAGE_GRACE } from "../src/providers/openai/index.ts";
 import { redactorFor } from "../src/providers/command-code/shared.ts";
 import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { catalogFile } from "../src/providers/command-code/catalog.ts";
@@ -18,7 +19,7 @@ const KEY = "user_test_key_0123456789";
 type Seen = { headers: http.IncomingHttpHeaders; body: { params: { model: string; messages: unknown[]; tools: { name: string }[]; system: unknown[]; tool_choice?: unknown }; config: unknown } };
 
 /** A fake Command Code API that answers each request with the next scripted reply. */
-async function fixture(t: TestContext, replies: ((seen: Seen) => { status?: number; lines?: unknown[]; raw?: string })[], opts: { key?: boolean; zdr?: boolean; zdrEnv?: string; catalog?: unknown[] } = {}) {
+async function fixture(t: TestContext, replies: ((seen: Seen) => { status?: number; lines?: unknown[]; raw?: string; hang?: boolean })[], opts: { key?: boolean; zdr?: boolean; zdrEnv?: string; catalog?: unknown[] } = {}) {
   const saved = process.env.COMMAND_CODE_API_KEY;
   delete process.env.COMMAND_CODE_API_KEY;
   t.after(() => { if (saved !== undefined) process.env.COMMAND_CODE_API_KEY = saved; });
@@ -49,7 +50,10 @@ async function fixture(t: TestContext, replies: ((seen: Seen) => { status?: numb
       const reply = replies[seen.length - 1]!(entry);
       const status = reply.status ?? 200;
       res.writeHead(status, { "content-type": status === 200 ? "application/x-ndjson" : "application/json" });
-      res.end(reply.raw ?? (reply.lines ?? []).map((line) => JSON.stringify(line) + "\n").join(""));
+      const payload = reply.raw ?? (reply.lines ?? []).map((line) => JSON.stringify(line) + "\n").join("");
+      // A reply that hangs sends what it has and then goes silent, the stream left open.
+      if (reply.hang) res.write(payload);
+      else res.end(payload);
     });
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -379,6 +383,29 @@ test("Command Code API: enforces stop_sequences locally, split across chunks, wi
   assert.equal(body.stop_sequence, "</block>");
   assert.equal(body.usage.output_tokens, 5);
   assert.deepEqual(outcomes[1]!.usage, { input: 10, output: 5, cached: 90 });
+});
+
+test("Command Code API: a stop match does not wait past the usage grace for a silent upstream", async (t) => {
+  const saved = STOP_USAGE_GRACE.ms;
+  STOP_USAGE_GRACE.ms = 150;
+  t.after(() => { STOP_USAGE_GRACE.ms = saved; });
+  const { send, outcomes } = await fixture(t, [
+    () => ({ hang: true, lines: [{ type: "text-delta", text: "keep</block>tail" }] }),
+    () => ({ hang: true, lines: [{ type: "text-delta", text: "yes</block>nope" }] }),
+  ]);
+  const started = Date.now();
+  const sse = await (await send({ stream: true, stop_sequences: ["</block>"] })).text();
+  assert(Date.now() - started < 3000, "the client was kept waiting on the silent upstream");
+  assert.match(sse, /"stop_reason":"stop_sequence"/);
+  assert.match(sse, /event: message_stop/);
+  assert.doesNotMatch(sse, /event: error/);
+  assert.equal(outcomes[0]!.status, 200);
+  assert.equal(outcomes[0]!.stopReason, "stop_sequence");
+
+  const body = await (await send({ stop_sequences: ["</block>"] })).json() as { content: { text: string }[]; stop_reason: string };
+  assert.equal(body.content[0]!.text, "yes");
+  assert.equal(body.stop_reason, "stop_sequence");
+  assert.equal(outcomes[1]!.status, 200);
 });
 
 test("Command Code API: cacheWriteTokens flows into cache_creation_input_tokens and usage", async (t) => {

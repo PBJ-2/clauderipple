@@ -17,7 +17,7 @@ import { retryAfterMs } from "../../pool.ts";
 import { envelopeFor } from "../../reasoning.ts";
 import { effortOf, type RequestKind } from "../../routing.ts";
 import { conversationKey, declaredTools, documentText, estimateTokens, isServerTool, normalizeSchema, serverToolNames, toolNameForResponses, type AnthropicBlock, type AnthropicRequest } from "../chatgpt/translate.ts";
-import { mapHttpError, type OpenAiOutcome } from "../openai/index.ts";
+import { mapHttpError, STOP_USAGE_GRACE, type OpenAiOutcome } from "../openai/index.ts";
 import { formatSse, OpenAiStreamMapper, toChatMessages } from "../openai/translate.ts";
 import { fetchWithRetry } from "../retry.ts";
 import { COMMAND_CODE_API, wireModelId } from "./catalog.ts";
@@ -336,6 +336,7 @@ export async function handleCommandCodeApi(
   const feed = (data: Record<string, unknown>): void => emit(mapper.feed(data, "chat"));
   const stopFilter = new StopSequenceFilter(normalizeStopSequences(req.stop_sequences));
   let stopMatched: string | undefined;
+  let graceTimer: NodeJS.Timeout | undefined;
   let cacheWriteTokens = 0;
   const currentUsage = () => ({
     input: mapper.usage.input_tokens,
@@ -403,7 +404,12 @@ export async function handleCommandCodeApi(
           if (event.text) {
             const { emit: chunkText, matched } = stopFilter.push(event.text);
             if (chunkText) feed({ choices: [{ delta: { content: chunkText } }] });
-            if (matched !== undefined) stopMatched = matched;
+            if (matched !== undefined) {
+              stopMatched = matched;
+              // The `finish` record's usage is waited for only this long; then the read is cut and the
+              // turn ends below as a stop with the usage so far.
+              graceTimer = setTimeout(() => controller.abort(), STOP_USAGE_GRACE.ms);
+            }
           }
           break;
         case "reasoning-delta":
@@ -528,6 +534,7 @@ export async function handleCommandCodeApi(
     return { status: 502, bytes, note, usage };
   } finally {
     if (ping) clearInterval(ping);
+    if (graceTimer) clearTimeout(graceTimer);
     res.off("close", onClose);
   }
 }

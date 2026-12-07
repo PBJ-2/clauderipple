@@ -16,6 +16,7 @@ import { Logger } from "../src/log.ts";
 import { Proxy } from "../src/proxy.ts";
 import { commandCodeCliRuntime, commandCodeExecutable, handleCommandCode, killCommandCodeTree, listCommandCodeModels, windowsBatchCommand } from "../src/providers/command-code/index.ts";
 import { handleCommandCodeProvider, probeCommandCodeProvider } from "../src/providers/command-code/provider.ts";
+import { STOP_USAGE_GRACE } from "../src/providers/openai/index.ts";
 import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { RequestLog } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
@@ -634,6 +635,8 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
       res.writeHead(200, { "content-type": "text/event-stream" });
       send({ type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message" } });
       for (const delta of deltas) send(typeof delta === "string" ? { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta } : delta);
+      // A silent upstream: past the stop it neither completes nor closes.
+      if (input.includes("silent")) return;
       send({ type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message" } });
       send({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 4 } } });
       res.end();
@@ -689,6 +692,18 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
   assert.deepEqual(annotated.content.map((block) => block.text), ["keep"]);
   assert.equal(annotated.stop_reason, "stop_sequence");
   assert.equal(annotated.stop_sequence, "</block>");
+
+  // An upstream that goes silent after the match is waited on for the usage only for the grace period.
+  const savedGrace = STOP_USAGE_GRACE.ms;
+  STOP_USAGE_GRACE.ms = 150;
+  t.after(() => { STOP_USAGE_GRACE.ms = savedGrace; });
+  const started = Date.now();
+  const silentSse = await (await ask("silent", true)).text();
+  assert(Date.now() - started < 3000, "the client was kept waiting on the silent upstream");
+  assert.match(silentSse, /"stop_reason":"stop_sequence"/);
+  assert.match(silentSse, /event: message_stop/);
+  assert.doesNotMatch(silentSse, /event: error/);
+  assert.equal(outcomes.at(-1)!.status, 200);
 });
 
 test("Command Code failover: Proxy records outcomes so a 429 primary falls back on the next turn", async (t) => {

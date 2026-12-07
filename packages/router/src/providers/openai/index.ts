@@ -24,6 +24,13 @@ import { drained, mayPing } from "../stream-writer.ts";
 
 const PING_MS = 15_000;
 /**
+ * How long, after a local stop-sequence match, the stream is read on for the vendor's terminal usage
+ * event. Past it the turn finishes as a stop with the usage that has arrived and the upstream request
+ * is cancelled, so a healthy upstream that keeps generating (or a silent one) does not keep the client
+ * waiting. An object so a test can shorten it.
+ */
+export const STOP_USAGE_GRACE = { ms: 5_000 };
+/**
  * Responses events before which a `responsesStopFilter` hands over the text it is holding: the ones
  * that end the text part or the response, and the ones the mapper turns into other output (which
  * the held text must come before). Anything else is metadata and leaves a partial delimiter held.
@@ -346,6 +353,9 @@ export class OpenAiCompatibleAdapter {
     // The stop sequence the filter matched. Nothing after it is put out, but the stream is read on to
     // the vendor's terminal event, whose usage is the turn's; the turn finishes there.
     let stopped: string | undefined;
+    // Ends the read once the grace for that usage event has run out: cancelling the reader makes the
+    // pending read return done, and the turn finishes below as a stop with the usage so far.
+    let graceTimer: NodeJS.Timeout | undefined;
     const feed = (event: Record<string, unknown>): AnthropicEvent[] => {
       if (!stops) return mapper.feed(event, wire);
       if (stopped !== undefined) {
@@ -359,7 +369,10 @@ export class OpenAiCompatibleAdapter {
       if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
         heldFor = { item_id: event.item_id, output_index: event.output_index };
         const { emit, matched } = stops.push(event.delta);
-        if (matched !== undefined) stopped = matched;
+        if (matched !== undefined) {
+          stopped = matched;
+          graceTimer = setTimeout(() => { void reader.cancel().catch(() => undefined); }, STOP_USAGE_GRACE.ms);
+        }
         return mapper.feed({ ...event, delta: emit }, wire);
       }
       // Metadata about the text (an annotation, a keep-alive) leaves a delimiter split around it whole;
@@ -415,6 +428,7 @@ export class OpenAiCompatibleAdapter {
       }
     } finally {
       if (ping) clearInterval(ping);
+      if (graceTimer) clearTimeout(graceTimer);
       res.off("close", onClose);
       try { await reader.cancel(); } catch { /* already closed */ }
     }
