@@ -3138,10 +3138,14 @@ export const register: Register = on => {
       // What the hooks after ours drew here (another mod's tree, the desktop's survey) stays, with
       // ours under it: a band drawn in its place blanked their rows (catalogue review, 2026-10-26).
       // The engine alone draws nothing here but a survey, so its bare answer (or none) is left out.
+      // A Box around the engine's own node (the survey) takes no sizing props: since Claude Code
+      // 2.1.335 the engine refuses the whole render then, and the band vanished under every survey
+      // (2026-12-07). Around another mod's tree or the phone queue alone they stay.
       const drawn = await next(e)
       const theirs = drawn != null && (e.props.hasSurvey || drawn.type !== 'engine') ? drawn : null
+      const fill = theirs?.type === 'engine' ? {} : { width: '100%', minWidth: 0 }
       const after = (node: RenderNode): RenderElement => (theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{theirs}{node}</Box>
         : node) as RenderElement
       if (which === 'settings') return after(renderSettings(el, frame, await settingsView($), settingsActions($)))
       if (which === 'compact' || which === 'clear') {
@@ -3155,7 +3159,7 @@ export const register: Register = on => {
       const queued = await read($, phoneQueue)
       // Theirs sits under what the phone queued and over the band.
       const over = (node: RenderNode | null): RenderElement => (queued || theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
         : node ?? drawn) as RenderElement
       const below = queued ? { ...frame, maxRows: Math.max(1, frame.maxRows - PHONE_QUEUE_ROWS) } : frame
       if (await read($, bandHidden)) return over(null)
