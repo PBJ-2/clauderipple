@@ -1843,16 +1843,28 @@ function dropReason(drop: unknown): InboxReason {
  * Reports a claimed offer's outcome, with why it failed. A router or host that predates reasons answers
  * 400 to the extra field: the result is sent again without it, so the host still hears the outcome.
  */
+/** What makes two offers of one item the same message: a Send Now offers it again dated anew (`sentAt`), maybe as a steer. */
+function sameOffer(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return (['text', 'sentAt', 'kind', 'command', 'steer'] as const).every(key => a[key] === b[key])
+}
 /**
  * Claims an inbox offer, naming the revision it was read with: the host refuses (409) a claim for an offer it has
  * since replaced (a Send Now offers the same message again, dated anew), and the next read finds the new one. A host
- * or router that predates revisions refuses the field (400): the claim goes again without it.
+ * or router that predates revisions refuses the field (400). The claim then names no offer, so it goes again without
+ * the field only for the offer as the inbox holds it now, unchanged since it was read (`reread`); one replaced
+ * meanwhile is not claimed (`superseded`), and the next read takes the new one, never the payload read before it.
  */
-async function claimOffer($: EngineInterface, admin: string, itemId: string, rev: unknown): Promise<{ status: number }> {
+async function claimOffer($: EngineInterface, admin: string, offer: Record<string, unknown>, reread: () => Promise<unknown[]>): Promise<{ status: number; superseded?: true }> {
+  const itemId = offer.itemId as string
+  const rev = offer.rev
   const post = (body: Record<string, unknown>) => $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const withRev = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0
   const claim = await post(withRev ? { itemId, rev } : { itemId })
-  return claim.status === 400 && withRev ? post({ itemId }) : claim
+  if (claim.status !== 400 || !withRev) return claim
+  const now = (await reread()).map(object).find(fresh => fresh.itemId === itemId)
+  if (!now) return { status: 409 }
+  if (!sameOffer(now, offer)) return { status: 409, superseded: true }
+  return post({ itemId })
 }
 /**
  * Offers this mod claimed and has not yet answered, by item id → the session it claimed them for: in its engine (a
@@ -2027,8 +2039,9 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (phoneCommandRunning && kind !== 'abort') continue
         if (kind === 'abort') { if (await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })) took = true; continue }
         const claimAt = await $.clock.now()
-        const claim = await claimOffer($, admin, offer.itemId, offer.rev)
-        if (claim.status === 409) continue
+        const claim = await claimOffer($, admin, offer, readInbox)
+        // Replaced since it was read (a router that predates revisions): read again, and take the new offer as it is.
+        if (claim.status === 409) { if (claim.superseded) took = true; continue }
         if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
         inboxHeld.set(offer.itemId, session)
         let outcome: 'submitted' | 'failed' = 'failed'

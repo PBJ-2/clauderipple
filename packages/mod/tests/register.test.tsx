@@ -4540,23 +4540,46 @@ test('a host that predates failure reasons gets the result again without one', a
 test('a claim names the offer revision it read, and goes again without it to a host that predates revisions', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
-  let offered = true
+  let claimed = false
   on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
     const url = new URL(e.url)
     if (url.pathname === '/api/phone-inbox') {
-      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-r', text: 'x', offeredAt: NOW, rev: 7 }] : []
-      offered = false
+      const offers = claimed ? [] : [{ sessionId: 'session-test', itemId: 'item-r', text: 'x', offeredAt: NOW, rev: 7 }]
       return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
     }
     events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
     // An older host or router refuses a claim with any key beyond itemId.
     const old = url.pathname.endsWith('/claim') && String(e.init?.body).includes('"rev"')
+    if (url.pathname.endsWith('/claim') && !old) claimed = true
     return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
   })
   http(on)
   await start($)
   await b.clock.advance(1500)
   expect(events).toEqual(['claim:{"itemId":"item-r","rev":7}', 'claim:{"itemId":"item-r"}', 'result:{"itemId":"item-r","outcome":"submitted"}'])
+})
+// Without the revision the claim names no offer: the mod makes it only for the offer as the inbox holds it now.
+test('to a router that predates revisions, an offer replaced since it was read is not claimed with the old payload: the new one is', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let reads = 0
+  let claimed = false
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      // The first read finds the queue's offer; Send Now replaced it (dated anew) before the claim.
+      const offer = ++reads === 1 ? { sessionId: 'session-test', itemId: 'item-s', text: 'queued', sentAt: NOW, offeredAt: NOW, rev: 7 } : { sessionId: 'session-test', itemId: 'item-s', text: 'edited', sentAt: NOW + 1, offeredAt: NOW + 1, rev: 8 }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: claimed ? [] : [offer] }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    const old = url.pathname.endsWith('/claim') && String(e.init?.body).includes('"rev"')
+    if (url.pathname.endsWith('/claim') && !old) claimed = true
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-s","rev":7}', 'claim:{"itemId":"item-s","rev":8}', 'claim:{"itemId":"item-s"}', 'submit:edited', 'result:{"itemId":"item-s","outcome":"submitted"}'])
 })
 // A steer the engine took whose result did not get through would end, once the host's window ran out, as unknown though
 // it went in. The mod sends it again, and its reads say it still holds the item until the host has the result.
