@@ -653,12 +653,10 @@ function usageOf(result: AgyResult | undefined): RequestUsage | undefined {
   const u = result?.usage;
   if (!u || typeof u !== "object") return undefined;
   const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
-  // agy's `input_tokens` already includes the cached reads (measured 2026-12-07: total_tokens =
-  // input_tokens + output_tokens, 15665 + 62 = 15727), while Anthropic's `input_tokens` is the
-  // uncached part beside `cache_read_input_tokens`; counted as agy gives them, a cached read would be
-  // counted twice. Reasoning is billed as output, as Anthropic counts it.
-  const cached = n(u.cache_read_tokens);
-  return { input: Math.max(0, n(u.input_tokens) - cached), cached, output: n(u.output_tokens) + n(u.thinking_tokens) };
+  // agy's `input_tokens` is the uncached part, beside `cache_read_tokens`, as Anthropic counts them:
+  // a real edit task (2026-12-07) reported input 21,471 with cache_read 39,062, and total_tokens is
+  // input + output only. Reasoning is billed as output, as Anthropic counts it.
+  return { input: n(u.input_tokens), cached: n(u.cache_read_tokens), output: n(u.output_tokens) + n(u.thinking_tokens) };
 }
 
 function sse(event: string, data: unknown): string {

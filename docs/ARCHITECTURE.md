@@ -2745,11 +2745,11 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `git diff --stat` taken after the run (each git call through `execBounded`, 30 s, its process
   group killed and its pipes let go at the deadline; a call that fails or times out shows as
   "failed"), then a footer naming the agy conversation id, the model
-  variant and the elapsed time. Usage is agy's own numbers in Anthropic's split: agy's `input_tokens`
-  already includes the cached reads (measured: `total_tokens = input_tokens + output_tokens`,
-  15665 + 62 = 15727), so input = `input_tokens − cache_read_tokens` (floor 0), cached =
-  `cache_read_tokens`, output = `output_tokens + thinking_tokens`; with none reported the request log
-  says `usage unreported`.
+  variant and the elapsed time. Usage is agy's own numbers, already in Anthropic's split: `input_tokens` is
+  the uncached part beside `cache_read_tokens` (measured 2026-12-07: a real edit task reported input
+  21,471 with 39,062 cached reads; `total_tokens` is input + output only), so input =
+  `input_tokens`, cached = `cache_read_tokens`, output = `output_tokens + thinking_tokens`; with none
+  reported the request log says `usage unreported`.
 - **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
   `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
   follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, and a

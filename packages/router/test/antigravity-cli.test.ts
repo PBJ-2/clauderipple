@@ -209,9 +209,10 @@ test("a worker turn runs one agy task in its working directory and answers one e
     assert.match(text, /^Did the task\./);
     assert.match(text, /conversation `conv-1` · model `gemini-4-hydrogen-xhigh`/);
     assert.doesNotMatch(text, /git status/, "not a git repo: no git summary");
-    // agy's input_tokens (100) already includes the 40 cached reads: 60 uncached + 40 cached.
-    assert.deepEqual(served.outcome.usage, { input: 60, cached: 40, output: 25 });
-    assert.match(served.text, /"usage":\{"input_tokens":60,"output_tokens":25,"cache_read_input_tokens":40,/);
+    // agy's input_tokens is the uncached part beside cache_read_tokens (measured: a real task reported
+    // more cached reads than input), so both pass through as given; thinking counts as output.
+    assert.deepEqual(served.outcome.usage, { input: 100, cached: 40, output: 25 });
+    assert.match(served.text, /"usage":\{"input_tokens":100,"output_tokens":25,"cache_read_input_tokens":40,/);
     const [call] = fake.calls();
     assert.equal(fs.realpathSync(call!.cwd), fs.realpathSync(cwd));
     assert.deepEqual(call!.args.slice(-2), ["-p", "Write the report."]);
