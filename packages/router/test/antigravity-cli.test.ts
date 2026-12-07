@@ -292,7 +292,7 @@ test("a stream already open reports a later failure as an SSE error", async () =
 
 test("a worker that leaves stops its agy task", async () => {
   const fake = fakeAgy(`out({ type: "init" }); setInterval(() => out({ type: "step_update" }), 50);`);
-  const served = await serve(adapter(fake.cli, { commitMs: 20 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true }), { abortAfterMs: 300 });
+  const served = await serve(adapter(fake.cli, { commitMs: 20 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true }), { abortAfterMs: 1_500 });
   assert.equal(served.outcome.status, 0);
   const pid = fake.calls()[0]!.pid;
   await new Promise((r) => setTimeout(r, 200));
