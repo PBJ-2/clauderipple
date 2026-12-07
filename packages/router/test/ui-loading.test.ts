@@ -81,3 +81,12 @@ test("every element the loading code names is in the markup", () => {
   }
   assert.ok(appSource.includes("$(`#${list.id}-note`).hidden = true"), "paintRequests does not hide the caption while loading or failed");
 });
+
+test("the provider filter is built from the failed records too, not only the recent ones", () => {
+  // A failure from a provider that is no longer configured can sit past the newest 200 requests; the failed
+  // list shows it, so the filter has to offer its provider.
+  assert.ok(
+    appSource.includes("renderProviderFilter(lastSummary, [...recentRequests.records, ...failedRequests.records])"),
+    "refreshRequests no longer passes the failed records to the provider filter",
+  );
+});

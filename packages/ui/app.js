@@ -7478,7 +7478,8 @@ async function refreshRequests(poll = false) {
     }).finally(() => { requestsReads--; });
   }
   await Promise.all([usageRead, requestsRead]);
-  renderProviderFilter(lastSummary, recentRequests.records);
+  // The failed list reaches further back than the recent one, so its providers are offered too.
+  renderProviderFilter(lastSummary, [...recentRequests.records, ...failedRequests.records]);
 }
 let rawLogReading = false;
 async function refreshLogs(poll = false) {
