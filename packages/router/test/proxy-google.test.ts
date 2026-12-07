@@ -876,6 +876,64 @@ test("saving the provider while an ACP reply streams lets that reply finish", { 
   }
 });
 
+test("ACP system instructions are written owner-only", { skip: process.platform === "win32" && "POSIX modes" }, async t => {
+  const { createWorkspace, removeWorkspace } = await import("../src/providers/google/acp-session.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-mode-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = await createWorkspace("secret system instructions", root);
+  t.after(() => removeWorkspace(cwd));
+  const dir = path.join(cwd, ".agents", "agents", "clauderipple");
+  assert.equal(fs.statSync(path.join(dir, "agent.md")).mode & 0o777, 0o600);
+  for (const d of [cwd, path.join(cwd, ".agents"), path.join(cwd, ".agents", "agents"), dir]) assert.equal(fs.statSync(d).mode & 0o077, 0, d);
+});
+
+test("ACP checkpoints expire after their bounded lifetime", async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-ttl-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const fresh = save("a", Date.now());
+  const old = save("b", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  // A checkpoint from before `at` existed is dated by its file.
+  const legacy = path.join(root, "workspace-c");
+  fs.mkdirSync(legacy);
+  const marker = path.join(legacy, `.ripple-${"c".repeat(64)}.json`);
+  fs.writeFileSync(marker, JSON.stringify({ key: "c".repeat(64), sessionId: "c" }));
+  const past = new Date(Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  fs.utimesSync(marker, past, past);
+  const saved = store.read();
+  assert.deepEqual([...saved.keys()], [fresh]);
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(legacy), false);
+});
+
+test("removing an ACP provider deletes its workspaces and checkpoints", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const { body, status } = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [{ role: "user", content: "history one" }] });
+  assert.equal(status, 200, body);
+  const root = path.join(r.home, "acp-sessions");
+  const [dir] = fs.readdirSync(root);
+  assert.ok(dir, "the completed turn left a checkpointed workspace");
+  // A provider removed while the router was down is pruned at the next start.
+  fs.mkdirSync(path.join(root, "f".repeat(64)));
+  await r.restart();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(fs.readdirSync(root), [dir]);
+  delete r.config.providers.google;
+  r.proxy().reconcileConfig(r.config);
+  for (let i = 0; i < 40 && fs.existsSync(path.join(root, dir!)); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(fs.existsSync(path.join(root, dir!)), false);
+});
+
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

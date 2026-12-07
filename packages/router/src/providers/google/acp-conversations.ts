@@ -1,7 +1,8 @@
 // A checkpoint is the exact Messages transcript the client saw. In particular the
 // assistant's generated tool_use id is part of it: sibling calls cannot claim it.
+import fs from "node:fs";
 import path from "node:path";
-import { AcpCheckpoints, type SavedSession } from "./acp-checkpoints.ts";
+import { AcpCheckpoints, checkpointExpired, type SavedSession } from "./acp-checkpoints.ts";
 import { createHash } from "node:crypto";
 import type { ContentBlock, PromptResponse } from "@agentclientprotocol/sdk";
 import type { AnthropicMessage } from "../chatgpt/translate.ts";
@@ -167,16 +168,33 @@ export class AcpConversation {
 // cold keeps its private workspace and id for resume/load. A blocked MCP call
 // belongs to its live worker and cannot be resumed after that worker exits.
 const IDLE_MS = 10 * 60_000;
+const acpRoot = (home: string) => path.join(home, "acp-sessions");
+/** Where a provider's ACP workspaces and checkpoints live. */
+export const acpSessionsDirectory = (home: string, provider: string) => path.join(acpRoot(home), digest(provider));
+/** Delete a removed provider's workspaces, checkpoints and the system instructions they hold. */
+export function removeAcpSessions(home: string, provider: string) {
+  return fs.promises.rm(acpSessionsDirectory(home, provider), { recursive: true, force: true });
+}
+/** At start: delete what providers removed while the router was down left behind. */
+export async function pruneAcpSessions(home: string, providers: string[]) {
+  const keep = new Set(providers.map(provider => digest(provider)));
+  const entries = await fs.promises.readdir(acpRoot(home)).catch(() => [] as string[]);
+  await Promise.all(entries.filter(entry => /^[0-9a-f]{64}$/.test(entry) && !keep.has(entry))
+    .map(entry => fs.promises.rm(path.join(acpRoot(home), entry), { recursive: true, force: true })));
+}
 export class AcpConversations {
   private readonly all = new Set<AcpConversation>();
   private store: AcpCheckpoints | undefined;
   private readonly directory: string;
   private readonly warn: (message: string) => void;
   private restored: Map<string, SavedSession> | undefined;
-  private closing = false;
+  /** "purge": the provider was removed, so its directory goes once the last worker has. */
+  private closing: false | "retire" | "purge" = false;
+  private purged = false;
+  private readonly disposals = new Set<Promise<void>>();
   constructor(home: string, provider: string, warn: (message: string) => void) {
     this.warn = warn;
-    this.directory = path.join(home, "acp-sessions", digest(provider));
+    this.directory = acpSessionsDirectory(home, provider);
   }
   private init() {
     if (!this.restored) {
@@ -185,6 +203,13 @@ export class AcpConversations {
         this.restored = store.read();
         this.store = store;
       } catch { this.restored = new Map(); } // A read-only home can still keep live sessions.
+    }
+    // A long-running router expires checkpoints too, not only the next start's read().
+    const now = Date.now();
+    for (const [cwd, saved] of this.restored) {
+      if (!checkpointExpired(saved, now)) continue;
+      this.restored.delete(cwd);
+      void removeWorkspace(cwd).catch(() => this.warn("ACP checkpoint cleanup failed"));
     }
   }
   canWaitForTool() {
@@ -225,7 +250,7 @@ export class AcpConversations {
     if (!this.all.has(session)) return;
     if (!session.waiting && this.store && session.cwd && session.sessionId) {
       try {
-        const data = { sessionId: session.sessionId, key };
+        const data = { sessionId: session.sessionId, key, at: Date.now() };
         this.store.save(session.cwd, data);
         session.saved = data;
       } catch { /* the live worker can still serve the next request */ }
@@ -254,21 +279,37 @@ export class AcpConversations {
     if (idle.length > 8) this.retire(idle[0]!);
   }
   private retire(session: AcpConversation) {
-    this.all.delete(session);
-    if (session.saved && session.cwd) this.restored!.set(session.cwd, session.saved);
-    void session.dispose(!!session.saved).catch(() => this.warn("ACP worker cleanup failed"));
+    const keep = !!session.saved && this.closing !== "purge";
+    if (keep && session.cwd) this.restored!.set(session.cwd, session.saved!);
+    void this.dispose(session, keep).catch(() => this.warn("ACP worker cleanup failed"));
   }
-  async drop(session: AcpConversation) {
+  drop(session: AcpConversation) {
+    return this.dispose(session, false);
+  }
+  private dispose(session: AcpConversation, preserveWorkspace: boolean) {
     this.all.delete(session);
-    await session.dispose();
+    const done = session.dispose(preserveWorkspace);
+    this.disposals.add(done);
+    void done.catch(() => {}).finally(() => {
+      this.disposals.delete(done);
+      this.settle();
+    });
+    return done;
+  }
+  private settle() {
+    if (this.closing !== "purge" || this.purged || this.all.size || this.disposals.size) return;
+    this.purged = true;
+    void fs.promises.rm(this.directory, { recursive: true, force: true }).catch(() => this.warn("ACP session cleanup failed"));
   }
   /**
-   * Retire these workers without cutting a reply (the provider's settings changed): idle ones go
-   * now, a worker serving a request when that request ends. `close` is for shutdown, after the drain.
+   * Retire these workers without cutting a reply: idle ones go now, a worker serving a request when
+   * that request ends. `purge` (the provider was removed) then deletes every workspace and
+   * checkpoint it had. `close` is for shutdown, after the drain.
    */
-  closeWhenIdle() {
-    this.closing = true;
+  closeWhenIdle(purge = false) {
+    if (this.closing !== "purge") this.closing = purge ? "purge" : "retire";
     for (const session of [...this.all]) if (session.checkpoint) this.retire(session);
+    this.settle();
   }
   async close() {
     const all = [...this.all];

@@ -41,6 +41,7 @@ import { PRESETS, presetUserAgent, withDefaultUserAgent } from "./presets.ts";
 import { ChatGptAdapter, type ChatGptAccountStatus, type ImageRequest, type ImageResult } from "./providers/chatgpt/index.ts";
 import { OpenAiCompatibleAdapter } from "./providers/openai/index.ts";
 import { GoogleAdapter, googleKeyRejected, type GoogleAccountStatus } from "./providers/google/index.ts";
+import { pruneAcpSessions, removeAcpSessions } from "./providers/google/acp-conversations.ts";
 import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
@@ -361,6 +362,8 @@ export class Proxy {
   private photoBlocked: PhotoBlocklist | undefined;
   /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
   private readonly reconciledProviders = new Map<string, string>();
+  /** The ACP providers as last reconciled (see reconcileAcp); unset before the first. */
+  private acpProviders: { key: string; names: string[] } | undefined;
   private readonly healthConfig = new Map<string, { config: string; credentials: string; keys: Record<string, string> }>();
   /** Agent/session-scoped spawn snapshots survive compaction, never shared by model id. */
   private readonly workerLadders = new Map<string, WorkerLadderRoute>();
@@ -648,6 +651,28 @@ export class Proxy {
     return "unknown";
   }
 
+  /**
+   * An ACP provider's workspaces hold its conversations' system instructions: when the provider is
+   * removed (or leaves ACP) they are deleted, after any reply still streaming on them. At start,
+   * what providers removed while the router was down left behind goes too.
+   */
+  private reconcileAcp(cfg: Config): void {
+    const names = Object.entries(cfg.providers).filter(([, p]) => p.type === "google" && p.auth === "antigravity-acp").map(([name]) => name);
+    const key = names.join("\0");
+    if (this.acpProviders?.key === key) return;
+    const warn = (e: unknown) => this.deps.log.warn(`ACP session cleanup failed: ${(e as Error)?.message ?? e}`);
+    if (!this.acpProviders) void pruneAcpSessions(this.deps.home, names).catch(warn);
+    else for (const name of this.acpProviders.names) {
+      if (names.includes(name)) continue;
+      const cur = this.googleAdapters.get(name);
+      if (cur) {
+        this.googleAdapters.delete(name);
+        cur.adapter.closeWhenIdle(true);
+      } else void removeAcpSessions(this.deps.home, name).catch(warn);
+    }
+    this.acpProviders = { key, names };
+  }
+
   /** ConfigStore calls this on reload; requests also reconcile injected/mutable configs. */
   reconcileConfig(cfg: Config): void {
     const digest = (value: unknown): string => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -676,6 +701,7 @@ export class Proxy {
       }
       this.healthConfig.set(name, { config, credentials, keys });
     }
+    this.reconcileAcp(cfg);
     for (const name of this.healthConfig.keys()) {
       if (cfg.providers[name]) continue;
       this.healthConfig.delete(name);

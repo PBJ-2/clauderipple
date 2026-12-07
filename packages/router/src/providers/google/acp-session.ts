@@ -52,11 +52,13 @@ export function agyEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 
 export type Bridge = Awaited<ReturnType<typeof openToolBridge>>;
 export async function createWorkspace(instructions: string, root?: string) {
+  // The agent file carries the conversation's full system instructions: owner-only, in a private
+  // directory (mkdtemp creates it 0700).
   const cwd = await fs.promises.mkdtemp(root ? path.join(root, "workspace-") : path.join(os.tmpdir(), "clauderipple-acp-"));
   try {
     const dir = path.join(cwd, ".agents", "agents", AGENT);
-    await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(path.join(dir, "agent.md"), AGENT_FILE + "\n" + instructions);
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(path.join(dir, "agent.md"), AGENT_FILE + "\n" + instructions, { mode: 0o600 });
     return cwd;
   } catch (error) {
     await removeWorkspace(cwd);

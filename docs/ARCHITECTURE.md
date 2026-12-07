@@ -2672,7 +2672,11 @@ Completed boundaries are checkpointed in a private directory under
 digest. The workspace contains the custom agent instructions. A checkpoint is
 claimed before advancing the session. Up to eight completed workers stay warm
 for ten minutes. Their checkpoints remain available for later native recovery,
-including after a router restart. Up to 32 tool exchanges can wait for the
+including after a router restart, for seven days; an older one is deleted and its
+conversation replays its history. The agent file is owner-only (0600 in a 0700
+workspace). Removing the provider, or switching it away from ACP, deletes its
+workspaces and checkpoints once replies still streaming on them end; a start
+deletes those of providers removed while the router was down. Up to 32 tool exchanges can wait for the
 client while their original MCP connections remain open. If the session cannot be restored, the router starts a
 fresh session with the client's history. A lost pending MCP socket requires this
 replay because only its original worker can receive the result. Disconnects or

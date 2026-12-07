@@ -344,8 +344,8 @@ type SendResult =
 export class GoogleAdapter {
   private readonly acpSessions: AcpConversations;
   close() { return this.acpSessions.close(); }
-  /** Retire this adapter's ACP workers once their requests end (the adapter was replaced). */
-  closeWhenIdle() { this.acpSessions.closeWhenIdle(); }
+  /** Retire this adapter's ACP workers once their requests end; `purge` when the provider was removed. */
+  closeWhenIdle(purge = false) { this.acpSessions.closeWhenIdle(purge); }
   /** The ACP workers a replacing ACP adapter carries on, so a settings save cuts no reply. */
   acpConversations(): AcpConversations | undefined { return this.cfg.auth === "antigravity-acp" ? this.acpSessions : undefined; }
   readonly name: string;

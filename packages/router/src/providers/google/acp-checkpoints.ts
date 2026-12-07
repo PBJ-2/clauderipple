@@ -3,9 +3,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type SavedSession = { key: string; sessionId: string };
+/** `at`: when the checkpoint was written (ms); a checkpoint older than CHECKPOINT_MAX_AGE_MS is removed. */
+export type SavedSession = { key: string; sessionId: string; at: number };
 const marker = (key: string) => `.ripple-${key}.json`;
 const DAY = 24 * 60 * 60_000;
+// A checkpoint keeps the conversation's system instructions on disk; past this a continuation
+// replays its history into a fresh session instead.
+export const CHECKPOINT_MAX_AGE_MS = 7 * DAY;
+export const checkpointExpired = (saved: SavedSession, now = Date.now()) => saved.at < now - CHECKPOINT_MAX_AGE_MS;
 
 export class AcpCheckpoints {
   readonly root: string;
@@ -22,6 +27,12 @@ export class AcpCheckpoints {
         if (!file) throw new Error("No checkpoint");
         const data = JSON.parse(fs.readFileSync(path.join(cwd, file), "utf8")) as SavedSession;
         if (typeof data.sessionId === "string" && file === marker(data.key)) {
+          // A checkpoint written before `at` existed is dated by its file.
+          if (typeof data.at !== "number") data.at = fs.statSync(path.join(cwd, file)).mtimeMs;
+          if (checkpointExpired(data)) {
+            try { fs.rmSync(cwd, { recursive: true, force: true }); } catch { /* a locked file: the next start retries */ }
+            continue;
+          }
           saved.set(cwd, data);
           continue;
         }
