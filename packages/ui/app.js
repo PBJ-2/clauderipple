@@ -7269,7 +7269,9 @@ function renderRequests(list) {
   const collapsedLimit = 5;
   const expandable = list.records.length > collapsedLimit;
   const open = expandable && list.open;
-  const records = open ? list.records : list.records.slice(0, collapsedLimit);
+  // A collapsed list keeps the record whose details are open even when new requests push it past the
+  // fifth row, so a poll does not close the details while they are being read.
+  const records = open ? list.records : list.records.filter((record, index) => index < collapsedLimit || record.id === list.expandedId);
   let rowsFor = requestRowsFor.get(list.id);
   if (!rowsFor) {
     rowsFor = reusingRows();

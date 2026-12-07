@@ -151,11 +151,33 @@ test("a collapsed request list shows five rows, and opening it keeps request det
   const { render } = load();
   const records = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `req-${i}` }));
   assert.equal(render(records).length, 5);
-  assert.equal(render(records, "req-199").length, 5);
+  // An open detail on a record past the fifth row keeps that record on screen, with its detail.
+  const kept = render(records, "req-199");
+  assert.equal(kept.length, 7);
+  assert.equal(kept.filter((row) => row.className === "request-row").length, 6);
+  assert.equal(kept.at(-1)?.className, "request-detail");
   const expanded = render(records, "req-199", true);
   assert.equal(expanded.filter((row) => row.className === "request-row").length, 200);
   assert.equal(expanded.at(-1)?.className, "request-detail");
-  assert.equal(render(records, "req-199").length, 5);
+  assert.equal(render(records, "req-199", true).length, 201);
+});
+
+test("an open detail stays visible in a collapsed list when a new request pushes its record past the fifth row", () => {
+  const { renderList } = load();
+  const makeRecords = (ids: number[]) => ids.map((i) => ({ ...BASE, id: `req-${i}` }));
+  for (const id of ["requests", "failed-requests"] as const) {
+    // The fifth record (req-4) is open; the next poll brings one newer record in front of it.
+    const before = renderList(id, makeRecords([0, 1, 2, 3, 4, 5, 6]), { expanded: "req-4" });
+    assert.equal(before.rows.at(-1)?.className, "request-detail");
+    const after = renderList(id, makeRecords([-1, 0, 1, 2, 3, 4, 5, 6]), { expanded: "req-4" });
+    assert.equal(after.rows.filter((row) => row.className === "request-detail").length, 1, "the open detail is still drawn");
+    assert.equal(after.rows.filter((row) => row.className === "request-row").length, 6);
+    // Other records past the fifth row stay hidden, and the caption counts what is shown.
+    assert.equal(after.note.textContent, "Last 6");
+    // Once the record leaves the fetched history, nothing is held open for it.
+    const gone = renderList(id, makeRecords([-2, -1, 0, 1, 2, 3, 4 + 100, 5 + 100, 6 + 100]), { expanded: "req-4" });
+    assert.equal(gone.rows.length, 5);
+  }
 });
 
 test("request list captions match what is shown and hide when empty, short, loading, or failed", () => {
