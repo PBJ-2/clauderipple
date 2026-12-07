@@ -132,12 +132,21 @@ export class App {
   private workerPath: V.WorkerSheet[] = [];
   private timelineSize: ResizeObserver | null = null;
   private imageUrls = new Map<string, Promise<string>>();
+  /** Pictures whose fetch failed and was reported: told once, not on every redraw (a live frame redraws often). */
+  private imageFailed = new Set<string>();
   /** Where a diff file was last left, by session and path, so it opens where it was read. */
   private diffOffsets = new Map<string, number>();
 
   private clearImages(): void {
     for (const url of this.imageUrls.values()) void url.then(value => URL.revokeObjectURL(value), () => undefined);
     this.imageUrls.clear();
+    this.imageFailed.clear();
+  }
+
+  /** A picture that failed is fetched again when the person opens what shows it, never on a redraw by itself. */
+  private retryFailedImages(): void {
+    for (const id of this.imageFailed) this.imageUrls.delete(id);
+    this.imageFailed.clear();
   }
 
   private hydrateImages(root: HTMLElement, session: string): void {
@@ -168,6 +177,8 @@ export class App {
         image.src = url; image.hidden = false;
       }, error => {
         if (el.isConnected) el.querySelector('span')!.textContent = t('image.unavailable');
+        if (this.imageFailed.has(id) || this.imageUrls.get(id) !== loading) return;
+        this.imageFailed.add(id);
         this.toast(t('error.generic', { text: (error as Error).message }));
       });
     }
@@ -1623,6 +1634,7 @@ export class App {
 
   private async openSub(sub: string): Promise<void> {
     if (this.screen.name !== "session") return;
+    this.retryFailedImages();
     const parent = this.ui.sheet?.kind === "worker" ? this.ui.sheet : null;
     if (!parent) this.workerPath = [];
     // Cyclic or repeated links return to their existing frame rather than stacking forever.

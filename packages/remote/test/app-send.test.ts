@@ -564,6 +564,37 @@ test("a worker whose log the host cannot find yet still shows its live calls in 
   }
 });
 
+test("a picture that fails to load is reported once across live redraws, and fetched again when the person opens a sheet", async () => {
+  const running = await launch(new Storage());
+  const event = (seq: number, body: Record<string, unknown>) => ({ seq, at: seq, ...body });
+  const launchCall = event(1, { kind: "assistant", msg: "m", model: "sol", text: "", tools: [{ id: "agent", name: "Agent", summary: "Review", input: JSON.stringify({ prompt: "Review the diff." }) }] });
+  const worker = event(2, { kind: "subagent", toolUseId: "agent", sub: "sub-agent", description: "Review", model: "sol", status: "running", steps: 0 });
+  const fetched: string[] = [];
+  Socket.respond = op => { if (op.op === "blob") { fetched.push(String(op.id)); throw "no such blob"; } return op.op === "sub" ? { events: [], more: false } : null; };
+  const app = running.app as unknown as { hydrateImages: (root: unknown, session: string) => void; toast: (text: string) => void };
+  const toasts: string[] = [];
+  const toast = app.toast.bind(app);
+  app.toast = text => { toasts.push(text); toast(text); };
+  // Each redraw makes the picture's element anew, as a live frame's redraw does.
+  const picture = () => ({ dataset: { blob: "img-1", media: "image/png" } as Record<string, string>, isConnected: true, querySelector: () => ({ textContent: "", hidden: true }) });
+  const redraw = async () => { app.hydrateImages({ querySelectorAll: () => [picture()] }, "s1"); await new Promise(resolve => setTimeout(resolve, 10)); };
+  try {
+    running.app.go({ name: "session", id: "s1" });
+    running.socket.deliver({ t: "events", session: "s1", epoch: "e", events: [launchCall, worker] });
+    for (let i = 0; i < 4; i++) await redraw();
+    assert.deepEqual(fetched, ["img-1"], "redraws reuse the failed fetch");
+    assert.equal(toasts.filter(text => text.includes("no such blob")).length, 1, "the failure is told once");
+    // The person opens a sheet: the picture is fetched again, and a new failure is told again.
+    await running.app.act("sub", { dataset: { id: "sub-agent" } });
+    await redraw();
+    assert.deepEqual(fetched, ["img-1", "img-1"]);
+    assert.equal(toasts.filter(text => text.includes("no such blob")).length, 2);
+  } finally {
+    Socket.respond = null;
+    running.app.link?.stop();
+  }
+});
+
 // ---- a Claude Code CLI outside the Claude app holds the session (issue #171) ---------------------
 
 test("a Claude app session stays replyable, but one a CLI outside the app holds is read-only", async () => {
