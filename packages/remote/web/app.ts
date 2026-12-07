@@ -15,7 +15,7 @@ import { pushAvailability } from "./pushstate.ts";
 import { RelaySocket, browserNacl, relayClientUrl } from "./secure.ts";
 import type { RawSocket, RelayPairing } from "./secure.ts";
 import { defaultEffort } from "../src/protocol.ts";
-import { mergeEvents, reduce, timelineItems, workerFor, workerPrompt, workerConversationItems } from "./timeline.ts";
+import { applyActivityFrame, mergeEvents, reduce, timelineItems, withToolActivity, workerFor, workerPrompt, workerConversationItems } from "./timeline.ts";
 import type { TimelineItem, SessionView } from "./timeline.ts";
 import * as V from "./views.ts";
 import type { UI } from "./views.ts";
@@ -181,7 +181,7 @@ export class App {
       // Pins and folds belong to this device, so they live beside the draft and the typed drafts.
       pins: storedKeys("rr.pins", []), folded: storedKeys("rr.folded", [V.ARCHIVE_KEY]),
       query: "", homeLimit: V.HOME_PAGE,
-      push: null, pushLater: store.get<boolean>("rr.pushLater", false),
+      push: null, pushLater: store.get<boolean>("rr.pushLater", false), live: new Map(),
     };
   }
 
@@ -217,7 +217,7 @@ export class App {
       url: viaRelay ? relayClientUrl(viaRelay) : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`,
       token, clientId,
       // The transport chunks and the one notice this page has words for; the rest of its answers stay as they are.
-      features: ["chunkedFrames", "handoffUnavailableNotice"],
+      features: ["chunkedFrames", "handoffUnavailableNotice", "activityV1"],
       makeSocket: viaRelay
         ? (url) => new RelaySocket(new WebSocket(url) as unknown as RawSocket, viaRelay, browserNacl())
         : (url) => new WebSocket(url) as unknown as import("./conn.ts").SocketLike,
@@ -326,11 +326,19 @@ export class App {
   onHost(m: HostMsg): void {
     switch (m.t) {
       case "ready":
-        this.ui.host = m.host; this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.render(); break;
+        this.ui.host = m.host; this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.seedLive(m.sessions); this.render(); break;
       case "host":
         this.ui.host = m.host; this.renderChrome(); break;
       case "sessions":
-        this.ui.sessions = m.sessions; this.ui.groups = m.groups; if (this.screen.name === "home") this.render(); else this.renderChrome(); break;
+        this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.seedLive(m.sessions); if (this.screen.name === "home") this.render(); else this.renderChrome(); break;
+      case "activity": {
+        // Live activity (activityV1): the status line for the list, the tool rows for an attached session.
+        const live = this.ui.live ??= new Map();
+        live.set(m.session, applyActivityFrame(live.get(m.session), m, Date.now()));
+        if (this.isCurrent(m.session)) this.renderSession();
+        else if (this.screen.name === "home") this.render();
+        break;
+      }
       case "events": {
         const c = this.cache(m.session);
         const first = m.events[0]?.seq, last = m.events.at(-1)?.seq;
@@ -696,10 +704,21 @@ export class App {
   view(id: string): SessionView {
     const c = this.cache(id);
     const out = this.outbox.filter((o) => o.session === id || (id.startsWith("local:") && o.clientMsgId === id.slice(6)) || (o.create && this.created.get(o.clientMsgId) === id));
-    const view = reduce(c.events, out, c.events.length > 0 && !c.hasOlder);
+    const view = withToolActivity(reduce(c.events, out, c.events.length > 0 && !c.hasOlder), this.ui.live?.get(id));
     const summary = this.summary(id);
     if (summary?.desktopBridge) view.state = summary.state;
     return view;
+  }
+
+  /** A list frame carries each session's status line as the host has it now: it replaces the one held, rows stay. */
+  private seedLive(sessions: SessionSummary[]): void {
+    const live = this.ui.live ??= new Map();
+    const now = Date.now();
+    for (const s of sessions) {
+      const held = live.get(s.id);
+      if (!held && !s.activity) continue;
+      live.set(s.id, { activity: s.activity ?? null, tools: held?.tools ?? new Map(), at: s.activity?.at ?? now, receivedAt: now });
+    }
   }
 
   summary(id: string): SessionSummary | undefined {

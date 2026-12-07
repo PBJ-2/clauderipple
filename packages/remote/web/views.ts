@@ -6,7 +6,7 @@ import type { OutboxEntry, PreservedItem } from "./outbox.ts";
 import type { PushAvail } from "./pushstate.ts";
 import { clock, duration, esc, folderName, icon, relTime, shortPath, toolIcon } from "./dom.ts";
 import { t, lang, reasonLine } from "./i18n.ts";
-import { activitySummary } from "../src/tool-details.ts";
+import { activityLine, activitySummary } from "../src/tool-details.ts";
 import { workerModelLabel } from "./worker-label.ts";
 import { activityOverview, activityStateKey } from "./activity.ts";
 import { emptyQuestionDraft, questionAnswers, questionsComplete, type QuestionDraft } from "./question-answers.ts";
@@ -14,7 +14,7 @@ import type { Key } from "./i18n.ts";
 import { markdown } from "./md.ts";
 import { glyph, stateRing } from "./glyph.ts";
 import { sidebarSections, sidebarState, sessionTitle, isPinned, searchSessions, PINNED_GROUP } from "./sidebar.ts";
-import type { TimelineItem, SessionView, ToolView, WorkerItem } from "./timeline.ts";
+import { liveElapsedMs, type LiveActivity, type TimelineItem, type SessionView, type ToolView, type WorkerItem } from "./timeline.ts";
 
 export interface WorkerSheet {
   kind: "worker";
@@ -103,6 +103,8 @@ export interface UI {
   pushLater?: boolean;
   /** messages kept from earlier connections (a pairing change, or a replaced host key) */
   recovery?: RecoverySummary | null;
+  /** live activity per session (activityV1): the status line and tool rows the host's mod reports */
+  live?: Map<string, LiveActivity>;
 }
 
 /** The archive's folding key; a stored key list uses it like any section name. */
@@ -177,11 +179,23 @@ export function banner(ui: UI): string {
 
 // ---- home --------------------------------------------------------------------------------------
 
+/** The session's live line (activityV1) with its clock, or "" when none is observed or the host's view is stale. */
+function liveLine(s: SessionSummary | undefined, ui: UI): string {
+  const live = s ? ui.live?.get(s.id) : undefined;
+  const activity = live?.activity;
+  if (!s || !live || !activity || activity.stale || !(s.state === "running" || s.state === "starting" || s.state === "waiting")) return "";
+  const since = activity.tool?.startedAt ?? activity.phaseAt;
+  const seconds = Math.floor(liveElapsedMs(since, live, ui.now) / 1000);
+  return `${activityLine(activity, lang()).text}${seconds >= 1 ? ` · ${duration(seconds * 1000)}` : ""}`;
+}
+
 /**
  * One session row. It is a wrapper because a row has two actions that must not be nested buttons:
  * opening the session (the whole row) and its own menu (the small button at the end).
  */
 function sessionRow(s: SessionSummary, ui: UI): string {
+  const line = liveLine(s, ui);
+  if (line && !s.pending) return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span class="live">${esc(line)}</span></div></div><span class="tag run">${esc(t("state.running"))}</span></button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
   const tag = s.pending > 0
     ? `<span class="tag">${esc(t("state.waiting"))}${s.pending > 1 ? ` ${s.pending}` : ""}</span>`
     : s.state === "running" || s.state === "starting" ? `<span class="tag run">${esc(t("state.running"))}</span>` : "";
@@ -331,8 +345,13 @@ function images(parts?: ImagePart[]): string {
 
 function toolRow(tool: ToolView, ui: UI): string {
   const open = ui.expanded.has(tool.id);
-  const st = !tool.result ? `<span class="st run">${icon.clock(15)}</span>` : tool.result.ok ? `<span class="st">${icon.check(15)}</span>` : `<span class="st bad">${icon.x(15)}</span>`;
-  const row = `<button class="tool" data-act="tool" data-id="${esc(tool.id)}" aria-expanded="${open}">${toolIcon(tool.name)}<span class="nm">${esc(tool.name)}</span><span class="sm">${esc(tool.summary)}</span>${st}</button>`;
+  // A live state (activityV1) says how the call ended before its result row arrives, and how long it ran.
+  const live = tool.live;
+  const failed = tool.result ? !tool.result.ok : live?.state === "error" || live?.state === "interrupted";
+  const ended = !!tool.result || !!live && live.state !== "running";
+  const st = !ended ? `<span class="st run">${icon.clock(15)}</span>` : failed ? `<span class="st bad">${icon.x(15)}</span>` : `<span class="st">${icon.check(15)}</span>`;
+  const took = live?.durationMs !== undefined ? `<span class="sm">${esc(duration(live.durationMs))}</span>` : "";
+  const row = `<button class="tool" data-act="tool" data-id="${esc(tool.id)}" aria-expanded="${open}">${toolIcon(tool.name)}<span class="nm">${esc(tool.name)}</span><span class="sm">${esc(tool.summary)}</span>${took}${st}</button>`;
   if (!open) return row;
   const fetched = ui.expanded.get(tool.id);
   const body = fetched ?? [tool.input ? textOf(tool.input) : "", tool.result ? textOf(tool.result.text) : ""].filter(Boolean).join("\n\n────\n\n");
@@ -442,7 +461,8 @@ export function workingLine(view: SessionView, ui: UI, s?: SessionSummary): stri
   // Disconnected, a ticking "working for" would claim knowledge we do not have: say when it was last seen working.
   if (ui.link.state !== "open") return `<div class="working stale">${icon.clock(16)}<span>${esc(t("running.lastSeen", { time: clock(ui.link.lastRx ?? ui.now) }))}</span></div>`;
   const since = s?.turnStartedAt ?? view.turnStartedAt ?? ui.now;
-  return `<div class="working">${stateRing("running", 16)}<span>${esc(t("running.for", { t: duration(ui.now - since) }))}</span></div>`;
+  const line = liveLine(s, ui);
+  return `<div class="working">${stateRing("running", 16)}<span>${esc(line || t("running.for", { t: duration(ui.now - since) }))}</span></div>`;
 }
 
 /** The same confirmed task snapshot used by mobile, including completed tasks after the turn. */

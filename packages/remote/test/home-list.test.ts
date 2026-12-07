@@ -161,3 +161,15 @@ test('a hundred and a thousand sessions cost the same page, and the page is what
   assert.ok(h1000 < 50, `a thousand sessions cost ${h1000.toFixed(2)}ms to lay out`);
   console.log(`home page: 100 sessions ${h100.toFixed(2)}ms, 1000 sessions ${h1000.toFixed(2)}ms (${HOME_PAGE} rows, ${big.length} chars)`);
 });
+
+test('a running session with a live line (activityV1) shows that line and its clock; a stale one or an older host keeps the plain row', () => {
+  const activity = { turnId: "t1", phase: "tool" as const, startedAt: 1_000, phaseAt: 2_000, tool: { id: "toolu_1", name: "Read", summary: "notes.md", meta: "notes.md", startedAt: 2_000 }, revision: 1, at: 5_000 };
+  const sessions = [session({ id: "a", state: "running", activity })];
+  const live = new Map([["a", { activity, tools: new Map(), at: 5_000, receivedAt: 9_000 }]]);
+  // The host measured 3 s at its frame; this page received it 1 s ago (ui.now 10 000): 4 s.
+  const html = homeList(ui({ sessions, live }));
+  assert.match(html, /<span class="live">읽는 중 notes\.md · 4초<\/span>/);
+  const stale = new Map([["a", { activity: { ...activity, stale: true as const }, tools: new Map(), at: 5_000, receivedAt: 9_000 }]]);
+  assert.doesNotMatch(homeList(ui({ sessions, live: stale })), /class="live"/);
+  assert.doesNotMatch(homeList(ui({ sessions })), /class="live"/);
+});
