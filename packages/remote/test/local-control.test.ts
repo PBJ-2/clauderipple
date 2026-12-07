@@ -25,7 +25,7 @@ async function fixture(t: import("node:test").TestContext, relay?: string, liste
   push.subscribe("offline-phone", "ExpoPushToken[offline]", "en");
   let host: HostServer;
   const outcomes: string[] = [];
-  const inbox = new ModInbox(() => true, (_offer, outcome) => outcomes.push(outcome));
+  const inbox = new ModInbox(() => true, (_offer, outcome, reason) => outcomes.push(reason ? `${outcome}:${reason}` : outcome), undefined, undefined, undefined, line => logs.push(line));
   const settingsJobs = new SettingsJobs();
   t.after(() => { inbox.close(); settingsJobs.close(); });
   const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "public-key", inbox, settingsJobs, phones: () => host.phones(), rotate: token => host.rotateToken(token), ...(mod ? { mod } : {}) });
@@ -205,6 +205,33 @@ test("inbox routes authenticate, validate and enforce first-wins without logging
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "submitted" })).status, 409);
   assert.equal((await fetch(`${f.base}/local/inbox/claim`, { method: "POST", headers: { "x-ripple-local": f.secret }, body: "x".repeat(4097) })).status, 400);
   assert.equal(f.logs.join("\n").includes("private inbox text"), false);
+});
+
+test("a failed inbox result carries its reason class, and the log has one line per offer, claim and result without the text", async t => {
+  const f = await fixture(t);
+  const offered = f.inbox.offer({ sessionId: "cli-123456789", itemId: "item-2", text: "secret words", offeredAt: 1 }, 1000);
+  // The engine's own words are never a reason: only the fixed classes are taken.
+  for (const reason of ["the session was stopped and nobody has sent input since", "timeout", "", 3]) {
+    assert.equal((await f.call("inbox/result", { itemId: "item-2", outcome: "failed", reason })).status, 400);
+  }
+  assert.equal((await f.call("inbox/claim", { itemId: "item-2", reason: "threw" })).status, 400);
+  assert.equal((await f.call("inbox/claim", { itemId: "item-2" })).status, 200);
+  assert.equal(await offered, "claimed");
+  assert.equal((await f.call("inbox/result", { itemId: "item-2", outcome: "failed", reason: "drop:stopped" })).status, 200);
+  assert.deepEqual(f.outcomes, ["failed:drop:stopped"]);
+  const lines = f.logs.filter(line => line.startsWith("[mod inbox]"));
+  assert.deepEqual(lines, [
+    "[mod inbox] offer s=cli-1234 item=item-2 kind=prompt",
+    "[mod inbox] claim ok s=cli-1234 item=item-2 kind=prompt",
+    "[mod inbox] result outcome=failed reason=drop:stopped s=cli-1234 item=item-2 kind=prompt",
+  ]);
+  assert.equal(f.logs.join("\n").includes("secret words"), false);
+});
+
+test("an offer a mod keeps leaving is logged once when it expires, not on every repeat", async t => {
+  const f = await fixture(t);
+  for (let round = 0; round < 3; round++) assert.equal(await f.inbox.offer({ sessionId: "cli-1", itemId: "item-3", text: "x", offeredAt: 1 }, 5), "expired");
+  assert.deepEqual(f.logs.filter(line => line.startsWith("[mod inbox]")), ["[mod inbox] offer s=cli-1 item=item-3 kind=prompt", "[mod inbox] expired s=cli-1 item=item-3 kind=prompt"]);
 });
 
 test("the mod poll's send time reaches the host as a number, and a malformed one is refused before it does", async t => {

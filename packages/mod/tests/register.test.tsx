@@ -38,7 +38,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string, wait?: boolean) => 'submitted' | 'drop' | 'throw' | { drop: string } } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -149,6 +149,7 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
     submitted.push(e.text); contexts.push(e.context ?? [])
     const action = options.phoneSubmit?.(e.text)
     if (action === 'throw') throw new Error('private prompt text must not be logged')
+    if (typeof action === 'object') return action
     return action === 'drop' ? { drop: 'not accepted' } : { text: e.text }
   })
   on('turn.complete', () => ({ text: '' }))
@@ -4332,15 +4333,60 @@ for (const outcome of ['submitted', 'drop', 'throw', 'refused'] as const) test(`
       offered = false
       return { value: { ok: outcome !== 'refused', status: outcome === 'refused' ? 409 : 200, headers: {}, text: '{}' } }
     }
-    events.push(`result:${body.itemId}:${body.outcome}`)
+    events.push(`result:${body.itemId}:${body.outcome}${body.reason ? `:${body.reason}` : ''}`)
     return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
   })
   http(on)
   await start($)
   await b.clock.advance(1500)
-  // After taking it the inbox is read again at once (it is empty now).
-  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${outcome === 'submitted' ? 'submitted' : 'failed'}`, 'poll:session-test'])
+  // After taking it the inbox is read again at once (it is empty now). A failure says why, as a class.
+  const result = outcome === 'submitted' ? 'submitted' : outcome === 'drop' ? 'failed:drop:other' : 'failed:threw'
+  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${result}`, 'poll:session-test'])
   expect(b.logs.join('\n')).not.toContain('private message')
+})
+
+// Claude Code refuses every plugin submit while a Stop stands and nobody has typed since. That refusal is the
+// one failure the host may retry (nothing entered), so it is told apart from the rest, by the engine's fixed words.
+test('a submit the engine drops because the session was stopped is reported as drop:stopped, never with the engine text', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => ({ drop: 'the session was stopped and nobody has sent input since' }) })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-1', text: 'private message', offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:stopped"}'])
+  expect(b.logs.join('\n')).not.toContain('nobody has sent input')
+})
+test('a host that predates failure reasons gets the result again without one', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-1', text: 'x', offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    // An older router refuses a result with any key beyond itemId and outcome.
+    const old = url.pathname.endsWith('/result') && String(e.init?.body).includes('"reason"')
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:other"}', 'result:{"itemId":"item-1","outcome":"failed"}'])
 })
 
 test('phone inbox handles offers in order and refuses a different session', async ($, on) => {

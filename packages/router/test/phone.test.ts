@@ -82,12 +82,17 @@ test("inbox routes validate, forward only their own requests and preserve host r
     { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"submitted"}' },
   ]);
   for (const query of ["", "?session=", "?session=a&session=b", `?session=${"x".repeat(201)}`]) assert.equal((await fetch(`${f.base}/api/phone-inbox${query}`)).status, 400);
-  for (const [route, body] of [["claim", "{}"], ["claim", '{"itemId":"a/b"}'], ["claim", '{"itemId":"a","extra":1}'], ["result", '{"itemId":"a"}'], ["result", '{"itemId":"a","outcome":"other"}'], ["claim", "x".repeat(4097)]] as const) {
+  for (const [route, body] of [["claim", "{}"], ["claim", '{"itemId":"a/b"}'], ["claim", '{"itemId":"a","extra":1}'], ["result", '{"itemId":"a"}'], ["result", '{"itemId":"a","outcome":"other"}'], ["claim", "x".repeat(4097)],
+    ["claim", '{"itemId":"a","reason":"threw"}'], ["result", '{"itemId":"a","outcome":"failed","reason":"the session was stopped"}'], ["result", '{"itemId":"a","outcome":"failed","reason":"timeout"}']] as const) {
     assert.equal((await fetch(`${f.base}/api/phone-inbox/${route}`, { method: "POST", body })).status, 400);
   }
   assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`)).status, 404);
   assert.equal((await fetch(`${f.base}/api/phone-inbox?session=a`, { headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal(calls.length, 3);
+  // A failed result carries its reason class to the host as sent.
+  const reasoned = await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
+  assert.equal(reasoned.status, 200);
+  assert.deepEqual(calls[3], { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
 });
 
 test("the inbox poll forwards what the mod announced, and nothing else", async t => {

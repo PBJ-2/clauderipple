@@ -5,7 +5,7 @@ import type http from "node:http";
 import qrcode from "qrcode-generator";
 import { DEFAULT_RELAY, loadConfig, newToken, normalizeRelay, pairingUrl, relayPairingUrl, resolveBind, saveConfig, tokenMatches } from "./config.ts";
 import type { HostConfig } from "./config.ts";
-import type { ModInbox } from "./mod-inbox.ts";
+import { validInboxAction, type ModInbox } from "./mod-inbox.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
 
@@ -176,13 +176,9 @@ export class LocalControl {
       if ((route === "/local/inbox/claim" || route === "/local/inbox/result") && req.method === "POST" && this.opts.inbox) {
         let raw: unknown;
         try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid inbox request" }); return; }
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) { json(res, 400, { error: "invalid inbox request" }); return; }
-        const body = raw as Record<string, unknown>;
         const result = route.endsWith("/result");
-        if (typeof body.itemId !== "string" || !/^[\w-]{1,100}$/.test(body.itemId) || Object.keys(body).some(key => key !== "itemId" && (!result || key !== "outcome")) || result && body.outcome !== "submitted" && body.outcome !== "failed") {
-          json(res, 400, { error: "invalid inbox request" }); return;
-        }
-        const ok = result ? this.opts.inbox.result(body.itemId, body.outcome as "submitted" | "failed") : this.opts.inbox.claim(body.itemId);
+        if (!validInboxAction(raw, result)) { json(res, 400, { error: "invalid inbox request" }); return; }
+        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason) : this.opts.inbox.claim(raw.itemId);
         json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "offer unavailable" });
         return;
       }

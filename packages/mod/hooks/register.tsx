@@ -1804,6 +1804,27 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
 
 /** The inbox kinds this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). */
 const INBOX_CAPS = 'command'
+/**
+ * Why a phone offer failed, as a class the host acts on (never the engine's words, which may quote the message).
+ * `drop:stopped` is the engine's refusal while a Stop stands and nobody has typed since: nothing entered.
+ */
+type InboxReason = 'drop:stopped' | 'drop:other' | 'threw' | 'late' | 'no-turn'
+/** The start of the engine's own refusal while a Stop stands (Claude Code 2.1.335: "the session was stopped and nobody has sent input since"). */
+const STOPPED_DROP = 'the session was stopped'
+function dropReason(drop: unknown): InboxReason {
+  return typeof drop === 'string' && drop.startsWith(STOPPED_DROP) ? 'drop:stopped' : 'drop:other'
+}
+/**
+ * Reports a claimed offer's outcome, with why it failed. A router or host that predates reasons answers
+ * 400 to the extra field: the result is sent again without it, so the host still hears the outcome.
+ */
+async function postInboxResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason): Promise<number> {
+  const post = (body: Record<string, string>) => $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const withReason = outcome === 'failed' && reason !== undefined
+  const result = await post({ itemId, outcome, ...(withReason ? { reason } : {}) })
+  if (result.status === 400 && withReason) return (await post({ itemId, outcome })).status
+  return result.status
+}
 /** The command a claimed phone offer is running, until it settles: the inbox poll goes on meanwhile (it is the host's heartbeat). */
 let phoneCommandRunning = false
 
@@ -1820,9 +1841,9 @@ async function runPhoneCommand($: EngineInterface, admin: string, itemId: string
     outcome = 'submitted'
   } catch { /* the host shows the failed item for a deliberate resend */ }
   try {
-    const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId, outcome }) })
+    const status = await postInboxResult($, admin, itemId, outcome, outcome === 'failed' ? 'threw' : undefined)
     // 409: the host already gave this offer up (its result window ran out); that is no poll failure, so polling goes on.
-    if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+    if (status !== 200 && status !== 409) throw new Error(`inbox result HTTP ${status}`)
   } catch {
     inboxRetryAt = await $.clock.now() + 15_000
     await report($, 'phone inbox', 'request failed')
@@ -1867,6 +1888,8 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (claim.status === 409) continue
         if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
         let outcome: 'submitted' | 'failed' = 'failed'
+        // Why it failed, sent with the result: the host retries only what surely did not enter.
+        let reason: InboxReason = 'late'
         try {
           const now = await $.clock.now()
           // A claim answered this late is not submitted: the host may be close to giving up on it.
@@ -1877,19 +1900,21 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
               void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text)
               continue
             }
-            if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted' }
-            else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted' }
+            reason = 'threw'
+            if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted'; else reason = 'no-turn' }
+            else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
             else {
               const sent = await $.prompt.submit({ text: offer.text, asUser: true })
               if (!('drop' in sent)) outcome = 'submitted'
+              else reason = dropReason(sent.drop)
             }
           }
-        } catch { /* The host shows the failed item for a deliberate resend. */ }
+        } catch { /* The host shows the failed item for a deliberate resend; `reason` stays `threw` (or `late`). */ }
         // A command runs beside the poll (above) and is not counted: nothing follows it in until it settles.
         took = true
-        const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId, outcome }) })
+        const status = await postInboxResult($, admin, offer.itemId, outcome, reason)
         // 409: the host already gave this offer up; that is no poll failure, so polling goes on.
-        if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+        if (status !== 200 && status !== 409) throw new Error(`inbox result HTTP ${status}`)
       }
     }
     inboxRetryAt = 0

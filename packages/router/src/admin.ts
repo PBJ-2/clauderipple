@@ -22,6 +22,7 @@
 import crypto from "node:crypto";
 import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
+import { validInboxAction } from "../../remote/src/mod-inbox.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2471,12 +2472,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
           let raw: unknown;
           try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
-          const value = raw as Record<string, unknown>;
-          const result = pathname.endsWith("/result");
-          if (typeof value.itemId !== "string" || !/^[\w-]{1,100}$/.test(value.itemId) || Object.keys(value).some(key => key !== "itemId" && (!result || key !== "outcome")) || result && value.outcome !== "submitted" && value.outcome !== "failed") {
-            sendJson(res, 400, { error: "invalid inbox request" }); return;
-          }
+          // A result may say why it failed (a reason class, never the engine's words).
+          if (!validInboxAction(raw, pathname.endsWith("/result"))) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
         }
         const route = isList ? "inbox" : `inbox/${pathname.endsWith("/claim") ? "claim" : "result"}`;
         const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps);

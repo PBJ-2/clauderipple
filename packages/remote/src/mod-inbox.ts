@@ -12,6 +12,27 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
 export const MOD_CAPS: readonly string[] = ["command"];
 /** `unknown` is the host's own: a command's result window ran out, so nobody knows whether it ran. The mod only reports the other two. */
 export type ModOutcome = "submitted" | "failed" | "unknown";
+/**
+ * Why a mod result failed, as a class (never the engine's words, which may quote the message).
+ * `drop:stopped`: the engine refused the submit because a Stop stands in the session and nobody has typed
+ * since (a definite non-delivery). `drop:other`: any other refusal (a hook's, a host limit). `threw`: the
+ * submit threw, so whether it entered is unknown. `late`: the claim answered too late to submit. `no-turn`:
+ * an abort found no running turn. `timeout` is the host's own: no result came in its window. A mod that
+ * predates reasons sends none.
+ */
+export type ModReason = "drop:stopped" | "drop:other" | "threw" | "late" | "no-turn" | "timeout";
+export const MOD_REASONS: readonly string[] = ["drop:stopped", "drop:other", "threw", "late", "no-turn"];
+
+/** A mod's claim or result body, as the router and the host's local API both accept it. */
+export function validInboxAction(raw: unknown, result: boolean): raw is { itemId: string; outcome?: "submitted" | "failed"; reason?: ModReason } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const body = raw as Record<string, unknown>;
+  if (typeof body.itemId !== "string" || !/^[\w-]{1,100}$/.test(body.itemId)) return false;
+  if (!result) return Object.keys(body).every(key => key === "itemId");
+  if (!Object.keys(body).every(key => key === "itemId" || key === "outcome" || key === "reason")) return false;
+  if (body.outcome !== "submitted" && body.outcome !== "failed") return false;
+  return body.reason === undefined || typeof body.reason === "string" && MOD_REASONS.includes(body.reason);
+}
 /** A slash command may run for minutes (/compact), so its result is waited for longer than a prompt's submit. */
 export const COMMAND_RESULT_MS = 15 * 60_000;
 /** The mod polls its inbox every 1.5 s; a session it has not polled for this long has no mod. */
@@ -27,26 +48,44 @@ export class ModInbox {
   /** Session → what its mod announced on its last read (an older mod announces nothing). */
   private caps = new Map<string, Set<string>>();
   private persist: (offer: ModOffer) => boolean;
-  private finish: (offer: ModOffer, outcome: ModOutcome) => void;
+  private finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void;
   private resultMs: number;
   private commandResultMs: number;
   private onError: (error: unknown) => void;
+  private log: (line: string) => void;
+  /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
+  private quiet = new Set<string>();
   /** Two minutes: a slow submit hook reported failed while it still runs would invite a resend (2026-10-27). */
-  constructor(persist: (offer: ModOffer) => boolean, finish: (offer: ModOffer, outcome: ModOutcome) => void, resultMs = 120_000, onError: (error: unknown) => void = console.error, commandResultMs = COMMAND_RESULT_MS) {
-    this.persist = persist; this.finish = finish; this.resultMs = resultMs; this.onError = onError; this.commandResultMs = commandResultMs;
+  constructor(persist: (offer: ModOffer) => boolean, finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void, resultMs = 120_000, onError: (error: unknown) => void = console.error, commandResultMs = COMMAND_RESULT_MS, log: (line: string) => void = () => {}) {
+    this.persist = persist; this.finish = finish; this.resultMs = resultMs; this.onError = onError; this.commandResultMs = commandResultMs; this.log = log;
+  }
+
+  /**
+   * One line in the host's log per offer, claim and result: the session's id prefix, the item, what
+   * happened and why. Never the message: the offer's text and command stay out.
+   */
+  private note(offer: ModOffer, what: string): void {
+    try { this.log(`[mod inbox] ${what} s=${offer.sessionId.slice(0, 8)} item=${offer.itemId} kind=${offer.kind ?? "prompt"}`); } catch { /* a log line never fails the inbox */ }
   }
 
   /** Sets the timer that ends a claimed offer nobody reported on: a prompt failed, a command unknown (it may still be running). */
   private giveUp(itemId: string, offer: ModOffer): ReturnType<typeof setTimeout> {
     const command = offer.kind === "command";
-    return setTimeout(() => { try { this.result(itemId, command ? "unknown" : "failed"); } catch (error) { this.onError(error); } }, command ? this.commandResultMs : this.resultMs);
+    return setTimeout(() => { try { this.result(itemId, command ? "unknown" : "failed", "timeout"); } catch (error) { this.onError(error); } }, command ? this.commandResultMs : this.resultMs);
   }
 
   offer(offer: ModOffer, waitMs: number): Promise<"claimed" | "withdrawn" | "expired"> | null {
     if (this.offers.has(offer.itemId)) return null;
+    if (!this.quiet.has(offer.itemId)) this.note(offer, "offer");
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         this.offers.delete(offer.itemId);
+        // Offered again and again to a mod that does not take it: the first expiry is logged, the repeats are not.
+        if (!this.quiet.has(offer.itemId)) {
+          this.note(offer, "expired");
+          this.quiet.add(offer.itemId);
+          while (this.quiet.size > 200) this.quiet.delete(this.quiet.values().next().value!);
+        }
         resolve("expired");
       }, waitMs);
       this.offers.set(offer.itemId, { offer, claimed: false, resolve, timer });
@@ -89,20 +128,24 @@ export class ModInbox {
     if (!state || state.claimed) return false;
     state.claimed = true;
     clearTimeout(state.timer);
+    this.quiet.delete(itemId);
     try {
       if (!this.persist(state.offer)) {
         state.claimed = false;
         this.offers.delete(itemId);
+        this.note(state.offer, "claim refused");
         state.resolve("withdrawn");
         return false;
       }
     } catch (error) {
+      this.note(state.offer, "claim persist-failed");
       // Persistence may have reached disk before failing: never fall back to a second writer.
       state.timer = this.giveUp(itemId, state.offer);
       state.resolve("claimed");
       throw error;
     }
     state.timer = this.giveUp(itemId, state.offer);
+    this.note(state.offer, "claim ok");
     state.resolve("claimed");
     return true;
   }
@@ -112,14 +155,17 @@ export class ModInbox {
     if (!state || state.claimed) return false;
     clearTimeout(state.timer);
     this.offers.delete(itemId);
+    this.quiet.delete(itemId);
     state.resolve("withdrawn");
     return true;
   }
 
-  result(itemId: string, outcome: ModOutcome): boolean {
+  /** The claimed offer's outcome; `reason` says why a failure failed (a mod that predates reasons gives none). */
+  result(itemId: string, outcome: ModOutcome, reason?: ModReason): boolean {
     const state = this.offers.get(itemId);
     if (!state?.claimed) return false;
-    this.finish(state.offer, outcome);
+    this.note(state.offer, `result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
+    this.finish(state.offer, outcome, reason);
     clearTimeout(state.timer);
     this.offers.delete(itemId);
     return true;

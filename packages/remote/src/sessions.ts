@@ -38,7 +38,7 @@ interface BridgePending {
   rules: ReturnType<typeof sessionPermissionRules>;
 }
 import { SendQueue, WithdrawnError, type QueueItem } from "./queue.ts";
-import { ModInbox, type ModOffer, type ModOutcome } from "./mod-inbox.ts";
+import { ModInbox, type ModOffer, type ModOutcome, type ModReason } from "./mod-inbox.ts";
 import { modPhotoText, readModPhotoText, removeModPhotos, writeModPhotos } from "./mod-photos.ts";
 import { SettingsJobs, settingsEffort, settingsModel, type SettingsJob, type SettingsJobOutcome } from "./settings-jobs.ts";
 import { DesktopSettings, type AppSettings } from "./desktop-settings.ts";
@@ -742,7 +742,7 @@ export class Sessions {
         this.opts.onSessions();
       }
       return claimed;
-    }, (offer, outcome) => offer.kind === "abort" ? this.finishAbort(offer, outcome) : this.finishMod(offer, outcome), opts.modResultMs, undefined, opts.modCommandResultMs);
+    }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line));
     this.approvals = new Approvals(() => this.now());
     this.sendQueue.retryFailures("Claude 앱에서 열려 있는 세션에 지금은 보낼 수 없습니다.", "desktop_waiting");
     this.sendQueue.retryFailures(DESKTOP_BLOCKED, "desktop_waiting");
@@ -2547,7 +2547,7 @@ export class Sessions {
     });
   }
 
-  private finishAbort(offer: ModOffer, outcome: ModOutcome): void {
+  private finishAbort(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
     const done = this.abortWaiters.get(offer.itemId);
     this.abortWaiters.delete(offer.itemId);
     done?.(outcome === "submitted");
@@ -2723,7 +2723,7 @@ export class Sessions {
     return undefined;
   }
 
-  private finishMod(offer: ModOffer, outcome: ModOutcome): void {
+  private finishMod(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
     const id = this.modOwners.get(offer.itemId);
     if (!id) throw new Error("Missing mod offer owner");
     if (offer.kind === "clear") return this.finishClear(id, offer, outcome);
