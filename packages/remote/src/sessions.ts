@@ -17,7 +17,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -580,8 +580,9 @@ export class Sessions {
   private askedWrapUps = new Map<string, string>();
   /** Sessions whose newest Claude app turn ended on a blocked wrap_up question nobody answered yet.
    * The question's own state — read from the transcript — not the attention flag, which a phone
-   * opening the session clears while the session still waits for the answer. */
-  private blockedQuestions = new Set<string>();
+   * opening the session clears while the session still waits for the answer. Each with when it was
+   * asked: it counts as work for WATCH_QUESTION_MS, not for as long as nobody answers. */
+  private blockedQuestions = new Map<string, number>();
   /** Last moment any session was seen working; `workActive` keeps its answer true for a short tail
    * after a turn ends, so a fast turn between two polls still arms the relay's dead-man switch. */
   private lastBusyAt: number | null = null;
@@ -755,7 +756,7 @@ export class Sessions {
       this.attention.set(id, attention);
       // A question persisted here may still be waiting; the first transcript read in
       // refreshStatuses confirms it or clears it, but the dead-man switch must not drop it before then.
-      if (attention.reason === "question") this.blockedQuestions.add(id);
+      if (attention.reason === "question") this.blockedQuestions.set(id, Number.isFinite(attention.at) ? attention.at : this.now());
     }
     for (const id of listState?.archived ?? []) this.archived.add(id);
     for (const [id, at] of Object.entries(listState?.readAt ?? {})) if (typeof at === "number" && Number.isFinite(at)) this.readAt.set(id, at);
@@ -1394,11 +1395,12 @@ export class Sessions {
       this.statuses.set(s.id, { size, status });
       // A blocked question nobody has answered is still work the person owes, and a newer message
       // (which resets the transcript read) or a wrap_up without an ask ends it.
-      if (wrap?.ask && wrap.blocked) this.blockedQuestions.add(s.id); else this.blockedQuestions.delete(s.id);
+      if (wrap?.ask && wrap.blocked) this.blockedQuestions.set(s.id, wrap.at ?? this.blockedQuestions.get(s.id) ?? this.now());
+      else this.blockedQuestions.delete(s.id);
       if ((cached?.status ?? "") !== status) changed = true;
     }
     for (const id of this.statuses.keys()) if (!seen.has(id)) this.statuses.delete(id);
-    for (const id of this.blockedQuestions) if (!seen.has(id)) this.blockedQuestions.delete(id);
+    for (const id of this.blockedQuestions.keys()) if (!seen.has(id)) this.blockedQuestions.delete(id);
     if (changed) this.opts.onSessions();
   }
 
@@ -1420,7 +1422,7 @@ export class Sessions {
     const found = wrap === undefined ? this.desktopWrapUp(id) : wrap;
     if (!found?.ask || !found.blocked || this.askedWrapUps.get(id) === found.key) return null;
     this.askedWrapUps.set(id, found.key);
-    this.blockedQuestions.add(id);
+    this.blockedQuestions.set(id, found.at ?? this.now());
     return { reason: "question", at: this.now() };
   }
 
@@ -1654,8 +1656,10 @@ export class Sessions {
     for (const state of this.macStates.values()) if (BUSY.has(state.state) || state.permission || state.background) return true;
     // A question the Claude app's wrap_up left is a stopped turn that waits for the person (issue #82).
     // Read from the question's own pending state: a phone opening the session clears the attention
-    // flag (markSeen), but the session still waits for that answer.
-    if (this.blockedQuestions.size > 0) return true;
+    // flag (markSeen), but the session still waits for that answer. Only a fresh one: a question
+    // nobody has answered for WATCH_QUESTION_MS is not this computer working, and two left for days
+    // kept every sleep reporting "PC disconnected" (2026-12-03..07).
+    for (const askedAt of this.blockedQuestions.values()) if (this.now() - askedAt < WATCH_QUESTION_MS) return true;
     for (const attention of this.attention.values()) if (attention.reason === "permission") return true;
     return false;
   }

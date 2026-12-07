@@ -11,7 +11,7 @@ import { Sessions } from "../src/sessions.ts";
 import { PermissionQueue } from "../src/permissions.ts";
 import { BridgeClient } from "../src/bridge-client.ts";
 import type { DesktopProcess } from "../src/desktop.ts";
-import { WATCH_IDLE_MS } from "../src/protocol.ts";
+import { WATCH_IDLE_MS, WATCH_QUESTION_MS } from "../src/protocol.ts";
 import type { AlertBody } from "../src/protocol.ts";
 import { firstSentence, wrapUpFields, WRAP_LIMITS } from "../src/wrap-up.ts";
 import { pushFor } from "../src/push.ts";
@@ -135,6 +135,31 @@ test("opening a blocked question does not disarm the dead-man switch", async t =
   assert.equal(f.sessions.workActive(), true, "the idle tail starts when the question is answered");
   f.advance(WATCH_IDLE_MS + 1);
   assert.equal(f.sessions.workActive(), false, "an answered question lets the idle window end");
+});
+
+test("a blocked question left unanswered stops counting as work after WATCH_QUESTION_MS", async t => {
+  const f = fixture(t, { tail: [wrapUp({ recap: "Fixed it.", ask: "Restart the router?", blocked: true }), done] });
+  await f.poll();
+  f.advance(); f.setStatus("idle");
+  await f.poll();
+  f.advance(WATCH_QUESTION_MS - 10_000);
+  assert.equal(f.sessions.workActive(), true, "a fresh question still keeps the PC watched");
+  // Nobody answered for half an hour: the person is not about to, and nothing runs here. (The
+  // check above was itself an observation of work, so the usual idle tail runs after it.)
+  f.advance(10_000 + WATCH_IDLE_MS);
+  assert.equal(f.sessions.workActive(), false, "a stale question no longer arms the dead-man switch");
+  await f.poll();
+  assert.equal(f.sessions.workActive(), false, "a later read of the same transcript does not make it fresh again");
+});
+
+test("a question asked days ago does not arm the dead-man switch when the host reads it", async t => {
+  // As found on 2026-12-08: a Claude app session idle since 11-28 with its blocked question unanswered.
+  const asked = { ...wrapUp({ recap: "Submitted.", ask: "Submit 1.1.1 for full release?", blocked: true }), timestamp: new Date(Date.now() - 10 * 86_400_000).toISOString() };
+  const f = fixture(t, { tail: [asked, done], status: "idle" });
+  await f.poll();
+  f.advance();
+  await f.poll();
+  assert.equal(f.sessions.workActive(), false);
 });
 
 test("a desktop-only turn clears stale question attention when work restarts and marks its new finish", async t => {

@@ -754,8 +754,9 @@ export class BackgroundTasks {
   }
 }
 
-/** A turn's wrap_up with its tool_use id, so one question is raised once however often it is read. */
-export interface TurnWrapUp extends WrapUpFields { key: string }
+/** A turn's wrap_up with its tool_use id, so one question is raised once however often it is read;
+ * `at` is when the transcript says it was written (epoch ms), when it says. */
+export interface TurnWrapUp extends WrapUpFields { key: string; at?: number }
 
 export class DesktopSessions {
   private opts: DesktopOptions;
@@ -1344,7 +1345,8 @@ export class DesktopSessions {
           const block = object(value);
           if (block?.type !== "tool_use" || block.name !== WRAP_TOOL) continue;
           const input = object(block.input);
-          if (input) found = { ...wrapUpFields(input), key: str(block.id) || str(r.uuid) };
+          const at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+          if (input) found = { ...wrapUpFields(input), key: str(block.id) || str(r.uuid), ...(Number.isFinite(at) ? { at } : {}) };
         }
       }
       return found;
