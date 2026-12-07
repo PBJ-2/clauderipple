@@ -121,6 +121,12 @@ export const WATCH_REARM_MIN_MS = 5_000;
  */
 export const WATCH_WAKE_GAP_MS = 90_000;
 export const WATCH_SETTLE_MS = 120_000;
+/**
+ * The long gap alone misses a closed lid's chain of ~45 s dark wakes with 5-15 s sleeps between
+ * them, so the host also reads the kernel's sleep record (macOS) and compares wall time with a clock
+ * that stops in sleep (Linux): wall time this far ahead of it is a sleep (src/watch.ts `clock`).
+ */
+export const WATCH_SLEEP_SKEW_MS = 5_000;
 /** The room keeps at most this many Expo tokens per host. */
 export const WATCH_TOKENS_MAX = 10;
 /** The relay's own pushes live about an hour: the outage is long past by the time they are stale. */

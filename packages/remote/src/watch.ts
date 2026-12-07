@@ -8,8 +8,9 @@
 // outage length is `now - firedAt`), and one push the first time the "Claude login expired" problem
 // meets active work in each occurrence while this computer holds it. Both use ExpoNotifier's send
 // path and fixed copy from OUTAGE_COPY.
+import { execFileSync } from "node:child_process";
 import { readJson, writeFileAtomic } from "./fsutil.ts";
-import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, WATCH_WAKE_GAP_MS, outageMinutes } from "./protocol.ts";
+import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_SLEEP_SKEW_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, WATCH_WAKE_GAP_MS, outageMinutes } from "./protocol.ts";
 import type { HostControlMsg } from "./protocol.ts";
 
 export interface WatchDeps {
@@ -26,6 +27,17 @@ export interface WatchDeps {
   /** Where the last reported `firedAt` is kept, so a host restart cannot send the same notice twice. */
   stateFile?: string;
   now?: () => number;
+  /**
+   * A clock that stops while the computer sleeps (Linux's CLOCK_MONOTONIC, which `performance.now()`
+   * reads there): wall time running ahead of it by WATCH_SLEEP_SKEW_MS between two readings is a
+   * sleep. Left out, only the other two tests apply. On macOS Node's clocks keep counting through
+   * sleep (measured 2026-12-08: `process.hrtime` matched wall time since boot across 48 h of sleep),
+   * so there this test sees nothing and `lastWake` does the work.
+   */
+  monotonic?: () => number;
+  /** The kernel's record of the last sleep/wake (macOS `kern.sleeptime`/`kern.waketime`, macLastWake),
+   * or null when unreadable. Only a change matters: every sleep, dark wakes included, writes a new value. */
+  lastWake?: () => number | null;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
   log?: (line: string) => void;
@@ -47,6 +59,10 @@ export class RelayWatch {
   private primed = false;
   /** The last tick or hello; a gap of WATCH_WAKE_GAP_MS since then means the computer slept. */
   private lastClockAt: number | null = null;
+  /** `monotonic()` at lastClockAt. */
+  private lastMonoAt: number | null = null;
+  /** The last `lastWake()` reading; a different one means the computer slept and woke since. */
+  private wakeMark: number | null = null;
   /** When the computer last came back from sleep; null when it has not slept in this process. */
   private wokeAt: number | null = null;
   /** An outage the room told us about while the computer had not settled: reported once it has. */
@@ -168,10 +184,29 @@ export class RelayWatch {
     if (!cleared) this.deps.send({ t: "cleared", firedAt });
   }
 
-  /** Notice a sleep: timers that ran WATCH_WAKE_GAP_MS late mean the computer was not running. */
+  /**
+   * Notice every sleep, however short. A closed lid sleeps in a chain of dark wakes ~45 s long with
+   * sleeps of 5-15 s between them (pmset, 2026-12-04): no tick gap reaches WATCH_WAKE_GAP_MS, so the
+   * gap test alone left `wokeAt` at the first wake, the host "settled" inside the chain, said
+   * `cleared` (a "connected again" push), re-armed, slept, and the room pushed "disconnected" again
+   * — 17 false pairs in five days. And a timer whose deadline passes during a short sleep fires on
+   * time on a clock that counts sleep, so lateness proves nothing either way; a stalled event loop
+   * is late without sleeping. So three tests, any one enough: the kernel's wake record changed
+   * (macOS), wall time ran ahead of a clock that stops in sleep (Linux), or the old long gap.
+   */
   private clock(now: number): void {
-    if (this.lastClockAt !== null && now - this.lastClockAt >= WATCH_WAKE_GAP_MS) this.wokeAt = now;
+    const mono = this.deps.monotonic?.() ?? null;
+    let wake: number | null = null;
+    try { wake = this.deps.lastWake?.() ?? null; } catch { /* unreadable: the other tests remain */ }
+    if (this.lastClockAt !== null) {
+      const gap = now - this.lastClockAt;
+      const skew = mono !== null && this.lastMonoAt !== null ? gap - (mono - this.lastMonoAt) : 0;
+      const woke = wake !== null && this.wakeMark !== null && wake !== this.wakeMark;
+      if (gap >= WATCH_WAKE_GAP_MS || skew >= WATCH_SLEEP_SKEW_MS || woke) this.wokeAt = now;
+    }
     this.lastClockAt = now;
+    this.lastMonoAt = mono;
+    if (wake !== null) this.wakeMark = wake;
   }
 
   /** The computer has not slept in this process, or has stayed awake WATCH_SETTLE_MS since it woke. */
@@ -215,6 +250,32 @@ export class RelayWatch {
 }
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+/**
+ * `sysctl -n kern.sleeptime kern.waketime` → two `{ sec = 1796648171, usec = 393168 } Mon Dec  7 …`
+ * lines; the later of them in ms, null when neither is usable.
+ */
+export function parseWakeTime(text: string): number | null {
+  let latest: number | null = null;
+  for (const match of text.matchAll(/sec\s*=\s*(\d+),\s*usec\s*=\s*(\d+)/g)) {
+    const at = Number(match[1]) * 1000 + Math.floor(Number(match[2]) / 1000);
+    if (latest === null || at > latest) latest = at;
+  }
+  return latest;
+}
+
+/**
+ * The kernel's sleep/wake record on macOS. The kernel stamps the moment it goes to sleep and the
+ * moment it wakes, dark wakes included; both are read before the calendar is resynced, so on this
+ * Mac they sit a fraction of a second apart near the start of the sleep (2026-12-07: sleeptime
+ * 21:56:11.26, waketime 21:56:11.39 for a 6 s sleep), never at the real wake — only a change is
+ * used. The sleep stamp is read too, so a dark wake is seen even if the wake stamp were full-wake
+ * only. One short process per tick (the away check already runs `ioreg` as often).
+ */
+export function macLastWake(): number | null {
+  try { return parseWakeTime(execFileSync("/usr/sbin/sysctl", ["-n", "kern.sleeptime", "kern.waketime"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] })); }
+  catch { return null; }
+}
 
 /**
  * The "Claude login expired" problem is a host state (HostInfo.desktopProblem). One push goes out

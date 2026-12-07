@@ -28,7 +28,7 @@ import { Notifier, loadVapid, webPushSender } from "./push.ts";
 import { ExpoNotifier, expoSender } from "./expo-push.ts";
 import { RelayHost, loadHostKey } from "./relay.ts";
 import type { WsLike } from "./relay.ts";
-import { DesktopProblemAlert, RelayWatch } from "./watch.ts";
+import { DesktopProblemAlert, RelayWatch, macLastWake } from "./watch.ts";
 import { OUTAGE_COPY, WATCH_TTL_S, recoveredBody } from "./protocol.ts";
 import { RouterClient } from "./router.ts";
 import { keepWorkerAccountsFresh } from "./worker-labels.ts";
@@ -205,6 +205,9 @@ async function runHost(): Promise<void> {
     send: (msg) => relayHost?.control(msg) ?? false,
     recover: (minutes) => expoNotifier.system((lang) => recoveredBody(lang, minutes), WATCH_TTL_S),
     stateFile: path.join(dir, "watch.json"),
+    // Every sleep, a dark wake's few seconds included, must reset the settle time (watch.ts `clock`).
+    monotonic: () => performance.now(),
+    ...(process.platform === "darwin" ? { lastWake: macLastWake } : {}),
     log,
   });
   // Mac sessions the host is not tailing push only while the Mac is away (screen locked or idle).

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DesktopProblemAlert, RelayWatch } from "../src/watch.ts";
+import { DesktopProblemAlert, RelayWatch, parseWakeTime } from "../src/watch.ts";
 import type { WatchDeps } from "../src/watch.ts";
 import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, outageBody, recoveredBody } from "../src/protocol.ts";
 import type { HostControlMsg } from "../src/protocol.ts";
@@ -16,8 +16,12 @@ const TOKENS = [
   { token: "ExpoPushToken[two]", lang: "en" as const },
 ];
 
-function fakeWatch(overrides: Partial<WatchDeps> = {}) {
+/** `undefined` takes a dependency away (a computer that offers no such clock). */
+function fakeWatch(overrides: { [K in keyof WatchDeps]?: WatchDeps[K] | undefined } = {}) {
   let now = 5_000_000;
+  // A clock that stops in sleep (Linux) and the kernel's sleep record (macOS); `advance` is time awake.
+  let mono = 1_000;
+  let wakeRecord = 1_796_000_000_000;
   let active = true;
   const sent: HostControlMsg[] = [];
   const recovered: number[] = [];
@@ -28,12 +32,16 @@ function fakeWatch(overrides: Partial<WatchDeps> = {}) {
     send: (msg) => { sent.push(msg); return true; },
     recover: (minutes) => { recovered.push(minutes); },
     now: () => now,
-    ...overrides,
+    monotonic: () => mono,
+    lastWake: () => wakeRecord,
+    ...overrides as Partial<WatchDeps>,
   });
   return {
     watch, sent, recovered,
     setActive: (next: boolean) => { active = next; },
-    advance: (ms: number) => { now += ms; },
+    advance: (ms: number) => { now += ms; mono += ms; },
+    /** Asleep for `ms`: wall time moves, the kernel stamps the sleep, and `monotonic` stops unless told it counts sleep (macOS). */
+    sleep: (ms: number, monoCountsSleep = false) => { now += ms; if (monoCountsSleep) mono += ms; wakeRecord += 1_000; },
     now: () => now,
     tick: () => watch.tick(),
   };
@@ -134,6 +142,70 @@ test("a short sleep with work active does not re-arm the watch on a dark wake", 
   assert.equal(f.sent.filter((m) => m.t === "watch").length, 1, "not re-armed before the computer settles");
   awake(f, WATCH_TICK_MS);
   assert.equal(f.sent.at(-1)?.t, "watch", "re-armed once settled");
+});
+
+/**
+ * A closed lid on 2026-12-04 00:10-00:28 (pmset): dark wakes of ~45 s with 7-12 s sleeps between
+ * them, never a tick gap near WATCH_WAKE_GAP_MS. `only` says which sleep test the computer offers.
+ */
+function darkWakeChain(only: "kernel" | "monotonic") {
+  const f = fakeWatch(only === "kernel" ? { monotonic: undefined } : { lastWake: undefined });
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "work arms the watch before the lid closes");
+  f.sleep(15 * 60_000, only === "kernel");
+  const firedAt = f.now() - 12 * 60_000;
+  f.tick();
+  f.watch.hello(firedAt);
+  // Twelve minutes of the chain: far past WATCH_SETTLE_MS of wall time since the first wake.
+  for (let cycle = 0; cycle < 13; cycle++) {
+    awake(f, 40_000);
+    f.sleep(10_000, only === "kernel");
+    f.tick();
+  }
+  assert.deepEqual(f.recovered, [], "no 'connected again' inside a chain of dark wakes");
+  assert.equal(f.sent.filter((m) => m.t === "cleared").length, 0, "the room keeps firedAt, so it cannot alert again");
+  assert.equal(f.sent.filter((m) => m.t === "watch").length, 1, "never re-armed inside the chain");
+  // Opened and left awake: one notice, one clear, and work re-arms.
+  awake(f, WATCH_SETTLE_MS);
+  assert.equal(f.recovered.length, 1);
+  assert.deepEqual(f.sent.filter((m) => m.t === "cleared"), [{ t: "cleared", firedAt }]);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+}
+
+test("a closed lid's dark wakes under 90 s apart never settle the host (macOS: the kernel's sleep record)", () => darkWakeChain("kernel"));
+test("a closed lid's dark wakes under 90 s apart never settle the host (Linux: a clock that stops in sleep)", () => darkWakeChain("monotonic"));
+
+test("a late timer without a sleep is not a wake, so real work keeps its watch armed", () => {
+  const f = fakeWatch();
+  f.tick();
+  // A blocked event loop: the tick comes 20 s late, but no clock says the computer slept.
+  f.advance(30_000);
+  f.tick();
+  // Then half an hour of steady work: the watch is renewed and never taken away, so a host that
+  // vanishes now (a dead battery, a crash, a lost network) is still reported by the room.
+  awake(f, 30 * 60_000);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0);
+  assert.ok(f.sent.filter((m) => m.t === "watch").length > 20);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+});
+
+test("the kernel's sleep record is read as sleep/wake times and only its change counts", () => {
+  const text = "{ sec = 1796648171, usec = 264623 } Mon Dec  7 21:56:11 2026\n{ sec = 1796648171, usec = 393168 } Mon Dec  7 21:56:11 2026\n";
+  assert.equal(parseWakeTime(text), 1796648171393);
+  assert.equal(parseWakeTime(""), null);
+  let record: number | null = null;
+  const f = fakeWatch({ lastWake: () => record, monotonic: undefined });
+  f.tick();
+  awake(f, WATCH_SETTLE_MS);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "an unreadable record changes nothing");
+  record = 5;
+  f.advance(WATCH_TICK_MS);
+  f.tick();
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "the first reading is a baseline, not a wake");
+  record = 6;
+  f.advance(WATCH_TICK_MS);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "a new record is a sleep: the watch waits for the computer to settle");
 });
 
 test("an outage already reported is cleared at once, even on a dark wake", () => {
