@@ -35,6 +35,8 @@ export const AGY_STALL_MS = 10 * 60_000;
 const COMMIT_MS = 15_000;
 /** The keepalive cadence the translated adapters use for a quiet stream. */
 const PING_MS = 15_000;
+/** After agy exits, how long its output may still arrive before our ends of the pipes are let go. */
+const AGY_DRAIN_MS = 500;
 /** After SIGTERM, how long a task's process group has before SIGKILL. */
 const KILL_GRACE_MS = 5_000;
 /** Remembered agy conversations, one per Claude Code worker conversation. */
@@ -338,12 +340,17 @@ function resultOf(event: Record<string, unknown>): AgyResult | undefined {
   return undefined;
 }
 
-/** Stop a task and everything it started: its process group on POSIX, its tree on Windows. */
+/**
+ * Stop a task and everything it started: its process group on POSIX, its tree on Windows. On POSIX
+ * the group is signalled even after agy itself has exited — what it left running is still in it, and
+ * a group id is not reused while any member lives. Windows may hand an exited child's pid to an
+ * unrelated process at once, so `taskkill /T` is sent only while agy runs (cli/src/bounded-exec.ts).
+ */
 function killTree(child: ChildProcess): void {
   const pid = child.pid;
-  if (pid === undefined || child.exitCode !== null) return;
+  if (pid === undefined) return;
   if (process.platform === "win32") {
-    execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    if (child.exitCode === null && child.signalCode === null) execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
     return;
   }
   try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* gone */ } }
@@ -408,11 +415,16 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
       run.stderr = (run.stderr + chunk).slice(-MAX_STDERR);
     });
     let settled = false;
+    let drain: NodeJS.Timeout | undefined;
     const finish = (code: number | null, error?: NodeJS.ErrnoException): void => {
       if (settled) return;
       settled = true;
       if (stall) clearTimeout(stall);
+      if (drain) clearTimeout(drain);
       opts.signal.removeEventListener("abort", onAbort);
+      // Something agy started may still hold our pipes; they are ours to let go of (ARCHITECTURE §5).
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       if (carry) line(carry);
       for (const raw of run.stderr.split(/\r?\n/)) {
         const match = /^AGY_ERROR:\s*(\{.*\})\s*$/.exec(raw.trim());
@@ -422,6 +434,12 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
       resolve({ ...run, code, ...(error ? { spawnError: error } : {}) });
     };
     child.once("error", (error: NodeJS.ErrnoException) => finish(null, error));
+    // Settled when agy exits, not when its pipes close: a process it left running in the background
+    // inherits stdout/stderr, and `close` would wait for that process — for ever, for a dev server.
+    // What agy itself wrote is read for a short drain first, then our ends are destroyed.
+    child.once("exit", (code) => {
+      drain = setTimeout(() => finish(code), AGY_DRAIN_MS);
+    });
     child.once("close", (code) => finish(code));
   });
 }

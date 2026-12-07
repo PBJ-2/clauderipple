@@ -2692,7 +2692,12 @@ the worker's working directory — and Claude Code gets back one assistant text 
 - **No total limit, a stall limit.** agy runs with `--print-timeout 0`; the process group is killed
   (Windows: `taskkill /T /F`) when nothing — no stream-json event, no stderr byte — arrives for 10
   minutes (529 overloaded, retryable), or when the client disconnects. Concurrent worker turns each run
-  their own `agy`; there is no lock or queue.
+  their own `agy`; there is no lock or queue. agy runs in its own process group (`detached`), and the
+  run is settled when agy **exits**, after a 500 ms drain of its output, with our pipe ends then
+  destroyed — never on `close`: a process agy left running in the background (a dev server, a
+  watcher) inherits stdout/stderr, and `close` would wait for it (§5, the inherited-pipe failure). On
+  POSIX a stop signals the group even after agy has exited, so what it left is stopped too; on
+  Windows `taskkill /T` is sent only while agy runs (pid reuse).
 - **stream-json shape (assumed, from agy's changelog and `agy usage --json`; not measured on a real
   task):** NDJSON with typed `init`, `step_update` and terminal `result` events; the result is taken
   to be the `--output-format json` object (`conversation_id`, `status: "SUCCESS"`, `response`,

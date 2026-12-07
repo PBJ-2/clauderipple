@@ -323,6 +323,38 @@ test("a worker that leaves stops its agy task", async () => {
   assert.throws(() => process.kill(pid, 0), "the task's process was killed");
 });
 
+test("a process agy leaves running with its pipes does not hold the answer", async () => {
+  // agy starts a background process that inherits stdout/stderr (a dev server, a watcher), then
+  // finishes. Its pipes stay open as long as that process lives, so `close` never comes.
+  const leftover = `const { spawn } = await import("node:child_process"); const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "inherit", "inherit"] }); bg.unref(); fs.writeFileSync("bg.pid", String(bg.pid));`;
+  const cwd = workdir();
+  const fake = fakeAgy(`${leftover}\n${SUCCESS}`);
+  const t0 = Date.now();
+  const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "x" }]));
+  const background = Number(fs.readFileSync(path.join(cwd, "bg.pid"), "utf8"));
+  try {
+    assert.equal(served.status, 200);
+    assert.match(answer(served.text), /^Did the task\./);
+    assert.ok(Date.now() - t0 < 5_000, `answered ${Date.now() - t0} ms after start, not when the background process ended`);
+  } finally {
+    try { process.kill(background, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
+test("a stall stops agy's whole process group, the tools it started included", async () => {
+  const cwd = workdir();
+  const fake = fakeAgy(`const { spawn } = await import("node:child_process"); const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }); fs.writeFileSync("bg.pid", String(bg.pid)); out({ event: "init", conversation_id: "conv-g" }); setInterval(() => {}, 1000);`);
+  const served = await serve(adapter(fake.cli, { stallMs: 400 }), request(cwd, [{ role: "user", content: "x" }]));
+  const background = Number(fs.readFileSync(path.join(cwd, "bg.pid"), "utf8"));
+  try {
+    assert.notEqual(served.status, 200);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.throws(() => process.kill(background, 0), "the tool agy started was stopped with it");
+  } finally {
+    try { process.kill(background, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
 test("concurrent worker turns each run their own agy at the same time", async () => {
   const fake = fakeAgy(`await sleep(400);\n${SUCCESS}`);
   const a = adapter(fake.cli);
