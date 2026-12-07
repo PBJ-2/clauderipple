@@ -7,6 +7,7 @@ import { QUICK_PROMPT } from '../hooks/handoff'
 import { steersTurn, stopsTurn } from '../hooks/inbox'
 import { childIdOf, imagesMayRide } from '../hooks/desktop-create'
 import { CACHE_MEMORY_PREFIX } from '../hooks/cache'
+import { utf8Bytes } from '../hooks/desktop-activity'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -5384,13 +5385,16 @@ test('a mod that has seen no input yet reads the conversation: an image a recent
 })
 
 // ---- live activity for the phone (desktop-activity.ts, activityV1) -------------------------------------------------
-type ActivityBody = { session: string; producer: string; generation: number; seq: number; status?: { turnId: string; phase: string; tool?: { id: string; name: string; input?: Record<string, unknown> }; caption?: string | null } | null; tools?: { id: string; name: string; scope: string; state: string; reason?: string; startedAt?: number; endedAt?: number; input?: Record<string, unknown> }[] }
+type ActivityBody = { session: string; producer: string; generation: number; seq: number; status?: { turnId: string; phase: string; tool?: { id: string; name: string; input?: Record<string, unknown> }; caption?: string | null } | null; tools?: { id: string; name: string; scope: string; state: string; reason?: string; untimed?: boolean; startedAt?: number; endedAt?: number; input?: Record<string, unknown> }[] }
 /** The pushes the mod sends to /api/phone-activity, as the router would receive them; `status` is what it answers. */
-function activityPushes(on: On, status: () => number = () => 200) {
+function activityPushes(on: On, status: (body: string) => number | { status: number; text: string } = () => 200) {
   const pushes: ActivityBody[] = []
   on('http.fetch', { url: /\/api\/phone-activity$/ }, ($, e) => {
-    pushes.push(JSON.parse(e.init?.body as string))
-    return { value: { ok: status() === 200, status: status(), headers: {}, text: '{"ok":true}' } }
+    const body = e.init?.body as string
+    const answer = status(body)
+    const { status: code, text } = typeof answer === 'number' ? { status: answer, text: answer === 200 ? '{"ok":true}' : '{"error":"no"}' } : answer
+    pushes.push(JSON.parse(body))
+    return { value: { ok: code === 200, status: code, headers: {}, text } }
   })
   return pushes
 }
@@ -5560,4 +5564,141 @@ test('live activity: a terminal session of the same CLI reports nothing', async 
   await $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput).catch(() => undefined)
   await b.clock.advance(10_000)
   expect(pushes).toHaveLength(0)
+})
+
+test('live activity: work queued before a /clear is sent under the old conversation\'s session and generation, the new one\'s under its own', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  // The clear lands inside the 60 ms push window: nothing of turn-1 has left yet.
+  expect(pushes).toHaveLength(0)
+  await $.classic.SessionStart({ source: 'clear', session_id: 'session-new' } as never)
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  expect(where('/work/a.md')).toEqual(['session-test@0'])
+  expect(where('/work/b.md')).toEqual(['session-new@1'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}@${p.generation}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses).toContain('session-test@0:turn-1:idle')
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('session-new@1:'))).toBe(true)
+  expect(statuses.some(s => s.startsWith('session-new@1:turn-1'))).toBe(false)
+})
+
+test('live activity: a call\'s time starts again when its permission ask is answered, so the wait is not its time; a refused call has no time', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  const engine = $
+  let allow = true
+  // The dialog: the person takes 2 s to answer.
+  on('classic.PermissionRequest', async () => { await b.clock.sleep(2_000); return {} })
+  // The call: the engine raises its ask, then the tool runs for 1 s (or is refused).
+  on('tool.call', async ($, e) => {
+    await engine.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: (e as { file_path: string }).file_path }, permission_suggestions: [] } as never)
+    if (!allow) return { deny: 'The user declined' }
+    await b.clock.sleep(1_000)
+    return { result: 'ok' } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  // Waiting on the person: running, with no clock.
+  const waiting = rowsOf(pushes, pushes.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!
+  expect(waiting).toMatchObject({ state: 'running', untimed: true })
+  expect(waiting.startedAt).toBeUndefined()
+  await b.clock.advance(2_100)
+  await call
+  await b.clock.advance(100)
+  const done = pushes.flatMap(p => p.tools ?? []).filter(row => row.input?.file_path === '/work/a.md').at(-1)!
+  expect(done.state).toBe('done')
+  expect(done.endedAt! - done.startedAt!).toBe(1_000)
+  allow = false
+  const refused = $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(2_100)
+  await refused
+  await b.clock.advance(100)
+  const denied = pushes.flatMap(p => p.tools ?? []).filter(row => row.input?.file_path === '/work/b.md').at(-1)!
+  expect(denied).toMatchObject({ state: 'error', reason: 'denied', untimed: true })
+  expect(denied.startedAt).toBeUndefined()
+})
+
+test('live activity: pushes stay under the body cap by size; a 413 sends the same rows again in halves, a 400 drops them with a debug line', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let answer: (body: string) => number = () => 200
+  const pushes = activityPushes(on, body => answer(body))
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Search.' })
+  // 15 fields of 400 two-byte characters: about 12 KB a row.
+  const wide = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`k${i}`, 'é'.repeat(400)]))
+  const call = (n: number) => $.tool.call({ tool: 'Read', file_path: `/work/${n}.md`, ...wide } as never)
+  for (let n = 0; n < 12; n++) await call(n)
+  await b.clock.advance(1_000)
+  expect(pushes.length).toBeGreaterThanOrEqual(3)
+  for (const push of pushes) expect(utf8Bytes(JSON.stringify(push))).toBeLessThanOrEqual(64 * 1024)
+  const sent = new Set(pushes.flatMap(p => p.tools ?? []).map(row => row.input?.file_path))
+  expect(sent.size).toBe(12)
+  // A host that takes no more than 30 KB: the mod halves until it fits, dropping nothing.
+  const LIMIT = 30 * 1024
+  answer = body => utf8Bytes(body) > LIMIT ? 413 : 200
+  const from = pushes.length
+  for (let n = 12; n < 20; n++) await call(n)
+  await b.clock.advance(1_000)
+  const taken = pushes.slice(from).filter(p => utf8Bytes(JSON.stringify(p)) <= LIMIT)
+  expect(new Set(taken.flatMap(p => p.tools ?? []).map(row => row.input?.file_path)).size).toBe(8)
+  expect(b.logs.some(line => line.includes('host refused a push'))).toBe(false)
+  // A body the host will never take is dropped, and the debug log says so.
+  answer = () => 400
+  const before = pushes.length
+  await call(20)
+  await b.clock.advance(1_000)
+  expect(pushes.length).toBe(before + 1)
+  expect(b.logs.some(line => line.includes('host refused a push (400)'))).toBe(true)
+  await b.clock.advance(10_000)
+  expect(pushes.slice(before + 1).some(p => p.tools?.length)).toBe(false)
+})
+
+test('live activity: a host that lost this producer\'s state (a restart) is sent the live rows again', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let restarted = false
+  const pushes = activityPushes(on, () => { if (!restarted) return 200; restarted = false; return { status: 200, text: '{"ok":true,"reset":true}' } })
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(60_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long read.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  const id = pushes.flatMap(p => p.tools ?? [])[0]!.id
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running'])
+  // The host restarts; the next renewal is answered `reset`, and the running row goes again.
+  restarted = true
+  await b.clock.advance(5_200)
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running', 'running'])
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { id } })
+  await b.clock.advance(60_000)
+  await call
+})
+
+test('live activity: a worker\'s calls are scoped by the Agent call that started it, the id the phone\'s worker view knows', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  judgeStub(on)
+  spawnStub(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Delegate.' })
+  await $.agent.spawn(SPAWN)
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md', agentId: 'worker-1' } as never)
+  await b.clock.advance(100)
+  const row = pushes.flatMap(p => p.tools ?? []).find(r => r.input?.file_path === '/work/a.md')!
+  expect(row.scope).toBe(SPAWN.tool_use_id)
 })

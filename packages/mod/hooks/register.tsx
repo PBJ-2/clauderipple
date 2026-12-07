@@ -1724,7 +1724,9 @@ function activityOf($: EngineInterface): ActivityRecorder {
       const now = await $.clock.now()
       if (!activityAdmin || now - activityAdmin.at > 30_000) activityAdmin = { url: await adminUrl($), at: now }
       const answer = await $.http.fetch(`${activityAdmin.url}/api/phone-activity`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
-      return answer.status
+      let reset = false
+      if (answer.status === 200) { try { reset = object(JSON.parse(answer.text)).reset === true } catch { reset = false } }
+      return { status: answer.status, ...(reset ? { reset } : {}) }
     },
     generation: () => generation,
     failed: (where, error) => { void report($, where, error).catch(() => undefined) },
@@ -2969,6 +2971,8 @@ export const register: Register = on => {
       if (e.source === 'clear') clearedTo = e.session_id
       if (['clear', 'resume', 'fork'].includes(e.source)) {
         generation++
+        // The phone's live line: work of the conversation before this one keeps that conversation's session id.
+        try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
         judgeSequence++
         // A count that started in the old chat must not land in this one.
         contextRun += 1
@@ -3056,7 +3060,13 @@ export const register: Register = on => {
   // A permission the Claude app asks for, with no Remote Control: the host decides whether the phone
   // answers it (the person is away from the Mac) or this dialog does. Anything unclear is the dialog.
   on('classic.PermissionRequest', async ($, e, next) => {
-    if (!holdable(e.tool_name) || await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') return next(e)
+    // The phone's tool row: the wait for a person's answer is not the call's run, so its clock stops here and starts
+    // again when the ask is answered (`tool.run`, which says when a call starts, is unknown to older engines, and naming
+    // it refuses the whole module there).
+    let asked: string | undefined
+    try { asked = activityOf($).permissionAsked(e.tool_name, e.tool_input, e.agent_id) } catch (error) { await report($, 'permission activity', error) }
+    const answered = (): void => { try { activityOf($).permissionAnswered(asked) } catch { /* the row keeps no time */ } }
+    if (!holdable(e.tool_name) || await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') { const result = await next(e); answered(); return result }
     let ask: string | null = null
     let admin = ''
     let answer: HostAnswer | null = null
@@ -3078,11 +3088,13 @@ export const register: Register = on => {
       }
     } catch { await report($, 'permission hold', 'request failed') }
     if (answer) {
+      answered()
       await forgetAsk($, admin, ask)
       return { decision: decisionOf(answer) as PermissionRequestDecision }
     }
     // The Mac's own dialog answers: the phone waits on it until the dialog is done, then the ask is over.
     const result = await next(e)
+    answered()
     await forgetAsk($, admin, ask)
     return result
   })
@@ -3430,6 +3442,7 @@ export const register: Register = on => {
     const dropPending = () => { if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) } }
     if (pending) pendingEfforts.push(pending)
     const result = await next(input).catch((error: unknown) => { dropPending(); throw error })
+    try { activityOf($).agentSpawned(result.agentId, e.tool_use_id) } catch (error) { await report($, 'agent.spawn activity', error) }
     if (pending && result.agentId) pending.agentId = result.agentId
     try {
       if (result.agentId) {

@@ -19,7 +19,11 @@ export const ACTIVITY_ABSENT_MS = 60_000
 /** Calls kept (newest), and rows one push carries (the host's ACTIVITY_TOOLS_MAX). */
 const ROWS_KEPT = 100
 const PUSH_ROWS = 64
+/** One push's body stays under this many bytes (the router's and host's ACTIVITY_BODY_CAP is 64 KiB). */
+export const PUSH_BYTES = 60 * 1024
 const NAMES_KEPT = 200
+/** Conversations (generations) whose CLI session id is remembered, so a row is never sent under a later one's id. */
+const CONVERSATIONS_KEPT = 8
 /** A call's arguments are buffered while they stream, up to this many characters, only to name a refused call. */
 const INPUT_BUFFER = 16 * 1024
 const INPUT_KEYS = 16
@@ -39,16 +43,35 @@ export interface ActivityTransport {
   after(ms: number, fn: () => Promise<void> | void): void
   /** The session as it is now: its CLI id and folder; null when this process should not report (not the Claude app's). */
   session(): Promise<{ id: string; cwd: string } | null>
-  /** Sends one body; resolves with the HTTP status. */
-  post(body: string): Promise<number>
+  /** Sends one body; resolves with the HTTP status and, on 200, whether the host holds nothing earlier of this producer
+   * (`reset`: a restarted host), so the live rows it lost are sent again. */
+  post(body: string): Promise<{ status: number; reset?: boolean }>
   /** The mod's conversation generation (clear, resume and fork move it). */
   generation(): number
   /** An observation or push failed in a way the code did not expect (the debug log). */
   failed?(where: string, error: unknown): void
 }
 
-interface Row { id: string; name: string; scope: string; turnId?: string; state: ToolState; reason?: 'denied'; startedAt?: number; endedAt?: number; input?: SafeInput; version: number }
-interface Main { turnId: string; startedAt: number; phase: Phase; phaseAt: number; tool?: { id: string; name: string; input?: SafeInput } }
+/**
+ * `gen`: the conversation (generation) the call was made in; it is pushed under that conversation's session id only.
+ * `untimed`: the call has no run time (a permission ask held it, or it was refused): no start is sent for it.
+ */
+interface Row { id: string; name: string; scope: string; turnId?: string; state: ToolState; reason?: 'denied'; startedAt?: number; endedAt?: number; input?: SafeInput; version: number; gen: number; untimed?: true }
+interface Main { turnId: string; gen: number; startedAt: number; phase: Phase; phaseAt: number; tool?: { id: string; name: string; input?: SafeInput } }
+type Conversation = { id: string; cwd: string }
+
+/** A string's length in UTF-8 bytes (what the body cap counts). */
+export function utf8Bytes(text: string): number {
+  let bytes = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++ }
+    else bytes += 3
+  }
+  return bytes
+}
 
 /** A chunk of a step's stream, as far as this module reads one (TurnStepChunk). */
 export type StepChunk = { kind: string; index?: number; id?: string; name?: string; json?: string }
@@ -104,13 +127,20 @@ export class ActivityRecorder {
   private readonly producer: string
   private chain: Promise<void> = Promise.resolve()
   private main: Main | null = null
-  /** a turn's end not yet pushed (the host retires its status on it) */
-  private ended: { turnId: string } | null = null
+  /** a turn's end not yet pushed (the host retires its status on it), in the conversation it ran in */
+  private ended: { turnId: string; gen: number } | null = null
   private caption: { text: string; key: string } | null = null
   private readonly rows = new Map<string, Row>()
   private readonly sent = new Map<string, number>()
   private readonly names = new Map<string, string>()
   private readonly inputs = new Map<string, { id: string; json: string }>()
+  /** calls still open, by loop and id: their tool and input as sent, so a permission ask (which names no id) finds its call */
+  private readonly calls = new Map<string, { name: string; input: string }>()
+  /** a subagent's id → the Agent call that started it: its rows are scoped by that call, as the phone's worker views are */
+  private readonly agentScopes = new Map<string, string>()
+  /** each conversation's CLI session, learnt while it was the current one; and the id SessionStart named for one */
+  private readonly conversations = new Map<number, Conversation>()
+  private readonly named = new Map<number, string>()
   private statusDirty = false
   private version = 0
   private seq = 0
@@ -118,6 +148,7 @@ export class ActivityRecorder {
   private flushQueued = false
   private heartbeatArmed = false
   private retryAt = 0
+  private rowCap = PUSH_ROWS
   private off = false
   private gap = false
   /** pushes the host took, for tests and diagnostics */
@@ -128,10 +159,61 @@ export class ActivityRecorder {
     this.producer = producer
   }
 
-  /** Runs one observation after the ones before it, with the clock read once; never throws to the caller. */
-  private queue(op: (now: number) => void): void {
+  /**
+   * Runs one observation after the ones before it, with the clock read once; never throws to the caller. The
+   * conversation it belongs to is read now, as the hook calls, so work applied later is never filed under the next one.
+   */
+  private queue(op: (now: number, gen: number) => void): void {
     if (this.off) return
-    this.chain = this.chain.then(async () => { op(await this.t.now()) }).catch(error => { this.t.failed?.('activity', error) })
+    const gen = this.t.generation()
+    this.chain = this.chain.then(async () => {
+      const now = await this.t.now()
+      await this.learn(gen)
+      if (!this.off) op(now, gen)
+    }).catch(error => { this.t.failed?.('activity', error) })
+  }
+
+  /** Learns the conversation's session while it is still the current one (a later read would name the next one). */
+  private async learn(gen: number): Promise<void> {
+    if (this.conversations.has(gen) || gen !== this.t.generation()) return
+    const session = await this.t.session()
+    if (!session) { this.stop(); return }
+    if (gen !== this.t.generation()) return
+    this.conversations.set(gen, { id: this.named.get(gen) ?? session.id, cwd: session.cwd })
+    while (this.conversations.size > CONVERSATIONS_KEPT) this.conversations.delete(this.conversations.keys().next().value!)
+  }
+
+  /** Not the Claude app's session: nothing is observed or sent. */
+  private stop(): void {
+    this.off = true
+    this.rows.clear()
+    this.sent.clear()
+    this.main = null
+    this.ended = null
+  }
+
+  /**
+   * A conversation began (SessionStart: startup, clear, resume, fork) under `gen` with this CLI session id. An earlier
+   * conversation learnt under the same id read the new one by mistake: it is forgotten, and its unsent rows with it.
+   */
+  conversation(gen: number, sessionId: string): void {
+    if (this.off || !sessionId) return
+    this.named.set(gen, sessionId)
+    while (this.named.size > CONVERSATIONS_KEPT) this.named.delete(this.named.keys().next().value!)
+    for (const [other, known] of this.conversations) if (other < gen && known.id === sessionId) this.conversations.delete(other)
+    const known = this.conversations.get(gen)
+    if (known) known.id = sessionId
+  }
+
+  /** A subagent started by an Agent call: its rows are scoped by that call's id. */
+  agentSpawned(agentId: string | undefined, toolUseId: string | undefined): void {
+    if (!agentId || !toolUseId || this.agentScopes.has(agentId)) return
+    this.agentScopes.set(agentId, toolUseId)
+    if (this.agentScopes.size > NAMES_KEPT) this.agentScopes.delete(this.agentScopes.keys().next().value!)
+  }
+
+  private scopeOf(agentId: string | undefined): string {
+    return agentId ? this.agentScopes.get(agentId) ?? agentId : 'main'
   }
 
   /** Settles when every observation queued so far has been applied (tests). */
@@ -139,8 +221,8 @@ export class ActivityRecorder {
 
   turnStart(turnId: string, agentId?: string): void {
     if (agentId) return
-    this.queue(now => {
-      this.main = { turnId, startedAt: now, phase: 'requesting', phaseAt: now }
+    this.queue((now, gen) => {
+      this.main = { turnId, gen, startedAt: now, phase: 'requesting', phaseAt: now }
       this.caption = null
       this.markStatus()
     })
@@ -148,8 +230,8 @@ export class ActivityRecorder {
 
   stepStart(turnId: string, agentId?: string): void {
     if (agentId) return
-    this.queue(now => {
-      const main = this.ensureMain(turnId, now)
+    this.queue((now, gen) => {
+      const main = this.ensureMain(turnId, now, gen)
       if (main.phase === 'requesting') return
       this.phase(main, 'requesting', now)
     })
@@ -166,7 +248,7 @@ export class ActivityRecorder {
         this.inputs.set(`${agentId ?? ''}:${step}:${chunk.index}`, { id, json: '' })
         if (this.inputs.size > 64) this.inputs.delete(this.inputs.keys().next().value!)
       }
-      if (!agentId) this.queue(now => { const main = this.ensureMain(turnId, now); this.phase(main, 'building', now, { id, name }) })
+      if (!agentId) this.queue((now, gen) => { const main = this.ensureMain(turnId, now, gen); this.phase(main, 'building', now, { id, name }) })
       return
     }
     if (chunk.kind === 'input' && typeof chunk.index === 'number' && typeof chunk.json === 'string') {
@@ -177,26 +259,83 @@ export class ActivityRecorder {
     if (agentId) return
     const next: Phase | null = chunk.kind === 'thinking' ? 'thinking' : chunk.kind === 'text' ? 'responding' : null
     if (!next || this.main?.turnId === turnId && this.main.phase === next) return
-    this.queue(now => { const main = this.ensureMain(turnId, now); if (main.phase !== next) this.phase(main, next, now) })
+    this.queue((now, gen) => { const main = this.ensureMain(turnId, now, gen); if (main.phase !== next) this.phase(main, next, now) })
   }
 
   toolStart(id: string, name: string, input: unknown, agentId?: string): void {
     const safe = safeInput(input)
-    this.queue(now => {
-      const scope = agentId ?? 'main'
+    if (!this.off) {
+      this.calls.set(`${agentId ?? ''}\u0000${id}`, { name, input: JSON.stringify(input ?? null) })
+      if (this.calls.size > NAMES_KEPT) this.calls.delete(this.calls.keys().next().value!)
+    }
+    this.queue((now, gen) => {
+      const scope = this.scopeOf(agentId)
       const turnId = agentId ? undefined : this.main?.turnId
-      this.upsert({ id, name, scope, ...(turnId ? { turnId } : {}), state: 'running', startedAt: now, ...(safe ? { input: safe } : {}) })
+      this.upsert({ id, name, scope, ...(turnId ? { turnId } : {}), state: 'running', startedAt: now, ...(safe ? { input: safe } : {}) }, gen)
       if (!agentId && this.main) this.phase(this.main, 'tool', now, { id, name, ...(safe ? { input: safe } : {}) })
     })
   }
 
-  /** The call's end as `tool.call` saw it: `deny` refused, `error` the tool's own error, `threw` a failure or an abort. */
+  /**
+   * A permission ask was raised for a call (`classic.PermissionRequest`: the dialog, or the phone through the host).
+   * While it waits on a person the call has no run time (`untimed`: the host drops the start it holds); its clock starts
+   * again at `permissionAnswered`, so its duration is its run alone. The ask names no call id: it is the newest call
+   * still open with this tool and input. Returns the call's key, for `permissionAnswered`.
+   */
+  permissionAsked(toolName: string, toolInput: unknown, agentId?: string): string | undefined {
+    if (this.off) return undefined
+    const input = JSON.stringify(toolInput ?? null)
+    let found: string | undefined, named: string | undefined
+    for (const [key, call] of this.calls) {
+      if (call.name !== toolName || !key.startsWith(`${agentId ?? ''}\u0000`)) continue
+      named = key
+      if (call.input === input) found = key
+    }
+    // A hook may have rewritten the input it asks about: then the newest open call of that tool in the loop.
+    found ??= named
+    if (!found) return undefined
+    const row = this.rowOfCall(found)
+    this.queue(() => {
+      const open = row()
+      if (!open || open.state !== 'running' || open.untimed) return
+      const { startedAt: _dropped, ...rest } = open
+      this.rows.set(`${open.scope}\u0000${open.id}`, { ...rest, untimed: true, version: ++this.version })
+      this.schedule()
+    })
+    return found
+  }
+
+  /** The ask of `permissionAsked` was answered: if the call is still open, it runs from now. A refusal ends it untimed. */
+  permissionAnswered(call: string | undefined): void {
+    if (!call || this.off) return
+    const row = this.rowOfCall(call)
+    this.queue(now => {
+      const open = row()
+      if (!open || open.state !== 'running' || !open.untimed) return
+      const { untimed: _cleared, ...rest } = open
+      this.rows.set(`${open.scope}\u0000${open.id}`, { ...rest, startedAt: now, version: ++this.version })
+      this.schedule()
+    })
+  }
+
+  /** The row of a call key (`<agentId>\0<id>`), read when the queued work runs. */
+  private rowOfCall(call: string): () => Row | undefined {
+    const split = call.indexOf('\u0000')
+    const agentId = call.slice(0, split) || undefined, id = call.slice(split + 1)
+    return () => this.rows.get(`${this.scopeOf(agentId)}\u0000${id}`)
+  }
+
+  /**
+   * The call's end as `tool.call` saw it: `deny` refused, `error` the tool's own error, `threw` a failure or an abort.
+   * A refused call never ran: it has no run time.
+   */
   toolEnd(id: string, name: string, outcome: 'done' | 'error' | 'deny' | 'threw', error?: unknown, agentId?: string): void {
     const aborted = outcome === 'threw' && /abort|interrupt|cancel/i.test(String((error as { name?: unknown })?.name ?? '') + ' ' + String((error as { message?: unknown })?.message ?? error ?? ''))
-    this.queue(now => {
-      const scope = agentId ?? 'main'
+    this.calls.delete(`${agentId ?? ''}\u0000${id}`)
+    this.queue((now, gen) => {
+      const scope = this.scopeOf(agentId)
       const state: ToolState = outcome === 'done' ? 'done' : aborted ? 'interrupted' : 'error'
-      this.upsert({ id, name, scope, state, ...(outcome === 'deny' ? { reason: 'denied' as const } : {}), endedAt: now })
+      this.upsert({ id, name, scope, state, ...(outcome === 'deny' ? { reason: 'denied' as const, untimed: true as const } : {}), endedAt: now }, gen)
       if (!agentId && this.main?.tool?.id === id) this.afterCall(this.main, now)
     })
   }
@@ -208,31 +347,32 @@ export class ActivityRecorder {
       return b?.type === 'tool_result' && typeof b.tool_use_id === 'string' ? [{ id: b.tool_use_id, error: b.is_error === true }] : []
     })
     if (!results.length) return
-    this.queue(now => {
-      const scope = agentId ?? 'main'
+    this.queue((now, gen) => {
+      const scope = this.scopeOf(agentId)
       for (const result of results) {
         const row = this.rows.get(`${scope}\u0000${result.id}`)
         if (row && row.state !== 'running') continue
         const name = row?.name ?? this.names.get(result.id)
         if (!name) continue
         // No call seen: the engine refused it before it ran (a permission dialog, a hook).
-        this.upsert({ id: result.id, name, scope, state: result.error ? 'error' : 'done', ...(!row && result.error ? { reason: 'denied' as const } : {}), endedAt: now, ...(!row && !agentId && this.main ? { turnId: this.main.turnId } : {}), ...(!row ? { input: this.parsedInput(result.id) } : {}) })
+        this.upsert({ id: result.id, name, scope, state: result.error ? 'error' : 'done', ...(!row && result.error ? { reason: 'denied' as const, untimed: true as const } : {}), endedAt: now, ...(!row && !agentId && this.main ? { turnId: this.main.turnId } : {}), ...(!row ? { input: this.parsedInput(result.id) } : {}) }, gen)
         if (!agentId && this.main?.tool?.id === result.id) this.afterCall(this.main, now)
       }
     })
   }
 
   turnComplete(turnId: string, aborted: boolean, agentId?: string): void {
-    this.queue(now => {
-      const scope = agentId ?? 'main'
+    this.queue((now, gen) => {
+      const scope = this.scopeOf(agentId)
       // A call still open when its turn ended by an abort was cut by it.
       if (aborted) for (const row of [...this.rows.values()]) {
-        if (row.state === 'running' && row.scope === scope && (agentId || row.turnId === turnId)) this.upsert({ ...row, state: 'interrupted', endedAt: now })
+        if (row.state === 'running' && row.scope === scope && (agentId || row.turnId === turnId)) this.upsert({ ...row, state: 'interrupted', endedAt: now }, gen)
       }
       if (agentId || this.main?.turnId !== turnId) return
+      const ended = this.main
       this.main = null
       this.caption = null
-      this.ended = { turnId }
+      this.ended = { turnId, gen: ended.gen }
       this.markStatus()
     })
   }
@@ -259,14 +399,14 @@ export class ActivityRecorder {
     this.queue(now => {
       for (const row of this.rows.values()) {
         if (row.id !== id) continue
-        if (interrupted && (row.state === 'running' || row.state === 'error')) this.upsert({ ...row, state: 'interrupted', endedAt: row.endedAt ?? now })
-        else if (errored && row.state === 'running') this.upsert({ ...row, state: 'error', endedAt: now })
+        if (interrupted && (row.state === 'running' || row.state === 'error')) this.upsert({ ...row, state: 'interrupted', endedAt: row.endedAt ?? now }, row.gen)
+        else if (errored && row.state === 'running') this.upsert({ ...row, state: 'error', endedAt: now }, row.gen)
       }
     })
   }
 
-  private ensureMain(turnId: string, now: number): Main {
-    if (this.main?.turnId !== turnId) { this.main = { turnId, startedAt: now, phase: 'requesting', phaseAt: now }; this.caption = null; this.markStatus() }
+  private ensureMain(turnId: string, now: number, gen: number): Main {
+    if (this.main?.turnId !== turnId) { this.main = { turnId, gen, startedAt: now, phase: 'requesting', phaseAt: now }; this.caption = null; this.markStatus() }
     return this.main
   }
 
@@ -294,13 +434,15 @@ export class ActivityRecorder {
     return {}
   }
 
-  private upsert(next: Omit<Row, 'version'>): void {
+  /** A row's newest state; it stays in the conversation it was first made in, whichever is current now. */
+  private upsert(next: Omit<Row, 'version' | 'gen'> & { gen?: number }, gen: number): void {
     const key = `${next.scope}\u0000${next.id}`
     const old = this.rows.get(key)
     // Terminal wins here too: nothing reopens a call, and only an abort refines an error.
     if (old && old.state !== 'running' && !(next.state === 'interrupted' && old.state === 'error')) return
-    const merged: Row = { ...old, ...next, ...(old?.startedAt !== undefined ? { startedAt: old.startedAt } : {}), ...(old?.input && !next.input ? { input: old.input } : {}), version: ++this.version }
+    const merged: Row = { ...old, ...next, ...(old?.startedAt !== undefined ? { startedAt: old.startedAt } : {}), ...(old?.input && !next.input ? { input: old.input } : {}), version: ++this.version, gen: old?.gen ?? next.gen ?? gen }
     if (old?.reason && !next.reason) merged.reason = old.reason
+    if (merged.untimed) delete merged.startedAt
     this.rows.delete(key)
     this.rows.set(key, merged)
     while (this.rows.size > ROWS_KEPT) {
@@ -335,55 +477,116 @@ export class ActivityRecorder {
     })
   }
 
-  /** Sends what changed since the last push the host took. One push at a time; what changes meanwhile goes next. */
+  /** The conversation's session: known, learnt now (it is the current one), null (not the app's), or undefined (gone). */
+  private async conversationOf(gen: number): Promise<Conversation | null | undefined> {
+    await this.learn(gen)
+    if (this.off) return null
+    return this.conversations.get(gen)
+  }
+
+  /**
+   * Sends what changed since the last push the host took. One push at a time; what changes meanwhile goes next. Each
+   * push carries one conversation's rows and status under that conversation's own session id and generation, the
+   * oldest conversation first; a conversation whose id was never learnt is dropped, never sent under another's.
+   */
   async flush(): Promise<void> {
     this.flushQueued = false
     if (this.flushing || this.off) return
     const now = await this.t.now()
     if (now < this.retryAt) { this.flushQueued = true; this.t.after(this.retryAt - now, () => this.flush()); return }
     const dirty = [...this.rows.entries()].filter(([key, row]) => this.sent.get(key) !== row.version)
-    if (!this.statusDirty && !dirty.length) return
+    const gens = new Set(dirty.map(([, row]) => row.gen))
+    if (this.ended) gens.add(this.ended.gen)
+    if (this.statusDirty && this.main) gens.add(this.main.gen)
+    if (!gens.size) { this.statusDirty = false; return }
+    const gen = Math.min(...gens)
     this.flushing = true
-    let again = false
+    let again = gens.size > 1
     try {
-      const session = await this.t.session()
-      if (!session) { this.off = true; this.rows.clear(); this.sent.clear(); return }
-      const rows = dirty.slice(-PUSH_ROWS)
-      again = dirty.length > rows.length
-      const statusSent = this.statusDirty
-      this.statusDirty = false
-      const status = this.main
-        ? { turnId: this.main.turnId, phase: this.main.phase, startedAt: this.main.startedAt, phaseAt: this.main.phaseAt,
-            ...(this.main.tool ? { tool: { id: this.main.tool.id, name: this.main.tool.name, ...(this.main.tool.input ? { input: this.main.tool.input } : {}) } } : {}),
-            caption: this.caption && this.caption.key === this.phaseKey(this.main) ? this.caption.text : null }
-        : this.ended ? { turnId: this.ended.turnId, phase: 'idle' as const, startedAt: now, phaseAt: now } : null
-      const ended = this.ended
-      const gap = this.gap
-      const body = {
-        v: 1, session: session.id, producer: this.producer, generation: this.t.generation(), seq: ++this.seq, sentAt: now,
-        ...(session.cwd ? { cwd: session.cwd } : {}),
-        ...(statusSent ? { status } : {}),
-        ...(gap ? { gap: true as const } : {}),
-        ...(rows.length ? { tools: rows.map(([, row]) => ({ id: row.id, name: row.name, scope: row.scope, ...(row.turnId ? { turnId: row.turnId } : {}), state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.input ? { input: row.input } : {}) })) } : {}),
-      }
-      let status_ = 0
-      try { status_ = await this.t.post(JSON.stringify(body)) } catch { status_ = 0 }
-      if (status_ === 200 || status_ === 409 || status_ === 400) {
-        // 409: a newer producer is in force; 400: the host will never take this body. Either way it is not sent again.
-        if (status_ === 200) this.pushed++
-        for (const [key, row] of rows) this.sent.set(key, row.version)
-        if (statusSent && ended === this.ended) this.ended = null
-        if (gap) this.gap = false
-        this.retryAt = 0
-      } else {
-        if (statusSent) this.statusDirty = true
-        this.retryAt = now + (status_ === 404 ? ACTIVITY_ABSENT_MS : ACTIVITY_RETRY_MS)
-        again = true
-      }
+      const session = await this.conversationOf(gen)
+      if (session === null) return
+      again = await this.pushConversation(gen, session, dirty.filter(([, row]) => row.gen === gen), now) || again
     } finally {
       this.flushing = false
     }
     if (again || this.flushQueued) { this.flushQueued = false; this.schedule() }
     this.armHeartbeat()
+  }
+
+  /** One push of one conversation's work; true when more of it is left to send (or to send again). */
+  private async pushConversation(gen: number, session: Conversation | undefined, mine: [string, Row][], now: number): Promise<boolean> {
+    let again = false
+    if (session === undefined) {
+      // Its id was never learnt while it was current (a clear came first): its work is not the next conversation's.
+      for (const [key] of mine) { this.rows.delete(key); this.sent.delete(key) }
+      if (this.ended?.gen === gen) this.ended = null
+      if (this.main?.gen === gen) this.statusDirty = false
+      this.t.failed?.('activity', `conversation ${gen} has no session id; ${mine.length} rows dropped`)
+      return false
+    }
+    const mainHere = this.statusDirty && this.main?.gen === gen ? this.main : null
+    const ended = this.ended?.gen === gen ? this.ended : null
+    const status = mainHere
+      ? { turnId: mainHere.turnId, phase: mainHere.phase, startedAt: mainHere.startedAt, phaseAt: mainHere.phaseAt,
+          ...(mainHere.tool ? { tool: { id: mainHere.tool.id, name: mainHere.tool.name, ...(mainHere.tool.input ? { input: mainHere.tool.input } : {}) } } : {}),
+          caption: this.caption && this.caption.key === this.phaseKey(mainHere) ? this.caption.text : null }
+      : ended ? { turnId: ended.turnId, phase: 'idle' as const, startedAt: now, phaseAt: now } : undefined
+    const gap = this.gap
+    const head = {
+      v: 1, session: session.id, producer: this.producer, generation: gen, seq: this.seq + 1, sentAt: now,
+      ...(session.cwd ? { cwd: session.cwd } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(gap ? { gap: true as const } : {}),
+    }
+    // Oldest first, as many as fit under the body cap and the host's row limit.
+    let bytes = utf8Bytes(JSON.stringify(head)) + 16
+    const rows: [string, Row, object][] = []
+    for (const [key, row] of mine) {
+      if (rows.length >= this.rowCap) break
+      const wire = { id: row.id, name: row.name, scope: row.scope, ...(row.turnId ? { turnId: row.turnId } : {}), state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.untimed ? { untimed: true } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.input ? { input: row.input } : {}) }
+      const size = utf8Bytes(JSON.stringify(wire)) + 1
+      if (rows.length && bytes + size > PUSH_BYTES) break
+      bytes += size
+      rows.push([key, row, wire])
+    }
+    if (rows.length < mine.length) again = true
+    const body = { ...head, ...(rows.length ? { tools: rows.map(([, , wire]) => wire) } : {}) }
+    this.seq++
+    if (mainHere) this.statusDirty = false
+    let answer: { status: number; reset?: boolean } = { status: 0 }
+    try { answer = await this.t.post(JSON.stringify(body)) } catch { answer = { status: 0 } }
+    const taken = () => {
+      for (const [key, row] of rows) this.sent.set(key, row.version)
+      if (ended && this.ended === ended) this.ended = null
+      // A newer turn's status in the same conversation supersedes an earlier turn's end (the host ends that turn on it).
+      if (mainHere && this.ended?.gen === gen) this.ended = null
+      if (gap) this.gap = false
+      this.retryAt = 0
+    }
+    if (answer.status === 200 || answer.status === 409) {
+      // 409: a newer producer (or a later push of this one) is in force: this body is not sent again.
+      if (answer.status === 200) this.pushed++
+      taken()
+      this.rowCap = PUSH_ROWS
+      if (answer.status === 200 && answer.reset) {
+        // The host holds nothing earlier of this producer (it restarted): every row it lost is sent again.
+        for (const [key, row] of this.rows) if (row.gen === gen) this.sent.delete(key)
+        again = true
+      }
+    } else if (answer.status === 413 && rows.length > 1) {
+      // Too large after all: the same rows go again in smaller pushes; none is dropped.
+      if (mainHere) this.statusDirty = true
+      this.rowCap = Math.max(1, Math.floor(rows.length / 2))
+      again = true
+    } else if (answer.status === 400 || answer.status === 413) {
+      // The host will never take this body: it is dropped, and said so in the debug log.
+      taken()
+      this.t.failed?.('activity push', `host refused a push (${answer.status}): ${rows.length} rows${status !== undefined ? ' and the status' : ''} dropped`)
+    } else {
+      if (mainHere) this.statusDirty = true
+      this.retryAt = now + (answer.status === 404 ? ACTIVITY_ABSENT_MS : ACTIVITY_RETRY_MS)
+      again = true
+    }
+    return again
   }
 }
