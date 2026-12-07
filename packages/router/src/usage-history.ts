@@ -209,7 +209,8 @@ function legacyCost(bucket: HourBucket): Priced {
  * both, so they cannot be split, and it stays as stored. Pricing it again would count its priced cost twice.
  *
  * Pre-existing estimated GPT-6.2 Astra/Sol hours with cached reads (and no cache writes or unpriced
- * requests) are also repriced at read time at the base tier while remaining marked as estimated.
+ * requests) have their cache-read charge corrected at read time at the base tier, leaving the rest of
+ * the stored cost as stored, and remain marked as estimated.
  */
 function whollyUnpriced(bucket: HourBucket): boolean {
   return bucket.unpriced > 0 && bucket.cost === 0 && bucket.estimated === 0 && bucket.m !== "image" && accounted(bucket);
@@ -239,10 +240,12 @@ function totalsOf(bucket: HourBucket): BucketTotals {
   if (!estimatedCacheRead(bucket)) return bucket;
   const price = priceOf(bucket.p, bucket.m, 0);
   if (!price?.cacheReadOfficial) return bucket;
-  // Repriced at the base tier using current rates: aggregate hour buckets do not keep
-  // per-request prompt sizes (to separate >272K long-context turns) or historical input/output
-  // rates, so keep the hour marked as estimated rather than claiming it is exact.
-  return { ...bucket, cost: chargeOf(price, bucket).usd };
+  // Only the cache-read part of the stored total is corrected: it was charged at the input price and
+  // now takes the cache-read price at the base tier (an hour keeps no per-request prompt sizes to find
+  // the >272K long-context turns). Input and output stay as stored, so a later price-table change does
+  // not move an hour that was priced correctly. The hour stays marked as estimated.
+  const corrected = bucket.cost - bucket.cached * price.input / 1_000_000 + bucket.cached * price.cacheRead / 1_000_000;
+  return { ...bucket, cost: Math.max(0, corrected) };
 }
 
 /** The same counting rules as `RequestLog.summary`, for one record. */

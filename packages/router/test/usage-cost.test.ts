@@ -211,6 +211,46 @@ test("a long-context (>272K) GPT-6.2 request uses the 2x cache-read rate and kee
   });
 });
 
+test("a long-context GPT-6.2 request is charged the long-context input and output rates, exactly", () => {
+  withDir((dir) => {
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    // 290K cached + 10K uncached input + 1K output: 290K*0.8 + 10K*16 + 1K*60 = $0.452 (the short rates give $0.352).
+    log.add(record("long", "2026-10-20T10:05:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", usage: usage(10_000, 290_000, 1_000) }));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.452);
+    assert.equal(total.estimatedRequests, 0);
+  });
+});
+
+test("a GPT-6.2 request served as priority is charged the Fast rates", () => {
+  withDir((dir) => {
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    log.add(record("fast", "2026-10-20T10:05:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", servedTier: "priority", usage: usage(0, 100_000, 0) }));
+    log.add(record("standard", "2026-10-20T10:06:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", servedTier: "default", usage: usage(0, 100_000, 0) }));
+    const total = log.usage(FROM, TO).total;
+    // 100K cached at $0.80 (Fast) plus 100K at $0.40 (Standard).
+    near(total.costUsd, 0.08 + 0.04);
+    assert.equal(total.estimatedRequests, 0);
+  });
+});
+
+test("correcting a stored GPT-6.2 hour's cache reads leaves its other charges as stored, whatever the price table now says", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    // Two requests: one with 10K cached read (charged at the $8 input rate then), one with 1K output at $40.
+    const stored = { h: hour, p: "chatgpt-2", m: "gpt-6.2-astra", count: 2, ok: 2, failed: 0, input: 0, cached: 10_000, cacheWrite: 0, output: 1_000, ms: 50, cost: (10_000 * 8 + 1_000 * 40) / 1_000_000, unpriced: 0, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    // Output now listed at $60: the stored $40 output charge must not move. 0.12 - 0.08 + 0.004 = 0.044.
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 60 }]));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.044);
+    assert.equal(total.estimatedRequests, 1);
+  });
+});
+
 test("an image is billed per image: it costs nothing and is neither unpriced nor estimated", () => {
   withDir((dir) => {
     const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
