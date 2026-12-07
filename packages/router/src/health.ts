@@ -72,7 +72,12 @@ export class ProviderHealth {
   }
 }
 
-export type ModelUnavailable = { reason: "model_deprecated"; at: number };
+/**
+ * One model out while its provider answers others. A retirement (`model_deprecated`) has no end; a
+ * spent per-model quota (`quota_exhausted`, the Antigravity CLI's "exhausted your quota on this
+ * model") ends at `until`, after which the model is tried again.
+ */
+export type ModelUnavailable = { reason: "model_deprecated"; at: number } | { reason: "quota_exhausted"; at: number; until: number };
 
 /**
  * Explicit model retirement, not a missing endpoint or a temporary failure. `model_not_found` is
@@ -86,6 +91,7 @@ export function modelDeprecation(status: number, body: string, now = Date.now())
 
 /** Provider + exact upstream model id. No timer or successful sibling clears a retirement;
  * a success on that exact target or a change to its provider's configuration permits another probe.
+ * A per-model quota rest also ends at its own `until`.
  */
 export class ModelHealth {
   private readonly unavailable: Record<string, Record<string, ModelUnavailable>> = Object.create(null);
@@ -107,12 +113,23 @@ export class ModelHealth {
     delete this.unavailable[provider];
   }
 
-  get(provider: string, model: string): ModelUnavailable | undefined {
+  get(provider: string, model: string, now = Date.now()): ModelUnavailable | undefined {
+    this.expire(now);
     return this.unavailable[provider]?.[model];
   }
 
-  snapshot(): Record<string, Record<string, ModelUnavailable>> {
+  snapshot(now = Date.now()): Record<string, Record<string, ModelUnavailable>> {
+    this.expire(now);
     return structuredClone(this.unavailable);
+  }
+
+  private expire(now: number): void {
+    for (const [provider, models] of Object.entries(this.unavailable)) {
+      for (const [model, state] of Object.entries(models)) {
+        if (state.reason === "quota_exhausted" && state.until <= now) delete models[model];
+      }
+      if (!Object.keys(models).length) delete this.unavailable[provider];
+    }
   }
 }
 

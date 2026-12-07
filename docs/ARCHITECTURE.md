@@ -2715,8 +2715,13 @@ the worker's working directory — and Claude Code gets back one assistant text 
   A failure after that is an SSE `error` event. The commit timer and the pings run until the answer
   is written — through the git summary after the run, not only while agy runs.
 - **Errors:** not signed in → 401 ("run `agy` once on the router host to sign in"); quota spent
-  ("exhausted your quota", credits too low) → 429 with a `quota_exhausted` exhaustion
-  (`x-should-retry: false`); other rate limits → 429; agy missing → 502. These three leave the answer
+  ("exhausted your quota", credits too low) → 429 (`x-should-retry: false`, `retry-after`) that rests
+  for 30 min either **that model only** — when agy's own words scope it ("… on this model", "for the
+  model", "model quota", or the model's id; a `model` field in the `AGY_ERROR` JSON does not count),
+  recorded in `ModelHealth` as `quota_exhausted` with an `until`, so the connection's other models
+  (Claude beside Gemini) keep answering — or, otherwise, the whole connection as a `quota_exhausted`
+  provider exhaustion (red-team, 2026-12-07: a per-model refusal used to rest every model); other
+  rate limits → 429; agy missing → 502. These three leave the answer
   unwritten and the proxy offers the turn to the route's fallbacks (a ladder's next rung) once, as the
   Google adapter does for capacity — **only while agy cannot have acted**: it wrote no stream-json
   event, or nothing past `init` (tools run only after a model answers, and an answer is a step).

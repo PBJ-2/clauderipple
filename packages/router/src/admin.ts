@@ -1068,7 +1068,7 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
     if (exhausted) out = { reason: exhausted.reason, exhaustedAt: exhausted.at, exhaustedUntil: exhausted.until };
     if (usageOut && (!out || usageOut.until > out.exhaustedUntil)) out = { reason: usageOut.reason, exhaustedUntil: usageOut.until };
     const modelsOut: Record<string, ModelUnavailable> = Object.fromEntries(
-      Object.entries(deps.modelHealth?.()[name] ?? {}).map(([model, state]) => [model, { reason: state.reason, exhaustedAt: state.at }]),
+      Object.entries(deps.modelHealth?.()[name] ?? {}).map(([model, state]) => [model, { reason: state.reason, exhaustedAt: state.at, ...("until" in state ? { exhaustedUntil: state.until } : {}) }]),
     );
     if (p.type === "google" && p.auth === "antigravity") {
       const groups = antigravityGroupsOut(google[name] ?? [], now);

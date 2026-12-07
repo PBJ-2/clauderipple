@@ -133,7 +133,7 @@ test("quota spent: the turn goes to the route's fallback before anything is writ
     assert.match(served.body, /from fallback/);
     const row = r.records().find((x) => x.kind === "messages")!;
     assert.equal(row.provider, "compat");
-    assert.match(row.note ?? "", /agy quota exhausted; fallback agy\/agy-gemini-4-hydrogen → compat\/m2/);
+    assert.match(row.note ?? "", /agy model quota exhausted; fallback agy\/agy-gemini-4-hydrogen → compat\/m2/);
   } finally {
     r.stop();
     upstream.close();
@@ -160,6 +160,43 @@ test("a task agy had started is never handed to the fallback, and Claude Code is
     assert.match(served.head, /^x-should-retry: false$/im);
     assert.match(served.body, /may have partly run/);
     assert.equal(fallbackCalls, 0, "the same instruction did not run on the next rung");
+  } finally {
+    r.stop();
+    upstream.close();
+  }
+});
+
+test("one model's spent quota rests that model only; the connection's other models keep answering", async () => {
+  const fake = fakeAgy("model-quota", `const m = process.argv[process.argv.indexOf("--model") + 1]; if (m === "claude-opus-5-5") { process.stderr.write("You have exhausted your quota on this model.\\n"); process.exit(3); } ${SUCCESS}`);
+  let fallbackCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    fallbackCalls++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as net.AddressInfo).port;
+  const r = await rig(
+    { agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-claude-opus-5-5" }, { id: "agy-gemini-4-hydrogen" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] } },
+    {
+      opus: { provider: "agy", model: "agy-claude-opus-5-5", fallbacks: [{ provider: "compat", model: "m2" }] },
+      gem: { provider: "agy", model: "agy-gemini-4-hydrogen", fallbacks: [{ provider: "compat", model: "m2" }] },
+    },
+  );
+  try {
+    const first = await r.send("opus", "agent-4");
+    assert.match(first.body, /from fallback/);
+    // The spent model is skipped without running agy again; the other model still runs on agy.
+    const calls = () => fs.readFileSync(fake.calls, "utf8").trim().split("\n").length;
+    const before = calls();
+    const again = await r.send("opus", "agent-5");
+    assert.match(again.body, /from fallback/);
+    assert.equal(calls(), before, "the rested model was not asked again");
+    // A slot whose fallback would take over from a rested connection still runs on agy.
+    const other = await r.send("gem", "agent-6");
+    assert.equal(other.status, 200);
+    assert.match(other.body, /Report from Antigravity\./);
+    assert.equal(fallbackCalls, 2);
   } finally {
     r.stop();
     upstream.close();

@@ -16,7 +16,7 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { AntigravityCliProvider, ProviderModel } from "../../config.ts";
-import type { ProviderExhaustion } from "../../health.ts";
+import type { ModelUnavailable, ProviderExhaustion } from "../../health.ts";
 import type { Logger } from "../../log.ts";
 import type { RequestUsage } from "../../requestlog.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
@@ -483,15 +483,23 @@ export type AgyFailure = {
   message: string;
   /** Not this task's fault: the provider cannot answer now. A ladder may take the turn elsewhere. */
   unavailable: boolean;
+  /** The whole connection is spent (the account's quota or credits): every model rests. */
   exhaustion?: ProviderExhaustion;
+  /** Only this model is spent ("exhausted your quota on this model"): the connection's others still answer. */
+  modelUnavailable?: ModelUnavailable;
   note: string;
 };
 
 const SIGN_IN = /not signed in|sign in first|authentication failed|no authentication methods|unauthenticated|please (?:log|sign) ?in|login required/i;
 const QUOTA_SPENT = /exhausted your quota|quota (?:is )?(?:exhausted|exceeded|used up)|credits balance is too low|prepaid balance is insufficient/i;
 const RATE_LIMITED = /RESOURCE_EXHAUSTED|\b429\b|rate.?limit|too many requests|quota/i;
+/** agy saying the spent quota is one model's: "… on this model", "… for the model …", "model quota". */
+const MODEL_SCOPED = /\b(?:on|for|of) (?:this|that|the(?: selected| current)?) model\b|\bmodel(?:'s)? quota\b|\bper[- ]model\b/i;
+/** How long a spent quota rests before it is tried again. */
+const QUOTA_REST_MS = 30 * 60_000;
 
-export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now()): AgyFailure | null {
+/** `model` is the route's model: a quota message naming it rests that model only. */
+export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now(), model?: string): AgyFailure | null {
   if (run.spawnError) {
     const missing = run.spawnError.code === "ENOENT" || run.spawnError.code === "EACCES";
     return {
@@ -525,8 +533,17 @@ export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now(
       message: `Antigravity CLI is not signed in on the router host: ${AGY_SIGN_IN_HINT}.` };
   }
   if (QUOTA_SPENT.test(evidence)) {
+    const rest = { reason: "quota_exhausted" as const, at: now, until: now + QUOTA_REST_MS };
+    // Antigravity keeps a quota per model: "exhausted your quota on this model" leaves the
+    // connection's other models (Claude beside Gemini) answering. Read from agy's own words only —
+    // a JSON field named `model` in the error says nothing about the scope.
+    if (MODEL_SCOPED.test(detail) || (model && detail.toLowerCase().includes(agyModelId(model).toLowerCase()))) {
+      return { status: 429, type: "rate_limit_error", unavailable: true, note: "agy model quota exhausted",
+        modelUnavailable: rest,
+        message: `Antigravity quota for this model is used up${detail ? `: ${detail}` : ""}` };
+    }
     return { status: 429, type: "rate_limit_error", unavailable: true, note: "agy quota exhausted",
-      exhaustion: { reason: "quota_exhausted", at: now, until: now + 30 * 60_000 },
+      exhaustion: rest,
       message: `Antigravity quota is used up${detail ? `: ${detail}` : ""}` };
   }
   if (RATE_LIMITED.test(evidence)) {
@@ -616,6 +633,8 @@ export type AgyOutcome = {
   stopReason?: string;
   messageId?: string;
   exhaustion?: ProviderExhaustion;
+  /** This model's own quota is spent; the caller rests the model, not the connection. */
+  modelUnavailable?: ModelUnavailable;
   /**
    * Set when nothing was written and the provider could not take the task at all (not signed in, quota
    * spent, agy missing): the caller may hand the turn to a fallback, or write `body` itself.
@@ -748,7 +767,7 @@ export class AntigravityCliAdapter {
       return { status: 0, bytes, note: "client closed; agy stopped" };
     }
 
-    const failure = classifyAgyFailure(run, this.stallMs);
+    const failure = classifyAgyFailure(run, this.stallMs, Date.now(), model);
     if (failure) {
       this.log.warn(`agy ${this.name}: ${failure.note} after ${elapsed(ms)}: ${redactErrorText(redactTokenLike(run.stderr.slice(-1000)), [], 300)}`);
       // Once agy has started the task it may have edited files or run commands, so the same
@@ -766,22 +785,24 @@ export class AntigravityCliAdapter {
       }
       stopKeepalive();
       const body = errorBody(type, message);
+      const rest = failure.exhaustion ?? (failure.modelUnavailable?.reason === "quota_exhausted" ? failure.modelUnavailable : undefined);
       const headers: Record<string, string> = {
         "content-type": "application/json",
         ...(mayHaveRun ? { "x-should-retry": "false" } : {}),
-        ...(failure.exhaustion ? { "x-should-retry": "false", "retry-after": String(Math.max(1, Math.ceil((failure.exhaustion.until - Date.now()) / 1000))) } : {}),
+        ...(rest ? { "x-should-retry": "false", "retry-after": String(Math.max(1, Math.ceil((rest.until - Date.now()) / 1000))) } : {}),
       };
       const note = `${failure.note}${mayHaveRun ? "; task had started, not retried" : ""}${conversation ? ` conversation=${conversation}` : ""}`;
+      const scope = { ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}), ...(failure.modelUnavailable ? { modelUnavailable: failure.modelUnavailable } : {}) };
       if (committed) {
         write(sse("error", JSON.parse(body)));
         if (!res.writableEnded) res.end();
-        return { status: failure.status, bytes, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
+        return { status: failure.status, bytes, note, ...scope };
       }
       if (failure.unavailable && !mayHaveRun) {
-        return { status: failure.status, bytes: 0, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}), unwritten: { status: failure.status, body, headers } };
+        return { status: failure.status, bytes: 0, note, ...scope, unwritten: { status: failure.status, body, headers } };
       }
       res.writeHead(failure.status, { ...headers, "content-length": String(Buffer.byteLength(body)) }).end(body);
-      return { status: failure.status, bytes: Buffer.byteLength(body), note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
+      return { status: failure.status, bytes: Buffer.byteLength(body), note, ...scope };
     }
 
     // Remembered only now: a follow-up continues a conversation that finished, never one that failed.

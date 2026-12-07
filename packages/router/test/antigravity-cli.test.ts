@@ -323,13 +323,22 @@ test("not signed in: nothing written, a 401 that says how to sign in, offered to
   assert.match(served.outcome.unwritten!.body, /run `agy` once on the router host to sign in/);
 });
 
-test("quota spent: an unwritten 429 with an exhaustion, so the ladder falls back", async () => {
-  const fake = fakeAgy(`process.stderr.write('AGY_ERROR: {"short_error":"You have exhausted your quota on this model."}\\n'); out({ type: "result", status: "ERROR", finished_reason: "error", response: "" }); process.exit(3);`);
+test("one model's quota spent: an unwritten 429 that rests that model only, so the ladder falls back", async () => {
+  const fake = fakeAgy(`process.stderr.write('AGY_ERROR: {"short_error":"You have exhausted your quota on this model.","model":"gemini-4-hydrogen-high"}\\n'); out({ type: "result", status: "ERROR", finished_reason: "error", response: "" }); process.exit(3);`);
   const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }]));
   assert.equal(served.outcome.status, 429);
-  assert.equal(served.outcome.exhaustion?.reason, "quota_exhausted");
+  assert.equal(served.outcome.modelUnavailable?.reason, "quota_exhausted");
+  assert.equal(served.outcome.exhaustion, undefined, "the connection's other models are not rested");
   assert.equal(served.outcome.unwritten?.headers["x-should-retry"], "false");
   assert.match(served.outcome.unwritten!.body, /rate_limit_error/);
+});
+
+test("the account's quota spent: the whole connection rests", async () => {
+  // The AGY_ERROR JSON carries a `model` field; only agy's words decide the scope.
+  const fake = fakeAgy(`process.stderr.write('AGY_ERROR: {"short_error":"You have exhausted your quota.","model":"gemini-4-hydrogen-high"}\\n'); process.exit(3);`);
+  const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(served.outcome.exhaustion?.reason, "quota_exhausted");
+  assert.equal(served.outcome.modelUnavailable, undefined);
 });
 
 test("a refusal after agy took a step is final: nothing handed on, no retry, git status listed, no conversation kept", async () => {

@@ -1796,7 +1796,12 @@ export class Proxy {
             try {
               const o = await this.antigravityCli(route.provider, provider).handle(res, path, json, route.model, routeEffort, record.conversation ? { conversation: record.conversation } : {});
               // 400 is a request this delegate cannot take (no task text, no working directory): not the provider's health.
-              if (!counting && o.status > 0 && o.status !== 400) {
+              if (!counting && o.modelUnavailable) {
+                // One model's quota is spent ("on this model"): that model rests, and the connection's
+                // other models — Claude beside Gemini — keep answering. Neither the provider-wide
+                // exhaustion nor the pool's cooldown hears it, since both rest every model.
+                this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
+              } else if (!counting && o.status > 0 && o.status !== 400) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 this.recordOutcome(route.provider, o.status);
               }
