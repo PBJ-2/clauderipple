@@ -277,6 +277,26 @@ test("quota spent: an unwritten 429 with an exhaustion, so the ladder falls back
   assert.match(served.outcome.unwritten!.body, /rate_limit_error/);
 });
 
+test("a refusal after agy took a step is final: nothing handed on, no retry, git status listed, no conversation kept", async () => {
+  const cwd = workdir();
+  const git = (...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
+  git("init", "-q");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+  const fake = fakeAgy(`out({ event: "init", conversation_id: "conv-q" }); out({ event: "step_update", step_update: { conversation_id: "conv-q", step_index: 1, step_type: "tool_call" } }); fs.writeFileSync("half.txt", "x"); process.stderr.write("You have exhausted your quota.\\n"); process.exit(3);`);
+  const conversations = new Map<string, string>();
+  const served = await serve(adapter(fake.cli, {}, conversations), request(cwd, [{ role: "user", content: "Edit." }]), { conversation: "kq" });
+  assert.equal(served.outcome.unwritten, undefined, "not offered to a fallback: it may have edited the folder");
+  assert.equal(served.status, 429);
+  assert.equal(served.headers["x-should-retry"], "false");
+  assert.match(served.text, /may have partly run/);
+  assert.match(served.text, /\?\? half\.txt/, "the error lists git status");
+  assert.equal(conversations.size, 0, "a failed task's conversation is not continued");
+  // The same refusal with nothing past `init` ran nothing, and is handed on.
+  const early = fakeAgy(`out({ event: "init", conversation_id: "conv-e" }); process.stderr.write("You have exhausted your quota.\\n"); process.exit(3);`);
+  const handed = await serve(adapter(early.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.ok(handed.outcome.unwritten, "a refusal before any step may fall back");
+});
+
 test("a task failure is answered as an error with agy's words, token-like text redacted", async () => {
   const fake = fakeAgy(`process.stderr.write("boom: token=abcdefghijklmnopqrstuvwxyz0123456789\\n"); process.exit(1);`);
   const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }]));
@@ -286,11 +306,13 @@ test("a task failure is answered as an error with agy's words, token-like text r
   assert.doesNotMatch(served.text, /abcdefghijklmnop/);
 });
 
-test("a silent agy is stopped after the stall window and answered as retryable overload", async () => {
+test("a silent agy is stopped after the stall window; once it had started, the failure is final", async () => {
   const fake = fakeAgy(`out({ type: "init", conversation_id: "conv-s" }); setInterval(() => {}, 1000);`);
   const served = await serve(adapter(fake.cli, { stallMs: 400 }), request(workdir(), [{ role: "user", content: "x" }]));
   assert.equal(served.status, 529);
-  assert.match(served.text, /overloaded_error/);
+  assert.equal(served.headers["x-should-retry"], "false", "Claude Code must not run the same instruction again");
+  assert.match(served.text, /may have partly run/);
+  assert.equal(served.outcome.unwritten, undefined);
   const pid = fake.calls()[0]!.pid;
   await new Promise((r) => setTimeout(r, 200));
   assert.throws(() => process.kill(pid, 0), "the stalled process was killed");

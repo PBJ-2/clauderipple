@@ -2691,7 +2691,8 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `settings.json` still applies, since headless runs honour it.
 - **No total limit, a stall limit.** agy runs with `--print-timeout 0`; the process group is killed
   (Windows: `taskkill /T /F`) when nothing — no stream-json event, no stderr byte — arrives for 10
-  minutes (529 overloaded, retryable), or when the client disconnects. Concurrent worker turns each run
+  minutes (529; retryable only if agy had written no event, otherwise final — see Errors), or when
+  the client disconnects. Concurrent worker turns each run
   their own `agy`; there is no lock or queue. agy runs in its own process group (`detached`), and the
   run is settled when agy **exits**, after a 500 ms drain of its output, with our pipe ends then
   destroyed — never on `close`: a process agy left running in the background (a dev server, a
@@ -2712,17 +2713,24 @@ the worker's working directory — and Claude Code gets back one assistant text 
   ("exhausted your quota", credits too low) → 429 with a `quota_exhausted` exhaustion
   (`x-should-retry: false`); other rate limits → 429; agy missing → 502. These three leave the answer
   unwritten and the proxy offers the turn to the route's fallbacks (a ladder's next rung) once, as the
-  Google adapter does for capacity; a task that ran and failed is not re-run elsewhere (it may have
-  edited the folder). Provider health and the pool hear every outcome, so later turns skip a spent
-  provider. stderr is redacted (`redactTokenLike`, `redactErrorText`) before it reaches a message or log.
+  Google adapter does for capacity — **only while agy cannot have acted**: it wrote no stream-json
+  event, or nothing past `init` (tools run only after a model answers, and an answer is a step).
+  **Once agy has taken a step, every failure is final** (owner, 2026-12-07; red-team: a retried 529
+  re-ran an instruction that had already edited files): a stall, a crash, or a quota/rate-limit
+  refusal mid-task is answered with `x-should-retry: false` (an SSE `api_error` if the stream is
+  open), never handed to a fallback, and its message says the task may have partly run, followed by
+  `git status --short`/`git diff --stat` of the folder. A stall or crash after `init` alone counts as
+  started too. Provider health and the pool hear every outcome, so later turns skip a spent provider.
+  stderr is redacted (`redactTokenLike`, `redactErrorText`) before it reaches a message or log.
 - **Answer:** agy's report, then — when the cwd is a git repo — `git status --short` and
   `git diff --stat` taken after the run, then a footer naming the agy conversation id, the model
   variant and the elapsed time. Usage is agy's own numbers (thinking counted as output); with none
   reported the request log says `usage unreported`.
 - **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
   `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
-  follow-up runs `--conversation <id>`. Unknown (router restarted) → a fresh task with the follow-up
-  text and a one-line note that the earlier context was lost.
+  follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, so a
+  failed one is never continued. Unknown (router restarted, or the task failed) → a fresh task with
+  the follow-up text and a one-line note that the earlier context was lost.
 - **Environment: a deny-list** (owner, 2026-12-07; an allow-list until then). agy runs the task's
   commands unsandboxed in the worker's folder, so it gets the router's environment as a shell there
   would — `JAVA_HOME`, `NVM_DIR`, `CARGO_HOME`, `GOPATH`, `ANDROID_HOME` and the rest a build needs —

@@ -315,6 +315,10 @@ export type AgyRun = {
   stalled: boolean;
   aborted: boolean;
   spawnError?: NodeJS.ErrnoException;
+  /** agy wrote a stream-json event: the task was set up (`init`) and may have gone further. */
+  began?: boolean;
+  /** agy wrote a step (an event other than `init` and `result`): it may have acted on the working directory. */
+  stepped?: boolean;
 };
 
 function conversationIdOf(event: Record<string, unknown>): string | undefined {
@@ -394,6 +398,10 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
       let event: Record<string, unknown>;
       try { event = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
       if (!event || typeof event !== "object") return;
+      run.began = true;
+      // `init` sets the task up and `result` closes it; anything agy did shows as a step between.
+      const kind = event.event ?? event.type;
+      if (kind !== "init" && kind !== "result") run.stepped = true;
       const id = conversationIdOf(event);
       if (id) run.conversationId = id;
       const result = resultOf(event);
@@ -701,7 +709,6 @@ export class AntigravityCliAdapter {
     }
     const ms = Date.now() - t0;
     const conversation = run.conversationId ?? (typeof run.result?.conversation_id === "string" && run.result.conversation_id ? run.result.conversation_id : undefined);
-    if (key && conversation) this.remember(key, conversation);
     if (run.aborted || controller.signal.aborted) {
       this.log.info(`agy ${this.name}: client left after ${elapsed(ms)}; task stopped`);
       return { status: 0, bytes, note: "client closed; agy stopped" };
@@ -710,24 +717,40 @@ export class AntigravityCliAdapter {
     const failure = classifyAgyFailure(run, this.stallMs);
     if (failure) {
       this.log.warn(`agy ${this.name}: ${failure.note} after ${elapsed(ms)}: ${redactErrorText(redactTokenLike(run.stderr.slice(-1000)), [], 300)}`);
-      const body = errorBody(failure.type, failure.message);
+      // Once agy has started the task it may have edited files or run commands, so the same
+      // instruction must not run again — not by Claude Code's retry, not on the next rung. Only a
+      // failure before that may be retried or handed on: agy missing, or a refusal (sign-in, quota,
+      // rate limit) with nothing past `init` — tools run only after a model has answered, and an
+      // answer is a step. A stall or a crash after `init` is not known to be harmless.
+      const mayHaveRun = run.began === true && !(failure.unavailable && !run.stepped);
+      let type = failure.type;
+      let message = failure.message;
+      if (mayHaveRun) {
+        const summary = await gitSummary(cwd);
+        type = "api_error";
+        message = `${failure.message} Antigravity had already started this task, so it may have partly run and changed files in ${cwd}. It is not retried and not handed to another model: check the working directory before asking for it again.${summary ? `\n\n${summary}` : ""}`;
+      }
+      const body = errorBody(type, message);
       const headers: Record<string, string> = {
         "content-type": "application/json",
+        ...(mayHaveRun ? { "x-should-retry": "false" } : {}),
         ...(failure.exhaustion ? { "x-should-retry": "false", "retry-after": String(Math.max(1, Math.ceil((failure.exhaustion.until - Date.now()) / 1000))) } : {}),
       };
-      const note = `${failure.note}${conversation ? ` conversation=${conversation}` : ""}`;
+      const note = `${failure.note}${mayHaveRun ? "; task had started, not retried" : ""}${conversation ? ` conversation=${conversation}` : ""}`;
       if (committed) {
         write(sse("error", JSON.parse(body)));
         if (!res.writableEnded) res.end();
         return { status: failure.status, bytes, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
       }
-      if (failure.unavailable) {
+      if (failure.unavailable && !mayHaveRun) {
         return { status: failure.status, bytes: 0, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}), unwritten: { status: failure.status, body, headers } };
       }
       res.writeHead(failure.status, { ...headers, "content-length": String(Buffer.byteLength(body)) }).end(body);
       return { status: failure.status, bytes: Buffer.byteLength(body), note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
     }
 
+    // Remembered only now: a follow-up continues a conversation that finished, never one that failed.
+    if (key && conversation) this.remember(key, conversation);
     const usage = usageOf(run.result);
     const text = answerText(run.result!.response ?? "", await gitSummary(cwd), { ...(conversation ? { conversation } : {}), model: choice.model, ms });
     const outUsage = { input_tokens: usage?.input ?? 0, output_tokens: usage?.output ?? 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 };

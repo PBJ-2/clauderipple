@@ -46,7 +46,7 @@ function fakeAgy(name: string, body: string): { cli: string; calls: string } {
   return { cli, calls };
 }
 
-type Rig = { send: (model: string, agentId?: string) => Promise<{ status: number; body: string }>; records: () => RequestRecord[]; stop: () => void };
+type Rig = { send: (model: string, agentId?: string) => Promise<{ status: number; body: string; head: string }>; records: () => RequestRecord[]; stop: () => void };
 
 async function rig(providers: Config["providers"], routes: Config["routes"] = {}): Promise<Rig> {
   const home = fs.mkdtempSync(path.join(root, "home-"));
@@ -67,7 +67,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     agentDir: path.join(home, "agents"),
   });
   await proxy.listen();
-  const send = async (model: string, agentId?: string): Promise<{ status: number; body: string }> => {
+  const send = async (model: string, agentId?: string): Promise<{ status: number; body: string; head: string }> => {
     const sock = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((r) => sock.once("connect", () => r()));
     sock.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n");
@@ -86,7 +86,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const text = Buffer.concat(chunks).toString("utf8");
     const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0);
     const split = text.indexOf("\r\n\r\n");
-    return { status, body: split >= 0 ? text.slice(split + 4) : "" };
+    return { status, body: split >= 0 ? text.slice(split + 4) : "", head: split >= 0 ? text.slice(0, split) : text };
   };
   return { send, records: () => requests.list(20), stop: () => proxy.close() };
 }
@@ -134,6 +134,32 @@ test("quota spent: the turn goes to the route's fallback before anything is writ
     const row = r.records().find((x) => x.kind === "messages")!;
     assert.equal(row.provider, "compat");
     assert.match(row.note ?? "", /agy quota exhausted; fallback agy\/agy-gemini-4-hydrogen → compat\/m2/);
+  } finally {
+    r.stop();
+    upstream.close();
+  }
+});
+
+test("a task agy had started is never handed to the fallback, and Claude Code is told not to retry it", async () => {
+  const fake = fakeAgy("started", `out({ event: "init", conversation_id: "conv-r" }); out({ event: "step_update", step_update: { conversation_id: "conv-r", step_index: 1, step_type: "tool_call" } }); process.stderr.write("429 RESOURCE_EXHAUSTED rate limit\\n"); process.exit(3);`);
+  let fallbackCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    fallbackCalls++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as net.AddressInfo).port;
+  const r = await rig(
+    { agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-hydrogen", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const served = await r.send("gem", "agent-3");
+    assert.equal(served.status, 429);
+    assert.match(served.head, /^x-should-retry: false$/im);
+    assert.match(served.body, /may have partly run/);
+    assert.equal(fallbackCalls, 0, "the same instruction did not run on the next rung");
   } finally {
     r.stop();
     upstream.close();
