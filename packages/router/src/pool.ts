@@ -45,8 +45,19 @@ const DEFAULT_RATE_LIMIT_MS = 60_000;
 const DEFAULT_STICKY_MS = 60 * 60_000;
 const TRANSIENT_MS = 10_000;
 const EXHAUSTED_MS = 30 * 60_000;
+/** Short default and ceiling for backend-capacity 429 cooldowns so failover triggers without parking. */
+const CAPACITY_DEFAULT_MS = TRANSIENT_MS;
+const CAPACITY_MAX_COOLDOWN_MS = DEFAULT_RATE_LIMIT_MS;
 /** A relay passing on its upstream's failure; whatever status it chose, the credential did nothing. */
 export const RELAY_UPSTREAM_FAILED = /upstream (request )?failed/i;
+/** The backend's own pool is short, not this credential over a limit. Codex answers a capacity
+ *  squeeze this way (measured 2026-11-30:
+ *  `{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}`,
+ *  and `Server is temporarily limiting requests (not your usage limit)`). Resting the account until
+ *  the weekly plan window reset held every GPT turn out of rotation while Codex kept answering;
+ *  instead `classify` gives it a short rate-limit cooldown (`min(Retry-After, 60s)`, 10 s default)
+ *  so another account or fallback takes over and this account recovers quickly. */
+export const UPSTREAM_AT_CAPACITY = /turn_rate_limit_exceeded|codex is at capacity|server is temporarily limiting requests|not your usage limit/i;
 /** Cloudflare refusing a request by its fingerprint before the vendor reads the key (#132). */
 export const CLOUDFLARE_FINGERPRINT_BLOCK = /\berror (?:code:\s*)?1010\b/i;
 /** A `Retry-After` beyond this is treated as "not within this session"; the credential is parked. */
@@ -97,6 +108,15 @@ export function classify(status: number, retryAfterMs?: number, body = ""): Verd
   // key answered 200 five seconds later. Charging it a cooldown moved every turn of that window to
   // another credential (or failed it), and the identical request works on the next attempt.
   if (status === 429 && RELAY_UPSTREAM_FAILED.test(body)) return { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false };
+  // Codex saying it is at capacity is the backend's pool, not this account's quota window: step
+  // aside briefly (as `rate-limit`, so fetchWithRetry stops after one refusal instead of running
+  // the 10-attempt transient ladder) using `min(Retry-After, 60s)` with a short default, so
+  // another account or configured fallback takes over and this account recovers quickly.
+  if (status === 429 && UPSTREAM_AT_CAPACITY.test(body)) {
+    const rawMs = retryAfterMs !== undefined && Number.isFinite(retryAfterMs) ? retryAfterMs : CAPACITY_DEFAULT_MS;
+    const capacityMs = Math.max(1_000, Math.min(CAPACITY_MAX_COOLDOWN_MS, Math.round(rawMs)));
+    return { retryable: true, kind: "rate-limit", cooldownMs: capacityMs, quarantine: false };
+  }
   if (status === 429) return { retryable: true, kind: "rate-limit", cooldownMs: bounded(retryAfterMs ?? DEFAULT_RATE_LIMIT_MS), quarantine: false };
   // The same relay answers 402 for a model whose own endpoint is down ("server_error … Upstream
   // request failed: Endpoint is unavailable", OpenCode Go for minimax-m3.1-flash-free, 2026-10-22).
@@ -152,8 +172,12 @@ export type Credential = { id: string; headers: Record<string, string>; label?: 
 /** An owner's hold on one durable account: until when, and what the dashboard should say about it. */
 export type AccountHold = { until: number; detail?: Record<string, unknown> };
 
-/** Cooldowns and failures belong to the durable account, so a token refresh never clears a rest. */
-type Health = { cooldownUntil: number; failures: number };
+/**
+ * Cooldowns and failures belong to the durable account, so a token refresh never clears a rest.
+ * `capacityUntil` is the part of `cooldownUntil` a backend-capacity 429 asked for: a fresh quota
+ * reading says nothing about the backend's pool, so `clearQuotaRest` leaves it running.
+ */
+type Health = { cooldownUntil: number; failures: number; capacityUntil?: number };
 
 export type CredentialReport = {
   id: string;
@@ -375,6 +399,10 @@ export class CredentialPool {
     h.failures++;
     if (verdict.quarantine) this.quarantined.add(this.key(provider, id));
     else h.cooldownUntil = Math.max(h.cooldownUntil, this.now() + verdict.cooldownMs);
+    // Only `classify`'s capacity branch yields a rate-limit for a 429 with this body (a relay's is transient).
+    if (verdict.kind === "rate-limit" && status === 429 && UPSTREAM_AT_CAPACITY.test(body)) {
+      h.capacityUntil = Math.max(h.capacityUntil ?? 0, this.now() + verdict.cooldownMs);
+    }
     return verdict;
   }
 
@@ -444,6 +472,21 @@ export class CredentialPool {
     }
     for (const key of [...this.health.keys()]) if (key.startsWith(`${provider}/`)) this.health.delete(key);
     for (const key of [...this.quarantined]) if (key.startsWith(`${provider}/`)) this.quarantined.delete(key);
+  }
+
+  /**
+   * A fresh usage reading shows room: end the credential's quota rest as `clear` does, but keep a
+   * backend-capacity rest running to its own Retry-After. The reading is about the plan window, not
+   * the backend's pool; clearing that rest sent the next turn straight back into the overloaded
+   * backend instead of the fallback (a dashboard poll refreshing the reading, PR #195 review).
+   */
+  clearQuotaRest(provider: string, id: string): void {
+    const capacityUntil = this.healthOf(provider, id).capacityUntil ?? 0;
+    this.clear(provider, id);
+    if (capacityUntil > this.now()) {
+      const h = this.healthOf(provider, id);
+      h.cooldownUntil = h.capacityUntil = capacityUntil;
+    }
   }
 
   /**

@@ -481,7 +481,8 @@ export class OpenAiStreamMapper {
   servedTier: string | undefined;
   readonly content: OutputBlock[] = [];
   usage: AnthropicUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-  stopReason: "end_turn" | "tool_use" | "max_tokens" = "end_turn";
+  stopReason: "end_turn" | "tool_use" | "max_tokens" | "stop_sequence" = "end_turn";
+  stopSequence: string | null = null;
   /** How many reasoning items this response handed over whole. The `reasoning=` figure in the log. */
   reasoningCount = 0;
 
@@ -566,15 +567,35 @@ export class OpenAiStreamMapper {
     return out;
   }
 
-  private setUsage(value: unknown): void {
+  /** Takes a vendor usage object. Public for a turn cut at a local stop sequence, whose terminal event is not mapped. */
+  setUsage(value: unknown): void {
     if (!value || typeof value !== "object") return;
-    const usage = value as { prompt_tokens?: unknown; completion_tokens?: unknown; input_tokens?: unknown; output_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown }; input_tokens_details?: { cached_tokens?: unknown } };
+    const usage = value as {
+      prompt_tokens?: unknown;
+      completion_tokens?: unknown;
+      input_tokens?: unknown;
+      output_tokens?: unknown;
+      cache_creation_input_tokens?: unknown;
+      prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown; cache_creation_tokens?: unknown };
+      input_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown; cache_creation_tokens?: unknown };
+    };
     const input = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : typeof usage.input_tokens === "number" ? usage.input_tokens : undefined;
     const output = typeof usage.completion_tokens === "number" ? usage.completion_tokens : typeof usage.output_tokens === "number" ? usage.output_tokens : undefined;
-    if (input === undefined && output === undefined) return;
+    const detailsWrite = usage.prompt_tokens_details?.cache_write_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens ?? usage.input_tokens_details?.cache_write_tokens ?? usage.input_tokens_details?.cache_creation_tokens;
+    const cacheWriteValue = detailsWrite ?? usage.cache_creation_input_tokens;
+    const cacheWrite = typeof cacheWriteValue === "number" && Number.isFinite(cacheWriteValue) ? Math.max(0, cacheWriteValue) : 0;
+    if (input === undefined && output === undefined && cacheWrite === 0) return;
     const cachedValue = usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens;
     const cached = typeof cachedValue === "number" && Number.isFinite(cachedValue) ? Math.max(0, cachedValue) : 0;
-    this.usage = { input_tokens: Math.max(0, (input ?? this.usage.input_tokens + cached) - cached), output_tokens: Math.max(0, output ?? this.usage.output_tokens), cache_read_input_tokens: cached, cache_creation_input_tokens: 0 };
+    const prevTotal = this.usage.input_tokens + this.usage.cache_read_input_tokens + this.usage.cache_creation_input_tokens;
+    // `prompt_tokens_details` and `input_tokens_details` report subsets of `prompt_tokens` / `input_tokens`.
+    const subtracted = cached + (detailsWrite !== undefined ? cacheWrite : 0);
+    this.usage = {
+      input_tokens: Math.max(0, (input ?? prevTotal) - subtracted),
+      output_tokens: Math.max(0, output ?? this.usage.output_tokens),
+      cache_read_input_tokens: cached,
+      cache_creation_input_tokens: cacheWrite,
+    };
   }
 
   /** The vendor echoes the name it was given; Claude Code only recognises the original. */
@@ -887,10 +908,17 @@ export class OpenAiStreamMapper {
     return wire === "chat" ? this.feedChat(ev) : this.feedResponses(ev);
   }
 
-  finish(): AnthropicEvent[] {
+  finish(stopSequence?: string): AnthropicEvent[] {
     if (this.finished) return [];
     this.finished = true;
-    this.stopReason = this.finishReason === "length" || this.finishReason === "max_output_tokens" ? "max_tokens" : this.sawTool || this.finishReason === "tool_calls" ? "tool_use" : "end_turn";
+    this.stopSequence = stopSequence ?? null;
+    this.stopReason = stopSequence !== undefined
+      ? "stop_sequence"
+      : this.finishReason === "length" || this.finishReason === "max_output_tokens"
+        ? "max_tokens"
+        : this.sawTool || this.finishReason === "tool_calls"
+          ? "tool_use"
+          : "end_turn";
     const out = [...this.start(), ...this.closeBlock()];
     if (this.wire === "chat") {
       // Chat holds every call's arguments until now. A call the output ceiling cut off is not handed
@@ -908,7 +936,7 @@ export class OpenAiStreamMapper {
         out.push(...this.closeBlock());
       }
     }
-    out.push({ event: "message_delta", data: { type: "message_delta", delta: { stop_reason: this.stopReason, stop_sequence: null }, usage: this.usage } }, { event: "message_stop", data: { type: "message_stop" } });
+    out.push({ event: "message_delta", data: { type: "message_delta", delta: { stop_reason: this.stopReason, stop_sequence: this.stopSequence }, usage: this.usage } }, { event: "message_stop", data: { type: "message_stop" } });
     return out;
   }
 
@@ -938,7 +966,7 @@ export class OpenAiStreamMapper {
       try { input = block.args ? JSON.parse(block.args) : {}; } catch { /* malformed vendor arguments become an empty tool input */ }
       return { type: "tool_use", id: block.id, name: block.name, input };
     });
-    return { id: this.messageId, type: "message", role: "assistant", model: this.model, content, stop_reason: this.stopReason, stop_sequence: null, usage: this.usage };
+    return { id: this.messageId, type: "message", role: "assistant", model: this.model, content, stop_reason: this.stopReason, stop_sequence: this.stopSequence, usage: this.usage };
   }
 }
 

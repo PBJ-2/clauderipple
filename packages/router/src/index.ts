@@ -372,6 +372,7 @@ proxy
       },
       opencodeUsage: (name, credentialId) => proxy.opencodeLimits(name, credentialId),
       minimaxUsage: (name, credentialId) => proxy.minimaxLimits(name, credentialId),
+      commandCodeUsage: (name: string) => proxy.commandCodeLimits(name),
       grokUsage: (name: string) => proxy.grokLimits(name),
       image: (req, signal, meta) => proxy.generateImage(req, signal, meta),
       modelCatalog: () => loadModelCatalog(),

@@ -13,7 +13,23 @@ const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui"
 
 type FakeNode = { tag: string; className: string; textContent: string; attrs: Record<string, string>; children: FakeNode[] };
 type Record_ = { id: string; at: string; ms: number; kind: string; source: string; target: string; provider: string; ok: boolean; status: number; requestedTier?: string; servedTier?: string; effort?: string; account?: string; accountLabel?: string; credential?: string };
-type Builders = { requestRow: (record: Record_) => FakeNode; requestDetail: (record: Record_) => FakeNode; render: (records: Record_[], expanded?: string) => FakeNode[] };
+type FakeElement = { hidden: boolean; textContent: string; attrs: Record<string, string>; setAttribute: (key: string, value: string) => void };
+type FakeListDom = {
+  rows: FakeNode[];
+  scroll: { scrollLeft: number; hidden: boolean; classList: { toggle: () => void } };
+  empty: FakeElement;
+  note: FakeElement;
+  toggle: FakeElement;
+  error: FakeElement;
+};
+type ListId = "requests" | "failed-requests";
+type Builders = {
+  requestRow: (record: Record_) => FakeNode;
+  requestDetail: (record: Record_) => FakeNode;
+  render: (records: Record_[], expanded?: string, open?: boolean) => FakeNode[];
+  renderList: (id: ListId, records: Record_[], opts?: { expanded?: string; open?: boolean }) => FakeListDom;
+  paintState: (id: ListId, drawnKey: string | null, failedKey: string | null, records?: Record_[], open?: boolean) => FakeListDom;
+};
 
 function sourceBetween(source: string, from: string, to: string): string {
   const start = source.indexOf(from);
@@ -30,8 +46,8 @@ function loadI18n(): Record<string, Record<string, string>> {
   return new Function(`${source.slice(start, end + 3)}; return I18N;`)() as Record<string, Record<string, string>>;
 }
 
-function load(configuredProviders: Record<string, unknown> = {}): Builders {
-  const app = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+function load(configuredProviders: Record<string, unknown> = {}, lang = "en"): Builders {
+  const app = fs.readFileSync(path.join(uiDir, "app.js"), "utf8").replaceAll("\r\n", "\n");
   const i18n = loadI18n();
   const code = [
     sourceBetween(app, "function el(", "// Inside the ClaudeRipple app"),
@@ -47,20 +63,71 @@ function load(configuredProviders: Record<string, unknown> = {}): Builders {
     appendChild(node: Node_): Node_ { this.children.push(node); return node; }
   }
   const document = { createElement: (tag: string) => new Node_(tag), createTextNode: (text: string) => Object.assign(new Node_("#text"), { textContent: text }) };
-  const t = (key: string, vars?: Record<string, string | number>) => (i18n.en![key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(vars?.[name]));
-  let rows: FakeNode[] = [];
-  const scroll = { scrollLeft: 0, hidden: false };
-  const tbody = { children: [] as FakeNode[], replaceChildren(...nodes: FakeNode[]) { rows = nodes; this.children = nodes; } };
+  const dict = i18n[lang] ?? i18n.en!;
+  const t = (key: string, vars?: Record<string, string | number>) => (dict[key] ?? i18n.en![key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(vars?.[name]));
+  const makeEl = (): FakeElement => ({ hidden: true, textContent: "", attrs: {}, setAttribute(key: string, value: string) { this.attrs[key] = String(value); } });
+  const makeListDom = () => {
+    const dom: FakeListDom = {
+      rows: [],
+      scroll: { scrollLeft: 0, hidden: false, classList: { toggle() {} } },
+      empty: makeEl(),
+      note: makeEl(),
+      toggle: makeEl(),
+      error: makeEl(),
+    };
+    const tbody = { children: [] as FakeNode[], replaceChildren(...nodes: FakeNode[]) { dom.rows = nodes; this.children = nodes; } };
+    const table = { closest: () => dom.scroll };
+    return { dom, tbody, table };
+  };
+  const lists = { requests: makeListDom(), "failed-requests": makeListDom() };
+  const fallback = { ...makeEl(), closest: () => ({ scrollLeft: 0, hidden: false, classList: { toggle() {} } }) };
+  const requestLists = [
+    { id: "requests", records: [] as Record_[], open: false, expandedId: null as string | null },
+    { id: "failed-requests", records: [] as Record_[], open: false, expandedId: null as string | null },
+  ];
   const stubs = {
-    t, document, Node: Node_, CURRENT_LANG: "en",
-    $: (selector: string) => selector === "#requests-table tbody" ? tbody : { closest: () => scroll, hidden: false },
+    t, document, Node: Node_, CURRENT_LANG: lang,
+    $: (selector: string) => {
+      for (const id of ["requests", "failed-requests"] as const) {
+        if (selector === `#${id}-table tbody`) return lists[id].tbody;
+        if (selector === `#${id}-table`) return lists[id].table;
+        if (selector === `#${id}-empty`) return lists[id].dom.empty;
+        if (selector === `#${id}-note`) return lists[id].dom.note;
+        if (selector === `#${id}-toggle`) return lists[id].dom.toggle;
+        if (selector === `#${id}-error`) return lists[id].dom.error;
+      }
+      return fallback;
+    },
     currentConfig: null, configuredProviders,
     timeOf: () => "12:00", formatSeconds: () => "1s", formatNumber: (n: number) => String(n),
     // The row names a provider as Status does, with its vendor's dot.
     providerClass: () => "provider-chatgpt", providerLabel: (name: string) => name, providerTitle: (name: string) => name, providerDisplayName: (name: string) => name, providerEntry: () => undefined, providerHue: () => "#10a37f",
-    requestRows: [], expandedRequestId: null, rows: () => rows,
+    requestProvider: "", requestsDrawnKey: null as string | null, requestsFailedKey: null as string | null,
+    usagePeriod: "hour", usageFrom: "", usageTo: "", usageDrawnKey: null as string | null, usageFailedKey: null as string | null,
+    requestLists,
   };
-  return new Function(...Object.keys(stubs), `${code}; return { requestRow, requestDetail, render(records, expanded) { requestRows = records; expandedRequestId = expanded; renderRequests(records); return rows(); } };`)(...Object.values(stubs)) as Builders;
+  const body = `${code}
+    return {
+      requestRow,
+      requestDetail,
+      render(records, expanded, open = false) {
+        renderRequests({ id: "requests", records, expandedId: expanded, open });
+        return lists.requests.dom.rows;
+      },
+      renderList(id, records, opts = {}) {
+        renderRequests({ id, records, expandedId: opts.expanded ?? null, open: opts.open ?? false });
+        return lists[id].dom;
+      },
+      paintState(id, drawnKey, failedKey, records = [], open = false) {
+        requestsDrawnKey = drawnKey;
+        requestsFailedKey = failedKey;
+        const target = requestLists.find((entry) => entry.id === id);
+        if (target) { target.records = records; target.open = open; }
+        paintRequests();
+        return lists[id].dom;
+      },
+    };`;
+  return new Function(...Object.keys(stubs), "lists", body)(...Object.values(stubs), lists) as Builders;
 }
 
 function walk(node: FakeNode, visit: (n: FakeNode) => void): void {
@@ -79,6 +146,133 @@ function tags(node: FakeNode): FakeNode[] {
 }
 
 const BASE: Record_ = { id: "req-1", at: "2026-10-26T00:00:00Z", ms: 1200, kind: "messages", source: "gpt-6.1-sol", target: "gpt-6.1-sol", provider: "chatgpt", ok: true, status: 200, effort: "high" };
+
+test("a collapsed request list shows five rows, and opening it keeps request details available", () => {
+  const { render } = load();
+  const records = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `req-${i}` }));
+  assert.equal(render(records).length, 5);
+  // An open detail on a record past the fifth row keeps that record on screen, with its detail.
+  const kept = render(records, "req-199");
+  assert.equal(kept.length, 7);
+  assert.equal(kept.filter((row) => row.className === "request-row").length, 6);
+  assert.equal(kept.at(-1)?.className, "request-detail");
+  const expanded = render(records, "req-199", true);
+  assert.equal(expanded.filter((row) => row.className === "request-row").length, 200);
+  assert.equal(expanded.at(-1)?.className, "request-detail");
+  assert.equal(render(records, "req-199", true).length, 201);
+});
+
+test("an open detail stays visible in a collapsed list when a new request pushes its record past the fifth row", () => {
+  const { renderList } = load();
+  const makeRecords = (ids: number[]) => ids.map((i) => ({ ...BASE, id: `req-${i}` }));
+  for (const id of ["requests", "failed-requests"] as const) {
+    // The fifth record (req-4) is open; the next poll brings one newer record in front of it.
+    const before = renderList(id, makeRecords([0, 1, 2, 3, 4, 5, 6]), { expanded: "req-4" });
+    assert.equal(before.rows.at(-1)?.className, "request-detail");
+    const after = renderList(id, makeRecords([-1, 0, 1, 2, 3, 4, 5, 6]), { expanded: "req-4" });
+    assert.equal(after.rows.filter((row) => row.className === "request-detail").length, 1, "the open detail is still drawn");
+    assert.equal(after.rows.filter((row) => row.className === "request-row").length, 6);
+    // Other records past the fifth row stay hidden, and the caption counts what is shown.
+    assert.equal(after.note.textContent, "Last 6");
+    // Once the record leaves the fetched history, nothing is held open for it.
+    const gone = renderList(id, makeRecords([-2, -1, 0, 1, 2, 3, 4 + 100, 5 + 100, 6 + 100]), { expanded: "req-4" });
+    assert.equal(gone.rows.length, 5);
+  }
+});
+
+test("request list captions match what is shown and hide when empty, short, loading, or failed", () => {
+  const { renderList, paintState } = load();
+  const makeRecords = (n: number, ok = true) => Array.from({ length: n }, (_, i) => ({ ...BASE, id: `req-${i}`, ok, status: ok ? 200 : 500 }));
+
+  for (const id of ["requests", "failed-requests"] as const) {
+    const empty = renderList(id, []);
+    assert.equal(empty.note.hidden, true);
+    assert.equal(empty.note.textContent, "");
+    assert.equal(empty.toggle.hidden, true);
+    assert.equal(empty.empty.hidden, false);
+
+    // A short list (1..5) is never truncated, even if `open` was left true before filtering.
+    for (const count of [1, 5]) {
+      const short = renderList(id, makeRecords(count, id === "requests"), { open: true });
+      assert.equal(short.rows.length, count);
+      assert.equal(short.note.hidden, true);
+      assert.equal(short.note.textContent, "");
+      assert.equal(short.toggle.hidden, true);
+      assert.equal(short.empty.hidden, true);
+    }
+
+    const collapsed = renderList(id, makeRecords(12, id === "requests"), { open: false });
+    assert.equal(collapsed.rows.length, 5);
+    assert.equal(collapsed.note.hidden, false);
+    assert.equal(collapsed.note.textContent, "Last 5");
+    assert.equal(collapsed.toggle.hidden, false);
+    assert.equal(collapsed.toggle.textContent, "Expand");
+    assert.equal(collapsed.toggle.attrs["aria-expanded"], "false");
+
+    const opened12 = renderList(id, makeRecords(12, id === "requests"), { open: true });
+    assert.equal(opened12.rows.length, 12);
+    assert.equal(opened12.note.hidden, false);
+    assert.equal(opened12.note.textContent, "Last 12");
+    assert.equal(opened12.toggle.hidden, false);
+    assert.equal(opened12.toggle.textContent, "Collapse");
+    assert.equal(opened12.toggle.attrs["aria-expanded"], "true");
+
+    const opened200 = renderList(id, makeRecords(200, id === "requests"), { open: true });
+    assert.equal(opened200.rows.length, 200);
+    assert.equal(opened200.note.textContent, "Last 200");
+
+    // Loading (skeleton) and failed states hide the note and toggle.
+    assert.equal(renderList(id, makeRecords(10, id === "requests")).note.hidden, false);
+    const loading = paintState(id, null, null, makeRecords(10, id === "requests"), true);
+    assert.equal(loading.note.hidden, true);
+    assert.equal(loading.toggle.hidden, true);
+    assert.equal(renderList(id, makeRecords(10, id === "requests")).note.hidden, false);
+    const failed = paintState(id, null, "", makeRecords(10, id === "requests"), true);
+    assert.equal(failed.note.hidden, true);
+    assert.equal(failed.toggle.hidden, true);
+    assert.equal(failed.error.hidden, false);
+  }
+});
+
+test("recent and failed request lists keep independent row caches and captions", () => {
+  const { renderList } = load();
+  const shared = Array.from({ length: 6 }, (_, i) => ({ ...BASE, id: `fail-${i}`, ok: false, status: 502 }));
+  const recent = renderList("requests", shared, { open: false });
+  const recentFirstRow = recent.rows[0];
+  const failed = renderList("failed-requests", shared, { open: true });
+  assert.equal(recent.rows.length, 5);
+  assert.equal(recent.note.textContent, "Last 5");
+  assert.equal(failed.rows.length, 6);
+  assert.equal(failed.note.textContent, "Last 6");
+  assert.notEqual(recentFirstRow, failed.rows[0], "shared failed records do not share DOM nodes across tables");
+  assert.equal(renderList("requests", shared, { open: false }).rows[0], recentFirstRow, "rendering failed-requests does not evict recent-requests row cache");
+});
+
+test("request list captions and controls format cleanly across all six locales", () => {
+  const i18n = loadI18n();
+  const expected: Record<string, { five: string; twoHundred: string }> = {
+    ko: { five: "최근 5건", twoHundred: "최근 200건" },
+    en: { five: "Last 5", twoHundred: "Last 200" },
+    zh: { five: "最近 5 条", twoHundred: "最近 200 条" },
+    ja: { five: "直近5件", twoHundred: "直近200件" },
+    es: { five: "Últimas 5", twoHundred: "Últimas 200" },
+    pt: { five: "Últimas 5", twoHundred: "Últimas 200" },
+  };
+  const records = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `req-${i}` }));
+  for (const [lang, exp] of Object.entries(expected)) {
+    const dict = i18n[lang]!;
+    for (const key of ["logs.recentNote", "logs.recentFailed", "logs.failedEmpty", "logs.expandRequests", "logs.collapseRequests"]) {
+      assert.ok(dict[key], `${lang}: missing ${key}`);
+    }
+    const { renderList } = load({}, lang);
+    const collapsed = renderList("requests", records, { open: false });
+    assert.equal(collapsed.note.textContent, exp.five);
+    assert.equal(collapsed.toggle.textContent, dict["logs.expandRequests"]);
+    const opened = renderList("failed-requests", records, { open: true });
+    assert.equal(opened.note.textContent, exp.twoHundred);
+    assert.equal(opened.toggle.textContent, dict["logs.collapseRequests"]);
+  }
+});
 
 test("a request made on the priority tier carries a FAST badge beside its provider", () => {
   const { requestRow } = load();

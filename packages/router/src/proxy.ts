@@ -14,9 +14,11 @@
 //   - connect-level upstream failures feed UpstreamHealth
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import type { Duplex } from "node:stream";
@@ -45,6 +47,11 @@ import { pruneAcpSessions, removeAcpSessions } from "./providers/google/acp-conv
 import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
+import { handleCommandCode } from "./providers/command-code/index.ts";
+import { commandCodeEffort } from "./providers/command-code/api.ts";
+import { commandCodeHome } from "./providers/command-code/shared.ts";
+import { CommandCodeUsage } from "./providers/command-code/usage.ts";
+import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -339,6 +346,8 @@ export class Proxy {
   private readonly opencodeUsage: OpenCodeUsage;
   /** Each MiniMax plan provider's usage windows, for the status bar's limits row (never a key). */
   private readonly minimaxUsage: MiniMaxUsage;
+  /** Each Command Code provider's plan windows, for the status bar's limits row (never a key). */
+  private readonly commandCodeUsage: CommandCodeUsage;
   private readonly deps: ProxyDeps;
   /**
    * Cooldowns, quarantines and conversation stickiness for provider credentials. In memory: a
@@ -628,7 +637,14 @@ export class Proxy {
     return this.minimaxUsage.windows(credential ? `${name}/${credential.id}` : name, cfg.url, credential?.headers ?? cfg.headers ?? {});
   }
 
-  /** Dashboard action: put one resting Google account back into rotation now. */
+  /** A Command Code provider's plan windows (five-hour, weekly, monthly). Empty when opted out, in Provider API mode, or without a CLI key. */
+  commandCodeLimits(name: string): Promise<UsageWindow[]> {
+    const cfg = this.deps.config().providers[name];
+    if (!cfg || cfg.type !== "command-code" || cfg.limits === false) return Promise.resolve([]);
+    return this.commandCodeUsage.windows(name, cfg);
+  }
+
+  /** Dashboard action: put one resting Google account back into rotation now.
   /** The pool scope a turn for `model` rests in on one antigravity provider (its quota group on its host). */
   googleQuotaScope(name: string, model: string): string | undefined {
     const p = this.deps.config().providers[name];
@@ -684,7 +700,7 @@ export class Proxy {
       if (this.reconciledProviders.get(name) === seen) continue;
       this.reconciledProviders.set(name, seen);
       const authentication = Object.entries(provider).filter(([field]) =>
-        ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home"].includes(field));
+        ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home", "transport", "cli"].includes(field));
       const credentials = digest(authentication);
       const config = digest([...authentication, ...Object.entries(provider).filter(([field]) =>
         ["url", "models", "wire"].includes(field))]);
@@ -739,6 +755,7 @@ export class Proxy {
     });
     this.opencodeUsage = new OpenCodeUsage({ warn: (message) => deps.log.warn(message) });
     this.minimaxUsage = new MiniMaxUsage({ warn: (message) => deps.log.warn(message) });
+    this.commandCodeUsage = new CommandCodeUsage({ warn: (message) => deps.log.warn(message) });
     this.httpServer = http.createServer({ maxHeaderSize: 64 * 1024 }, (req, res) => {
       void this.handle(req, res);
     });
@@ -1211,7 +1228,7 @@ export class Proxy {
     const recordCredential = (name: string, using: Credential, credentials: readonly Credential[], retry = false, pinned = false): void => {
       // count_tokens is answered locally by the translated adapters: no key was actually sent.
       const type = cfg.providers[name]?.type;
-      if (pathname === "/v1/messages/count_tokens" && (type === "openai-compatible" || type === "google")) return;
+      if (pathname === "/v1/messages/count_tokens" && (type === "openai-compatible" || type === "google" || type === "command-code")) return;
       const label = this.credentialLabel(name, using, credentials);
       // The label of the credential that answered is kept as a snapshot, so the dashboard shows it after
       // the keys are renamed or removed. A lone unnamed key would read `#1` on every row, so it is not kept.
@@ -1791,6 +1808,43 @@ export class Proxy {
               finish("-", 0, `google error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
+            }
+            return;
+          }
+          if (provider.type === "command-code") {
+            const td = threadDecision(json);
+            if (td === "refuse") {
+              const out = JSON.stringify(THREAD_UNSUPPORTED);
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true, ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "thread-continue" });
+              return;
+            }
+            if (td === "strip") stripThreadFields(json);
+            record = { ...record, target: route.model, provider: route.provider };
+            // The effort either transport sends: the route's, clamped to this model's saved ladder.
+            const routeEffort = commandCodeEffort(effortOf(json), provider, route.model);
+            if (routeEffort) record.effort = routeEffort;
+            else delete record.effort;
+            const mode = provider.transport === "cli" ? "cli" : provider.transport === "api" ? "api" : "provider";
+            tag = `COMMAND CODE ${route.tag} mode=${mode} effort=${routeEffort ?? "-"}`;
+            try {
+              const o = await handleCommandCode(req, res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
+              if (o.status >= 400) {
+                this.pool.penalise(route.provider, "default", o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
+              } else if (o.status > 0) {
+                this.pool.succeed(route.provider, "default");
+              }
+              if (!path.startsWith("/v1/messages/count_tokens")) {
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
+              }
+              finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...o, ...(searchAttempted ? { upstreamCalled: undefined } : {}) });
+            } catch (error) {
+              if (!res.destroyed && !req.aborted) this.recordOutcome(route.provider, 0);
+              const out = JSON.stringify({ type: "error", error: { type: "api_error", message: "ClaudeRipple could not prepare the Command Code request." } });
+              if (!res.headersSent && !res.destroyed) res.writeHead(502, { "content-type": "application/json" }).end(out);
+              else if (!res.destroyed) res.destroy();
+              finish("502", out.length, `command-code request: ${(error as Error).name}`, true, { upstreamCalled: false });
             }
             return;
           }
@@ -2900,11 +2954,24 @@ export class Proxy {
     const headers = ("headers" in provider && provider.headers) || {};
     const configured = this.deps.config().providers[name] ?? provider;
     const configuredHeaders = ("headers" in configured && configured.headers) || {};
-    const fingerprint = crypto.createHash("sha256").update(JSON.stringify(
-      Object.entries(configuredHeaders).map(([key, value]): [string, string] => [key.toLowerCase(), value]).sort(([a], [b]) => a.localeCompare(b)),
-    )).digest("hex");
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
+      headers: Object.entries(configuredHeaders).map(([key, value]): [string, string] => [key.toLowerCase(), value]).sort(([a], [b]) => a.localeCompare(b)),
+      ...(configured.type === "command-code" ? {
+        transport: configured.transport ?? "provider",
+        apiKey: configured.apiKey ?? "",
+        cli: configured.cli ?? "",
+        envKey: configured.transport === "cli" ? "" : (process.env.COMMAND_CODE_API_KEY ?? ""),
+        authMtime: configured.transport === "api" ? (() => {
+          try { return String(fs.statSync(path.join(commandCodeHome(), "auth.json")).mtimeMs); }
+          catch { return ""; }
+        })() : "",
+      } : {}),
+    })).digest("hex");
     const previous = this.implicitCredentialHeaders.get(name);
-    if (previous !== undefined && previous !== fingerprint) this.pool.clear(name, "default");
+    if (previous !== undefined && previous !== fingerprint) {
+      this.pool.clear(name, "default");
+      if (configured.type === "command-code") this.providerHealth.clear(name);
+    }
     this.implicitCredentialHeaders.set(name, fingerprint);
     return [{ id: "default", headers }];
   }

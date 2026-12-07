@@ -80,7 +80,7 @@ export type RequestRecord = {
 };
 
 /** A kind or a set of kinds; a record matches any of them. */
-type RequestFilter = { provider?: string; kind?: RequestRecord["kind"] | RequestRecord["kind"][]; session?: string };
+type RequestFilter = { provider?: string; kind?: RequestRecord["kind"] | RequestRecord["kind"][]; session?: string; failedOnly?: boolean };
 
 export type RequestSummary = Omit<UsageSummary, "earliest">;
 export type { SummaryBucket };
@@ -164,6 +164,7 @@ export class RequestLog {
       if (filter.provider && record.provider !== filter.provider) continue;
       if (kind && !kind.includes(record.kind)) continue;
       if (filter.session && record.session !== filter.session) continue;
+      if (filter.failedOnly && (record.ok || record.resent)) continue;
       out.push(normalized(record));
     }
     return out;

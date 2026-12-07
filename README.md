@@ -709,6 +709,7 @@ provider you configured is available the same way.
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
 | Google Gemini | Antigravity CLI (ACP) | Local CLI login with `agy acp --login` | discovered | Streamed replies and client tool calls |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
+| Command Code | Command Code Provider API (CLI-login modes optional) | Studio API key (or `COMMAND_CODE_API_KEY`); the opt-in modes use `commandcode login` | discovered from `/provider/v1/models` (CLI modes: `commandcode --list-models`) | client tools, per-model effort; in the CLI-login modes, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-provider-api--opt-in-cli-keycli-updated-2026-12-02)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Anthropic-compatible | API key | preset | verified against vendor docs |
 | OpenCode Go, OpenCode Zen | OpenAI-compatible (Anthropic protocol for some models; Google protocol on Go) | API key | preset | Go's subscription quota and per-model prices shown |
@@ -720,6 +721,40 @@ provider you configured is available the same way.
 Requests to compatible providers are cleaned of Anthropic-only fields
 (server-side threads, deferred tools, context management, thinking bindings) and
 effort is clamped per model, so vendors do not 400 on Claude Code's request shape.
+
+### Command Code
+
+Create an API key in Command Code Studio, choose **Command Code** under
+**Add provider**, and paste the key into **API key** (or leave it blank and set
+`COMMAND_CODE_API_KEY` for the router). The default connection, **Provider API**,
+calls Command Code's documented
+[Provider API](https://commandcode.ai/docs/provider) (`/provider/v1`) with that
+key; it does not use the sign-in from `commandcode login`. Select models from
+the list the Provider API returns, then use Model mapping or run
+`claude --model command-code:<model id>` if the provider key is `command-code`.
+On a Go plan, Provider API requests are paid from purchased or free credits,
+not from the plan's monthly allowance. Your Zero Data Retention setting
+(`CMD_ZDR=1` or the CLI's saved preference) applies in every connection.
+
+Claude Code applies its own permissions, executes the requested tools, and
+returns the results to the next model turn. Anthropic-hosted tools and
+Anthropic-specific generation parameters are outside this adapter's supported
+protocol.
+
+Two other connections are opt-in under **Connection** in the provider form
+(`"transport"` on the provider). Both need the
+[Command Code CLI](https://commandcode.ai/docs) installed and signed in with
+`commandcode login`, use your plan's limits, and show its 5-hour, weekly and
+monthly usage in the limits row. Use the full executable path if the background
+router cannot find the CLI on its PATH.
+
+- **CLI-key direct HTTP** (`"transport": "api"`) calls Command Code's API with
+  the key `commandcode login` saved in `~/.commandcode/auth.json`
+  (`COMMAND_CODE_API_KEY` takes precedence). The endpoint is the CLI's own, not
+  a published one, so the form asks you to confirm before using it, and a
+  Command Code update or policy change can break it.
+- **Command Code CLI** (`"transport": "cli"`) runs `commandcode -p` per request.
+  This channel is also the CLI's own, so a Command Code update can change it.
 
 ## How it works
 
