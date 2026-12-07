@@ -20,6 +20,8 @@ import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
+import { DETACH_TOOL, START_TOOL, childSettings, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
+import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
 import { besideBand, renderBand, renderFooter } from './ui/band'
@@ -1815,7 +1817,7 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
  * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
  * marks `steer` goes into the running turn (`wait: false`), not after it.
  */
-const INBOX_CAPS = 'command,steer'
+const INBOX_CAPS = 'command,steer,launch'
 /** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
 const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
 /**
@@ -1824,10 +1826,15 @@ const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
  * only once a read reports it. Nothing when the engine serves no mode, or one that is not a mode's letters.
  */
 async function modeParam($: EngineInterface): Promise<string> {
+  const mode = await engineMode($)
+  return mode ? `&mode=${mode}` : ''
+}
+/** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
+async function engineMode($: EngineInterface): Promise<string | undefined> {
   try {
     const { value } = await $.state.get(ENGINE_MODE)
-    return typeof value === 'string' && /^[A-Za-z]{1,30}$/.test(value) ? `&mode=${value}` : ''
-  } catch { return '' }
+    return typeof value === 'string' && /^[A-Za-z]{1,30}$/.test(value) ? value : undefined
+  } catch { return undefined }
 }
 /**
  * Why a phone offer failed, as a class the host acts on (never the engine's words, which may quote the message).
@@ -2035,6 +2042,117 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
   } finally { stopsPolling = false }
 }
 
+/**
+ * Desktop-first create: the launch this mod is running (one at a time), and the results the host has not taken yet,
+ * kept in the store too so a restarted mod (its CLI restarted by the app) still sends them: a launch whose result is
+ * lost is left unknown on the phone, and only this result can settle it. The call itself is never made again.
+ */
+let launchRunning = false
+const LAUNCH_STORE_PREFIX = 'phone-launch-result:'
+const unsentLaunches = new Map<string, { body: Record<string, unknown>; since: number; retryAt: number }>()
+let launchStoreRead = false
+
+async function postLaunch($: EngineInterface, admin: string, route: 'claim' | 'result', body: Record<string, unknown>): Promise<number> {
+  const answer = await $.http.fetch(`${admin}/api/phone-launch/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  return answer.status
+}
+
+/** Sends a launch result; taken (200) or refused for good (409): forgotten. Anything else: kept and sent again later. */
+async function deliverLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+  const launchId = body.launchId as string
+  let status = 0
+  try { status = await postLaunch($, admin, 'result', body) } catch { /* kept below */ }
+  const now = await $.clock.now()
+  if (status === 200 || status === 409) {
+    if (unsentLaunches.get(launchId)?.body === body || !unsentLaunches.has(launchId)) {
+      unsentLaunches.delete(launchId)
+      try { await $.store.delete(LAUNCH_STORE_PREFIX + launchId) } catch { /* the next start sends it once more; the host takes a repeat */ }
+    }
+    return
+  }
+  unsentLaunches.set(launchId, { body, since: unsentLaunches.get(launchId)?.since ?? now, retryAt: now + UNSENT_RESULT_RETRY_MS })
+}
+
+/** Results the host has not taken, and those a restarted mod left in the store, sent again at most every UNSENT_RESULT_RETRY_MS for UNSENT_RESULT_MS. */
+async function sendUnsentLaunches($: EngineInterface, admin: string): Promise<void> {
+  if (!launchStoreRead) {
+    launchStoreRead = true
+    try {
+      for (const key of await $.store.keys()) {
+        if (!key.startsWith(LAUNCH_STORE_PREFIX)) continue
+        const saved = object(await $.store.get(key))
+        const body = object(saved.body)
+        if (typeof body.launchId !== 'string' || typeof saved.since !== 'number' || unsentLaunches.has(body.launchId)) continue
+        unsentLaunches.set(body.launchId, { body, since: saved.since, retryAt: 0 })
+      }
+    } catch { /* nothing kept to send */ }
+  }
+  for (const [launchId, unsent] of [...unsentLaunches]) {
+    const now = await $.clock.now()
+    if (now - unsent.since > UNSENT_RESULT_MS) {
+      unsentLaunches.delete(launchId)
+      try { await $.store.delete(LAUNCH_STORE_PREFIX + launchId) } catch { /* let go */ }
+      continue
+    }
+    if (now >= unsent.retryAt) await deliverLaunch($, admin, unsent.body)
+  }
+}
+
+/** Keeps the result in the store before it is sent: a crash between the call and the post still leaves it to send. */
+async function reportLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+  const now = await $.clock.now()
+  const since = unsentLaunches.get(body.launchId as string)?.since ?? now
+  unsentLaunches.set(body.launchId as string, { body, since, retryAt: now + UNSENT_RESULT_RETRY_MS })
+  try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since }) } catch { /* kept in memory */ }
+  await deliverLaunch($, admin, body)
+}
+
+/** Why this mod would not start the offered session, checked with nothing called; null when it may claim. */
+async function launchDecline($: EngineInterface, session: string, offer: PhoneLaunch): Promise<LaunchDecline | null> {
+  try {
+    if (await $.session.id() !== session) return 'session'
+    if (offer.expect.mode !== undefined && await engineMode($) !== offer.expect.mode) return 'mode'
+    if (offer.expect.model !== undefined && !sameModel(offer.expect.model, await $.session.model())) return 'model'
+    if (!(await $.tool.list()).some(tool => tool.name === START_TOOL)) return 'tool'
+    return null
+  } catch { return 'invalid' }
+}
+
+/**
+ * Runs one launch offer beside the inbox poll: declines it (nothing called) or claims it, makes the one start_session
+ * call, reports what the app answered at once, then moves the child to top level (detach_session; left nested when
+ * the app refuses) and reports again with that and the child's settings as the app reads them.
+ */
+async function runPhoneLaunch($: EngineInterface, admin: string, session: string, raw: unknown): Promise<void> {
+  const offer = phoneLaunch(raw, session)
+  const launchId = object(raw).launchId
+  if (!offer) {
+    if (typeof launchId === 'string' && /^[\w-]{1,100}$/.test(launchId)) await postLaunch($, admin, 'claim', { launchId, decline: 'invalid' })
+    return
+  }
+  const named = offer.rev !== undefined ? { launchId: offer.launchId, rev: offer.rev } : { launchId: offer.launchId }
+  const decline = await launchDecline($, session, offer)
+  if (decline) { await postLaunch($, admin, 'claim', { ...named, decline }); return }
+  // Without a 200 nothing is called: a lost answer may have claimed it, and the host then reports the create unknown.
+  if (await postLaunch($, admin, 'claim', named) !== 200) return
+  let result: LaunchResult
+  try { result = launchOutcome(await $.tool.call({ tool: START_TOOL, ...startInput(offer) } as never)) }
+  catch { result = { outcome: 'unknown', reason: 'threw' } }
+  const first: Record<string, unknown> = result.outcome === 'started' ? { launchId: offer.launchId, outcome: 'started', childId: result.childId } : { launchId: offer.launchId, outcome: result.outcome, reason: result.reason }
+  await reportLaunch($, admin, first)
+  if (result.outcome !== 'started') return
+  // The session that starts another nests it and is told when its turns end (the app may then continue it): move the
+  // child to top level at once. Refused or unavailable, it stays nested and the host says so; the create stands.
+  let detached = false
+  try {
+    const answer = object(await $.tool.call({ tool: DETACH_TOOL, session_id: result.childId } as never))
+    detached = typeof answer.deny !== 'string' && answer.isError !== true
+  } catch { /* stays nested */ }
+  let settings: ReturnType<typeof childSettings> = {}
+  try { settings = childSettings(await $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: result.childId })) } catch { /* reported without them */ }
+  await reportLaunch($, admin, { ...first, detached, ...settings })
+}
+
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
 async function pollPhoneInbox($: EngineInterface): Promise<void> {
   if (inboxPolling) { await pollPhoneStops($); return }
@@ -2052,11 +2170,16 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     // and waiting a whole tick for it left the phone between the stopped turn and the next (2026-12-01). Three rounds at most.
     // Results the host did not take before go first: each read names them as held, until the host has them.
     await sendUnsentResults($, admin)
+    await sendUnsentLaunches($, admin)
+    // Launch offers ride the same read (a host that predates them, or a mod it did not choose, gets none).
+    let launches: unknown[] = []
     const readInbox = async (): Promise<unknown[]> => {
       const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}${await modeParam($)}${holdingParam(session)}`)
       if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
-      const offers = object(JSON.parse(list.text)).offers
+      const answer = object(JSON.parse(list.text))
+      const offers = answer.offers
       if (!Array.isArray(offers)) throw new Error('invalid inbox response')
+      if (Array.isArray(answer.launches)) launches = answer.launches
       return offers
     }
     for (let round = 0, took = true; took && round < 3; round++) {
@@ -2113,6 +2236,13 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         // not take is sent again on later ticks, and the reads meanwhile name the item as held, so the host waits for it.
         if (!await deliverResult($, admin, offer.itemId, outcome, reason, claim.claim)) { await report($, 'phone inbox', 'request failed'); took = false; break }
       }
+    }
+    // One launch at a time, run beside the poll: the host reads a silent inbox as a mod that left.
+    if (!launchRunning && launches.length && await $.session.id() === session) {
+      launchRunning = true
+      void runPhoneLaunch($, admin, session, launches[0])
+        .catch(async () => { await report($, 'phone launch', 'request failed') })
+        .finally(() => { launchRunning = false })
     }
     inboxRetryAt = 0
   } catch {

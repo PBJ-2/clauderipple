@@ -4398,7 +4398,7 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
     'submit:also check the docs',
     'result:{"itemId":"steer-1","outcome":"submitted"}',
   ])
-  expect(events[0]).toBe('poll:caps=command,steer')
+  expect(events[0]).toBe('poll:caps=command,steer,launch')
   // The mod's turn record lives as long as its process: leave none running for the next test.
   if (running) await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
 })
@@ -4491,7 +4491,7 @@ test('the read for a Stop beside a busy inbox run tells the host it is for a Sto
   await start($)
   await b.clock.advance(1500)
   await b.clock.advance(1500)
-  expect(polls).toEqual(['command,steer', 'command,steer,stops'])
+  expect(polls).toEqual(['command,steer,launch', 'command,steer,launch,stops'])
 })
 // The host checks a mode change it made through the bridge by the mode the engine holds: every read reports it.
 test('each inbox read reports the session permission mode the engine holds, and none when it serves none', async ($, on) => {
@@ -4794,7 +4794,7 @@ test('a phone slash command runs as that command with its arguments, and is neve
   await b.clock.advance(1500)
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
+  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,launch', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
   expect(b.submitted).toEqual([])
 })
 test('a phone slash command the engine refuses is reported failed after its claim', async ($, on) => {
@@ -4805,7 +4805,7 @@ test('a phone slash command the engine refuses is reported failed after its clai
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'result:cmd-1:failed'])
+  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'result:cmd-1:failed'])
   expect(b.submitted).toEqual([])
 })
 test('a slow phone slash command does not stop the inbox poll, holds the next offer, and reports its real result when it settles', async ($, on) => {
@@ -4819,7 +4819,7 @@ test('a slow phone slash command does not stop the inbox poll, holds the next of
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'run:compact'])
+  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'run:compact'])
   // Two minutes of a running command: the mod keeps polling (the host's heartbeat) and takes nothing else, no result is sent early.
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(60_000)
@@ -4874,7 +4874,7 @@ test('a phone slash command with no usable name is left unclaimed', async ($, on
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer'])
+  expect(events).toEqual(['poll:caps=command,steer,launch'])
   expect(b.submitted).toEqual([])
 })
 
@@ -5098,4 +5098,138 @@ for (const surface of ['terminal', 'desktop'] as const) test(`the phone queue st
   await b.clock.advance(3000)
   expect(JSON.stringify(await ui.drawn())).not.toContain('Phone queue')
   await ui.unmount()
+})
+
+// Desktop-first create (hooks/desktop-create.ts): the host offers this session's mod a launch with its inbox read.
+// The mod checks with nothing called, claims, makes the one start_session call, reports at once, then moves the child
+// to top level and reports again with the child's settings. Counts are of real calls at the engine and HTTP boundaries.
+const LAUNCH = { launchId: 'launch-1', rev: 3, sessionId: 'session-test', cwd: '/work', title: 'Fix the tests', prompt: 'fix the failing tests',
+  background: 'x'.repeat(80), expect: { model: 'claude-opus-5-5', mode: 'auto' } }
+function launchBoundaries(on: On, options: { mode?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: () => number; offers?: () => unknown[] } = {}) {
+  const b = boundaries(on, {}, { env: APP_ENV })
+  const events: string[] = []
+  const starts: Record<string, unknown>[] = []
+  const detaches: Record<string, unknown>[] = []
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: options.mode ?? 'auto', version: 1 } }))
+  on('tool.list', () => ({ value: [{ name: 'Read', description: 'Reads', mcp: false }, { name: 'mcp__ccd_session__start_session', description: 'Start', mcp: true }] }))
+  on('tool.call', { tool: 'mcp__ccd_session__start_session' }, ($, e) => {
+    starts.push(e as unknown as Record<string, unknown>)
+    return (options.tool ?? (() => ({ result: [{ type: 'text', text: 'Started session "Fix the tests" (session_id: local_child-1, name: fix). It runs on its own.' }], text: 'Started session "Fix the tests" (session_id: local_child-1, name: fix). It runs on its own.' })))(e as unknown as Record<string, unknown>) as never
+  })
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__detach_session' }, ($, e) => {
+    detaches.push(e as unknown as Record<string, unknown>)
+    return (options.detach ?? (() => ({ result: 'Detached', text: 'Detached' })))() as never
+  })
+  on('mcp.call', ($, e) => {
+    const id = (e.args as { session_id?: string }).session_id
+    if (id === 'self') return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ sessionId: 'local_parent', permissionMode: 'auto' }) }] } }
+    events.push(`get_session:${id}`)
+    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ sessionId: id, model: 'claude-opus-5-5', effort: 'high', permissionMode: 'auto' }) }] } }
+  })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-(inbox|launch)/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const launches = options.offers ? options.offers() : offered ? [LAUNCH] : []
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: [], ...(launches.length ? { launches } : {}) }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    if (url.pathname.endsWith('/claim')) {
+      offered = false
+      const status = JSON.parse(String(e.init?.body ?? '{}')).decline ? 200 : options.claimStatus ?? 200
+      return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+    }
+    const status = options.resultStatus?.() ?? 200
+    if (status === 0) throw new Error('router restarting')
+    return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+  })
+  http(on)
+  return { b, events, starts, detaches }
+}
+test('a launch offer is claimed, started once with the inherited settings, reported, then detached and reported with the child settings', async ($, on) => {
+  const f = launchBoundaries(on)
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+  expect(f.starts[0]).toMatchObject({ tool: 'mcp__ccd_session__start_session', initiation: 'user_asked', context: 'fresh', title: 'Fix the tests', prompt: 'fix the failing tests', cwd: '/work', target: 'local', use_worktree: false })
+  for (const key of ['model', 'effort', 'permission_mode']) expect(f.starts[0]?.[key]).toBe(undefined)
+  expect(f.detaches.map(call => call.session_id)).toEqual(['local_child-1'])
+  expect(f.events).toEqual([
+    'claim:{"launchId":"launch-1","rev":3}',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1"}',
+    'get_session:local_child-1',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}',
+  ])
+  // Taken: nothing is kept to send again, and the next ticks start nothing more.
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(1)
+  expect(f.events.filter(e => e.startsWith('result:'))).toHaveLength(2)
+})
+for (const [label, options, decline] of [['the engine holds another mode', { mode: 'default' }, 'mode'], ['the offer names another session', { offers: () => [{ ...LAUNCH, sessionId: 'other' }] }, 'invalid']] as const) {
+  test(`a launch is declined with nothing called when ${label}`, async ($, on) => {
+    let served = false
+    const f = launchBoundaries(on, 'offers' in options ? { offers: () => { if (served) return []; served = true; return options.offers() } } : options)
+    await start($)
+    await f.b.clock.advance(1500)
+    await f.b.clock.settle()
+    expect(f.starts).toHaveLength(0)
+    expect(f.events).toEqual([`claim:{"launchId":"launch-1"${decline === 'mode' ? ',"rev":3' : ''},"decline":"${decline}"}`])
+  })
+}
+test('a launch whose model differs from the session model is declined before any claim', async ($, on) => {
+  const f = launchBoundaries(on, { offers: () => [{ ...LAUNCH, expect: { model: 'claude-sonnet-5-5', mode: 'auto' } }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events[0]).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"model"}')
+})
+test('a claim the host does not grant calls nothing', async ($, on) => {
+  const f = launchBoundaries(on, { claimStatus: 409 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+})
+for (const [label, tool, result] of [
+  ['refused by the app', () => ({ deny: 'held until a person types' }), '{"launchId":"launch-1","outcome":"refused","reason":"deny"}'],
+  ['a tool error', () => ({ result: 'no', text: 'cannot start here', isError: true }), '{"launchId":"launch-1","outcome":"refused","reason":"tool-error"}'],
+  ['an answer without a session id', () => ({ result: 'ok', text: 'Started.' }), '{"launchId":"launch-1","outcome":"unknown","reason":"malformed"}'],
+  ['a call that throws', () => { throw new Error('aborted') }, '{"launchId":"launch-1","outcome":"unknown","reason":"threw"}'],
+] as const) test(`a launch that ends in ${label} is reported once, never retried, never detached`, async ($, on) => {
+  const f = launchBoundaries(on, { tool })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(1)
+  expect(f.detaches).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', `result:${result}`])
+})
+test('a launch result the host did not take is kept in the store and sent again on later ticks, and the session is never started twice', async ($, on) => {
+  let results = 0
+  const f = launchBoundaries(on, { resultStatus: () => ++results <= 2 ? 0 : 200 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+  await f.b.clock.advance(6000)
+  await f.b.clock.settle()
+  const sent = f.events.filter(e => e.startsWith('result:'))
+  expect(sent.length).toBeGreaterThanOrEqual(3)
+  expect(sent.at(-1)).toContain('"detached":true')
+  expect(f.starts).toHaveLength(1)
+  // Kept in the store while unsent (a restarted mod sends it), and gone once the host took it.
+  expect(f.b.storeWrites).toContain('phone-launch-result:launch-1')
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(false)
+})
+test('a child the app will not move to top level stays nested and is reported so', async ($, on) => {
+  const f = launchBoundaries(on, { detach: () => ({ deny: 'Unavailable in unattended sessions' }) })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toContain('"detached":false')
+  expect(f.starts).toHaveLength(1)
 })
