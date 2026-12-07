@@ -4322,6 +4322,39 @@ test("a Stop's refusal is tried again later, less often each time, and a later d
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
 });
 
+test("a message whose claim the mod answered too late is not sent, not unknown: it is offered again, and later sends are not held", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "late-1", "First");
+  await answerOffer(f, "late-1", "failed", "late");
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.find(item => item.id === "late-1");
+  assert.equal(row?.error, undefined, "the mod never submitted it: no MOD_UNKNOWN");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // A later send carries on: nothing whose delivery is unknown holds it.
+  await f.sessions.send(APP_ID, "late-2", "Second");
+  f.sessions.resumeAfterSend(APP_ID);
+  // The queue offers the late one again, first, and then the next.
+  await answerOffer(f, "late-1", "submitted");
+  await answerOffer(f, "late-2", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(f.boundary.queries.length, 0);
+});
+
+test("Send Now of a message the mod answered too late says it waits, with no failure banner, and the queue offers it again", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-late", "Go");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "now-late");
+  await answerOffer(f, "now-late", "failed", "late");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_blocked");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  await answerOffer(f, "now-late", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
 test("Send Now of a message a standing Stop refuses says so, and the message stays queued as stopped", async t => {
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());

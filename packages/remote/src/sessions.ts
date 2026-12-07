@@ -2597,6 +2597,8 @@ export class Sessions {
       if (outcome === "submitted") return;
       // Nothing was sent and the message stays queued, waiting (its row says why).
       if (reason === "drop:stopped") throw new CodedError("desktop_stopped", MOD_STOPPED);
+      // Too late to run, so not run: it is queued again and waits (its row says so), the queue offers it again.
+      if (reason === "late") throw new DesktopBlockedError();
       const failed = this.sendQueue.items(id).find(item => item.id === itemId)?.error;
       throw new CodedError("mod_unknown", failed ?? MOD_UNKNOWN);
     }) };
@@ -2877,6 +2879,12 @@ export class Sessions {
       this.dropModEcho(offer.itemId);
       this.sendQueue.unclaimMod(id, offer.itemId, "stopped");
       this.noteStopped(offer.sessionId);
+    } else if ((prompt || offer.kind === "command") && outcome === "failed" && reason === "late") {
+      // The mod's claim answered too late, so it never called submit (or the command): nothing entered. It is
+      // no unknown, which would hold every later send (resumeAfterSend). It is queued again as it was and
+      // offered again; a mod late every time turns unhealthy (ModInbox.count) and the queue then waits for it.
+      this.dropModEcho(offer.itemId);
+      this.sendQueue.unclaimMod(id, offer.itemId, "desktop_waiting");
     } else if (offer.kind === "command" && outcome === "unknown") {
       // It may have run: not held, not marked sent. The item leaves the queue and the timeline says so; a resend is the person's call.
       this.dropModEcho(offer.itemId);
@@ -2919,7 +2927,7 @@ export class Sessions {
     this.modOwners.delete(offer.itemId);
     this.opts.onSessions();
     // A message that came in behind this one waited in the queue for the next poll.
-    if ((outcome === "submitted" || (offer.kind === "command" && outcome === "unknown")) && this.sendQueue.items(id).length) setImmediate(() => void this.drainQueue(id));
+    if ((outcome === "submitted" || reason === "late" || (offer.kind === "command" && outcome === "unknown")) && this.sendQueue.items(id).length) setImmediate(() => void this.drainQueue(id));
   }
 
   /** The queued /clear is done (the move was reported before this result) or failed; the queue moves on. */
