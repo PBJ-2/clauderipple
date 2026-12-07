@@ -871,6 +871,28 @@ test("the polled ACP status answers at once while agy stalls on startup, and ref
   assert.equal(peekAcp().ok, true);
 });
 
+test("an ACP success past its TTL reads as checking, not usable, while it is checked again", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  assert.equal((await probeAcp(true)).ok, true);
+  assert.equal(peekAcp().ok, true);
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+  const stale = peekAcp();
+  assert.equal(stale.ok, false, "a minute-old success is not a current one");
+  assert.equal(stale.checking, true);
+  assert.equal(stale.auth, "checking");
+  const pending = probeAcp(true);
+  fs.rmSync(stall);
+  assert.equal((await pending).ok, true);
+  assert.deepEqual([peekAcp().ok, peekAcp().checking], [true, undefined]);
+});
+
 test("saving the provider while an ACP reply streams lets that reply finish", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

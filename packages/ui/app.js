@@ -1430,6 +1430,9 @@ function providerConnection(name) {
     if (state.auth === "bad-key") return { level: "bad", text: t("providerStatus.keyNeeded") };
     return { level: "bad", text: t("providerStatus.disconnected") };
   }
+  // The router's own check is still running (an ACP provider's first probe after a restart, or a
+  // result past its TTL): neither connected nor disconnected yet.
+  if (live && live.checking) return { level: "warn", text: t("providerStatus.checking") };
   if (live) return live.reachable ? { level: "ok", text: t("providerStatus.connected") } : { level: "bad", text: t("providerStatus.disconnected") };
   if (state) return { level: "bad", text: t("providerStatus.disconnected") };
   return { level: "warn", text: t("providerStatus.checking") };

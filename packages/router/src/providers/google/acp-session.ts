@@ -206,10 +206,16 @@ export async function probeAcp(refresh = true) {
 /**
  * The last known probe result, never waiting for agy: provider status and mod options are polled
  * for every provider at once, and a CLI that stalls on startup must not hold the healthy ones for
- * the probe's 30 s. A missing or stale result (or `refresh`) starts a probe in the background; until
- * the first one ends this answers "checking".
+ * the probe's 30 s. A missing or stale result (or `refresh`) starts a probe in the background.
+ * `checking` marks an answer that is not current: until the first probe ends, and while a result
+ * past its TTL is being checked again. A stale success is not reported as one (the CLI may have
+ * lost its login since): it reads `auth: "checking"`, as the first probe does. A stale failure
+ * keeps its reason.
  */
 export function peekAcp(refresh = false): Awaited<ReturnType<typeof readAcpModels>> & { checking?: true } {
-  if (refresh || !lastProbe || Date.now() - lastProbe.at >= 60_000) void probeAcp(true);
-  return lastProbe?.result ?? { ok: false, auth: "checking", models: [], checking: true };
+  const stale = !lastProbe || Date.now() - lastProbe.at >= 60_000;
+  if (refresh || stale) void probeAcp(true);
+  if (!lastProbe) return { ok: false, auth: "checking", models: [], checking: true };
+  if (!stale) return lastProbe.result;
+  return lastProbe.result.ok ? { ...lastProbe.result, ok: false, auth: "checking", checking: true } : { ...lastProbe.result, checking: true };
 }

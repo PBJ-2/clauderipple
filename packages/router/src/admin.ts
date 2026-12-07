@@ -1032,7 +1032,9 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota, now, true, a.usageCap))
         : chatgpt.signedIn[name] === true && !exhaustedForMs(chatgpt.quota[name]);
     } else if (p.type === "google") {
-      usable = p.auth === "antigravity-acp" ? peekAcp().ok
+      // While its probe runs, an ACP provider with no known failure stays eligible: a request that
+      // then fails falls back as any other does.
+      usable = p.auth === "antigravity-acp" ? (probe => probe.ok || probe.auth === "checking")(peekAcp())
         : p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
         : !!(p.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
     } else if (p.type === "anthropic") {
