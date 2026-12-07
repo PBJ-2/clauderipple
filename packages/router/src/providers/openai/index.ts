@@ -343,13 +343,24 @@ export class OpenAiCompatibleAdapter {
     const stops = wire === "responses" ? this.hooks.responsesStopFilter?.(json) : undefined;
     // Where text the filter is still holding back belongs, so it can be handed over before anything else.
     let heldFor: { item_id?: unknown; output_index?: unknown } | undefined;
+    // The stop sequence the filter matched. Nothing after it is put out, but the stream is read on to
+    // the vendor's terminal event, whose usage is the turn's; the turn finishes there.
+    let stopped: string | undefined;
     const feed = (event: Record<string, unknown>): AnthropicEvent[] => {
       if (!stops) return mapper.feed(event, wire);
+      if (stopped !== undefined) {
+        if (event.type === "response.completed" || event.type === "response.incomplete") {
+          mapper.setUsage((event.response as { usage?: unknown } | undefined)?.usage);
+          return mapper.finish(stopped);
+        }
+        // The answer up to the stop is whole; a failure after it does not undo it.
+        return event.type === "response.failed" || event.type === "error" || event.error ? mapper.finish(stopped) : [];
+      }
       if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
         heldFor = { item_id: event.item_id, output_index: event.output_index };
         const { emit, matched } = stops.push(event.delta);
-        const out = mapper.feed({ ...event, delta: emit }, wire);
-        return matched === undefined ? out : [...out, ...mapper.finish(matched)];
+        if (matched !== undefined) stopped = matched;
+        return mapper.feed({ ...event, delta: emit }, wire);
       }
       // Metadata about the text (an annotation, a keep-alive) leaves a delimiter split around it whole;
       // only an event that ends the text part or puts out something else hands the held text over first.
@@ -391,14 +402,15 @@ export class OpenAiCompatibleAdapter {
         // Only a vendor that said it was done is finished. A stream that just stopped — muse went
         // quiet for up to 300s and then closed, 2026-09-19 — is reported as overloaded so the
         // client asks again, instead of taking an empty turn as the model's final answer.
-        const tail = mapper.completed || (wire === "chat" && parser.sawDone)
+        const tail = stopped !== undefined ? mapper.finish(stopped)
+          : mapper.completed || (wire === "chat" && parser.sawDone)
           ? mapper.finish()
           : mapper.fail(`${model}: upstream stream ended before the response completed`, "server_is_overloaded");
         if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
       }
     } catch (error) {
       if (!controller.signal.aborted) {
-        const tail = mapper.fail(`stream interrupted: ${(error as Error).message}`, "server_is_overloaded");
+        const tail = stopped !== undefined ? mapper.finish(stopped) : mapper.fail(`stream interrupted: ${(error as Error).message}`, "server_is_overloaded");
         if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
       }
     } finally {

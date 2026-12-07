@@ -2730,7 +2730,8 @@ provider:
    sanitized Anthropic Messages to `/provider/v1/messages`; all other models route through
    `OpenAiCompatibleAdapter` to `/provider/v1/chat/completions` or `/provider/v1/responses`.
    Supports native `stop_sequences` (a Responses-only model, whose wire has no `stop`, gets them
-   enforced on the streamed text by `StopSequenceFilter`), `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
+   enforced on the streamed text by `StopSequenceFilter`, which reads on past the match to
+   `response.completed` for the turn's usage), `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
 2. **`transport: "api"` (opt-in behind confirmation warning, `api.ts`).** Direct `/alpha/generate`
    HTTP transport with the CLI login key `commandcode login` saved in `~/.commandcode/auth.json`
    (or `COMMAND_CODE_API_KEY`). Emits `message_stop` immediately when a valid `finish` record
@@ -2738,7 +2739,8 @@ provider:
    `finishReason` over `rawFinishReason`, fails `error`/`content-filter`/unknown finishes instead
    of mapping them to `end_turn`, validates `Authorization` header values before `fetch` with
    secret-redacted retry logs, and enforces `stop_sequences` with `StopSequenceFilter` +
-   `stop_reason: "stop_sequence"`.
+   `stop_reason: "stop_sequence"`, reading on past the match (nothing more is emitted) to the
+   `finish` record so the turn's usage is recorded.
 3. **`transport: "cli"` (opt-in wrapper, `index.ts`, `mod.ts`).** Runs `commandcode -p` with a
    per-request mod. Discovers `.exe`/`.cmd`/`.bat` shims on Windows (including `%APPDATA%\npm`),
    spawns `.cmd`/`.bat` via `cmd.exe` with `CLAUDERIPPLE_COMMAND_CODE_INPUT` temp files in the

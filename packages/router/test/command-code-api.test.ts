@@ -366,14 +366,19 @@ test("Command Code API: enforces stop_sequences locally, split across chunks, wi
   assert.equal(streamedText, "<block>safe");
   assert.doesNotMatch(streamedText, /trailing text/);
   assert.equal(outcomes[0]!.status, 200);
+  // The stream is read on past the stop to its finish record, so the turn's usage is recorded and sent.
+  assert.deepEqual(outcomes[0]!.usage, { input: 10, output: 5, cached: 90 });
+  assert.match(sse, /"usage":\{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":90/);
 
   const second = await send({ stop_sequences: ["</block>"] });
   assert.equal(second.status, 200);
   assert.equal(seenParams[1]!.stop, undefined);
-  const body = await second.json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string };
+  const body = await second.json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string; usage: { output_tokens: number } };
   assert.equal(body.content[0]!.text, "yes");
   assert.equal(body.stop_reason, "stop_sequence");
   assert.equal(body.stop_sequence, "</block>");
+  assert.equal(body.usage.output_tokens, 5);
+  assert.deepEqual(outcomes[1]!.usage, { input: 10, output: 5, cached: 90 });
 });
 
 test("Command Code API: cacheWriteTokens flows into cache_creation_input_tokens and usage", async (t) => {

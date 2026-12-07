@@ -645,12 +645,14 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
   assert(up && typeof up !== "string");
   const cfg = { type: "command-code" as const, apiKey: "cmd_studio_secret", url: `http://127.0.0.1:${up.port}`, models: [{ id: "gpt-5.4-pro", wire: "responses" as const }] };
 
+  const outcomes: Awaited<ReturnType<typeof handleCommandCodeProvider>>[] = [];
   const server = http.createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (c: string) => { body += c; });
     req.on("end", () => {
-      void handleCommandCodeProvider(req, res, req.url!, JSON.parse(body) as AnthropicRequest, "gpt-5.4-pro", "command-code", cfg, new Logger(null, 1e6, 1, false), "turn", { home });
+      void handleCommandCodeProvider(req, res, req.url!, JSON.parse(body) as AnthropicRequest, "gpt-5.4-pro", "command-code", cfg, new Logger(null, 1e6, 1, false), "turn", { home })
+        .then((outcome) => outcomes.push(outcome));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -672,6 +674,9 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
   assert.match(sse, /"stop_reason":"stop_sequence"/);
   assert.match(sse, /"stop_sequence":"<\/block>"/);
   assert.equal("stop" in bodies[0]!, false);
+  // The stream is read on past the stop to response.completed, so the turn's usage is recorded and sent.
+  assert.match(sse, /"usage":\{"input_tokens":10,"output_tokens":4/);
+  assert.deepEqual(outcomes[0]!.usage, { input: 10, cached: 0, output: 4 });
 
   // A partial match that never completes is handed over whole when the item ends.
   const whole = await (await ask("split", false)).json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string | null };

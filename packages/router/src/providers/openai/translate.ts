@@ -567,7 +567,8 @@ export class OpenAiStreamMapper {
     return out;
   }
 
-  private setUsage(value: unknown): void {
+  /** Takes a vendor usage object. Public for a turn cut at a local stop sequence, whose terminal event is not mapped. */
+  setUsage(value: unknown): void {
     if (!value || typeof value !== "object") return;
     const usage = value as {
       prompt_tokens?: unknown;

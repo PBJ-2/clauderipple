@@ -392,17 +392,18 @@ export async function handleCommandCodeApi(
       if (!line.trim() || mapper.isFinished) return;
       let event: StreamEvent;
       try { event = JSON.parse(line) as StreamEvent; } catch { return; }
+      // Past a matched stop sequence nothing more is put out; the stream is read on for the `finish`
+      // record's usage, and the turn ends there (or on an error, which cannot undo the whole answer).
+      if (stopMatched !== undefined && event.type !== "finish" && event.type !== "cache-write-tokens") {
+        if (event.type === "error") emit(mapper.finish(stopMatched));
+        return;
+      }
       switch (event.type) {
         case "text-delta":
           if (event.text) {
             const { emit: chunkText, matched } = stopFilter.push(event.text);
             if (chunkText) feed({ choices: [{ delta: { content: chunkText } }] });
-            if (matched !== undefined) {
-              stopMatched = matched;
-              finished = true;
-              emit(mapper.finish(matched));
-              controller.abort();
-            }
+            if (matched !== undefined) stopMatched = matched;
           }
           break;
         case "reasoning-delta":
@@ -429,25 +430,28 @@ export async function handleCommandCodeApi(
         case "finish": {
           finished = true;
           const mapped = chatFinish(event.finishReason, event.rawFinishReason);
+          const usage = event.totalUsage;
+          const writeTokens = typeof usage?.inputTokenDetails?.cacheWriteTokens === "number" ? usage.inputTokenDetails.cacheWriteTokens : cacheWriteTokens;
+          const totals = {
+            prompt_tokens: usage?.inputTokens ?? 0,
+            completion_tokens: usage?.outputTokens ?? 0,
+            prompt_tokens_details: {
+              cached_tokens: usage?.inputTokenDetails?.cacheReadTokens ?? 0,
+              cache_write_tokens: writeTokens,
+            },
+          };
+          if (stopMatched !== undefined) {
+            mapper.setUsage(totals);
+            emit(mapper.finish(stopMatched));
+            break;
+          }
           if ("error" in mapped) {
             flushBufferedText();
             emit(mapper.fail(mapped.error, mapped.code));
             break;
           }
           flushBufferedText();
-          const usage = event.totalUsage;
-          const writeTokens = typeof usage?.inputTokenDetails?.cacheWriteTokens === "number" ? usage.inputTokenDetails.cacheWriteTokens : cacheWriteTokens;
-          feed({
-            choices: [{ delta: {}, finish_reason: mapped.finishReason }],
-            usage: {
-              prompt_tokens: usage?.inputTokens ?? 0,
-              completion_tokens: usage?.outputTokens ?? 0,
-              prompt_tokens_details: {
-                cached_tokens: usage?.inputTokenDetails?.cacheReadTokens ?? 0,
-                cache_write_tokens: writeTokens,
-              },
-            },
-          });
+          feed({ choices: [{ delta: {}, finish_reason: mapped.finishReason }], usage: totals });
           emit(mapper.finish());
           break;
         }
@@ -471,7 +475,9 @@ export async function handleCommandCodeApi(
     }
     if (!mapper.isFinished) handle(pending + decoder.decode());
     if (!mapper.isFinished) {
-      if (finished) {
+      // A stream that ended after a matched stop sequence ends the turn there, with what usage it gave.
+      if (stopMatched !== undefined) emit(mapper.finish(stopMatched));
+      else if (finished) {
         flushBufferedText();
         emit(mapper.finish());
       } else {
@@ -501,6 +507,9 @@ export async function handleCommandCodeApi(
     return { status: 200, bytes, messageId: mapper.messageId, stopReason: mapper.stopReason, usage };
   } catch (error) {
     if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed" };
+    // The answer up to a matched stop sequence is whole; a stream that breaks while it is read on for
+    // the usage still ends the turn there.
+    if (stopMatched !== undefined) emit(mapper.finish(stopMatched));
     // If a complete `finish` record (or matched stop sequence) already finished and sent `message_stop`,
     // a subsequent socket reset / abort error must not invalidate the completed response.
     if (mapper.isFinished && !mapper.failure) {
