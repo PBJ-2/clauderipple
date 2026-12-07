@@ -2118,9 +2118,10 @@ export class Sessions {
   }
 
   /**
-   * Send one queued message now, into the running turn like a steer. A Claude app session that is
-   * busy answers `desktop_busy` (code) and the message stays queued, unless `interrupt`: then the mod
-   * stops the app's running turn and the message goes next (`desktop_mod_offline` when no mod answers).
+   * Send one queued message now, into the running turn like a steer. A Claude app session that is busy
+   * takes it into its running turn through a mod that can steer (steersNow); otherwise it answers
+   * `desktop_busy` (code) and the message stays queued, unless `interrupt`: then the mod stops the
+   * app's running turn and the message goes next (`desktop_mod_offline` when no mod answers).
    */
   sendQueued(id0: string, itemId: string, options: { interrupt?: boolean } = {}): Promise<string> {
     // The phone waits 15 s for the answer from when it asked: Send Now's whole budget counts from here.
@@ -2188,6 +2189,20 @@ export class Sessions {
         settled.cancel();
         mayGo();
         throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
+      }
+      // Send Now without a stop, while the app runs a turn: into that turn, the way a send steers it. Marking it busy
+      // instead withdrew the drain's steer offer and left the message held until something else re-offered it
+      // (experiment 1b, s6a). Dated now: the person chose the turn that runs as they tapped (steersTurn).
+      if (busy && !options.interrupt && this.steersNow(id, desktopId, item)) {
+        const settled = this.awaitModResult(item.id);
+        const offer = this.offerMod(id, desktopId, item, undefined, true, receivedAt);
+        if (!offer) { settled.cancel(); throw new Error(MOD_CLAIMED); }
+        const state = await offer;
+        if (state === "claimed") return this.modDelivery(id, item.id, settled.result);
+        settled.cancel();
+        mayGo();
+        if (state === "withdrawn") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
+        // Unclaimed in its window: it waits for the turn to end, as below.
       }
       if (busy) {
         if (this.sendQueue.wait(id, itemId, "desktop_busy")) this.opts.onSessions();
@@ -2320,6 +2335,17 @@ export class Sessions {
     return item.steer === true && !item.error && !item.claimedBy && this.sendQueue.items(id)[0] === item && !this.sendQueue.held(id) &&
       this.modKind(id, desktopId, item.text, item.attachments) === "prompt" && this.modInbox.supports(desktopId, "steer", this.now()) &&
       this.modConnected(desktopId) && !this.stopHolds(desktopId) && this.receipts.status(`send:${id}:${item.id}`) === null;
+  }
+
+  /**
+   * Whether the person's Send Now may put this queued message into the app's running turn: a prompt the session's
+   * mod can steer and is healthy, its inbox run free to take it, no Stop standing, and no bridge post on record for
+   * it. Unlike the queue's own steer (steerable) it need not be the head or a message sent (not queued) during a
+   * turn: the person picked this one, now.
+   */
+  private steersNow(id: string, desktopId: string, item: QueueItem): boolean {
+    return this.modKind(id, desktopId, item.text, item.attachments) === "prompt" && this.modInbox.supports(desktopId, "steer", this.now()) &&
+      this.modConnected(desktopId) && !this.modInbox.busy(desktopId, this.now()) && !this.stopHolds(desktopId) && this.receipts.status(`send:${id}:${item.id}`) === null;
   }
 
   /**
@@ -2623,9 +2649,10 @@ export class Sessions {
   /**
    * Offers the queued item to the mod as what it is: a prompt (the item's text; a photo's text carries one
    * line per photo file, written here), a slash command (its name and arguments), or an in-place /clear.
-   * A photo that cannot be written fails the item with a visible error and throws.
+   * A photo that cannot be written fails the item with a visible error and throws. A `steer` prompt is dated
+   * `sentAt`: when the host received the person's send (the item's own time), or their Send Now.
    */
-  private offerMod(id: string, sessionId: string, item: QueueItem, kind?: "clear", steer = false): Promise<"claimed" | "withdrawn" | "expired"> | null {
+  private offerMod(id: string, sessionId: string, item: QueueItem, kind?: "clear", steer = false, sentAt = item.at): Promise<"claimed" | "withdrawn" | "expired"> | null {
     if (this.modOwners.has(item.id)) return null;
     const what = kind ?? (modItemKind(item.text, item.attachments) === "command" ? "command" : "prompt");
     let text = item.text;
@@ -2634,7 +2661,7 @@ export class Sessions {
     else if (item.attachments.length) text = this.photoText(id, sessionId, item, item.text);
     this.modOwners.set(item.id, id);
     if (kind === "clear") this.clearFrom.set(item.id, sessionId);
-    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}), ...(steer && what === "prompt" ? { steer: true as const, sentAt: item.at } : {}) }, this.opts.modOfferMs ?? 6000);
+    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}), ...(steer && what === "prompt" ? { steer: true as const, sentAt } : {}) }, this.opts.modOfferMs ?? 6000);
     if (!offered) { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); return null; }
     return offered.then(state => { if (state !== "claimed") { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); } return state; });
   }

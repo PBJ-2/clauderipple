@@ -4766,3 +4766,55 @@ test("a message for an idle session whose mod's inbox run is stuck waits as busy
   await answerOffer(f, "stuck", "submitted");
   assert.deepEqual(f.posts, []);
 });
+
+// ---- Experiment 1b (2026-12-08) -----------------------------------------------------------------
+
+test("Send Now without a stop, while the app runs a turn, puts the message into that turn through a mod that can steer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // A message the person sent during the turn: the queue offers it as a steer.
+  await f.sessions.send(APP_ID, "steer-g", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-g"));
+  now += 1_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  const tapped = now;
+  const sending = f.sessions.sendQueued(APP_ID, "steer-g");
+  // Not held as busy: offered again, as a steer dated by the tap.
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-g" && offer.sentAt === tapped));
+  const offer = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-g")!;
+  assert.equal(offer.steer, true);
+  assert.notEqual(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  assert.equal(f.sessions.modInbox.claim("steer-g"), true);
+  assert.equal(f.sessions.modInbox.result("steer-g", "submitted"), true);
+  assert.equal(await sending, APP_ID);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  // A message queued on purpose is the person's to send now as well.
+  await f.sessions.enqueue(APP_ID, "later-h", "After this");
+  await delay(20);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  const second = f.sessions.sendQueued(APP_ID, "later-h");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "later-h" && offer.steer === true));
+  assert.equal(f.sessions.modInbox.claim("later-h"), true);
+  assert.equal(f.sessions.modInbox.result("later-h", "submitted"), true);
+  assert.equal(await second, APP_ID);
+  assert.deepEqual(f.posts, []);
+});
+
+test("Send Now while the app runs a turn still answers desktop_busy when the mod cannot steer, or does not take the offer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "no-steer-now", "Later");
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "no-steer-now"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // A mod that can steer but lets the offer go by: the message waits for the turn, nothing failed.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "no-steer-now"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.wait, "desktop_busy");
+  assert.equal(row?.error, undefined);
+  assert.deepEqual(f.posts, []);
+});
