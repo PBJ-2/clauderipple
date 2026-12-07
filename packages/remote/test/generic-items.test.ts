@@ -8,6 +8,7 @@ import path from "node:path";
 import { DesktopSessions, transcriptEvents } from "../src/desktop.ts";
 import { summarize } from "../src/sessions.ts";
 import { clientEvent } from "../src/client-compat.ts";
+import { genericBlocks } from "../src/generic-items.ts";
 import { GENERIC_DETAIL_CHARS, GENERIC_PREVIEW_CHARS, type ClientFeature, type EventBody, type SessionEvent } from "../src/protocol.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { setLang } from "../web/i18n.ts";
@@ -136,3 +137,30 @@ test("the timeline draws a generic item as plain text with its detail behind a f
   assert.match(V.item(kind!, ui), /<code>brand-new-row<\/code>/);
 });
 
+
+test("a known record of the wrong shape says so as a diagnostic instead of vanishing", () => {
+  const assistant = strip(convert({ type: "assistant", uuid: uuid(60), message: { id: "m60", model: "m", content: "a plain string, not a block list" } }));
+  assert.deepEqual(assistant, [{ kind: "generic_item", sourceKind: "assistant", sourceId: uuid(60), scope: "main", visibility: "diagnostic", detail: "unexpected shape" }]);
+  assert.deepEqual(strip(convert({ type: "assistant", uuid: uuid(61) })).map(b => b.kind === "generic_item" ? b.visibility : b.kind), ["diagnostic"]);
+  const turn = strip(convert({ type: "system", subtype: "turn_duration", uuid: uuid(62), durationMs: "1200" }));
+  assert.deepEqual(turn, [{ kind: "generic_item", sourceKind: "system:turn_duration", sourceId: uuid(62), scope: "main", visibility: "diagnostic", detail: "unexpected shape" }]);
+  assert.ok(!JSON.stringify(assistant).includes("plain string"), "never the record's content");
+  // The right shapes convert as before.
+  assert.deepEqual(strip(convert({ type: "system", subtype: "turn_duration", uuid: uuid(63), durationMs: 1200 })), [{ kind: "result", ok: true, ms: 1200, turns: 1 }]);
+});
+
+test("unfamiliar blocks are keyed by their own id, else by their place in the whole message across payloads", () => {
+  const first = genericBlocks([{ type: "future_card", text: "One" }], "msg_1", false, 0);
+  const second = genericBlocks([{ type: "future_card", text: "Two" }], "msg_1", false, 1);
+  assert.deepEqual([first[0]?.sourceId, second[0]?.sourceId], ["msg_1#0", "msg_1#1"], "two SDK payloads of one message do not collide");
+  assert.equal(genericBlocks([{ type: "future_card", id: "blk_42", text: "Own id" }], "msg_1")[0]?.sourceId, "blk_42");
+  assert.equal(genericBlocks([{ type: "future_card", id: "not an id!", text: "x" }], "msg_1", false, 3)[0]?.sourceId, "msg_1#3", "an id that may not travel is not used");
+});
+
+test("a banner rewritten under the same uuid is a new version; bookkeeping alone is not", () => {
+  const hash = (value: unknown): number | undefined => transcriptEvents(line(value), "/synthetic/project", summarize).srcHash;
+  const banner = { type: "system", subtype: "future_banner", uuid: uuid(70), level: "info", content: "First words" };
+  assert.notEqual(hash(banner), hash({ ...banner, content: "Second words" }));
+  assert.notEqual(hash(banner), hash({ ...banner, level: "warning" }));
+  assert.equal(hash(banner), hash({ ...banner, cwd: "/elsewhere", gitBranch: "other" }));
+});

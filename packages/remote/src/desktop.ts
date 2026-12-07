@@ -17,7 +17,7 @@ import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
-import { genericBlocks, genericDiagnostic, genericRecord } from "./generic-items.ts";
+import { genericBlocks, genericDiagnostic, genericRecord, genericShapeDiagnostic } from "./generic-items.ts";
 import { deliveryRelationship, peerMessage, type SenderRecord } from "./delivery-origin.ts";
 export { nextPlan } from "./task-plan.ts";
 
@@ -405,6 +405,9 @@ function lineFingerprint(r: RecordValue): number {
     r.is_error === true,
     typeof r.result === "string" ? r.result : null,
     typeof r.num_turns === "number" ? r.num_turns : null,
+    // A record's own top-level words (a `system` line drawn as a generic item): only when it has them, so every
+    // other line keeps the fingerprint the log already holds for it.
+    ...(typeof r.content === "string" || typeof r.level === "string" ? [typeof r.content === "string" ? r.content : null, typeof r.level === "string" ? r.level : null] : []),
   ]);
   let hash = 0x811c9dc5;
   for (let i = 0; i < identity.length; i++) hash = Math.imul(hash ^ identity.charCodeAt(i), 0x01000193);
@@ -613,6 +616,10 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
     bodies.push({ kind: "result", ok, ...(!ok ? { error: str(r.result) || str(r.subtype) } : {}), ms: typeof r.duration_ms === "number" ? r.duration_ms : 0, turns: typeof r.num_turns === "number" ? r.num_turns : 0 });
   } else if (r.type === "system" && r.subtype === "turn_duration" && typeof r.durationMs === "number") {
     bodies.push({ kind: "result", ok: true, ms: r.durationMs, turns: 1 });
+  } else if (r.type === "assistant" || r.type === "system" && r.subtype === "turn_duration") {
+    // A known kind whose shape is not the one read above (an assistant line without a content list, a turn's end
+    // without its duration) says so rather than vanishing: never with its content.
+    bodies.push(genericShapeDiagnostic(r));
   } else {
     const generic = genericRecord(r);
     if (generic) bodies.push(generic);

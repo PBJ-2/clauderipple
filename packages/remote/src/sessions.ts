@@ -126,7 +126,9 @@ interface Live {
   buffer: { msg: string; text: string; thinking?: { block: number; text: string } } | null;
   flushTimer: ReturnType<typeof setTimeout> | null;
   /** Content blocks of the API message being streamed, merged across the SDK's per-block messages. */
-  current: { msg: string; text: string; images?: ImagePart[]; files?: SessionFile[]; tools: ToolCall[]; model: string; thinkingBlocks: number[]; nextThinkingBlock: number } | null;
+  current: { msg: string; text: string; images?: ImagePart[]; files?: SessionFile[]; tools: ToolCall[]; model: string; thinkingBlocks: number[]; nextThinkingBlock: number;
+    /** blocks of this message the SDK's earlier messages carried: an unfamiliar block's place in the whole message */
+    blocks?: number } | null;
   /** Task/Agent tool ids → their subagent while it runs */
   subs: Map<string, { description: string; model: string | null; steps: number; parent?: string; /** started in the background: the call asked for it, or its launch result was async */ background?: boolean }>;
   /** Background workers a notification has ended, kept for the notifications that come again. */
@@ -5322,7 +5324,10 @@ export class Sessions {
         });
         // A block of a kind the host does not know shows as itself (genericItemsV1); SDK messages of an unknown type
         // stay out: they are the SDK's own control and bookkeeping, with nothing to say whether a person sees them.
-        for (const generic of genericBlocks(message.content ?? [], id)) this.append(r.id, generic);
+        // Each SDK message counts its blocks from 0, so a block is keyed by its place in the whole message.
+        const offset = cur.blocks ?? 0;
+        cur.blocks = offset + (message.content ?? []).length;
+        for (const generic of genericBlocks(message.content ?? [], id, false, offset)) this.append(r.id, generic);
         const converted = messageContent(message.content, data => this.log(r.id).image(data), { cwd: r.cwd, ...(r.sdkSessionId ? { sessionId: r.sdkSessionId } : {}) });
         if (converted.text) cur.text += (cur.text ? "\n\n" : "") + converted.text;
         cur.images = [...(cur.images ?? []), ...converted.images];

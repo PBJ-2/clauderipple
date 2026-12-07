@@ -90,20 +90,33 @@ export function genericRecord(r: RecordValue): GenericItemBody | null {
   return item(safeKind(type), id, sidechain, "unknown");
 }
 
+/** A block's own id, when it has one that may travel as an item's identity. */
+const BLOCK_ID = /^[\w-]{1,128}$/;
+
 /**
  * Unfamiliar blocks of one assistant message: a block with its own `text` is drawn with it, any other only by kind.
- * `id` is the line's uuid (or the message's id): each block's item is `<id>#<index>`.
+ * Each block's item is keyed by the block's own `id` when it has one, else `<id>#<offset + index>`: `id` is the line's
+ * uuid (or the message's id) and `offset` the blocks of the same message that came before this payload (the SDK sends
+ * one message's blocks in several payloads under one id, each counting its blocks from 0).
  */
-export function genericBlocks(content: readonly unknown[], id: string, sidechain = false): GenericItemBody[] {
+export function genericBlocks(content: readonly unknown[], id: string, sidechain = false, offset = 0): GenericItemBody[] {
   const items: GenericItemBody[] = [];
   content.forEach((value, index) => {
     const block = value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : null;
     const type = str(block?.type);
     if (!block || !type || KNOWN_BLOCKS.has(type)) return;
     const text = typeof block.text === "string" ? block.text : "";
-    items.push(item(safeKind("assistant.block", type), id ? `${id}#${index}` : "", sidechain, text ? "visible" : "unknown", text));
+    const own = str(block.id);
+    const key = BLOCK_ID.test(own) ? own : id ? `${id}#${offset + index}` : "";
+    items.push(item(safeKind("assistant.block", type), key, sidechain, text ? "visible" : "unknown", text));
   });
   return items;
+}
+
+/** A known record that did not throw but is not of the shape its kind is read in (it would otherwise vanish): its
+ * kind only, never its content. */
+export function genericShapeDiagnostic(r: RecordValue): GenericItemBody {
+  return { ...genericDiagnostic(r, null), detail: "unexpected shape" };
 }
 
 /** A known record whose shape could not be read: its kind and the error's name only, never its content. */
