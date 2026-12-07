@@ -7,9 +7,9 @@
  * knows the kind (`listen`'s capabilities, MOD_CAPS).
  */
 export type ModKind = "prompt" | "clear" | "abort" | "command";
-export interface ModOffer { sessionId: string; itemId: string; text: string; offeredAt: number; kind?: ModKind; command?: string }
+export interface ModOffer { sessionId: string; itemId: string; text: string; offeredAt: number; kind?: ModKind; command?: string; /** A prompt the person sent while a turn ran: it enters that turn (`steer` cap). */ steer?: true }
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
-export const MOD_CAPS: readonly string[] = ["command"];
+export const MOD_CAPS: readonly string[] = ["command", "steer"];
 /** `unknown` is the host's own: a command's result window ran out, so nobody knows whether it ran. The mod only reports the other two. */
 export type ModOutcome = "submitted" | "failed" | "unknown";
 /**

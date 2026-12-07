@@ -4383,3 +4383,36 @@ function t_fail(inbox: ModInbox, session: string, n: number, reason: "threw" | "
   inbox.claim(`i${n}`);
   inbox.result(`i${n}`, "failed", reason);
 }
+
+test("a message sent while the app runs a turn steers it through the mod once, while a message queued on purpose waits", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "steer-in", "Also check the docs", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-in"));
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-in")?.steer, true);
+  assert.equal(f.sessions.modInbox.claim("steer-in"), true);
+  assert.equal(f.sessions.modInbox.result("steer-in", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "it went into the running turn, not after it");
+  assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${APP_ID}:steer-in`), "completed");
+  // A resend of the same id is answered from its receipt, never offered again.
+  await f.sessions.send(APP_ID, "steer-in", "Also check the docs", [], "steer");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // The queue button's message waits for the turn, as before.
+  await f.sessions.enqueue(APP_ID, "for-later", "After this");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  assert.deepEqual(f.posts, []);
+});
+
+test("a message sent during a turn to a mod that cannot steer waits for the turn, as before", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "no-steer", "Later then", [], "steer");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+});

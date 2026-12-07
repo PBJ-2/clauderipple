@@ -1802,8 +1802,11 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
   return await forgetAsk($, admin, ask)
 }
 
-/** The inbox kinds this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). */
-const INBOX_CAPS = 'command'
+/**
+ * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
+ * marks `steer` goes into the running turn (`wait: false`), not after it.
+ */
+const INBOX_CAPS = 'command,steer'
 /**
  * Why a phone offer failed, as a class the host acts on (never the engine's words, which may quote the message).
  * `drop:stopped` is the engine's refusal while a Stop stands and nobody has typed since: nothing entered.
@@ -1904,7 +1907,10 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
             if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted'; else reason = 'no-turn' }
             else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
             else {
-              const sent = await $.prompt.submit({ text: offer.text, asUser: true })
+              // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
+              // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.
+              const steer = offer.steer === true && currentTurn !== null
+              const sent = await $.prompt.submit(steer ? { text: offer.text, asUser: true, wait: false } : { text: offer.text, asUser: true })
               if (!('drop' in sent)) outcome = 'submitted'
               else reason = dropReason(sent.drop)
             }

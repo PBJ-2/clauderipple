@@ -2003,8 +2003,9 @@ export class Sessions {
   // ---- the queue: messages a phone left for when the turn ends (queue.ts) ---------------------
 
   /** Queue a message; a session that is not busy takes it at once. An id still being sent answers
-   * with that send, so its failure reaches the phone rather than an "it is queued". */
-  enqueue(id0: string, clientMsgId: string, text: string, attachments: Attachment[] = [], front = false): Promise<void> | undefined {
+   * with that send, so its failure reaches the phone rather than an "it is queued". `steer`: sent (not queued
+   * on purpose) while a turn may run, so the mod may put it into that turn (`steerable`). */
+  enqueue(id0: string, clientMsgId: string, text: string, attachments: Attachment[] = [], front = false, steer = false): Promise<void> | undefined {
     const id = this.followed(id0);
     if (!this.has(id)) throw new Error("no such session");
     if (!/^[\w-]{1,100}$/.test(clientMsgId)) throw new Error("Invalid message id.");
@@ -2036,7 +2037,7 @@ export class Sessions {
     // The first message after an environment start that failed with no text (createInEnvironment) is refused
     // with that start's reason (refuseEnvironmentFirst), as from send().
     if (!this.sendQueue.items(id).some(item => item.id === clientMsgId)) this.refuseEnvironmentFirst(id, clientMsgId);
-    if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files }, this.now(), desktopId, front)) return;
+    if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files, ...(steer ? { steer } : {}) }, this.now(), desktopId, front)) return;
     this.noteQueued(id, clientMsgId);
     this.watchQueueRegistry();
     this.opts.onSessions();
@@ -2275,6 +2276,18 @@ export class Sessions {
     return this.appModSession(id, desktopId) || this.modKind(id, desktopId, item.text, item.attachments) !== null;
   }
 
+  /**
+   * Whether this queued message may go into the app's running turn now: the person sent it (not queued it on
+   * purpose) as a prompt, it is the head of a queue nobody holds, and the session's mod said it can steer
+   * and is healthy, with no Stop standing. The mod submits it with `wait: false`, which enters the running
+   * turn once at its next step (or starts the next turn if that one just ended). A slash command cannot.
+   */
+  private steerable(id: string, desktopId: string, item: QueueItem): boolean {
+    return item.steer === true && !item.error && !item.claimedBy && this.sendQueue.items(id)[0] === item && !this.sendQueue.held(id) &&
+      this.modKind(id, desktopId, item.text, item.attachments) === "prompt" && this.modInbox.supports(desktopId, "steer", this.now()) &&
+      this.modConnected(desktopId) && !this.stopHolds(desktopId) && this.receipts.status(`send:${id}:${item.id}`) === null;
+  }
+
   /** Text, photos or a slash command for a Remote Control session whose mod answers now. */
   private rcModItem(id: string, desktopId: string, text: string, attachments: readonly { mediaType?: string }[]): boolean {
     const kind = this.modKind(id, desktopId, text, attachments);
@@ -2394,6 +2407,8 @@ export class Sessions {
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
       // A turn runs in the app: someone typed there, which lifts a Stop's hold (or a turn this host sent, after which none stood).
       this.stoppedApps.delete(desktopId);
+      // A message the person sent into this turn goes into it, through the mod, instead of after it.
+      if (this.steerable(id, desktopId, head)) return head;
       if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions();
       return;
     }
@@ -2441,13 +2456,16 @@ export class Sessions {
       if (this.sendQueue.wait(id, head.id, "desktop_waiting")) this.opts.onSessions();
       return;
     }
-    if (this.modEligible(id, desktopId, head)) {
-      const offer = this.offerMod(id, desktopId, head);
+    const steer = this.appBusy(desktopId) && this.steerable(id, desktopId, head);
+    if (steer || this.modEligible(id, desktopId, head)) {
+      const offer = this.offerMod(id, desktopId, head, undefined, steer);
       const state = offer ? await offer : null;
       if (state && state !== "expired") return;
       token.check();
       if (this.sendQueue.items(id)[0] !== head || this.sendQueue.held(id)) return;
     }
+    // A steer nobody took waits for the turn to end, as any message sent into a busy session did: it never goes another way.
+    if (steer) { if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions(); return; }
     await this.dispatchQueued(id, head, true, token);
   }
 
@@ -2530,7 +2548,7 @@ export class Sessions {
    * line per photo file, written here), a slash command (its name and arguments), or an in-place /clear.
    * A photo that cannot be written fails the item with a visible error and throws.
    */
-  private offerMod(id: string, sessionId: string, item: QueueItem, kind?: "clear"): Promise<"claimed" | "withdrawn" | "expired"> | null {
+  private offerMod(id: string, sessionId: string, item: QueueItem, kind?: "clear", steer = false): Promise<"claimed" | "withdrawn" | "expired"> | null {
     if (this.modOwners.has(item.id)) return null;
     const what = kind ?? (modItemKind(item.text, item.attachments) === "command" ? "command" : "prompt");
     let text = item.text;
@@ -2539,7 +2557,7 @@ export class Sessions {
     else if (item.attachments.length) text = this.photoText(id, sessionId, item, item.text);
     this.modOwners.set(item.id, id);
     if (kind === "clear") this.clearFrom.set(item.id, sessionId);
-    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}) }, this.opts.modOfferMs ?? 6000);
+    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}), ...(steer && what === "prompt" ? { steer: true as const } : {}) }, this.opts.modOfferMs ?? 6000);
     if (!offered) { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); return null; }
     return offered.then(state => { if (state !== "claimed") { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); } return state; });
   }
@@ -3283,12 +3301,12 @@ export class Sessions {
     if (eligible && this.sendQueue.items(id).some(item => item.claimedBy || this.modOwners.get(item.id) === id)) {
       if (this.sendQueue.items(id).some(item => item.id === clientMsgId)) { this.noteQueued(id, clientMsgId); return id; }
       if (behavior === "interrupt" || special && !viaMod) throw new Error(MOD_CLAIMED);
-      this.enqueue(id, clientMsgId, text, attachments);
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
       return id;
     }
     // The phone sends "steer" on every send (composer.tsx); with nothing running here it is a plain send.
     if (eligible && behavior !== "interrupt" && viaMod && !this.appBusy(desktopId)) {
-      this.enqueue(id, clientMsgId, text, attachments);
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
       return id;
     }
     // A Remote Control session whose mod answers takes text, photos and slash commands through the mod,
@@ -3298,7 +3316,7 @@ export class Sessions {
       // that waits for approval goes on and the queued message runs after it.
       // Only once the queue took it: a full queue rejects the message and the prompts stay open.
       const prior = this.bridges.get(id);
-      this.enqueue(id, clientMsgId, text, attachments);
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
       if (prior?.bridgeId === this.desktop?.liveProcess(desktopId)?.bridgeSessionId && prior?.permissions.size) this.supersedeBridge(id, prior);
       return id;
     }
@@ -3382,8 +3400,8 @@ export class Sessions {
     // The same for an app-held session while the app runs a turn in it: queue it, send it after.
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (!queued && this.appModSession(id, desktopId) && this.appBusy(desktopId)) {
-      this.enqueue(id, clientMsgId, text, attachments);
-      if (this.sendQueue.wait(id, clientMsgId, "desktop_busy")) this.opts.onSessions();
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
+      if (!this.sendQueue.items(id).find(item => item.id === clientMsgId)?.steer && this.sendQueue.wait(id, clientMsgId, "desktop_busy")) this.opts.onSessions();
       return id;
     }
     this.receipts.begin(key, id, fingerprint);

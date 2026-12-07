@@ -38,7 +38,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string, wait?: boolean) => 'submitted' | 'drop' | 'throw' | { drop: string } } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -4367,6 +4367,35 @@ test('a submit the engine drops because the session was stopped is reported as d
   expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:stopped"}'])
   expect(b.logs.join('\n')).not.toContain('nobody has sent input')
 })
+// A phone message sent while a turn runs: the host marks it `steer` (only for a mod that announced it), and it enters that turn once.
+for (const running of [true, false]) test(`a steer offer ${running ? 'enters the running turn' : 'with no turn running is an ordinary submit'}`, async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      events.push(`poll:caps=${url.searchParams.get('caps')}`)
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  if (running) await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  events.length = 0
+  await b.clock.advance(1500)
+  expect(events.filter(e => !e.startsWith('poll'))).toEqual([
+    'claim:{"itemId":"steer-1"}',
+    // The test engine does not show a plugin's `wait` to the submit hook, so this checks one delivery, not where it entered.
+    'submit:also check the docs',
+    'result:{"itemId":"steer-1","outcome":"submitted"}',
+  ])
+  expect(events[0]).toBe('poll:caps=command,steer')
+})
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })
@@ -4461,7 +4490,7 @@ test('a phone slash command runs as that command with its arguments, and is neve
   await b.clock.advance(1500)
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
+  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
   expect(b.submitted).toEqual([])
 })
 test('a phone slash command the engine refuses is reported failed after its claim', async ($, on) => {
@@ -4472,7 +4501,7 @@ test('a phone slash command the engine refuses is reported failed after its clai
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'result:cmd-1:failed'])
+  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'result:cmd-1:failed'])
   expect(b.submitted).toEqual([])
 })
 test('a slow phone slash command does not stop the inbox poll, holds the next offer, and reports its real result when it settles', async ($, on) => {
@@ -4486,7 +4515,7 @@ test('a slow phone slash command does not stop the inbox poll, holds the next of
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'run:compact'])
+  expect(events).toEqual(['poll:caps=command,steer', 'claim:cmd-1', 'run:compact'])
   // Two minutes of a running command: the mod keeps polling (the host's heartbeat) and takes nothing else, no result is sent early.
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(60_000)
@@ -4541,7 +4570,7 @@ test('a phone slash command with no usable name is left unclaimed', async ($, on
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command'])
+  expect(events).toEqual(['poll:caps=command,steer'])
   expect(b.submitted).toEqual([])
 })
 

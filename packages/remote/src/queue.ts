@@ -36,7 +36,7 @@ const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting", "stopped", 
 /** The stricter permission modes a withheld first prompt may only run under; the app starts a new session in a looser one. */
 export type RequiredMode = "plan" | "default";
 const REQUIRED_MODES: readonly string[] = ["plan", "default"];
-export interface QueueItem { id: string; text: string; attachments: QueueAttachment[]; at: number; /** A real failure: the queue holds at this item until the person acts. */ error?: string; /** A pre-send obstacle that clears by itself; the message stays queued. */ wait?: QueueWait; claimedBy?: "mod"; /** Kept with the draft, so a retry after a restart is held to it too: the message goes only once the session is in this mode. */ requiresMode?: RequiredMode }
+export interface QueueItem { id: string; text: string; attachments: QueueAttachment[]; at: number; /** A real failure: the queue holds at this item until the person acts. */ error?: string; /** A pre-send obstacle that clears by itself; the message stays queued. */ wait?: QueueWait; claimedBy?: "mod"; /** Kept with the draft, so a retry after a restart is held to it too: the message goes only once the session is in this mode. */ requiresMode?: RequiredMode; /** Sent (not queued on purpose) while a turn ran: it may go into that turn rather than after it. */ steer?: true }
 interface Entry {
   items: QueueItem[];
   /** Attachments taken back to the composer; retained outside the timeline's rebase lifecycle. */
@@ -118,7 +118,7 @@ export class SendQueue {
    * goes to the head instead, so it is the next to run, but never ahead of an item the mod has claimed:
    * that one is already being run. The size limit applies the same way.
    */
-  add(session: string, item: { id: string; text: string; attachments: { name: string; mediaType: string; data: string }[]; requiresMode?: RequiredMode }, at: number, desktopId?: string, front = false): boolean {
+  add(session: string, item: { id: string; text: string; attachments: { name: string; mediaType: string; data: string }[]; requiresMode?: RequiredMode; steer?: boolean }, at: number, desktopId?: string, front = false): boolean {
     const entry = this.entry(session);
     if (entry.items.some(queued => queued.id === item.id)) return false;
     if (entry.items.length >= QUEUE_CAP) throw new Error(`The queue holds at most ${QUEUE_CAP} messages.`);
@@ -128,7 +128,7 @@ export class SendQueue {
       writeFileAtomic(path.join(this.blobs, file), a.data);
       return { name: a.name, mediaType: a.mediaType, file };
     });
-    const row: QueueItem = { id: item.id, text: item.text, attachments, at, ...(item.requiresMode ? { requiresMode: item.requiresMode } : {}) };
+    const row: QueueItem = { id: item.id, text: item.text, attachments, at, ...(item.requiresMode ? { requiresMode: item.requiresMode } : {}), ...(item.steer ? { steer: true as const } : {}) };
     if (front) {
       let index = 0;
       while (index < entry.items.length && entry.items[index]!.claimedBy) index++;
