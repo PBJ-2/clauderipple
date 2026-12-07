@@ -793,6 +793,23 @@ test("set_mode returns correlated success/error and broadcasts the mode event", 
   assert.equal((await peer.take('res', m => m.reqId === 'mode-error')).msg.ok, false);
 });
 
+test("a mode change for a Claude app session with Remote Control off is refused with settings_blocked and its own sentence", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "settings-blocked-wire-"));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab";
+  fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "user", cwd: project, message: { content: "From the app" } }) + "\n");
+  // The app holds the session (its CLI is open) and Remote Control is off: no bridge, no way for the change in.
+  const f = await fixture(t, {}, root, () => `42 claude --resume=${id}`);
+  const peer = await f.auth();
+  peer.send({ t: "set_mode", reqId: "mode-blocked", sessionId: id, mode: "default" });
+  const refused = (await peer.take("res", m => m.reqId === "mode-blocked")).msg;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.ok === false && refused.code, "settings_blocked");
+  assert.equal(refused.ok === false && refused.error, "이 세션의 Remote Control이 꺼져 있어 휴대폰에서 권한 모드와 모델을 변경할 수 없습니다. Claude 앱에서 이 세션의 Remote Control을 켠 뒤 다시 시도해 주세요.");
+});
+
 test("a legal queue over one frame arrives chunked, exact, and edit and send read the original", async t => {
   const users: string[] = [];
   const { queryFn, hold } = holdingQuery(users);

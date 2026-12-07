@@ -22,7 +22,7 @@ import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
 import { DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
-import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, slashCommands, type BridgeFrame } from "./bridge-client.ts";
+import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, SettingsBlockedError, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
 import { isDirectory, macConsent, readableFolder } from "./folders.ts";
@@ -4321,7 +4321,7 @@ export class Sessions {
       this.ensureBridge(id, bridgeId);
       return bridgeId;
     }
-    if ((r?.desktopBridge || this.desktop?.isOpen(desktopId)) && !(allowAppSettings && this.desktopSettings?.appSessionIdFor(desktopId))) throw new DesktopBlockedError();
+    if ((r?.desktopBridge || this.desktop?.isOpen(desktopId)) && !(allowAppSettings && this.desktopSettings?.appSessionIdFor(desktopId))) throw new SettingsBlockedError();
     return null;
   }
 

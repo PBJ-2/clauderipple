@@ -34,10 +34,10 @@ const CATCHUP_FRAMES = 4;
 const BATCH_MS = 80;
 /** Sent at once, with nothing held back: a permission request the phone must answer, and the decision that clears it. */
 const URGENT_EVENTS: ReadonlySet<SessionEvent["kind"]> = new Set(["permission", "permission_decided"]);
-/** A failure's machine code for the phone (`desktop_busy`, `desktop_approval_local`, ...), or undefined: other codes are internal. */
+/** A failure's machine code for the phone (`desktop_busy`, `desktop_approval_local`, `settings_blocked`, ...), or undefined: other codes are internal. */
 const machineCode = (e: unknown): string | undefined => {
   const code = (e as { code?: unknown }).code;
-  return typeof code === "string" && code.startsWith("desktop_") ? code : undefined;
+  return typeof code === "string" && (code.startsWith("desktop_") || code === "settings_blocked") ? code : undefined;
 };
 /** `/api/limits` makes the router read each provider's quota; once a minute is plenty for percentages. */
 const LIMITS_MS = 60_000;
@@ -643,7 +643,9 @@ export class HostServer {
           const data = await s.setMode(msg.sessionId, msg.mode, msg.reqId);
           this.send(c, settingsResponse(msg.reqId, data, c.features));
         } catch (e) {
-          this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message });
+          // A refusal with a code of its own (`settings_blocked`: Remote Control is off) keeps it; the phone shows the sentence.
+          const code = machineCode(e);
+          this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message, ...(code ? { code } : {}) });
         }
         return;
       case "interrupt":
@@ -659,7 +661,9 @@ export class HostServer {
             if (response.t === "res" && !response.ok) this.send(c, { t: "error", code: msg.t, session: msg.session, message: response.error });
           }
         } catch (e) {
-          if (msg.reqId) this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message });
+          // A model change refused for Remote Control being off says so with its own code (`settings_blocked`).
+          const code = msg.t === "set_model" ? machineCode(e) : undefined;
+          if (msg.reqId) this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message, ...(code ? { code } : {}) });
           else this.send(c, { t: "error", code: msg.t, session: msg.session, message: (e as Error).message });
         }
         return;

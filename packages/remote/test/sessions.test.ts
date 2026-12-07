@@ -17,7 +17,7 @@ import { Sessions, modelArg, nextAttention, summarize, uuidFrom } from "../src/s
 import { ModInbox } from "../src/mod-inbox.ts";
 import { APPROVAL_FRESH_MS } from "../src/mod-approval.ts";
 import { shownPlan } from "../src/task-plan.ts";
-import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DesktopBlockedError } from "../src/bridge-client.ts";
+import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DesktopBlockedError, SETTINGS_BLOCKED } from "../src/bridge-client.ts";
 import { transcriptEvents, type DesktopProcess, type SubagentState } from "../src/desktop.ts";
 import type { CanUseTool, PermissionAnswer, QueryFn, SdkUserMessage, SessionsOptions } from "../src/sessions.ts";
 import { posixModes, posixPaths } from "../../../test/capabilities.ts";
@@ -3050,6 +3050,13 @@ test("a /clear with no mod answer waits as desktop_waiting and never forks a hos
 test("without a mod, a /clear to a Claude app session stays blocked as before", async t => {
   const f = appNativeModFixture(t);
   assert.throws(() => f.sessions.send(APP_ID, "clear-no-mod", "/clear"), DesktopBlockedError);
+});
+
+test("a mode change for a Claude app session with Remote Control off is refused as settings_blocked, still a blocked app session", async t => {
+  const f = appNativeModFixture(t);
+  await assert.rejects(f.sessions.setMode(APP_ID, "default", "mode-off"), (error: unknown) =>
+    error instanceof DesktopBlockedError && (error as { code?: unknown }).code === "settings_blocked" && (error as Error).message === SETTINGS_BLOCKED);
+  assert.doesNotMatch(SETTINGS_BLOCKED, /전송하지/, "no word of a message that was not sent");
 });
 
 test("send-now on a busy Claude app session answers desktop_busy, and interrupts through the mod only when asked", async t => {

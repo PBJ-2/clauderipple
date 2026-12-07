@@ -34,6 +34,16 @@ export class DesktopBlockedError extends Error {
   readonly code: string = "desktop_blocked";
   constructor() { super(DESKTOP_BLOCKED); }
 }
+export const SETTINGS_BLOCKED = "이 세션의 Remote Control이 꺼져 있어 휴대폰에서 권한 모드와 모델을 변경할 수 없습니다. Claude 앱에서 이 세션의 Remote Control을 켠 뒤 다시 시도해 주세요.";
+/**
+ * A mode or model change for a Claude app session whose Remote Control is off: the change has no way in. A
+ * DesktopBlockedError still (code aside), so every path that treats a blocked app session as one keeps doing so;
+ * its own code and sentence, because DESKTOP_BLOCKED speaks of a message that was not sent (experiment 1b).
+ */
+export class SettingsBlockedError extends DesktopBlockedError {
+  override readonly code: string = "settings_blocked";
+  constructor() { super(); this.message = SETTINGS_BLOCKED; }
+}
 export const DESKTOP_BUSY = "Claude 앱에서 이 세션의 작업이 진행 중입니다. 작업이 완료되면 대기 중인 메시지가 자동으로 전송됩니다.";
 /** The app is running a turn in a session the host may otherwise resume: wait, never write beside it. */
 export class DesktopBusyError extends DesktopBlockedError {
