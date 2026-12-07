@@ -2302,7 +2302,7 @@ export class Sessions {
       // A steer the engine holds until the turn ends is listed as waiting for it, not as on its way: the phone draws
       // a `sending` item as delivered and leaves it off its queue, so nothing showed for the whole turn. It stays the
       // mod's: Edit, Remove and Send Now on it are refused (MOD_CLAIMED), and the drain never offers it again.
-      if (item.sending && this.steerWaits(item.id)) { const { sending: _sending, ...waiting } = item; return { ...waiting, wait: "desktop_busy" as const }; }
+      if (item.sending && this.steerWaits(item.id)) { const { sending: _sending, ...waiting } = item; return { ...waiting, wait: "desktop_busy" as const, modHeld: true as const }; }
       return item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const };
     });
     return { ...summary, queue, ...withdrawn };

@@ -4838,6 +4838,7 @@ test("a steer the engine holds until the turn ends is listed as waiting for it, 
   assert.equal(row?.id, "held-b");
   assert.equal(row?.wait, "desktop_busy");
   assert.equal(row?.sending, undefined);
+  assert.equal(row?.modHeld, true, "an older app leaves it out of its list, as it does a running item");
   assert.equal(row?.error, undefined);
   // The engine already has it: Remove, Edit and Send Now say so rather than pretending to cancel or resend it.
   assert.throws(() => f.sessions.removeQueued(APP_ID, "held-b"), /Claude 앱에서 메시지를 처리하고 있습니다/);

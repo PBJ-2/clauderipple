@@ -703,7 +703,8 @@ test("a running queue item is listed only to an app that announces queueSending;
   const f = await fixture(t);
   const id = await f.create();
   const real = f.sessions.list.bind(f.sessions);
-  const queue = [{ id: "running", text: "Running now", attachments: 0, at: 1, sending: true as const }, { id: "waits", text: "Waits", attachments: 0, at: 2 }];
+  // A steer the engine holds for the turn's end is listed as waiting, yet is the mod's like a running one.
+  const queue = [{ id: "running", text: "Running now", attachments: 0, at: 1, sending: true as const }, { id: "held", text: "Held for the turn", attachments: 0, at: 1, wait: "desktop_busy" as const, modHeld: true as const }, { id: "waits", text: "Waits", attachments: 0, at: 2 }];
   f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue, withdrawn: ["taken-back"] } : session);
   const ids = (sessions: { id: string; queue?: { id: string }[] }[]) => sessions.find(session => session.id === id)?.queue?.map(item => item.id);
   const old = await f.connect();
@@ -713,12 +714,12 @@ test("a running queue item is listed only to an app that announces queueSending;
   const modern = await f.connect();
   modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["queueSending"] }));
   const modernReady = (await modern.take("ready")).msg;
-  assert.deepEqual(ids(modernReady.sessions), ["running", "waits"]);
+  assert.deepEqual(ids(modernReady.sessions), ["running", "held", "waits"]);
   assert.deepEqual(modernReady.sessions.find(session => session.id === id)?.withdrawn, ["taken-back"]);
   // The same on a later broadcast of the list.
   f.server.onSessions();
   assert.deepEqual(ids((await old.take("sessions")).msg.sessions), ["waits"]);
-  assert.deepEqual(ids((await modern.take("sessions")).msg.sessions), ["running", "waits"]);
+  assert.deepEqual(ids((await modern.take("sessions")).msg.sessions), ["running", "held", "waits"]);
   // A list whose only queued item is running leaves an older app with no queue at all.
   f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue: [queue[0]!] } : session);
   f.server.onSessions();

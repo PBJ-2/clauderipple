@@ -445,8 +445,11 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * running now. It is no longer waiting (and can no longer be edited or taken back); it leaves the list once its
  * turn has it. Only a client that announces the `queueSending` feature is sent such items; older apps draw every
  * listed item with Edit, Remove and Send Now, so they get the list without them.
+ * `modHeld`: a steer the mod has taken that the engine holds until the running turn ends. It is listed as waiting
+ * (`wait: "desktop_busy"`, no `sending`) yet is as much the mod's as a `sending` item: Edit, Remove and Send Now on
+ * it are refused. Like `sending` items, only a `queueSending` client is sent it.
  */
-export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" | "stopped" | "mod_unhealthy"; sending?: true }
+export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" | "stopped" | "mod_unhealthy"; sending?: true; modHeld?: true }
 
 export interface ModelOption { model: string; name: string; provider: string; efforts: Effort[]; usable: boolean }
 export interface ProviderGroup { provider: string; label: string; usable: boolean; models: ModelOption[] }

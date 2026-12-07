@@ -32,14 +32,15 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
 
 /**
  * An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
- * that is running now (`sending`) is left out of its list: it sees the queue as it was before such items were listed.
+ * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
+ * it sees the queue as it was before such items were listed.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
   if (features.has("queueSending")) return sessions;
   return sessions.map(session => {
-    if (!session.queue?.some(item => item.sending)) return session;
+    if (!session.queue?.some(item => item.sending || item.modHeld)) return session;
     const { queue, ...rest } = session;
-    const waiting = queue.filter(item => !item.sending);
+    const waiting = queue.filter(item => !item.sending && !item.modHeld);
     return waiting.length ? { ...rest, queue: waiting } : rest;
   });
 }
