@@ -2752,8 +2752,9 @@ the worker's working directory — and Claude Code gets back one assistant text 
   says `usage unreported`.
 - **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
   `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
-  follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, so a
-  failed one is never continued. Unknown (router restarted, or the task failed) → a fresh task with
+  follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, and a
+  follow-up that fails once agy has started it forgets the id, so a conversation whose last turn
+  failed is never continued. Unknown (router restarted, or the task failed) → a fresh task with
   the follow-up text and a one-line note that the earlier context was lost.
 - **Environment: a deny-list** (owner, 2026-12-07; an allow-list until then). agy runs the task's
   commands unsandboxed in the worker's folder, so it gets the router's environment as a shell there

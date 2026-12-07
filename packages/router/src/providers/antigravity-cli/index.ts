@@ -835,6 +835,9 @@ export class AntigravityCliAdapter {
       // rate limit) with nothing past `init` — tools run only after a model has answered, and an
       // answer is a step. A stall or a crash after `init` is not known to be harmless.
       const mayHaveRun = run.began === true && !(failure.unavailable && !run.stepped);
+      // A conversation whose last turn failed is not one to continue: once agy has taken the turn
+      // into it, the next follow-up starts a fresh conversation, told that the context was lost.
+      if (key && run.began) this.conversations.delete(key);
       let type = failure.type;
       let message = failure.message;
       if (mayHaveRun) {

@@ -245,6 +245,28 @@ test("a SendMessage follow-up continues the same agy conversation; a lost id sta
   assert.match(third.args.at(-1)!, /context was lost[\s\S]*Second message\.$/);
 });
 
+test("a follow-up that fails after agy started forgets the conversation, so the next one starts fresh with the note", async () => {
+  const conversations = new Map<string, string>([["k4", "conv-old"]]);
+  const cwd = workdir();
+  const followUp = [{ role: "user", content: "First brief." }, { role: "assistant", content: [{ type: "text", text: "Did the task." }] }, { role: "user", content: "Second message." }];
+  const failing = fakeAgy(`out({ event: "init", conversation_id: "conv-old" }); process.stderr.write("internal failure\\n"); process.exit(2);`);
+  const failed = await serve(adapter(failing.cli, {}, conversations), request(cwd, followUp), { conversation: "k4" });
+  assert.equal(failed.status, 502);
+  assert.ok(failing.calls()[0]!.args.includes("conv-old"), "the failed follow-up did resume the conversation");
+  assert.equal(conversations.has("k4"), false, "a conversation whose last turn failed is not resumed");
+  const fake = fakeAgy(SUCCESS);
+  const third = [...followUp, { role: "assistant", content: [{ type: "text", text: "error" }] }, { role: "user", content: "Third message." }];
+  await serve(adapter(fake.cli, {}, conversations), request(cwd, third), { conversation: "k4" });
+  const [call] = fake.calls();
+  assert.ok(!call!.args.includes("--conversation"));
+  assert.match(call!.args.at(-1)!, /context was lost[\s\S]*Third message\.$/);
+  // A refusal before agy started (not signed in) leaves the conversation as it was.
+  conversations.set("k5", "conv-keep");
+  const signedOut = fakeAgy(`process.stderr.write("You are currently not signed in.\\n"); process.exit(1);`);
+  await serve(adapter(signedOut.cli, {}, conversations), request(cwd, followUp), { conversation: "k5" });
+  assert.equal(conversations.get("k5"), "conv-keep");
+});
+
 test("in a git repo the answer adds git status --short and git diff --stat taken after the run", async () => {
   const cwd = workdir();
   const git = (...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
