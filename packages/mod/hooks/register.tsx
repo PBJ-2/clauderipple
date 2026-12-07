@@ -2063,6 +2063,14 @@ async function deliverLaunch($: EngineInterface, admin: string, body: Record<str
   const launchId = body.launchId as string
   let status = 0
   try { status = await postLaunch($, admin, 'result', body) } catch { /* kept below */ }
+  // A router older than the `changed` reason refuses it (400): the same "nothing was started" goes as a refusal
+  // without a reason, which every router takes, never left for the host to answer as unknown.
+  if (status === 400 && body.outcome === 'refused' && body.reason === 'changed') {
+    const older: Record<string, unknown> = { launchId, outcome: 'refused' }
+    await keepLaunch($, older)
+    await deliverLaunch($, admin, older)
+    return
+  }
   const now = await $.clock.now()
   if (status === 200 || status === 409) {
     if (unsentLaunches.get(launchId)?.body === body || !unsentLaunches.has(launchId)) {
@@ -2107,6 +2115,11 @@ async function keepLaunch($: EngineInterface, body: Record<string, unknown>): Pr
   try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since }) } catch { /* kept in memory */ }
 }
 
+/** Keeps the result in the store only: a restarted mod sends it, this one's poll does not (runPhoneLaunch sends it once complete). */
+async function storeLaunch($: EngineInterface, body: Record<string, unknown>): Promise<void> {
+  try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since: await $.clock.now() }) } catch { /* sent from memory once complete */ }
+}
+
 /** Keeps the result (keepLaunch), then sends it. */
 async function reportLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
   await keepLaunch($, body)
@@ -2123,9 +2136,7 @@ async function launchDecline($: EngineInterface, session: string, offer: PhoneLa
     // worktree, when it has one), so only a session that runs, and started, in the very folder asked for may start it.
     const folder = (value: string) => value.length > 1 ? value.replace(/[\\/]+$/, '') : value
     if (folder(await $.session.cwd()) !== folder(offer.cwd) || folder(await $.session.root()) !== folder(offer.cwd)) return 'cwd'
-    // Read only when the mod saw no input itself; the engine takes no `last` with `as` (2026-12-08), so the tail is cut here.
-    const recent = humanImages.has(session) ? [] : await $.session.messages({ as: 'api' }).then(rows => Array.isArray(rows) ? rows.slice(-40) : null, () => null)
-    if (imagesMayRide(humanImages.get(session), recent)) return 'images'
+    if (await imagesRide($, session)) return 'images'
     if (!(await $.tool.list()).some(tool => tool.name === START_TOOL)) return 'tool'
     return null
   } catch { return 'invalid' }
@@ -2145,6 +2156,13 @@ async function launchSettings($: EngineInterface, offer: PhoneLaunch): Promise<'
  */
 const humanImages = new Map<string, boolean>()
 
+/** Whether a person's image would ride into a child this session starts now (imagesMayRide): read before the claim and again right before the call. */
+async function imagesRide($: EngineInterface, session: string): Promise<boolean> {
+  // Read only when the mod saw no input itself; the engine takes no `last` with `as` (2026-12-08), so the tail is cut here.
+  const recent = humanImages.has(session) ? [] : await $.session.messages({ as: 'api' }).then(rows => Array.isArray(rows) ? rows.slice(-40) : null, () => null)
+  return imagesMayRide(humanImages.get(session), recent)
+}
+
 /**
  * Runs one launch offer beside the inbox poll: declines it (nothing called) or claims it, reads the settings once more
  * and makes the one start_session call, keeps what the app answered, moves a started child to top level at once
@@ -2163,10 +2181,11 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
   if (decline) { await postLaunch($, admin, 'claim', { ...named, decline }); return }
   // Without a 200 nothing is called: a lost answer may have claimed it, and the host then reports the create unknown.
   if (await postLaunch($, admin, 'claim', named) !== 200) return
-  // The person may have changed this session's mode or model since the read above: then nothing is called (the app
-  // would refuse a mode above the session's, and the host chose this session for the settings it had).
-  let changed: 'mode' | 'model' | null
-  try { changed = await launchSettings($, offer) } catch { changed = 'mode' }
+  // The person may have changed this session's mode or model since the read above, or sent it an image (which the app
+  // would hand to the child): then nothing is called (the app would refuse a mode above the session's, and the host
+  // chose this session for the settings it had). Read last, right before the call.
+  let changed: 'mode' | 'model' | 'images' | null
+  try { changed = await launchSettings($, offer) ?? (await imagesRide($, session) ? 'images' : null) } catch { changed = 'mode' }
   let result: LaunchResult
   if (changed) result = { outcome: 'refused', reason: 'changed' }
   else {
@@ -2175,15 +2194,21 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
   }
   const first: Record<string, unknown> = result.outcome === 'started' ? { launchId: offer.launchId, outcome: 'started', childId: result.childId } : { launchId: offer.launchId, outcome: result.outcome, reason: result.reason }
   if (result.outcome !== 'started') { await reportLaunch($, admin, first); return }
-  // Kept before anything else: a mod that stops here still sends it when it starts again.
-  await keepLaunch($, first)
-  // The session that starts another nests it and is told when its turns end (the app may then continue it): move the
-  // child to top level first. Refused or unavailable, it stays nested and the host says so; the create stands.
+  // The session that starts another nests it and is told when its turns end (the app may then wake it to continue):
+  // the child goes to top level before anything else, the detach call made first, before even the store write.
+  // Refused or unavailable, it stays nested and the host says so; the create stands. What remains open: a child whose
+  // first turn ends before the app has run the detach still leaves its turn-end note on this session, and the app may
+  // wake this one for it. start_session has no option to start a child un-nested and the app only detaches a session
+  // that exists (Claude desktop 18.35363.2, app.asar: detach_session → detachFromParent; side-session turn end →
+  // queuedSideSessionNotes, maybeWakeParentAfterSideSessions), so that window, as long as one detach call, stays.
+  const childId = result.childId
+  const detaching = (async () => object(await $.tool.call({ tool: DETACH_TOOL, session_id: childId } as never)))().then(answer => ({ answer }), () => null)
+  // Kept in the store only, not in the queue the inbox poll sends from: a mod that stops here still sends it when it
+  // starts again, and the poll never sends this result without its placement while the detach runs.
+  await storeLaunch($, first)
   let detached = false
-  try {
-    const answer = object(await $.tool.call({ tool: DETACH_TOOL, session_id: result.childId } as never))
-    detached = typeof answer.deny !== 'string' && answer.isError !== true
-  } catch { /* stays nested */ }
+  const detach = await detaching
+  if (detach) detached = typeof detach.answer.deny !== 'string' && detach.answer.isError !== true
   const placed = { ...first, detached }
   await reportLaunch($, admin, placed)
   let settings: ReturnType<typeof childSettings> = {}

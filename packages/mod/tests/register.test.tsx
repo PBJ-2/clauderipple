@@ -5107,7 +5107,7 @@ for (const surface of ['terminal', 'desktop'] as const) test(`the phone queue st
 const STARTED_TEXT = 'Started session "Fix the tests" (session_id: local_child-1, name: fix-the-tests). It runs on its own; you get a note here when its turn ends. Don\'t repeat the introduction.'
 const LAUNCH = { launchId: 'launch-1', rev: 3, sessionId: 'session-test', cwd: '/work', title: 'Fix the tests', prompt: 'fix the failing tests',
   background: 'x'.repeat(80), expect: { model: 'claude-opus-5-5', mode: 'auto' } }
-function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: string; cwd?: string; root?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: () => number; offers?: () => unknown[]; apiMessages?: unknown[] } = {}) {
+function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: string; cwd?: string; root?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: (body: string) => number; onClaim?: () => void | Promise<void>; offers?: () => unknown[]; apiMessages?: unknown[] } = {}) {
   const b = boundaries(on, {}, { env: APP_ENV, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.apiMessages ? { apiMessages: options.apiMessages } : {}) })
   const events: string[] = []
   const starts: Record<string, unknown>[] = []
@@ -5120,9 +5120,9 @@ function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: str
     starts.push(e as unknown as Record<string, unknown>)
     return (options.tool ?? (() => ({ result: [{ type: 'text', text: STARTED_TEXT }], text: STARTED_TEXT })))(e as unknown as Record<string, unknown>) as never
   })
-  on('tool.call', { tool: 'mcp__ccd_session_mgmt__detach_session' }, ($, e) => {
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__detach_session' }, async ($, e) => {
     detaches.push(e as unknown as Record<string, unknown>)
-    return (options.detach ?? (() => ({ result: 'Detached', text: 'Detached' })))() as never
+    return await (options.detach ?? (() => ({ result: 'Detached', text: 'Detached' })))() as never
   })
   on('mcp.call', ($, e) => {
     const id = (e.args as { session_id?: string }).session_id
@@ -5131,7 +5131,7 @@ function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: str
     return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ sessionId: id, model: 'claude-opus-5-5', effort: 'high', permissionMode: 'auto' }) }] } }
   })
   let offered = true
-  on('http.fetch', { url: /\/api\/phone-(inbox|launch)/ }, ($, e) => {
+  on('http.fetch', { url: /\/api\/phone-(inbox|launch)/ }, async ($, e) => {
     const url = new URL(e.url)
     if (url.pathname === '/api/phone-inbox') {
       const launches = options.offers ? options.offers() : offered ? [LAUNCH] : []
@@ -5141,10 +5141,11 @@ function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: str
     if (url.pathname.endsWith('/claim')) {
       offered = false
       if (options.modeAfterClaim) mode = options.modeAfterClaim
+      await options.onClaim?.()
       const status = JSON.parse(String(e.init?.body ?? '{}')).decline ? 200 : options.claimStatus ?? 200
       return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
     }
-    const status = options.resultStatus?.() ?? 200
+    const status = options.resultStatus?.(String(e.init?.body ?? '')) ?? 200
     if (status === 0) throw new Error('router restarting')
     return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
   })
@@ -5249,6 +5250,48 @@ test('a mode changed between the claim and the call calls nothing and is reporte
   await f.b.clock.advance(6000)
   expect(f.starts).toHaveLength(0)
   expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}'])
+})
+test('a router that predates the changed reason (400) is sent the refusal without a reason, once taken', async ($, on) => {
+  const f = launchBoundaries(on, { modeAfterClaim: 'default', resultStatus: body => body.includes('"changed"') ? 400 : 200 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}', 'result:{"launchId":"launch-1","outcome":"refused"}'])
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(false)
+})
+test('an image the person sends while the launch is claimed calls nothing: refused as changed', async ($, on) => {
+  const f = launchBoundaries(on, { onClaim: async () => { await $.prompt.submit({ text: 'and this', origin: { kind: 'sdk' }, attachments: [{ type: 'image', mediaType: 'image/png', id: 'img-2' }], wait: false } as never) } })
+  await start($)
+  await $.prompt.submit({ text: 'plain first', origin: { kind: 'sdk' }, wait: false } as never)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}'])
+  // The module keeps the latest input per session: leave a plain one for the tests after this.
+  await $.prompt.submit({ text: 'plain again', origin: { kind: 'sdk' }, wait: false } as never)
+})
+test('the detach is called before the result is kept, and while it runs no tick sends the result without its placement', async ($, on) => {
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let keptAtDetach: boolean | undefined
+  const f = launchBoundaries(on, { detach: async () => { keptAtDetach = f.b.storeWrites.includes('phone-launch-result:launch-1'); await gate; return { result: 'Detached', text: 'Detached' } } })
+  await start($)
+  await f.b.clock.advance(1500)
+  for (let tick = 0; tick < 6; tick++) await f.b.clock.advance(1500)
+  expect(keptAtDetach).toBe(false)
+  // Kept for a restarted mod, but not sent by this one's poll while the child may still be nested.
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(true)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+  release()
+  await f.b.clock.settle()
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  const sent = f.events.filter(e => e.startsWith('result:'))
+  expect(sent[0]).toBe('result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true}')
+  expect(sent.every(e => e.includes('"detached":true'))).toBe(true)
+  expect(f.starts).toHaveLength(1)
 })
 test('a session in a mode start_session does not take (dontAsk) declines with nothing called', async ($, on) => {
   const f = launchBoundaries(on, { mode: 'dontAsk', offers: () => [{ ...LAUNCH, expect: { model: 'claude-opus-5-5', mode: 'dontAsk' } }] })
