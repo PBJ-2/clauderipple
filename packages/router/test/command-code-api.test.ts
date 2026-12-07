@@ -330,8 +330,13 @@ test("Command Code API: post-finish socket truncation keeps completed turn witho
   assert.equal(outcomes[0]!.status, 200);
 });
 
-test("Command Code API: forwards stop_sequences and enforces split stop sequences", async (t) => {
+test("Command Code API: enforces stop_sequences locally, split across chunks, without sending stop upstream", async (t) => {
   const seenParams: { stop?: string[] }[] = [];
+  // An upstream that honours `stop` strips the delimiter and finishes as a plain "stop"; the adapter
+  // could then only answer end_turn. Sent nothing, it streams the delimiter and the filter finds it.
+  const honouringStop = (params: { stop?: string[] }, text: string) => params.stop
+    ? [{ type: "text-delta", text: text.slice(0, text.indexOf(params.stop[0]!)) }, finish("stop", "stop")]
+    : [{ type: "text-delta", text }, finish("stop", "stop")];
   const { send, outcomes } = await fixture(t, [
     (s) => {
       seenParams.push(s.body.params as { stop?: string[] });
@@ -343,17 +348,13 @@ test("Command Code API: forwards stop_sequences and enforces split stop sequence
     },
     (s) => {
       seenParams.push(s.body.params as { stop?: string[] });
-      return { status: 400, raw: JSON.stringify({ error: { message: "unknown field stop" } }) };
-    },
-    (s) => {
-      seenParams.push(s.body.params as { stop?: string[] });
-      return { lines: [{ type: "text-delta", text: "yes</block>nope" }, finish("stop", "stop")] };
+      return { lines: honouringStop(s.body.params as { stop?: string[] }, "yes</block>nope") };
     },
   ]);
 
   const first = await send({ stream: true, stop_sequences: ["</block>"] });
   const sse = await first.text();
-  assert.deepEqual(seenParams[0]!.stop, ["</block>"]);
+  assert.equal(seenParams[0]!.stop, undefined);
   assert.match(sse, /"stop_reason":"stop_sequence"/);
   assert.match(sse, /"stop_sequence":"<\/block>"/);
   const streamedText = sse.split("\n\n").flatMap((frame) => {
@@ -366,11 +367,9 @@ test("Command Code API: forwards stop_sequences and enforces split stop sequence
   assert.doesNotMatch(streamedText, /trailing text/);
   assert.equal(outcomes[0]!.status, 200);
 
-  // If upstream rejects params.stop with 400, retries once without stop and still truncates cleanly.
   const second = await send({ stop_sequences: ["</block>"] });
   assert.equal(second.status, 200);
-  assert.deepEqual(seenParams[1]!.stop, ["</block>"]);
-  assert.equal(seenParams[2]!.stop, undefined);
+  assert.equal(seenParams[1]!.stop, undefined);
   const body = await second.json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string };
   assert.equal(body.content[0]!.text, "yes");
   assert.equal(body.stop_reason, "stop_sequence");

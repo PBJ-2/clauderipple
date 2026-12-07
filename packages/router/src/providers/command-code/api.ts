@@ -97,7 +97,6 @@ export type GenerateParams = {
   system: { type: "text"; text: string; cache_control?: { type: "ephemeral" } }[];
   max_tokens: number;
   stream: true;
-  stop?: string[];
   tool_choice?: { type: "auto" | "any" | "tool"; name?: string; disable_parallel_tool_use?: true };
   reasoning_effort?: string;
 };
@@ -210,7 +209,6 @@ export function toGenerateParams(
     push("user", user);
   }
 
-  const stopSequences = normalizeStopSequences(req.stop_sequences);
   const toolChoice: GenerateParams["tool_choice"] = !tools.length || !choice || choice.type === "none" ? undefined
     : choice.type === "tool" && choice.name ? { type: "tool", name: toolNameForResponses(choice.name), ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}) }
     : choice.type === "any" || choice.type === "auto" ? { type: choice.type, ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}) }
@@ -225,7 +223,8 @@ export function toGenerateParams(
       system: systemText ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }] : [],
       max_tokens: typeof req.max_tokens === "number" && req.max_tokens > 0 ? req.max_tokens : DEFAULT_MAX_TOKENS,
       stream: true,
-      ...(stopSequences.length ? { stop: stopSequences } : {}),
+      // `stop_sequences` are enforced here, not sent: an upstream that honoured `stop` would strip the
+      // delimiter and finish as a plain "stop", leaving no way to answer `stop_sequence` with the match.
       ...(toolChoice ? { tool_choice: toolChoice } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
     },
@@ -335,7 +334,7 @@ export async function handleCommandCodeApi(
     }
   };
   const feed = (data: Record<string, unknown>): void => emit(mapper.feed(data, "chat"));
-  const stopFilter = new StopSequenceFilter(params.stop ?? []);
+  const stopFilter = new StopSequenceFilter(normalizeStopSequences(req.stop_sequences));
   let stopMatched: string | undefined;
   let cacheWriteTokens = 0;
   const currentUsage = () => ({
@@ -353,25 +352,15 @@ export async function handleCommandCodeApi(
       { log: (line) => log.info(`command-code ${provider}: ${redact(line)}`) },
     );
     let upstream: Response;
-    let firstErrorText: string | undefined;
     try {
       upstream = await ask(params);
-      if (upstream.status === 400 && params.stop && !controller.signal.aborted) {
-        const text = await upstream.text().catch(() => "");
-        if (/\bstop\b|unrecognized|unknown|additional/i.test(text)) {
-          const { stop: _omitted, ...withoutStop } = params;
-          upstream = await ask(withoutStop);
-        } else {
-          firstErrorText = text;
-        }
-      }
     } catch (error) {
       if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
       const message = `Command Code could not be reached: ${redact((error as Error).message)}`;
       return { status: 502, bytes: jsonResponse(res, 502, JSON.stringify({ type: "error", error: { type: "api_error", message } })), note: "connect failed", upstreamCalled: false };
     }
     if (!upstream.ok) {
-      const text = firstErrorText ?? await upstream.text().catch(() => "");
+      const text = await upstream.text().catch(() => "");
       const retryMs = retryAfterMs(Object.fromEntries(upstream.headers));
       const out = mapHttpError(upstream.status, text, "Command Code", COMMAND_CODE_AUTH_HINT, redact);
       if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed" };

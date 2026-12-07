@@ -2729,7 +2729,8 @@ provider:
    `/provider/v1/models` `supported_endpoints` speak `/messages` (all `claude-*` models) forward as
    sanitized Anthropic Messages to `/provider/v1/messages`; all other models route through
    `OpenAiCompatibleAdapter` to `/provider/v1/chat/completions` or `/provider/v1/responses`.
-   Supports native `stop_sequences`, `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
+   Supports native `stop_sequences` (a Responses-only model, whose wire has no `stop`, gets them
+   enforced on the streamed text by `StopSequenceFilter`), `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
 2. **`transport: "api"` (opt-in behind confirmation warning, `api.ts`).** Direct `/alpha/generate`
    HTTP transport with the CLI login key `commandcode login` saved in `~/.commandcode/auth.json`
    (or `COMMAND_CODE_API_KEY`). Emits `message_stop` immediately when a valid `finish` record
@@ -2845,7 +2846,7 @@ provider:
   and recovery behave identically to OpenAI and Google providers. Not available through OpenAI ingress.
 - **Mode limitations (enforced & surfaced in UI):**
   - **`provider` (Provider API, default):** Go plan monthly/5h/weekly quotas never pay Provider API requests (only purchased/free credits work; GOAT/Pro/Max/Team use plan credits). Official `/provider/v1/*` has no credits/balance endpoint, so status-bar usage gauges do not appear (check Studio > Billing or CLI `/usage`). Isolated from `~/.commandcode/auth.json` (`apiKey` or `COMMAND_CODE_API_KEY` only). With `x-cmd-zdr: 1`, models without a ZDR upstream fail with `422`. Non-supported document/audio parts or wrong endpoints return `400`.
-  - **`api` (CLI-key direct HTTP, opt-in):** Uses undocumented `/alpha/generate` and `~/.commandcode/auth.json`; CLI updates or service policy changes may break it or risk account restrictions. Server may reject `stop` (client-side `StopSequenceFilter` truncates the stream when rejected); `document` blocks flatten to text; server tools (`web_search`) are dropped.
+  - **`api` (CLI-key direct HTTP, opt-in):** Uses undocumented `/alpha/generate` and `~/.commandcode/auth.json`; CLI updates or service policy changes may break it or risk account restrictions. `stop_sequences` are not sent as `stop`: an upstream that honoured it would strip the delimiter and finish as a plain stop, so the client-side `StopSequenceFilter` finds the match and answers `stop_sequence`; `document` blocks flatten to text; server tools (`web_search`) are dropped.
   - **`cli` (CLI wrapper, opt-in):** Spawns `commandcode -p` per turn (cold-start latency and higher memory; 5 min timeout; requires local `commandcode` install & login). `--max-turns 1` + `--permission-mode plan` + `--mod` cannot pass native `stop_sequences`, `max_tokens`, or `temperature` (`stop_sequences` truncate streamed text and kill the child), tool turns rely on CLI exit code `9`, and effort accepts only the catalog's listed levels for that model.
   - **All modes:** Not exposed via OpenAI ingress (`ingress/server.ts`).
 
