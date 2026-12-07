@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DesktopProblemAlert, RelayWatch } from "../src/watch.ts";
+import { DesktopProblemAlert, RelayWatch, parseWakeTime } from "../src/watch.ts";
 import type { WatchDeps } from "../src/watch.ts";
 import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, outageBody, recoveredBody } from "../src/protocol.ts";
 import type { HostControlMsg } from "../src/protocol.ts";
@@ -16,8 +16,12 @@ const TOKENS = [
   { token: "ExpoPushToken[two]", lang: "en" as const },
 ];
 
-function fakeWatch(overrides: Partial<WatchDeps> = {}) {
+/** `undefined` takes a dependency away (a computer that offers no such clock). */
+function fakeWatch(overrides: { [K in keyof WatchDeps]?: WatchDeps[K] | undefined } = {}) {
   let now = 5_000_000;
+  // A clock that stops in sleep (Linux) and the kernel's sleep record (macOS); `advance` is time awake.
+  let mono = 1_000;
+  let wakeRecord = 1_796_000_000_000;
   let active = true;
   const sent: HostControlMsg[] = [];
   const recovered: number[] = [];
@@ -28,12 +32,18 @@ function fakeWatch(overrides: Partial<WatchDeps> = {}) {
     send: (msg) => { sent.push(msg); return true; },
     recover: (minutes) => { recovered.push(minutes); },
     now: () => now,
-    ...overrides,
+    monotonic: () => mono,
+    lastWake: () => wakeRecord,
+    ...overrides as Partial<WatchDeps>,
   });
   return {
     watch, sent, recovered,
     setActive: (next: boolean) => { active = next; },
-    advance: (ms: number) => { now += ms; },
+    advance: (ms: number) => { now += ms; mono += ms; },
+    /** Asleep for `ms`: wall time moves, the kernel stamps the sleep, and `monotonic` stops unless told it counts sleep (macOS). */
+    sleep: (ms: number, monoCountsSleep = false) => { now += ms; if (monoCountsSleep) mono += ms; wakeRecord += 1_000; },
+    /** The wall clock is set forward by `ms` (an NTP correction): no clock but the calendar moves. */
+    step: (ms: number) => { now += ms; },
     now: () => now,
     tick: () => watch.tick(),
   };
@@ -134,6 +144,155 @@ test("a short sleep with work active does not re-arm the watch on a dark wake", 
   assert.equal(f.sent.filter((m) => m.t === "watch").length, 1, "not re-armed before the computer settles");
   awake(f, WATCH_TICK_MS);
   assert.equal(f.sent.at(-1)?.t, "watch", "re-armed once settled");
+});
+
+/**
+ * A closed lid on 2026-12-04 00:10-00:28 (pmset): dark wakes of ~45 s with 7-12 s sleeps between
+ * them, never a tick gap near WATCH_WAKE_GAP_MS. `only` says which sleep test the computer offers.
+ */
+function darkWakeChain(only: "kernel" | "monotonic") {
+  const f = fakeWatch(only === "kernel" ? { monotonic: undefined } : { lastWake: undefined });
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "work arms the watch before the lid closes");
+  f.sleep(15 * 60_000, only === "kernel");
+  const firedAt = f.now() - 12 * 60_000;
+  f.tick();
+  f.watch.hello(firedAt);
+  // Twelve minutes of the chain: far past WATCH_SETTLE_MS of wall time since the first wake.
+  for (let cycle = 0; cycle < 13; cycle++) {
+    awake(f, 40_000);
+    f.sleep(10_000, only === "kernel");
+    f.tick();
+  }
+  assert.deepEqual(f.recovered, [], "no 'connected again' inside a chain of dark wakes");
+  assert.equal(f.sent.filter((m) => m.t === "cleared").length, 0, "the room keeps firedAt, so it cannot alert again");
+  assert.equal(f.sent.filter((m) => m.t === "watch").length, 1, "never re-armed inside the chain");
+  // Opened and left awake: one notice, one clear, and work re-arms.
+  awake(f, WATCH_SETTLE_MS);
+  assert.equal(f.recovered.length, 1);
+  assert.deepEqual(f.sent.filter((m) => m.t === "cleared"), [{ t: "cleared", firedAt }]);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+}
+
+test("a closed lid's dark wakes under 90 s apart never settle the host (macOS: the kernel's sleep record)", () => darkWakeChain("kernel"));
+test("a closed lid's dark wakes under 90 s apart never settle the host (Linux: a clock that stops in sleep)", () => darkWakeChain("monotonic"));
+
+test("a late timer without a sleep is not a wake, so real work keeps its watch armed", () => {
+  const f = fakeWatch();
+  f.tick();
+  // A blocked event loop: the tick comes 20 s late, but no clock says the computer slept.
+  f.advance(30_000);
+  f.tick();
+  // Then half an hour of steady work: the watch is renewed and never taken away, so a host that
+  // vanishes now (a dead battery, a crash, a lost network) is still reported by the room.
+  awake(f, 30 * 60_000);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0);
+  assert.ok(f.sent.filter((m) => m.t === "watch").length > 20);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+});
+
+test("a sleep the OS announces takes the watch away at once, and nothing re-arms it until the computer settles", async () => {
+  const f = fakeWatch();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "work (or its idle tail) has the watch armed when the lid closes");
+  assert.equal(await f.watch.sleeping(), true);
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "the room holds no watch while the computer sleeps");
+  // A sleep that was called off: the computer stays awake, and work re-arms only once it settles.
+  awake(f, WATCH_SETTLE_MS - WATCH_TICK_MS);
+  assert.equal(f.sent.filter((m) => m.t === "watch").length, 1);
+  awake(f, WATCH_TICK_MS);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // With the socket closed it says so, and the watch stays as the room last heard it.
+  const closed = fakeWatch({ send: () => false });
+  assert.equal(await closed.watch.sleeping(), false);
+});
+
+test("a sleep announcement says the watch is gone only once the unwatch has left the host", async () => {
+  // Queued on an open socket, but still in its send buffer at the deadline: the network may stop
+  // before the relay hears it, so the answer must not claim it was taken away.
+  const waited: number[] = [];
+  const stuck = fakeWatch({ flushed: async (ms) => { waited.push(ms); return false; } });
+  stuck.tick();
+  assert.equal(await stuck.watch.sleeping(), false);
+  assert.deepEqual(stuck.sent.at(-1), { t: "unwatch" }, "the frame was still sent");
+  assert.deepEqual(waited, [1_000], "waits at most a second, inside the tray's 1.5 s timeout");
+  const drained = fakeWatch({ flushed: async () => true });
+  drained.tick();
+  assert.equal(await drained.watch.sleeping(), true);
+  const broken = fakeWatch({ flushed: async () => { throw new Error("socket gone"); } });
+  broken.tick();
+  assert.equal(await broken.watch.sleeping(), false);
+});
+
+test("a forward wall-clock step during a turn is not a sleep where the kernel keeps a sleep record", () => {
+  const f = fakeWatch();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // NTP sets the calendar 10 s forward between two ticks; the kernel's sleep record does not move.
+  f.advance(WATCH_TICK_MS);
+  f.step(10_000);
+  f.tick();
+  awake(f, WATCH_RENEW_MS);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "the watch stays armed through the correction");
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // Without a kernel record (Linux) the same skew is still how a sleep is seen.
+  const linux = fakeWatch({ lastWake: undefined });
+  linux.tick();
+  linux.sleep(20_000);
+  linux.tick();
+  assert.deepEqual(linux.sent.at(-1), { t: "unwatch" });
+});
+
+test("a lid opened and used re-arms the watch at once; a dark wake with no input keeps the hold (macOS)", () => {
+  let inputAt = 0;
+  const f = fakeWatch({ userIdle: () => f.now() - inputAt });
+  inputAt = f.now();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "a long turn has the watch armed");
+  // The lid closes for 20 s; the wake is seen on the next tick, and nobody has touched anything yet.
+  f.sleep(20_000, true);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" });
+  // The relay's socket comes back while the room is still holding an outage from before.
+  const firedAt = f.now() - 60_000;
+  f.watch.hello(firedAt);
+  assert.deepEqual(f.recovered, [], "nothing said before anyone is seen at the computer");
+  // The person types: the next tick trusts the wake, re-arms, and says the outage is over once.
+  f.advance(3_000);
+  inputAt = f.now();
+  f.advance(WATCH_TICK_MS - 3_000);
+  f.tick();
+  assert.equal(f.recovered.length, 1);
+  assert.deepEqual(f.sent.filter((m) => m.t === "cleared"), [{ t: "cleared", firedAt }]);
+  assert.equal(f.sent.at(-1)?.t, "watch", "re-armed long before WATCH_SETTLE_MS, so a Wi-Fi drop now is reported");
+
+  // A dark wake: the lid stays shut, the last input is from before the sleep, so the hold stays.
+  f.sleep(10 * 60_000, true);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" });
+  awake(f, WATCH_SETTLE_MS - WATCH_TICK_MS);
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "no input since the wake: not re-armed inside the hold");
+  awake(f, WATCH_TICK_MS);
+  assert.equal(f.sent.at(-1)?.t, "watch", "re-armed once settled, as before");
+});
+
+test("the kernel's sleep record is read as sleep/wake times and only its change counts", () => {
+  const text = "{ sec = 1796648171, usec = 264623 } Mon Dec  7 21:56:11 2026\n{ sec = 1796648171, usec = 393168 } Mon Dec  7 21:56:11 2026\n";
+  assert.equal(parseWakeTime(text), 1796648171393);
+  assert.equal(parseWakeTime(""), null);
+  let record: number | null = null;
+  const f = fakeWatch({ lastWake: () => record, monotonic: undefined });
+  f.tick();
+  awake(f, WATCH_SETTLE_MS);
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "an unreadable record changes nothing");
+  record = 5;
+  f.advance(WATCH_TICK_MS);
+  f.tick();
+  assert.equal(f.sent.filter((m) => m.t === "unwatch").length, 0, "the first reading is a baseline, not a wake");
+  record = 6;
+  f.advance(WATCH_TICK_MS);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "a new record is a sleep: the watch waits for the computer to settle");
 });
 
 test("an outage already reported is cleared at once, even on a dark wake", () => {

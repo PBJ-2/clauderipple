@@ -7,7 +7,7 @@
 // and nothing was left to fix it from. A preload bridge lets the dashboard repair the router or
 // switch Claude to its default connection through the CLI (`doctor` / `repair` / `direct`).
 
-import { app, Menu, Tray, Notification, nativeImage, shell, dialog, clipboard, ipcMain } from "electron";
+import { app, Menu, Tray, Notification, nativeImage, shell, dialog, clipboard, ipcMain, powerMonitor } from "electron";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,6 +16,7 @@ import path from "node:path";
 import { claudeStartedAt, reopenClaude } from "./claude-desktop";
 import { failureAction, failureKinds, type FailureAction, type FailureKind } from "./failure-model";
 import { readUpdateSeen, readReplacementTries, rememberUpdate, releaseNotesUrl, replacementExhausted, nextReplacementTries, resolveTrayVersion, updateNotice, TrayReplacement, REPLACEMENT_LIMIT, type ReplacementTries, type RouterUpdate, type UpdateSeen, type UpdateNotice } from "./update-model";
+import { watchSleep } from "./host-sleep";
 import { handleScheme, ORIGIN, registerScheme } from "./protocol";
 import { parseJsonOutput, repairDetails, restartStillOwed, shouldNotifyDown, tailLines, trayState, type Action, type ActionResult, type AppState, type Busy, type DirectOutput, type Doctor, type RepairOutput } from "./status-model";
 import { mainWindow, openWindow, sendToWindow, windowVisible, type Bounds } from "./window";
@@ -1871,6 +1872,8 @@ app.whenReady().then(async () => {
   tray = new Tray(icon("down"));
   tray.on("click", () => tray?.popUpContextMenu());
   render();
+  // A closed lid is a sleep the person chose: the phone host drops its "PC disconnected" watch first.
+  watchSleep(powerMonitor);
   // First-run default and migration from bare Electron both use the npm tray's LaunchAgent. It runs
   // the CLI, so the icon is drawn first and the menu's checkbox follows when it answers.
   void initializeLoginItem().then(render, (error: unknown) => console.error(`ClaudeRipple login item initialization failed: ${error}`));

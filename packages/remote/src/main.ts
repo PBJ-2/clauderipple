@@ -28,7 +28,7 @@ import { Notifier, loadVapid, webPushSender } from "./push.ts";
 import { ExpoNotifier, expoSender } from "./expo-push.ts";
 import { RelayHost, loadHostKey } from "./relay.ts";
 import type { WsLike } from "./relay.ts";
-import { DesktopProblemAlert, RelayWatch } from "./watch.ts";
+import { DesktopProblemAlert, RelayWatch, macLastWake, macUserIdle } from "./watch.ts";
 import { OUTAGE_COPY, WATCH_TTL_S, recoveredBody } from "./protocol.ts";
 import { RouterClient } from "./router.ts";
 import { keepWorkerAccountsFresh } from "./worker-labels.ts";
@@ -203,8 +203,14 @@ async function runHost(): Promise<void> {
     targets: () => expoNotifier.targets(),
     host: hostKey,
     send: (msg) => relayHost?.control(msg) ?? false,
+    flushed: (ms) => relayHost?.flushed(ms) ?? Promise.resolve(false),
     recover: (minutes) => expoNotifier.system((lang) => recoveredBody(lang, minutes), WATCH_TTL_S),
     stateFile: path.join(dir, "watch.json"),
+    // Every sleep, a dark wake's few seconds included, must reset the settle time (watch.ts `clock`).
+    // macOS: the kernel's sleep record (its clocks count sleep, so the skew test there would only see
+    // wall-clock steps); a wake followed by keyboard or pointer input is a person opening the lid.
+    // Elsewhere: wall time against a clock that stops in sleep.
+    ...(process.platform === "darwin" ? { lastWake: macLastWake, userIdle: macUserIdle } : { monotonic: () => performance.now() }),
     log,
   });
   // Mac sessions the host is not tailing push only while the Mac is away (screen locked or idle).
@@ -258,6 +264,7 @@ async function runHost(): Promise<void> {
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),
+      sleeping: () => watch.sleeping(),
       prepareRefresh: () => host.prepareRefresh(),
       refresh: () => stop(75),
     }),

@@ -97,6 +97,13 @@ export const WATCH_RENEW_MS = 60_000;
 export const WATCH_IDLE_MS = 120_000;
 export const WATCH_ALARM_MS = 180_000;
 /**
+ * A Claude app turn that ended on a blocked question keeps the watch armed this long after it was
+ * asked, not until someone answers: two questions left unanswered since 2026-11-25 and 11-28 kept
+ * `workActive` true for days, so every closed lid and every night of dark wakes pushed
+ * "disconnected" while nothing ran (2026-12-03..07).
+ */
+export const WATCH_QUESTION_MS = 30 * 60_000;
+/**
  * Ping-judged watch (the hello's `watchPing`, the watch's `ping`): the room alerts once the host's
  * newest control socket has been silent this long, instead of 180 s after the last renewal. The
  * host's pings are answered by the runtime without waking the room, and a ping every 10 s says
@@ -121,6 +128,12 @@ export const WATCH_REARM_MIN_MS = 5_000;
  */
 export const WATCH_WAKE_GAP_MS = 90_000;
 export const WATCH_SETTLE_MS = 120_000;
+/**
+ * The long gap alone misses a closed lid's chain of ~45 s dark wakes with 5-15 s sleeps between
+ * them, so the host also reads the kernel's sleep record (macOS) and compares wall time with a clock
+ * that stops in sleep (Linux): wall time this far ahead of it is a sleep (src/watch.ts `clock`).
+ */
+export const WATCH_SLEEP_SKEW_MS = 5_000;
 /** The room keeps at most this many Expo tokens per host. */
 export const WATCH_TOKENS_MAX = 10;
 /** The relay's own pushes live about an hour: the outage is long past by the time they are stale. */

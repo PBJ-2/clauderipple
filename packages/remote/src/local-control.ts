@@ -26,6 +26,9 @@ export interface LocalControlOptions {
   settingsJobs?: SettingsJobs;
   /** The Claude app sessions' mod: its approvals (classic.PermissionRequest) and its own /clear moves. */
   mod?: ModHost;
+  /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
+   * True once the `unwatch` has left this process, not when it was only queued. */
+  sleeping?(): boolean | Promise<boolean>;
 }
 
 /** What the mod reports about its own permission asks and /clear runs (see Sessions). */
@@ -194,6 +197,14 @@ export class LocalControl {
           restartRequired: saved.bind !== cfg.bind || saved.relay !== cfg.relay,
           busy: this.opts.busy?.() ?? false,
         });
+        return;
+      }
+      // The frame goes out before the answer: the caller is racing the sleep and may never read it.
+      // `unwatched` is true only once the frame has left this process (bounded, inside the tray's timeout).
+      if (route === "/local/sleeping" && req.method === "POST" && this.opts.sleeping) {
+        let unwatched = false;
+        try { unwatched = await this.opts.sleeping(); } catch { /* answered as not taken away */ }
+        json(res, 200, { ok: true, unwatched });
         return;
       }
       if (route === "/local/refresh" && req.method === "POST" && this.opts.prepareRefresh && this.opts.refresh) {
