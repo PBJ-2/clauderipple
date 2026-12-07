@@ -216,11 +216,14 @@ function beginDrain(reason: string): void {
   let lastReported = -1;
   // Each drain() closes the shared hold gate first (hold.ts): a call held for a network switch is
   // let go, refused with the retryable 503 like any new call, and waited for.
-  void Promise.all([
+  // A failed cleanup (an ACP workspace Windows keeps locked) is logged, never a reason to stay up:
+  // the listeners are already closed, so a process that does not exit serves nobody.
+  void Promise.allSettled([
     proxy.drain(DRAIN_MS, () => {}),
     ingress.drain(DRAIN_MS, () => {}),
   ])
-    .then(async () => {
+    .then(async (drains) => {
+      for (const d of drains) if (d.status === "rejected") log!.error(`drain: ${(d.reason as Error)?.stack ?? d.reason}`);
       const left = proxy.stats.messagesInFlight + ingress.stats.messagesInFlight;
       if (left !== lastReported) log!.info(`drain complete, exiting (model calls still open: ${left})`);
       // Each drain has waited for its own rows; this is the last stage, for what was written since (this

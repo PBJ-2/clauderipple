@@ -32,7 +32,7 @@ function freePort(): Promise<number> {
   });
 }
 
-type Rig = { restart: () => Promise<void>; health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
+type Rig = { config: Config; proxy: () => Proxy; restart: () => Promise<void>; health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
 
 /** What the fake upstream answers: fixed, or decided per request (1-based) — a credential differs per key. */
 type Reply = { status: number; body: string; headers?: Record<string, string> };
@@ -185,6 +185,8 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
 
   return {
     home,
+    config: cfg,
+    proxy: () => proxy,
     restart: async () => { await proxy.close(); proxy = makeProxy(); await proxy.listen(); },
     health: () => proxy.credentialHealth(),
     logs: () => readLogged(path.join(home, "router.log")),
@@ -764,4 +766,17 @@ test("ACP tool handoff accepts only the current bridge's declared tools and rest
   assert.deepEqual(call.args, { key: "123" });
   assert.ok(call.reply({ type: "tool_result", tool_use_id: "t", is_error: true, content: "lookup failed" }));
   assert.deepEqual(((await (await waiting).json()) as { result: unknown }).result, { isError: true, content: [{ type: "text", text: "lookup failed" }] });
+});
+
+test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  assert.equal((await r.send({ model, messages: [{ role: "user", content: "history one" }] })).status, 200);
+  // A workspace Windows keeps locked makes the adapter's cleanup reject.
+  const adapters = (r.proxy() as unknown as { googleAdapters: Map<string, { adapter: { close(): Promise<void> } }> }).googleAdapters;
+  adapters.get("google")!.adapter.close = () => Promise.reject(new Error("EBUSY: resource busy or locked"));
+  await r.proxy().drain(0, undefined, 1_000);
+  assert.match(await r.logs(), /Google adapter cleanup failed: google: EBUSY/);
 });

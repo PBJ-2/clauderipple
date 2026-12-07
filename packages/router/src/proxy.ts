@@ -742,7 +742,13 @@ export class Proxy {
     this.server.close();
     this.httpServer.close();
     for (const s of this.inFlightSockets) s.destroy();
-    await Promise.all([...this.googleAdapters.values()].map(({ adapter }) => adapter.close()));
+    // Cleanup that fails (a locked workspace on Windows) is logged; it must not stop the others or
+    // keep a draining router from exiting.
+    const closed = await Promise.allSettled([...this.googleAdapters.entries()].map(async ([name, { adapter }]) => {
+      try { await adapter.close(); }
+      catch (e) { throw new Error(`${name}: ${(e as Error)?.message ?? e}`); }
+    }));
+    for (const c of closed) if (c.status === "rejected") this.deps.log.warn(`close: Google adapter cleanup failed: ${(c.reason as Error).message}`);
   }
 
   /**
