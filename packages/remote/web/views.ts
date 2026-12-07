@@ -179,10 +179,14 @@ export function banner(ui: UI): string {
 
 // ---- home --------------------------------------------------------------------------------------
 
-/** The session's live line (activityV1) with its clock, or "" when none is observed or the host's view is stale. */
+/**
+ * The session's live line (activityV1) with its clock, or "" when none is observed, the host's view is stale, or the
+ * link to the host is down (a ticking clock would claim knowledge this device does not have).
+ */
 function liveLine(s: SessionSummary | undefined, ui: UI): string {
   const live = s ? ui.live?.get(s.id) : undefined;
   const activity = live?.activity;
+  if (ui.link.state !== "open") return "";
   if (!s || !live || !activity || activity.stale || !(s.state === "running" || s.state === "starting" || s.state === "waiting")) return "";
   const since = activity.tool?.startedAt ?? activity.phaseAt;
   const seconds = Math.floor(liveElapsedMs(since, live, ui.now) / 1000);

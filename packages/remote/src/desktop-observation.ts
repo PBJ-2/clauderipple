@@ -37,6 +37,8 @@ export interface ActivityToolPush {
   turnId?: string;
   state: ToolActivityState;
   reason?: "denied";
+  /** the call has no run time: a permission ask holds it (its clock starts again once answered), or it was refused */
+  untimed?: true;
   startedAt?: number;
   endedAt?: number;
   input?: ActivityInput;
@@ -90,11 +92,12 @@ function validStatus(value: unknown): value is ActivityStatusPush | null {
 }
 
 function validTool(value: unknown): value is ActivityToolPush {
-  if (!isRecord(value) || !only(value, ["id", "name", "scope", "turnId", "state", "reason", "startedAt", "endedAt", "input"])) return false;
+  if (!isRecord(value) || !only(value, ["id", "name", "scope", "turnId", "state", "reason", "untimed", "startedAt", "endedAt", "input"])) return false;
   if (typeof value.id !== "string" || !ID.test(value.id) || !isText(value.name, 200) || !isText(value.scope, 120)) return false;
   if (typeof value.state !== "string" || !STATES.has(value.state)) return false;
   if (value.turnId !== undefined && !isText(value.turnId, 120)) return false;
   if (value.reason !== undefined && value.reason !== "denied") return false;
+  if (value.untimed !== undefined && value.untimed !== true) return false;
   if (value.startedAt !== undefined && !isTime(value.startedAt)) return false;
   if (value.endedAt !== undefined && !isTime(value.endedAt)) return false;
   if (value.input !== undefined && !validInput(value.input)) return false;

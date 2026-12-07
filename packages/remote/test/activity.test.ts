@@ -11,12 +11,12 @@ import { WebSocket } from "ws";
 import { loadConfig, saveConfig } from "../src/config.ts";
 import { LocalControl, localSecret } from "../src/local-control.ts";
 import { HostServer } from "../src/server.ts";
-import { ActivityStore, type ActivityChange } from "../src/activity-projection.ts";
+import { ActivityStore, CAPTION_CHARS, type ActivityChange } from "../src/activity-projection.ts";
 import { validActivityPush, ACTIVITY_TOOLS_MAX, type ActivityPush, type ActivityToolPush } from "../src/desktop-observation.ts";
 import { summarize } from "../src/sessions.ts";
 import { clientSessions } from "../src/client-compat.ts";
-import { activityLine, liveToolMeta } from "../src/tool-details.ts";
-import { applyActivityFrame, liveElapsedMs, reduce, timelineItems, withToolActivity, type LiveActivity } from "../web/timeline.ts";
+import { activityLine, activitySummary, liveToolMeta } from "../src/tool-details.ts";
+import { applyActivityFrame, liveElapsedMs, reduce, timelineItems, withToolActivity, workerConversationItems, workerScope, type LiveActivity } from "../web/timeline.ts";
 import type { ActivityFrame, SessionEvent, SessionSummary } from "../src/protocol.ts";
 import { phoneRequest } from "../../router/src/phone.ts";
 
@@ -86,7 +86,7 @@ test("parallel calls and the same id in another scope keep rows of their own", (
 test("an older producer's or an earlier push is refused; a new generation starts with no status", () => {
   const { s } = store();
   const status = { turnId: "turn-1", phase: "thinking" as const, startedAt: 1_000, phaseAt: 1_100 };
-  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000, status })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000, status })), { ok: true, reset: true });
   assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000 })), { ok: false, reason: "stale" });
   assert.deepEqual(s.push("cli-1", push({ seq: 4, sentAt: 2_100 })), { ok: false, reason: "stale" });
   // Another process (a restarted CLI) takes over only with a newer clock; the old one is then refused.
@@ -212,7 +212,7 @@ test("a client that did not announce activityV1 gets the summary it always had",
 // ---- host: routes, frames, compatibility, latency --------------------------------------------------------------------
 
 interface Fixture { base: string; port: number; token: string; secret: string; dir: string; store: ActivityStore; host: HostServer }
-async function fixture(t: import("node:test").TestContext): Promise<Fixture> {
+async function fixture(t: import("node:test").TestContext, opts: { listed?: string[] } = {}): Promise<Fixture> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-activity-"));
   const cfg = loadConfig(dir);
   saveConfig(cfg, dir);
@@ -221,11 +221,11 @@ async function fixture(t: import("node:test").TestContext): Promise<Fixture> {
   const summary = (id: string): SessionSummary => ({ id, title: id, cwd: "/work", model: "m", effort: null, state: "running", pending: 0, createdAt: 1, updatedAt: 1, lastSeq: 0, epoch: "e1" });
   const log = { epoch: "e1", lastSeq: 0, tail: () => ({ events: [], hasOlder: false }), readAfter: () => ({ events: [], more: false }) };
   const sessions = {
-    list: () => [summary("cli-1"), summary("cli-2")], groups: () => undefined, has: (id: string) => id === "cli-1" || id === "cli-2", log: () => log,
+    list: () => (opts.listed ?? ["cli-1", "cli-2"]).map(summary), groups: () => undefined, has: (id: string) => id === "cli-1" || id === "cli-2", log: () => log,
     syncBridge: async () => {}, repairFiles: () => {}, summaryOf: (id: string) => summary(id),
     pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, watchAttached: () => {},
   };
-  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "k", phones: () => [], rotate: () => {}, activity: body => activityStore.push(body.session, body).ok });
+  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "k", phones: () => [], rotate: () => {}, activity: body => activityStore.push(body.session, body) });
   host = new HostServer({
     listen: "127.0.0.1", port: 0, token: cfg.token, webDir: fileURLToPath(new URL("../web", import.meta.url)),
     sessions: sessions as never, router: { status: async () => ({ ok: true, proxyEnv: {} }), models: async () => [] },
@@ -353,4 +353,131 @@ test("latency harness: mod push → router hop → host → phone frame (+ timel
   assert.ok(rows.p95 < 1_000, `tool rows p95 ${rows.p95}`);
   assert.ok(listed.p95 < 1_000, `status line p95 ${listed.p95}`);
   assert.deepEqual(rows.over, []);
+});
+
+// ---- round-1 review fixes ----------------------------------------------------------------------------------------------
+
+test("the desktop's spinner words are redacted and cut like any call's words before any watcher gets them", () => {
+  const { s } = store();
+  const secret = "curl -H 'Authorization: Bearer sk-live-abcdef0123456789abcdef' https://api.example.com";
+  s.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 1_000, caption: `Running ${secret}` } }));
+  const caption = s.activity("cli-1")!.caption!.text;
+  assert.doesNotMatch(caption, /sk-live-abcdef/);
+  assert.match(caption, /^Running curl/);
+  s.push("cli-1", push({ seq: 2, status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 1_000, caption: `Reading ${"word ".repeat(39)}` } }));
+  assert.ok(Array.from(s.activity("cli-1")!.caption!.text).length <= CAPTION_CHARS);
+});
+
+test("once a newer producer has the session, the one it replaced is refused even with a later clock", () => {
+  const { s } = store();
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-old", seq: 4, sentAt: 2_000, status: { turnId: "turn-1", phase: "thinking", startedAt: 1_000, phaseAt: 1_000 } })).ok, true);
+  assert.equal(s.push("cli-1", push({ producer: "p-new", seq: 1, sentAt: 2_100, status: { turnId: "turn-9", phase: "thinking", startedAt: 2_100, phaseAt: 2_100 } })).ok, true);
+  // The outgoing process flushes late, stamped after its replacement's push: it does not take the session back.
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-old", seq: 5, sentAt: 2_500, status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 2_400 } })), { ok: false, reason: "stale" });
+  assert.equal(s.activity("cli-1")!.turnId, "turn-9");
+});
+
+test("an end of any turn ends the turn shown: A shown, then A ends and B starts and ends before the next push", () => {
+  const { s } = store();
+  s.push("cli-1", push({ seq: 1, status: { turnId: "turn-A", phase: "tool", startedAt: 1_000, phaseAt: 1_000 } }));
+  s.push("cli-1", push({ seq: 2, status: { turnId: "turn-B", phase: "idle", startedAt: 3_000, phaseAt: 3_000 } }));
+  assert.equal(s.activity("cli-1"), undefined);
+  // Neither turn comes back on a delayed status of its own.
+  s.push("cli-1", push({ seq: 3, status: { turnId: "turn-A", phase: "responding", startedAt: 1_000, phaseAt: 2_000 } }));
+  assert.equal(s.activity("cli-1"), undefined);
+});
+
+test("a host that holds nothing earlier of a producer says so (reset), over the local route too; an oversized push is 413", async t => {
+  const { s } = store();
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 1 })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-a", seq: 2 })), { ok: true });
+  // A restarted host: a producer heard first at seq 7 has sent rows this host never got.
+  assert.deepEqual(s.push("cli-2", push({ session: "cli-2", producer: "p-a", seq: 7 })), { ok: true, reset: true });
+  const f = await fixture(t);
+  const first = await post(f, push({ seq: 9 }));
+  assert.deepEqual(await first.json(), { ok: true, reset: true });
+  assert.deepEqual(await (await post(f, push({ seq: 10 }))).json(), { ok: true });
+  assert.equal((await post(f, { ...push({ seq: 11 }), cwd: "x".repeat(70_000) })).status, 413);
+});
+
+test("a call held by a permission ask has no clock while it waits; its time is its run once answered; a refusal has none", () => {
+  const { s } = store();
+  const status = { turnId: "turn-1", phase: "tool" as const, startedAt: 1_000, phaseAt: 1_000, tool: { id: "toolu_1", name: "Read", input: { file_path: "/work/notes.md" } } };
+  s.push("cli-1", push({ seq: 1, status, tools: [tool({ startedAt: 1_000 })] }));
+  assert.equal(s.activity("cli-1")!.tool!.startedAt, 1_000);
+  s.push("cli-1", push({ seq: 2, tools: [tool({ startedAt: undefined, untimed: true })] }));
+  assert.equal(s.snapshot("cli-1").tools[0]!.startedAt, undefined);
+  assert.equal(s.activity("cli-1")!.tool!.startedAt, undefined);
+  s.push("cli-1", push({ seq: 3, tools: [tool({ startedAt: 3_000 })] }));
+  s.push("cli-1", push({ seq: 4, tools: [tool({ startedAt: 3_000, state: "done", endedAt: 4_000 })] }));
+  assert.equal(s.snapshot("cli-1").tools[0]!.durationMs, 1_000);
+  s.push("cli-1", push({ seq: 5, tools: [tool({ id: "toolu_2", startedAt: 5_000 })] }));
+  s.push("cli-1", push({ seq: 6, tools: [tool({ id: "toolu_2", startedAt: undefined, state: "error", reason: "denied", untimed: true, endedAt: 7_000 })] }));
+  const refused = s.snapshot("cli-1").tools.find(row => row.id === "toolu_2")!;
+  assert.equal(refused.startedAt, undefined);
+  assert.equal(refused.durationMs, undefined);
+});
+
+test("a session the phone's list leaves out (a hidden section) sends neither its line nor its rows", async t => {
+  const f = await fixture(t, { listed: ["cli-1"] });
+  const watcher = await phone(t, f, ["activityV1"], "watcher");
+  watcher.send({ t: "attach", session: "cli-2" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal((await post(f, push({ session: "cli-2", seq: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 2 }, tools: [tool()] }))).status, 200);
+  assert.equal((await post(f, push({ seq: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 2 } }))).status, 200);
+  await watcher.next(m => m.t === "activity" && m.session === "cli-1");
+  assert.equal(watcher.frames.some(fr => fr.msg.t === "activity" && fr.msg.session === "cli-2"), false);
+});
+
+/** A connection the host writes to, with its send buffer under the test's control. */
+function socket(f: Fixture, features: string[]) {
+  const handlers = new Map<string, ((data?: unknown) => void)[]>();
+  const sent: Record<string, unknown>[] = [];
+  const peer = { readyState: 1, OPEN: 1, bufferedAmount: 0, send: (text: string) => { sent.push(JSON.parse(text)); }, close: () => {}, terminate: () => { for (const fn of handlers.get("close") ?? []) fn(); }, on: (event: string, fn: (data?: unknown) => void) => { handlers.set(event, [...handlers.get(event) ?? [], fn]); } };
+  f.host.connected(peer);
+  const say = (msg: unknown) => { for (const fn of handlers.get("message") ?? []) fn(JSON.stringify(msg)); };
+  say({ t: "hello", token: f.token, clientId: "slow", features });
+  return { peer, sent, say };
+}
+
+test("live activity waits behind a backed-up socket and then goes once, as the newest state of each row", async t => {
+  const f = await fixture(t);
+  const slow = socket(f, ["activityV1"]);
+  slow.say({ t: "attach", session: "cli-1" });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const from = slow.sent.length;
+  slow.peer.bufferedAmount = 2 * 1024 * 1024;
+  f.store.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1, phaseAt: 2 }, tools: [tool()] }));
+  f.store.push("cli-1", push({ seq: 2, tools: [tool({ state: "done", endedAt: 1_300 })] }));
+  f.store.push("cli-1", push({ seq: 3, tools: [tool({ id: "toolu_2" })] }));
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.equal(slow.sent.slice(from).some(m => m.t === "activity"), false);
+  slow.peer.bufferedAmount = 0;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const frames = slow.sent.slice(from).filter(m => m.t === "activity");
+  assert.equal(frames.length, 1);
+  assert.deepEqual((frames[0]!.tools as { id: string; state: string }[]).map(r => `${r.id}:${r.state}`), ["toolu_1:done", "toolu_2:running"]);
+  assert.equal((frames[0]!.activity as { phase: string }).phase, "tool");
+});
+
+test("a worker's view folds in its own live rows, scoped by the Agent call that started it", () => {
+  const worker = { toolUseId: "toolu_agent", sub: "sub-toolu_agent", status: "running" };
+  const live = applyActivityFrame(undefined, frame({ activity: activity(), tools: [row({ id: "toolu_w1", scope: "toolu_agent", turnId: undefined, state: "error", endedAt: 1_200, durationMs: 200 }), row({ id: "toolu_w2", scope: "toolu_agent", turnId: undefined }), row({ id: "toolu_main" })], reset: true }), 1);
+  const events = [ev(1, { kind: "assistant", msg: "w", model: "m", text: "", tools: [{ id: "toolu_w1", name: "Read", summary: "a" }] })];
+  const items = workerConversationItems(events, "", live, workerScope(worker));
+  const calls = items.flatMap(item => item.type === "toolGroup" ? item.rows.flatMap(r => r.type === "tool" ? [r.tool] : []) : item.type === "assistant" ? item.tools : []);
+  assert.deepEqual(calls.map(call => `${call.id}:${call.live?.state}`), ["toolu_w1:error", "toolu_w2:running"]);
+  // The worker ended: its open call shows no live state and no row is invented for it.
+  const ended = workerConversationItems(events, "", live, workerScope({ ...worker, status: "done" }));
+  const after = ended.flatMap(item => item.type === "toolGroup" ? item.rows.flatMap(r => r.type === "tool" ? [r.tool] : []) : []);
+  assert.deepEqual(after.map(call => `${call.id}:${call.live?.state}`), ["toolu_w1:error"]);
+});
+
+test("a folded group whose call ended (refused, failed) before its result arrived no longer reads as running", () => {
+  const rows = [{ type: "tool" as const, tool: { id: "toolu_1", name: "Bash", summary: "rm -rf build", input: "{\"command\":\"rm -rf build\"}", live: { state: "error" as const } } }];
+  const ended = activitySummary(rows, true, "en");
+  assert.doesNotMatch(ended.text, /^Running/);
+  assert.equal(ended.failed, true);
+  const open = activitySummary([{ type: "tool", tool: { ...rows[0]!.tool, live: { state: "running" as const } } }], true, "en");
+  assert.match(open.text, /^Running/);
 });

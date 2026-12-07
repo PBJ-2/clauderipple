@@ -444,10 +444,12 @@ test("the live-activity route validates the mod's push, forwards it to the host 
   assert.deepEqual(calls, [{ url: "http://127.0.0.1:18797/local/activity", method: "POST", body, timeout: true }]);
   answer = 409;
   assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body })).status, 409);
-  // Malformed, oversized, a GET, or another origin: refused here, the host never asked.
-  for (const bad of ["{", JSON.stringify({ v: 1 }), JSON.stringify({ ...JSON.parse(body), extra: 1 }), JSON.stringify({ ...JSON.parse(body), cwd: "x".repeat(70_000) })]) {
+  // Malformed, oversized, a GET, or another origin: refused here, the host never asked. Oversized is 413, apart from
+  // the rest, so the mod sends the same rows again in smaller pushes.
+  for (const bad of ["{", JSON.stringify({ v: 1 }), JSON.stringify({ ...JSON.parse(body), extra: 1 })]) {
     assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body: bad })).status, 400);
   }
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body: JSON.stringify({ ...JSON.parse(body), cwd: "x".repeat(70_000) }) })).status, 413);
   assert.equal((await fetch(`${f.base}/api/phone-activity`)).status, 404);
   assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body, headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal(calls.length, 2);

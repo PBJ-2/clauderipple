@@ -30,8 +30,9 @@ export interface LocalControlOptions {
   mod?: ModHost;
   /** Desktop-first create: the launch offers a parent's mod reads with its inbox, its claims and its results. */
   launches?: LaunchHost;
-  /** Live activity (activityV1): a Claude app session's mod reports what its engine does. False: an older producer's late push. */
-  activity?(body: ActivityPush): boolean;
+  /** Live activity (activityV1): a Claude app session's mod reports what its engine does. Not ok: an older producer's
+   * late push; `reset`: nothing earlier of this producer is held (activity-projection.ts PushOutcome). */
+  activity?(body: ActivityPush): { ok: boolean; reset?: boolean };
   /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
    * True once the `unwatch` has left this process, not when it was only queued. */
   sleeping?(): boolean | Promise<boolean>;
@@ -219,11 +220,14 @@ export class LocalControl {
       }
       if (route === "/local/activity" && req.method === "POST" && this.opts.activity) {
         let raw: unknown;
-        try { raw = await settingsBody(req, ACTIVITY_BODY_CAP); } catch { json(res, 400, { error: "invalid activity" }); return; }
+        // 413 (too large) is told apart from 400: the mod sends the same rows again in smaller pushes, never drops them.
+        try { raw = await settingsBody(req, ACTIVITY_BODY_CAP); }
+        catch (error) { json(res, error instanceof SyntaxError ? 400 : 413, { error: error instanceof SyntaxError ? "invalid activity" : "activity too large" }); return; }
         if (!validActivityPush(raw)) { json(res, 400, { error: "invalid activity" }); return; }
         // 409 tells the mod that a newer producer (or a later push of its own) is in force: it drops this one.
-        const ok = this.opts.activity(raw);
-        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "stale activity" });
+        // `reset`: the host holds nothing earlier of this producer (it restarted): the mod sends its live rows again.
+        const outcome = this.opts.activity(raw);
+        json(res, outcome.ok ? 200 : 409, outcome.ok ? { ok: true, ...(outcome.reset ? { reset: true } : {}) } : { error: "stale activity" });
         return;
       }
       if (route === "/local/status" && req.method === "GET") {

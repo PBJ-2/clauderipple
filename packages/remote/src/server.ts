@@ -17,7 +17,7 @@ import type { RecentSource } from "./folders.ts";
 import { diffScope, diffView } from "./diff.ts";
 import { gitInfo } from "./worktree.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_STALE_MS, STALE_MS } from "./protocol.ts";
-import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent, SessionSummary } from "./protocol.ts";
+import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent, SessionSummary, ToolActivity } from "./protocol.ts";
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
@@ -119,6 +119,10 @@ interface Client {
   /** The session list waiting for a backed-up connection to drain. */
   sessionsRetry: ReturnType<typeof setTimeout> | null;
   features: ReturnType<typeof clientFeatures>;
+  /** Live activity held back while the connection is backed up (or its transcript is still owed): per session, the
+   * newest state of each changed row, and whether the client's rows are to be replaced (`reset`). Sent once it drains. */
+  activityOut?: Map<string, { tools: Map<string, ToolActivity>; reset: boolean }>;
+  activityRetry?: ReturnType<typeof setTimeout> | null;
 }
 
 export class HostServer {
@@ -360,9 +364,10 @@ export class HostServer {
   onActivity(session: string, change: ActivityChange): void {
     const source = this.opts.activity;
     if (!source) return;
+    // A session the phone's list leaves out (a hidden sidebar section, a superseded record) tells nobody what it does.
+    if (!this.isPublished(session)) return;
     if (change.tools.length) {
-      const frame: HostMsg = { t: "activity", session, activity: source.activity(session) ?? null, tools: change.tools, at: this.now() };
-      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.send(c, frame);
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, change.tools, false);
     }
     if (!change.summary) return;
     if (this.activityTimers.has(session)) return;
@@ -371,18 +376,68 @@ export class HostServer {
       this.activityTimers.delete(session);
       this.activitySentAt.set(session, this.now());
       if (this.activitySentAt.size > 500) this.activitySentAt.delete(this.activitySentAt.keys().next().value!);
-      const frame: HostMsg = { t: "activity", session, activity: source.activity(session) ?? null, tools: [], at: this.now() };
-      for (const c of this.clients) if (c.authed && c.features.has("activityV1")) this.send(c, frame);
+      if (!this.isPublished(session)) return;
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1")) this.sendActivity(c, session, [], false);
     };
     if (wait === 0) { this.activityTimers.set(session, null); flush(); return; }
     this.activityTimers.set(session, setTimeout(flush, wait));
   }
   private activityTimers = new Map<string, ReturnType<typeof setTimeout> | null>();
   private activitySentAt = new Map<string, number>();
+  /** The ids of the list the phones are sent, as of `at` (read again when older than a second). */
+  private published: { ids: ReadonlySet<string>; at: number } | null = null;
+
+  private isPublished(session: string): boolean {
+    if (!this.published || this.now() - this.published.at > 1_000) {
+      try { this.published = { ids: new Set(this.opts.sessions.list().map(s => s.id)), at: this.now() }; }
+      catch { return false; }
+    }
+    return this.published.ids.has(session);
+  }
+
+  /**
+   * One activity frame for a client, its status line read now. Activity is the lowest priority on the wire: while the
+   * socket is above its high-water mark, or the client is still owed transcript (a pump or tail waiting to drain), the
+   * frame is held, coalesced to the newest state of each row per session, and sent only once that has drained, so it
+   * never delays the conversation or an approval. Once a session has frames held, later ones join them (in order).
+   */
+  private sendActivity(c: Client, session: string, tools: readonly ToolActivity[], reset: boolean): void {
+    if (c.ws.readyState !== c.ws.OPEN) return;
+    const held = c.activityOut?.get(session);
+    if (!held && !this.activityBlocked(c)) {
+      this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: [...tools], ...(reset ? { reset: true as const } : {}), at: this.now() });
+      return;
+    }
+    const out = c.activityOut ??= new Map();
+    const entry = reset || !held ? { tools: new Map<string, ToolActivity>(), reset: reset || false } : held;
+    for (const row of tools) { const key = `${row.scope}\u0000${row.id}`; entry.tools.delete(key); entry.tools.set(key, row); }
+    out.delete(session);
+    out.set(session, entry);
+    this.retryActivity(c);
+  }
+
+  private activityBlocked(c: Client): boolean {
+    return c.ws.bufferedAmount >= HIGH_WATER || c.retries.size > 0 || c.pendingTail.size > 0 || c.pumping.size > 0;
+  }
+
+  private retryActivity(c: Client): void {
+    if (c.activityRetry) return;
+    c.activityRetry = setTimeout(() => {
+      c.activityRetry = null;
+      const out = c.activityOut;
+      if (!out?.size || c.ws.readyState !== c.ws.OPEN) return;
+      for (const [session, entry] of out) {
+        if (this.activityBlocked(c)) { this.retryActivity(c); return; }
+        out.delete(session);
+        this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: [...entry.tools.values()], ...(entry.reset ? { reset: true as const } : {}), at: this.now() });
+      }
+    }, 200);
+  }
 
   /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */
   private listed(): SessionSummary[] {
     const list = this.opts.sessions.list();
+    this.published = { ids: new Set(list.map(s => s.id)), at: this.now() };
     const source = this.opts.activity;
     if (!source) return list;
     return list.map(summary => { const activity = source.activity(summary.id); return activity ? { ...summary, activity } : summary; });
@@ -444,9 +499,8 @@ export class HostServer {
     this.attachLog(c, session, epoch, afterSeq);
     // After the log: the live rows a client holds are replaced by the host's whole set (a reconnect may have missed some).
     const source = this.opts.activity;
-    if (source && c.features.has("activityV1") && c.attached.has(session)) {
-      const snapshot = source.snapshot(session);
-      this.send(c, { t: "activity", session, activity: snapshot.activity, tools: snapshot.tools, reset: true, at: this.now() });
+    if (source && c.features.has("activityV1") && c.attached.has(session) && this.isPublished(session)) {
+      this.sendActivity(c, session, source.snapshot(session).tools, true);
     }
   }
 
@@ -530,6 +584,9 @@ export class HostServer {
       c.pendingTail.clear();
       if (c.sessionsRetry) clearTimeout(c.sessionsRetry);
       c.sessionsRetry = null;
+      if (c.activityRetry) clearTimeout(c.activityRetry);
+      c.activityRetry = null;
+      c.activityOut?.clear();
       if (c.authed && c.clientId) this.lastSeen.set(c.clientId, c.lastRx);
       this.clients.delete(c);
       this.syncWatches();

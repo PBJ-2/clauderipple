@@ -18,8 +18,11 @@ export const ACTIVITY_DROP_MS = 120_000;
 export const ACTIVITY_TOOLS_KEPT = 200;
 export const ACTIVITY_SESSIONS_KEPT = 100;
 const ENDED_KEPT = 16;
+const RETIRED_KEPT = 16;
 const SUMMARY_CHARS = 200;
 const META_CHARS = 80;
+/** The desktop spinner's words as every list watcher gets them: redacted like any call's words, one short line. */
+export const CAPTION_CHARS = 120;
 
 export interface ActivityChange {
   /** the status line changed (phase, tool, caption, stale): list watchers need a new summary */
@@ -41,6 +44,8 @@ export interface ActivityStoreOptions {
 
 interface Entry {
   producer: string;
+  /** producers a newer one replaced for this session: refused from then on, whatever their clocks say */
+  retired: string[];
   generation: number;
   seq: number;
   sentAt: number;
@@ -52,7 +57,9 @@ interface Entry {
   revision: number;
 }
 
-export type PushOutcome = { ok: true } | { ok: false; reason: "stale" };
+/** `reset`: the host held nothing earlier of this producer for the session (it restarted, or dropped the session), so
+ * the mod sends again the rows it had already sent. */
+export type PushOutcome = { ok: true; reset?: true } | { ok: false; reason: "stale" };
 
 const terminal = (state: ToolActivityState): boolean => state !== "running";
 const keyOf = (scope: string, id: string): string => `${scope}\u0000${id}`;
@@ -73,13 +80,18 @@ export class ActivityStore {
     if (entry) {
       if (entry.producer === body.producer) {
         if (body.generation < entry.generation || body.seq <= entry.seq) return { ok: false, reason: "stale" };
-      } else if (body.sentAt < entry.sentAt) return { ok: false, reason: "stale" };
+      } else if (entry.retired.includes(body.producer) || body.sentAt < entry.sentAt) return { ok: false, reason: "stale" };
     }
+    // The first push heard from this producer for the session, past its first: what it sent before is not held here.
+    const reset = (!entry || entry.producer !== body.producer) && body.seq > 1;
     if (!entry) {
-      entry = { producer: body.producer, generation: body.generation, seq: body.seq, sentAt: body.sentAt, heardAt: now, cwd: body.cwd ?? "", status: null, ended: [], tools: new Map(), revision: 0 };
+      entry = { producer: body.producer, retired: [], generation: body.generation, seq: body.seq, sentAt: body.sentAt, heardAt: now, cwd: body.cwd ?? "", status: null, ended: [], tools: new Map(), revision: 0 };
       this.entries.set(session, entry);
       this.bound();
     }
+    // A newer producer (a restarted CLI, a reloaded mod) takes over: the one it replaced is refused from now on, so a
+    // late flush of the outgoing one never takes the session back.
+    if (entry.producer !== body.producer) entry.retired = [...entry.retired.filter(p => p !== entry!.producer), entry.producer].slice(-RETIRED_KEPT);
     // A new conversation generation of the same producer (a /clear in place, a resume) starts from no status.
     const restarted = entry.producer === body.producer && body.generation > entry.generation;
     Object.assign(entry, { producer: body.producer, generation: body.generation, seq: body.seq, sentAt: Math.max(entry.sentAt, body.sentAt), heardAt: now });
@@ -98,7 +110,7 @@ export class ActivityStore {
     }
     if (summary) { entry.revision++; if (entry.status) entry.status = { ...entry.status, revision: entry.revision }; }
     if (summary || tools.length) this.opts.onChange(session, { summary, tools });
-    return { ok: true };
+    return reset ? { ok: true, reset: true } : { ok: true };
   }
 
   /** The session's status line as list watchers see it, timed now; undefined when no main turn is observed. */
@@ -141,8 +153,10 @@ export class ActivityStore {
     const before = entry.status;
     if (status === null) { entry.status = null; return before !== null; }
     if (status.phase === "idle") {
-      if (!entry.ended.includes(status.turnId)) entry.ended = [...entry.ended, status.turnId].slice(-ENDED_KEPT);
-      if (before?.turnId !== status.turnId && before !== null) return false;
+      // A session runs one main turn at a time, and pushes arrive in order: an end, of whichever turn, ends the one
+      // shown too (it ended and another began and ended between two pushes, and the mod reports the newest end).
+      const ended = [status.turnId, ...(before && before.turnId !== status.turnId ? [before.turnId] : [])];
+      entry.ended = [...entry.ended.filter(turn => !ended.includes(turn)), ...ended].slice(-ENDED_KEPT);
       entry.status = null;
       return before !== null;
     }
@@ -150,10 +164,13 @@ export class ActivityStore {
     if (entry.ended.includes(status.turnId)) return false;
     const tool = status.tool ? this.describe(entry, status.tool.name, status.tool.input) : undefined;
     const running = status.tool ? entry.tools.get(keyOf("main", status.tool.id)) : undefined;
+    // The spinner's words can quote a command or a path: they go to every list watcher, so they are redacted and cut
+    // as a call's own words are.
+    const caption = status.caption ? cutAtWord(redactSecrets(status.caption), CAPTION_CHARS) : "";
     const next: SessionActivity = {
       turnId: status.turnId, phase: status.phase, startedAt: status.startedAt, phaseAt: status.phaseAt,
       ...(status.tool && tool ? { tool: { id: status.tool.id, name: status.tool.name, ...tool, ...(running?.startedAt !== undefined ? { startedAt: running.startedAt } : {}) } } : {}),
-      ...(status.caption ? { caption: { text: status.caption, source: "desktopRender" as const } } : {}),
+      ...(caption ? { caption: { text: caption, source: "desktopRender" as const } } : {}),
       revision: entry.revision, at: now,
     };
     entry.status = next;
@@ -179,13 +196,15 @@ export class ActivityStore {
       // Terminal wins: a delayed `running` never reopens a call. A later terminal may refine an error into an
       // interruption (the abort is learnt at the turn's end) and may add times the first one lacked.
       const refine = row.state === "interrupted" && old.state === "error";
-      const startedAt = old.startedAt ?? row.startedAt, endedAt = old.endedAt ?? row.endedAt;
+      const startedAt = row.untimed ? undefined : old.startedAt ?? row.startedAt, endedAt = old.endedAt ?? row.endedAt;
       if (row.state === "running" || (!refine && startedAt === old.startedAt && endedAt === old.endedAt)) return null;
-      const next = this.timed({ ...old, ...(refine ? { state: row.state } : {}), ...(startedAt !== undefined ? { startedAt } : {}), ...(endedAt !== undefined ? { endedAt } : {}) });
+      const { startedAt: _start, ...kept } = old;
+      const next = this.timed({ ...kept, ...(refine ? { state: row.state } : {}), ...(startedAt !== undefined ? { startedAt } : {}), ...(endedAt !== undefined ? { endedAt } : {}) });
       entry.tools.set(key, next);
       return next;
     }
-    const startedAt = old?.startedAt ?? row.startedAt;
+    // `untimed`: a permission ask holds the call, or it was refused: whatever start was held is not its run's.
+    const startedAt = row.untimed ? undefined : old?.startedAt ?? row.startedAt;
     const turnId = row.turnId ?? old?.turnId;
     const next = this.timed({
       id: row.id, name: row.name, scope: row.scope, ...(turnId !== undefined ? { turnId } : {}),
@@ -196,8 +215,9 @@ export class ActivityStore {
     entry.tools.set(key, next);
     if (!old) this.trim(entry);
     // The status line names the running call: its start, once known, is the line's clock.
-    if (entry.status?.tool?.id === row.id && row.scope === "main" && next.startedAt !== undefined && entry.status.tool.startedAt === undefined) {
-      entry.status = { ...entry.status, tool: { ...entry.status.tool, startedAt: next.startedAt } };
+    if (entry.status?.tool?.id === row.id && row.scope === "main" && next.startedAt !== entry.status.tool.startedAt && (next.startedAt === undefined || entry.status.tool.startedAt === undefined)) {
+      const { startedAt: _start, ...tool } = entry.status.tool;
+      entry.status = { ...entry.status, tool: { ...tool, ...(next.startedAt !== undefined ? { startedAt: next.startedAt } : {}) } };
     }
     return next;
   }

@@ -350,6 +350,15 @@ export function liveElapsedMs(startedAt: number, live: Pick<LiveActivity, "at" |
   return Math.max(0, live.at - startedAt + Math.max(0, now - live.receivedAt));
 }
 
+/**
+ * A worker's live rows: the scopes its rows carry (the mod scopes a worker's calls by the Agent call that started it;
+ * the host's `sub-<id>` is accepted too) and whether it runs now (no clock runs on a worker that ended).
+ */
+export interface LiveScope { scopes: ReadonlySet<string>; running: boolean }
+export function workerScope(worker: { toolUseId: string; sub: string; status: string }): LiveScope {
+  return { scopes: new Set([worker.toolUseId, worker.sub]), running: worker.status === "running" };
+}
+
 const liveOf = (row: ToolActivity): LiveCall => ({ state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.durationMs !== undefined ? { durationMs: row.durationMs } : {}) });
 const liveVer = (live: LiveCall | undefined): string => live ? `${live.state[0]}${live.durationMs ?? ""}` : "";
 
@@ -358,15 +367,19 @@ const liveVer = (live: LiveCall | undefined): string => live ? `${live.state[0]}
  * its result and the live state share, so expanding a row keeps working through its end and its result). A call the
  * transcript has not written yet, of the turn running now, is drawn as a row of its own at the end, under the key its
  * group will keep once the transcript has it (`g<call id>`). A call still `running` whose turn is not the one the
- * status line names is shown without a live state: no clock runs on a turn that is over. Pure; the view is not touched.
+ * status line names is shown without a live state: no clock runs on a turn that is over. With `worker`, the same for a
+ * worker's own conversation: its rows, live while it runs. Pure; the view is not touched.
  */
-export function withToolActivity(view: SessionView, live: LiveActivity | undefined): SessionView {
+export function withToolActivity(view: SessionView, live: LiveActivity | undefined, worker?: LiveScope): SessionView {
   if (!live || !live.tools.size) return view;
-  const turn = live.activity && !live.activity.stale ? live.activity.turnId : null;
+  // A worker's view: its own rows (scoped by the Agent call that started it), live while the worker runs.
+  const turn = worker ? null : live.activity && !live.activity.stale ? live.activity.turnId : null;
+  const open = worker ? worker.running : turn !== null;
   const main = new Map<string, ToolActivity>();
-  for (const row of live.tools.values()) if (row.scope === "main") main.set(row.id, row);
+  for (const row of live.tools.values()) if (worker ? worker.scopes.has(row.scope) : row.scope === "main") main.set(row.id, row);
   if (!main.size) return view;
-  const shown = (row: ToolActivity): boolean => row.state !== "running" || (turn !== null && row.turnId === turn);
+  const current = (row: ToolActivity): boolean => worker ? worker.running : turn !== null && row.turnId === turn;
+  const shown = (row: ToolActivity): boolean => row.state !== "running" || current(row);
   const owned = new Set<string>();
   const items: Item[] = view.items.map(item => {
     if (item.type !== "assistant" || !item.tools.length) return item;
@@ -380,9 +393,9 @@ export function withToolActivity(view: SessionView, live: LiveActivity | undefin
     });
     return changed ? { ...item, tools, ver: `${item.ver}:L${tools.map(tool => liveVer(tool.live)).join(",")}` } : item;
   });
-  if (turn !== null) {
+  if (open) {
     for (const row of main.values()) {
-      if (row.turnId !== turn || owned.has(row.id)) continue;
+      if (!current(row) || owned.has(row.id)) continue;
       const live = liveOf(row);
       items.push({ type: "assistant", key: `L${row.id}`, ver: `L${liveVer(live)}`, text: "", streaming: false, tools: [{ id: row.id, name: row.name, summary: row.summary, live }], model: view.model ?? "", at: row.startedAt ?? 0 });
     }
@@ -674,8 +687,9 @@ export function workerFor(items: readonly TimelineItem[], sub: string, label: st
 
 /** Labels are not instructions; a later follow-up must not replace the worker's actual launch prompt. */
 export function workerPrompt(input: string): string { return stringField(toolInput(input), "prompt"); }
-export function workerConversationItems(events: readonly SessionEvent[], prompt: string): TimelineItem[] {
-  const items = timelineItems(reduce(events));
+/** `live`/`scope`: the session's live rows (activityV1) and the worker's share of them, merged as the main view's are. */
+export function workerConversationItems(events: readonly SessionEvent[], prompt: string, live?: LiveActivity, scope?: LiveScope): TimelineItem[] {
+  const items = timelineItems(scope ? withToolActivity(reduce(events), live, scope) : reduce(events));
   const first = items.find(item => item.type === "user" || item.type === "assistant" || item.type === "toolGroup");
   if (first?.type === "user" || !prompt.trim()) return items;
   return [{ type: "user", key: "worker-prompt", ver: prompt, text: prompt, at: 0 }, ...items];

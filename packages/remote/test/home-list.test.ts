@@ -172,4 +172,6 @@ test('a running session with a live line (activityV1) shows that line and its cl
   const stale = new Map([["a", { activity: { ...activity, stale: true as const }, tools: new Map(), at: 5_000, receivedAt: 9_000 }]]);
   assert.doesNotMatch(homeList(ui({ sessions, live: stale })), /class="live"/);
   assert.doesNotMatch(homeList(ui({ sessions })), /class="live"/);
+  // The link to the host is down: no clock keeps counting on what this page last heard.
+  assert.doesNotMatch(homeList(ui({ sessions, live, link: { ...LINK, state: "connecting" } })), /class="live"/);
 });

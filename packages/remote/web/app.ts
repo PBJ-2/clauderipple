@@ -15,7 +15,7 @@ import { pushAvailability } from "./pushstate.ts";
 import { RelaySocket, browserNacl, relayClientUrl } from "./secure.ts";
 import type { RawSocket, RelayPairing } from "./secure.ts";
 import { defaultEffort } from "../src/protocol.ts";
-import { applyActivityFrame, mergeEvents, reduce, timelineItems, withToolActivity, workerFor, workerPrompt, workerConversationItems } from "./timeline.ts";
+import { applyActivityFrame, mergeEvents, reduce, timelineItems, withToolActivity, workerFor, workerPrompt, workerConversationItems, workerScope } from "./timeline.ts";
 import type { TimelineItem, SessionView } from "./timeline.ts";
 import * as V from "./views.ts";
 import type { UI } from "./views.ts";
@@ -335,7 +335,7 @@ export class App {
         // Live activity (activityV1): the status line for the list, the tool rows for an attached session.
         const live = this.ui.live ??= new Map();
         live.set(m.session, applyActivityFrame(live.get(m.session), m, Date.now()));
-        if (this.isCurrent(m.session)) this.renderSession();
+        if (this.isCurrent(m.session)) { this.renderSession(); this.refreshWorkerLive(m.session); }
         else if (this.screen.name === "home") this.render();
         break;
       }
@@ -719,6 +719,17 @@ export class App {
       if (!held && !s.activity) continue;
       live.set(s.id, { activity: s.activity ?? null, tools: held?.tools ?? new Map(), at: s.activity?.at ?? now, receivedAt: now });
     }
+    // A session the list no longer carries keeps no live state here (the one open now keeps its rows until it closes).
+    const listed = new Set(sessions.map(s => s.id));
+    for (const id of [...live.keys()]) if (!listed.has(id) && !this.isCurrent(id)) live.delete(id);
+  }
+
+  /** An open worker sheet of this session redraws its rows with their live state (activityV1). */
+  private refreshWorkerLive(session: string): void {
+    const frame = this.ui.sheet?.kind === "worker" ? this.ui.sheet : null;
+    if (!frame?.events || frame.prompt === undefined || !this.workerPath.includes(frame)) return;
+    frame.items = workerConversationItems(frame.events, frame.prompt, this.ui.live?.get(session), workerScope(frame.worker));
+    this.renderSheet();
   }
 
   summary(id: string): SessionSummary | undefined {
@@ -1664,7 +1675,7 @@ export class App {
         if (!current()) return;
         if (page.events.length) {
           frame.events = mergeEvents(frame.events ?? [], page.events);
-          frame.items = workerConversationItems(frame.events, prompt);
+          frame.items = workerConversationItems(frame.events, prompt, this.ui.live?.get(session), workerScope(frame.worker));
           frame.afterSeq = frame.events.at(-1)?.seq ?? afterSeq;
           draw();
         }

@@ -1,5 +1,5 @@
 // Pure tool presentation data. Shared by host serialization, web and native; no platform imports.
-import type { Text, ToolCall } from "./protocol.ts";
+import type { Text, ToolActivityState, ToolCall } from "./protocol.ts";
 
 export function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -79,7 +79,8 @@ export function changeCount(name: string, input: Record<string, unknown> | null)
   }), { added: 0, removed: 0 });
 }
 
-export interface ActivityTool extends ToolCall { result?: { ok: boolean } }
+/** `live`: the call's live state (activityV1), which says how it ended before its result row arrives. */
+export interface ActivityTool extends ToolCall { result?: { ok: boolean }; live?: { state: ToolActivityState } }
 export type SummaryRow =
   | { type: "tool"; tool: ActivityTool }
   /** A worker. `call` is the Agent call it came from; `background` says it was started in the background (its call may not say so). */
@@ -225,7 +226,10 @@ interface Call { id: string; name: string; summary: string; input: Record<string
 function callOf(row: SummaryRow, index: number): Call {
   const tool = row.type === "tool" ? row.tool : row.call;
   const name = tool?.name ?? "Agent", input = toolInput(tool?.input);
-  const status: Status = row.type === "tool" ? (tool?.result ? tool.result.ok ? "succeeded" : "failed" : "pending")
+  // Before its result row arrives, a call's live end (activityV1) already says how it went: never "running" once it ended.
+  const live = tool?.live?.state;
+  const status: Status = row.type === "tool" ? (tool?.result ? tool.result.ok ? "succeeded" : "failed"
+      : live === "done" ? "succeeded" : live === "error" ? "failed" : live === "interrupted" ? "stopped" : "pending")
     : row.status === "running" ? "pending" : row.status === "done" ? "succeeded" : row.status;
   return {
     id: tool?.id ?? `#${index}`, name, summary: tool?.summary ?? "", input, status, worker: row.type === "subagent",

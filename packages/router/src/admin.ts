@@ -2516,8 +2516,10 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
         if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
         let body: string;
-        try { body = (await readBody(req, ACTIVITY_BODY_CAP, new Error("activity body too large"))).toString("utf8"); }
-        catch { sendJson(res, 400, { error: "invalid activity" }); return; }
+        // Too large is 413, apart from 400: the mod sends the same rows again in smaller pushes rather than dropping them.
+        const tooLarge = new Error("activity body too large");
+        try { body = (await readBody(req, ACTIVITY_BODY_CAP, tooLarge)).toString("utf8"); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "activity too large" : "invalid activity" }); return; }
         let raw: unknown;
         try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid activity" }); return; }
         if (!validActivityPush(raw)) { sendJson(res, 400, { error: "invalid activity" }); return; }

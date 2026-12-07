@@ -270,7 +270,7 @@ async function runHost(): Promise<void> {
       settingsJobs: live.settingsJobs,
       mod: live,
       launches: live,
-      activity: body => activity.push(live.activityTarget(body.session), body).ok,
+      activity: body => activity.push(live.activityTarget(body.session), body),
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),
