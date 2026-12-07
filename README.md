@@ -191,10 +191,12 @@ turn by turn: its system prompt and tools are not passed on, no tool call is rel
 main session's requests are refused. The sign-in stays inside `agy` (run `agy` once on the
 router host to sign in); ClaudeRipple holds no Google credential for it and starts `agy`
 with the router's environment, so build tools work, but without the provider keys, tokens
-and other secrets it holds and without a proxy setting that points at the router. Limits: no streaming of the intermediate steps (the worker
-shows one answer when the task ends), and edits land directly in the worker's working
-directory, so give workers that change files worktree isolation. A SendMessage follow-up
-continues the same Antigravity conversation.
+and other secrets it holds and without a proxy setting that points at the router. Limits:
+no streaming of the intermediate steps (the worker shows one answer when the task ends),
+and edits land directly in the worker's working directory, so give workers that change
+files worktree isolation. Antigravity's own edits and commands happen inside `agy`, so
+Claude Code's permission prompts and hooks never see them; that comes with handing a whole
+task to another agent. A SendMessage follow-up continues the same Antigravity conversation.
 
 ### Can I use several ChatGPT accounts?
 

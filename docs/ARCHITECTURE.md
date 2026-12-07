@@ -2762,7 +2762,10 @@ the worker's working directory — and Claude Code gets back one assistant text 
   (`agyEnvironment`; the dashboard probe's `agy models` uses the same.)
 - **Limits:** no streaming of intermediate steps (one answer when the task ends); edits land
   directly in the worker's cwd, so workers that change files want worktree isolation; a task's
-  prompt travels as one argv element (Windows caps a command line at 32 K characters).
+  prompt travels as one argv element (Windows caps a command line at 32 K characters). agy's own
+  tool calls (edits, commands) happen inside agy, so Claude Code's permission prompts and
+  `PreToolUse` hooks never see them — inherent to delegating a whole task; only agy's `--mode auto`
+  and its own settings govern them (owner, 2026-12-07: no `--sandbox`, see above).
 
 ### 4e. `grok` providers (implemented 2026-10-08)
 
