@@ -436,14 +436,16 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * One queued message as the phone shows it; `id` is the phone's clientMsgId.
  * `error` is a real failure (queueHeld needs the person to resume). `wait` is a pre-send obstacle
  * that clears by itself, as a machine code: `desktop_busy` (the Claude app is running a turn here)
- * or `desktop_waiting` (the app's Remote Control must be on or the session closed). Phones word it
- * themselves; a host from before this field put the sentence in `error` instead.
+ * or `desktop_waiting` (the app's Remote Control must be on or the session closed), `stopped` (a Stop
+ * stands in the Claude app session: the engine takes nothing from the mod until someone types there, or a
+ * later delivery shows it lifted). Phones word it themselves; an app that
+ * does not know a code shows the row with no reason. A host from before this field put the sentence in `error` instead.
  * `sending`: the Claude app's mod has taken the message, or its dispatch to the app is in flight, and it is
  * running now. It is no longer waiting (and can no longer be edited or taken back); it leaves the list once its
  * turn has it. Only a client that announces the `queueSending` feature is sent such items; older apps draw every
  * listed item with Edit, Remove and Send Now, so they get the list without them.
  */
-export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting"; sending?: true }
+export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" | "stopped"; sending?: true }
 
 export interface ModelOption { model: string; name: string; provider: string; efforts: Effort[]; usable: boolean }
 export interface ProviderGroup { provider: string; label: string; usable: boolean; models: ModelOption[] }

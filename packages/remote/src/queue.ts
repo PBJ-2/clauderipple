@@ -25,9 +25,13 @@ export class WithdrawnError extends Error {
 }
 
 export interface QueueAttachment { name: string; mediaType: string; file: string }
-/** Why a message waits before it can go, as a machine code (the phone words it). Never a failure. */
-export type QueueWait = "desktop_busy" | "desktop_waiting";
-const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting"];
+/**
+ * Why a message waits before it can go, as a machine code (the phone words it). Never a failure.
+ * `stopped`: a Stop stands in the Claude app session and the engine refuses the mod's submits until someone
+ * types there (nothing was delivered).
+ */
+export type QueueWait = "desktop_busy" | "desktop_waiting" | "stopped";
+const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting", "stopped"];
 /** The stricter permission modes a withheld first prompt may only run under; the app starts a new session in a looser one. */
 export type RequiredMode = "plan" | "default";
 const REQUIRED_MODES: readonly string[] = ["plan", "default"];
@@ -185,6 +189,20 @@ export class SendQueue {
     const item = this.entries.get(session)?.items.find(queued => queued.id === id);
     if (!item || item.claimedBy) return false;
     item.claimedBy = "mod";
+    this.save();
+    return true;
+  }
+
+  /**
+   * The mod's claim ended in a definite non-delivery (the engine refused the submit): the item is queued
+   * again as it was, with no failure, waiting for `code`. Returns whether it changed.
+   */
+  unclaimMod(session: string, id: string, code: QueueWait): boolean {
+    const item = this.entries.get(session)?.items.find(queued => queued.id === id);
+    if (!item?.claimedBy) return false;
+    delete item.claimedBy;
+    delete item.error;
+    item.wait = code;
     this.save();
     return true;
   }

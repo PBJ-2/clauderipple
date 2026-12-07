@@ -4261,3 +4261,75 @@ test("Send Now answers only with the mod's own result: a claim alone is not a de
   assert.equal(await sent, APP_ID);
   assert.deepEqual(f.posts, []);
 });
+
+/** Offers `itemId` once it is pending, claims it and reports `outcome`. */
+async function answerOffer(f: { sessions: Sessions }, itemId: string, outcome: "submitted" | "failed", reason?: "drop:stopped" | "drop:other" | "threw" | "late"): Promise<void> {
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === itemId));
+  assert.equal(f.sessions.modInbox.claim(itemId), true);
+  assert.equal(f.sessions.modInbox.result(itemId, outcome, reason), true);
+}
+
+test("a message the engine refuses for a standing Stop waits as stopped, is not failed, and goes once someone types in the app", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "after-stop", "Next step");
+  await answerOffer(f, "after-stop", "failed", "drop:stopped");
+  const row = () => f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row()?.wait, "stopped");
+  assert.equal(row()?.error, undefined, "nothing was sent: no failure, no unknown");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // Not offered again while the Stop stands.
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // The person types in the app: a turn runs, then ends (the registry dates each change). The message goes after it, once.
+  now += 1_000;
+  Object.assign(f.registry.get(APP_ID)!, { status: "busy", statusAt: now });
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  now += 5_000;
+  Object.assign(f.registry.get(APP_ID)!, { status: "idle", statusAt: now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "after-stop", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${APP_ID}:after-stop`), "completed");
+  assert.deepEqual(f.posts, [], "never redelivered over the bridge, whose posts the CLI drops (#177)");
+});
+
+test("a Stop's refusal is tried again later, less often each time, and a later delivery releases the queue", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "probe-1", "One");
+  await f.sessions.enqueue(APP_ID, "probe-2", "Two");
+  await answerOffer(f, "probe-1", "failed", "drop:stopped");
+  now += 29_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "not before the first retry is due");
+  now += 2_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "probe-1", "failed", "drop:stopped");
+  now += 31_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "the second retry waits twice as long");
+  now += 30_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "probe-1", "submitted");
+  // Delivered: the Stop no longer holds, so the next goes at once.
+  await answerOffer(f, "probe-2", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+});
+
+test("Send Now of a message a standing Stop refuses says so, and the message stays queued as stopped", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-stopped", "Go");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "now-stopped");
+  await answerOffer(f, "now-stopped", "failed", "drop:stopped");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_stopped");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "stopped");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+});

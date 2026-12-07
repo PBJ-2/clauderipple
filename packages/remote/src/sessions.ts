@@ -299,6 +299,11 @@ const SAME_ID_OTHER_CONTENT = "같은 메시지 ID에 다른 내용이 이미 �
 const ENVIRONMENT_STARTING = "Claude 앱에서 세션을 시작하고 있습니다.";
 const ENVIRONMENT_UNKNOWN = "Claude 앱에서 세션 생성이나 첫 메시지 전송 결과를 확인할 수 없습니다. Claude 앱에서 확인한 뒤 대기 중인 메시지를 다시 보내거나 삭제해 주세요.";
 const MOD_UNKNOWN = "Claude 앱에 메시지가 전송되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 다시 보내 주세요.";
+/** Send Now of a message the engine refused because a Stop stands in the session: nothing was sent, and it stays queued. */
+const MOD_STOPPED = "Claude 앱에서 작업이 중지된 상태여서 메시지를 전송하지 못했습니다. Claude 앱에서 메시지를 입력하면 대기 중인 메시지가 이어서 전송됩니다.";
+/** After a Stop's refusal, the first retry (a definite non-delivery, so safe) waits this long; each later one twice as long, up to STOPPED_PROBE_MAX_MS. */
+const STOPPED_PROBE_MS = 30_000;
+const STOPPED_PROBE_MAX_MS = 5 * 60_000;
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -537,6 +542,12 @@ export class Sessions {
   private heldApprovals = new Map<string, { phoneId: string; event: EventBody }>();
   /** Mod-run /clear in place: the CLI id a clear offer was made for, by offer id. */
   private clearFrom = new Map<string, string>();
+  /**
+   * Claude app sessions (CLI id) whose engine refused a mod submit because a Stop stands there and nobody has
+   * typed since (`drop:stopped`): when that was, and when the queue may try once more. In memory: after a
+   * restart the next offer finds out again, at the cost of one more refusal.
+   */
+  private stoppedApps = new Map<string, { at: number; probeAt: number; probes: number }>();
   /** Send Now's queued items the mod was offered, awaiting its result (`awaitModResult`), by item id. */
   private modWaiters = new Map<string, (settled: ModSettled) => void>();
   /** Mod-run abort offers still awaiting the mod's result, by offer id. */
@@ -2381,7 +2392,13 @@ export class Sessions {
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     const process = this.desktop?.liveProcess(desktopId);
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
+      // A turn runs in the app: someone typed there, which lifts a Stop's hold (or a turn this host sent, after which none stood).
+      this.stoppedApps.delete(desktopId);
       if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions();
+      return;
+    }
+    if (this.modBound(id, desktopId, head) && this.stopHolds(desktopId)) {
+      if (this.sendQueue.wait(id, head.id, "stopped")) this.opts.onSessions();
       return;
     }
     // Registry idle can precede the accepted bridge turn actually starting.
@@ -2534,8 +2551,10 @@ export class Sessions {
 
   /** What Send Now answers once the mod reported: nothing for a delivery, the item's own failure otherwise. */
   private modDelivery(id: string, itemId: string, result: Promise<ModSettled>): ModDelivery {
-    return { delivered: result.then(({ outcome }) => {
+    return { delivered: result.then(({ outcome, reason }) => {
       if (outcome === "submitted") return;
+      // Nothing was sent and the message stays queued, waiting (its row says why).
+      if (reason === "drop:stopped") throw new CodedError("desktop_stopped", MOD_STOPPED);
       const failed = this.sendQueue.items(id).find(item => item.id === itemId)?.error;
       throw new CodedError("mod_unknown", failed ?? MOD_UNKNOWN);
     }) };
@@ -2762,6 +2781,29 @@ export class Sessions {
     return undefined;
   }
 
+  /** The engine refused a mod submit for a Stop that stands: the queue waits, and tries again later, each time less often. */
+  private noteStopped(desktopId: string): void {
+    const now = this.now();
+    const probes = this.stoppedApps.get(desktopId)?.probes ?? 0;
+    this.stoppedApps.set(desktopId, { at: now, probeAt: now + Math.min(STOPPED_PROBE_MAX_MS, STOPPED_PROBE_MS * 2 ** probes), probes: probes + 1 });
+  }
+
+  /**
+   * Whether a Stop's hold keeps the queue from offering this session's mod anything now. It ends when the
+   * app ran a turn since the refusal (someone typed there: the only thing that lifts it), or for one try when
+   * the next probe is due: a refused submit delivers nothing, so trying again is safe.
+   */
+  private stopHolds(desktopId: string): boolean {
+    const stopped = this.stoppedApps.get(desktopId);
+    if (!stopped) return false;
+    // The registry's status changed since the refusal (idle then, so a turn started), or a main turn ended since.
+    // Read early by a slow registry write, this costs one more refusal, never a message.
+    const process = this.desktop?.liveProcess(desktopId, 0);
+    const changed = Math.max(process?.statusAt ?? 0, process?.turnEndedAt ?? 0);
+    if (changed > stopped.at) { this.stoppedApps.delete(desktopId); return false; }
+    return this.now() < stopped.probeAt;
+  }
+
   /** The mod's result for a queued item; a Send Now waiting on it hears it once the queue says what happened. */
   private finishMod(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
     const waiter = this.modWaiters.get(offer.itemId);
@@ -2770,7 +2812,7 @@ export class Sessions {
     finally { waiter?.({ outcome, ...(reason ? { reason } : {}) }); }
   }
 
-  private finishModItem(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
+  private finishModItem(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
     const id = this.modOwners.get(offer.itemId);
     if (!id) throw new Error("Missing mod offer owner");
     if (offer.kind === "clear") return this.finishClear(id, offer, outcome);
@@ -2778,7 +2820,18 @@ export class Sessions {
     const queued = this.sendQueue.items(id).find(item => item.id === offer.itemId);
     // A prompt's turn starts after the mod's answer; a command answers once it has run (a /compact starts no turn).
     if (outcome === "submitted" && (offer.kind === undefined || offer.kind === "prompt")) this.modSubmitted.set(offer.sessionId, this.now());
-    if (offer.kind === "command" && outcome === "unknown") {
+    // Something entered the session: no Stop holds it any more.
+    if (outcome === "submitted") this.stoppedApps.delete(offer.sessionId);
+    const prompt = offer.kind === undefined || offer.kind === "prompt";
+    if (prompt && outcome === "failed" && reason === "drop:stopped") {
+      // The engine refused it because a Stop stands and nobody has typed since: nothing entered, so it is
+      // no failure and no unknown. It waits, queued as it was, until the session runs a turn (someone typed
+      // in the app) or a later try gets through. Never the bridge: a host post to a Remote Control app
+      // session is taken for a peer's and never runs (#177), which would lose it silently.
+      this.dropModEcho(offer.itemId);
+      this.sendQueue.unclaimMod(id, offer.itemId, "stopped");
+      this.noteStopped(offer.sessionId);
+    } else if (offer.kind === "command" && outcome === "unknown") {
       // It may have run: not held, not marked sent. The item leaves the queue and the timeline says so; a resend is the person's call.
       this.dropModEcho(offer.itemId);
       this.sendQueue.remove(id, offer.itemId);
