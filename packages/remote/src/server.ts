@@ -372,8 +372,9 @@ export class HostServer {
   onActivity(session: string, change: ActivityChange): void {
     const source = this.opts.activity;
     if (!source) return;
-    // A session the phone's list leaves out (a hidden sidebar section, a superseded record) tells nobody what it does.
-    if (!this.isPublished(session)) return;
+    // A session the phone's list leaves out (a hidden sidebar section, a superseded record) tells nobody what it does;
+    // a phone still attached to it is sent the whole set once it is listed again (resyncShown).
+    if (!this.isPublished(session)) { this.missActivity(session); return; }
     // `reset`: the rows held were another conversation's (or process's): attached clients replace theirs with the set now.
     const rows = change.reset ? source.snapshot(session).tools : change.tools;
     if (rows.length || change.reset) {
@@ -397,12 +398,45 @@ export class HostServer {
   /** The ids of the list the phones are sent, as of `at` (read again when older than a second). */
   private published: { ids: ReadonlySet<string>; at: number } | null = null;
 
+  /** Sessions whose activity was left unsent while they were not listed: attached clients hold rows that are behind. */
+  private activityMissed = new Set<string>();
+
   private isPublished(session: string): boolean {
     if (!this.published || this.now() - this.published.at > 1_000) {
-      try { this.published = { ids: new Set(this.opts.sessions.list().map(s => s.id)), at: this.now() }; }
+      try { this.publish(this.opts.sessions.list().map(s => s.id)); }
       catch { return false; }
     }
-    return this.published.ids.has(session);
+    return this.published!.ids.has(session);
+  }
+
+  private publish(ids: readonly string[]): void {
+    this.published = { ids: new Set(ids), at: this.now() };
+    if (!this.activityMissed.size) return;
+    const shown = [...this.activityMissed].filter(session => this.published!.ids.has(session));
+    if (!shown.length) return;
+    for (const session of shown) this.activityMissed.delete(session);
+    // After the list that shows them again has gone out (listed() is building it now).
+    queueMicrotask(() => this.resyncShown(shown));
+  }
+
+  private missActivity(session: string): void {
+    this.activityMissed.delete(session);
+    this.activityMissed.add(session);
+    if (this.activityMissed.size > 500) this.activityMissed.delete(this.activityMissed.keys().next().value!);
+  }
+
+  /**
+   * Sessions listed again after activity was left unsent for them: a client still attached replaces its rows with the
+   * host's whole set (a reset), never merging later changes into rows that missed some.
+   */
+  private resyncShown(sessions: readonly string[]): void {
+    const source = this.opts.activity;
+    if (!source) return;
+    for (const session of sessions) {
+      if (!this.isPublished(session)) { this.missActivity(session); continue; }
+      const tools = source.snapshot(session).tools;
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, tools, true);
+    }
   }
 
   /**
@@ -453,7 +487,7 @@ export class HostServer {
     for (const [session, entry] of out) {
       if (this.activityBlocked(c)) { this.retryActivity(c); return; }
       out.delete(session);
-      if (!this.isPublished(session)) continue;
+      if (!this.isPublished(session)) { if (c.attached.has(session)) this.missActivity(session); continue; }
       const attached = c.attached.has(session);
       this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: attached ? [...entry.tools.values()] : [], ...(attached && entry.reset ? { reset: true as const } : {}), at: this.now() });
     }
@@ -462,7 +496,7 @@ export class HostServer {
   /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */
   private listed(): SessionSummary[] {
     const list = this.opts.sessions.list();
-    this.published = { ids: new Set(list.map(s => s.id)), at: this.now() };
+    this.publish(list.map(s => s.id));
     const source = this.opts.activity;
     if (!source) return list;
     return list.map(summary => { const activity = source.activity(summary.id); return activity ? { ...summary, activity } : summary; });
@@ -524,8 +558,9 @@ export class HostServer {
     this.attachLog(c, session, epoch, afterSeq);
     // After the log: the live rows a client holds are replaced by the host's whole set (a reconnect may have missed some).
     const source = this.opts.activity;
-    if (source && c.features.has("activityV1") && c.attached.has(session) && this.isPublished(session)) {
-      this.sendActivity(c, session, source.snapshot(session).tools, true);
+    if (source && c.features.has("activityV1") && c.attached.has(session)) {
+      if (this.isPublished(session)) this.sendActivity(c, session, source.snapshot(session).tools, true);
+      else this.missActivity(session);
     }
   }
 

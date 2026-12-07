@@ -600,6 +600,29 @@ test("a session hidden from the list stops sending at once (the list change refr
   assert.equal(p.frames.slice(mark).some(fr => fr.msg.t === "activity" && fr.msg.session === "cli-2"), false);
 });
 
+test("a session listed again after its activity went unsent gives an attached phone the whole set, never a delta on stale rows", async t => {
+  const listed = ["cli-1", "cli-2"];
+  const f = await fixture(t, { listed });
+  const p = await phone(t, f, ["activityV1"], "phone");
+  p.send({ t: "attach", session: "cli-2" });
+  assert.equal((await post(f, push({ session: "cli-2", seq: 1, tools: [tool()] }))).status, 200);
+  await p.next(m => m.t === "activity" && m.session === "cli-2" && (m.tools as unknown[]).length > 0);
+  listed.splice(1, 1);
+  f.host.onSessions();
+  // Hidden: a new conversation drops the row held (a reset) and a new call starts; neither is sent.
+  assert.equal((await post(f, push({ session: "cli-2", seq: 2, generation: 1, tools: [tool({ id: "toolu_2" })] }))).status, 200);
+  await pause(250);
+  const mark = p.frames.length;
+  listed.push("cli-2");
+  f.host.onSessions();
+  const resync = await p.next(m => m.t === "activity" && m.session === "cli-2" && m.reset === true, mark);
+  assert.deepEqual((resync.msg.tools as { id: string }[]).map(row => row.id), ["toolu_2"]);
+  // Shown once: a later list change sends no second reset.
+  f.host.onSessions();
+  await pause(250);
+  assert.equal(p.frames.slice(mark).filter(fr => fr.msg.t === "activity" && fr.msg.reset === true).length, 1);
+});
+
 test("live activity never overtakes transcript events still in their window: it follows them out", async t => {
   const f = await fixture(t);
   const slow = socket(f, ["activityV1"]);
