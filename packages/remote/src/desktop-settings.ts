@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { object } from "./bridge-client.ts";
 import { settingsId } from "./settings-jobs.ts";
+import type { SenderRecord } from "./delivery-origin.ts";
 
 export interface AppSettings { appSessionId: string; model: string | undefined; effort: string | undefined }
 
@@ -15,7 +16,7 @@ export interface AppSettings { appSessionId: string; model: string | undefined; 
  */
 export interface AppPlace { cwd: string | undefined; originCwd: string | undefined; worktree: boolean; shared: boolean; remote: boolean; spawnedFrom: string | undefined }
 
-interface ParsedRecord { cliSessionId: string; settings: AppSettings; place: AppPlace }
+interface ParsedRecord { cliSessionId: string; settings: AppSettings; place: AppPlace; sender: SenderRecord }
 interface CachedFile { size: number; mtimeMs: number; ctimeMs: number; record: ParsedRecord | null }
 
 export class DesktopSettings {
@@ -23,6 +24,8 @@ export class DesktopSettings {
   private at = -Infinity;
   private current = new Map<string, AppSettings>();
   private places = new Map<string, AppPlace>();
+  /** By app session id: what each record says about the session that started it (delivery-origin.ts). */
+  private senders = new Map<string, SenderRecord>();
   private files = new Map<string, CachedFile>();
   private now: () => number;
   constructor(root = path.join(os.homedir(), "Library", "Application Support", "Claude"), now: () => number = Date.now) {
@@ -64,6 +67,16 @@ export class DesktopSettings {
     return settings && place ? { appSessionId: settings.appSessionId, place: { ...place } } : undefined;
   }
 
+  /**
+   * The app's record of session `appSessionId` as a message sender: the app session that started it and whether it was
+   * moved to the top level since. Undefined without a record (none yet, one mid-write, or one naming no CLI id).
+   */
+  senderRecordFor(appSessionId: string): SenderRecord | undefined {
+    if (this.now() - this.at >= 3000) this.refresh();
+    const value = this.senders.get(appSessionId);
+    return value && { ...value };
+  }
+
   appSettingsFor(cliSessionId: string): AppSettings | undefined {
     if (this.now() - this.at >= 3000) this.refresh();
     const value = this.current.get(cliSessionId);
@@ -91,7 +104,8 @@ export class DesktopSettings {
     const text = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
     const place: AppPlace = { cwd: text(row.cwd), originCwd: text(row.originCwd), worktree: !!(row.worktreePath || row.branch || row.worktreeLazy),
       shared: object(row.spawnedFrom)?.sharedCheckout === true, remote: !!(row.sshConfig || row.wslConfig || row.remoteTarget), spawnedFrom: text(object(row.spawnedFrom)?.sessionId) };
-    return { cliSessionId: row.cliSessionId, settings: { appSessionId, model: typeof row.model === "string" ? row.model : undefined, effort: typeof row.effort === "string" ? row.effort : undefined }, place };
+    return { cliSessionId: row.cliSessionId, settings: { appSessionId, model: typeof row.model === "string" ? row.model : undefined, effort: typeof row.effort === "string" ? row.effort : undefined }, place,
+      sender: { spawnedFrom: place.spawnedFrom, detached: row.lineageDetached === true } };
   }
 
   /** One record the app is mid-write on, or two records naming one CLI id, leaves that record (or id)
@@ -101,6 +115,7 @@ export class DesktopSettings {
   private refresh(): void {
     const next = new Map<string, AppSettings>();
     const places = new Map<string, AppPlace>();
+    const senders = new Map<string, SenderRecord>();
     const ambiguous = new Set<string>();
     const seen = new Set<string>();
     for (const account of this.directories(this.root)) for (const scope of this.directories(account)) {
@@ -122,6 +137,7 @@ export class DesktopSettings {
           this.files.set(file, cached);
         }
         if (!cached.record) continue;
+        senders.set(cached.record.settings.appSessionId, cached.record.sender);
         if (next.has(cached.record.cliSessionId)) { ambiguous.add(cached.record.cliSessionId); continue; }
         next.set(cached.record.cliSessionId, cached.record.settings);
         places.set(cached.record.cliSessionId, cached.record.place);
@@ -129,6 +145,6 @@ export class DesktopSettings {
     }
     for (const file of this.files.keys()) if (!seen.has(file)) this.files.delete(file);
     for (const id of ambiguous) { next.delete(id); places.delete(id); }
-    this.current = next; this.places = places; this.at = this.now();
+    this.current = next; this.places = places; this.senders = senders; this.at = this.now();
   }
 }

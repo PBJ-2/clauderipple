@@ -253,7 +253,8 @@ export type EventBody = MessageImages & {
    * different message still emits, as it did before #126. */
   srcHash?: number;
 } & (
-  | { kind: "user"; text: string; clientMsgId: string }
+  /** `delivery`: the message was delivered from another Claude app session (see Delivery); absent for the person's own words and on older hosts. */
+  | { kind: "user"; text: string; clientMsgId: string; delivery?: Delivery }
   | { kind: "turn"; model: string; effort: Effort | null }
   /** Streamed text, coalesced by the host (~80 ms). Superseded by the `assistant` event with the same `msg`. */
   | { kind: "delta"; msg: string; text: string }
@@ -297,6 +298,15 @@ export interface GenericItemBody {
 }
 export const GENERIC_PREVIEW_CHARS = 280;
 export const GENERIC_DETAIL_CHARS = 4000;
+
+/**
+ * Where a user line came from when another Claude app session sent it (the engine's structured `origin` of kind `peer`,
+ * never the message's words). `nested`: the sender's app record names this session as the one that started it;
+ * `peer`: a sender is named but is not this session's child (or its record is not readable yet: a later update may
+ * say `nested` for the same message); `unknown`: no structured sender. `senderPublicId`: the sender's session as this
+ * host lists it, only when it does.
+ */
+export interface Delivery { kind: "peer"; senderAppId?: string; senderPublicId?: string; title?: string; relationship: "nested" | "peer" | "unknown" }
 
 export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_unavailable" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_handoff_login" | "desktop_settings_failed" | "desktop_approval";
 

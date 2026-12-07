@@ -1,5 +1,5 @@
 // Events → what the timeline shows. Pure, so the same reduction runs in tests and in the app.
-import type { ActivityFrame, ArtifactRef, PermissionContent, RuleStatus, Effort, Figures, ImagePart, SessionActivity, SessionFile, SessionEvent, SessionState, Text, ToolActivity, ToolCall } from "../src/protocol.ts";
+import type { ActivityFrame, ArtifactRef, Delivery, PermissionContent, RuleStatus, Effort, Figures, ImagePart, SessionActivity, SessionFile, SessionEvent, SessionState, Text, ToolActivity, ToolCall } from "../src/protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpReply } from "../src/wrap-up.ts";
 import { stringField, toolInput, type FinishedAgent } from "../src/tool-details.ts";
 import { settingsOutcome } from "../src/settings-notice.ts";
@@ -32,7 +32,9 @@ export function controlCommand(text: string): ControlCommand | null {
 export type Item =
   | { type: "user"; key: string; ver: string; text: string; images?: ImagePart[]; files?: SessionFile[]; at: number; queued?: "pending" | "sending" | "waiting" | "uploading" | "failed"; /** the host refused it, in the host's own words: it will not go out by itself */ error?: string;
       /** a message the phone is still holding: its photos as they are on the phone, its upload's chunks so far, and the phone's id for it */
-      clientMsgId?: string; previews?: string[]; progress?: { sent: number; total: number } }
+      clientMsgId?: string; previews?: string[]; progress?: { sent: number; total: number };
+      /** another Claude app session sent it (see SessionEvent user): drawn as a label above the words */
+      delivery?: Delivery }
   /** A record of a kind the host does not know (genericItemsV1): its words as plain text, `detail` to expand; one
    * that is not `visible` shows only its kind. Keyed by its record, so a later copy of it replaces it. */
   | { type: "generic"; key: string; ver: string; sourceKind: string; visibility: "visible" | "unknown" | "diagnostic"; preview?: string; detail?: Text; at: number }
@@ -142,20 +144,28 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
       case "user":
         // A message the host took back without running it (its words wait in the queue) is an empty one: not drawn.
         if (!e.text && !e.images?.length && !e.files?.length) break;
+        // A delivered message told again with its sender settled (the app's records came later): the same row, its
+        // label updated. It starts no turn and ends no stream: it is not a new message.
+        if (e.delivery && seenUser.has(e.clientMsgId)) {
+          const at = byKey.get(`u${e.clientMsgId}`);
+          const shown = at === undefined ? undefined : items[at];
+          if (shown?.type === "user") { items[at!] = { ...shown, delivery: e.delivery, ver: `${shown.ver}:${e.delivery.relationship}${e.seq}` }; break; }
+        }
         finishStream();
         seenUser.add(e.clientMsgId);
         // The app counts "working for" from the person's message; Mac sessions have no turn event to say so.
         turnStartedAt = e.at;
         // A session command is a thing that happens to the conversation, not a message in it.
         {
-          const command = controlCommand(e.text);
+          // Another session's words are a message to this one, never this person's session command.
+          const command = e.delivery ? null : controlCommand(e.text);
           if (command) {
             awaiting.push(items.length);
             put({ type: "control", key: `c${e.clientMsgId}`, ver: `u${e.seq}`, command, state: "running", at: e.at });
             break;
           }
         }
-        put({ type: "user", key: `u${e.clientMsgId}`, ver: `u${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), at: e.at });
+        put({ type: "user", key: `u${e.clientMsgId}`, ver: `u${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), ...(e.delivery ? { delivery: e.delivery } : {}), at: e.at });
         break;
       case "generic_item":
         put({ type: "generic", key: e.sourceId ? `x${e.sourceId}` : `x#${e.seq}`, ver: `x${e.seq}`, sourceKind: e.sourceKind, visibility: e.visibility,

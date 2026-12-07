@@ -845,6 +845,12 @@ export class Sessions {
     this.desktop = opts.desktopProjects === undefined ? null : new DesktopSessions({
       ...(this.sidebar ? { sidebarIds: () => new Set(this.sidebar!.read().sessions.keys()) } : {}),
       projects: opts.desktopProjects, now: this.now, summarize, figures: id => this.desktopFigures.get(id), userId: (id, uuid, text) => this.appUserId(id, uuid, text), userPhotos: (id, text) => readModPhotoText(this.photoRoot, id, text) ?? undefined, held: id => this.heldFor(id),
+      // A message another session delivered names its sender by app id; the app's records say how the two relate.
+      ...(this.desktopSettings ? { appRecords: {
+        appIdFor: (cliId: string) => this.desktopSettings?.appSessionIdFor(cliId),
+        senderFor: (appId: string) => this.desktopSettings?.senderRecordFor(appId),
+        publicIdFor: (appId: string) => { const cli = this.desktopSettings?.cliSessionIdFor(appId); return cli && this.desktop?.has(cli) ? cli : undefined; },
+      } } : {}),
       ...(opts.desktopProcesses ? { processes: opts.desktopProcesses } : {}),
       ...(opts.desktopRegistry ? { registry: opts.desktopRegistry } : {}),
       ...(opts.desktopExternalRegistry ? { externalRegistry: opts.desktopExternalRegistry } : {}),
@@ -1365,6 +1371,12 @@ export class Sessions {
         this.bridgedResults.add(r.id);
         const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
+      }
+      // A delivered message's late relationship update (DesktopSessions.recheckDeliveries: no transcript line of its
+      // own) restates a message already shown, under its id: it replaces that row and is nothing else.
+      if (body.kind === "user" && body.delivery && body.src === undefined) {
+        if (this.seen(r.id, body.clientMsgId)) this.append(r.id, body);
+        return;
       }
       // A desktop-first create's child: its first user line is the start_session prompt, the person's first message
       // (by construction: a fresh session started with it). It is shown under the create's id with the person's own

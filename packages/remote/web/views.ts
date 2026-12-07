@@ -1,6 +1,6 @@
 // Screens as strings of markup. The app and the screenshot fixtures both call these, so the
 // mockups in docs/media/remote are the shipped UI, not a drawing of it.
-import type { BrowseResult, DiffFile, DiffScope, DiffView, Effort, FolderEntry, HostInfo, ProviderGroup, SessionEvent, SessionSummary, Text, ImagePart } from "../src/protocol.ts";
+import type { BrowseResult, Delivery, DiffFile, DiffScope, DiffView, Effort, FolderEntry, HostInfo, ProviderGroup, SessionEvent, SessionSummary, Text, ImagePart } from "../src/protocol.ts";
 import type { LinkStatus } from "./conn.ts";
 import type { OutboxEntry, PreservedItem } from "./outbox.ts";
 import type { PushAvail } from "./pushstate.ts";
@@ -349,6 +349,18 @@ function images(parts?: ImagePart[]): string {
     : `<div class="image-unavailable">${esc(t('image.unavailable'))}</div>`).join('');
 }
 
+/**
+ * The small line above a message another Claude app session sent, as the Claude app labels it. It opens the sender
+ * only when this computer lists that session (no dead link); otherwise it is words.
+ */
+function deliveryLabel(delivery: Delivery, ui: UI): string {
+  const words = esc(t(delivery.relationship === "nested" ? "delivery.nested" : "delivery.peer"));
+  const sender = delivery.senderPublicId && ui.sessions.some(s => s.id === delivery.senderPublicId) ? delivery.senderPublicId : "";
+  return sender
+    ? `<button class="delivery" data-act="open" data-id="${esc(sender)}"${delivery.title ? ` title="${esc(delivery.title)}"` : ""}>${words}</button>`
+    : `<div class="delivery"${delivery.title ? ` title="${esc(delivery.title)}"` : ""}>${words}</div>`;
+}
+
 function toolRow(tool: ToolView, ui: UI): string {
   const open = ui.expanded.has(tool.id);
   // A live state (activityV1) says how the call ended before its result row arrives, and how long it ran.
@@ -385,7 +397,8 @@ export function item(it: TimelineItem, ui: UI): string {
         return `<div class="msg-user failed">${esc(it.text)}${images(it.images)}<div class="q bad">${icon.x(13)}<span>${esc(it.error)}</span></div><div class="q act"><button class="btn ghost" data-act="retry-send" data-id="${esc(id)}">${esc(t("conn.retryNow"))}</button><button class="icon-btn" data-act="edit-send" data-id="${esc(id)}" aria-label="${esc(t("a11y.editMessage"))}">${icon.pencil(16)}</button></div></div>`;
       }
       const q = it.queued ? `<div class="q">${icon.clock(13)}${esc(it.queued === "pending" ? t("queue.pending") : it.queued === "waiting" ? t("queue.waiting") : t("queue.sending"))}</div>` : "";
-      return `<div class="msg-user${it.queued ? " queued" : ""}">${esc(it.text)}${images(it.images)}${q}</div>`;
+      const bubble = `<div class="msg-user${it.queued ? " queued" : ""}">${esc(it.text)}${images(it.images)}${q}</div>`;
+      return it.delivery ? `<div class="delivered">${deliveryLabel(it.delivery, ui)}${bubble}</div>` : bubble;
     }
     case "generic": {
       // A record of a kind this host does not know: its words as plain text, the rest behind a fold; one whose words

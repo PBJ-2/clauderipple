@@ -12,12 +12,13 @@ import { creationDateToFileTime, parseFileTime, processCommands, processSnapshot
 import { fileImages, messageContent, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
 import { narrationBody } from "./narration.ts";
 import { artifactOf } from "./artifact.ts";
-import { PERMISSION_MODES, type BackgroundTask, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
+import { PERMISSION_MODES, type BackgroundTask, type Delivery, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
 import { genericBlocks, genericDiagnostic, genericRecord } from "./generic-items.ts";
+import { deliveryRelationship, peerMessage, type SenderRecord } from "./delivery-origin.ts";
 export { nextPlan } from "./task-plan.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -194,7 +195,20 @@ export interface DesktopOptions {
   /** What the person sent when a user line is a message the mod ran with its photos as files named in the text:
    * the text without those lines, and the photos. The phone shows the photos, not the path lines. */
   userPhotos?: (id: string, text: string) => { text: string; photos: { data: string; mediaType: ImageMediaType }[] } | undefined;
+  /** The app's session records, for a message another session delivered (delivery-origin.ts): the receiving session's
+   * app id by its CLI id, a sender's record by its app id, and the sender's session id as the host lists it. Without
+   * them a named sender stays `peer`. */
+  appRecords?: { appIdFor: (cliId: string) => string | undefined; senderFor: (appId: string) => SenderRecord | undefined; publicIdFor: (appId: string) => string | undefined };
 }
+
+/** How long a delivered message whose sender's records were not readable yet is looked at again, and how many per log. */
+const DELIVERY_RECHECK_MS = 10 * 60 * 1000;
+const DELIVERY_PENDING_MAX = 32;
+type UserBody = Extract<EventBody, { kind: "user" }>;
+/** Delivered messages of one log whose relationship may still change, by clientMsgId: the body as appended, and since when. */
+type PendingDeliveries = Map<string, { body: UserBody; since: number }>;
+const sameDelivery = (a: Delivery | undefined, b: Delivery | undefined): boolean =>
+  a?.relationship === b?.relationship && a?.senderPublicId === b?.senderPublicId;
 
 /** The ids a process listing names through session flags, tokenized once per listing: the host asks
  * about every session against the same snapshot, and a listing is hundreds of KB. */
@@ -432,7 +446,8 @@ type Converted = { at: number | null; bodies: EventBody[]; src?: string; srcHash
  * `generic_item` (generic-items.ts), and a known one whose shape breaks the conversion becomes a diagnostic item
  * rather than an exception that stops the rest of the transcript. `seen` asks the log whether a transcript line was
  * emitted already: such a copy is skipped before anything is converted, so it changes no state, emits no events and
- * writes no blobs. */
+ * writes no blobs. A user line another session delivered carries `delivery` with a provisional relationship
+ * (DesktopSessions settles it against the app's records). */
 export function transcriptEvents(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): Converted {
   try { return convertLine(line, cwd, summarize, sink, subs, seen); }
   catch (error) {
@@ -472,7 +487,15 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   const message = object(r.message);
   // A notification that arrives mid-turn is queued, not written as a user line (BackgroundTasks.accept).
   const queued = r.type === "attachment" && object(r.attachment)?.type === "queued_command" ? str(object(r.attachment)?.prompt) : "";
-  if (r.type === "user" || queued) {
+  // A message another Claude app session sent (the engine's structured origin, never the words): the sender's words,
+  // not the engine's wrapper around them with its instructions to the model. The line is meta, so it was dropped before.
+  const peer = r.type === "user" ? peerMessage(r.origin, text(message?.content)) : queued ? peerMessage(object(r.attachment)?.origin, queued) : null;
+  if (peer) {
+    if (peer.body) {
+      const delivery: Delivery = { kind: "peer", ...(peer.senderAppId ? { senderAppId: peer.senderAppId } : {}), ...(peer.title ? { title: peer.title } : {}), relationship: peer.senderAppId ? "peer" : "unknown" };
+      bodies.push({ kind: "user", ...messageContent(peer.body, sink, scope), clientMsgId: src, delivery });
+    }
+  } else if (r.type === "user" || queued) {
     const content = text(message?.content).trim();
     // A worker's own compaction writes its summary as a user line the app hides, as at the top level
     // (isCompactSummary, isVisibleInTranscriptOnly; 15 in 536 worker transcripts, 2026-12-01).
@@ -804,6 +827,9 @@ export class DesktopSessions {
   private tailCopies = new Map<string, LineCopies>();
   /** Per-session text-line keys (MessageKeys), shared by the tail and the stream that names them. */
   private tailKeys = new Map<string, MessageKeys>();
+  /** Delivered messages whose sender's relationship may still settle: per tailed session, and per snapshot log. */
+  private tailDeliveries = new Map<string, PendingDeliveries>();
+  private logDeliveries = new WeakMap<EventLog, PendingDeliveries>();
   /** session → toolUseId → agentId, rebuilt when the subagents directory changes. */
   private agentMaps = new Map<string, { at: number; map: Map<string, string> }>();
   /** Per worker transcript: how far it was read and what that read found, so a pass resumes (see readSubTranscript). */
@@ -989,7 +1015,7 @@ export class DesktopSessions {
       const next = scanLines(fd, size, line => {
         if (copies?.recorded(line)) return;
         const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve, keys }, seen);
-        for (const body of parsed.bodies) visit(body);
+        for (const body of parsed.bodies) visit(this.delivered(id, this.tailPendingOf(id), body));
         // Every line read is reported, with or without events (a blank text block makes none).
         if (parsed.src) read?.(parsed.src);
       }, offset);
@@ -1005,6 +1031,7 @@ export class DesktopSessions {
         visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
         if (terminal) retireWorker(state, toolUseId);
       }
+      this.recheckDeliveries(id, this.tailDeliveries.get(id), visit);
       return next;
     } finally { fs.closeSync(fd); }
   }
@@ -1454,7 +1481,62 @@ export class DesktopSessions {
     const phoneId = body.clientMsgId ? this.opts.userId?.(id, body.clientMsgId, body.text) : undefined;
     const sent = body.images?.length || body.files?.length ? undefined : this.opts.userPhotos?.(id, body.text);
     const shown = sent ? { text: sent.text, images: sent.photos.map(photo => ({ type: "image" as const, blob: log.image(photo.data), mediaType: photo.mediaType })) } : {};
-    log.append({ ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) });
+    log.append(this.delivered(id, this.pendingOf(log), { ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) }));
+  }
+
+  private pendingOf(log: EventLog): PendingDeliveries {
+    let pending = this.logDeliveries.get(log);
+    if (!pending) { pending = new Map(); this.logDeliveries.set(log, pending); }
+    return pending;
+  }
+  private tailPendingOf(id: string): PendingDeliveries {
+    let pending = this.tailDeliveries.get(id);
+    if (!pending) { pending = new Map(); this.tailDeliveries.set(id, pending); }
+    return pending;
+  }
+
+  /** A delivered message's relationship as session `id`'s app records say now (delivery-origin.ts). */
+  private settleDelivery(id: string, body: UserBody): { body: UserBody; settled: boolean } {
+    const delivery = body.delivery;
+    const records = this.opts.appRecords;
+    if (!delivery) return { body, settled: true };
+    const sender = delivery.senderAppId;
+    const { relationship, settled } = deliveryRelationship(sender, records?.appIdFor(id), sender ? records?.senderFor(sender) : undefined);
+    const publicId = sender ? records?.publicIdFor(sender) : undefined;
+    const { senderPublicId: _old, ...rest } = delivery;
+    // Without the app's records nothing can change later; a sender not listed yet may still be.
+    return { body: { ...body, delivery: { ...rest, ...(publicId ? { senderPublicId: publicId } : {}), relationship } }, settled: !records || settled && (!sender || !!publicId) };
+  }
+
+  /** The body to emit for a converted event: a delivered message settled as far as the records allow now, and kept
+   * to be looked at again when they did not say yet (bounded in count and time). */
+  private delivered(id: string, pending: PendingDeliveries, body: EventBody): EventBody {
+    if (body.kind !== "user" || !body.delivery) return body;
+    const settled = this.settleDelivery(id, body);
+    if (!settled.settled) {
+      pending.set(body.clientMsgId, { body: settled.body, since: (this.opts.now ?? Date.now)() });
+      if (pending.size > DELIVERY_PENDING_MAX) pending.delete(pending.keys().next().value!);
+    }
+    return settled.body;
+  }
+
+  /**
+   * A delivered message whose relationship the app's records now tell differently (the sender's record was written
+   * after the message, as a child started a moment ago is): the same user event again, same clientMsgId and words, with
+   * the new `delivery`, so the row is updated in place. It carries no transcript line (`src`): the line was emitted.
+   */
+  private recheckDeliveries(id: string, pending: PendingDeliveries | undefined, emit: (body: EventBody) => void): void {
+    if (!pending?.size) return;
+    const now = (this.opts.now ?? Date.now)();
+    for (const [key, entry] of pending) {
+      if (now - entry.since > DELIVERY_RECHECK_MS) { pending.delete(key); continue; }
+      const next = this.settleDelivery(id, entry.body);
+      if (next.settled) pending.delete(key);
+      if (sameDelivery(next.body.delivery, entry.body.delivery)) continue;
+      entry.body = next.body;
+      const { src: _src, srcHash: _hash, ...update } = next.body;
+      emit(update);
+    }
   }
 
   /** What an import needs to go on from where it stopped: the end of the last complete line it read, and
@@ -1535,6 +1617,7 @@ export class DesktopSessions {
         log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
         if (terminal) retireWorker(state, toolUseId);
       }
+      this.recheckDeliveries(id, this.logDeliveries.get(log), body => log.append(body));
       cursor.edge = edgeBytes(fd, cursor.offset);
       cached.size = stat.size;
       cached.mtime = stat.mtimeMs;
@@ -1654,6 +1737,7 @@ export class DesktopSessions {
     for (const id of this.tailSubs.keys()) if (!next.has(id)) this.tailSubs.delete(id);
     for (const id of this.tailCopies.keys()) if (!next.has(id)) this.tailCopies.delete(id);
     for (const id of this.tailKeys.keys()) if (!next.has(id)) this.tailKeys.delete(id);
+    for (const id of this.tailDeliveries.keys()) if (!next.has(id)) this.tailDeliveries.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
     for (const [id, cached] of this.imported) if (!next.has(id)) { this.dispose(cached); this.imported.delete(id); }
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
@@ -1717,7 +1801,11 @@ export class DesktopSessions {
     try {
       const stat = fs.fstatSync(fd);
       const cached = this.imported.get(id);
-      if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) return cached.log;
+      if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) {
+        // A delivered message's sender record may have been written since: its row is updated in the same log.
+        this.recheckDeliveries(id, this.logDeliveries.get(cached.log), body => cached.log.append(body));
+        return cached.log;
+      }
       // A transcript that only grew is read from where the last pass stopped (same log, same epoch);
       // one that was replaced, shortened or rewritten is rebuilt, with a new epoch.
       if (cached && this.extendSnapshot(id, cached, fd, stat)) return cached.log;
