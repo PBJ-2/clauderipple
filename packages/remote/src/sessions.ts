@@ -302,7 +302,7 @@ const ENVIRONMENT_STARTING = "Claude 앱에서 세션을 시작하고 있습니�
 const ENVIRONMENT_UNKNOWN = "Claude 앱에서 세션 생성이나 첫 메시지 전송 결과를 확인할 수 없습니다. Claude 앱에서 확인한 뒤 대기 중인 메시지를 다시 보내거나 삭제해 주세요.";
 const MOD_UNKNOWN = "Claude 앱에 메시지가 전송되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 다시 보내 주세요.";
 /** Send Now of a message the engine refused because a Stop stands in the session: nothing was sent, and it stays queued. */
-const MOD_STOPPED = "Claude 앱에서 작업이 중지된 상태여서 메시지를 전송하지 못했습니다. Claude 앱에서 메시지를 입력하면 대기 중인 메시지가 이어서 전송됩니다.";
+const MOD_STOPPED = "Claude 앱에서 이 세션의 작업이 중지된 상태여서 메시지를 전송하지 못했습니다. Claude 앱에 메시지를 직접 입력하면 대기 중인 휴대폰 메시지가 자동으로 전송됩니다.";
 /** After a Stop's refusal, the first retry (a definite non-delivery, so safe) waits this long; each later one twice as long, up to STOPPED_PROBE_MAX_MS. */
 const STOPPED_PROBE_MS = 30_000;
 const STOPPED_PROBE_MAX_MS = 5 * 60_000;
