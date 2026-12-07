@@ -759,7 +759,7 @@ export class Sessions {
         this.opts.onSessions();
       }
       return claimed;
-    }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line));
+    }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line), () => this.now());
     this.approvals = new Approvals(() => this.now());
     this.sendQueue.retryFailures("Claude 앱에서 열려 있는 세션에 지금은 보낼 수 없습니다.", "desktop_waiting");
     this.sendQueue.retryFailures(DESKTOP_BLOCKED, "desktop_waiting");

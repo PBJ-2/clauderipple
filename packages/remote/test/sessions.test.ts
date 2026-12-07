@@ -4378,6 +4378,41 @@ test("a Stop's refusal does not count against the mod, and a mod back after a ga
   assert.equal(inbox.unhealthy("s1"), false, "a poll after a gap longer than MOD_CONNECTED_MS is a mod that came back");
   inbox.close();
 });
+test("a mod whose slow submits fail, each followed at once by a poll, is the same mod still failing: it turns unhealthy", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  for (let n = 0; n < 3; n++) {
+    void inbox.offer({ sessionId: "s1", itemId: `slow${n}`, text: "", offeredAt: now }, 1000);
+    assert.equal(inbox.claim(`slow${n}`), true);
+    // The submit runs longer than MOD_CONNECTED_MS with no poll meanwhile, then fails; the mod polls right after.
+    now += 8_000;
+    assert.equal(inbox.result(`slow${n}`, "failed", "threw"), true);
+    now += 100;
+    inbox.listen("s1", now);
+  }
+  assert.equal(inbox.unhealthy("s1"), true, "a poll right after the mod's own result is no reconnect");
+  // A gap in everything the mod does is a reconnect.
+  now += 7_000;
+  inbox.listen("s1", now);
+  assert.equal(inbox.unhealthy("s1"), false);
+  inbox.close();
+});
+
+test("the host's own timeout is no sign of the mod: a poll after the gap it ends is a reconnect", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  for (let n = 0; n < 3; n++) t_fail(inbox, "s1", 100 + n, "threw");
+  assert.equal(inbox.unhealthy("s1"), true);
+  void inbox.offer({ sessionId: "s1", itemId: "gone", text: "", offeredAt: now }, 1000);
+  inbox.claim("gone");
+  now += 10_000;
+  inbox.result("gone", "failed", "timeout");
+  inbox.listen("s1", now + 1);
+  assert.equal(inbox.unhealthy("s1"), false);
+  inbox.close();
+});
 function t_fail(inbox: ModInbox, session: string, n: number, reason: "threw" | "drop:stopped" | "drop:other"): void {
   void inbox.offer({ sessionId: session, itemId: `i${n}`, text: "", offeredAt: 0 }, 1000);
   inbox.claim(`i${n}`);

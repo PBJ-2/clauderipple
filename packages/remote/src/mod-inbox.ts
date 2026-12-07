@@ -54,6 +54,12 @@ export class ModInbox {
    * (which says nothing about the mod). A delivery clears it, and so does the mod coming back after a gap.
    */
   private failures = new Map<string, number>();
+  /**
+   * Session → when its mod last did anything here: read the inbox, claimed an offer or reported a result.
+   * A mod is back after a gap only when all of that stopped: a submit that took longer than MOD_CONNECTED_MS
+   * and then failed, with a poll right after, is the same mod still failing (red team 2026-12-08).
+   */
+  private active = new Map<string, number>();
   private persist: (offer: ModOffer) => boolean;
   private finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void;
   private resultMs: number;
@@ -63,8 +69,10 @@ export class ModInbox {
   /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
   private quiet = new Set<string>();
   /** Two minutes: a slow submit hook reported failed while it still runs would invite a resend (2026-10-27). */
-  constructor(persist: (offer: ModOffer) => boolean, finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void, resultMs = 120_000, onError: (error: unknown) => void = console.error, commandResultMs = COMMAND_RESULT_MS, log: (line: string) => void = () => {}) {
-    this.persist = persist; this.finish = finish; this.resultMs = resultMs; this.onError = onError; this.commandResultMs = commandResultMs; this.log = log;
+  /** The clock `listen`'s `now` comes from: a claim or a result is dated by it. */
+  private clock: () => number;
+  constructor(persist: (offer: ModOffer) => boolean, finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void, resultMs = 120_000, onError: (error: unknown) => void = console.error, commandResultMs = COMMAND_RESULT_MS, log: (line: string) => void = () => {}, clock: () => number = Date.now) {
+    this.persist = persist; this.finish = finish; this.resultMs = resultMs; this.onError = onError; this.commandResultMs = commandResultMs; this.log = log; this.clock = clock;
   }
 
   /**
@@ -114,12 +122,18 @@ export class ModInbox {
 
   /** The mod read this session's inbox: it is connected to the Claude app session for now. */
   listen(sessionId: string, now: number, caps: readonly string[] = []): void {
-    const before = this.heard.get(sessionId);
-    // A mod back after a gap (its CLI or the mod restarted) starts with a clean record.
+    const before = this.active.get(sessionId);
+    // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.heard.set(sessionId, now);
+    this.active.set(sessionId, Math.max(before ?? now, now));
     this.caps.set(sessionId, new Set(caps.filter(cap => MOD_CAPS.includes(cap))));
-    while (this.heard.size > 200) { const oldest = this.heard.keys().next().value!; this.heard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); }
+    while (this.heard.size > 200) { const oldest = this.heard.keys().next().value!; this.heard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.active.delete(oldest); }
+  }
+
+  /** The mod claimed or reported on one of this session's offers: it is still there, whether or not it polled meanwhile. */
+  private touch(sessionId: string): void {
+    if (this.heard.has(sessionId)) this.active.set(sessionId, Math.max(this.active.get(sessionId) ?? 0, this.clock()));
   }
 
   /** Whether the session's mod has read its inbox within MOD_CONNECTED_MS, healthy or not: it can take a stop. */
@@ -158,6 +172,7 @@ export class ModInbox {
     state.claimed = true;
     clearTimeout(state.timer);
     this.quiet.delete(itemId);
+    this.touch(state.offer.sessionId);
     try {
       if (!this.persist(state.offer)) {
         state.claimed = false;
@@ -193,6 +208,8 @@ export class ModInbox {
   result(itemId: string, outcome: ModOutcome, reason?: ModReason): boolean {
     const state = this.offers.get(itemId);
     if (!state?.claimed) return false;
+    // `timeout` is the host's own (giveUp): no word from the mod.
+    if (reason !== "timeout") this.touch(state.offer.sessionId);
     this.note(state.offer, `result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
     this.count(state.offer, outcome, reason);
     this.finish(state.offer, outcome, reason);
