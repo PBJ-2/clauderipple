@@ -4999,3 +4999,22 @@ test("a mode the mod reads back other than the one asked for is the one the sess
   assert.deepEqual(await stale, { status: "unknown", permissionMode: "plan" });
   assert.equal(f.sessions.summaryOf(APP_ID)?.permissionMode, "plan");
 });
+
+// ---- Red team round 2 (2026-12-08) -------------------------------------------------------------
+
+test("a prompt whose window ran out counts once toward the mod's health, its late failure included", async () => {
+  const now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 20, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  t_fail(inbox, "s1", 200, "threw");
+  void inbox.offer({ sessionId: "s1", itemId: "lapse", text: "", offeredAt: now }, 1000);
+  assert.equal(inbox.claim("lapse"), true);
+  await delay(60);
+  assert.equal(inbox.claimed("lapse"), false, "its window ran out");
+  // Its late result says it failed: the same delivery the timeout already counted, not a third failure.
+  assert.equal(inbox.result("lapse", "failed", "drop:other"), true);
+  assert.equal(inbox.unhealthy("s1"), false);
+  t_fail(inbox, "s1", 201, "threw");
+  assert.equal(inbox.unhealthy("s1"), true, "a third message that failed does count");
+  inbox.close();
+});

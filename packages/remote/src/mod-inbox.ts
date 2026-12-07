@@ -350,7 +350,9 @@ export class ModInbox {
     this.lapsed.delete(itemId);
     this.touch(lapsed.offer.sessionId);
     this.note(lapsed.offer, `late result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
-    this.count(lapsed.offer, outcome, reason);
+    // Its timeout already counted it as a failure: a late failure is the same delivery, never a second one (a false
+    // mod_unhealthy). A late delivery still clears the record, as any delivery does.
+    if (outcome === "submitted") this.count(lapsed.offer, outcome, reason);
     this.late(lapsed.offer, outcome, reason);
     return true;
   }
