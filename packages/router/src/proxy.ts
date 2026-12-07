@@ -43,7 +43,7 @@ import { PRESETS, presetUserAgent, withDefaultUserAgent } from "./presets.ts";
 import { ChatGptAdapter, type ChatGptAccountStatus, type ImageRequest, type ImageResult } from "./providers/chatgpt/index.ts";
 import { OpenAiCompatibleAdapter } from "./providers/openai/index.ts";
 import { GoogleAdapter, googleKeyRejected, type GoogleAccountStatus } from "./providers/google/index.ts";
-import { pruneAcpSessions, removeAcpSessions } from "./providers/google/acp-conversations.ts";
+import { expireAcpSessions, pruneAcpSessions, removeAcpSessions } from "./providers/google/acp-conversations.ts";
 import type { QuotaGroup } from "./providers/google/usage.ts";
 import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts";
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
@@ -373,6 +373,8 @@ export class Proxy {
   private readonly reconciledProviders = new Map<string, string>();
   /** The ACP providers as last reconciled (see reconcileAcp); unset before the first. */
   private acpProviders: { key: string; names: string[] } | undefined;
+  /** Expires configured ACP providers' checkpoints while the router runs (see reconcileAcp). */
+  private acpExpiry: NodeJS.Timeout | undefined;
   private readonly healthConfig = new Map<string, { config: string; credentials: string; keys: Record<string, string> }>();
   /** Agent/session-scoped spawn snapshots survive compaction, never shared by model id. */
   private readonly workerLadders = new Map<string, WorkerLadderRoute>();
@@ -677,8 +679,14 @@ export class Proxy {
     const key = names.join("\0");
     if (this.acpProviders?.key === key) return;
     const warn = (e: unknown) => this.deps.log.warn(`ACP session cleanup failed: ${(e as Error)?.message ?? e}`);
-    if (!this.acpProviders) void pruneAcpSessions(this.deps.home, names).catch(warn);
-    else for (const name of this.acpProviders.names) {
+    if (!this.acpProviders) {
+      void pruneAcpSessions(this.deps.home, names).catch(warn);
+      // A configured provider nobody uses never reads its store, so its expiry runs here too:
+      // now and every hour, never opening a session.
+      const expire = () => void expireAcpSessions(this.deps.home, this.acpProviders?.names ?? []).catch(warn);
+      void expireAcpSessions(this.deps.home, names).catch(warn);
+      this.acpExpiry = setInterval(expire, 60 * 60_000).unref();
+    } else for (const name of this.acpProviders.names) {
       if (names.includes(name)) continue;
       const cur = this.googleAdapters.get(name);
       if (cur) {
@@ -785,6 +793,7 @@ export class Proxy {
   }
 
   async close(): Promise<void> {
+    clearInterval(this.acpExpiry);
     this.server.close();
     this.httpServer.close();
     for (const s of this.inFlightSockets) s.destroy();

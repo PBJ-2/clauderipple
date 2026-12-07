@@ -935,6 +935,30 @@ test("removing an ACP provider deletes its workspaces and checkpoints", { timeou
   assert.deepEqual(left(), []);
 });
 
+test("a start expires the checkpoints of a configured ACP provider nobody uses", { timeout: 20_000 }, async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const { acpSessionsDirectory } = await import("../src/providers/google/acp-conversations.ts");
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const root = acpSessionsDirectory(r.home, "google");
+  fs.mkdirSync(root, { recursive: true });
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at?: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    if (at !== undefined) store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const old = save("a", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  const fresh = save("b", Date.now());
+  const active = save("c"); // no checkpoint: a worker may be using it
+  await r.restart();
+  for (let i = 0; i < 40 && fs.existsSync(old); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fs.existsSync(old), false, "the expired checkpoint and its agent file are gone");
+  assert.equal(fs.existsSync(fresh), true);
+  assert.equal(fs.existsSync(active), true);
+});
+
 test("switching ACP off and back on while a reply streams keeps the new adapter's sessions", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

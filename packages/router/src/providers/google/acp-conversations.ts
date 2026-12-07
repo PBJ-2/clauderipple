@@ -2,7 +2,7 @@
 // assistant's generated tool_use id is part of it: sibling calls cannot claim it.
 import fs from "node:fs";
 import path from "node:path";
-import { AcpCheckpoints, checkpointExpired, type SavedSession } from "./acp-checkpoints.ts";
+import { AcpCheckpoints, checkpointExpired, expireCheckpoints, type SavedSession } from "./acp-checkpoints.ts";
 import { createHash } from "node:crypto";
 import type { ContentBlock, PromptResponse } from "@agentclientprotocol/sdk";
 import type { AnthropicMessage } from "../chatgpt/translate.ts";
@@ -181,6 +181,10 @@ export async function pruneAcpSessions(home: string, providers: string[]) {
   const entries = await fs.promises.readdir(acpRoot(home)).catch(() => [] as string[]);
   await Promise.all(entries.filter(entry => /^[0-9a-f]{64}$/.test(entry) && !keep.has(entry))
     .map(entry => fs.promises.rm(path.join(acpRoot(home), entry), { recursive: true, force: true })));
+}
+/** At start and periodically: delete the expired checkpoints of configured providers, used or not. */
+export async function expireAcpSessions(home: string, providers: string[]) {
+  await Promise.all(providers.map(provider => expireCheckpoints(acpSessionsDirectory(home, provider))));
 }
 export class AcpConversations {
   private readonly all = new Set<AcpConversation>();

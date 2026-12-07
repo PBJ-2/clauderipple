@@ -12,6 +12,25 @@ const DAY = 24 * 60 * 60_000;
 export const CHECKPOINT_MAX_AGE_MS = 7 * DAY;
 export const checkpointExpired = (saved: SavedSession, now = Date.now()) => saved.at < now - CHECKPOINT_MAX_AGE_MS;
 
+/**
+ * Delete the workspaces under `root` whose checkpoint has expired, opening no session: a provider
+ * that stays configured but unused never reads its store. A workspace without a checkpoint is in
+ * use, or is left to the next start's read().
+ */
+export async function expireCheckpoints(root: string, now = Date.now()) {
+  const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+  await Promise.all(entries.filter(entry => entry.isDirectory() && /^workspace-[\w-]+$/.test(entry.name)).map(async entry => {
+    const cwd = path.join(root, entry.name);
+    const file = (await fs.promises.readdir(cwd).catch(() => [] as string[])).find(name => /^\.ripple-[0-9a-f]{64}\.json$/.test(name));
+    if (!file) return;
+    try {
+      const data = JSON.parse(await fs.promises.readFile(path.join(cwd, file), "utf8")) as SavedSession;
+      if (typeof data.at !== "number") data.at = (await fs.promises.stat(path.join(cwd, file))).mtimeMs;
+      if (checkpointExpired(data, now)) await fs.promises.rm(cwd, { recursive: true, force: true });
+    } catch { /* claimed meanwhile, or unreadable: the next start's read() decides */ }
+  }));
+}
+
 export class AcpCheckpoints {
   readonly root: string;
   constructor(root: string) { this.root = root; }
