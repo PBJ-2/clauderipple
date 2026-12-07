@@ -364,6 +364,46 @@ setInterval(() => {}, 1000);
   assert.equal(killed[0], "SIGTERM");
 });
 
+test("Command Code CLI turn aborted while it is set up starts no CLI and still settles", { skip: process.platform === "win32", timeout: 20_000 }, async (t) => {
+  // The abort fires before the spawn (here the deadline, during the work-directory and executable
+  // lookups; on Windows also a client leaving while the bridge input file is written). Spawning then
+  // closed the reader before the loop began, and the turn stayed pending with its work directory kept.
+  const dir = await mkdtemp(join(tmpdir(), "clauderipple-command-code-early-abort-"));
+  const cli = join(dir, "commandcode");
+  const marker = join(dir, "started");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(cli, `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+  const runtime = { ...commandCodeCliRuntime };
+  t.after(() => { Object.assign(commandCodeCliRuntime, runtime); });
+  commandCodeCliRuntime.timeoutMs = 0;
+
+  const cfg = { type: "command-code" as const, transport: "cli" as const, cli };
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c: string) => { body += c; });
+    req.on("end", () => {
+      void handleCommandCode(req, res, req.url!, JSON.parse(body) as AnthropicRequest, model, "command-code", cfg, new Logger(null, 1e6, 1, false), "turn");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const response = await fetch(`http://127.0.0.1:${addr.port}/v1/messages`, {
+    method: "POST",
+    body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(response.status, 529);
+  assert.match(await response.text(), /timed out/);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fsSync.existsSync(marker), false);
+});
+
 test("Command Code kills the whole Windows process tree with taskkill and falls back to the shell", () => {
   const calls: { file: string; args: readonly string[] }[] = [];
   const kills: (NodeJS.Signals | number | undefined)[] = [];

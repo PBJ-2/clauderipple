@@ -367,7 +367,6 @@ async function handleCommandCodeCli(
     ];
     const executable = await commandCodeExecutable(cfg.cli);
     if (!executable) throw new Error("Command Code CLI was not found. Set the provider's cli path.");
-    if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
 
     const viaBatch = isWindowsBatch(executable);
     let childEnv: NodeJS.ProcessEnv = { ...CLI_ENV, COMMANDCODE_MODS_HOT_RELOAD: "0" };
@@ -375,6 +374,12 @@ async function handleCommandCodeCli(
       const inputFile = join(workDir, "bridge-input.json");
       await writeFile(inputFile, JSON.stringify(input), { mode: 0o600 });
       childEnv = { ...childEnv, CLAUDERIPPLE_COMMAND_CODE_INPUT: inputFile };
+    }
+    // A client that left, or a deadline that passed, while the turn was being set up starts no CLI:
+    // its abort has already fired, so nothing would end the process or the read below.
+    if (clientClosed || res.destroyed) return { status: 0, bytes: 0, note: "client closed", upstreamCalled: false };
+    if (controller.signal.aborted) throw new Error("Command Code request timed out.");
+    if (viaBatch) {
       child = spawn(windowsBatchCommand(executable, args), [], {
         cwd: workDir,
         env: childEnv,
@@ -392,6 +397,9 @@ async function handleCommandCodeCli(
     }
     const command = child;
     lines = createInterface({ input: command.stdout!, crlfDelay: Infinity });
+    // Taken before anything can close the reader: an iterator made after `close` never ends, and the
+    // turn's cleanup would never run.
+    const lineIterator = lines[Symbol.asyncIterator]();
     controller.signal.addEventListener("abort", () => stopChild("SIGKILL"), { once: true });
     if (controller.signal.aborted) stopChild("SIGKILL");
     let launchError: NodeJS.ErrnoException | undefined;
@@ -410,7 +418,7 @@ async function handleCommandCodeCli(
     let content: AnthropicBlock[] = [];
     let hasText = false;
     const blocked = new Map<string, string>();
-    for await (const line of lines) {
+    for await (const line of { [Symbol.asyncIterator]: () => lineIterator }) {
       // Command Code may print startup notices before its NDJSON.
       if (!line.startsWith("{")) continue;
       const frame = JSON.parse(line) as Frame;
