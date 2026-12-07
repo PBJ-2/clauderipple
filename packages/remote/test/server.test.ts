@@ -2189,6 +2189,23 @@ test("a desktop login problem cleared while the router check waits stays cleared
   assert.equal(server.hostInfo.desktopProblem, undefined, "and did not bring the cleared problem back");
 });
 
+test("the engine contract check reaches ready and connected phones, and a re-check that finds the same thing sends nothing", { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  const early = await f.auth();
+  const bare = early.received.find(frame => frame.msg.t === "ready")!.msg as Extract<HostMsg, { t: "ready" }>;
+  assert.equal("engineCompatibility" in bare.host, false, "no check yet, so nothing is claimed (an old host looks the same)");
+  const info = { status: "changed" as const, severity: "additive" as const, checkedAt: 1, oldHash: "aaaaaaaaaaaa", newHash: "bbbbbbbbbbbb", symbols: ["TurnStepChunk"], action: "review-soon" };
+  f.server.setEngineCompatibility(info);
+  const pushed = (await early.take("host")).msg;
+  assert.deepEqual(pushed.host.engineCompatibility, info);
+  f.server.setEngineCompatibility({ ...info, checkedAt: 2 });
+  await early.barrier();
+  assert.equal(early.frames.filter(frame => frame.msg.t === "host").length, 0, "only `checkedAt` moved");
+  const late = await f.auth();
+  const ready = late.received.find(frame => frame.msg.t === "ready")!.msg as Extract<HostMsg, { t: "ready" }>;
+  assert.equal(ready.host.engineCompatibility?.severity, "additive", "a phone that connects later gets it in ready");
+});
+
 test("the context window the SDK reports for a model is kept for Mac sessions on that model", { timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   await f.create();
