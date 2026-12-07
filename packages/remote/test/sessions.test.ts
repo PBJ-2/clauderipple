@@ -4818,3 +4818,33 @@ test("Send Now while the app runs a turn still answers desktop_busy when the mod
   assert.equal(row?.error, undefined);
   assert.deepEqual(f.posts, []);
 });
+
+test("a steer the engine holds until the turn ends is listed as waiting for it, cannot be taken back, and leaves the list with its result", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "held-b", "2라고만 답하세요", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "held-b"));
+  assert.equal(f.sessions.modInbox.claim("held-b"), true);
+  // At first it is on its way (a turn with tool calls takes it within a second): not drawn as waiting.
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  // Still held as the turn runs on (a text-only turn has no step to take it at): the phone is told it waits for the turn.
+  now += 2_500;
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.id, "held-b");
+  assert.equal(row?.wait, "desktop_busy");
+  assert.equal(row?.sending, undefined);
+  assert.equal(row?.error, undefined);
+  // The engine already has it: Remove, Edit and Send Now say so rather than pretending to cancel or resend it.
+  assert.throws(() => f.sessions.removeQueued(APP_ID, "held-b"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "held-b"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "never offered a second time");
+  // The turn ended and the engine took it: its result takes it off the list.
+  f.registry.get(APP_ID)!.status = "idle";
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true, "with no turn running it is not waiting for one");
+  assert.equal(f.sessions.modInbox.result("held-b", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});

@@ -308,6 +308,13 @@ const STOPPED_PROBE_MS = 30_000;
 const STOPPED_PROBE_MAX_MS = 5 * 60_000;
 /** Send Now waits this long for the mod's result: under the 15 s the phone waits for any answer (client.ts). */
 const SEND_NOW_RESULT_MS = 12_000;
+/**
+ * A steer the mod claimed and has not reported on after this long is listed as waiting for the turn: the engine
+ * holds it until the turn's next step, and a turn with no tool call to come has none, so it goes only once the
+ * turn ends (experiment 1b, s2a: 8 s with `queue=[]`). Shorter waits stay unlisted: one the turn takes between
+ * two tool calls is in within about a second (s2b), and listing it drew a row that vanished a beat later.
+ */
+const STEER_LISTED_MS = 2_000;
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -552,6 +559,8 @@ export class Sessions {
    * restart the next offer finds out again, at the cost of one more refusal.
    */
   private stoppedApps = new Map<string, { at: number; probeAt: number; probes: number }>();
+  /** Steers the mod claimed and has not reported on: the Claude app session (CLI id) and when it was claimed, by item id (STEER_LISTED_MS). */
+  private heldSteers = new Map<string, { session: string; at: number }>();
   /** Send Now's queued items the mod was offered, awaiting its result (`awaitModResult`), by item id. */
   private modWaiters = new Map<string, (settled: ModSettled) => void>();
   /** Mod-run abort offers still awaiting the mod's result, by offer id. */
@@ -760,6 +769,7 @@ export class Sessions {
       if (claimed) {
         // A /clear and a slash command leave no user line to match (the transcript's command line is not a message).
         if (offer.kind !== "clear" && offer.kind !== "command") this.rememberModEcho(id, offer);
+        if (offer.steer) this.holdSteer(offer);
         this.opts.onSessions();
       }
       return claimed;
@@ -2278,7 +2288,13 @@ export class Sessions {
     const ran = (this.ranCommands.get(id) ?? []).filter(entry => now - entry.at < WITHDRAWN_KEEP_MS).map(entry => entry.id);
     const withdrawn = { ...(kept.length ? { withdrawn: kept } : {}), ...(ran.length ? { ran } : {}) };
     if (!summary.queue) return { ...summary, ...withdrawn };
-    const queue = summary.queue.map(item => item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const });
+    const queue = summary.queue.map(item => {
+      // A steer the engine holds until the turn ends is listed as waiting for it, not as on its way: the phone draws
+      // a `sending` item as delivered and leaves it off its queue, so nothing showed for the whole turn. It stays the
+      // mod's: Edit, Remove and Send Now on it are refused (MOD_CLAIMED), and the drain never offers it again.
+      if (item.sending && this.steerWaits(item.id)) { const { sending: _sending, ...waiting } = item; return { ...waiting, wait: "desktop_busy" as const }; }
+      return item.error || item.sending || !this.modOwners.has(item.id) && !this.dispatching.has(item.id) ? item : { ...item, sending: true as const };
+    });
     return { ...summary, queue, ...withdrawn };
   }
 
@@ -2956,8 +2972,26 @@ export class Sessions {
     return this.now() < stopped.probeAt;
   }
 
+  /**
+   * The mod claimed a steer: the engine may hold it until the running turn ends. Once that has lasted
+   * STEER_LISTED_MS the list says so (queueSummary), so the phone draws it as waiting for the turn.
+   */
+  private holdSteer(offer: ModOffer): void {
+    this.heldSteers.set(offer.itemId, { session: offer.sessionId, at: this.now() });
+    while (this.heldSteers.size > 200) this.heldSteers.delete(this.heldSteers.keys().next().value!);
+    const timer = setTimeout(() => { if (this.heldSteers.has(offer.itemId) && !this.shuttingDown) this.opts.onSessions(); }, STEER_LISTED_MS);
+    timer.unref?.();
+  }
+
+  /** Whether this claimed item is a steer the engine still holds behind the running turn, past STEER_LISTED_MS. */
+  private steerWaits(itemId: string): boolean {
+    const held = this.heldSteers.get(itemId);
+    return !!held && this.now() - held.at >= STEER_LISTED_MS && this.appBusy(held.session);
+  }
+
   /** The mod's result for a queued item; a Send Now waiting on it hears it once the queue says what happened. */
   private finishMod(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
+    this.heldSteers.delete(offer.itemId);
     const waiter = this.modWaiters.get(offer.itemId);
     this.modWaiters.delete(offer.itemId);
     try { this.finishModItem(offer, outcome, reason); }
