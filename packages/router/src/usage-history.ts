@@ -4,6 +4,7 @@ import type { RequestRecord } from "./requestlog.ts";
 import { chargeOf, priceOf } from "./prices.ts";
 
 const HOUR_MS = 3_600_000;
+const RECENT_SLACK_MS = 60_000;
 
 export type SummaryBucket = {
   count: number;
@@ -206,10 +207,18 @@ function legacyCost(bucket: HourBucket): Priced {
  * requests of one model, which happens when the price arrives mid-hour. Its tokens are summed across
  * both, so they cannot be split, and it stays as stored. Pricing it again would count its priced cost twice.
  */
+function whollyUnpriced(bucket: HourBucket): boolean {
+  return bucket.unpriced > 0 && bucket.cost === 0 && bucket.estimated === 0 && bucket.m !== "image" && accounted(bucket);
+}
+
+/** Whether a summary prices this bucket at read time, so its figures can change without the bucket changing. */
+function priceDependent(bucket: HourBucket): boolean {
+  return bucket.legacy === true || whollyUnpriced(bucket);
+}
+
 function totalsOf(bucket: HourBucket): BucketTotals {
   if (bucket.legacy) return { ...bucket, ...legacyCost(bucket) };
-  const whollyUnpriced = bucket.unpriced > 0 && bucket.cost === 0 && bucket.estimated === 0 && bucket.m !== "image" && accounted(bucket);
-  const priced = whollyUnpriced ? priceHour(bucket, bucket.unpriced) : null;
+  const priced = whollyUnpriced(bucket) ? priceHour(bucket, bucket.unpriced) : null;
   return priced ? { ...bucket, ...priced } : bucket;
 }
 
@@ -329,6 +338,103 @@ function toLine(bucket: HourBucket): string {
   }) + "\n";
 }
 
+/** The first index of `sorted` (ascending) whose value is at least `value`. */
+function lowerBound(sorted: number[], value: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+type ModelEntry = { totals: BucketTotals; provider: string; model: string; purpose?: "web-search" };
+type ProviderEntry = { totals: BucketTotals; conversations: ConversationTotals };
+/** A range's buckets summed, before the rate columns and conversation sums are derived. */
+type Accumulator = { total: BucketTotals; conversations: ConversationTotals; providers: Map<string, ProviderEntry>; models: Map<string, ModelEntry> };
+type ConversationTokenSums = { total: number; providers: Map<string, number> };
+
+function newAccumulator(): Accumulator {
+  return { total: emptyTotals(), conversations: emptyConversations(), providers: new Map(), models: new Map() };
+}
+
+function accumulate(acc: Accumulator, bucket: HourBucket): void {
+  const totals = totalsOf(bucket);
+  addTotals(acc.total, totals);
+  const accounting = conversationsOf(bucket);
+  addConversations(acc.conversations, accounting);
+  const provider = acc.providers.get(bucket.p) ?? acc.providers.set(bucket.p, { totals: emptyTotals(), conversations: emptyConversations() }).get(bucket.p)!;
+  addConversations(provider.conversations, accounting);
+  addTotals(provider.totals, totals);
+  const row = modelRowOf({
+    provider: bucket.p, target: bucket.m, ...(bucket.purpose ? { purpose: bucket.purpose } : {}),
+    usage: { input: bucket.input, cached: bucket.cached, cacheWrite: bucket.cacheWrite, output: bucket.output },
+  });
+  const key = modelKey(bucket.p, row.model, row.purpose);
+  const model = acc.models.get(key) ?? acc.models.set(key, { totals: emptyTotals(), provider: bucket.p, model: row.model, ...(row.purpose ? { purpose: row.purpose } : {}) }).get(key)!;
+  addTotals(model.totals, totals);
+}
+
+function tokensOf(acc: Accumulator): ConversationTokenSums {
+  return { total: finishConversations(acc.conversations).conversationTokens, providers: new Map([...acc.providers].map(([name, entry]) => [name, finishConversations(entry.conversations).conversationTokens])) };
+}
+
+/**
+ * The conversation sums of `closed` (cached, and not changed here) with `open` laid over it: the same
+ * result as adding the open turns into the closed ones, found by visiting only the open turns.
+ */
+function conversationsWith(closed: ConversationTotals | undefined, closedTokens: number, open: ConversationTotals | undefined): ConversationTokens {
+  let tokens = closedTokens;
+  let ungrouped = closed?.ungroupedRequests ?? 0;
+  if (open) {
+    tokens += open.ungroupedTokens;
+    ungrouped += open.ungroupedRequests;
+    for (const [key, turn] of Object.entries(open.turns)) {
+      const previous = closed?.turns[key];
+      if (!previous) {
+        tokens += turn.prompt + turn.output;
+        continue;
+      }
+      // As `addConversations`: the later turn's prompt stands, the outputs add up.
+      const prompt = turn.at >= previous.at ? turn.prompt : previous.prompt;
+      tokens += prompt + previous.output + turn.output - (previous.prompt + previous.output);
+    }
+  }
+  return { conversationTokens: tokens, ungroupedRequests: ungrouped };
+}
+
+function combine(closed: Accumulator, closedTokens: ConversationTokenSums, open: Accumulator, earliest: string | null): UsageSummary {
+  const total = emptyTotals();
+  addTotals(total, closed.total);
+  addTotals(total, open.total);
+  const providers = new Map<string, BucketTotals>();
+  for (const name of new Set([...closed.providers.keys(), ...open.providers.keys()])) {
+    const sum = emptyTotals();
+    const a = closed.providers.get(name);
+    const b = open.providers.get(name);
+    if (a) addTotals(sum, a.totals);
+    if (b) addTotals(sum, b.totals);
+    providers.set(name, sum);
+  }
+  const models = new Map<string, ModelEntry>();
+  for (const [key, entry] of closed.models) models.set(key, { ...entry, totals: { ...entry.totals } });
+  for (const [key, entry] of open.models) {
+    const existing = models.get(key);
+    if (existing) addTotals(existing.totals, entry.totals);
+    else models.set(key, { ...entry, totals: { ...entry.totals } });
+  }
+  const modelList = [...models.values()].map(({ totals, provider, model, purpose }) => ({ ...finishTotals(totals), provider, model, ...(purpose ? { purpose } : {}) }));
+  sortByVolume(modelList);
+  return {
+    total: { ...finishTotals(total), ...conversationsWith(closed.conversations, closedTokens.total, open.conversations) },
+    providers: Object.fromEntries([...providers].map(([name, totals]) => [name, { ...finishTotals(totals), ...conversationsWith(closed.providers.get(name)?.conversations, closedTokens.providers.get(name) ?? 0, open.providers.get(name)?.conversations) }])),
+    models: modelList,
+    earliest,
+  };
+}
+
 /**
  * Durable hourly usage history, appended to `usage-hourly.jsonl` next to `requests.jsonl`.
  *
@@ -341,6 +447,18 @@ function toLine(bucket: HourBucket): string {
 export class UsageHistory {
   private readonly file: string;
   private readonly buckets = new Map<string, HourBucket>();
+  /** The closed buckets by hour, with the hours in ascending order: a range finds its hours by bisection. */
+  private readonly byHour = new Map<number, HourBucket[]>();
+  private readonly hours: number[] = [];
+  /** Bumped on every change to a closed bucket; a cached range sum from an older version is stale. */
+  private version = 0;
+  private readonly rangeCache = new Map<string, { version: number; acc: Accumulator; tokens: ConversationTokenSums }>();
+  /** Closed buckets priced when a summary reads them (see `priceDependent`), kept out of the cached sums. */
+  private readonly volatile = new Set<HourBucket>();
+  /** Requests of the last hour, in arrival order, pruned about once a minute (see `lastHour`). */
+  private recent: RequestRecord[] = [];
+  private lastPrune = 0;
+  private replaying = false;
   private readonly open = new Map<string, HourBucket>();
   private openHour: number | null = null;
   private highestHour: number | null = null;
@@ -359,11 +477,18 @@ export class UsageHistory {
   /** Feeds startup replay: records at or below the watermark are already on disk. */
   replay(records: RequestRecord[]): void {
     const floor = this.highestHour;
-    for (const record of records) {
-      const hour = hourOf(record);
-      if (hour === null) continue;
-      if (floor !== null && hour <= floor) continue;
-      this.add(record);
+    this.replaying = true;
+    try {
+      for (const record of records) {
+        const hour = hourOf(record);
+        if (hour === null) continue;
+        // Already counted on disk or not, a request of the last hour belongs to the exact hour window.
+        this.remember(record);
+        if (floor !== null && hour <= floor) continue;
+        this.add(record);
+      }
+    } finally {
+      this.replaying = false;
     }
   }
 
@@ -371,6 +496,7 @@ export class UsageHistory {
     const hour = hourOf(record);
     if (hour === null) return;
     this.observe(hour);
+    if (!this.replaying) this.remember(record);
     // The bucket carries the normalized row, so a web search is written with its own model id and
     // flag rather than the old "<provider>/<model>" shape.
     const row = modelRowOf(record);
@@ -390,41 +516,55 @@ export class UsageHistory {
     this.merge(this.open, bucket);
   }
 
-  /** Buckets whose hour start lies in [fromMs, toMs), summed across providers and models. */
+  /**
+   * Records that started in the last hour, exactly: the request ring holds only the last 2,000, which
+   * a busy hour exceeds. Null when `sinceMs` reaches back past the hour kept (the caller falls back to the ring).
+   */
+  lastHour(sinceMs: number): RequestRecord[] | null {
+    // The window keeps a minute more than the hour and is pruned at most a minute late, so a read that
+    // asks for "the last hour" a moment after computing its start is still inside it.
+    if (sinceMs < Date.now() - HOUR_MS - RECENT_SLACK_MS) return null;
+    return this.recent.filter((record) => Date.parse(record.at) >= sinceMs);
+  }
+
+  private remember(record: RequestRecord): void {
+    const at = Date.parse(record.at);
+    const now = Date.now();
+    if (!Number.isFinite(at) || at < now - HOUR_MS - RECENT_SLACK_MS) return;
+    this.recent.push(record);
+    if (now - this.lastPrune >= RECENT_SLACK_MS) {
+      this.lastPrune = now;
+      this.recent = this.recent.filter((entry) => Date.parse(entry.at) >= now - HOUR_MS - RECENT_SLACK_MS);
+    }
+  }
+
+  /**
+   * Buckets whose hour start lies in [fromMs, toMs), summed across providers and models.
+   *
+   * The closed hours are found through the sorted hour index (not by visiting every bucket), and
+   * their sum for a range is kept until a closed bucket changes: a dashboard polling the same range
+   * re-reads only the open hour. A bucket priced at read time (a legacy line, or one flushed while
+   * its model had no price: `totalsOf`) is not in that sum, since a price that arrives later must
+   * show at once; those are few and are added on every read.
+   */
   summary(fromMs: number, toMs: number): UsageSummary {
     const fromHour = Math.floor(fromMs / HOUR_MS);
-    const conversations = emptyConversations();
-    const providerConversations = new Map<string, ConversationTotals>();
-    const total = emptyTotals();
-    const providers = new Map<string, BucketTotals>();
-    const models = new Map<string, { totals: BucketTotals; provider: string; model: string; purpose?: "web-search" }>();
-    for (const bucket of [...this.buckets.values(), ...this.open.values()]) {
-      if (bucket.h < fromHour || bucket.h * HOUR_MS >= toMs) continue;
-      const totals = totalsOf(bucket);
-      addTotals(total, totals);
-      const accounting = conversationsOf(bucket);
-      addConversations(conversations, accounting);
-      const perProvider = providerConversations.get(bucket.p) ?? emptyConversations();
-      addConversations(perProvider, accounting);
-      providerConversations.set(bucket.p, perProvider);
-      const provider = providers.get(bucket.p) ?? providers.set(bucket.p, emptyTotals()).get(bucket.p)!;
-      addTotals(provider, totals);
-      const row = modelRowOf({
-        provider: bucket.p, target: bucket.m, ...(bucket.purpose ? { purpose: bucket.purpose } : {}),
-        usage: { input: bucket.input, cached: bucket.cached, cacheWrite: bucket.cacheWrite, output: bucket.output },
-      });
-      const key = modelKey(bucket.p, row.model, row.purpose);
-      const model = models.get(key) ?? (models.set(key, { totals: emptyTotals(), provider: bucket.p, model: row.model, ...(row.purpose ? { purpose: row.purpose } : {}) }).get(key)!);
-      addTotals(model.totals, totals);
+    const lo = lowerBound(this.hours, fromHour);
+    // Hours h with h * HOUR_MS < toMs: the first hour at or above ceil(toMs / HOUR_MS) is out.
+    const hi = lowerBound(this.hours, Math.ceil(toMs / HOUR_MS));
+    const key = `${lo}|${hi}`;
+    let closed = this.rangeCache.get(key);
+    if (!closed || closed.version !== this.version) {
+      const acc = newAccumulator();
+      for (let i = lo; i < hi; i++) for (const bucket of this.byHour.get(this.hours[i]!)!) if (!this.volatile.has(bucket)) accumulate(acc, bucket);
+      closed = { version: this.version, acc, tokens: tokensOf(acc) };
+      if (this.rangeCache.size >= 8) this.rangeCache.clear();
+      this.rangeCache.set(key, closed);
     }
-    const modelList = [...models.values()].map(({ totals, provider, model, purpose }) => ({ ...finishTotals(totals), provider, model, ...(purpose ? { purpose } : {}) }));
-    sortByVolume(modelList);
-    return {
-      total: { ...finishTotals(total), ...finishConversations(conversations) },
-      providers: Object.fromEntries([...providers].map(([name, totals]) => [name, { ...finishTotals(totals), ...finishConversations(providerConversations.get(name)!) }])),
-      models: modelList,
-      earliest: this.earliestHour === null ? null : new Date(this.earliestHour * HOUR_MS).toISOString(),
-    };
+    const open = newAccumulator();
+    for (const bucket of this.volatile) if (bucket.h >= fromHour && bucket.h * HOUR_MS < toMs) accumulate(open, bucket);
+    for (const bucket of this.open.values()) if (bucket.h >= fromHour && bucket.h * HOUR_MS < toMs) accumulate(open, bucket);
+    return combine(closed.acc, closed.tokens, open, this.earliestHour === null ? null : new Date(this.earliestHour * HOUR_MS).toISOString());
   }
 
   private observe(hour: number): void {
@@ -435,13 +575,36 @@ export class UsageHistory {
     // A legacy line is kept apart from a priced one for the same hour: only the former is priced at read time.
     const key = bucketKey(bucket.h, bucket.p, bucket.m, bucket.purpose) + (bucket.legacy ? "\u0001legacy" : "");
     const existing = target.get(key);
+    let stored: HourBucket;
     if (existing) {
       const conversations = conversationsOf(existing);
       addConversations(conversations, conversationsOf(bucket));
       existing.conversations = conversations;
       addTotals(existing, bucket);
-    } else target.set(key, { ...bucket });
-    if (target === this.buckets && (this.highestHour === null || bucket.h > this.highestHour)) this.highestHour = bucket.h;
+      stored = existing;
+    } else {
+      stored = { ...bucket };
+      target.set(key, stored);
+      if (target === this.buckets) this.index(stored);
+    }
+    if (target === this.buckets) {
+      this.version++;
+      if (priceDependent(stored)) this.volatile.add(stored);
+      else this.volatile.delete(stored);
+      if (this.highestHour === null || bucket.h > this.highestHour) this.highestHour = bucket.h;
+    }
+  }
+
+  /** Adds a closed bucket to the hour index, keeping `hours` sorted (hours mostly arrive in order). */
+  private index(bucket: HourBucket): void {
+    const list = this.byHour.get(bucket.h);
+    if (list) {
+      list.push(bucket);
+      return;
+    }
+    this.byHour.set(bucket.h, [bucket]);
+    const at = lowerBound(this.hours, bucket.h);
+    this.hours.splice(at, 0, bucket.h);
   }
 
   private flush(): void {

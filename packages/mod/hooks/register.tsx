@@ -37,6 +37,14 @@ import { EFFORTS, isRich, modelName, nextMinuteChange, routeOf, targetLabel } fr
 import type { AgentTalk, AgentsActions, AlertActions, AlertView, BandActions, DashboardView, Frame, LimitsActions, SettingsActions, SettingsView, SetupActions } from './ui/view'
 
 const line = atom({ plugin: 'ripple', key: 'line' } as const, null)
+/** Which state the band's notice (`line`) is, so the glyph reads the state and not the notice's words: the router not answering, or restarted. */
+const lineKind = atom({ plugin: 'ripple', key: 'lineKind' } as const, null)
+/** Writes the router notice and its kind together; null for both clears it. */
+async function setNotice($: EngineInterface, kind: 'down' | 'restart' | null): Promise<void> {
+  const text = kind === 'down' ? t(await read($, lang), 'band.routerDown') : kind === 'restart' ? t(await read($, lang), 'band.routerRestart') : null
+  if (text !== await read($, line)) await update($, line, () => text)
+  if (kind !== await read($, lineKind)) await update($, lineKind, () => kind)
+}
 const phoneQueue = atom({ plugin: 'ripple', key: 'phoneQueue' } as const, null)
 const last = atom({ plugin: 'ripple', key: 'last' } as const, null)
 const requests = atom({ plugin: 'ripple', key: 'requests' } as const, [])
@@ -359,8 +367,7 @@ function settingsSnapshot(text: string): ModSettingsSnapshot {
   return { settings: normalizeSettings(value.settings), revision: Number(value.revision), stored: value.stored, compactAt: typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null }
 }
 async function routerSettingsDown($: EngineInterface, error: unknown): Promise<void> {
-  const notice = t(await read($, lang), 'band.routerDown')
-  if (await read($, line) !== notice) await update($, line, () => notice)
+  await setNotice($, 'down')
   await report($, 'router settings', error)
 }
 async function acceptSettings($: EngineInterface, snapshot: ModSettingsSnapshot, sent = 0): Promise<void> {
@@ -660,16 +667,16 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     // Read even with the band hidden: the strip shows over whatever is above the prompt.
     await refreshPhoneQueue($, session)
     const open = await isLogUp($)
-    if (!open && await read($, bandHidden)) { await update($, line, () => null); return }
+    if (!open && await read($, bandHidden)) { await setNotice($, null); return }
     const own = await $.http.fetch(`${admin}/api/requests?kind=messages&n=${open ? 60 : 20}&session=${encodeURIComponent(session)}`)
     if (!own.ok) throw new Error(t(language, 'commands.routerHttp', { status: own.status }))
     const mine = (object(JSON.parse(own.text)).requests ?? []) as StatusRequest[]
     const newest = mine[0] ?? null
-    const notice = newest && newest.session === undefined ? t(language, 'band.routerRestart') : null
-    if (notice !== await read($, line)) await update($, line, () => notice)
+    const notice = newest && newest.session === undefined ? 'restart' : null
+    await setNotice($, notice)
     // Do not show a route belonging to another chat from a router without session support. The
     // route is this chat's own: subagents share its session id, and a route that moved with each
-    // worker request redrew the band every poll, starting 리플이's motion over each time.
+    // worker request redrew the band every poll, starting the glyph's motion over each time.
     const route = notice ? null : mine.find(r => !r.subagent) ?? await read($, last)
     if (JSON.stringify(route) !== JSON.stringify(await read($, last))) await update($, last, () => route)
     if (!open) return
@@ -682,7 +689,7 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     const rows = shown.map(record => ({ ...record, mine: record.session === session }))
     if (JSON.stringify(rows) !== JSON.stringify(await read($, requests))) await update($, requests, () => rows)
   } catch (error) {
-    if (await read($, line) !== t(language, 'band.routerDown')) await update($, line, () => t(language, 'band.routerDown'))
+    await setNotice($, 'down')
     await report($, 'router poll', error)
   } finally { polling = false }
 }
@@ -1835,48 +1842,55 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     const admin = await adminUrl($)
     // `caps` tells the host which kinds beyond a prompt this mod runs: it offers a slash command only to a mod that says so
     // (an older mod would submit the arguments as a prompt), and an offer no mod takes expires on the host as it always did.
-    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
-    if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
-    const offers = object(JSON.parse(list.text)).offers
-    if (!Array.isArray(offers)) throw new Error('invalid inbox response')
-    for (const raw of offers) {
-      const offer = object(raw)
-      if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
-      // `kind` is the host's: an offer without one is a phone message to submit, as before.
-      const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
-      if (await $.session.id() !== session) return
-      // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
-      if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
-      // A clear the host cannot be told about is left unclaimed: the offer expires and the /clear waits.
-      if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
-      // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
-      if (phoneCommandRunning && kind !== 'abort') continue
-      const claimAt = await $.clock.now()
-      const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
-      if (claim.status === 409) continue
-      if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
-      let outcome: 'submitted' | 'failed' = 'failed'
-      try {
-        const now = await $.clock.now()
-        // A claim answered this late is not submitted: the host may be close to giving up on it.
-        if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
-          if (kind === 'command') {
-            // Run beside the poll, not inside it: the host reads a silent inbox as a mod that left. It gets the result when the command settles.
-            phoneCommandRunning = true
-            void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text)
-            continue
+    // Read again at once after taking something: the host offers a Send now's message only once its stop is reported,
+    // and waiting a whole tick for it left the phone between the stopped turn and the next (2026-12-01). Three rounds at most.
+    for (let round = 0, took = true; took && round < 3; round++) {
+      took = false
+      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
+      if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
+      const offers = object(JSON.parse(list.text)).offers
+      if (!Array.isArray(offers)) throw new Error('invalid inbox response')
+      for (const raw of offers) {
+        const offer = object(raw)
+        if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
+        // `kind` is the host's: an offer without one is a phone message to submit, as before.
+        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
+        if (await $.session.id() !== session) return
+        // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
+        if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
+        // A clear the host cannot be told about is left unclaimed: the offer expires and the /clear waits.
+        if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
+        // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
+        if (phoneCommandRunning && kind !== 'abort') continue
+        const claimAt = await $.clock.now()
+        const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
+        if (claim.status === 409) continue
+        if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
+        let outcome: 'submitted' | 'failed' = 'failed'
+        try {
+          const now = await $.clock.now()
+          // A claim answered this late is not submitted: the host may be close to giving up on it.
+          if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
+            if (kind === 'command') {
+              // Run beside the poll, not inside it: the host reads a silent inbox as a mod that left. It gets the result when the command settles.
+              phoneCommandRunning = true
+              void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text)
+              continue
+            }
+            if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted' }
+            else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted' }
+            else {
+              const sent = await $.prompt.submit({ text: offer.text, asUser: true })
+              if (!('drop' in sent)) outcome = 'submitted'
+            }
           }
-          if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted' }
-          else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted' }
-          else {
-            const sent = await $.prompt.submit({ text: offer.text, asUser: true })
-            if (!('drop' in sent)) outcome = 'submitted'
-          }
-        }
-      } catch { /* The host shows the failed item for a deliberate resend. */ }
-      const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId, outcome }) })
-      // 409: the host already gave this offer up; that is no poll failure, so polling goes on.
-      if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+        } catch { /* The host shows the failed item for a deliberate resend. */ }
+        // A command runs beside the poll (above) and is not counted: nothing follows it in until it settles.
+        took = true
+        const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId, outcome }) })
+        // 409: the host already gave this offer up; that is no poll failure, so polling goes on.
+        if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+      }
     }
     inboxRetryAt = 0
   } catch {
@@ -2192,7 +2206,7 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
       ...(p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p.why, by: p.by } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
-    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line),
+    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line), noticeKind: await read($, lineKind),
     limits: await read($, limits) ?? [],
     claudeProviders: await read($, limitsClaude),
     auto: s.effortAuto,
@@ -3124,10 +3138,14 @@ export const register: Register = on => {
       // What the hooks after ours drew here (another mod's tree, the desktop's survey) stays, with
       // ours under it: a band drawn in its place blanked their rows (catalogue review, 2026-10-26).
       // The engine alone draws nothing here but a survey, so its bare answer (or none) is left out.
+      // A Box around the engine's own node (the survey) takes no sizing props: since Claude Code
+      // 2.1.335 the engine refuses the whole render then, and the band vanished under every survey
+      // (2026-12-07). Around another mod's tree or the phone queue alone they stay.
       const drawn = await next(e)
       const theirs = drawn != null && (e.props.hasSurvey || drawn.type !== 'engine') ? drawn : null
+      const fill = theirs?.type === 'engine' ? {} : { width: '100%', minWidth: 0 }
       const after = (node: RenderNode): RenderElement => (theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{theirs}{node}</Box>
         : node) as RenderElement
       if (which === 'settings') return after(renderSettings(el, frame, await settingsView($), settingsActions($)))
       if (which === 'compact' || which === 'clear') {
@@ -3141,7 +3159,7 @@ export const register: Register = on => {
       const queued = await read($, phoneQueue)
       // Theirs sits under what the phone queued and over the band.
       const over = (node: RenderNode | null): RenderElement => (queued || theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
         : node ?? drawn) as RenderElement
       const below = queued ? { ...frame, maxRows: Math.max(1, frame.maxRows - PHONE_QUEUE_ROWS) } : frame
       if (await read($, bandHidden)) return over(null)
@@ -3177,7 +3195,10 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: LOG_PANE }, async ($, e, next) => {
     try {
       startTimers($)
-      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, { toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) } }) as RenderElement
+      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, {
+        toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) },
+        close: () => $.ui.close({ id: LOG_PANE }),
+      }) as RenderElement
     } catch (error) { return renderFailure($, e, error) }
   }).catch(($, e, next) => renderFailure($, e, next.error.message ?? next.error.kind))
   on('ui.render', { component: 'Pane', requestId: AGENTS_PANE }, async ($, e) => {

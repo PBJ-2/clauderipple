@@ -6,6 +6,7 @@
 // Google capacity refusal and a real native Claude upstream, so the account the upstream sees is
 // the assertion.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -229,7 +230,7 @@ test("a ladder failover to a pinned Claude worker runs on that account", async (
 
     const record = rig.requests.list(10).find((row) => row.provider === "anthropic");
     assert.equal(record?.target, "claude-opus-5");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, /LADDER pick=pick-a/);
     assert.match(log, new RegExp(`CLAUDE .*account=${rig.pin}`), "the log names the pinned account that answered");
     assert.match(log, /reason=account-pin/);
@@ -246,7 +247,7 @@ test("an unwritten capacity fallback to a pinned Claude worker runs on that acco
     assert.equal(rig.googleSeen.length, 3, "Google is asked three times before the model is called out of capacity");
     assert.deepEqual(rig.nativeSeen.map((row) => row.authorization), ["Bearer stored-token"], "the unwritten fallback used the pinned account");
     assert.equal(rig.nativeSeen[0]?.body.model, "claude-opus-5", "the pin never reaches the upstream");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, /FAILOVER .*fallback g\/gemini-test → anthropic\/claude-opus-5/);
     assert.match(log, /reason=account-pin/);
   } finally {

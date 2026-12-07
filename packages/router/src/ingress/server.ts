@@ -13,6 +13,7 @@ import { providerFor } from "../config.ts";
 import type { Logger } from "../log.ts";
 import type { HoldGate } from "../hold.ts";
 import { resolve } from "../routing.ts";
+import { ingressOnly, qualifiedModel } from "../targets.ts";
 import { PRESETS } from "../presets.ts";
 import { resolveCompatibleCaps, sanitizeForCompatible } from "../compat.ts";
 import { SseParser } from "../providers/chatgpt/sse.ts";
@@ -23,6 +24,7 @@ import { CLAUDE_CODE_IDENTITY, nativeAnthropicHeaders, type ClaudeCodeCredential
 import { ToolTranslation, ToolTranslationError } from "./tools.ts";
 import { ClaudeAccountAuthPool } from "../providers/anthropic-account-pool.ts";
 import { ObservedClaudeCodeAuth } from "../providers/anthropic-observed.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "../append-writer.ts";
 import { LoginEmailWatch, PendingRowWrites } from "../providers/anthropic-identity.ts";
 import type { ChatGptAdapter } from "../providers/chatgpt/index.ts";
 import type { Credential } from "../pool.ts";
@@ -92,6 +94,9 @@ export function decodeRequestBody(raw: Buffer, encoding: string | string[] | und
 
 /** A model Codex means for OpenAI: in the chatgpt provider's list, or named the way OpenAI names them. */
 export function isChatGptModel(model: string, cfg: Config): boolean {
+  // A `provider:model` that did not resolve names a provider that is gone, whatever its key looks
+  // like (`codex-team:claude-opus-5-5`); it is refused below, not sent to ChatGPT.
+  if (model.includes(":")) return false;
   if (/^(gpt-|codex-|chatgpt-|o\d)/i.test(model)) return true;
   return Object.values(cfg.providers).some((p) => p.type === "chatgpt" && (p.models ?? []).some((m) => m.id === model));
 }
@@ -168,7 +173,16 @@ function usage(mapper: ResponsesEventMapper): RequestUsage {
   return { input: mapper.usage.input_tokens - mapper.usage.input_tokens_details.cached_tokens, cached: mapper.usage.input_tokens_details.cached_tokens, output: mapper.usage.output_tokens };
 }
 
+/** The HTTP status an upstream error of this Anthropic error type is answered with (as `httpStatusError` maps a real status). */
+function upstreamErrorStatus(type: string): number {
+  return type === "authentication_error" || type === "permission_error" ? 401 : type === "rate_limit_error" ? 429 : type === "invalid_request_error" || type === "not_found_error" || type === "request_too_large" ? 400 : 502;
+}
+
 function anthropicJsonEvents(value: Json): Json[] {
+  // An error envelope on a 200 (`{"type":"error","error":{...}}`) is a failure, not an empty message.
+  if (value.type === "error" || (value.type === undefined && value.error && typeof value.error === "object" && !Array.isArray(value.content))) {
+    return [{ type: "error", error: value.error && typeof value.error === "object" ? value.error : { type: "api_error", message: "Upstream returned an error with HTTP 200" } }];
+  }
   const out: Json[] = [{ type: "message_start", message: { usage: value.usage ?? {} } }];
   const content = Array.isArray(value.content) ? value.content : [];
   // A JSON answer gives a cut tool call's input already parsed, so it cannot show the cut. Anthropic
@@ -247,7 +261,7 @@ export class OpenAiIngress {
   }
 
   /** Stop new connections, reject new model work on keep-alive sockets, then close after model calls drain. */
-  async drain(maxMs: number, onProgress?: (n: number) => void): Promise<void> {
+  async drain(maxMs: number, onProgress?: (n: number) => void, flushMs = DRAIN_FLUSH_MS): Promise<void> {
     this.draining = true;
     // As in the proxy: a call held for a network switch goes on now, meets the 503, and is waited for.
     const released = this.deps.hold?.close() ?? 0;
@@ -260,6 +274,10 @@ export class OpenAiIngress {
     }
     // A finished call's row may still wait for its login's email (at most FINAL_WAIT_MS): it is written first.
     await this.rows.settled();
+    // Queued is not persisted: the request history is written off the loop, and the process may go as
+    // soon as this returns, so the rows just handed over are waited for until they are in the file.
+    // Bounded; the exit hook writes what a stalled disk left queued.
+    if (!await flushWithin(flushMs, this.deps.requests)) this.deps.log.warn(`OPENAI drain: the request history was not on disk after ${flushMs}ms; the exit writes what is queued`);
     for (const socket of this.sockets) socket.destroy();
   }
 
@@ -275,6 +293,11 @@ export class OpenAiIngress {
     const path = (req.url ?? "/").split("?")[0] ?? "/";
     const method = req.method ?? "GET";
     const isCall = method === "POST" && (path === "/v1/responses" || path === "/v1/responses/compact" || path === "/v1/chat/completions");
+    // The client leaving is noted before the first await and carried to the upstream dispatch: a
+    // `close` that fires while the body is read or a login is picked would otherwise be missed by
+    // a listener added only when the request is sent, and the billable turn would start anyway.
+    const left = new AbortController();
+    res.once("close", () => left.abort());
     // As in the proxy (hold.ts): during a network switch a new model call waits here, unread and
     // uncounted, then goes ahead. Draining refuses below instead.
     const hold = this.deps.hold;
@@ -390,7 +413,12 @@ export class OpenAiIngress {
       }
       const requested = typeof body.model === "string" ? body.model : "";
       const cfg = this.deps.config();
-      const explicit = resolve(requested, {}, cfg);
+      // `resolve` leaves out a provider that only serves this ingress (a native login), yet the picker
+      // lists `provider:model` for it when two providers declare the id; that spelling names the provider.
+      const named = qualifiedModel(requested, cfg);
+      const explicit = resolve(requested, {}, cfg) ?? (named && !named.accountPin && ingressOnly(cfg, named.provider)
+        ? { provider: named.provider, model: named.model, effort: requested.split("@")[1] || undefined, tag: `${requested}->${named.model}`, kind: "turn" as const, asked: requested }
+        : null);
       const explicitProvider = explicit ? cfg.providers[explicit.provider] : undefined;
       // Codex's own GPT traffic (its OpenAI provider pointed here): passed through to the ChatGPT
       // backend on one of the signed-in accounts. A GPT model routed elsewhere on purpose is not.
@@ -419,7 +447,9 @@ export class OpenAiIngress {
       // Unmapped models default to the native `anthropic` provider when one is configured, so a
       // Codex user can name any Claude model directly (`-m claude-sonnet-5`) without a mapping.
       const fallback = Object.entries(cfg.providers).find(([, p]) => p.type === "anthropic");
-      const route = explicit ?? (fallback && requested ? { provider: fallback[0], model: requested, effort: undefined, tag: `${requested}->${requested}`, kind: "turn" as const, asked: requested } : null);
+      // A `provider:model` that no longer resolves (that provider was removed while Codex kept the
+      // selection) is refused, not sent to whichever native login comes first: the user chose an API.
+      const route = explicit ?? (fallback && requested && !requested.includes(":") ? { provider: fallback[0], model: requested, effort: undefined, tag: `${requested}->${requested}`, kind: "turn" as const, asked: requested } : null);
       if (!route) {
         const bytes = sendJson(res, 400, openAiError(`No ClaudeRipple route for model ${requested || "(missing)"}`, "invalid_request_error", "model_not_found"));
         finish(400, bytes);
@@ -469,9 +499,13 @@ export class OpenAiIngress {
       )).json;
       const stream = body.stream === true;
       wire.stream = stream;
-      record = { kind: "messages", source: requested, target: route.model, provider: route.provider, ...(route.effort ? { effort: route.effort } : {}), stream };
+      // The effort recorded is the one that goes on the wire (`output_config.effort`, which only the
+      // models that take it get, and which a compatible provider's caps may strip), not the route's
+      // `@effort`, which this translation never sends.
+      const sentEffort = (wire.output_config as { effort?: unknown } | undefined)?.effort;
+      record = { kind: "messages", source: requested, target: route.model, provider: route.provider, ...(typeof sentEffort === "string" && sentEffort ? { effort: sentEffort } : {}), stream };
       const kindNote = `openai-ingress ${path === "/v1/responses" ? "responses" : "chat"}`;
-      const outcome = await this.forward(res, provider, wire, route.model, path === "/v1/chat/completions", stream, compaction, translation, served, (done) => { terminal = { ...done, note: kindNote }; });
+      const outcome = await this.forward(res, left.signal, provider, wire, route.model, path === "/v1/chat/completions", stream, compaction, translation, served, (done) => { terminal = { ...done, note: kindNote }; });
       finish(outcome.status, outcome.bytes, { ...(outcome.account ? { account: outcome.account } : {}), ...(outcome.usage ? { usage: outcome.usage } : {}), ...(outcome.stopReason ? { stopReason: outcome.stopReason } : {}), note: `${kindNote}${outcome.note ? `; ${outcome.note}` : ""}` });
     } catch (error) {
       if (completed) return; // already recorded (e.g. client closed after the terminal event)
@@ -491,8 +525,10 @@ export class OpenAiIngress {
     }
   }
 
-  private async forward(res: http.ServerResponse, provider: AnthropicCompatibleProvider | AnthropicProvider, wire: Json, model: string, chat: boolean, stream: boolean, compaction: boolean, translation: ToolTranslation, served: Served, onTerminal?: (outcome: Outcome) => void): Promise<Outcome> {
+  private async forward(res: http.ServerResponse, left: AbortSignal, provider: AnthropicCompatibleProvider | AnthropicProvider, wire: Json, model: string, chat: boolean, stream: boolean, compaction: boolean, translation: ToolTranslation, served: Served, onTerminal?: (outcome: Outcome) => void): Promise<Outcome> {
     const native = provider.type === "anthropic";
+    const gone: Outcome = { status: 499, bytes: 0, note: "client closed before dispatch" };
+    if (left.aborted) return gone;
     const upstream = new URL(native ? (this.deps.nativeUpstream ?? "https://api.anthropic.com") : provider.url);
     const protocol = upstream.protocol === "https:" ? "https:" : "http:";
     const body = Buffer.from(JSON.stringify(wire));
@@ -503,6 +539,7 @@ export class OpenAiIngress {
       // projection preserves source precedence and keeps ClaudeRipple's added accounts as the fallback
       // that the old single OAuth file provided before multi-account storage.
       const credential = (await this.claudeAccounts.credentials())[0];
+      if (left.aborted) return gone;
       if (!credential) return { status: 401, bytes: sendJson(res, 401, openAiError("Claude login unavailable — connect a Claude subscription", "authentication_error")), note: "Claude OAuth unavailable" };
       poolCredential = credential;
       authentication = credential.headers;
@@ -519,12 +556,17 @@ export class OpenAiIngress {
         return { status: 401, bytes: sendJson(res, 401, openAiError((error as Error).message, "authentication_error")), note: "Anthropic API key unavailable" };
       }
     } else authentication = provider.headers ?? {};
+    // The credential read above can take a while (the Keychain). A client that left meanwhile has already
+    // had its close handled, and the close listener below would be installed after it fired: nothing
+    // would stop this turn, so it does not start an upstream call.
+    if (res.destroyed || res.socket?.destroyed) return { status: 499, bytes: 0, note: "client closed", ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}) };
     const headers: Record<string, string> = { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", "content-length": String(body.length), ...authentication };
     const lib = protocol === "https:" ? https : http;
+    if (left.aborted) return gone;
     const response = await new Promise<http.IncomingMessage>((resolveP, reject) => {
-      const request = lib.request({ protocol, hostname: upstream.hostname, port: Number(upstream.port) || (protocol === "https:" ? 443 : 80), method: "POST", path: `${upstream.pathname.replace(/\/+$/, "")}/v1/messages`, headers, agent: this.agentFor(upstream.origin, protocol), ...(protocol === "https:" ? { servername: upstream.hostname } : {}) }, resolveP);
+      // `signal` destroys the request (and the response body) when the client leaves at any point after dispatch.
+      const request = lib.request({ protocol, hostname: upstream.hostname, port: Number(upstream.port) || (protocol === "https:" ? 443 : 80), method: "POST", path: `${upstream.pathname.replace(/\/+$/, "")}/v1/messages`, headers, agent: this.agentFor(upstream.origin, protocol), signal: left, ...(protocol === "https:" ? { servername: upstream.hostname } : {}) }, resolveP);
       request.once("error", reject);
-      res.once("close", () => request.destroy());
       request.end(body);
     });
     // An answer on the pool's credential is what keeps a login used only by the ingress current;
@@ -542,20 +584,42 @@ export class OpenAiIngress {
       const mapped = httpStatusError(response.statusCode ?? 502, safeText);
       return { status: mapped.status, bytes: sendJson(res, mapped.status, mapped.error), ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}), note: `upstream ${response.statusCode ?? 0}` };
     }
-    const mapper = new ResponsesEventMapper(model, translation, compaction);
+    const mapper = new ResponsesEventMapper(model, translation, compaction, (text) => redactErrorText(text, credentialHeaderValues(Object.entries(headers))));
+    const account = poolCredential?.ownerId ? { account: poolCredential.ownerId } : {};
     let bytes = 0;
-    const writeResponses = (events: Json[]): void => {
-      for (const event of events) bytes += Buffer.byteLength(formatSse(event)), res.write(formatSse(event));
+    // Each event is formatted once; a write the socket could not take at once pauses the upstream
+    // body until it drains, so a slow client holds the upstream back instead of buffering it here.
+    const send = (text: string): void => {
+      bytes += Buffer.byteLength(text);
+      if (!res.write(text) && !response.isPaused()) {
+        response.pause();
+        res.once("drain", () => response.resume());
+      }
     };
-    const writeChat = (events: Json[]): void => {
-      for (const chunk of responsesEventsToChatChunks(events, mapper)) bytes += Buffer.byteLength(formatDataSse(chunk)), res.write(formatDataSse(chunk));
+    const write = (events: Json[]): void => {
+      if (chat) for (const chunk of responsesEventsToChatChunks(events, mapper)) send(formatDataSse(chunk));
+      else for (const event of events) send(formatSse(event));
     };
-    const write = chat ? writeChat : writeResponses;
-    if (stream) {
+    const openStream = (): void => {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
       if (!chat) write(mapper.start());
-    }
+    };
+    /** An upstream failure, stated rather than ended as an empty success: the client gets the error and the row the status. */
+    const failed = (): Outcome => {
+      const failure = mapper.failure!;
+      const message = failure.message; // already redacted by the mapper, so the stream, the JSON error and the log agree
+      const status = upstreamErrorStatus(failure.type);
+      this.deps.log.warn(`OPENAI ingress upstream error (${model}): ${failure.type}: ${message.slice(0, 400)}`);
+      const note = `upstream error ${failure.type}`;
+      if (res.headersSent) {
+        // The stream is open: the encoder has already sent the error event/chunk; end it here.
+        res.end();
+        return { status, bytes, ...account, note };
+      }
+      return { status, bytes: sendJson(res, status, openAiError(message, status === 429 ? "rate_limit_error" : status === 401 ? "authentication_error" : status === 400 ? "invalid_request_error" : "api_error")), ...account, note };
+    };
     if (/^text\/event-stream\b/i.test(contentType(new Headers(response.headers as Record<string, string>)) ?? "")) {
+      if (stream) openStream();
       const parser = new SseParser();
       const decoder = new TextDecoder();
       await new Promise<void>((resolveP, reject) => {
@@ -564,9 +628,14 @@ export class OpenAiIngress {
             for (const event of parser.feed(decoder.decode(chunk, { stream: true }))) {
               const mapped = mapper.feed(event);
               if (stream) write(mapped);
+              if (mapper.failure) {
+                response.destroy();
+                resolveP();
+                return;
+              }
               if (stream && mapped.some((e) => e.type === "response.completed" || e.type === "response.incomplete")) {
-                if (chat) { bytes += Buffer.byteLength("data: [DONE]\n\n"); res.write("data: [DONE]\n\n"); }
-                onTerminal?.({ status: 200, bytes, ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}), usage: usage(mapper), stopReason: stopReasonOf(mapper) });
+                if (chat) send("data: [DONE]\n\n");
+                onTerminal?.({ status: 200, bytes, ...account, usage: usage(mapper), stopReason: stopReasonOf(mapper) });
               }
             }
           } catch (error) {
@@ -577,6 +646,7 @@ export class OpenAiIngress {
         response.on("end", resolveP);
         response.on("error", reject);
       });
+      if (mapper.failure) return failed();
     } else {
       const raw = await new Promise<Buffer>((resolveP, reject) => {
         const chunks: Buffer[] = [];
@@ -585,21 +655,23 @@ export class OpenAiIngress {
         response.on("error", reject);
       });
       const parsed = JSON.parse(raw.toString("utf8")) as Json;
-      const mapped = anthropicJsonEvents(parsed).flatMap((event) => mapper.feed(event));
-      if (stream) write(mapped);
+      // Nothing has been written yet, so an error envelope can still be answered as an error.
+      const events = anthropicJsonEvents(parsed).flatMap((event) => mapper.feed(event));
+      if (mapper.failure) return failed();
+      if (stream) {
+        openStream();
+        write(events);
+      }
     }
     const tail = mapper.finish();
     if (stream) {
       write(tail);
-      if (chat && tail.length) {
-        bytes += Buffer.byteLength("data: [DONE]\n\n");
-        res.write("data: [DONE]\n\n");
-      }
+      if (chat && tail.length) send("data: [DONE]\n\n");
       res.end();
     } else {
       const result = chat ? responsesToChatCompletion(mapper) : mapper.response("completed");
       bytes = sendJson(res, 200, result);
     }
-    return { status: 200, bytes, ...(poolCredential?.ownerId ? { account: poolCredential.ownerId } : {}), usage: usage(mapper), stopReason: stopReasonOf(mapper) };
+    return { status: 200, bytes, ...account, usage: usage(mapper), stopReason: stopReasonOf(mapper) };
   }
 }

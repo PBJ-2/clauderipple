@@ -208,6 +208,84 @@ test("large text fields externalize and round-trip, and blob ids cannot escape",
   assert.deepEqual(reopened.readAfter(0).events[0], assistant);
 });
 
+test("sealed segments are indexed from their sidecar on reopen, hold no handle, and a missing or mismatched sidecar falls back to parsing", { skip: process.platform === "win32" }, t => {
+  const dir = directory(t);
+  const log = open(t, dir, 4096);
+  const withSrc: number[] = [];
+  for (let i = 0; i < 120; i++) {
+    const event = log.append({ kind: "user", text: `message ${i} ` + "x".repeat(150), clientMsgId: `c${i}`, ...(i % 10 === 0 ? { src: `line-${i}`, srcHash: i } : {}) });
+    if (i % 10 === 0) withSrc.push(event.seq);
+  }
+  const lastSeq = log.lastSeq;
+  const want = log.readAfter(0, 1 << 30).events;
+  log.close();
+  const segments = readdirSync(dir).filter(name => name.endsWith(".jsonl"));
+  const sidecars = readdirSync(dir).filter(name => name.endsWith(".idx"));
+  assert.ok(segments.length > 4, `${segments.length} segments`);
+  assert.equal(sidecars.length, segments.length - 1, "every sealed segment has a sidecar; the newest has none yet");
+  const handles = () => readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+  const before = handles();
+  const reopened = open(t, dir, 4096);
+  assert.ok(handles() - before <= 2, "only the newest segment's handle is held after reopening");
+  assert.equal(reopened.lastSeq, lastSeq);
+  assert.deepEqual(reopened.readAfter(0, 1 << 30).events, want, "reads of sealed segments open them on demand");
+  for (let i = 0; i < 120; i += 10) assert.equal(reopened.lineSeen(`line-${i}`, i), true, "the line index comes from the sidecar too");
+  assert.equal(reopened.lineSeen("line-0", 999), false);
+  reopened.close();
+  // A sidecar that does not match its segment (here: a different size) is ignored: the segment is parsed instead.
+  const first = join(dir, sidecars[0]!);
+  const parsed = JSON.parse(readFileSync(first, "utf8")) as { size: number };
+  writeFileSync(first, JSON.stringify({ ...parsed, size: parsed.size + 1 }));
+  const again = open(t, dir, 4096);
+  assert.deepEqual(again.readAfter(0, 1 << 30).events, want);
+  assert.equal(JSON.parse(readFileSync(first, "utf8")).size, parsed.size, "and rewritten to match");
+  again.close();
+  // Gone or unreadable: parsed, and written again.
+  rmSync(first);
+  writeFileSync(join(dir, sidecars[1]!), "not json");
+  const rebuilt = open(t, dir, 4096);
+  assert.equal(rebuilt.lastSeq, lastSeq);
+  assert.deepEqual(rebuilt.readAfter(0, 1 << 30).events, want);
+  assert.ok(readdirSync(dir).filter(name => name.endsWith(".idx")).length === sidecars.length);
+  rebuilt.close();
+  // Proof that a matching sidecar is trusted and the segment is not read to open: garbage of the same size opens.
+  const sealedFile = join(dir, segments[0]!);
+  writeFileSync(sealedFile, Buffer.alloc(statSync(sealedFile).size, 0x78));
+  const trusted = open(t, dir, 4096);
+  assert.equal(trusted.lastSeq, lastSeq);
+  trusted.close();
+});
+
+test("a blob is read slice by slice, with the same slices for ASCII (read at the offset) and multi-byte text (read whole)", t => {
+  const log = open(t, directory(t));
+  const ascii = Buffer.alloc(150_000, 7).toString("base64");
+  const id = log.image(ascii);
+  const slices: string[] = [];
+  for (let offset: number | null = 0; offset !== null;) {
+    const chunk: NonNullable<ReturnType<EventLog["blobChunk"]>> = log.blobChunk(id, offset, 60_000)!;
+    assert.equal(chunk.offset, offset);
+    assert.equal(chunk.bytes, ascii.length);
+    slices.push(chunk.text);
+    offset = chunk.next;
+  }
+  assert.equal(slices.join(""), ascii);
+  assert.equal(slices.length, Math.ceil(ascii.length / 60_000));
+  const wide = "한글 text ".repeat(20_000);
+  const wideId = log.image(wide);
+  let joined = "";
+  for (let offset: number | null = 0; offset !== null;) {
+    const chunk: NonNullable<ReturnType<EventLog["blobChunk"]>> = log.blobChunk(wideId, offset, 60_000)!;
+    assert.equal(chunk.bytes, Buffer.byteLength(wide));
+    joined += chunk.text;
+    offset = chunk.next;
+  }
+  assert.equal(joined, wide);
+  assert.equal(log.blobChunk(id, ascii.length, 10)!.text, "");
+  assert.throws(() => log.blobChunk(id, ascii.length + 1, 10), RangeError);
+  assert.throws(() => log.blobChunk(id, -1, 10), RangeError);
+  assert.equal(log.blobChunk("00000000-0000-0000-0000-000000000000", 0, 10), null);
+});
+
 test("file snapshots are session-and-epoch scoped, persist on reopen and expire on rebase", t => {
   const dir = directory(t), otherDir = directory(t);
   const first = open(t, dir), other = open(t, otherDir);

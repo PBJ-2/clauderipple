@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/mark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="brand/mark.svg">
-    <img src="brand/mark.svg" width="120" height="120" alt="The ClaudeRipple mascot: a hollow ripple ring with a curling wave crest">
-  </picture>
+  <img src="brand/app-icon.svg" width="120" height="120" alt="The ClaudeRipple app icon: a remote with Claude's asterisk under two signal arcs">
 </p>
 
 <h1 align="center">ClaudeRipple</h1>

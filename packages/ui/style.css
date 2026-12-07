@@ -509,6 +509,7 @@ label.check input { margin-top: 2px; }
 .limits-badges .badge.bad { background: var(--tint-bad); color: var(--bad); }
 .limits-fetched { color: var(--label-2); font-size: 11px; }
 .limits-empty { align-self: center; color: var(--label-2); font-size: var(--fs-cap); }
+.limits-credits { width: 100%; color: var(--label-2); font-size: var(--fs-foot); }
 
 /* The windows: a line each — name, bar, figure, then when it resets (and the pace) — in columns
    that line up across accounts. An exhaust warning runs under the bar. */

@@ -262,7 +262,7 @@ export type EventBody = MessageImages & {
   | { kind: "figures"; figures: Figures }
   | { kind: "notice"; code: NoticeCode; text?: string });
 
-export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_unavailable" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_settings_failed" | "desktop_approval";
+export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_unavailable" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_handoff_login" | "desktop_settings_failed" | "desktop_approval";
 
 export type SessionEvent = EventBody & { seq: number; at: number };
 
@@ -381,6 +381,13 @@ export interface SessionSummary {
   queue?: QueuedMessage[];
   /** The phone's Stop paused the queue (or its head failed): nothing goes until a send or resume. */
   queueHeld?: boolean;
+  /** Client message ids that left this queue by removal or edit (never by delivery), newest last, for ten minutes:
+   * a phone that drew a bubble for one of them takes it back. Absent when none. */
+  withdrawn?: string[];
+  /** Client message ids of slash commands (a /clear in place included) the Claude app ran through the mod, newest
+   * last, for ten minutes. They leave no line in the conversation to match, so a phone drops its bubble for one
+   * (the Claude app shows nothing for them either). Absent when none and on older hosts. */
+  ran?: string[];
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;
@@ -401,6 +408,8 @@ export interface BackgroundTask {
   id: string; kind: "agent" | "shell" | "monitor" | "schedule" | "subscription" | "other"; label: string; startedAt: number | null;
   sub?: string; state?: "running" | "done" | "failed" | "stopped" | "unknown";
   command?: string; schedule?: string; nextAt?: number; endedAt?: number; category?: string;
+  /** a schedule kept on disk, which outlives the process that made it (CronCreate's `durable`) */
+  durable?: true;
   /** a worker's model, as its card in the conversation names it */
   model?: string;
   /** what to show for `model` (a pinned worker's id as "Opus 5.5 · account"); absent on older hosts, then `workerModelLabel(model)` */
@@ -416,8 +425,12 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * that clears by itself, as a machine code: `desktop_busy` (the Claude app is running a turn here)
  * or `desktop_waiting` (the app's Remote Control must be on or the session closed). Phones word it
  * themselves; a host from before this field put the sentence in `error` instead.
+ * `sending`: the Claude app's mod has taken the message, or its dispatch to the app is in flight, and it is
+ * running now. It is no longer waiting (and can no longer be edited or taken back); it leaves the list once its
+ * turn has it. Only a client that announces the `queueSending` feature is sent such items; older apps draw every
+ * listed item with Edit, Remove and Send Now, so they get the list without them.
  */
-export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" }
+export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting"; sending?: true }
 
 export interface ModelOption { model: string; name: string; provider: string; efforts: Effort[]; usable: boolean }
 export interface ProviderGroup { provider: string; label: string; usable: boolean; models: ModelOption[] }
@@ -453,7 +466,7 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
@@ -464,7 +477,9 @@ export type ClientMsg =
   | { t: "detach"; session: string }
   /** The cursor belongs to epoch; omitted by older clients. */
   | { t: "history"; session: string; beforeSeq: number; reqId: string; epoch?: string }
-  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
+  /** `text` empty: the session is made and waits, nothing goes to Claude. `hint` then names it (its title, and the branch of a work-space copy) while the
+   * first message, photos and files, follows as an ordinary `send` once they are uploaded to the new session. An older host ignores `hint`. */
+  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
   /** The phone is looking at this session now; clears its attention (a permission request stays). */
   | { t: "seen"; session: string }
   /** Archive/unarchive: a flag only, the session's transcripts and files stay. */
@@ -604,7 +619,7 @@ export type HostMsg =
   | { t: "host"; host: HostInfo }
   /** `queued: true` when the host kept the message for later (the session was busy, or a Claude app
    * clear is under way) instead of delivering it now. Absent on older hosts and for delivered sends. */
-  | { t: "ack"; clientMsgId: string; session: string; queued?: true }
+  | { t: "ack"; clientMsgId: string; session: string; queued?: true; /** The id was taken back out of the queue (Remove or Edit, maybe on another phone): the host refused it and nothing ran. The phone drops the message and stops retrying. An older phone reads this as any ack. */ withdrawn?: true }
   | { t: "res"; reqId: string; ok: true; data: unknown }
   /** `code` is a machine code for failures a phone words itself (`desktop_busy`, `desktop_mod_offline`,
    * `desktop_approval_local`); `error` stays the readable text for every host and phone. */

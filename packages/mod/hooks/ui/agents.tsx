@@ -30,9 +30,8 @@
 // The commands and watches Claude left running in the background (tasks.ts) sit in the list with the
 // agents, as the Claude app lists its background tasks: running with running, ended with ended.
 //
-// 리플이 only where nothing redraws: the empty pane. Each running agent's step and the pane's
-// one-second clock redraw it, and every redraw may start a motion over; the spark's turn is one
-// second long, so a restart lands where it would have been.
+// Each running agent's step and the pane's one-second clock redraw it, and every redraw may start a
+// motion over; the spark's turn is one second long, so a restart lands where it would have been.
 
 import { t } from '../i18n'
 import type { RenderNode, SessionMessage } from 'claude-code'
@@ -42,11 +41,11 @@ import { agentTokens } from '../stats'
 import { exitCode } from '../tasks'
 import { bareTitle } from '../workers'
 import { CELL_PX, ROW_PX, SVG_MAX_PX, esc, r, svg } from './art'
-import { capsule, lift, pic, pill, press, ripple } from './kit'
+import { capsule, lift, pic, pill, press } from './kit'
 import { DISPLAY, displayText } from './display'
 import { lookOf } from './look'
 import type { Look } from './look'
-import { GREET_SIZE, canDraw, speak, textButton } from './parts'
+import { canDraw, speak, textButton } from './parts'
 import type { Els } from './parts'
 import { chOf, clip, displayWidth, providerColor, svgDoc, textTone } from './theme'
 import type { Appearance } from './theme'
@@ -562,11 +561,9 @@ function listDrawn(el: Els, frame: Frame, view: AgentsView, actions: AgentsActio
   const L = frame.lang
   const idle = running.length === 0
   const total = totals(frame, view.agents)
-  const face = 32
   // The head says what all of them took; each group's count heads the group.
   const head = (
     <Box key="agents-head" flexDirection="row" alignItems="center" columnGap={2} width="100%" minWidth={0}>
-      {idle ? ripple(el, frame, 'agents', 'calm', t(L, 'band.brand'), face) : null}
       <Box key="agents-say" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
         <Box flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap">
           <Text bold {...k.ink}>{t(L, 'agents.title')}</Text>
@@ -606,10 +603,10 @@ function listDrawn(el: Els, frame: Frame, view: AgentsView, actions: AgentsActio
   const rows = 3 + [...running, ...shownDone].reduce((n, item) => n + (item.kind === 'agent' ? tileRows(frame, item.agent) : taskRows()) + 0.6, 0) + (done.length > DONE_SHOWN ? 2 : 0) + (hiddenRunning ? 1.6 : 0) + (hiddenDone ? 1.6 : 0) + 3
   return capsule(el, frame, {
     key: 'agents',
-    // While nothing runs 리플이 floats at the head in calm water; while one runs the water holds
-    // still, its light where the title is (the pane redraws each second then).
+    // The light is where the title is. While nothing runs the water ripples calmly; while one runs it
+    // holds still (the pane redraws each second then).
     sea: idle
-      ? { tone: 'violet', ripples: 'calm', motes: true, reach: 110, at: { x: 1.5 * CELL_PX + face / 2, y: 9.5 + face / 2 } }
+      ? { tone: 'violet', ripples: 'calm', motes: true, reach: 110, at: { x: 1.5 * CELL_PX + 18, y: 20 } }
       : { tone: 'violet', reach: 120, at: { x: 1.5 * CELL_PX + 18, y: 20 } },
     rows,
     paddingY: 1,
@@ -1268,8 +1265,7 @@ function agentsTree(el: Els, frame: Frame, view: AgentsView, actions: AgentsActi
     return drawn ? openDrawn(el, frame, view, actions, agent, view.open.talk) : openText(el, frame, view, actions, agent, view.open.talk)
   }
   const items: Item[] = [...view.agents.map((agent): Item => ({ kind: 'agent', agent })), ...(view.tasks ?? []).map((task): Item => ({ kind: 'task', task }))]
-  // Empty, the pane has nothing to redraw it, so 리플이 can live out its idle loops here.
-  if (items.length === 0) return speak(el, frame, { key: 'agents', face: 'calm', size: GREET_SIZE, title: t(frame.lang, 'agents.emptyTitle'), line: t(frame.lang, 'agents.emptyBody') })
+  if (items.length === 0) return speak(el, frame, { key: 'agents', title: t(frame.lang, 'agents.emptyTitle'), line: t(frame.lang, 'agents.emptyBody') })
   const running = items.filter(itemLive).sort((a, b) => itemStart(a) - itemStart(b))
   const done = items.filter(i => !itemLive(i)).sort((a, b) => itemEnd(b) - itemEnd(a))
   const list = listed(running, done, view.showDone)

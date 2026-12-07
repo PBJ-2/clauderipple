@@ -3316,6 +3316,12 @@ test('log queries by session and reopening follows engine panes, not stale atoms
   b.panes.clear() // Host reload closed the pane without ui.close.
   await $.command.run({ command: 'ripple-log', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: '' })
   expect(b.panes.has('ripple-log')).toBe(true)
+  b.panes.add('ripple-limits')
+  const log = await $.ui.mount({ plugin: 'ripple', component: 'Pane', requestId: 'ripple-log', surface: 'desktop', props: { title: 'ClaudeRipple', isFocused: true, bodyColumns: 50, placement: 'inline', scroll: { offset: 0, bodyRows: 30 }, view: {} } })
+  await log.press({ key: 'log-close' })
+  expect(b.panes.has('ripple-log')).toBe(false)
+  expect(b.panes.has('ripple-limits')).toBe(true)
+  await log.unmount()
 })
 
 test('clear reloads router settings and resume restores cache age', async ($, on) => {
@@ -3867,7 +3873,7 @@ test('a poll that finds nothing new writes no state, and the band draws the same
   await ui.unmount()
 })
 
-// 2026-10-24: with workers running, 리플이 and the water stopped short and started over — the band
+// 2026-10-24: with workers running, the band's picture and the water stopped short and started over — the band
 // read the agent list, written on every agent step and tool call, and took each worker request as
 // its route. Each redraw is a new picture, so every one restarts the motion.
 test('workers do not redraw the band: it reads agent counts, not the list, and its route is the chat\'s own', async ($, on) => {
@@ -4332,7 +4338,8 @@ for (const outcome of ['submitted', 'drop', 'throw', 'refused'] as const) test(`
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${outcome === 'submitted' ? 'submitted' : 'failed'}`])
+  // After taking it the inbox is read again at once (it is empty now).
+  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${outcome === 'submitted' ? 'submitted' : 'failed'}`, 'poll:session-test'])
   expect(b.logs.join('\n')).not.toContain('private message')
 })
 
@@ -4340,9 +4347,15 @@ test('phone inbox handles offers in order and refuses a different session', asyn
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
   let wrong = false
+  // The host lists an offer until it is claimed, then no more.
+  let fresh = true
   on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
     const url = new URL(e.url)
-    if (url.pathname === '/api/phone-inbox') return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: wrong ? [{ sessionId: 'other', itemId: 'three', text: 'wrong' }] : [{ sessionId: 'session-test', itemId: 'one', text: 'first' }, { sessionId: 'session-test', itemId: 'two', text: 'second' }] }) } }
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = wrong ? [{ sessionId: 'other', itemId: 'three', text: 'wrong' }] : fresh ? [{ sessionId: 'session-test', itemId: 'one', text: 'first' }, { sessionId: 'session-test', itemId: 'two', text: 'second' }] : []
+      fresh = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
     const body = JSON.parse(e.init?.body ?? '{}')
     events.push(url.pathname.endsWith('/claim') ? `claim:${body.itemId}` : `result:${body.itemId}:${body.outcome}`)
     return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
@@ -4354,6 +4367,27 @@ test('phone inbox handles offers in order and refuses a different session', asyn
   wrong = true
   await b.clock.advance(1500)
   expect(events).toHaveLength(6)
+})
+
+// Send now with a stop: the host offers the message only once the stop is reported. It is taken in the same tick,
+// not on the next one (2026-12-01: the phone sat between the stopped turn and the next for a whole poll).
+test('phone inbox reads again at once after taking a stop, so the message behind it goes in the same tick', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '' }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push('poll'); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    const body = JSON.parse(e.init?.body ?? '{}')
+    events.push(url.pathname.endsWith('/claim') ? `claim:${body.itemId}` : `result:${body.itemId}`)
+    // The host offers the message once the stop's result is in.
+    if (url.pathname.endsWith('/result') && body.itemId === 'abort-1') listed = [{ sessionId: 'session-test', itemId: 'msg-1', text: 'now' }]
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['poll', 'claim:abort-1', 'result:abort-1', 'poll', 'claim:msg-1', 'submit:now', 'result:msg-1', 'poll'])
 })
 
 // A slash command from the phone: the host offers it as kind "command" (name, arguments in text) only to a mod that announced `caps=command`.

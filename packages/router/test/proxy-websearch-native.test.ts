@@ -4,6 +4,7 @@
 // id, the refusal stays. Drives the real CONNECT/TLS proxy against a local OpenAI-compatible
 // provider and a local Anthropic upstream.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -109,7 +110,7 @@ async function rig(webSearch: Config["webSearch"] | undefined) {
     return { text, record: requests.list(1)[0]! };
   }
 
-  return { cfg, routed, native, send, log: () => fs.readFileSync(logPath, "utf8"), stop: async () => {
+  return { cfg, routed, native, send, log: () => readLogged(logPath), stop: async () => {
     proxy.close(); agent.destroy();
     await Promise.all([backend, origin].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     fs.rmSync(home, { recursive: true, force: true });
@@ -143,7 +144,7 @@ test('webSearch "native" passes a search routed to a provider without server too
     assert.equal(out.record.refusal, undefined);
     assert.equal(out.record.account, "current");
     assert.match(out.record.note ?? "", /web search passed to Anthropic \(webSearch: native\)/);
-    assert.match(r.log(), /web search passed to Anthropic \(webSearch: native\): ollama-cloud runs no server tools; claude-haiku-5-5 sent unchanged/);
+    assert.match(await r.log(), /web search passed to Anthropic \(webSearch: native\): ollama-cloud runs no server tools; claude-haiku-5-5 sent unchanged/);
 
     // The rest of the slot keeps its route: the same model's ordinary request still goes to the provider.
     const turn = await r.send(turnBody("claude-haiku-5-5"));
@@ -167,6 +168,6 @@ test("with webSearch unset the same search is refused as before", async () => {
   const r = await rig(undefined);
   try {
     assertRefused(r, await r.send(searchBody("claude-haiku-5-5")));
-    assert.doesNotMatch(r.log(), /passed to Anthropic/);
+    assert.doesNotMatch(await r.log(), /passed to Anthropic/);
   } finally { await r.stop(); }
 });

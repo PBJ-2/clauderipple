@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/mark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="brand/mark.svg">
-    <img src="brand/mark.svg" width="120" height="120" alt="ClaudeRipple 마스코트 리플이: 속이 빈 파문 고리에 물마루가 말려 오른 모습">
-  </picture>
+  <img src="brand/app-icon.svg" width="120" height="120" alt="ClaudeRipple 앱 아이콘">
 </p>
 
 <h1 align="center">ClaudeRipple</h1>

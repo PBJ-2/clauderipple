@@ -1,9 +1,9 @@
 // Quick settings in the band. Each control applies immediately; the router dashboard owns
 // the full settings page. Setup reuses the judge and keep-warm controls below.
 //
-// The terminal draws 리플이's column (parts.tsx `speak`): one row per setting, its options as ●/○
-// words, then the way out to the dashboard. The desktop draws a capsule of the deep (kit.tsx): 리플이
-// at the head saying in one line what the settings do right now, the two ways out (all settings,
+// The terminal draws one column (parts.tsx `speak`): one row per setting, its options as ●/○
+// words, then the way out to the dashboard. The desktop draws a capsule of the deep (kit.tsx): a
+// head saying in one line what the settings do right now, the two ways out (all settings,
 // close) as drawn buttons at the top right, and four tiles, each a setting with its own picture of
 // how it stands and its control right there, so nothing is a tab away.
 
@@ -15,7 +15,7 @@ import { SKINS } from '../settings'
 import { DISPLAY, displayText } from './display'
 import { CELL_PX, TILE_PX } from './art'
 import type { TileArt } from './art'
-import { capsule, pill, pic, ripple, segmented, slider, toggle, well } from './kit'
+import { capsule, pill, pic, segmented, slider, toggle, well } from './kit'
 import { lookOf } from './look'
 import type { Word } from './look'
 import { action, actions, canDraw, dismiss, segmented as textSegmented, speak, toggle as textToggle } from './parts'
@@ -321,7 +321,7 @@ export function skinTile(el: Els, frame: Frame, view: SettingsView, a: SettingsA
   })
 }
 
-/** What 리플이 says the settings do right now, in a sentence or two. */
+/** What the settings do right now, in a sentence or two. */
 export function settingsSay(frame: Frame, d: Settings): string {
   const L = frame.lang
   const effort = d.effortAuto ? t(L, 'settings.sayAuto', { judge: judgeName(frame, d.judge) }) : t(L, 'settings.sayManual')
@@ -338,10 +338,10 @@ function settingsDrawn(el: Els, frame: Frame, view: SettingsView, a: SettingsAct
   const L = frame.lang
   const d = view.settings
   const k = lookOf(frame)
-  const face = 48
+  // Where the water's surface runs, px from the capsule's top: under the head's two lines, above the tiles.
+  const surface = 50
   const head = (
     <Box key="settings-head" flexDirection="row" alignItems="center" columnGap={2} width="100%" minWidth={0}>
-      {ripple(el, frame, 'settings', d.effortAuto ? 'calm' : 'drowsy', t(L, 'band.brand'), face)}
       <Box key="settings-say" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
         <Box flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap">
           <Text bold {...k.ink}>{t(L, 'settings.quick')}</Text>
@@ -366,8 +366,8 @@ function settingsDrawn(el: Els, frame: Frame, view: SettingsView, a: SettingsAct
   )
   return capsule(el, frame, {
     key: 'settings',
-    // 리플이 floats on the surface: the wave runs just under the head, the tiles below it.
-    sea: { tone: 'violet', ripples: 'calm', reach: 170, motes: true, wave: 19 * 0.5 + face + 9, at: { x: 1.5 * CELL_PX + face / 2, y: 19 * 0.5 + face / 2 } },
+    // The light rises behind the title: the wave runs just under the head, the tiles below it.
+    sea: { tone: 'violet', ripples: 'calm', reach: 170, motes: true, wave: surface, at: { x: 1.5 * CELL_PX + 18, y: surface / 2 } },
     rows: panelRows(frame, view),
     paddingY: 1,
     gap: 1,
@@ -385,7 +385,6 @@ export function renderSettings(el: Els, frame: Frame, view: SettingsView, a: Set
   const close = dismiss(el, frame, 'close', t(frame.lang, 'settings.close'), a.close, 'x')
   return speak(el, frame, {
     key: 'settings',
-    face: 'calm',
     title: t(frame.lang, 'band.brand'),
     aside: t(frame.lang, 'settings.quick'),
     blocks: [
