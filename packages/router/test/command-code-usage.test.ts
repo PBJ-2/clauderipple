@@ -371,4 +371,23 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
   const savedCli = (savedPayload!.providers as Record<string, Record<string, unknown>>).cc!;
   assert.equal(savedCli.transport, "cli");
   assert.deepEqual(savedCli.models, [savedModel]);
+  // Saving in CLI mode keeps the Studio key for switching back to Provider API.
+  assert.equal(savedCli.apiKey, "cmd_saved");
+  assert.equal(savedCli.cli, "/opt/cc/commandcode");
+
+  // Saving in Provider API mode keeps the custom executable path for switching back to CLI.
+  savedProvider = { type: "command-code", label: "Command Code", transport: "cli", apiKey: "cmd_saved", cli: "/opt/cc/commandcode", models: [savedModel] };
+  apiImpl = async () => ({ ok: true, models: [savedModel] });
+  savedPayload = undefined;
+  openCommandCodeProviderForm({ name: "cc", provider: savedProvider });
+  const form3 = modalForm!;
+  await new Promise((r) => setTimeout(r, 15));
+  const select3 = all(form3).find((n) => n.tag === "select")!;
+  select3.value = "provider";
+  await select3.trigger("change");
+  await form3.trigger("submit");
+  const savedApi = (savedPayload!.providers as Record<string, Record<string, unknown>>).cc!;
+  assert.equal("transport" in savedApi, false);
+  assert.equal(savedApi.apiKey, "cmd_saved");
+  assert.equal(savedApi.cli, "/opt/cc/commandcode");
 });

@@ -5414,7 +5414,9 @@ function openCommandCodeProviderForm({ name, provider }) {
       const key = name ?? uniqueName("command-code", next.providers);
       const savedKey = next.providers[key]?.apiKey;
       const enteredKey = keyInput.value.trim();
-      const apiKey = transport.value === "provider" ? (enteredKey || savedKey) : undefined;
+      // Each mode's connection settings outlive a switch to another mode, so switching back works
+      // again. Only Provider API sends the Studio key; only CLI-backed modes use the executable.
+      const apiKey = transport.value === "provider" ? (enteredKey || savedKey) : savedKey;
       const selectedModels = checklist.selected();
       // Live refreshes update effortLevels / wire / contextWindow directly; do not overwrite them
       // with stale saved fields via withSavedModelFields when the user explicitly refreshed.
@@ -5428,7 +5430,7 @@ function openCommandCodeProviderForm({ name, provider }) {
         ...(identity.checked ? {} : { identity: false }),
         ...(addendum ? { instructionsAppend: addendum } : {}),
         ...(limitsInput.checked ? {} : { limits: false }),
-        ...(transport.value !== "provider" && command.value.trim() ? { cli: command.value.trim() } : {}),
+        ...(command.value.trim() ? { cli: command.value.trim() } : {}),
         models,
       };
       const result = await configRequest(next);
