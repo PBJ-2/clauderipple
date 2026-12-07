@@ -2164,7 +2164,7 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs" | "laneItemMs">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
@@ -3087,7 +3087,7 @@ test("send-now on a busy Claude app session answers desktop_busy, and interrupts
 
 // Anthropic's server stopped marking our bridge posts as a person's (2026-11-18): the CLI ran none of them.
 // A Remote Control app session whose mod answers therefore takes plain text through the mod.
-function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number, extra: Partial<Pick<SessionsOptions, "modResultMs">> = {}) {
+function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number, extra: Partial<Pick<SessionsOptions, "modResultMs" | "laneItemMs">> = {}) {
   const posts: string[] = [];
   const history: unknown[] = [];
   const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
@@ -4973,4 +4973,13 @@ test("a mode change answers by the bridge again once the mod stops reporting the
   const started = performance.now();
   assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-gone"), { status: "applied", permissionMode: "default" });
   assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
+});
+
+test("a mode read-back never outlasts the lane: a bridge that answered late leaves the change applied when no report contradicts it", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000, { laneItemMs: 1_500 });
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => { await delay(400); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-late"), { status: "applied", permissionMode: "default" });
+  assert.ok(performance.now() - started < 1_500, "answered before the lane's deadline");
 });

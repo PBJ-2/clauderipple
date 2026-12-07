@@ -178,6 +178,8 @@ export interface SessionsOptions {
   sendNowResultMs?: number;
   /** How long a mode change through the bridge waits for the mod to read the new mode back (default 4 s). */
   modeReadbackMs?: number;
+  /** How long one lane item may hold the items behind it (default LANE_ITEM_MS, 15 s); tests shorten it. */
+  laneItemMs?: number;
   settingsJobExpiryMs?: number;
   /** Optional file-notification boundary; polling remains authoritative when unavailable. */
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
@@ -319,6 +321,8 @@ const SEND_NOW_RESULT_MS = 12_000;
 const STEER_LISTED_MS = 2_000;
 /** How long a mode change through the bridge waits for the mod to read the new mode back: two of its 1.5 s polls and some. */
 const MODE_READBACK_MS = 4_000;
+/** What a mode read-back leaves of the lane's deadline, for the answer to go out before the lane ends it. */
+const MODE_READBACK_MARGIN_MS = 500;
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -394,8 +398,9 @@ function alwaysSummary(updates: readonly AlwaysUpdate[]): string {
   return updates.flatMap(update => "rules" in update ? update.rules.map(rule => `${rule.toolName}(${rule.ruleContent})`) : [`권한 모드: ${MODE_NAMES[update.mode] ?? update.mode}`]).join("\n");
 }
 /** A lane item checks its token before every outgoing call; a setting change also checks it after
- * each await before recording. A message already handed on records its outcome regardless. */
-type LaneToken = { check(): void };
+ * each await before recording. A message already handed on records its outcome regardless.
+ * `remaining`: milliseconds left before the item's lane deadline (LANE_ITEM_MS) ends it. */
+type LaneToken = { check(): void; remaining(): number };
 /** How long one lane item may hold the items behind it, counted from when it starts. */
 const LANE_ITEM_MS = 15_000;
 /** After this long without the CLI's answer to an interrupt, Stop writes a "still waiting" log line (it never gives up). */
@@ -4372,14 +4377,17 @@ export class Sessions {
     this.sessionLanes.set(id, tail);
     const start = async (): Promise<void> => {
       let current = true;
+      // The deadline runs on a real timer, so the time left is read on the real clock too.
+      const startedAt = performance.now();
+      const deadlineMs = this.opts.laneItemMs ?? LANE_ITEM_MS;
       const token: LaneToken = { check: () => {
         if (!current || this.shuttingDown) throw new OutcomeUnknownError();
-      } };
+      }, remaining: () => deadlineMs - (performance.now() - startedAt) };
       const timer = setTimeout(() => {
         current = false;
         released.resolve();
         if (answerAtExpiry) result.reject(new OutcomeUnknownError());
-      }, LANE_ITEM_MS);
+      }, deadlineMs);
       try {
         token.check();
         result.resolve(await work(token));
@@ -4440,9 +4448,14 @@ export class Sessions {
       // Not in force by then: nothing is recorded, and the answer names the mode the session is in. No mod, or one
       // that predates the report: the bridge's answer stands, as before.
       if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId, this.now())) {
-        const seen = await this.modInbox.readMode(desktopId, mark, mode, this.opts.modeReadbackMs ?? MODE_READBACK_MS);
+        // Never past the lane's own deadline: a bridge that answered late leaves less time to read back, and the lane
+        // ending first turned an applied change into `unknown` (red team 2026-12-08). Cut short with no report, the
+        // bridge's answer stands, as before; a report that names another mode still overrules it.
+        const window = this.opts.modeReadbackMs ?? MODE_READBACK_MS;
+        const wait = Math.max(0, Math.min(window, turn.remaining() - MODE_READBACK_MARGIN_MS));
+        const seen = await this.modInbox.readMode(desktopId, mark, mode, wait);
         turn.check();
-        if (seen !== mode) {
+        if (seen !== mode && (seen !== undefined || wait >= window)) {
           (this.opts.log ?? console.error)(`[settings] mode ${mode} not read back for ${desktopId.slice(0, 8)}: ${seen ?? "no report"}`);
           return { status: "unknown", ...(seen && PERMISSION_MODES.includes(seen as PermissionMode) ? { permissionMode: seen as PermissionMode } : {}) };
         }
