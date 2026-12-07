@@ -54,6 +54,7 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
+import { AntigravityCliAdapter } from "./providers/antigravity-cli/index.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -302,6 +303,8 @@ export type ProxyDeps = {
   hold?: HoldGate;
   /** The folder the remote host keeps phone photos for app sessions in (`<host dir>/mod-photos`); tests inject a tmp dir. */
   modPhotosRoot?: string;
+  /** Test seam for the Antigravity CLI delegate's stall window, commit delay and ping cadence. */
+  antigravityCli?: { stallMs?: number; commitMs?: number; pingMs?: number };
 };
 
 export type Stats = {
@@ -335,6 +338,9 @@ export class Proxy {
   private readonly openaiAdapters = new Map<string, { key: string; adapter: OpenAiCompatibleAdapter }>();
   private readonly googleAdapters = new Map<string, { key: string; adapter: GoogleAdapter }>();
   private readonly grokAdapters = new Map<string, { key: string; adapter: GrokAdapter }>();
+  private readonly agyAdapters = new Map<string, { key: string; adapter: AntigravityCliAdapter }>();
+  /** Per Antigravity CLI provider: worker conversation → agy conversation id, kept across adapter rebuilds. */
+  private readonly agyConversations = new Map<string, Map<string, string>>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -570,6 +576,17 @@ export class Proxy {
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new GrokAdapter(name, cfg, this.deps.log);
     this.grokAdapters.set(name, { key, adapter });
+    return adapter;
+  }
+
+  private antigravityCli(name: string, cfg: Extract<Config["providers"][string], { type: "antigravity-cli" }>): AntigravityCliAdapter {
+    const key = providerKey(cfg);
+    const cur = this.agyAdapters.get(name);
+    if (cur && cur.key === key) return cur.adapter;
+    let conversations = this.agyConversations.get(name);
+    if (!conversations) this.agyConversations.set(name, conversations = new Map());
+    const adapter = new AntigravityCliAdapter(name, cfg, this.deps.log, { routerPort: this.deps.config().listen.port, ...(this.deps.antigravityCli ?? {}) }, conversations);
+    this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }
 
@@ -1061,6 +1078,10 @@ export class Proxy {
     // one route fallback per request.
     let unwrittenFallbackNote: string | undefined;
     let unwrittenSeen = false;
+    // Every route that came back unwritten in this request, so a walk down the ladder never returns
+    // to one: a delegate's decline is free (see below), and without this it could bounce between rungs.
+    const unwrittenTried = new Set<string>();
+    const triedKey = (r: Pick<Resolved, "provider" | "model">): string => `${r.provider}\0${r.model}`;
     // `failed` counts requests that did not get a proper response (vanished, upstream error,
     // provider error). A note alone is not a failure: adapters attach usage notes on success.
     const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"] }): void => {
@@ -1597,8 +1618,8 @@ export class Proxy {
               this.thinkingOrigins.dropKnownForeign(json, targetProvider);
             }
           }
-          // Only the Google adapter can return a turn unwritten, so only it pays for the copy.
-          if (!pristine && provider.type === "google") pristine = structuredClone(json);
+          // Only the Google adapter and the Antigravity CLI delegate can return a turn unwritten, so only they pay for the copy.
+          if (!pristine && (provider.type === "google" || provider.type === "antigravity-cli")) pristine = structuredClone(json);
           // Anthropic stores a thread's `output_config` and refuses a `continue` whose own differs
           // (400 "differing field(s): output_config"). A continue carries only its delta, so a
           // `[[ripple: x@xhigh]]` marker in the task prompt is not there to be read and the model
@@ -1757,12 +1778,13 @@ export class Proxy {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 const alreadyRetried = unwrittenSeen;
                 unwrittenSeen = true;
+                unwrittenTried.add(triedKey(route));
                 if (res.destroyed || res.writableEnded || res.headersSent) {
                   finish("0", 0, "client closed before quota fallback", true);
                   if (!res.destroyed && !res.writableEnded) res.destroy();
                   return;
                 }
-                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota") : null;
+                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota", unwrittenTried) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -1777,13 +1799,14 @@ export class Proxy {
                 const why = o.kind === "prompt-incompatible" ? "prompt" : "capacity";
                 const alreadyRetried = unwrittenSeen;
                 unwrittenSeen = true;
+                unwrittenTried.add(triedKey(route));
                 if (res.destroyed || res.writableEnded || res.headersSent) {
                   finish("0", 0, `client closed before ${why} fallback`, true);
                   if (!res.destroyed && !res.writableEnded) res.destroy();
                   return;
                 }
                 const fallback = !alreadyRetried && resolved
-                  ? this.unwrittenFallback(resolved, route, cfg, why) : null;
+                  ? this.unwrittenFallback(resolved, route, cfg, why, unwrittenTried) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -1815,6 +1838,78 @@ export class Proxy {
               if (using) this.pool.penalise(poolName, using.id, 0);
               else this.recordOutcome(route.provider, 0);
               finish("-", 0, `google error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
+              if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
+              else res.destroy();
+            }
+            return;
+          }
+          if (provider.type === "antigravity-cli") {
+            // A delegate, not a model wire (ARCHITECTURE §4d-iii): one whole `agy -p` task answers the
+            // worker's turn as a single text message. Only a subagent's own turn is taken — the
+            // `x-claude-code-agent-id` header is what tells it from the main session — so the main
+            // session, and Claude Code's side requests, can never drive Antigravity turn by turn.
+            const counting = path.startsWith("/v1/messages/count_tokens");
+            const refusal = counting ? undefined
+              : !subagent ? `ClaudeRipple: ${route.provider} (Antigravity CLI) runs worker tasks only. Use ${route.model} as a worker (subagent), not as the session's model.`
+              : route.kind !== "turn" ? `ClaudeRipple: ${route.provider} (Antigravity CLI) runs worker tasks only and does not answer Claude Code's ${route.kind} requests.`
+              : undefined;
+            if (refusal) {
+              const out = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: refusal } });
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              tag = `AGY-REFUSE ${route.tag}`;
+              finish("400", Buffer.byteLength(out), refusal, true, { ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "unroutable" });
+              return;
+            }
+            // agy keeps the conversation itself; Claude Code's own thread is not ours, so a `continue`
+            // is refused as on the translated providers and the CLI resends the turn whole.
+            const td = threadDecision(json);
+            if (td === "refuse") {
+              const out = JSON.stringify(THREAD_UNSUPPORTED);
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true, ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "thread-continue" });
+              return;
+            }
+            if (td === "strip") stripThreadFields(json);
+            const routeEffort = effortOf(json);
+            if (routeEffort) record.effort = routeEffort;
+            tag = `AGY ${route.tag} effort=${routeEffort ?? "-"}`;
+            try {
+              const o = await this.antigravityCli(route.provider, provider).handle(res, path, json, route.model, routeEffort, record.conversation ? { conversation: record.conversation } : {});
+              // 400 is a request this delegate cannot take (no task text, no working directory): not the provider's health.
+              if (!counting && o.modelUnavailable) {
+                // One model's quota is spent ("on this model"): that model rests, and the connection's
+                // other models — Claude beside Gemini — keep answering. Neither the provider-wide
+                // exhaustion nor the pool's cooldown hears it, since both rest every model.
+                this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
+              } else if (!counting && o.status > 0 && o.status !== 400) {
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                this.recordOutcome(route.provider, o.status);
+              }
+              if (o.unwritten) {
+                // Not signed in, quota spent, agy missing: nothing ran and nothing was written, so the
+                // route's own fallbacks (a worker ladder's next rung) may take the turn, once. A decline
+                // (a tool loop or no task text: agy never ran) says nothing about any provider and costs
+                // that one fallback nothing, so a ladder walks on past it even after an earlier refusal.
+                unwrittenTried.add(triedKey(route));
+                const fallback = (o.declined || !unwrittenSeen) && resolved && !res.headersSent && !res.destroyed
+                  ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried) : null;
+                if (!o.declined) unwrittenSeen = true;
+                if (fallback) {
+                  unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  route = fallback;
+                  continue;
+                }
+                if (!res.headersSent && !res.destroyed) {
+                  res.writeHead(o.unwritten.status, { ...o.unwritten.headers, "content-length": String(Buffer.byteLength(o.unwritten.body)) }).end(o.unwritten.body);
+                }
+                finish(String(o.status), Buffer.byteLength(o.unwritten.body), o.note, true);
+                return;
+              }
+              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}) });
+            } catch (e) {
+              this.recordOutcome(route.provider, 0);
+              finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
             }
@@ -2893,9 +2988,10 @@ export class Proxy {
   }
 
   /** Only configured route fallbacks, not another account or an invented provider. */
-  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota"): Resolved | null {
+  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota", tried?: ReadonlySet<string>): Resolved | null {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === attempted.provider && f.model === attempted.model) continue;
+      if (tried?.has(`${f.provider}\0${f.model}`)) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
       return {
         provider: f.provider, model: f.model, effort: f.effort ?? resolved.effort,

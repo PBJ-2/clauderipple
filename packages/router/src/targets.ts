@@ -11,6 +11,7 @@ import { resolveCompatibleCaps } from "./compat.ts";
 import { PRESETS } from "./presets.ts";
 import { CHATGPT_FALLBACK_MODELS } from "./providers/chatgpt/catalog.ts";
 import { GROK_EFFORT_LEVELS } from "./providers/grok/catalog.ts";
+import { AGY_EFFORT_LEVELS } from "./providers/antigravity-cli/index.ts";
 
 /** A provider can take routed requests unless it is an `anthropic` provider on a login without its
  * OAuth account pool (`accountPool: true` with `auth: "claude-code"`), which serves the OpenAI
@@ -201,6 +202,12 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
       // The proxy's listing gives each model its ladder (the probe saves it); a model it has not
       // described gets the common one, which is also what the adapter sends it.
       providers[name] = { default: [...GROK_EFFORT_LEVELS], ...(Object.keys(modelLevels).length ? { models: modelLevels } : {}) };
+      continue;
+    }
+    if (provider.type === "antigravity-cli") {
+      // A model listed as effort variants takes those levels (the probe saves them); one with no
+      // variants takes agy's own `--effort` ladder.
+      providers[name] = { default: [...AGY_EFFORT_LEVELS], ...(Object.keys(modelLevels).length ? { models: modelLevels } : {}) };
       continue;
     }
     const preset = provider.preset ? PRESETS.find((entry) => entry.id === provider.preset) : undefined;

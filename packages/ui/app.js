@@ -160,7 +160,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code", "antigravity-cli": "Antigravity CLI" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -252,6 +252,12 @@ function groupedModels(config) {
   }
   return groups;
 }
+// The Antigravity CLI delegate answers a subagent's turn only: the router refuses the main session's
+// turns and Claude Code's side requests (titles, search, compaction) for it. Its models are offered
+// where a worker is chosen — the worker slot, the ladder — and nowhere a session model is.
+function isDelegateProvider(provider) { return Boolean(provider) && provider.type === "antigravity-cli"; }
+function sessionModelGroups(config) { return groupedModels(config).filter((group) => !isDelegateProvider(group.provider)); }
+function slotModelGroups(groups, slot) { return slot === "subagent" ? groups : groups.filter((group) => !isDelegateProvider(group.provider)); }
 function presetById(id) { return presets.find((preset) => preset.id === id); }
 function modelEffortLevels(provider, model) {
   const entry = modelsOf(provider).find((item) => item.id === model);
@@ -268,6 +274,8 @@ function fallbackEffortLevels(provider, model) {
   if (provider.type === "chatgpt") return CHATGPT_ULTRA_MODELS.has(model) ? [...CHATGPT_EFFORT_LEVELS, "ultra"] : [...CHATGPT_EFFORT_LEVELS];
   // What the router's grok adapter sends a model the proxy's listing has not described.
   if (provider.type === "grok") return ["low", "medium", "high", "xhigh"];
+  // agy's own `--effort` ladder, for a model it lists without effort variants.
+  if (provider.type === "antigravity-cli") return ["low", "medium", "high", "xhigh", "max"];
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "openai-compatible") return provider.caps && provider.caps.reasoning === "effort" && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : [];
   return provider.caps && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : (preset && preset.effortLevels) || [];
@@ -1594,7 +1602,8 @@ function renderClientPickerModels(enabled) {
   if (!enabled) return;
   const box = $("#client-picker-models");
   const checked = new Set(((currentConfig.cli && currentConfig.cli.extraModels) || []).map((item) => item.model));
-  const groups = groupedModels(currentConfig);
+  // What this picker adds is chosen as the session's model, which a worker-only delegate refuses.
+  const groups = sessionModelGroups(currentConfig);
   const key = JSON.stringify([
     [...checked].sort(),
     groups.map((group) => [group.name, providerDisplayName(group.name, group.provider), group.models.map((model) => [
@@ -1802,7 +1811,9 @@ function renderModelSlots() {
   const nodes = MODEL_SLOTS.map((slot) => {
     const select = el("select", {});
     select.appendChild(el("option", { value: "", text: t("slots.slotDefault") }));
-    for (const group of groups) for (const model of group.models) {
+    // Only the worker slot runs subagents; a delegate's model in `main` or `smallFast` could only be refused.
+    const slotGroups = slotModelGroups(groups, slot);
+    for (const group of slotGroups) for (const model of group.models) {
       const option = el("option", { value: model.id, text: `${labelOf(model)} · ${providerDisplayName(group.name, group.provider)}` });
       if (chosen[slot] === model.id) option.selected = true;
       // `smallFast` is what a WebSearch runs on, so an inability to search is fatal there and
@@ -1813,8 +1824,10 @@ function renderModelSlots() {
       }
       select.appendChild(option);
     }
-    // A model the config names but no provider offers any more would otherwise vanish silently.
-    if (chosen[slot] && !allKnownModelIds(currentConfig).has(chosen[slot])) {
+    // A model the config names but no provider offers any more — or not in this slot — would
+    // otherwise vanish silently while it stays saved.
+    const offered = slotGroups.some((group) => group.models.some((model) => model.id === chosen[slot]));
+    if (chosen[slot] && !offered) {
       const orphan = el("option", { value: chosen[slot], text: `${chosen[slot]} (?)` });
       orphan.selected = true;
       select.appendChild(orphan);
@@ -1843,7 +1856,7 @@ function renderWebSearchSlot() {
     select.appendChild(native);
   }
   let found = false;
-  for (const group of groupedModels(currentConfig)) for (const model of group.models) {
+  for (const group of sessionModelGroups(currentConfig)) for (const model of group.models) {
     if (providerCannotSearch(group.name, model.id)) continue;
     // A Claude account searches on its own when routed to, but `serveWebSearch` has no backend for
     // that provider kind: named here, the search would quietly fall back to `smallFast`.
@@ -1953,7 +1966,8 @@ const CLASSIFIER_REFUSES_STAGE2 = new Set(["claude-sonnet-5-5", "claude-opus-5-5
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
 function classifierGroups(config) {
-  const groups = groupedModels(config);
+  // The classifier is one of Claude Code's own side requests, which the worker-only delegate refuses.
+  const groups = sessionModelGroups(config);
   for (const [name, provider] of Object.entries(config.providers || {})) {
     if (provider.type !== "anthropic" || !isTargetProvider(provider) || modelsOf(provider).length) continue;
     groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: labelOf(model) })) });
@@ -2836,7 +2850,9 @@ function claudeSelect(selected) {
 function targetSelect(route) {
   const select = el("select", {});
   select.appendChild(selectOption("", t("slots.passthrough")));
-  for (const group of groupedModels(currentConfig)) {
+  // A link answers every turn of its Claude model, the main session's included, which a worker-only
+  // delegate refuses; so the delegate's models are not offered as a target.
+  for (const group of sessionModelGroups(currentConfig)) {
     const optgroup = el("optgroup", { label: providerDisplayName(group.name, group.provider) });
     for (const model of group.models) optgroup.appendChild(selectOption(JSON.stringify([group.name, model.id]), labelOf(model)));
     select.appendChild(optgroup);
@@ -3141,6 +3157,8 @@ async function probeProvider(name, provider, onComplete) {
       ? { type: "command-code", name, ...(provider.transport ? { transport: provider.transport } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
+      : provider.type === "antigravity-cli"
+      ? { type: "antigravity-cli", ...(provider.cli ? { cli: provider.cli } : {}) }
       : {
         type: provider.type,
         url: provider.url,
@@ -3274,6 +3292,7 @@ function providerKind(name, provider) {
   if (provider.type === "chatgpt") return t("providers.chatgpt");
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity-acp" ? "Antigravity CLI (ACP)" : provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
+  if (provider.type === "antigravity-cli") return t("providers.agyDelegate");
   if (provider.type === "command-code") return provider.transport === "cli" ? t("providers.commandCodeKindCli") : provider.transport === "api" ? t("providers.commandCodeKindApi") : t("providers.commandCodeKindProvider");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
@@ -4807,6 +4826,7 @@ function openProviderChooser() {
     tile(t("providers.anthropic"), t("providers.anthropicHelp"), { kind: "anthropic" }),
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
+    tile(t("providers.agyDelegate"), t("providers.agyDelegateHelp"), { kind: "antigravity-cli" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
     tile("Command Code", t("providers.commandCodeTile"), { kind: "command-code" }),
   ], null, true);
@@ -5115,6 +5135,78 @@ function openGrokProviderForm(options) {
     applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), true);
     saveButton.disabled = true;
     try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); await offerPickerOn(pickerInput.checked && checkedModels.length > 0); }
+    catch (error) { toast(t("common.saveFailed"), true, error.message); }
+    finally { saveButton.disabled = false; }
+  });
+  form.appendChild(el("div", { class: "actions end" }, [el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }), saveButton]));
+  showModal(form, () => { formActive = false; });
+  void runProbe();
+}
+
+/**
+ * Gemini through the official Antigravity CLI, as a delegate for workers. Nothing to type: agy keeps
+ * its own sign-in. The form checks that agy is there, lists what `agy models` offers and saves the
+ * ticked models as workers. Never offered in the session's model picker: the router refuses a main
+ * session's turn for it.
+ */
+function openAntigravityCliProviderForm(options) {
+  let formActive = true;
+  const existing = options.provider;
+  const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyDelegate"), maxlength: "60" });
+  const result = el("div", { class: "probe-result" });
+  const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
+  let foundModels = modelsOf(existing);
+  const initialSelection = new Set(foundModels.map((model) => model.id));
+  let listed = false;
+  const modelArea = el("div", { class: "form-field" });
+  function renderModels(checked) {
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: false }));
+  }
+  renderModels(new Set(initialSelection));
+  async function runProbe() {
+    probeButton.disabled = true;
+    result.textContent = t("providers.checking");
+    try {
+      const response = await api("/api/providers/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "antigravity-cli", ...(existing && existing.cli ? { cli: existing.cli } : {}) }) });
+      if (!formActive) return;
+      const failed = response.auth === "missing" || response.auth === "missing-cli" ? t("providers.agySignInFirst") : t("providers.probeFailed");
+      result.replaceChildren(...[
+        el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
+        response.error ? el("div", { class: "small", text: response.error }) : null,
+      ].filter(Boolean));
+      if (Array.isArray(response.models) && response.models.length) {
+        const ticked = modelArea.querySelector(".model-picker").selected();
+        const tickedIds = ticked.map((model) => model.id);
+        const untouched = tickedIds.length === initialSelection.size && tickedIds.every((id) => initialSelection.has(id));
+        const keep = tickedAfterListing(!existing && !listed && untouched, tickedIds, response.models.map((model) => model.id));
+        listed = true;
+        foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
+        renderModels(keep);
+      }
+    } catch (error) { if (formActive) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
+    finally { if (formActive) probeButton.disabled = false; }
+  }
+  probeButton.addEventListener("click", () => void runProbe());
+  const form = el("div", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
+    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
+    el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
+    probeButton, result, modelArea,
+  ]);
+  const saveButton = el("button", { class: "btn", type: "button", "data-default-action": "", text: existing ? t("common.save") : t("providers.add") });
+  saveButton.addEventListener("click", async () => {
+    const typedName = nameInput.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    await pickerSaving.catch(() => {});
+    const next = clone(await latestConfig());
+    const providerName = existing ? options.name : uniqueName(typedName, next.providers);
+    const saved = existing && (next.providers[options.name] || existing);
+    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
+    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models")) : {};
+    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels };
+    applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
+    saveButton.disabled = true;
+    try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); }
     catch (error) { toast(t("common.saveFailed"), true, error.message); }
     finally { saveButton.disabled = false; }
   });
@@ -5532,6 +5624,7 @@ function openProviderForm(options) {
   if (isAnthropic) { openAnthropicProviderForm(options); return; }
   if (options.kind === "google" || (existing && existing.type === "google")) { openGoogleProviderForm(options); return; }
   if (options.kind === "grok" || (existing && existing.type === "grok")) { openGrokProviderForm(options); return; }
+  if (options.kind === "antigravity-cli" || (existing && existing.type === "antigravity-cli")) { openAntigravityCliProviderForm(options); return; }
   const nameInput = el("input", { value: displayName, maxlength: "60" });
   const keyInput = el("input", { type: "password", autocomplete: "off", placeholder: t("providers.keyPlaceholder") });
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
@@ -6795,8 +6888,10 @@ function modCompactModelItems() {
   const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: `Claude ${modCap(name)}` }));
   const seen = new Set(claude.map((item) => item.value));
   const groups = new Map();
+  // Compaction is a side request of the session, which a worker-only delegate refuses.
+  const delegates = new Set(((modState.options && modState.options.providers) || []).filter((provider) => isDelegateProvider(provider)).map((provider) => provider.name));
   for (const model of (modState.options && modState.options.models) || []) {
-    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model)) continue;
+    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model) || delegates.has(model.provider)) continue;
     seen.add(model.model);
     if (!groups.has(model.provider)) groups.set(model.provider, []);
     groups.get(model.provider).push({ value: model.model, label: model.name || model.model });

@@ -184,6 +184,24 @@ is permanent. ClaudeRipple offers the sign-in because others do and people asked
 this warning before it starts, and does nothing to hide the traffic. Use a secondary
 account if you use it at all.
 
+The **Antigravity CLI (delegate)** connection is the other way round and stays within what
+those terms allow: calling Antigravity "as a tool or subagent from another harness" and
+running it headless with `agy -p`. It is off until you add it, and it is for **workers
+only**. A worker's turn is handed to one complete `agy -p` task — Antigravity's own system
+prompt, agent loop and tools, run in the worker's working directory — and its final report
+comes back as the worker's single answer, followed by `git status --short` and
+`git diff --stat` when the folder is a git repository. Claude Code never drives Antigravity
+turn by turn: its system prompt and tools are not passed on, no tool call is relayed, and the
+main session's requests are refused. The sign-in stays inside `agy` (run `agy` once on the
+router host to sign in); ClaudeRipple holds no Google credential for it and starts `agy`
+with the router's environment, so build tools work, but without the provider keys, tokens
+and other secrets it holds and without a proxy setting that points at the router. Limits:
+no streaming of the intermediate steps (the worker shows one answer when the task ends),
+and edits land directly in the worker's working directory, so give workers that change
+files worktree isolation. Antigravity's own edits and commands happen inside `agy`, so
+Claude Code's permission prompts and hooks never see them; that comes with handing a whole
+task to another agent. A SendMessage follow-up continues the same Antigravity conversation.
+
 ### Can I use several ChatGPT accounts?
 
 Yes. Each `clauderipple login` (or **+ Add ChatGPT account** in the dashboard) adds one.
@@ -708,6 +726,7 @@ provider you configured is available the same way.
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
 | Google Gemini | Antigravity CLI (ACP) | Local CLI login with `agy acp --login` | discovered | Streamed replies and client tool calls |
+| Antigravity CLI (delegate) | official `agy` CLI, one headless task per worker turn | `agy`'s own sign-in | `agy models`, Gemini and Antigravity's Claude models, each as `agy-<id>` (one worker per model, effort variants as levels) | workers only, off by default; not a model wire — see the FAQ and [§4d-iii](docs/ARCHITECTURE.md#4d-iii-antigravity-cli-delegate-implemented-2026-12-07) |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | Command Code | Command Code Provider API (CLI-login modes optional) | Studio API key (or `COMMAND_CODE_API_KEY`); the opt-in modes use `commandcode login` | discovered from `/provider/v1/models` (CLI modes: `commandcode --list-models`) | client tools, per-model effort; in the CLI-login modes, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-provider-api--opt-in-cli-keycli-updated-2026-12-02)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |

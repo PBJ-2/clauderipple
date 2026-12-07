@@ -486,6 +486,8 @@ async function status(): Promise<void> {
   const p = await probe({ host: cfg.listen.host, port: cfg.listen.port, caPem: caPath, upstream: cfg.upstream });
   rows.push(["probe", `${p.ok ? "ok" : "FAIL"}: ${p.detail} (${p.ms}ms)`]);
   for (const [name, p2] of Object.entries(cfg.providers)) {
+    // A local CLI, not a host: there is nothing to dial.
+    if (p2.type === "antigravity-cli") { rows.push([`provider ${name}`, "local Antigravity CLI (agy)"]); continue; }
     if (p2.type === "command-code") {
       const mode = p2.transport === "cli" ? "cli" : p2.transport === "api" ? "api" : "provider";
       rows.push([`provider ${name}`, `${mode}: ${(await commandCodeReady(p2)).detail}`]);
