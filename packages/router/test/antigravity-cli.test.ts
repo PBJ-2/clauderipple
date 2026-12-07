@@ -333,6 +333,19 @@ test("one model's quota spent: an unwritten 429 that rests that model only, so t
   assert.match(served.outcome.unwritten!.body, /rate_limit_error/);
 });
 
+test("a model-scoped quota refusal rests only the model even when the words that say so are not the shown summary", async () => {
+  // The shown detail is the short error, which says nothing of scope; agy's stderr says "on this model".
+  const elsewhere = fakeAgy(`process.stderr.write("You have exhausted your quota on this model.\\n"); process.stderr.write('AGY_ERROR: {"short_error":"Quota exceeded.","model":"gemini-4-hydrogen-high"}\\n'); process.exit(3);`);
+  const first = await serve(adapter(elsewhere.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(first.outcome.modelUnavailable?.reason, "quota_exhausted");
+  assert.equal(first.outcome.exhaustion, undefined, "the connection's other models are not rested");
+  // A long message whose scope comes past the shown summary's 300 characters.
+  const long = fakeAgy(`process.stderr.write("You have exhausted your quota. ${"Details follow. ".repeat(30)}This limit applies on this model only.\\n"); process.exit(3);`);
+  const second = await serve(adapter(long.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(second.outcome.modelUnavailable?.reason, "quota_exhausted");
+  assert.equal(second.outcome.exhaustion, undefined);
+});
+
 test("the account's quota spent: the whole connection rests", async () => {
   // The AGY_ERROR JSON carries a `model` field; only agy's words decide the scope.
   const fake = fakeAgy(`process.stderr.write('AGY_ERROR: {"short_error":"You have exhausted your quota.","model":"gemini-4-hydrogen-high"}\\n'); process.exit(3);`);

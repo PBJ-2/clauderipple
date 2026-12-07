@@ -565,8 +565,23 @@ export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now(
     const rest = { reason: "quota_exhausted" as const, at: now, until: now + QUOTA_REST_MS };
     // Antigravity keeps a quota per model: "exhausted your quota on this model" leaves the
     // connection's other models (Claude beside Gemini) answering. Read from agy's own words only —
-    // a JSON field named `model` in the error says nothing about the scope.
-    if (MODEL_SCOPED.test(detail) || (model && detail.toLowerCase().includes(agyModelId(model).toLowerCase()))) {
+    // a JSON field named `model` in the error says nothing about the scope — but all of them, as
+    // the quota itself was read: the shown `detail` is one of them, redacted and cut at 300
+    // characters, and the words that name the scope may be another, or come later.
+    const errorText = (value: unknown): string => typeof value === "string" ? value
+      : value && typeof value === "object" && typeof (value as { message?: unknown }).message === "string" ? (value as { message: string }).message : "";
+    const words = [
+      errorText(run.agyError?.short_error),
+      errorText(run.agyError?.message),
+      errorText(result?.error),
+      result && result.status && !/^success$/i.test(result.status) ? `${result.status} ${result.response ?? ""}` : "",
+      run.stderr.split(/\r?\n/).filter((l) => !l.trim().startsWith("AGY_ERROR")).join("\n"),
+    ].filter(Boolean).join("\n");
+    // The model's own id counts only on a line that speaks of the quota: a progress line of agy's
+    // that names the model it runs says nothing about what ran out.
+    const id = model ? agyModelId(model).toLowerCase() : "";
+    const quotaNamesModel = !!id && words.split("\n").some((l) => RATE_LIMITED.test(l) && l.toLowerCase().includes(id));
+    if (MODEL_SCOPED.test(words) || quotaNamesModel) {
       return { status: 429, type: "rate_limit_error", unavailable: true, note: "agy model quota exhausted",
         modelUnavailable: rest,
         message: `Antigravity quota for this model is used up${detail ? `: ${detail}` : ""}` };
