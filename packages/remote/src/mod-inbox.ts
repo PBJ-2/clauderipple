@@ -18,6 +18,11 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
    */ rev?: number }
 /** A permission mode as a mod reads it from its engine (`default`, `bypassPermissions`) and reports it with its inbox read. */
 export const MOD_MODE = /^[A-Za-z]{1,30}$/;
+/**
+ * A mod that reported its engine's mode this recently is one that reports it: a mode change waits for a read that names
+ * it, and a single read without a mode (its engine read failed) does not turn the bridge's answer back into proof.
+ */
+export const MOD_MODE_RECENT_MS = 30_000;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
 export const MOD_CAPS: readonly string[] = ["command", "steer"];
 /**
@@ -180,10 +185,12 @@ export class ModInbox {
    */
   listen(sessionId: string, now: number, caps: readonly string[] = [], mode?: string): void {
     const before = this.active.get(sessionId);
+    // A read without a mode (its engine served none this once, or an older mod took over) leaves the last report: a mod
+    // that reported one within MOD_MODE_RECENT_MS still has a change checked by a read that names it (reportsMode).
     if (mode !== undefined && MOD_MODE.test(mode)) {
       this.modes.set(sessionId, { mode, seq: ++this.modeSeq, at: now });
       for (const heard of [...this.modeWaiters]) heard(sessionId);
-    } else this.modes.delete(sessionId); // A read without a mode (an older mod took over, or its engine served none): it reports none now.
+    }
     // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.active.set(sessionId, Math.max(before ?? now, now));
@@ -224,12 +231,17 @@ export class ModInbox {
   }
 
   /**
-   * Whether the session's mod reports its engine's permission mode now: its last read carried one, within
-   * MOD_CONNECTED_MS. A mod that predates the report, or one back after a gap that has not read since, reports none.
+   * Whether the session's mod reports its engine's permission mode: a read carried one within MOD_MODE_RECENT_MS, so a
+   * mode change waits for one that names it. A mod that predates the report, or one silent about it that long, reports none.
    */
   reportsMode(sessionId: string, now: number): boolean {
     const report = this.modes.get(sessionId);
-    return report !== undefined && now - report.at <= MOD_CONNECTED_MS;
+    return report !== undefined && now - report.at <= MOD_MODE_RECENT_MS;
+  }
+
+  /** The permission mode the session's mod last reported, whenever that was. */
+  lastMode(sessionId: string): string | undefined {
+    return this.modes.get(sessionId)?.mode;
   }
 
   /** Where mode reports stand now: a report numbered past this one came after this moment. */

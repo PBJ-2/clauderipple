@@ -4444,22 +4444,23 @@ export class Sessions {
       const mark = this.modInbox.modeMark();
       turn.check();
       // The bridge's answer is no proof: it answered for a change the app never made (experiment 1b, s5). A Claude app
-      // session's mod reports the mode its engine holds with each inbox read, so the change counts once it reads back.
-      // Not in force by then: the change is not recorded, and the answer names the mode the session is in. No mod, or one
-      // that predates the report: the bridge's answer stands, as before.
-      if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId, this.now())) {
-        // Never past the lane's own deadline: a bridge that answered late leaves less time to read back, and the lane
-        // ending first turned an applied change into `unknown` (red team 2026-12-08). Cut short with no report, the
-        // bridge's answer stands, as before; a report that names another mode still overrules it.
+      // session's mod reports the mode its engine holds with each inbox read, so the change counts only once a read after
+      // the bridge's answer names it. None does in the window (the mod's reads carried no mode, or the lane left too
+      // little time): `unknown`, naming the mode last read, never `applied` on silence (red team 2026-12-08). A mod that
+      // has not reported a mode within MOD_MODE_RECENT_MS (none, or one that predates the report): the bridge's answer stands.
+      if (this.modInbox.reportsMode(desktopId, this.now())) {
+        // Never past the lane's own deadline: the answer comes from this lane, so it must come before the lane ends.
         const window = this.opts.modeReadbackMs ?? MODE_READBACK_MS;
         const wait = Math.max(0, Math.min(window, turn.remaining() - MODE_READBACK_MARGIN_MS));
         const seen = await this.modInbox.readMode(desktopId, mark, mode, wait);
         turn.check();
-        if (seen !== mode && (seen !== undefined || wait >= window)) {
+        if (seen !== mode) {
           (this.opts.log ?? console.error)(`[settings] mode ${mode} not read back for ${desktopId.slice(0, 8)}: ${seen ?? "no report"}`);
-          const inForce = seen !== undefined && PERMISSION_MODES.includes(seen as PermissionMode) ? seen as PermissionMode : undefined;
-          // The mode the mod read is the session's: the list shows it, not the one confirmed before.
-          if (inForce && inForce !== r.confirmedSettings?.permissionMode) this.recordMode(r, inForce);
+          const last = seen ?? this.modInbox.lastMode(desktopId);
+          const inForce = last !== undefined && PERMISSION_MODES.includes(last as PermissionMode) ? last as PermissionMode : undefined;
+          // A mode the mod read after the change is the session's: the list shows it, not the one confirmed before. One
+          // read before it only names the last mode known; the list is left as it was.
+          if (seen !== undefined && inForce && inForce !== r.confirmedSettings?.permissionMode) this.recordMode(r, inForce);
           return { status: "unknown", ...(inForce ? { permissionMode: inForce } : {}) };
         }
       }

@@ -4962,10 +4962,20 @@ test("a second Send Now on a steer the mod already claimed is refused, not joine
   assert.equal(await first, APP_ID);
 });
 
-test("a mode change answers by the bridge again once the mod stops reporting the mode", async t => {
-  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+test("a single read without a mode does not make the bridge's answer proof: the change is unknown, naming the mode last read", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
   (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => {};
   f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  // The engine served no mode this once (its read failed): the mod still reports modes, so the change waits for one.
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-gap"), { status: "unknown", permissionMode: "bypassPermissions" });
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "default").length, 0, "no mode change is published");
+});
+
+test("a mode change answers by the bridge again once the mod has reported no mode for half a minute", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => {};
+  f.sessions.modInbox.listen(APP_ID, Date.now() - 31_000, ["command", "steer"], "bypassPermissions");
   // An older mod took over: its reads carry no mode.
   f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
   const started = performance.now();
@@ -4973,12 +4983,12 @@ test("a mode change answers by the bridge again once the mod stops reporting the
   assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
 });
 
-test("a mode read-back never outlasts the lane: a bridge that answered late leaves the change applied when no report contradicts it", async t => {
+test("a mode read-back never outlasts the lane, and silence in the time left is no proof: unknown, naming the mode last read", async t => {
   const f = appRcModFixture(t, 500, undefined, undefined, 5_000, { laneItemMs: 1_500 });
   (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => { await delay(400); };
   f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
   const started = performance.now();
-  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-late"), { status: "applied", permissionMode: "default" });
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-late"), { status: "unknown", permissionMode: "bypassPermissions" });
   assert.ok(performance.now() - started < 1_500, "answered before the lane's deadline");
 });
 
