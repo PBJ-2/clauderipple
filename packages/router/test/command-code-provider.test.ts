@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ import { DEFAULTS, providerFor, validate, type Config } from "../src/config.ts";
 import { UpstreamHealth } from "../src/health.ts";
 import { Logger } from "../src/log.ts";
 import { Proxy } from "../src/proxy.ts";
-import { commandCodeExecutable, handleCommandCode, listCommandCodeModels, windowsBatchCommand } from "../src/providers/command-code/index.ts";
+import { commandCodeCliRuntime, commandCodeExecutable, handleCommandCode, killCommandCodeTree, listCommandCodeModels, windowsBatchCommand } from "../src/providers/command-code/index.ts";
 import { handleCommandCodeProvider, probeCommandCodeProvider } from "../src/providers/command-code/provider.ts";
 import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { RequestLog } from "../src/requestlog.ts";
@@ -287,6 +288,93 @@ send({ type: "result", subtype: "success", stopReason: "end_turn", finalText: "o
   await nextDone;
   assert.deepEqual(cacheJson.usage, { input_tokens: 45, cache_read_input_tokens: 20, cache_creation_input_tokens: 15, output_tokens: 12 });
   assert.equal(outcomes.at(-1)!.usage?.cacheWrite, 15);
+});
+
+test("Command Code CLI turn settles on its deadline and on a stop match while a leftover child holds stdout", { skip: process.platform === "win32", timeout: 20_000 }, async (t) => {
+  // A Windows `.cmd` shim killed without its tree leaves the CLI holding stdout. Here the injected kill
+  // ends only the launched process, and its own `sleep` child keeps the pipe open the same way.
+  const dir = await mkdtemp(join(tmpdir(), "clauderipple-command-code-tree-"));
+  const cli = join(dir, "commandcode");
+  const modeFile = join(dir, "mode");
+  const pidFile = join(dir, "pids");
+  const grandchildren: number[] = [];
+  t.after(async () => {
+    for (const pid of grandchildren) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(cli, `#!${process.execPath}
+const { readFileSync, appendFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+JSON.parse(readFileSync(3, "utf8"));
+const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+const model = process.argv[process.argv.indexOf("--model") + 1];
+const holder = spawn("sleep", ["30"], { stdio: ["ignore", "inherit", "ignore"] });
+appendFileSync(${JSON.stringify(pidFile)}, holder.pid + "\\n");
+const send = (d) => process.stdout.write(JSON.stringify(d) + "\\n");
+const ev = (type, data) => send({ type: "event", event: { type, ...data } });
+send({ type: "clauderipple_ready", tools: [] });
+ev("model_request_start", { model });
+ev("text_delta", { delta: mode === "stop" ? "keep</block>tail" : "partial" });
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+
+  const runtime = { ...commandCodeCliRuntime };
+  t.after(() => { Object.assign(commandCodeCliRuntime, runtime); });
+  const killed: NodeJS.Signals[] = [];
+  commandCodeCliRuntime.killTree = (child, signal) => { killed.push(signal); child.kill("SIGKILL"); };
+
+  const cfg = { type: "command-code" as const, transport: "cli" as const, cli };
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c: string) => { body += c; });
+    req.on("end", () => {
+      void handleCommandCode(req, res, req.url!, JSON.parse(body) as AnthropicRequest, model, "command-code", cfg, new Logger(null, 1e6, 1, false), "turn");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const send = (extra: Record<string, unknown>) => fetch(`http://127.0.0.1:${addr.port}/v1/messages`, {
+    method: "POST",
+    body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "hi" }], ...extra }),
+  });
+  const trackPids = async () => {
+    for (const pid of (await readFile(pidFile, "utf8")).split("\n").filter(Boolean).map(Number)) {
+      if (!grandchildren.includes(pid)) grandchildren.push(pid);
+    }
+  };
+
+  await writeFile(modeFile, "hang");
+  commandCodeCliRuntime.timeoutMs = 300;
+  const hung = await (await send({})).text();
+  await trackPids();
+  assert.match(hung, /overloaded_error/);
+  assert.match(hung, /timed out/);
+  assert.equal(killed[0], "SIGKILL");
+  killed.length = 0;
+
+  await writeFile(modeFile, "stop");
+  commandCodeCliRuntime.timeoutMs = 60_000;
+  const stopped = await (await send({ stop_sequences: ["</block>"] })).text();
+  await trackPids();
+  assert.match(stopped, /"stop_reason":"stop_sequence"/);
+  assert.doesNotMatch(stopped, /tail/);
+  assert.equal(killed[0], "SIGTERM");
+});
+
+test("Command Code kills the whole Windows process tree with taskkill and falls back to the shell", () => {
+  const calls: { file: string; args: readonly string[] }[] = [];
+  const kills: (NodeJS.Signals | number | undefined)[] = [];
+  const child = { pid: 4242, exitCode: null, signalCode: null, kill: (s?: NodeJS.Signals | number) => { kills.push(s); return true; } } as unknown as ChildProcess;
+  killCommandCodeTree(child, "SIGTERM", "win32", (file, args, _opts, done) => { calls.push({ file, args }); done(null); });
+  assert.deepEqual(calls, [{ file: "taskkill", args: ["/pid", "4242", "/T", "/F"] }]);
+  assert.deepEqual(kills, []);
+  killCommandCodeTree(child, "SIGTERM", "win32", (_file, _args, _opts, done) => done(new Error("access denied")));
+  assert.deepEqual(kills, ["SIGKILL"]);
+  killCommandCodeTree(child, "SIGTERM", "darwin", () => assert.fail("taskkill is Windows-only"));
+  assert.deepEqual(kills, ["SIGKILL", "SIGTERM"]);
 });
 
 test("Command Code Windows shim discovery prefers .cmd/.bat/.exe over POSIX script and rejects metacharacters", async () => {

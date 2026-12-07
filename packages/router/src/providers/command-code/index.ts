@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { access, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,7 +21,6 @@ import { readCommandCodeCatalog } from "./catalog.ts";
 import { handleCommandCodeProvider } from "./provider.ts";
 import { normalizeStopSequences, readCommandCodeKey, resolveProviderKey, StopSequenceFilter, validateCommandCodeKey } from "./shared.ts";
 
-const TIMEOUT_MS = 5 * 60_000;
 const MOD_PATH = fileURLToPath(import.meta.url.replace(/index\.(ts|js)$/, "mod.$1"));
 const CLI_PATH = [
   dirname(process.execPath),
@@ -39,6 +38,29 @@ export class CommandCodeCliError extends Error {
     this.code = code;
   }
 }
+
+type RunFile = (file: string, args: readonly string[], opts: { windowsHide: boolean; timeout: number }, done: (error: Error | null) => void) => unknown;
+
+/**
+ * Ends a CLI turn's process. On Windows the npm `.cmd` shim runs the CLI under `cmd.exe`, so killing
+ * only the shell leaves the CLI alive and holding stdout; `taskkill /T /F` ends the whole tree. It
+ * must run while the shell is still alive, since the tree is found through its pid.
+ */
+export function killCommandCodeTree(
+  child: ChildProcess, signal: NodeJS.Signals, platform: NodeJS.Platform = process.platform, run: RunFile = execFile,
+): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (platform === "win32" && child.pid !== undefined) {
+    run("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 10_000 }, (error) => {
+      if (error) child.kill("SIGKILL");
+    });
+    return;
+  }
+  child.kill(signal);
+}
+
+/** The CLI turn's deadline and how its process tree is ended; tests replace these. */
+export const commandCodeCliRuntime = { timeoutMs: 5 * 60_000, killTree: killCommandCodeTree };
 
 export function isWindowsBatch(executable: string, platform: NodeJS.Platform = process.platform): boolean {
   return platform === "win32" && /\.(cmd|bat)$/i.test(executable);
@@ -321,9 +343,18 @@ async function handleCommandCodeCli(
   const deadline = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, TIMEOUT_MS);
+  }, commandCodeCliRuntime.timeoutMs);
   let child: ReturnType<typeof spawn> | undefined;
   let closed: Promise<number | null> | undefined;
+  let lines: ReturnType<typeof createInterface> | undefined;
+  // Ends the CLI and stops reading it. A process the kill missed (a Windows shim's CLI child) may keep
+  // stdout open; closing the reader and the pipe on our side lets the turn settle anyway.
+  const stopChild = (signal: NodeJS.Signals): void => {
+    if (!child) return;
+    commandCodeCliRuntime.killTree(child, signal);
+    lines?.close();
+    child.stdout?.destroy();
+  };
   let workDir: string | undefined;
   try {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(model)) throw new Error("Invalid Command Code model ID.");
@@ -350,8 +381,6 @@ async function handleCommandCodeCli(
         stdio: ["ignore", "pipe", "ignore"],
         shell: true,
         windowsHide: true,
-        signal: controller.signal,
-        killSignal: "SIGKILL",
       });
     } else {
       child = spawn(executable, args, {
@@ -359,11 +388,12 @@ async function handleCommandCodeCli(
         env: childEnv,
         stdio: ["ignore", "pipe", "ignore", "pipe"],
         windowsHide: true,
-        signal: controller.signal,
-        killSignal: "SIGKILL",
       });
     }
     const command = child;
+    lines = createInterface({ input: command.stdout!, crlfDelay: Infinity });
+    controller.signal.addEventListener("abort", () => stopChild("SIGKILL"), { once: true });
+    if (controller.signal.aborted) stopChild("SIGKILL");
     let launchError: NodeJS.ErrnoException | undefined;
     command.on("error", (error) => { launchError = error; });
     closed = new Promise<number | null>((resolve) => { command.once("close", resolve); });
@@ -380,7 +410,7 @@ async function handleCommandCodeCli(
     let content: AnthropicBlock[] = [];
     let hasText = false;
     const blocked = new Map<string, string>();
-    for await (const line of createInterface({ input: command.stdout!, crlfDelay: Infinity })) {
+    for await (const line of lines) {
       // Command Code may print startup notices before its NDJSON.
       if (!line.startsWith("{")) continue;
       const frame = JSON.parse(line) as Frame;
@@ -413,7 +443,7 @@ async function handleCommandCodeCli(
           if (matched !== undefined) {
             stopMatched = matched;
             emit(mapper.finish(matched));
-            command.kill("SIGTERM");
+            stopChild("SIGTERM");
             break;
           }
         }
@@ -506,7 +536,7 @@ async function handleCommandCodeCli(
       },
     };
   } catch (error) {
-    child?.kill("SIGKILL");
+    stopChild("SIGKILL");
     await closed;
     if (clientClosed || res.destroyed) return { status: 0, bytes, note: "client closed" };
     if (mapper.isFinished && !mapper.failure) {
