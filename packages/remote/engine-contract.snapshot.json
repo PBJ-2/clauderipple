@@ -32,6 +32,7 @@
    "session.root",
    "session.usage",
    "settings.read",
+   "state.get",
    "store.delete",
    "store.get",
    "store.keys",
@@ -273,6 +274,12 @@
    "members": {
     "()#06a4da7520": "(SettingsObjectRead?) => Promise<Readonly<Record<string, unknown>>>",
     "()#d30b4fabd4": "(SettingsKeyRead) => Promise<unknown>"
+   }
+  },
+  "$.state.get": {
+   "role": "both",
+   "members": {
+    "()": "<P extends \"engine\", K extends string>(StateRef<P, K>) => Promise<StateRead<StateValue<P, K>>>"
    }
   },
   "$.store.delete": {
