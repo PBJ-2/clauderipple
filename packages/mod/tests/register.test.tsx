@@ -42,7 +42,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void>; cwd?: string; apiMessages?: unknown[] } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void>; cwd?: string; apiMessages?: unknown[]; sessionId?: () => string } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -124,7 +124,8 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   const registered: { name: string; prompt: string; disallowedTools?: readonly string[]; description: string }[] = []
   on('agent.register', ($, e) => { registered.push(e); return { value: { agent: 'ripple:' + e.name } } })
   on('command.list', () => ({ value: [{ name: 'clear', description: 'Clear', source: 'builtin' }, { name: 'compact', description: 'Compact', source: 'builtin' }, { name: 'model', description: 'Model', source: 'builtin' }] }))
-  on('session.id', () => ({ value: 'session-test' }))
+  // `sessionId`: the id bound now, as the engine answers it (a /clear moves it); one that throws is a failed read.
+  on('session.id', () => ({ value: options.sessionId?.() ?? 'session-test' }))
   on('session.model', () => ({ value: model }))
   on('session.messages', ($, e) => ({ value: (e.as === 'api' ? options.apiMessages ?? [] : e.agentId && options.agentMessages ? options.agentMessages(e.agentId) : options.messages ?? MESSAGES) as never }))
   // `engineWindow`: the window the session's own breakdown measures against, as /context gives it.
@@ -5567,7 +5568,8 @@ test('live activity: a terminal session of the same CLI reports nothing', async 
 })
 
 test('live activity: work queued before a /clear is sent under the old conversation\'s session and generation, the new one\'s under its own', async ($, on) => {
-  const b = boundaries(on, {}, DESKTOP)
+  let bound = 'session-test'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
   const pushes = activityPushes(on)
   http(on)
   on('tool.call', () => ({ result: 'ok' }) as never)
@@ -5577,6 +5579,7 @@ test('live activity: work queued before a /clear is sent under the old conversat
   await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
   // The clear lands inside the 60 ms push window: nothing of turn-1 has left yet.
   expect(pushes).toHaveLength(0)
+  bound = 'session-new'
   await $.classic.SessionStart({ source: 'clear', session_id: 'session-new' } as never)
   await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
   await $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
@@ -5588,6 +5591,85 @@ test('live activity: work queued before a /clear is sent under the old conversat
   expect(statuses).toContain('session-test@0:turn-1:idle')
   expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('session-new@1:'))).toBe(true)
   expect(statuses.some(s => s.startsWith('session-new@1:turn-1'))).toBe(false)
+})
+
+test('live activity: after a /clear whose SessionStart names the conversation left behind, the new work goes under the id the session answers now', async ($, on) => {
+  // As seen live (2026-12-07): the process went on as cli-new, but SessionStart named cli-old, and every row of the
+  // current conversation was filed under the superseded one, so its own row showed nothing.
+  let bound = 'cli-old'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(1_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  const first = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  await b.clock.advance(1_000)
+  await first
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(100)
+  bound = 'cli-new'
+  await $.classic.SessionStart({ source: 'clear', session_id: 'cli-old' } as never)
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  const second = $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  // While it runs, the current conversation's own id carries the running row and the line.
+  const runningB = pushes.flatMap(p => (p.tools ?? []).map(row => ({ ...row, at: `${p.session}@${p.generation}` }))).filter(row => row.input?.file_path === '/work/b.md')
+  expect(runningB.map(row => `${row.at}:${row.state}`)).toEqual(['cli-new@1:running'])
+  expect(pushes.at(-1)).toMatchObject({ session: 'cli-new', generation: 1, status: { turnId: 'turn-2', phase: 'tool', tool: { name: 'Read' } } })
+  await b.clock.advance(1_000)
+  await second
+  await $.turn.complete({ turnId: 'turn-2', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  // The earlier generation's rows stay under the old id; nothing of the new one is relabelled to it.
+  expect(where('/work/a.md')).toEqual(['cli-old@0'])
+  expect(where('/work/b.md')).toEqual(['cli-new@1'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}@${p.generation}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses.filter(s => s.includes('turn-1')).every(s => s.startsWith('cli-old@0:'))).toBe(true)
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('cli-new@1:'))).toBe(true)
+  expect(statuses).toContain('cli-new@1:turn-2:idle')
+  expect(pushes.some(p => p.session === 'cli-old' && p.generation === 1)).toBe(false)
+})
+
+test('live activity: a hook whose session read fails falls back to the id SessionStart named for its conversation', async ($, on) => {
+  let bound: string | null = 'cli-old'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => { if (bound === null) throw new Error('not bound'); return bound } })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  bound = null
+  await $.classic.SessionStart({ source: 'resume', session_id: 'cli-named', seconds_since_last_response: 120, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' } as never)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const sessions = [...new Set(pushes.map(p => `${p.session}@${p.generation}`))]
+  expect(sessions).toEqual(['cli-named@1'])
+  expect(rowsOf(pushes, pushes.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!.state).toBe('done')
+})
+
+test('live activity: an id that moves without a SessionStart files the later work under the new id, the earlier under the old', async ($, on) => {
+  let bound = 'cli-a'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  bound = 'cli-b'
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  expect(where('/work/a.md')).toEqual(['cli-a@0'])
+  expect(where('/work/b.md')).toEqual(['cli-b@0'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses).toContain('cli-a:turn-1:idle')
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('cli-b:'))).toBe(true)
 })
 
 test('live activity: a call\'s time starts again when its permission ask is answered, so the wait is not its time; a refused call has no time', async ($, on) => {

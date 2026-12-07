@@ -2978,7 +2978,8 @@ export const register: Register = on => {
       if (e.source === 'clear') clearedTo = e.session_id
       if (['clear', 'resume', 'fork'].includes(e.source)) {
         generation++
-        // The phone's live line: work of the conversation before this one keeps that conversation's session id.
+        // The phone's live line: each hook files its work under the id `$.session.id()` answers as it fires; the id
+        // this event names is only the fallback for a hook whose read failed (after a /clear or resume it can be the old one).
         try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
         judgeSequence++
         // A count that started in the old chat must not land in this one.
