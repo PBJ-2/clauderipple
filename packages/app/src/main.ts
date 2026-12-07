@@ -64,8 +64,19 @@ const POLL_MS = 5000;
  * version on every poll and replaced itself about every two seconds (Discord report). The
  * package.json beside the tray's dist/ is the one build-npm writes the published version into; a
  * checkout keeps it in packages/app; a packaged build carries it in its bundle and needs no help.
+ *
+ * Read once, at start: the code in memory is the version this tray runs. An npm install over the
+ * same folder rewrites package.json under a running tray, and a fresh read then claimed the new
+ * version, so the old tray never relaunched (0.12.49 left a Dec 4 tray running without its
+ * suspend hook, 2026-12-08).
  */
+let startVersion: string | null = null;
 function trayVersion(): string {
+  startVersion ??= readTrayVersion();
+  return startVersion;
+}
+
+function readTrayVersion(): string {
   let beside: string | null = null;
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")) as { version?: unknown };
@@ -1861,6 +1872,7 @@ app.on("activate", () => {
 });
 
 app.whenReady().then(async () => {
+  trayVersion(); // fix the version this process runs before any install can rewrite package.json
   L = STRINGS[uiLang()];
   handleScheme(uiRoot(), adminUrl);
   wireBridge();
