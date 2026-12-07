@@ -41,7 +41,7 @@ import { SendQueue, WithdrawnError, type QueueItem } from "./queue.ts";
 import { ModInbox, type ModOffer, type ModOutcome, type ModReason } from "./mod-inbox.ts";
 import { modPhotoText, readModPhotoText, removeModPhotos, writeModPhotos } from "./mod-photos.ts";
 import { SettingsJobs, settingsEffort, settingsModel, type SettingsJob, type SettingsJobOutcome } from "./settings-jobs.ts";
-import { DesktopSettings, type AppSettings } from "./desktop-settings.ts";
+import { DesktopSettings, type AppPlace, type AppSettings } from "./desktop-settings.ts";
 import { DESKTOP_STARTING, LAUNCH_BACKGROUND, LAUNCH_CAP, LAUNCH_OFFER_MS, LAUNCH_PROMPT_MAX, LAUNCH_REFUSED, LAUNCH_REFUSED_COOLDOWN_MS, LAUNCH_RESTARTED, LAUNCH_RESULT_MS, LAUNCH_SETTINGS_DIFFER, LAUNCH_TITLE_MAX, LAUNCH_UNKNOWN, LAUNCH_ADOPTION_MS, LAUNCH_ADOPTION_GIVE_UP_MS, LaunchOffers, launchEnded, launchSummary, type LaunchDecline, type LaunchOffer, type LaunchResultBody, type LaunchState } from "./desktop-create.ts";
 import type { Decision, PermissionQueue } from "./permissions.ts";
 import { PERMISSION_MODES, type AlertBody, type Attention, type AttentionReason, type PermissionMode, type Question, type Effort, type EventBody, type Figures, type Isolation, type SessionEvent, type SessionState, type SessionSummary, type ToolCall } from "./protocol.ts";
@@ -231,6 +231,8 @@ export function modelArg(model: string, effort: Effort | null): { model: string;
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const oneLine = (s: string, n = 200): string => { const l = s.split("\n").find((x) => x.trim()) ?? ""; return l.length > n ? l.slice(0, n - 1) + "…" : l; };
+/** How far before a launch's claim a transcript may say it began and still be taken as possibly its child's (launchOwnsCli). */
+const LAUNCH_CLOCK_SLACK_MS = 5_000;
 /** Whether a folder is `base` itself: the same path, or the same real folder (another spelling or a link to it). */
 function sameFolder(base: string): (other: string) => boolean {
   const real = (value: string): string | null => { try { return fs.realpathSync(value); } catch { return null; } };
@@ -3857,17 +3859,44 @@ export class Sessions {
    * it. Such an id is written only through the app (its mod, the queue), never resumed through the SDK: the app may
    * be running it, and the create's row takes it over once bound. A session the parent started otherwise is held the
    * same way while the launch is pending (ten minutes after its claim at most): the app's records cannot tell the two apart.
+   *
+   * The app records are cached for 3 s, so a child whose transcript shows before its record does could be missed. A CLI
+   * whose transcript began after the claim, in the launch's folder, is decided on its record read fresh instead: held
+   * when that record names the child or the launch's parent as its starter, and also when it cannot be read (none yet,
+   * mid-write) while the launch is pending, since nothing then says it is not the child.
    */
   private launchOwnsCli(cli: string): boolean {
     if (!this.desktopSettings) return false;
+    let transcript: { cwd: string; createdAt: number } | null | undefined;
+    const started = (): { cwd: string; createdAt: number } | null => {
+      if (transcript !== undefined) return transcript;
+      transcript = null;
+      try { if (this.desktop?.has(cli)) { const { summary } = this.desktop.continuation(cli); transcript = { cwd: summary.cwd, createdAt: summary.createdAt }; } }
+      catch { /* no readable transcript: nothing new to hold it for */ }
+      return transcript;
+    };
+    let fresh: { appSessionId: string; place: AppPlace } | undefined | null = null;
+    const record = (): { appSessionId: string; place: AppPlace } | undefined => fresh === null ? (fresh = this.desktopSettings!.freshRecordFor(cli)) : fresh;
     for (const r of this.records.values()) {
       const launch = r.desktopLaunch;
       if (!launch || r.sdkSessionId || launch.phase !== "claimed" && launch.phase !== "started" && launch.phase !== "unknown") continue;
-      if (launch.childAppId) { if (this.desktopSettings.cliSessionIdFor(launch.childAppId) === cli) return true; continue; }
+      const pending = this.now() - launch.at <= LAUNCH_ADOPTION_GIVE_UP_MS;
+      // Begun after the claim (a little slack for the clocks the transcript's times come from), in the launch's folder.
+      const own = started();
+      const suspect = pending && !!own && own.createdAt >= launch.at - LAUNCH_CLOCK_SLACK_MS && sameFolder(r.cwd)(own.cwd);
+      if (launch.childAppId) {
+        if (this.desktopSettings.cliSessionIdFor(launch.childAppId) === cli) return true;
+        if (!suspect) continue;
+        const found = record();
+        if (!found || found.appSessionId === launch.childAppId) return true;
+        continue;
+      }
       // No child named: only while a late result may still name one (the mod sends it again for ten minutes at most).
-      if (this.now() - launch.at > LAUNCH_ADOPTION_GIVE_UP_MS) continue;
+      if (!pending) continue;
       const parentApp = this.desktopSettings.appSessionIdFor(launch.parent);
-      if (parentApp && this.desktopSettings.appPlaceFor(cli)?.spawnedFrom === parentApp) return true;
+      if (!suspect) { if (parentApp && this.desktopSettings.appPlaceFor(cli)?.spawnedFrom === parentApp) return true; continue; }
+      const found = record();
+      if (!found || !parentApp || found.place.spawnedFrom === parentApp) return true;
     }
     return false;
   }

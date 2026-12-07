@@ -15,6 +15,7 @@ import { PermissionQueue } from "../src/permissions.ts";
 import { MessageReceipts, OutcomeUnknownError } from "../src/receipts.ts";
 import { LAUNCH_BACKGROUND, LaunchOffers, launchSummary, validLaunchClaim, validLaunchResult } from "../src/desktop-create.ts";
 import type { DesktopProcess } from "../src/desktop.ts";
+import type { DesktopSettings } from "../src/desktop-settings.ts";
 import type { SessionSummary } from "../src/protocol.ts";
 import { claudeAppData } from "./app-data.ts";
 
@@ -577,6 +578,7 @@ test("a pending launch's child under its own CLI id is never resumed through the
   const [offer] = f.sessions.launchOffers.pending(PARENT);
   f.sessions.launchClaim(offer!.launchId, offer!.rev);
   // The app started it (its record says this parent did), but the mod's result has not come; its process has not registered.
+  readAppRecordsLate(f);
   f.child({ extra: { spawnedFrom: { sessionId: `local_${PARENT}` } } });
   f.registry.delete(CHILD);
   f.clock.value += 3_001;
@@ -653,4 +655,48 @@ test("a refusal after the create was said unknown replaces the follow-ups' unkno
   assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "deny" }), true);
   assert.match(f.sessions.summaryOf(id)?.queue?.find(item => item.id === "follow-24")?.error ?? "", /시작하지 못했습니다/, "the refusal, not the stale unknown");
   assert.equal(f.boundary.starts.length, 0);
+});
+
+/** The sidebar reads the app's records now, the host's settings 2 s later: from 1 s later on the two disagree. */
+function readAppRecordsLate(f: ReturnType<typeof fixture>): void {
+  f.clock.value += 3_001;
+  f.sessions.list();
+  f.clock.value += 2_000;
+  (f.sessions as unknown as { desktopSettings: DesktopSettings }).desktopSettings.freshRecordFor(PARENT);
+}
+
+test("a pending launch's child whose app record the 3 s cache has not read yet is still never resumed through the SDK", async t => {
+  const f = fixture(t);
+  f.mod();
+  const created = f.create("create-25");
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  // The app's records were last read moments before the child's was written: the sidebar reads them again (its 3 s
+  // are up) and lists the child, while the host's read of them is still inside its own 3 s.
+  readAppRecordsLate(f);
+  f.child({ extra: { spawnedFrom: { sessionId: `local_${PARENT}` } } });
+  f.registry.delete(CHILD);
+  f.clock.value += 1_000;
+  await assert.rejects(Promise.resolve().then(() => f.sessions.send(CHILD, "raw-25", "hello from the list")), /시작되는 중/);
+  assert.equal(f.boundary.starts.length, 0, "no SDK resume on the child's CLI id");
+  f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP });
+  const id = await created;
+  await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound");
+  assert.equal(f.boundary.starts.length, 0);
+});
+
+test("a session begun after the claim in the launch's folder, whose fresh record names another starter, is not held", async t => {
+  const f = fixture(t);
+  f.mod();
+  void f.create("create-26").catch(() => {});
+  await waitFor(() => f.sessions.launchOffers.pending(PARENT).length === 1);
+  const [offer] = f.sessions.launchOffers.pending(PARENT);
+  f.sessions.launchClaim(offer!.launchId, offer!.rev);
+  readAppRecordsLate(f);
+  f.child({ extra: { spawnedFrom: { sessionId: "local_someone-else" } } });
+  f.registry.delete(CHILD);
+  f.clock.value += 1_000;
+  assert.equal(await f.sessions.send(CHILD, "raw-26", "hello"), CHILD);
+  await waitFor(() => f.boundary.starts.length === 1, "an unrelated session resumes as it always did");
 });

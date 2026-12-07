@@ -52,6 +52,18 @@ export class DesktopSettings {
     return value && { ...value };
   }
 
+  /**
+   * The app's record for `cliSessionId` read from the folder now, bypassing the 3 s cache: its app session id and
+   * place, or undefined when no record names it (none yet, one mid-write, or two naming it). For a decision that a
+   * record written a moment ago must not miss (a pending launch's child: sessions.ts launchOwnsCli).
+   */
+  freshRecordFor(cliSessionId: string): { appSessionId: string; place: AppPlace } | undefined {
+    this.refresh();
+    const settings = this.current.get(cliSessionId);
+    const place = this.places.get(cliSessionId);
+    return settings && place ? { appSessionId: settings.appSessionId, place: { ...place } } : undefined;
+  }
+
   appSettingsFor(cliSessionId: string): AppSettings | undefined {
     if (this.now() - this.at >= 3000) this.refresh();
     const value = this.current.get(cliSessionId);
