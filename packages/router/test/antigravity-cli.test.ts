@@ -135,7 +135,7 @@ test("the model and effort agy is given: the variant for a listed level, --effor
   assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", "medium", MODELS), { model: "gemini-pro-orchestrator", effort: "medium" });
   assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", undefined, MODELS), { model: "gemini-pro-orchestrator" });
   const args = agyArgs({ task: "--not an option", model: "m", effort: "high", conversation: "c-1" });
-  assert.deepEqual(args.slice(0, -2), ["--output-format", "stream-json", "--mode", "auto", "--sandbox", "--model", "m", "--effort", "high", "--conversation", "c-1", "--print-timeout", "0"]);
+  assert.deepEqual(args.slice(0, -2), ["--output-format", "stream-json", "--mode", "auto", "--model", "m", "--effort", "high", "--conversation", "c-1", "--print-timeout", "0"]);
   assert.deepEqual(args.slice(-2), ["-p", "Task:\n--not an option"], "the prompt is last and cannot be read as an option");
   assert.ok(!args.includes("--dangerously-skip-permissions"));
 });

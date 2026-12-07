@@ -242,7 +242,6 @@ export function agyArgs(opts: { task: string; model: string; effort?: string; co
   return [
     "--output-format", "stream-json",
     "--mode", "auto",
-    "--sandbox",
     "--model", opts.model,
     ...(opts.effort ? ["--effort", opts.effort] : []),
     ...(opts.conversation ? ["--conversation", opts.conversation] : []),

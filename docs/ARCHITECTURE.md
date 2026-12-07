@@ -2672,13 +2672,16 @@ the worker's working directory — and Claude Code gets back one assistant text 
 - **Working directory:** ` - Primary working directory: <path>` (or `Working directory:`) from the
   environment block of the worker's system prompt. Missing or not an existing directory → 400, nothing
   runs anywhere else.
-- **argv, no shell:** `--output-format stream-json --mode auto --sandbox --model <m> [--effort <e>]
+- **argv, no shell:** `--output-format stream-json --mode auto --model <m> [--effort <e>]
   [--conversation <id>] --print-timeout 0 -p <task>`. The prompt is last so it is the prompt whether
   agy reads it as `-p`'s value or as the first positional argument (a task starting with `-` gets a
   `Task:` line in front). `--mode auto` because agy's own mode text says `accept-edits` auto-approves
   edits but *prompts for commands*, while `auto` auto-approves edits and safe commands and prompts only
   on irreversible actions; a headless run soft-denies what would prompt (changelog). Never
-  `--dangerously-skip-permissions`. `--sandbox` keeps agy's terminal restrictions on.
+  `--dangerously-skip-permissions`. No `--sandbox` (owner, 2026-12-07): agy's terminal sandbox blocks
+  network access and files outside the workspace, so installs and many test suites fail, and the
+  other workers run unsandboxed in their folder too. A sandbox the user enables in agy's own
+  `settings.json` still applies, since headless runs honour it.
 - **No total limit, a stall limit.** agy runs with `--print-timeout 0`; the process group is killed
   (Windows: `taskkill /T /F`) when nothing — no stream-json event, no stderr byte — arrives for 10
   minutes (529 overloaded, retryable), or when the client disconnects. Concurrent worker turns each run
