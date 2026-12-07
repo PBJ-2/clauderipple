@@ -1853,9 +1853,66 @@ async function runPhoneCommand($: EngineInterface, admin: string, itemId: string
   } finally { phoneCommandRunning = false }
 }
 
+/**
+ * Claims the phone's stop and runs it: `$.turn.abort` on the main turn the mod saw start. False when the host
+ * gave it to no one (409). Throws on any other claim or result answer, as the inbox run does.
+ */
+async function takePhoneStop($: EngineInterface, admin: string, session: string, itemId: string): Promise<boolean> {
+  const claimAt = await $.clock.now()
+  const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId }) })
+  if (claim.status === 409) return false
+  if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
+  let outcome: 'submitted' | 'failed' = 'failed'
+  let reason: InboxReason = 'late'
+  try {
+    const now = await $.clock.now()
+    // A claim answered this late is not run: the host may be close to giving up on it.
+    if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
+      reason = 'threw'
+      if (await stopTurn($)) outcome = 'submitted'; else reason = 'no-turn'
+    }
+  } catch { /* `reason` stays `threw` (or `late`) */ }
+  const status = await postInboxResult($, admin, itemId, outcome, reason)
+  // 409: the host already gave this offer up; that is no poll failure, so polling goes on.
+  if (status !== 200 && status !== 409) throw new Error(`inbox result HTTP ${status}`)
+  return true
+}
+
+let stopsPolling = false
+/**
+ * A tick that finds the inbox run still busy (a steer waits for the running turn's next step, which may be
+ * minutes of tool calls; a submit hook is slow) reads the inbox for a stop alone and runs it. The phone's Stop
+ * expired unread after 6 s while a steer waited, and the turn ran on (red team 2026-12-08). The read is also
+ * the host's heartbeat. Everything else stays for the inbox run, which takes one thing at a time, in order.
+ */
+async function pollPhoneStops($: EngineInterface): Promise<void> {
+  if (stopsPolling) return
+  stopsPolling = true
+  try {
+    if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') return
+    if (await $.clock.now() < inboxRetryAt) return
+    const session = await $.session.id()
+    const admin = await adminUrl($)
+    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
+    if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
+    const offers = object(JSON.parse(list.text)).offers
+    if (!Array.isArray(offers)) throw new Error('invalid inbox response')
+    for (const raw of offers) {
+      const offer = object(raw)
+      if (offer.kind !== 'abort') continue
+      if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId)) throw new Error('invalid inbox offer')
+      if (await $.session.id() !== session) return
+      await takePhoneStop($, admin, session, offer.itemId)
+    }
+  } catch {
+    inboxRetryAt = await $.clock.now() + 15_000
+    await report($, 'phone inbox', 'request failed')
+  } finally { stopsPolling = false }
+}
+
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
 async function pollPhoneInbox($: EngineInterface): Promise<void> {
-  if (inboxPolling) return
+  if (inboxPolling) { await pollPhoneStops($); return }
   inboxPolling = true
   try {
     // Only the app's own CLI process types a phone message in (measured 2026-10-27: the app sets
@@ -1886,6 +1943,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
         // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
         if (phoneCommandRunning && kind !== 'abort') continue
+        if (kind === 'abort') { if (await takePhoneStop($, admin, session, offer.itemId)) took = true; continue }
         const claimAt = await $.clock.now()
         const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
         if (claim.status === 409) continue
@@ -1904,8 +1962,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
               continue
             }
             reason = 'threw'
-            if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted'; else reason = 'no-turn' }
-            else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
+            if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
             else {
               // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
               // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.

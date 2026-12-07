@@ -38,7 +38,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void> } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -148,6 +148,8 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('prompt.submit', ($, e) => {
     submitted.push(e.text); contexts.push(e.context ?? [])
     const action = options.phoneSubmit?.(e.text)
+    // A submit that enters later (a steer waits for the running turn's next step).
+    if (action instanceof Promise) return action.then(() => ({ text: e.text }))
     if (action === 'throw') throw new Error('private prompt text must not be logged')
     if (typeof action === 'object') return action
     return action === 'drop' ? { drop: 'not accepted' } : { text: e.text }
@@ -4396,6 +4398,34 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
   ])
   expect(events[0]).toBe('poll:caps=command,steer')
 })
+// A steer resolves only as it enters the running turn, at its next step: minutes of tool calls. The phone's Stop
+// meanwhile must still be read and run, not expire unread while the turn goes on (red team 2026-12-08).
+test('a phone Stop is read and run while a steer waits to enter the running turn', async ($, on) => {
+  const events: string[] = []
+  let enter: (() => void) | undefined
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return new Promise<void>(resolve => { enter = resolve }) } })
+  on('turn.abort', ($, e) => { events.push(`abort:${e.turnId}`); return { value: undefined } })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push('poll'); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  await b.clock.advance(1500)
+  expect(events.filter(e => e !== 'poll')).toEqual(['claim:{"itemId":"steer-1"}', 'submit:also check the docs'])
+  // The steer waits; the host offers the phone's Stop.
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW }]
+  await b.clock.advance(1500)
+  expect(events.filter(e => e !== 'poll').slice(2)).toEqual(['claim:{"itemId":"abort-1"}', 'abort:turn-running', 'result:{"itemId":"abort-1","outcome":"submitted"}'])
+  // The steer settles later and reports its own result.
+  enter!()
+  await b.clock.settle()
+  expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}', 'result:{"itemId":"steer-1","outcome":"submitted"}'])
+})
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })
@@ -4594,24 +4624,25 @@ test('a claim response delayed past the safe window never submits the message', 
 test('phone inbox skips overlapping polls and backs off after a failed request', async ($, on) => {
   const b = boundaries(on, {}, { env: APP_ENV })
   let calls = 0
-  let release: (() => void) | undefined
+  const release: (() => void)[] = []
   on('http.fetch', { url: /\/api\/phone-inbox/ }, async () => {
-    calls++
-    if (calls === 1) await new Promise<void>(resolve => { release = resolve })
-    if (calls === 1) return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
+    const call = ++calls
+    // The inbox run hangs, and so does the stop-only read the next tick makes beside it.
+    if (call <= 2) await new Promise<void>(resolve => { release.push(resolve) })
+    if (call === 1) return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
     return { value: { ok: true, status: 200, headers: {}, text: '{"offers":[]}' } }
   })
   http(on)
   await start($)
   await b.clock.advance(1500)
   await b.clock.advance(4500)
-  expect(calls).toBe(1)
-  release!()
+  expect(calls).toBe(2)
+  for (const done of release) done()
   await b.clock.settle()
   await b.clock.advance(13_500)
-  expect(calls).toBe(1)
-  await b.clock.advance(1500)
   expect(calls).toBe(2)
+  await b.clock.advance(1500)
+  expect(calls).toBe(3)
 })
 
 // Settings jobs use another app process, and only after the host grants its claim.
