@@ -36,12 +36,12 @@ export const LAUNCH_TITLE_MAX = 59;
  * only: never the parent's conversation. Shown in the Claude app above the person's own words.
  * FIRST DRAFT, not yet through the Korean copy review.
  */
-export const LAUNCH_BACKGROUND = "이 세션은 휴대폰의 Ripple Remote에서 시작되었습니다. 아래 작업은 사용자가 휴대폰에서 보낸 첫 메시지이며, 이 세션의 대화는 휴대폰과 Claude 데스크톱 앱에서 함께 이어집니다.";
+export const LAUNCH_BACKGROUND = "이 세션은 휴대폰의 리플 리모트에서 시작되었습니다. 아래 작업은 사용자가 휴대폰에서 보낸 첫 메시지이며, 대화는 휴대폰과 컴퓨터의 Claude 앱 양쪽에서 이어집니다.";
 
-/** FIRST DRAFTS, not yet through the Korean copy review. */
-export const LAUNCH_REFUSED = "Claude 앱이 새 세션을 시작하지 않았습니다. 다시 시도해 주세요.";
-export const LAUNCH_UNKNOWN = "Claude 앱에서 새 세션이 시작되었는지 확인할 수 없습니다. Claude 앱에서 확인해 주세요.";
-export const LAUNCH_RESTARTED = "새 세션을 시작하기 전에 호스트가 다시 시작되었습니다. 다시 보내 주세요.";
+/** Reviewed copy (2026-12-08, 문구검수_ClaudeRipple_폰새세션). */
+export const LAUNCH_REFUSED = "Claude 앱에서 새 세션을 시작하지 못했습니다. 다시 시도해 주세요.";
+export const LAUNCH_UNKNOWN = "새 세션이 시작되었는지 알 수 없습니다. Claude 앱에서 새 세션이 생겼는지 확인해 주세요.";
+export const LAUNCH_RESTARTED = "새 세션을 시작하기 전에 호스트가 다시 시작되어 세션이 만들어지지 않았습니다. 첫 메시지를 다시 보내 주세요.";
 export const DESKTOP_STARTING = "새 세션이 아직 시작되는 중입니다. 잠시 후 다시 시도해 주세요.";
 export const LAUNCH_SETTINGS_DIFFER ="새 세션이 요청한 것과 다른 모델이나 추론 강도로 시작되었습니다. Claude 앱에서 확인해 주세요.";
 

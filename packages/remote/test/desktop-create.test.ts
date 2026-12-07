@@ -280,7 +280,7 @@ test("a lost result is answered unknown, never retried; a resend stays unknown; 
   assert.equal(f.sessions.launchOffers.pending(PARENT).length, 0, "never offered again");
   assert.equal(f.boundary.starts.length, 0, "never an SDK session in its place");
   // A message for it is refused, not queued behind a session nobody knows exists.
-  assert.throws(() => f.sessions.send(id, "after-unknown", "and then?"), /확인할 수 없습니다/);
+  assert.throws(() => f.sessions.send(id, "after-unknown", "and then?"), /알 수 없습니다/);
   // The mod's result, sent again later, is still the truth.
   assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP }), true);
   f.child();
@@ -298,8 +298,8 @@ test("the app refusing the start fails the create and sends that parent's next c
   const [offer] = f.sessions.launchOffers.pending(PARENT);
   f.sessions.launchClaim(offer!.launchId, offer!.rev);
   f.sessions.launchResult({ launchId: offer!.launchId, outcome: "refused", reason: "deny" });
-  await assert.rejects(created, /시작하지 않았습니다/);
-  await assert.rejects(f.create("create-6"), /시작하지 않았습니다/, "a resend gets the same answer");
+  await assert.rejects(created, /시작하지 못했습니다/);
+  await assert.rejects(f.create("create-6"), /시작하지 못했습니다/, "a resend gets the same answer");
   assert.equal(f.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP }), false, "a refused launch is not turned into a start");
   f.mod();
   await f.create("create-7");
@@ -367,11 +367,11 @@ test("a host restart: an unclaimed offer was never called (failed, not retried);
   const rows = after.sessions.list().filter(s => s.origin === "host");
   assert.equal(rows.length, 2);
   await assert.rejects(after.create("claimed-1"), OutcomeUnknownError, "claimed before the restart: unknown, never started again");
-  await assert.rejects(after.create("unclaimed-1"), /다시 시작되었습니다/, "never offered after the restart: failed, never started");
+  await assert.rejects(after.create("unclaimed-1"), /다시 시작되어/, "never offered after the restart: failed, never started");
   assert.equal(after.sessions.launchOffers.pending(PARENT).length, 0);
   assert.equal(after.boundary.starts.length, 0);
   const failed = rows.find(s => s.desktopCreate?.phase === "failed")!.id;
-  assert.throws(() => after.sessions.send(failed, "late-1", "are you there?"), /다시 시작되었습니다/, "nothing waits on a session that was never started");
+  assert.throws(() => after.sessions.send(failed, "late-1", "are you there?"), /다시 시작되어/, "nothing waits on a session that was never started");
   // The mod sends its result again after the restart: the claimed one is the child's after all.
   assert.equal(after.sessions.launchResult({ launchId: offer!.launchId, outcome: "started", childId: CHILD_APP }), true);
   after.child();
