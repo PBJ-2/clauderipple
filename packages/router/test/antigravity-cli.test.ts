@@ -162,6 +162,15 @@ test("the working directory comes from the environment block, in either spelling
   assert.equal(workingDirectory("nothing here"), undefined);
 });
 
+test("a custom agent prompt that names another checkout does not move the task out of the worker's environment block", () => {
+  const agentPrompt = "You review code. The main checkout is described like this:\n - Primary working directory: /repo/main\nNever edit it.";
+  const environment = "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /repo/.claude/worktrees/agent-1\n - Is a git repository: true";
+  assert.equal(workingDirectory([{ type: "text", text: "You are Claude Code." }, { type: "text", text: agentPrompt }, { type: "text", text: environment }]), "/repo/.claude/worktrees/agent-1");
+  assert.equal(workingDirectory(`${agentPrompt.replace("Primary working", "Working")}\n<env>\nWorking directory: /w/env\n</env>`), "/w/env");
+  // With no environment heading at all, the last such line is Claude Code's, not the prompt's.
+  assert.equal(workingDirectory(`${agentPrompt}\n\n - Primary working directory: /w/last`), "/w/last");
+});
+
 test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
   const kept = {
     PATH: "/bin", Path: "C:\\x", HOME: "/h", LC_ALL: "C", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a",

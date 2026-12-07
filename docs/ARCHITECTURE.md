@@ -2677,8 +2677,11 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `clauderipple-ladder` line removed. Claude Code's system prompt and tool definitions are never
   passed on. A `thread: continue` is refused (THREAD_UNSUPPORTED) like on the translated providers.
 - **Working directory:** ` - Primary working directory: <path>` (or `Working directory:`) from the
-  environment block of the worker's system prompt. Missing or not an existing directory → 400, nothing
-  runs anywhere else.
+  environment block of the worker's system prompt: the first such line under the last `# Environment`
+  heading or `<env>` tag, else the last such line anywhere. Claude Code appends that block after the
+  agent's own prompt, so a custom agent prompt that mentions another checkout on such a line cannot
+  send agy there (red-team, 2026-12-07; the first match anywhere did). Missing or not an existing
+  directory → 400, nothing runs anywhere else.
 - **argv, no shell:** `--output-format stream-json --mode auto --model <m> [--effort <e>]
   [--conversation <id>] --print-timeout 0 -p <task>`. The prompt is last so it is the prompt whether
   agy reads it as `-p`'s value or as the first positional argument (a task starting with `-` gets a

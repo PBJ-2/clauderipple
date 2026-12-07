@@ -258,18 +258,38 @@ function laterTurn(messages: unknown): boolean {
   return Array.isArray(messages) && messages.some((message: Message | null) => message?.role === "assistant");
 }
 
+const PRIMARY_CWD = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/gm;
+const OLDER_CWD = /^[ \t]*(?:-[ \t]*)?Working directory:[ \t]*(.+?)[ \t]*$/gm;
+
+/** The last match of `pattern` in `text`. */
+function lastMatch(pattern: RegExp, text: string): string | undefined {
+  let found: string | undefined;
+  for (const match of text.matchAll(pattern)) found = match[1];
+  return found;
+}
+
 /**
  * The worker's working directory, from the environment block Claude Code writes into a subagent's
- * system prompt (` - Primary working directory: /path`, or `Working directory: /path` in older CLIs).
- * A worktree-isolated worker is told its worktree there.
+ * system prompt (`# Environment` … ` - Primary working directory: /path`, or `<env>` …
+ * `Working directory: /path` in older CLIs). A worktree-isolated worker is told its worktree there.
+ *
+ * Claude Code appends that block after the agent's own prompt, so it is read under the last
+ * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
+ * that mentions the main checkout ("Primary working directory: /repo", in a brief or an example)
+ * comes earlier and must not send agy to edit the wrong checkout.
  */
 export function workingDirectory(system: unknown): string | undefined {
   const text = typeof system === "string"
     ? system
     : Array.isArray(system) ? system.map((block: Block) => (typeof block?.text === "string" ? block.text : "")).join("\n") : "";
-  const match = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/m.exec(text)
-    ?? /^[ \t]*(?:-[ \t]*)?Working directory:[ \t]*(.+?)[ \t]*$/m.exec(text);
-  return match ? match[1] : undefined;
+  const block = Math.max(text.lastIndexOf("# Environment"), text.lastIndexOf("<env>"));
+  if (block >= 0) {
+    // The block's own line: the first one after its heading.
+    const section = text.slice(block);
+    const found = section.matchAll(PRIMARY_CWD).next().value?.[1] ?? section.matchAll(OLDER_CWD).next().value?.[1];
+    if (found) return found;
+  }
+  return lastMatch(PRIMARY_CWD, text) ?? lastMatch(OLDER_CWD, text);
 }
 
 /**
