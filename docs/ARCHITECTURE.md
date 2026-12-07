@@ -3934,6 +3934,31 @@ meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: n
   above the socket's high-water mark, or while transcript is still owed (a pump retry or a pending tail), frames are
   held, coalesced to the newest state of each row per session, and sent once that drains.
 
+**Rules added by the round-2 review (2026-12-08).**
+- *Exact conversation.* The host files a push under exactly the CLI id it names (`Sessions.activityTarget`: the record
+  that holds that CLI, else the id itself), never the id a /clear in place moved it to: a late push of conversation A
+  lands under A, which is no longer listed, so nothing of it is sent. When a session's conversation (generation) or
+  producer changes, the host drops every row and the status it held (`ActivityChange.reset`) and sends attached phones
+  the new set as a `reset` frame; a call left running in the old conversation never runs on in the new one.
+- *Sending later.* Held frames are checked again when they go: a session no longer listed sends nothing, one the client
+  detached from meanwhile sends its status line only. The published list is read again on every list change
+  (`onSessions`), not only once a second. An open event window (`BATCH_MS`) also holds activity, at most 1 s, and what
+  it held goes right after the window's events, never before them.
+- *Credentials.* The caption, a call's summary and its meta also hide the value of any credential-like key however it
+  is written (`"password":"…"`, `token: …`, `api_key=…`, `'secret' => '…'`, JSON escaped in a string):
+  `redactCredentials` in `tool-labels.ts` (notifications keep `redactSecrets`).
+- *Turn ends in flight.* A push's answer settles only what that push carried: a turn end queued while it was on the way
+  goes in the next push.
+- *Older routers and hosts.* A 400 for a push that carried `untimed` is answered by sending the same rows without it for
+  10 minutes (an untimed call then keeps its first start there); a push is never dropped for a newer optional field.
+- *Permission timing.* The host takes the start a row names (after an ask, when the call started again, even when the
+  pause and the restart arrive in one push), and the status line's clock follows it. A `tool` line whose call has no
+  start draws no clock (not even from `phaseAt`). The mod starts the clock again after the ask is cleaned up.
+- *Lost answers.* Every 200 carries `running`, the rows the host holds as running for the session; a mod that has had
+  more of that conversation's running rows taken sends them again, once per mismatch.
+- *Worker sheet.* A worker with no transcript yet still gets a sheet that shows its live calls; a live redraw gives the
+  sheet's pictures back from the loaded copies.
+
 **Measured (loopback, `test/activity.test.ts` harness, 120 transitions):** router→host hop p50 ~1–2 ms; push → attached
 phone tool-row frame p50 ~1–2 ms, p95 < 3 ms; push → list watcher p95 < 3 ms; no sample over 1 s. Relay, Wi-Fi and the
 phone's own paint are not in these numbers.
