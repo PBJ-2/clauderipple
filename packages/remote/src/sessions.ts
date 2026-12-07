@@ -534,7 +534,7 @@ export class Sessions {
   /** Mod-run /clear in place: the CLI id a clear offer was made for, by offer id. */
   private clearFrom = new Map<string, string>();
   /** Mod-run abort offers still awaiting the mod's result, by offer id. */
-  private abortWaiters = new Map<string, (ok: boolean) => void>();
+  private abortWaiters = new Map<string, (result: "stopped" | "idle" | "failed") => void>();
   /** Clear offers whose mod reported the new session id (before its result). */
   private movedClears = new Set<string>();
   /** Queued messages the host kept (not delivered) since the phone last took the ack: `${session}/${clientMsgId}`. */
@@ -2148,7 +2148,7 @@ export class Sessions {
       if (rcInterrupt && !receipted && !this.modConnected(desktopId)) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
       const busy = (this.modBound(id, desktopId, item) || rcInterrupt) && this.appBusy(desktopId);
       if (busy && options.interrupt && runs && !receipted) {
-        if (!this.modConnected(desktopId) || !await this.modAbort(desktopId)) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
+        if (!this.modConnected(desktopId) || await this.modAbort(desktopId) === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
         mayGo();
         // The stopped turn ends as `aborted`; the mod submits this text as the turn after it.
         const offer = this.offerMod(id, desktopId, item);
@@ -2532,25 +2532,28 @@ export class Sessions {
   }
 
   /**
-   * Asks the mod to stop the Claude app session's running turn. True once the mod reports it stopped;
-   * false when no mod claimed the offer in time or its result failed.
+   * Asks the mod to stop the Claude app session's running turn with the engine's `$.turn.abort`, which
+   * leaves no Stop standing in the session (a Stop through Remote Control or the app does, and the engine
+   * then drops every mod submit until someone types: experiment 1, 2026-12-07). `stopped` once the mod
+   * reports it stopped the turn, `idle` when the mod found no turn running, `failed` when no mod claimed
+   * the offer in time or its abort failed. Never retried on another path.
    */
-  private modAbort(desktopId: string): Promise<boolean> {
+  private modAbort(desktopId: string): Promise<"stopped" | "idle" | "failed"> {
     const itemId = `abort-${randomUUID()}`;
-    const stopped = new Promise<boolean>(resolve => this.abortWaiters.set(itemId, resolve));
+    const stopped = new Promise<"stopped" | "idle" | "failed">(resolve => this.abortWaiters.set(itemId, resolve));
     const offer = this.modInbox.offer({ kind: "abort", sessionId: desktopId, itemId, text: "", offeredAt: this.now() }, this.opts.modOfferMs ?? 6000);
-    if (!offer) { this.abortWaiters.delete(itemId); return Promise.resolve(false); }
+    if (!offer) { this.abortWaiters.delete(itemId); return Promise.resolve("failed"); }
     return offer.then(state => {
       if (state === "claimed") return stopped;
       this.abortWaiters.delete(itemId);
-      return false;
+      return "failed";
     });
   }
 
-  private finishAbort(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
+  private finishAbort(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
     const done = this.abortWaiters.get(offer.itemId);
     this.abortWaiters.delete(offer.itemId);
-    done?.(outcome === "submitted");
+    done?.(outcome === "submitted" ? "stopped" : reason === "no-turn" ? "idle" : "failed");
   }
 
   /**
@@ -3205,7 +3208,7 @@ export class Sessions {
       };
       if (!this.appBusy(desktopId)) return submit();
       return this.modAbort(desktopId).then(stopped => {
-        if (!stopped) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE_SEND);
+        if (stopped === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE_SEND);
         token?.check();
         return submit();
       });
@@ -3949,7 +3952,21 @@ export class Sessions {
   }
 
   async interrupt(id: string): Promise<void> {
-    const bridgeId = this.desktop?.liveProcess(this.records.get(id)?.sdkSessionId ?? id)?.bridgeSessionId;
+    const desktopId = this.records.get(id)?.sdkSessionId ?? id;
+    // A Claude app session whose mod answers is stopped by the mod's `$.turn.abort`, with Remote Control on
+    // or off. A Stop through the bridge (or the app's own button) leaves a Stop standing in the session, and
+    // the engine then drops every mod submit until someone types in the app: five phone messages in a row
+    // never ran after one (experiment 1, 2026-12-07). The bridge stays only for a session with no mod. A mod
+    // that does not take the stop or fails it is never followed by the bridge's: no second stop on another
+    // path (the 30 s hand-off was removed on 2026-11-28 for attaching twice to one conversation).
+    if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modConnected(desktopId)) {
+      const stopped = await this.modAbort(desktopId);
+      if (stopped === "failed") throw new Error(APP_STOP);
+      // No turn was running: nothing stopped, so no notice says so.
+      if (stopped === "stopped" && (this.records.has(id) || this.bridges.has(id))) this.append(id, { kind: "notice", code: "interrupted" });
+      return;
+    }
+    const bridgeId = this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
     if (!this.bridges.has(id) && bridgeId) { this.log(id); this.ensureBridge(id, bridgeId); }
     const connection = this.bridges.get(id);
     if (connection) {

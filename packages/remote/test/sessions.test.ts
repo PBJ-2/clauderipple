@@ -4173,3 +4173,61 @@ test("a host-run worker the lead resumes with SendMessage shows as running again
   await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
   assert.equal(status(), "done");
 });
+
+// ---- The mod as the one control path for Claude app sessions (experiment 1, 2026-12-07) ----------
+
+/** The pending abort offer, claimed, with the mod's result. */
+async function answerAbort(f: { sessions: Sessions }, outcome: "submitted" | "failed", reason?: "no-turn" | "threw"): Promise<void> {
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.kind === "abort"));
+  const abort = f.sessions.modInbox.pending(APP_ID).find(offer => offer.kind === "abort")!;
+  assert.equal(f.sessions.modInbox.claim(abort.itemId), true);
+  assert.equal(f.sessions.modInbox.result(abort.itemId, outcome, reason), true);
+}
+
+test("the phone's Stop for a Remote Control app session whose mod answers stops the turn through the mod, never the bridge", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+  await nextTick();
+  assert.deepEqual(f.posts, [], "no bridge interrupt: it would leave a Stop standing that drops every later mod submit");
+});
+
+test("the phone's Stop for a Claude app session without Remote Control stops through the mod instead of asking to stop in the app", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+});
+
+test("a Stop the mod finds nothing to stop for answers without an error", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "failed", "no-turn");
+  await stop;
+  assert.deepEqual(f.posts, []);
+});
+
+for (const how of ["unclaimed", "failed"] as const) test(`a Stop the mod ${how === "unclaimed" ? "never takes" : "fails"} is refused, and the bridge is not tried after it`, async t => {
+  const f = appRcModFixture(t, 30);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  if (how === "failed") await answerAbort(f, "failed", "threw");
+  await assert.rejects(stop, /Claude 앱에서 직접 중지해 주세요/);
+  await delay(20);
+  assert.deepEqual(f.posts, [], "no second stop on another path");
+});
+
+test("a Remote Control app session with no mod is still stopped through the bridge", async t => {
+  const f = appRcModFixture(t);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.interrupt(APP_ID);
+  assert.ok(f.posts.some(post => post.includes('"subtype":"interrupt"')));
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+});
