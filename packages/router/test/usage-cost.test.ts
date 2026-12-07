@@ -131,6 +131,126 @@ test("a legacy line is priced again when the AA dataset arrives, because prices 
   });
 });
 
+test("an hour priced from an estimated cache rate is repriced once the table has that rate, and stays marked as estimated", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    setAaPriceDataset(null);
+    // Written before the table had GPT-6.2 cache-read rates: cached tokens were charged at the
+    // full input rate and counted as estimated.
+    const astraStored = { h: hour, p: "chatgpt-2", m: "gpt-6.2-astra", count: 1, ok: 1, failed: 0, input: 1_000, cached: 10_000, cacheWrite: 0, output: 100, ms: 50, cost: (11_000 * 8 + 100 * 40) / 1_000_000, unpriced: 0, estimated: 1 };
+    const solStored = { h: hour, p: "chatgpt-2", m: "gpt-6.2-sol@high", count: 2, ok: 2, failed: 0, input: 1_000, cached: 10_000, cacheWrite: 0, output: 100, ms: 80, cost: (11_000 * 2 + 100 * 10) / 1_000_000, unpriced: 0, estimated: 2 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), [astraStored, solStored].map((line) => JSON.stringify(line)).join("\n") + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+
+    // Read before the AA dataset loads: stored totals are kept (and not pinned in rangeCache).
+    const before = log.usage(FROM, TO);
+    near(before.models.find((m) => m.model === "gpt-6.2-astra")!.costUsd, 0.092);
+    near(before.models.find((m) => m.model === "gpt-6.2-sol@high")!.costUsd, 0.023);
+    assert.equal(before.total.estimatedRequests, 3);
+
+    // Once the AA dataset loads, the same RequestLog reprices both at the base tier while keeping
+    // the stored estimated counts (aggregate buckets cannot separate >272K long-context turns or old dataset rates).
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }, { base: "gpt-6-2-sol", priceIn: 2, priceOut: 10 }]));
+    const after = log.usage(FROM, TO);
+    const astra = after.models.find((m) => m.model === "gpt-6.2-astra")!;
+    const sol = after.models.find((m) => m.model === "gpt-6.2-sol@high")!;
+    near(astra.costUsd, 0.016);
+    assert.equal(astra.estimatedRequests, 1);
+    near(sol.costUsd, 0.004);
+    assert.equal(sol.estimatedRequests, 2);
+    near(after.total.costUsd, 0.02);
+    assert.equal(after.total.estimatedRequests, 3);
+  });
+});
+
+test("an hour the table still has no cache rate for keeps the cost it was written with", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    setAaPriceDataset(aa([{ base: "example-model", priceIn: 1.5, priceOut: 6 }]));
+    const stored = { h: hour, p: "opencode-go", m: "example-model", count: 1, ok: 1, failed: 0, input: 1_000, cached: 2_000, cacheWrite: 0, output: 100, ms: 50, cost: 0.0051, unpriced: 0, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.0051);
+    assert.equal(total.estimatedRequests, 1);
+  });
+});
+
+test("a GPT-6.2 hour with cache writes or unpriced requests keeps its stored cost", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }, { base: "gpt-6-2-sol", priceIn: 2, priceOut: 10 }]));
+    const withWrite = { h: hour, p: "chatgpt-2", m: "gpt-6.2-astra", count: 1, ok: 1, failed: 0, input: 1_000, cached: 10_000, cacheWrite: 50, output: 100, ms: 50, cost: 0.123, unpriced: 0, estimated: 1 };
+    const withUnpriced = { h: hour, p: "chatgpt-2", m: "gpt-6.2-sol", count: 2, ok: 2, failed: 0, input: 1_000, cached: 10_000, cacheWrite: 0, output: 100, ms: 50, cost: 0.456, unpriced: 1, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), [withWrite, withUnpriced].map((line) => JSON.stringify(line)).join("\n") + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    const summary = log.usage(FROM, TO);
+    near(summary.models.find((m) => m.model === "gpt-6.2-astra")!.costUsd, 0.123);
+    near(summary.models.find((m) => m.model === "gpt-6.2-sol")!.costUsd, 0.456);
+    assert.equal(summary.total.unpricedRequests, 1);
+    assert.equal(summary.total.estimatedRequests, 2);
+  });
+});
+
+test("a long-context (>272K) GPT-6.2 request uses the 2x cache-read rate and keeps its cost across restart", () => {
+  withDir((dir) => {
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    const file = path.join(dir, "requests.jsonl");
+    const log = new RequestLog(file);
+    log.add(record("long", "2026-10-20T10:05:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", usage: usage(0, 300_000, 0) }));
+    // Flush hour 10 to usage-hourly.jsonl by opening hour 11.
+    log.add(record("next-hour", "2026-10-20T11:05:00.000Z", { kind: "count_tokens", provider: "chatgpt-2", target: "gpt-6.2-astra" }));
+
+    const before = log.usage(FROM, TO).total;
+    near(before.costUsd, 0.24);
+    assert.equal(before.estimatedRequests, 0);
+
+    const restarted = new RequestLog(file).usage(FROM, TO).total;
+    near(restarted.costUsd, 0.24);
+    assert.equal(restarted.estimatedRequests, 0);
+  });
+});
+
+test("a long-context GPT-6.2 request is charged the long-context input and output rates, exactly", () => {
+  withDir((dir) => {
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    // 290K cached + 10K uncached input + 1K output: 290K*0.8 + 10K*16 + 1K*60 = $0.452 (the short rates give $0.352).
+    log.add(record("long", "2026-10-20T10:05:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", usage: usage(10_000, 290_000, 1_000) }));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.452);
+    assert.equal(total.estimatedRequests, 0);
+  });
+});
+
+test("a GPT-6.2 request served as priority is charged the Fast rates", () => {
+  withDir((dir) => {
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 40 }]));
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    log.add(record("fast", "2026-10-20T10:05:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", servedTier: "priority", usage: usage(0, 100_000, 0) }));
+    log.add(record("standard", "2026-10-20T10:06:00.000Z", { provider: "chatgpt-2", target: "gpt-6.2-astra", servedTier: "default", usage: usage(0, 100_000, 0) }));
+    const total = log.usage(FROM, TO).total;
+    // 100K cached at $0.80 (Fast) plus 100K at $0.40 (Standard).
+    near(total.costUsd, 0.08 + 0.04);
+    assert.equal(total.estimatedRequests, 0);
+  });
+});
+
+test("correcting a stored GPT-6.2 hour's cache reads leaves its other charges as stored, whatever the price table now says", () => {
+  withDir((dir) => {
+    const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
+    // Two requests: one with 10K cached read (charged at the $8 input rate then), one with 1K output at $40.
+    const stored = { h: hour, p: "chatgpt-2", m: "gpt-6.2-astra", count: 2, ok: 2, failed: 0, input: 0, cached: 10_000, cacheWrite: 0, output: 1_000, ms: 50, cost: (10_000 * 8 + 1_000 * 40) / 1_000_000, unpriced: 0, estimated: 1 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(stored) + "\n");
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    // Output now listed at $60: the stored $40 output charge must not move. 0.12 - 0.08 + 0.004 = 0.044.
+    setAaPriceDataset(aa([{ base: "gpt-6-2-astra", priceIn: 8, priceOut: 60 }]));
+    const total = log.usage(FROM, TO).total;
+    near(total.costUsd, 0.044);
+    assert.equal(total.estimatedRequests, 1);
+  });
+});
+
 test("an image is billed per image: it costs nothing and is neither unpriced nor estimated", () => {
   withDir((dir) => {
     const hour = Math.floor(Date.parse("2026-10-20T10:00:00.000Z") / HOUR);
