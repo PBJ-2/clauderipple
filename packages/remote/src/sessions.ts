@@ -4439,7 +4439,7 @@ export class Sessions {
       // session's mod reports the mode its engine holds with each inbox read, so the change counts once it reads back.
       // Not in force by then: nothing is recorded, and the answer names the mode the session is in. No mod, or one
       // that predates the report: the bridge's answer stands, as before.
-      if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId)) {
+      if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId, this.now())) {
         const seen = await this.modInbox.readMode(desktopId, mark, mode, this.opts.modeReadbackMs ?? MODE_READBACK_MS);
         turn.check();
         if (seen !== mode) {

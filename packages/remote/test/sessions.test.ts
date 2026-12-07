@@ -4963,3 +4963,14 @@ test("a second Send Now on a steer the mod already claimed is refused, not joine
   assert.equal(f.sessions.modInbox.result("twice-d", "submitted"), true);
   assert.equal(await first, APP_ID);
 });
+
+test("a mode change answers by the bridge again once the mod stops reporting the mode", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => {};
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  // An older mod took over: its reads carry no mode.
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-gone"), { status: "applied", permissionMode: "default" });
+  assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
+});

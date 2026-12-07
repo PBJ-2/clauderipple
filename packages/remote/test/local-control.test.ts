@@ -211,11 +211,16 @@ test("an inbox read may carry the mode the mod read from its engine, and nothing
   const f = await fixture(t);
   const mark = f.inbox.modeMark();
   assert.equal((await f.call("inbox?session=cli-mode&caps=steer&mode=bypassPermissions")).status, 200);
-  assert.equal(f.inbox.reportsMode("cli-mode"), true);
+  assert.equal(f.inbox.reportsMode("cli-mode", Date.now()), true);
   assert.equal(await f.inbox.readMode("cli-mode", mark - 1, "bypassPermissions", 50), "bypassPermissions");
   for (const bad of ["", "a%20b", "plan%26x%3D1"]) assert.equal((await f.call(`inbox?session=cli-mode&mode=${bad}`)).status, 400);
   assert.equal((await f.call("inbox?session=cli-mode&mode=plan&mode=default")).status, 400);
-  assert.equal(f.inbox.reportsMode("cli-other"), false);
+  assert.equal(f.inbox.reportsMode("cli-other", Date.now()), false);
+  // The report lasts only while the mod keeps sending it: a read without one, or a gap, ends it.
+  assert.equal((await f.call("inbox?session=cli-mode&caps=steer")).status, 200);
+  assert.equal(f.inbox.reportsMode("cli-mode", Date.now()), false);
+  assert.equal((await f.call("inbox?session=cli-mode&caps=steer&mode=default")).status, 200);
+  assert.equal(f.inbox.reportsMode("cli-mode", Date.now() + 7_000), false);
 });
 
 test("a claim may name the offer's revision, and one for an offer since replaced is refused", async t => {
@@ -232,7 +237,6 @@ test("a claim may name the offer's revision, and one for an offer since replaced
   assert.equal((await f.call("inbox/claim", { itemId: "item-r", rev: second })).status, 200);
   assert.equal(await replaced, "claimed");
 });
-
 
 test("a failed inbox result carries its reason class, and the log has one line per offer, claim and result without the text", async t => {
   const f = await fixture(t);

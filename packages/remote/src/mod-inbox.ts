@@ -89,7 +89,7 @@ export class ModInbox {
    * Session → the permission mode its mod last read from its engine, numbered in the order reports came (`modeSeq`), so
    * a check can tell a report that came after a change from one that came before it, whatever the clocks say.
    */
-  private modes = new Map<string, { mode: string; seq: number }>();
+  private modes = new Map<string, { mode: string; seq: number; at: number }>();
   private modeSeq = 0;
   /** The last revision given to an offer (ModOffer.rev). */
   private revSeq = 0;
@@ -181,9 +181,9 @@ export class ModInbox {
   listen(sessionId: string, now: number, caps: readonly string[] = [], mode?: string): void {
     const before = this.active.get(sessionId);
     if (mode !== undefined && MOD_MODE.test(mode)) {
-      this.modes.set(sessionId, { mode, seq: ++this.modeSeq });
+      this.modes.set(sessionId, { mode, seq: ++this.modeSeq, at: now });
       for (const heard of [...this.modeWaiters]) heard(sessionId);
-    }
+    } else this.modes.delete(sessionId); // A read without a mode (an older mod took over, or its engine served none): it reports none now.
     // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.active.set(sessionId, Math.max(before ?? now, now));
@@ -223,9 +223,13 @@ export class ModInbox {
     return this.present(sessionId, now) && !this.listening(sessionId, now);
   }
 
-  /** Whether the session's mod reports its engine's permission mode (a mod that predates it reports none). */
-  reportsMode(sessionId: string): boolean {
-    return this.modes.has(sessionId);
+  /**
+   * Whether the session's mod reports its engine's permission mode now: its last read carried one, within
+   * MOD_CONNECTED_MS. A mod that predates the report, or one back after a gap that has not read since, reports none.
+   */
+  reportsMode(sessionId: string, now: number): boolean {
+    const report = this.modes.get(sessionId);
+    return report !== undefined && now - report.at <= MOD_CONNECTED_MS;
   }
 
   /** Where mode reports stand now: a report numbered past this one came after this moment. */
