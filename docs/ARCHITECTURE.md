@@ -3909,6 +3909,31 @@ ended is ignored; a status silent for 15 s is `stale` (no clock may run on it) a
 `content`/`old_string`/`new_string`/`edits`/…); the host keeps only a redacted summary (`redactSecrets`) and the line's
 meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: never against the phone's clock alone.
 
+**Rules added by the round-1 review (2026-12-08).**
+- *Conversations.* Every row and turn carries the mod's generation as read when its hook ran; a push carries one
+  conversation's work under that conversation's own CLI session id (learnt while it was current, or named by
+  `classic.SessionStart`'s `session_id`), oldest first. Work of a conversation whose id was never learnt is dropped
+  (debug log), never sent under the next one's id.
+- *Producers.* Once a newer producer takes a session, the one it replaced is refused (409) from then on, whatever its
+  `sentAt`. A push from a producer the host holds nothing earlier of (`seq > 1`: the host restarted, or dropped the
+  session) is answered `{ ok: true, reset: true }`, and the mod sends that conversation's kept rows again.
+- *Turn ends.* An `idle` status ends whatever turn the host shows, not only the one it names (A shown, A ends and B
+  starts and ends between two pushes: the mod reports B's end).
+- *Size.* A push is cut by its UTF-8 size (≤ 60 KiB) as well as by row count; router and host answer 413 for an
+  oversized body (400 stays "malformed"). On 413 the mod sends the same rows again in halves; a 400 is dropped with a
+  debug line.
+- *Permission waits.* `classic.PermissionRequest` (which names no call id: the newest open call of that tool and input)
+  marks the call `untimed`: the host drops its start, so no clock runs while a person decides; when the hook's `next`
+  returns (the dialog or the phone answered) the call's clock starts again, so its duration is its run. A refusal ends
+  `untimed` (no duration). `tool.run`, which says when a call starts, is not used: Claude Code 2.1.304 (the terminal
+  CLI on PATH, 2026-12-08) does not know it, and naming an unknown event refuses the whole mod.
+- *Workers.* A subagent's rows are scoped by the Agent call that started it (`agent.spawn`'s `tool_use_id`), the id the
+  phone's worker sheet knows (`sub-<id>` matches too); the sheet folds them in as the main view does.
+- *Visibility and priority.* Nothing of a session the phone's list leaves out (a hidden sidebar section) is sent. The
+  spinner's caption is redacted and cut to 120 characters on the host. Activity is the lowest priority on a connection:
+  above the socket's high-water mark, or while transcript is still owed (a pump retry or a pending tail), frames are
+  held, coalesced to the newest state of each row per session, and sent once that drains.
+
 **Measured (loopback, `test/activity.test.ts` harness, 120 transitions):** router→host hop p50 ~1–2 ms; push → attached
 phone tool-row frame p50 ~1–2 ms, p95 < 3 ms; push → list watcher p95 < 3 ms; no sample over 1 s. Relay, Wi-Fi and the
 phone's own paint are not in these numbers.
