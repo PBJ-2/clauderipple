@@ -85,9 +85,7 @@ const OFFICIAL_CACHE_READ: Record<string, CacheTier[]> = {
   "gpt-6-astra": [{ from: 0, read: 1.00 }],
   "gpt-6-sol": [{ from: 0, read: 0.20 }],
   "gpt-6-luna": [{ from: 0, read: 0.01 }],
-  // OpenAI API (2026-11-30): ≤ 272K input tokens and > 272K input tokens (2x).
-  "gpt-6.2-astra": [{ from: 0, read: 0.40 }, { from: 272_001, read: 0.80 }],
-  "gpt-6.2-sol": [{ from: 0, read: 0.10 }, { from: 272_001, read: 0.20 }],
+  // GPT-6.2 Astra and Sol are in OFFICIAL_RATES below: their long-context and Fast rates change input and output too.
   "gpt-6.1-sol": [{ from: 0, read: 0.10 }],
   "gpt-6.1-terra": [{ from: 0, read: 0.05 }],
   "gpt-5.6-sol": [{ from: 0, read: 0.40 }],
@@ -159,6 +157,42 @@ const OFFICIAL_CACHE_READ: Record<string, CacheTier[]> = {
 };
 // Keys are normalised the same way AA records are, so `gpt-6.1-sol@high` and `gpt-6-1-sol` both match.
 const CACHE_TABLE = new Map(Object.entries(OFFICIAL_CACHE_READ).map(([model, tiers]) => [normalizeAaBase(model), tiers] as const));
+
+/**
+ * OpenAI's full rates for a model whose long-context and Fast prices change input and output as well
+ * as the cached read, so a request over the threshold or served in Fast mode is priced at those rates
+ * instead of the base ones. A tier applies to a prompt of at least `from` tokens; the first starts at 0.
+ * Source: https://developers.openai.com/api/docs/pricing, read 2026-12-07 (GPT-6.2 Astra and Sol; the
+ * short context is ≤ 272K input tokens, long context above it). Fast was called Priority.
+ *
+ * `standard` below the first tier takes its input and output from the AA dataset (as every model does)
+ * and only its cached read from here; every other tier takes all three from here, so a request over
+ * 272K or served as `priority` is exact rather than an estimate priced at the short Standard rates.
+ */
+type RateTier = { from: number; input: number; output: number; read: number };
+type OfficialRates = { standard: RateTier[]; fast: RateTier[] };
+const OFFICIAL_RATES: Record<string, OfficialRates> = {
+  "gpt-6.2-astra": {
+    standard: [{ from: 0, input: 8, output: 40, read: 0.40 }, { from: 272_001, input: 16, output: 60, read: 0.80 }],
+    fast: [{ from: 0, input: 16, output: 80, read: 0.80 }, { from: 272_001, input: 32, output: 120, read: 1.60 }],
+  },
+  "gpt-6.2-sol": {
+    standard: [{ from: 0, input: 2, output: 10, read: 0.10 }, { from: 272_001, input: 4, output: 15, read: 0.20 }],
+    fast: [{ from: 0, input: 4, output: 20, read: 0.20 }, { from: 272_001, input: 8, output: 30, read: 0.40 }],
+  },
+};
+const RATES_TABLE = new Map(Object.entries(OFFICIAL_RATES).map(([model, rates]) => [normalizeAaBase(model), rates] as const));
+
+/** The rate tier a request falls in, and whether it is the base one (Standard, short context). */
+function rateTierOf(key: string, promptTokens: number, servedTier: string | undefined): { tier: RateTier; base: boolean } | null {
+  const rates = RATES_TABLE.get(key);
+  if (!rates) return null;
+  const fast = servedTier === "priority";
+  const tiers = fast ? rates.fast : rates.standard;
+  let tier = tiers[0]!;
+  for (const candidate of tiers) if (promptTokens >= candidate.from) tier = candidate;
+  return { tier, base: !fast && tier === tiers[0] };
+}
 
 /**
  * A provider page's input and output price for a model the AA dataset has no record of. AA wins
@@ -280,18 +314,27 @@ const WRITE_BILLED_AS_INPUT = new Set<string>(["kimi-k3", "kimi-k3-1-pro"]);
  * the table has one (`cacheReadOfficial`), otherwise its input price. Its cache-write price is its
  * input price, official only for a model in WRITE_BILLED_AS_INPUT.
  *
- * `servedTier` is accepted so a tier-specific price can be added once a record carries one; no
- * current field says a request ran in a fast or priority tier, so it does not change the price.
+ * `servedTier` is the tier a record says served the request. Only a model in OFFICIAL_RATES reads it
+ * (`priority`, OpenAI's Fast mode, takes the Fast rates); every other model is priced the same in any
+ * tier, as before.
  */
 export function priceOf(provider: string, model: string, promptTokens: number, servedTier?: string): ModelPrice | null {
   // The provider is not needed for a Claude id (the id alone names the price) and does not change the AA match.
   void provider;
-  void servedTier;
   const claude = claudePrice(model, promptTokens);
   if (claude) return claude;
   const key = normalizeAaBase(model);
   const listed = aaPrices.get(key) ?? pagePriceOf(key, promptTokens);
   if (!listed) return null;
+  const official = rateTierOf(key, promptTokens, servedTier);
+  if (official) {
+    const input = official.base ? listed.priceIn : official.tier.input;
+    return {
+      input, output: official.base ? listed.priceOut : official.tier.output,
+      cacheRead: official.tier.read, cacheWrite: input,
+      cacheReadOfficial: true, cacheWriteOfficial: false,
+    };
+  }
   const read = cacheReadOf(model, promptTokens);
   return {
     input: listed.priceIn, output: listed.priceOut,
