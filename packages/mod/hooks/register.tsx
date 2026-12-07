@@ -1815,9 +1815,10 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
 
 /**
  * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
- * marks `steer` goes into the running turn (`wait: false`), not after it.
+ * marks `steer` goes into the running turn (`wait: false`), not after it. `applaunch`: it starts a Claude app session for
+ * a phone create with the checks in runPhoneLaunch (an earlier build announced `launch` without them; the host offers it none).
  */
-const INBOX_CAPS = 'command,steer,launch'
+const INBOX_CAPS = 'command,steer,applaunch'
 /** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
 const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
 /**

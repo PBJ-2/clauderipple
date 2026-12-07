@@ -445,8 +445,9 @@ test("launch offers ride only a launch-capable inbox read, never a read for a St
   void offers.offer({ launchId: "launch-1", sessionId: "parent", cwd: "/w", title: "t", prompt: "private words", background: LAUNCH_BACKGROUND, expect: {} }, 5_000);
   const read = async (caps: string) => await (await f.call(`inbox?session=parent&caps=${caps}`)).json() as { offers: unknown[]; launches?: { launchId: string; rev: number }[] };
   assert.equal((await read("command,steer")).launches, undefined, "an older mod is offered none");
-  assert.equal((await read("command,steer,launch,stops")).launches, undefined, "a read for a Stop alone is offered none");
-  const [offer] = (await read("command,steer,launch")).launches!;
+  assert.equal((await read("command,steer,launch")).launches, undefined, "a mod built before the launch checks (it said `launch`) is offered none");
+  assert.equal((await read("command,steer,applaunch,stops")).launches, undefined, "a read for a Stop alone is offered none");
+  const [offer] = (await read("command,steer,applaunch")).launches!;
   assert.equal(offer!.launchId, "launch-1");
   assert.equal((await f.call("launch/claim", { launchId: "launch-1", rev: offer!.rev, extra: 1 })).status, 400);
   assert.equal((await f.call("launch/claim", { itemId: "launch-1" })).status, 400);

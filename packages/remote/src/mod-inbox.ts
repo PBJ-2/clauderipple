@@ -29,8 +29,9 @@ export const MOD_HOLDING = /^(?:[\w-]{1,100}(?:,[\w-]{1,100}){0,19})?$/;
  */
 export const MOD_MODE_RECENT_MS = 30_000;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
-/** `launch`: it can start a Claude app session for a phone create (desktop-create.ts); its inbox read then carries `launches`. */
-export const MOD_CAPS: readonly string[] = ["command", "steer", "launch"];
+/** `applaunch`: it can start a Claude app session for a phone create (desktop-create.ts LAUNCH_CAP); its inbox read then
+ * carries `launches`. An older mod's `launch` is ignored like any unknown word: it is offered none. */
+export const MOD_CAPS: readonly string[] = ["command", "steer", "applaunch"];
 /**
  * Not a capability: the mod adds it to a read it makes only for a Stop, beside an inbox run that is still busy
  * (a steer waiting for the turn's next step, a slow submit hook). Such a read keeps the Stop's route alive but

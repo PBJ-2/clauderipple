@@ -89,7 +89,7 @@ function fixture(t: TestContext, options: FixtureOptions = {}) {
     onEvent() {}, onSessions: () => { lists.push(sessions.list()); } });
   t.after(async () => { sessions.shutdown(); await nextTick(); });
   /** The parent's mod reads its inbox, announcing what it can do and the mode its engine holds. */
-  const mod = (caps = ["command", "steer", "launch"], mode = "auto") => sessions.modInbox.listen(PARENT, clock.value, caps, mode);
+  const mod = (caps = ["command", "steer", "applaunch"], mode = "auto") => sessions.modInbox.listen(PARENT, clock.value, caps, mode);
   /** The app started the child: its own record of it, its CLI in the registry, its transcript's first lines. */
   const child = (opts: { record?: boolean; transcript?: boolean } = {}) => {
     // The app's records are read again on a miss at most every 250 ms (DesktopSettings.cliSessionIdFor).
@@ -218,7 +218,7 @@ for (const [label, setup] of [
   ["no mod answers (the app is closed, or not on this computer)", (_f: ReturnType<typeof fixture>) => {}],
   ["the mod predates launches", (f: ReturnType<typeof fixture>) => f.mod(["command", "steer"])],
   ["the parent's mode differs from the one asked for", (f: ReturnType<typeof fixture>) => f.mod(undefined, "default")],
-  ["the mod has not reported a mode", (f: ReturnType<typeof fixture>) => f.sessions.modInbox.listen(PARENT, f.clock.value, ["command", "steer", "launch"])],
+  ["the mod has not reported a mode", (f: ReturnType<typeof fixture>) => f.sessions.modInbox.listen(PARENT, f.clock.value, ["command", "steer", "applaunch"])],
   ["the parent's app process is gone (presence unknown)", (f: ReturnType<typeof fixture>) => { f.mod(); f.registry.delete(PARENT); }],
 ] as const) test(`today's create path when ${label}: no offer, one SDK start`, async t => {
   const f = fixture(t);
@@ -343,7 +343,7 @@ test("a message sent while the child starts waits for it and goes to the child's
   f.child();
   await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready");
   await f.sessions.pollDesktop();
-  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "launch"], "auto");
+  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "applaunch"], "auto");
   f.sessions.pollQueued();
   await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "second-1"), "offered to the child's mod");
   assert.equal(f.boundary.starts.length, 0);
@@ -441,7 +441,7 @@ test("a bound child its app's registry has not seen yet takes no SDK write: a fo
   assert.equal(f.boundary.starts.length, 0, "never an SDK resume on the child's CLI id");
   // The child registers and its mod reads: the follow-up goes to the mod.
   f.registry.set(CHILD, { sessionId: CHILD, pid: 42, status: "idle", cwd: f.cwd });
-  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "launch"], "auto");
+  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "applaunch"], "auto");
   f.sessions.pollQueued();
   await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "follow-1"), "offered to the child's mod");
   // Seen running, then gone (the app closed): still no SDK; a message waits, Send Now names the mod.
@@ -551,7 +551,7 @@ test("a bound child with Remote Control on is not left waiting: its follow-up go
   f.child();
   await waitFor(() => f.sessions.summaryOf(id)?.desktopCreate?.phase === "ready", "bound");
   f.registry.set(CHILD, { sessionId: CHILD, pid: 42, status: "idle", cwd: f.cwd, bridgeSessionId: "cse_child" });
-  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "launch"], "auto");
+  f.sessions.modInbox.listen(CHILD, f.clock.value, ["command", "steer", "applaunch"], "auto");
   assert.equal(await f.sessions.send(id, "follow-5", "and the docs"), id);
   f.sessions.pollQueued();
   await waitFor(() => f.sessions.modInbox.pending(CHILD).some(item => item.itemId === "follow-5"), "offered to the child's mod");

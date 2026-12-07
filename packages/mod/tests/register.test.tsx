@@ -4399,7 +4399,7 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
     'submit:also check the docs',
     'result:{"itemId":"steer-1","outcome":"submitted"}',
   ])
-  expect(events[0]).toBe('poll:caps=command,steer,launch')
+  expect(events[0]).toBe('poll:caps=command,steer,applaunch')
   // The mod's turn record lives as long as its process: leave none running for the next test.
   if (running) await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
 })
@@ -4492,7 +4492,7 @@ test('the read for a Stop beside a busy inbox run tells the host it is for a Sto
   await start($)
   await b.clock.advance(1500)
   await b.clock.advance(1500)
-  expect(polls).toEqual(['command,steer,launch', 'command,steer,launch,stops'])
+  expect(polls).toEqual(['command,steer,applaunch', 'command,steer,applaunch,stops'])
 })
 // The host checks a mode change it made through the bridge by the mode the engine holds: every read reports it.
 test('each inbox read reports the session permission mode the engine holds, and none when it serves none', async ($, on) => {
@@ -4795,7 +4795,7 @@ test('a phone slash command runs as that command with its arguments, and is neve
   await b.clock.advance(1500)
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,launch', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,applaunch', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
   expect(b.submitted).toEqual([])
 })
 test('a phone slash command the engine refuses is reported failed after its claim', async ($, on) => {
@@ -4806,7 +4806,7 @@ test('a phone slash command the engine refuses is reported failed after its clai
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'result:cmd-1:failed'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'result:cmd-1:failed'])
   expect(b.submitted).toEqual([])
 })
 test('a slow phone slash command does not stop the inbox poll, holds the next offer, and reports its real result when it settles', async ($, on) => {
@@ -4820,7 +4820,7 @@ test('a slow phone slash command does not stop the inbox poll, holds the next of
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,launch', 'claim:cmd-1', 'run:compact'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:compact'])
   // Two minutes of a running command: the mod keeps polling (the host's heartbeat) and takes nothing else, no result is sent early.
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(60_000)
@@ -4875,7 +4875,7 @@ test('a phone slash command with no usable name is left unclaimed', async ($, on
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,launch'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch'])
   expect(b.submitted).toEqual([])
 })
 

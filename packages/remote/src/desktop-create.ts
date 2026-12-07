@@ -15,8 +15,12 @@
  * claimed launch may have started a session, and a second writer for the same message is never traded for that doubt.
  */
 
-/** What a mod announces on its inbox read when it can start a Claude app session for the phone (ModInbox caps). */
-export const LAUNCH_CAP = "launch";
+/**
+ * What a mod announces on its inbox read when it can start a Claude app session for the phone (ModInbox caps). Not
+ * `launch`: a mod built before the folder, image and second-settings checks announced that, and one still running after
+ * a host-only update must not be offered a launch. Letters only (the router's caps pattern).
+ */
+export const LAUNCH_CAP = "applaunch";
 export const LAUNCH_ID = /^[\w-]{1,100}$/;
 /** A Claude app session id as start_session reports it (`session_id: local_…`). */
 export const CHILD_APP_ID = /^local_[\w-]{1,94}$/;
