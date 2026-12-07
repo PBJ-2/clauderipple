@@ -53,7 +53,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     case "session/prompt":
       const scenario = params.prompt.at(-1)?.text;
       if (scenario?.startsWith("history ")) {
-        chunk(JSON.stringify({ sessionId, opened, prompts: params.prompt.filter(p => p.text === "User:").length }));
+        chunk(JSON.stringify({ sessionId, opened, prompts: params.prompt.filter(p => p.text === "User:").length, corrected: params.prompt.some(p => p.text === "history correction") }));
         if (scenario === "history disconnect") fs.writeFileSync("resume-only", "");
         if (scenario === "history lose") fs.writeFileSync("unrecoverable", "");
         reply(id, { stopReason: "end_turn" });
@@ -137,6 +137,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         break;
       }
       const response = await (await rpc("tools/call", { name: "Lookup", arguments: { key: "abc" } })).json();
+      if (response.result.content[0].text === "long") {
+        // Longer than the client's max_tokens: the router's own cutoff stops the reply first.
+        chunk("a long answer that runs past the budget");
+        reply(pending, { stopReason: "end_turn" });
+        break;
+      }
       if (response.result.content[0].text === "limit") {
         chunk("cut short");
         reply(pending, { stopReason: "max_tokens" });

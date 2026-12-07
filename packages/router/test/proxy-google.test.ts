@@ -825,6 +825,31 @@ test("ACP submits a correction sent with a tool result even when the resumed pro
   assert.equal(answer.stop_reason, "end_turn");
 });
 
+test("a correction sent with a tool result reaches the agent when the router's own max_tokens cutoff stops first", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const metadata = { user_id: "thread-1" };
+  const tools = [{ name: "Lookup", input_schema: { type: "object" } }];
+  const messages: { role: string; content: unknown }[] = [{ role: "user", content: "Look up abc" }];
+  const first = JSON.parse((await r.send({ model, metadata, messages, tools })).body);
+  assert.equal(first.stop_reason, "tool_use");
+  const result = { type: "tool_result", tool_use_id: first.content[0].id, content: "long" };
+  messages.push({ role: "assistant", content: first.content }, { role: "user", content: [result, { type: "text", text: "history correction" }] });
+  const cut = await r.send({ model, metadata, tools, max_tokens: 2, messages });
+  assert.equal(cut.status, 200, cut.body);
+  const answer = JSON.parse(cut.body);
+  assert.equal(answer.stop_reason, "max_tokens");
+  assert.equal(answer.content[0].text, "a long a");
+  // The client continues after its limit; the agent must have the correction by then.
+  messages.push({ role: "assistant", content: answer.content }, { role: "user", content: "history continue" });
+  const next = await r.send({ model, metadata, tools, messages });
+  assert.equal(next.status, 200, next.body);
+  const seen = JSON.parse(JSON.parse(next.body).content[0].text);
+  assert.equal(seen.corrected, true, "the correction reached the agent");
+});
+
 test("agy is started with an allow-listed environment, not the router's credentials", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const set = (key: string, value: string) => {
