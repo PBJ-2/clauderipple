@@ -289,12 +289,15 @@ function conversationIdOf(event: Record<string, unknown>): string | undefined {
 }
 
 /**
- * The stream-json shape is documented only in agy's changelog ("typed `init`, `step_update`, and
- * terminal `result` events"); the result is taken to be the object `--output-format json` prints
- * (`conversation_id`, `status`, `response`, `usage`, `finished_reason`). Read tolerantly: the result
- * is the event typed `result`, else the last event carrying a string `response`.
+ * agy 1.5.25's stream-json, as measured (2026-12-07): one object per line, named by `event` and
+ * carrying its body under that name — `{"event":"init","conversation_id":…,"init":{…}}`,
+ * `{"event":"step_update","step_update":{…,"text_delta":…}}` and the terminal
+ * `{"event":"result","result":{"conversation_id","status":"SUCCESS","response","usage":{input_tokens,
+ * output_tokens,thinking_tokens,cache_read_tokens,total_tokens},…}}`. Read tolerantly: that nested
+ * result, else an event typed `result`, else the last bare event carrying a string `response`.
  */
 function resultOf(event: Record<string, unknown>): AgyResult | undefined {
+  if (event.event === "result" && event.result && typeof event.result === "object") return event.result as AgyResult;
   if (event.type === "result") return event as AgyResult;
   if (typeof event.response === "string" && event.type === undefined) return event as AgyResult;
   return undefined;

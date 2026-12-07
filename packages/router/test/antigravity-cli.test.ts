@@ -43,10 +43,12 @@ function fakeAgy(body: string): { cli: string; calls: () => Call[]; dir: string 
   return { cli, dir, calls: () => fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Call) : [] };
 }
 
+// The shape agy 1.5.25 prints with `--output-format stream-json`, measured on a real run (2026-12-07).
 const SUCCESS = `
-out({ type: "init", conversation_id: "conv-1" });
-out({ type: "step_update", step_type: "planner_response" });
-out({ type: "result", conversation_id: "conv-1", status: "SUCCESS", response: "Did the task.", usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 40 } });
+out({ event: "init", conversation_id: "conv-1", init: { model: "gemini-4-hydrogen-high", cwd: process.cwd(), tools: [] } });
+out({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 0, state: "DONE", step_type: "user_input" } });
+out({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Did " } });
+out({ event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "Did the task.", duration_seconds: 1.9, num_turns: 1, usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 40, total_tokens: 125 } } });
 `;
 
 function workdir(): string {
