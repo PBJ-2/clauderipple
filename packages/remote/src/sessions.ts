@@ -2575,7 +2575,7 @@ export class Sessions {
     else if (item.attachments.length) text = this.photoText(id, sessionId, item, item.text);
     this.modOwners.set(item.id, id);
     if (kind === "clear") this.clearFrom.set(item.id, sessionId);
-    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}), ...(steer && what === "prompt" ? { steer: true as const } : {}) }, this.opts.modOfferMs ?? 6000);
+    const offered = this.modInbox.offer({ sessionId, itemId: item.id, text, offeredAt: this.now(), ...(what === "prompt" ? {} : { kind: what }), ...(command !== undefined ? { command } : {}), ...(steer && what === "prompt" ? { steer: true as const, sentAt: item.at } : {}) }, this.opts.modOfferMs ?? 6000);
     if (!offered) { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); return null; }
     return offered.then(state => { if (state !== "claimed") { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); } return state; });
   }

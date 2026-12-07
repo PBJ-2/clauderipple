@@ -4420,12 +4420,17 @@ function t_fail(inbox: ModInbox, session: string, n: number, reason: "threw" | "
 }
 
 test("a message sent while the app runs a turn steers it through the mod once, while a message queued on purpose waits", async t => {
-  const f = appRcModFixture(t);
-  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
   f.registry.get(APP_ID)!.status = "busy";
   await f.sessions.send(APP_ID, "steer-in", "Also check the docs", [], "steer");
+  const sentAt = now;
+  now += 2_000;
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-in"));
   assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-in")?.steer, true);
+  // Dated when the person sent it: the mod steers only into a turn that already ran then, never one started since.
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-in")?.sentAt, sentAt);
   assert.equal(f.sessions.modInbox.claim("steer-in"), true);
   assert.equal(f.sessions.modInbox.result("steer-in", "submitted"), true);
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "it went into the running turn, not after it");

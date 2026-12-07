@@ -4,6 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentSpawnInput, ModelCompleteRequest, ModelUsage, On, SessionMessage, ToolCallInput, TurnStepInput } from 'claude-code'
 import { MOD_SETTINGS_SCHEMA_VERSION, DEFAULTS, normalizeModes, normalizeSettings } from '../hooks/settings'
 import { QUICK_PROMPT } from '../hooks/handoff'
+import { steersTurn } from '../hooks/inbox'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -4378,7 +4379,7 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
     const url = new URL(e.url)
     if (url.pathname === '/api/phone-inbox') {
       events.push(`poll:caps=${url.searchParams.get('caps')}`)
-      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, offeredAt: NOW }] : []
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, sentAt: NOW + 500, offeredAt: NOW }] : []
       offered = false
       return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
     }
@@ -4392,11 +4393,27 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
   await b.clock.advance(1500)
   expect(events.filter(e => !e.startsWith('poll'))).toEqual([
     'claim:{"itemId":"steer-1"}',
-    // The test engine does not show a plugin's `wait` to the submit hook, so this checks one delivery, not where it entered.
+    // The test engine shows every plugin submit to its hook as `wait: false`, so this checks one delivery, not where it
+    // entered; which submit a steer offer gets is steersTurn's, tested below.
     'submit:also check the docs',
     'result:{"itemId":"steer-1","outcome":"submitted"}',
   ])
   expect(events[0]).toBe('poll:caps=command,steer')
+  // The mod's turn record lives as long as its process: leave none running for the next test.
+  if (running) await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
+})
+// A steer enters only the turn that ran when the person sent it. When that turn ended and someone started another at the
+// computer before the mod read the offer, the message goes after that one as an ordinary submit (red team 2026-12-08).
+test('a steer offer enters only a turn that was already running when the person sent it', () => {
+  const sent = { steer: true, sentAt: NOW }
+  expect(steersTurn(sent, NOW - 60_000)).toBe(true)
+  expect(steersTurn(sent, NOW)).toBe(true)
+  expect(steersTurn(sent, NOW + 1)).toBe(false)
+  expect(steersTurn(sent, null)).toBe(false)
+  // An undated offer (a host that predates `sentAt`) and an unmarked one never steer.
+  expect(steersTurn({ steer: true }, NOW - 60_000)).toBe(false)
+  expect(steersTurn({ sentAt: NOW }, NOW - 60_000)).toBe(false)
+  expect(steersTurn({ steer: true, sentAt: 'soon' }, NOW - 60_000)).toBe(false)
 })
 // A steer resolves only as it enters the running turn, at its next step: minutes of tool calls. The phone's Stop
 // meanwhile must still be read and run, not expire unread while the turn goes on (red team 2026-12-08).
@@ -4425,6 +4442,7 @@ test('a phone Stop is read and run while a steer waits to enter the running turn
   enter!()
   await b.clock.settle()
   expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}', 'result:{"itemId":"steer-1","outcome":"submitted"}'])
+  await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'aborted', durationMs: 1, isAborted: true })
 })
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []

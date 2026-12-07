@@ -1,0 +1,13 @@
+// The mod's side of the phone inbox (the host decides what to offer: packages/remote/src/mod-inbox.ts).
+// Pure helpers only; the poll itself lives in register.tsx, where the engine is.
+
+/**
+ * Whether a phone prompt goes into the running main turn (`wait: false`) rather than after it. Only a prompt the
+ * host marked `steer` and dated `sentAt` (when the person sent it, on this computer's clock), and only into the
+ * turn that already ran then: when that turn ended and someone started another before the mod read the offer,
+ * the message was not meant for it and goes after it as an ordinary submit. An undated offer never steers.
+ * `turn`: when the main turn the mod saw start began, or null with none running.
+ */
+export function steersTurn(offer: { steer?: unknown; sentAt?: unknown }, turn: number | null): boolean {
+  return offer.steer === true && typeof offer.sentAt === 'number' && Number.isFinite(offer.sentAt) && turn !== null && turn <= offer.sentAt
+}

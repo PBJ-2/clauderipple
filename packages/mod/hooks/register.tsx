@@ -19,6 +19,7 @@ import type { ScopedLimit } from './session'
 import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
+import { steersTurn } from './inbox'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
 import { besideBand, renderBand, renderFooter } from './ui/band'
@@ -1703,6 +1704,8 @@ let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
 let currentTurn: string | null = null
+/** When `currentTurn` started, on this computer's clock: a steer enters only a turn that ran when the person sent it. */
+let currentTurnAt = 0
 /** The session id a /clear in place gave the session (classic.SessionStart, source clear), until the inbox run reads it. */
 let clearedTo: string | null = null
 
@@ -1966,7 +1969,8 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
             else {
               // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
               // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.
-              const steer = offer.steer === true && currentTurn !== null
+              // Only into the turn that ran when the person sent it (steersTurn).
+              const steer = steersTurn(offer, currentTurn !== null ? currentTurnAt : null)
               const sent = await $.prompt.submit(steer ? { text: offer.text, asUser: true, wait: false } : { text: offer.text, asUser: true })
               if (!('drop' in sent)) outcome = 'submitted'
               else reason = dropReason(sent.drop)
@@ -2859,7 +2863,7 @@ export const register: Register = on => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) currentTurn = e.turnId
+    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now() }
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)
