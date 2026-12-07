@@ -5293,6 +5293,29 @@ test('the detach is called before the result is kept, and while it runs no tick 
   expect(sent.every(e => e.includes('"detached":true'))).toBe(true)
   expect(f.starts).toHaveLength(1)
 })
+test('a detach still unanswered after 10 s reports the child as nested, and its late answer reports it moved', async ($, on) => {
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const f = launchBoundaries(on, { detach: async () => { await gate; return { result: 'Detached', text: 'Detached' } } })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+  // Well inside the host's 30 s wait: the child exists, so the host hears of it, placed as it is now (nested).
+  await f.b.clock.advance(10_000)
+  await f.b.clock.settle()
+  expect(f.events).toEqual([
+    'claim:{"launchId":"launch-1","rev":3}',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":false}',
+    'get_session:local_child-1',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":false,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}',
+  ])
+  release()
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toBe('result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}')
+  expect(f.starts).toHaveLength(1)
+  expect(f.detaches).toHaveLength(1)
+})
 test('a session in a mode start_session does not take (dontAsk) declines with nothing called', async ($, on) => {
   const f = launchBoundaries(on, { mode: 'dontAsk', offers: () => [{ ...LAUNCH, expect: { model: 'claude-opus-5-5', mode: 'dontAsk' } }] })
   await start($)

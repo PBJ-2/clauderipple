@@ -2050,6 +2050,8 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
  */
 let launchRunning = false
 const LAUNCH_STORE_PREFIX = 'phone-launch-result:'
+/** How long a started child's detach may run before its result goes to the host without it (as nested). */
+const LAUNCH_DETACH_WAIT_MS = 10_000
 const unsentLaunches = new Map<string, { body: Record<string, unknown>; since: number; retryAt: number }>()
 let launchStoreRead = false
 
@@ -2206,14 +2208,19 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
   // Kept in the store only, not in the queue the inbox poll sends from: a mod that stops here still sends it when it
   // starts again, and the poll never sends this result without its placement while the detach runs.
   await storeLaunch($, first)
-  let detached = false
-  const detach = await detaching
-  if (detach) detached = typeof detach.answer.deny !== 'string' && detach.answer.isError !== true
-  const placed = { ...first, detached }
+  // The host waits LAUNCH_RESULT_MS (30 s) for this result and then says the create is unknown, although the child
+  // exists: a detach still unanswered after LAUNCH_DETACH_WAIT_MS is reported as nested (it is, until the app moves it),
+  // and its late answer, if it moved the child, is reported again then.
+  const moved = (detach: { answer: Record<string, unknown> } | null): boolean => !!detach && typeof detach.answer.deny !== 'string' && detach.answer.isError !== true
+  const detach = await Promise.race([detaching, $.clock.sleep(LAUNCH_DETACH_WAIT_MS).then(() => 'late' as const)])
+  const placed = { ...first, detached: detach === 'late' ? false : moved(detach) }
   await reportLaunch($, admin, placed)
   let settings: ReturnType<typeof childSettings> = {}
   try { settings = childSettings(await $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: result.childId })) } catch { /* reported without them */ }
   if (Object.keys(settings).length) await reportLaunch($, admin, { ...placed, ...settings })
+  // Followed apart from this run: the next offer is not held behind a detach that may never answer.
+  if (detach === 'late') void detaching.then(async late => { if (moved(late)) await reportLaunch($, admin, { ...placed, ...settings, detached: true }) })
+    .catch(async () => { await report($, 'phone launch', 'request failed') })
 }
 
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
