@@ -367,8 +367,11 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
   assert.ok(all(modalForm).some((n) => n.textContent.includes("providers.commandCodeLimitsCli")));
   select.value = "provider";
   await select.trigger("change");
+  // A mode switch clears what another mode's probe filled in; refreshing in this mode fills it again.
+  await all(modalForm).find((n) => n.textContent === "providers.commandCodeRefresh")!.trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
 
-  // Save after auto loadModels() refreshed effortLevels: stale "low" must NOT overwrite refreshed ["high", "max"] / wire!
+  // Save after loadModels() refreshed effortLevels: stale "low" must NOT overwrite refreshed ["high", "max"] / wire!
   void checklistModels;
   await modalForm.trigger("submit");
   assert.ok(savedPayload);
@@ -414,4 +417,49 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
   assert.equal("transport" in savedApi, false);
   assert.equal(savedApi.apiKey, "cmd_saved");
   assert.equal(savedApi.cli, "/opt/cc/commandcode");
+
+  // (a) A Provider API probe sent with the old key, still pending across a switch to CLI and back and
+  // a new key typed in, must not mark the new key connected or fill the checklist.
+  savedProvider = { type: "command-code", label: "Command Code", apiKey: "cmd_saved", models: [savedModel] };
+  const answers: ((value: unknown) => void)[] = [];
+  apiImpl = () => new Promise((resolve) => { answers.push(resolve); });
+  savedPayload = undefined;
+  openCommandCodeProviderForm({ name: "cc", provider: savedProvider });
+  const form4 = modalForm!;
+  const select4 = all(form4).find((n) => n.tag === "select")!;
+  select4.value = "cli";
+  await select4.trigger("change");
+  select4.value = "provider";
+  await select4.trigger("change");
+  const key4 = all(form4).find((n) => n.tag === "input" && n.type === "password")!;
+  key4.value = "cmd_new_key";
+  await key4.trigger("input");
+  answers[0]!({ ok: true, models: [refreshedModel] });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(all(form4).some((n) => n.textContent === "providers.probeOk"), false);
+  await form4.trigger("submit");
+  const savedNewKey = (savedPayload!.providers as Record<string, Record<string, unknown>>).cc!;
+  assert.equal(savedNewKey.apiKey, "cmd_new_key");
+  assert.deepEqual(savedNewKey.models, [savedModel]);
+
+  // (b) A CLI probe that finished before the switch to Provider API leaves nothing behind: saving
+  // without a refresh keeps the saved model's `wire: "responses"`.
+  const responsesModel = { id: "gpt-5.4-pro", name: "GPT-5.4 Pro", wire: "responses" };
+  savedProvider = { type: "command-code", label: "Command Code", apiKey: "cmd_saved", models: [responsesModel] };
+  apiImpl = async () => ({ ok: true, models: [responsesModel] });
+  savedPayload = undefined;
+  openCommandCodeProviderForm({ name: "cc", provider: savedProvider });
+  const form5 = modalForm!;
+  await new Promise((r) => setTimeout(r, 15));
+  const select5 = all(form5).find((n) => n.tag === "select")!;
+  select5.value = "cli";
+  await select5.trigger("change");
+  apiImpl = async () => ({ ok: true, models: [{ id: "gpt-5.4-pro", name: "GPT-5.4 Pro" }] });
+  await all(form5).find((n) => n.textContent === "providers.commandCodeRefresh")!.trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+  select5.value = "provider";
+  await select5.trigger("change");
+  await form5.trigger("submit");
+  const savedResponses = (savedPayload!.providers as Record<string, { models: { id: string; wire?: string }[] }>).cc!;
+  assert.deepEqual(savedResponses.models.map((m) => [m.id, m.wire]), [["gpt-5.4-pro", "responses"]]);
 });

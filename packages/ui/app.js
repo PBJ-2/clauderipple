@@ -5283,6 +5283,17 @@ function openCommandCodeProviderForm({ name, provider }) {
   let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
   let modelsRefreshed = false;
   modelArea.append(el("span", { text: t("providers.models") }), checklist);
+  // Only the latest probe's answer is applied. A mode switch or a key edit makes any probe still in
+  // flight answer for a connection that is no longer the one on screen.
+  let probeSeq = 0;
+  function dropPendingProbe() {
+    probeSeq++;
+    refresh.disabled = false;
+  }
+  keyInput.addEventListener("input", () => {
+    dropPendingProbe();
+    status.textContent = "";
+  });
 
   function syncTransportFields() {
     const mode = transport.value;
@@ -5313,6 +5324,14 @@ function openCommandCodeProviderForm({ name, provider }) {
       acceptedApiWarning = true;
     }
     lastTransport = transport.value;
+    dropPendingProbe();
+    // Models probed in another mode carry that mode's routing (`wire`); saving them here would send a
+    // Responses-only model over Chat Completions. Go back to the saved models until this mode is probed.
+    const saved = modelsOf(provider);
+    const next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+    checklist.replaceWith(next);
+    checklist = next;
+    modelsRefreshed = false;
     syncTransportFields();
   });
   syncTransportFields();
@@ -5320,9 +5339,10 @@ function openCommandCodeProviderForm({ name, provider }) {
   async function loadModels() {
     refresh.disabled = true;
     status.textContent = t("providers.checking");
-    // A probe answers for the mode it was sent in; one that comes back after a mode switch must not
-    // fill the new mode's checklist or report its connection.
+    // A probe answers for the mode and key it was sent with; one that comes back after either changed
+    // must not fill the checklist or report its connection.
     const mode = transport.value;
+    const seq = ++probeSeq;
     try {
       const candidateKey = keyInput.value.trim() || (provider && provider.apiKey);
       const response = await api("/api/providers/probe", {
@@ -5335,7 +5355,7 @@ function openCommandCodeProviderForm({ name, provider }) {
           ...(provider?.url ? { url: provider.url } : {}),
         }),
       });
-      if (!active || transport.value !== mode) return;
+      if (!active || seq !== probeSeq) return;
       if (Array.isArray(response.models) && response.models.length) {
         modelsRefreshed = true;
         const selected = checklist.selected();
@@ -5370,9 +5390,9 @@ function openCommandCodeProviderForm({ name, provider }) {
         noCredits && response.error ? el("div", { class: "small", text: response.error.replace(/^no-credits:\s*/, "") }) : null,
       ].filter(Boolean));
     } catch (error) {
-      if (active && transport.value === mode) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
+      if (active && seq === probeSeq) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
     } finally {
-      if (active) refresh.disabled = false;
+      if (active && seq === probeSeq) refresh.disabled = false;
     }
   }
 
