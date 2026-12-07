@@ -625,11 +625,15 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
     req.on("end", () => {
       const parsed = JSON.parse(body) as Record<string, unknown>;
       bodies.push(parsed);
-      const deltas = JSON.stringify(parsed.input).includes("split") ? ["a</bl", "x"] : ["keep</bl", "ock>tail"];
+      const input = JSON.stringify(parsed.input);
+      const annotation = { type: "response.output_text.annotation.added", item_id: "msg_1", output_index: 0, content_index: 0, annotation_index: 0, annotation: { type: "url_citation", url: "https://example.com" } };
+      const deltas: (string | Record<string, unknown>)[] = input.includes("split") ? ["a</bl", "x"]
+        : input.includes("annotated") ? ["keep</bl", annotation, "ock>tail"]
+        : ["keep</bl", "ock>tail"];
       const send = (data: Record<string, unknown>) => res.write(`data: ${JSON.stringify(data)}\n\n`);
       res.writeHead(200, { "content-type": "text/event-stream" });
       send({ type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message" } });
-      for (const delta of deltas) send({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta });
+      for (const delta of deltas) send(typeof delta === "string" ? { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta } : delta);
       send({ type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message" } });
       send({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 4 } } });
       res.end();
@@ -674,6 +678,12 @@ test("Command Code Provider API enforces stop_sequences for a Responses model", 
   assert.deepEqual(whole.content.map((block) => block.text), ["a</blx"]);
   assert.equal(whole.stop_reason, "end_turn");
   assert.equal(whole.stop_sequence, null);
+
+  // An annotation event between the two halves of the delimiter is metadata: the split is still found.
+  const annotated = await (await ask("annotated", false)).json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string | null };
+  assert.deepEqual(annotated.content.map((block) => block.text), ["keep"]);
+  assert.equal(annotated.stop_reason, "stop_sequence");
+  assert.equal(annotated.stop_sequence, "</block>");
 });
 
 test("Command Code failover: Proxy records outcomes so a 429 primary falls back on the next turn", async (t) => {

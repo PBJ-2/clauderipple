@@ -23,6 +23,18 @@ import type { RequestKind } from "../../routing.ts";
 import { drained, mayPing } from "../stream-writer.ts";
 
 const PING_MS = 15_000;
+/**
+ * Responses events before which a `responsesStopFilter` hands over the text it is holding: the ones
+ * that end the text part or the response, and the ones the mapper turns into other output (which
+ * the held text must come before). Anything else is metadata and leaves a partial delimiter held.
+ */
+const RESPONSES_STOP_FLUSH = new Set([
+  "response.output_text.done", "response.content_part.added", "response.content_part.done",
+  "response.output_item.added", "response.output_item.done",
+  "response.function_call_arguments.delta", "response.function_call_arguments.done",
+  "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+  "response.completed", "response.incomplete", "response.failed", "error",
+]);
 
 export type OpenAiCredential = {
   headers: Record<string, string>;
@@ -339,6 +351,9 @@ export class OpenAiCompatibleAdapter {
         const out = mapper.feed({ ...event, delta: emit }, wire);
         return matched === undefined ? out : [...out, ...mapper.finish(matched)];
       }
+      // Metadata about the text (an annotation, a keep-alive) leaves a delimiter split around it whole;
+      // only an event that ends the text part or puts out something else hands the held text over first.
+      if (typeof event.type === "string" && !RESPONSES_STOP_FLUSH.has(event.type) && !event.error) return mapper.feed(event, wire);
       const rest = stops.flush();
       const held = rest && heldFor ? mapper.feed({ type: "response.output_text.delta", ...heldFor, delta: rest }, wire) : [];
       return [...held, ...mapper.feed(event, wire)];
