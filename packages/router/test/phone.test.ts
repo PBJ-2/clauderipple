@@ -405,3 +405,26 @@ test("an older host without the mod routes answers with its own status, so the m
   assert.equal((await fetch(`${f.base}/api/mod/approval`, { method: "POST", body: '{"askId":"a"}' })).status, 404);
   assert.equal((await fetch(`${f.base}/api/mod/moved`, { method: "POST", body: '{"itemId":"a","from":"s","to":""}' })).status, 404);
 });
+
+test("launch routes validate claims and results on their own, forward only those, and relay the host's status", async t => {
+  const calls: { url: string; method: string; body?: string }[] = [];
+  const f = await admin(t, { fetch: async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return String(url).endsWith("/claim") ? Response.json({ error: "launch unavailable" }, { status: 409 }) : Response.json({ ok: true });
+  } });
+  const claim = await fetch(`${f.base}/api/phone-launch/claim`, { method: "POST", body: '{"launchId":"l-1","rev":2}' });
+  assert.equal(claim.status, 409, "the host's refusal reaches the mod as is: it then calls nothing");
+  const result = await fetch(`${f.base}/api/phone-launch/result`, { method: "POST", body: '{"launchId":"l-1","outcome":"started","childId":"local_abc","detached":false}' });
+  assert.equal(result.status, 200);
+  assert.deepEqual(calls, [
+    { url: "http://127.0.0.1:18797/local/launch/claim", method: "POST", body: '{"launchId":"l-1","rev":2}' },
+    { url: "http://127.0.0.1:18797/local/launch/result", method: "POST", body: '{"launchId":"l-1","outcome":"started","childId":"local_abc","detached":false}' },
+  ]);
+  for (const [route, body] of [["claim", '{"itemId":"l-1"}'], ["claim", '{"launchId":"l-1","decline":"because"}'], ["result", '{"launchId":"l-1","outcome":"started"}'],
+    ["result", '{"launchId":"l-1","outcome":"refused","text":"private"}'], ["result", "x".repeat(4097)]] as const) {
+    assert.equal((await fetch(`${f.base}/api/phone-launch/${route}`, { method: "POST", body })).status, 400);
+  }
+  assert.equal((await fetch(`${f.base}/api/phone-launch/claim`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-launch/claim`, { method: "POST", body: '{"launchId":"l-1"}', headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 2);
+});

@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
 import { MOD_HOLDING, MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
+import { validLaunchClaim, validLaunchResult } from "../../remote/src/desktop-create.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2488,6 +2489,23 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const route = isList ? "inbox" : `inbox/${pathname.endsWith("/claim") ? "claim" : "result"}`;
         const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps, mode, holding);
         sendJson(res, result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/phone-launch/claim" || pathname === "/api/phone-launch/result") {
+        // Desktop-first create: a mod claims (or declines) a launch offer it read with its inbox, then reports the
+        // Claude app session it started. Validated here as on the host; the host's status is relayed as is.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        try { body = (await readBody(req, 4096, new Error("launch body too large"))).toString("utf8"); }
+        catch { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        const result = pathname.endsWith("/result");
+        if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        const answer = await phoneRequest(result ? "launch/result" : "launch/claim", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
         return;
       }
       if (pathname === "/api/mod/approval" || pathname === "/api/mod/approval/done" || pathname === "/api/mod/moved") {

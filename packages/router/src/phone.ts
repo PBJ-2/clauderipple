@@ -60,14 +60,14 @@ export async function phoneRequest(route: string, method: string, body: string |
   const inbox = route === "inbox" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs" || route === "settings-jobs/claim" || route === "settings-jobs/result";
   // The mod's approval and move routes read the host's own status: 409 from a move probe means the route
   // is ready, and any other non-200 sends the approval back to the Mac's dialog. So they relay the status.
-  const mod = route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved";
+  const mod = route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result";
   const queryKey = method === "GET" ? (route === "inbox" ? "session" : route === "settings-jobs" ? "exclude" : route === "mod/approval" ? "askId" : undefined) : undefined;
   const approvalPoll = route === "mod/approval" && method === "GET";
   const sentOk = sentAt === undefined || approvalPoll && /^\d{1,15}$/.test(sentAt);
   const capsOk = caps === undefined || route === "inbox" && method === "GET" && /^[a-z]{1,20}(,[a-z]{1,20}){0,7}$/.test(caps);
   const modeOk = mode === undefined || route === "inbox" && method === "GET" && MOD_MODE.test(mode);
   const holdingOk = holding === undefined || route === "inbox" && method === "GET" && MOD_HOLDING.test(holding);
-  if (!sentOk || !capsOk || !modeOk || !holdingOk ||!((method === "GET" && (route === "status" || route === "pairing" || (queryKey !== undefined && typeof query === "string" && query.length > 0 && query.length <= 200))) || (method === "POST" && (route === "settings" || route === "rotate" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs/claim" || route === "settings-jobs/result" || route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved")))) {
+  if (!sentOk || !capsOk || !modeOk || !holdingOk ||!((method === "GET" && (route === "status" || route === "pairing" || (queryKey !== undefined && typeof query === "string" && query.length > 0 && query.length <= 200))) || (method === "POST" && (route === "settings" || route === "rotate" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs/claim" || route === "settings-jobs/result" || route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result")))) {
     return { status: 404, body: { error: "unknown phone endpoint or method" } };
   }
   let response: Response;
