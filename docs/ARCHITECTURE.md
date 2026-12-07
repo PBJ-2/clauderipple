@@ -3672,7 +3672,11 @@ logic), `relay/worker.ts` (Durable Object glue), `src/expo-push.ts` (`ExpoNotifi
 **Armed while work is active.** `Sessions.workActive()` is the host's own knowledge: a session
 starting/running/waiting, a pending approval, a blocked wrap_up question nobody has answered yet
 (read from the Claude app transcript's own pending state, not from the attention flag that opening
-the session clears), background work a finished turn left running (a host-run session's
+the session clears) for `WATCH_QUESTION_MS` (30 min) after it was asked — the wrap_up's transcript
+timestamp — and no longer (2026-12-08: two questions unanswered since 11-25 and 11-28 kept
+`workActive` true for days, so every lid close and every night of dark wakes pushed
+"disconnected" while nothing ran; no transcript was written at all between 01:00 and 08:00 on the
+nights the host re-armed five times), background work a finished turn left running (a host-run session's
 `BackgroundActivity.active` — an async Agent, a background shell, a monitor; observing it active
 also refreshes the idle tail, so the two quiet minutes start when that work finishes), a Claude app
 conversation the host tails or alerts on (its registry status, or `macStates`), or a queue/send in
@@ -3754,6 +3758,31 @@ negotiated so every old/new mix of relay, host and phone keeps today's behavior:
   once. Presence rides the link's end-to-end beat (`Link.onBeat`) so the ping and presence frames leave in
   the same moment and share one wake instead of two per minute.
 
+**Sleep and dark wakes (2026-12-08).** Measured over 2026-12-03..07 against `pmset -g log`: ~26
+"disconnected" pushes (+~25 "connected again"), 25 false. Three causes, three fixes:
+- *Dark wakes went unseen.* A host that has just woken neither arms the watch nor sends the
+  recovery notice until it has been awake `WATCH_SETTLE_MS` (120 s). A closed lid sleeps in a chain
+  of ~45 s dark wakes with 5–15 s sleeps between them, and the only sleep test was a tick gap of
+  `WATCH_WAKE_GAP_MS` (90 s): the host "settled" inside the chain, sent `cleared` (a recovery push),
+  re-armed from the work state, slept, and was reported again (~17 false pairs). Lateness cannot
+  tell: on macOS Node's clocks count sleep (`process.hrtime` and `performance.now()` matched wall
+  time since boot across 48 h of sleep, 2026-12-08), so a timer whose deadline passes during a short
+  sleep fires on time, and a blocked event loop is late without sleeping (the relay's "timers ran
+  5 s late" lines). `RelayWatch.clock` now counts a sleep on any of: the kernel's sleep/wake stamps
+  (`sysctl kern.sleeptime kern.waketime`, macOS, ~3 ms per 10 s tick; only a change counts — they are
+  written before the calendar resyncs, so their values sit near the sleep's start), wall time
+  `WATCH_SLEEP_SKEW_MS` (5 s) ahead of `performance.now()` (Linux, whose monotonic clock stops in
+  suspend), or the old 90 s gap. Not checked on Windows.
+- *A deliberate sleep left the watch armed.* An asleep host cannot send `unwatch`, so a lid closed
+  during work or its 120 s idle tail was reported (~8). The tray passes Electron's
+  `powerMonitor` `suspend` to the host (`POST /local/sleeping`, local secret, 1.5 s timeout,
+  `packages/app/src/host-sleep.ts`); `RelayWatch.sleeping()` sends `unwatch` at once and counts the
+  computer as just woken, so nothing re-arms before it has been awake 120 s. `suspend` is a real
+  sleep only: a Mac kept awake with its lid closed (external display, a sleep hold) keeps its alerts.
+  Best effort; without the tray the dark-wake fix above still holds the chain to one alert.
+- *Phantom work.* Above: a blocked question counts for 30 min, not until answered.
+A sleep the OS did not announce while work runs (a dead battery: 1 of the 26) still alerts.
+
 **Online notice: expired Claude login.** Two sources feed one host state: `Sessions.noteBridge`
 entering the existing `HostInfo.desktopProblem` state (a `BridgeAuthError`), and a host-run SDK turn
 refused because the CLI's own login is missing or expired (`isLoginRefusal`; the result error or a
@@ -3792,7 +3821,11 @@ idle and work starting behind it); `test/sessions.test.ts` covers `workActive` f
 for background work left by a finished turn (its tail starting when that work ends), and the
 CLI-refusal path that feeds the login notice (including an unrelated failure between two refusals
 not resetting it); `test/wrap-up.test.ts` covers a blocked question keeping `workActive` true after
-`markSeen` clears its attention.
+`markSeen` clears its attention, and its not counting after `WATCH_QUESTION_MS` (also when first read
+days later). The sleep fixes: `deadman.test.ts` (a dark-wake chain under 90 s apart never settles,
+by the kernel stamps and by the monotonic clock; a late timer without a sleep keeps the watch;
+`sleeping()` unwatches), `local-control.test.ts` (the `/local/sleeping` route),
+`packages/app/test/tray-status.test.ts` (the tray's suspend hook and its POST).
 
 ## 10. Ripple Remote on Linux and SSH-remote hosts: no Claude app to hand off to (2026-11-23, issue #181)
 
