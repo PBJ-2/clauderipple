@@ -100,6 +100,33 @@ test("an older producer's or an earlier push is refused; a new generation starts
   assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 3, generation: 0, sentAt: 2_700 })), { ok: false, reason: "stale" });
 });
 
+test("a session whose id moves on to another conversation drops the old one's line and rows, and takes in the new one's", () => {
+  const { s, changes } = store();
+  const status = { turnId: "turn-1", phase: "tool" as const, startedAt: 1_000, phaseAt: 1_000, tool: { id: "toolu_1", name: "Read", input: { file_path: "/work/notes.md" } } };
+  s.push("phone-id", push({ seq: 1, status, tools: [tool()] }));
+  const before = changes.length;
+  // A /clear in place: nothing heard yet under the new CLI id.
+  s.restart("phone-id", "cli-2");
+  assert.deepEqual(s.snapshot("phone-id"), { activity: null, tools: [] });
+  assert.deepEqual(changes.slice(before), [{ session: "phone-id", change: { summary: true, tools: [], reset: true } }]);
+  // The same producer's next push (its new generation) folds in as before.
+  assert.equal(s.push("phone-id", push({ seq: 2, generation: 1, tools: [tool({ id: "toolu_9" })] })).ok, true);
+  assert.deepEqual(s.snapshot("phone-id").tools.map(row => row.id), ["toolu_9"]);
+  // The new conversation was already heard under its own id (its push came before the move): it moves in.
+  s.push("cli-3", push({ producer: "p-three", seq: 1, status: { ...status, turnId: "turn-3" }, tools: [tool({ id: "toolu_3" })] }));
+  const revision = s.activity("phone-id") ? s.activity("phone-id")!.revision : 0;
+  s.restart("phone-id", "cli-3");
+  assert.deepEqual(s.snapshot("phone-id").tools.map(row => row.id), ["toolu_3"]);
+  assert.equal(s.activity("phone-id")!.turnId, "turn-3");
+  assert.ok(s.activity("phone-id")!.revision > revision);
+  assert.deepEqual(s.snapshot("cli-3"), { activity: null, tools: [] });
+  assert.deepEqual(changes.at(-1), { session: "phone-id", change: { summary: true, tools: [], reset: true } });
+  // Nothing held: nothing to tell.
+  const quiet = changes.length;
+  s.restart("other", "cli-4");
+  assert.equal(changes.length, quiet);
+});
+
 test("a turn that ended is not revived by a status that arrives after its end", () => {
   const { s } = store();
   s.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 1_200, tool: { id: "toolu_1", name: "Read", input: { file_path: "/work/notes.md" } } } }));

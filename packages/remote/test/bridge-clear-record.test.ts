@@ -51,17 +51,18 @@ function recordFixture(t: TestContext, record = true) {
   bridgeClient.control = async () => {};
   let now = 5_000_000;
   const lists: SessionSummary[][] = [];
+  const conversations: [string, string][] = [];
   const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: () => { throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
     desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log() {},
-    onEvent() {}, onSessions: () => { lists.push(sessions.list()); } });
+    onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); } });
   t.after(async () => { sessions.shutdown(); await nextTick(); });
   // The phone opened it: the host keeps a record (and its own log) for the app's conversation.
   if (record) sessions.log(APP);
   const events = (): SessionEvent[] => sessions.log(APP).readAfter(0).events;
   const texts = () => reduce(events()).items.flatMap(item => item.type === "user" || item.type === "assistant" ? [typeof item.text === "string" ? item.text : ""] : []);
-  return { sessions, registry, app, file, cwd, lists, events, texts, root, clock: { advance: (ms: number) => { now += ms; }, now: () => now } };
+  return { sessions, registry, app, file, cwd, lists, conversations, events, texts, root, clock: { advance: (ms: number) => { now += ms; }, now: () => now } };
 }
 
 /** The app moved its conversation on to NEXT: the registry and the transcript follow, as the app writes them. */
@@ -97,6 +98,7 @@ test("a /clear from the phone in a recorded app session starts the phone's view 
   assert.equal(f.sessions.list().some(s => s.id === NEXT), false, "the new transcript is the record's, not a second row");
   assert.notEqual(f.sessions.log(APP).epoch, epoch, "a new epoch: phones replace their copy");
   assert.deepEqual(f.texts(), [], "the old turns are gone from the phone's view");
+  assert.deepEqual(f.conversations, [[APP, NEXT]], "the live activity held under the id is told the conversation changed");
   assert.ok(f.events().some(e => e.kind === "user" && e.clientMsgId === "clear-1" && !e.text), "the /clear's own id is in the new log, drawn as nothing");
   // The sidebar's cache runs out with the row still on the old id, then the app re-keys its row.
   f.clock.advance(3_001);

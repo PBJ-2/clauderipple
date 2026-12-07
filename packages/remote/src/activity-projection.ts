@@ -150,6 +150,30 @@ export class ActivityStore {
     this.entries.set(to, entry);
   }
 
+  /**
+   * The session's id now names another conversation, at CLI session id `cli` (a /clear in place the host followed, the
+   * record keeping its id): the status and rows held are the conversation before's and are dropped; what was already
+   * heard under the new conversation's own id moves in. Watchers get the line again and attached clients a reset.
+   */
+  restart(session: string, cli: string): void {
+    const before = this.entries.get(session);
+    const carried = cli !== session ? this.entries.get(cli) : undefined;
+    if (carried) {
+      this.entries.delete(cli);
+      this.entries.delete(session);
+      // Above any revision a watcher holds for this id, so the carried line is never taken for an older one.
+      carried.revision = Math.max(carried.revision, before?.revision ?? 0) + 1;
+      if (carried.status) carried.status = { ...carried.status, revision: carried.revision };
+      this.entries.set(session, carried);
+    } else if (before && (before.status || before.tools.size)) {
+      // The producer's clocks stay, so its next push folds in order (a new generation starts from nothing anyway).
+      before.tools.clear();
+      before.status = null;
+      before.revision++;
+    } else return;
+    this.opts.onChange(session, { summary: true, tools: [], reset: true });
+  }
+
   /** Marks a status no push renewed for `staleMs` stale, and drops it after `dropMs`. Called on the host's tick. */
   sweep(): void {
     const now = this.now();

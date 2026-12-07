@@ -158,6 +158,9 @@ export interface SessionsOptions {
   /** A host-run turn found the Claude Code CLI's own login missing or expired, or a later turn
    * worked (null). The same computer's login as `onDesktopProblem`, so main shares one notice. */
   onLoginProblem?: (problem: string | null) => void;
+  /** A record's id now names another conversation, at CLI session id `cli` (a /clear in place the host followed):
+   * what was held of the one before under that id (live activity) is not this one's. */
+  onConversation?: (session: string, cli: string) => void;
   now?: () => number;
   coalesceMs?: number;
   /** Enabled by main; tests can use an isolated synthetic projects directory. */
@@ -2908,6 +2911,7 @@ export class Sessions {
       r.transcriptOffset = 0;
       this.save();
       this.restartLog(r);
+      this.opts.onConversation?.(r.id, to);
       changed = true;
     }
     const settings = this.desktopModels.get(from);
@@ -5250,8 +5254,10 @@ export class Sessions {
           if (list) { this.commandLists.set(r.id, { at: this.now(), list }); this.lastCommands = list; }
         }
         if (msg.subtype === "init" && typeof msg.session_id === "string" && r.sdkSessionId !== msg.session_id) {
+          const before = r.sdkSessionId;
           r.sdkSessionId = msg.session_id;
           this.save();
+          if (before) this.opts.onConversation?.(r.id, msg.session_id);
           this.opts.onSessions();
         }
         if (msg.subtype === "init") this.noteHandoffUnavailable(r);

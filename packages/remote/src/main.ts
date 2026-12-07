@@ -223,6 +223,11 @@ async function runHost(): Promise<void> {
     try { sidebarRoot = windowsSidebarRoot(); }
     catch (error) { log(`[desktop sidebar] discovery failed; disabled: ${error instanceof Error ? error.message : String(error)}`); }
   }
+  // Live activity (activityV1): the Claude app sessions' mods push what their engines do; list watchers get the
+  // status line and attached phones the tool rows. Memory only: the transcript stays the durable history.
+  const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
+  const activitySweep = setInterval(() => activity.sweep(), 5_000);
+  activitySweep.unref();
   sessions = new Sessions({
     dir, router, permissions,
     desktopProjects: path.join(os.homedir(), ".claude", "projects"),
@@ -243,13 +248,10 @@ async function runHost(): Promise<void> {
     onSessions: () => { server?.onSessions(); if (sessions) power.update(sessions.busy()); reportLoginProblem(); },
     onDesktopProblem: (problem) => { desktopProblem = problem; server?.setDesktopProblem(problem); reportLoginProblem(); },
     onLoginProblem: (problem) => { cliLoginProblem = problem; reportLoginProblem(); },
+    // A session moved on to another conversation under the same id: the live rows held are the old one's.
+    onConversation: (id, cli) => activity.restart(id, cli),
   });
   const live = sessions;
-  // Live activity (activityV1): the Claude app sessions' mods push what their engines do; list watchers get the
-  // status line and attached phones the tool rows. Memory only: the transcript stays the durable history.
-  const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
-  const activitySweep = setInterval(() => activity.sweep(), 5_000);
-  activitySweep.unref();
   const host: HostServer = new HostServer({
     listen: where.listen, port: cfg.port, token: cfg.token, webDir: path.resolve(here, "..", "web"), sessions: live, router,
     hostName: os.hostname().replace(/\.local$/, ""), version: VERSION,
