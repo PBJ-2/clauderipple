@@ -2542,6 +2542,16 @@ test("GET /api/requests takes a comma-separated kind list", async () => {
       assert.deepEqual(await ids("kind=messages,nonsense"), ["turn"]);
       assert.deepEqual(await ids("kind=nonsense"), ["image", "count", "turn"]);
       assert.deepEqual(await ids("kind="), ["image", "count", "turn"]);
+
+      const failed = { at: new Date().toISOString(), ms: 5, status: 429, ok: false, kind: "messages" as const, source: "claude", target: "gpt", provider: "chatgpt", stream: false };
+      reloaded.add({ ...failed, id: "failure" });
+      reloaded.add({ ...failed, id: "resent", resent: true });
+      reloaded.add({ ...failed, id: "other-kind", kind: "count_tokens" });
+      reloaded.add({ ...failed, id: "other-provider", provider: "other" });
+      reloaded.add({ ...failed, id: "success", status: 200, ok: true });
+      const result = await (await fetch(`${base()}:${extra.port}/api/requests?n=1&kind=messages,image&provider=chatgpt&includeFailed=1`)).json() as { requests: { id: string }[]; failedRequests: { id: string }[] };
+      assert.deepEqual(result.requests.map((r) => r.id), ["success"]);
+      assert.deepEqual(result.failedRequests.map((r) => r.id), ["failure"]);
     } finally {
       extra.close();
     }
