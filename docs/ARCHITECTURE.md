@@ -2708,7 +2708,8 @@ the worker's working directory — and Claude Code gets back one assistant text 
   `conversation_id`/`session_id`. Failures also print `AGY_ERROR: {…}` on stderr and exit 3.
 - **Keepalive:** for up to 15 s the answer stays unwritten, so a fast failure is a clean HTTP error;
   after that the SSE stream opens (`message_start`) and pings every 15 s, like the translated adapters.
-  A failure after that is an SSE `error` event.
+  A failure after that is an SSE `error` event. The commit timer and the pings run until the answer
+  is written — through the git summary after the run, not only while agy runs.
 - **Errors:** not signed in → 401 ("run `agy` once on the router host to sign in"); quota spent
   ("exhausted your quota", credits too low) → 429 with a `quota_exhausted` exhaustion
   (`x-should-retry: false`); other rate limits → 429; agy missing → 502. These three leave the answer
@@ -2723,7 +2724,9 @@ the worker's working directory — and Claude Code gets back one assistant text 
   started too. Provider health and the pool hear every outcome, so later turns skip a spent provider.
   stderr is redacted (`redactTokenLike`, `redactErrorText`) before it reaches a message or log.
 - **Answer:** agy's report, then — when the cwd is a git repo — `git status --short` and
-  `git diff --stat` taken after the run, then a footer naming the agy conversation id, the model
+  `git diff --stat` taken after the run (each git call through `execBounded`, 30 s, its process
+  group killed and its pipes let go at the deadline; a call that fails or times out shows as
+  "failed"), then a footer naming the agy conversation id, the model
   variant and the elapsed time. Usage is agy's own numbers (thinking counted as output); with none
   reported the request log says `usage unreported`.
 - **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's

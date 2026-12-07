@@ -21,6 +21,7 @@ import type { Logger } from "../../log.ts";
 import type { RequestUsage } from "../../requestlog.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { mayPing } from "../stream-writer.ts";
+import { execBounded } from "../../../../cli/src/bounded-exec.ts";
 
 /** agy's own `--effort` ladder (`agy --help`, 1.5.25). */
 export const AGY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -43,6 +44,8 @@ const KILL_GRACE_MS = 5_000;
 const MAX_CONVERSATIONS = 2_000;
 const MAX_STDERR = 64 * 1024;
 const MAX_GIT_LINES = 200;
+/** Each git call of the answer's summary; a slower one is stopped and reported as failed. */
+const GIT_TIMEOUT_MS = 30_000;
 
 export const AGY_SIGN_IN_HINT = "run `agy` once on the router host to sign in";
 
@@ -520,12 +523,14 @@ export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now(
 
 // ---- The answer --------------------------------------------------------------------------------
 
-function git(cwd: string, args: string[]): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile("git", ["-C", cwd, ...args], { env: agyEnvironment(), timeout: 30_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-      resolve(error ? null : String(stdout));
-    });
-  });
+/**
+ * One git call, bounded for real: `execFile`'s timeout kills only git and then waits for its pipes,
+ * which a helper git started (an fsmonitor daemon, a credential helper) may hold for ever (§5). The
+ * bounded runner kills the whole group at the deadline and lets go of the pipes without waiting.
+ */
+function git(cwd: string, args: string[], timeoutMs: number): Promise<string | null> {
+  return execBounded("git", ["-C", cwd, ...args], { env: agyEnvironment(), timeoutMs, maxBuffer: 4 * 1024 * 1024 })
+    .then((stdout) => stdout, () => null);
 }
 
 function capLines(text: string): string {
@@ -534,9 +539,9 @@ function capLines(text: string): string {
 }
 
 /** `git status --short` and `git diff --stat` after the run, when the working directory is a git repo. */
-export async function gitSummary(cwd: string): Promise<string | undefined> {
-  if ((await git(cwd, ["rev-parse", "--is-inside-work-tree"]))?.trim() !== "true") return undefined;
-  const [status, diff] = await Promise.all([git(cwd, ["status", "--short"]), git(cwd, ["diff", "--stat"])]);
+export async function gitSummary(cwd: string, timeoutMs = GIT_TIMEOUT_MS): Promise<string | undefined> {
+  if ((await git(cwd, ["rev-parse", "--is-inside-work-tree"], timeoutMs))?.trim() !== "true") return undefined;
+  const [status, diff] = await Promise.all([git(cwd, ["status", "--short"], timeoutMs), git(cwd, ["diff", "--stat"], timeoutMs)]);
   return [
     "`git status --short`:",
     "```",
@@ -600,6 +605,8 @@ export type AntigravityCliOptions = {
   pingMs?: number;
   /** This router's listening port: a proxy variable pointing at it is not passed to agy. */
   routerPort?: number;
+  /** Each git call of the summary (default 30 s). */
+  gitTimeoutMs?: number;
 };
 
 export class AntigravityCliAdapter {
@@ -610,6 +617,7 @@ export class AntigravityCliAdapter {
   private readonly commitMs: number;
   private readonly pingMs: number;
   private readonly routerPort: number | undefined;
+  private readonly gitTimeoutMs: number;
   /**
    * Claude Code conversation key → agy conversation id, so a SendMessage follow-up continues it.
    * Handed in by the caller so it outlives an adapter rebuilt by a config save.
@@ -625,6 +633,7 @@ export class AntigravityCliAdapter {
     this.commitMs = options.commitMs ?? COMMIT_MS;
     this.pingMs = options.pingMs ?? PING_MS;
     this.routerPort = options.routerPort;
+    this.gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   }
 
   private remember(key: string, id: string): void {
@@ -697,19 +706,20 @@ export class AntigravityCliAdapter {
     res.on("close", onClose);
 
     this.log.info(`agy ${this.name}: start model=${choice.model}${choice.effort ? ` effort=${choice.effort}` : ""}${known ? ` conversation=${known}` : ""} cwd=${cwd}`);
-    let run: AgyRun;
-    try {
-      run = cli
-        ? await runAgy(cli, args, cwd, { stallMs: this.stallMs, signal: controller.signal, ...(this.routerPort !== undefined ? { routerPort: this.routerPort } : {}) })
-        : { code: null, stderr: "", stalled: false, aborted: false, spawnError: Object.assign(new Error("agy not found"), { code: "ENOENT" }) };
-    } finally {
+    // The keepalive runs until the answer is written, not until agy exits: the git summary after the
+    // run can take a while in a large repository, and a stream that goes quiet then times out.
+    const stopKeepalive = (): void => {
       if (commitTimer) clearTimeout(commitTimer);
       if (ping) clearInterval(ping);
       res.off("close", onClose);
-    }
+    };
+    const run: AgyRun = cli
+      ? await runAgy(cli, args, cwd, { stallMs: this.stallMs, signal: controller.signal, ...(this.routerPort !== undefined ? { routerPort: this.routerPort } : {}) })
+      : { code: null, stderr: "", stalled: false, aborted: false, spawnError: Object.assign(new Error("agy not found"), { code: "ENOENT" }) };
     const ms = Date.now() - t0;
     const conversation = run.conversationId ?? (typeof run.result?.conversation_id === "string" && run.result.conversation_id ? run.result.conversation_id : undefined);
     if (run.aborted || controller.signal.aborted) {
+      stopKeepalive();
       this.log.info(`agy ${this.name}: client left after ${elapsed(ms)}; task stopped`);
       return { status: 0, bytes, note: "client closed; agy stopped" };
     }
@@ -726,10 +736,11 @@ export class AntigravityCliAdapter {
       let type = failure.type;
       let message = failure.message;
       if (mayHaveRun) {
-        const summary = await gitSummary(cwd);
+        const summary = await gitSummary(cwd, this.gitTimeoutMs);
         type = "api_error";
         message = `${failure.message} Antigravity had already started this task, so it may have partly run and changed files in ${cwd}. It is not retried and not handed to another model: check the working directory before asking for it again.${summary ? `\n\n${summary}` : ""}`;
       }
+      stopKeepalive();
       const body = errorBody(type, message);
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -752,7 +763,8 @@ export class AntigravityCliAdapter {
     // Remembered only now: a follow-up continues a conversation that finished, never one that failed.
     if (key && conversation) this.remember(key, conversation);
     const usage = usageOf(run.result);
-    const text = answerText(run.result!.response ?? "", await gitSummary(cwd), { ...(conversation ? { conversation } : {}), model: choice.model, ms });
+    const text = answerText(run.result!.response ?? "", await gitSummary(cwd, this.gitTimeoutMs), { ...(conversation ? { conversation } : {}), model: choice.model, ms });
+    stopKeepalive();
     const outUsage = { input_tokens: usage?.input ?? 0, output_tokens: usage?.output ?? 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 };
     if (wantStream) {
       if (!committed && !res.headersSent) {

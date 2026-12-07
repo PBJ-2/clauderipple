@@ -249,6 +249,50 @@ test("in a git repo the answer adds git status --short and git diff --stat taken
   assert.match(text, /`git diff --stat`:\n```\n a\.txt \| 1 \+\n 1 file changed, 1 insertion\(\+\)\n```/);
 });
 
+/** Runs `fn` with a fake `git` first on PATH (a shell script body), then restores PATH. */
+async function withFakeGit<T>(body: string, fn: () => Promise<T>): Promise<T> {
+  const dir = path.join(root, `git-${++counter}`);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "git"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const saved = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${saved}`;
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = saved;
+  }
+}
+
+test("the stream is kept alive while a slow git summary is taken after the run", async () => {
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const fake = fakeAgy(SUCCESS);
+  const served = await withFakeGit(`sleep 1\nexec ${JSON.stringify(realGit)} "$@"`, () =>
+    serve(adapter(fake.cli, { commitMs: 20, pingMs: 100 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true })));
+  assert.equal(served.status, 200);
+  assert.match(answer(served.text), /^Did the task\./);
+  const pings = served.text.split("event: ping").length - 1;
+  assert.ok(pings >= 6, `${pings} pings: the keepalive stopped when agy exited, not when the answer was written`);
+});
+
+test("a git that leaves a process holding its pipes is cut off at the deadline, and the answer still comes", async () => {
+  const fake = fakeAgy(SUCCESS);
+  const t0 = Date.now();
+  let helper = 0;
+  const pidFile = path.join(root, `git-helper-${++counter}.pid`);
+  const served = await withFakeGit(`sleep 60 &\necho $! > ${JSON.stringify(pidFile)}\necho true`, () =>
+    serve(adapter(fake.cli, { gitTimeoutMs: 500 }), request(workdir(), [{ role: "user", content: "x" }])));
+  try {
+    helper = Number(fs.readFileSync(pidFile, "utf8"));
+    assert.equal(served.status, 200);
+    assert.match(answer(served.text), /^Did the task\./);
+    assert.ok(Date.now() - t0 < 10_000, `answered after ${Date.now() - t0} ms`);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.throws(() => process.kill(helper, 0), "the process git left was stopped with it");
+  } finally {
+    try { if (helper) process.kill(helper, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
 test("no working directory, or one that does not exist: refused, nothing runs", async () => {
   const fake = fakeAgy(SUCCESS);
   const none = await serve(adapter(fake.cli), request(null, [{ role: "user", content: "x" }]));
