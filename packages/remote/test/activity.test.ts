@@ -466,13 +466,13 @@ test("a session the phone's list leaves out (a hidden section) sends neither its
 });
 
 /** A connection the host writes to, with its send buffer under the test's control. */
-function socket(f: Fixture, features: string[]) {
+function socket(f: Fixture, features: string[], clientId = "slow") {
   const handlers = new Map<string, ((data?: unknown) => void)[]>();
   const sent: Record<string, unknown>[] = [];
   const peer = { readyState: 1, OPEN: 1, bufferedAmount: 0, send: (text: string) => { sent.push(JSON.parse(text)); }, close: () => {}, terminate: () => { for (const fn of handlers.get("close") ?? []) fn(); }, on: (event: string, fn: (data?: unknown) => void) => { handlers.set(event, [...handlers.get(event) ?? [], fn]); } };
   f.host.connected(peer);
   const say = (msg: unknown) => { for (const fn of handlers.get("message") ?? []) fn(JSON.stringify(msg)); };
-  say({ t: "hello", token: f.token, clientId: "slow", features });
+  say({ t: "hello", token: f.token, clientId, features });
   return { peer, sent, say };
 }
 
@@ -494,6 +494,37 @@ test("live activity waits behind a backed-up socket and then goes once, as the n
   assert.equal(frames.length, 1);
   assert.deepEqual((frames[0]!.tools as { id: string; state: string }[]).map(r => `${r.id}:${r.state}`), ["toolu_1:done", "toolu_2:running"]);
   assert.equal((frames[0]!.activity as { phase: string }).phase, "tool");
+});
+
+test("each change reaches a client once: an attached one's rows frame carries the line, and a line is sent only when it changed", async t => {
+  const f = await fixture(t);
+  const attached = socket(f, ["activityV1"], "attached");
+  const watcher = socket(f, ["activityV1"], "watcher");
+  attached.say({ t: "attach", session: "cli-1" });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const frames = (s: ReturnType<typeof socket>, from: number) => s.sent.slice(from).filter(m => m.t === "activity" && m.session === "cli-1") as unknown as { activity: { phase: string; revision: number } | null; tools: { id: string; state: string }[] }[];
+  const step = async (body: ActivityPush) => {
+    const a = attached.sent.length, w = watcher.sent.length;
+    f.store.push("cli-1", body);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    return { attached: frames(attached, a), watcher: frames(watcher, w) };
+  };
+  // A call starts: the line and a row change together. The attached phone gets one frame with both.
+  let got = await step(push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1, phaseAt: 2 }, tools: [tool()] }));
+  assert.deepEqual(got.attached.map(m => [m.activity?.phase, m.tools.map(r => r.state)]), [["tool", ["running"]]]);
+  assert.deepEqual(got.watcher.map(m => [m.activity?.phase, m.tools.length]), [["tool", 0]]);
+  // It ends and the turn asks again: still one frame each.
+  got = await step(push({ seq: 2, status: { turnId: "turn-1", phase: "requesting", startedAt: 1, phaseAt: 3 }, tools: [tool({ state: "done", endedAt: 1_300 })] }));
+  assert.deepEqual(got.attached.map(m => [m.activity?.phase, m.tools.map(r => r.state)]), [["requesting", ["done"]]]);
+  assert.deepEqual(got.watcher.map(m => m.activity?.phase), ["requesting"]);
+  // A row alone: the attached phone gets it; the line did not change, so the watcher gets nothing.
+  got = await step(push({ seq: 3, tools: [tool({ id: "toolu_2" })] }));
+  assert.deepEqual(got.attached.map(m => m.tools.map(r => r.id)), [["toolu_2"]]);
+  assert.deepEqual(got.watcher, []);
+  // The line alone: one status frame each.
+  got = await step(push({ seq: 4, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 4 } }));
+  assert.deepEqual(got.attached.map(m => [m.activity?.phase, m.tools.length]), [["thinking", 0]]);
+  assert.deepEqual(got.watcher.map(m => m.activity?.phase), ["thinking"]);
 });
 
 test("a worker's view folds in its own live rows, scoped by the Agent call that started it", () => {

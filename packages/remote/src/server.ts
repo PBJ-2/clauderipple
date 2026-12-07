@@ -17,7 +17,7 @@ import type { RecentSource } from "./folders.ts";
 import { diffScope, diffView } from "./diff.ts";
 import { gitInfo } from "./worktree.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_STALE_MS, STALE_MS } from "./protocol.ts";
-import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent, SessionSummary, ToolActivity } from "./protocol.ts";
+import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionActivity, SessionEvent, SessionSummary, ToolActivity } from "./protocol.ts";
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
@@ -127,6 +127,15 @@ interface Client {
   activityRetry?: ReturnType<typeof setTimeout> | null;
   /** when the oldest activity still held was held */
   activityHeldAt?: number;
+  /** per session, the status line the last activity frame sent to this client carried (lineKey) */
+  activityLines?: Map<string, string>;
+}
+
+/** A status line as a client holds it: everything but the time it was read at (`at`), which every read renews. */
+function lineKey(activity: SessionActivity | null): string {
+  if (!activity) return "null";
+  const { at: _at, ...line } = activity;
+  return JSON.stringify(line);
 }
 
 export class HostServer {
@@ -388,7 +397,14 @@ export class HostServer {
       this.activitySentAt.set(session, this.now());
       if (this.activitySentAt.size > 500) this.activitySentAt.delete(this.activitySentAt.keys().next().value!);
       if (!this.isPublished(session)) return;
-      for (const c of this.clients) if (c.authed && c.features.has("activityV1")) this.sendActivity(c, session, [], false);
+      // A client whose last frame of the session already carried this line (the rows frame an attached one was just
+      // sent reads the line too) is not sent it again; one with a frame of it held gets the newest line when that goes.
+      const line = lineKey(source.activity(session) ?? null);
+      for (const c of this.clients) {
+        if (!c.authed || !c.features.has("activityV1") || c.activityOut?.has(session)) continue;
+        if (c.activityLines?.get(session) === line) continue;
+        this.sendActivity(c, session, [], false);
+      }
     };
     if (wait === 0) { this.activityTimers.set(session, null); flush(); return; }
     this.activityTimers.set(session, setTimeout(flush, wait));
@@ -449,7 +465,7 @@ export class HostServer {
     if (c.ws.readyState !== c.ws.OPEN) return;
     const held = c.activityOut?.get(session);
     if (!held && !this.activityBlocked(c)) {
-      this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: [...tools], ...(reset ? { reset: true as const } : {}), at: this.now() });
+      this.activityFrame(c, session, tools, reset);
       return;
     }
     const out = c.activityOut ??= new Map();
@@ -489,8 +505,18 @@ export class HostServer {
       out.delete(session);
       if (!this.isPublished(session)) { if (c.attached.has(session)) this.missActivity(session); continue; }
       const attached = c.attached.has(session);
-      this.send(c, { t: "activity", session, activity: this.opts.activity?.activity(session) ?? null, tools: attached ? [...entry.tools.values()] : [], ...(attached && entry.reset ? { reset: true as const } : {}), at: this.now() });
+      this.activityFrame(c, session, attached ? [...entry.tools.values()] : [], attached && entry.reset);
     }
+  }
+
+  /** Sends one activity frame with the status line read now, and notes the line the client now holds. */
+  private activityFrame(c: Client, session: string, tools: Iterable<ToolActivity>, reset: boolean): void {
+    const activity = this.opts.activity?.activity(session) ?? null;
+    this.send(c, { t: "activity", session, activity, tools: [...tools], ...(reset ? { reset: true as const } : {}), at: this.now() });
+    const lines = c.activityLines ??= new Map();
+    lines.delete(session);
+    lines.set(session, lineKey(activity));
+    if (lines.size > 500) lines.delete(lines.keys().next().value!);
   }
 
   /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */
