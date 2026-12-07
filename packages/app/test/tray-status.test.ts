@@ -5,6 +5,7 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as failureModel from "../src/failure-model.ts";
+import * as hostSleep from "../src/host-sleep.ts";
 import * as statusModel from "../src/status-model.ts";
 import * as updateModel from "../src/update-model.ts";
 
@@ -53,6 +54,7 @@ function harness() {
     "./claude-desktop": { claudeStartedAt: forbidden, reopenClaude: forbidden },
     "./update-model": updateModel, "./status-model": statusModel, "./failure-model": failureModel,
     "./protocol": { registerScheme() {}, ORIGIN: "ripple://app" },
+    "./host-sleep": { watchSleep: forbidden },
     "./window": { mainWindow: () => null },
   };
   const exports: {
@@ -201,4 +203,33 @@ test("all existing tray translations use the five-hour and weekly window labels"
     const shown = app.render(quotaStatus({ used_percent: 3, window_minutes: 300 }, { used_percent: 7, window_minutes: 10080 }), lang);
     assert.ok(shown.labels.some(label => label.includes(`ChatGPT plus · ${fiveHour} 3% · ${week} 7%`)), lang);
   }
+});
+
+test("an OS sleep is passed on to the phone host's local control, so it drops its dead-man watch first", async () => {
+  const listeners: Record<string, () => void> = {};
+  const calls: { url: string; init: RequestInit }[] = [];
+  const files: Record<string, string> = { "/h/local.secret": "s".repeat(43) + "\n", "/h/host.json": JSON.stringify({ port: 9123 }) };
+  const read = (file: string) => { const text = files[file]; if (text === undefined) throw new Error("ENOENT"); return text; };
+  let answered: Promise<boolean> | undefined;
+  hostSleep.watchSleep({ on: (event, listener) => { listeners[event] = listener; } }, () => answered = hostSleep.tellHostSleeping({
+    dir: "/h", read, fetch: async (url, init) => { calls.push({ url, init }); return new Response(JSON.stringify({ ok: true, unwatched: true })); },
+  }));
+  assert.deepEqual(Object.keys(listeners), ["suspend"], "only a real sleep: a lid kept awake (clamshell) sends no suspend");
+  listeners.suspend!();
+  assert.equal(await answered, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "http://127.0.0.1:9123/local/sleeping");
+  assert.equal(calls[0]!.init.method, "POST");
+  assert.deepEqual(calls[0]!.init.headers, { "x-ripple-local": "s".repeat(43) });
+  // No host installed, or one that refuses: nothing breaks and nothing is retried into the sleep.
+  assert.equal(await hostSleep.tellHostSleeping({ dir: "/none", read, fetch: async () => assert.fail("no secret, no call") }), false);
+  assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => new Response("{}", { status: 403 }) }), false);
+  assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => { throw new Error("ECONNREFUSED"); } }), false);
+  assert.equal(hostSleep.remoteHome({}, "/Users/me"), "/Users/me/.clauderipple/remote");
+  assert.equal(hostSleep.remoteHome({ RIPPLE_REMOTE_HOME: "/custom" }, "/Users/me"), "/custom");
+});
+
+test("the tray hooks the OS sleep once it is ready", () => {
+  const ready = source.slice(source.indexOf("app.whenReady().then("));
+  assert.match(ready, /\n {2}watchSleep\(powerMonitor\);/);
 });

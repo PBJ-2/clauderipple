@@ -170,6 +170,24 @@ export class RelayWatch {
     if (sent) this.primed = true;
   }
 
+  /**
+   * The computer is about to sleep on purpose (the tray heard the OS say so: a closed lid, the Sleep
+   * menu, an idle timer). An asleep host cannot send `unwatch`, so a watch armed by work — or by the
+   * two idle minutes after it — made the room push "disconnected" for every closed lid (8 of the 25
+   * false pushes, 2026-12-03..07). Take the watch away while the socket still works, and count the
+   * computer as just woken so nothing re-arms it before it has been awake WATCH_SETTLE_MS; a sleep
+   * that is called off re-arms after that. Best effort: false when the socket was not open.
+   * A Mac that stays awake with its lid closed (clamshell with a display, a sleep hold) never
+   * says this, so it keeps its alerts.
+   */
+  sleeping(): boolean {
+    const now = this.now();
+    this.wokeAt = now;
+    const sent = this.sendUnwatch();
+    this.log(sent ? "watch: the computer is going to sleep; the watch is taken away" : "watch: the computer is going to sleep; the relay was not reachable to take the watch away");
+    return sent;
+  }
+
   /** Push the recovery notice once per outage, then tell the room it may forget `firedAt`. */
   private report(firedAt: number, cleared = false): void {
     this.pendingFiredAt = null;

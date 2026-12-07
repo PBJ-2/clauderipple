@@ -189,6 +189,22 @@ test("a late timer without a sleep is not a wake, so real work keeps its watch a
   assert.equal(f.sent.at(-1)?.t, "watch");
 });
 
+test("a sleep the OS announces takes the watch away at once, and nothing re-arms it until the computer settles", () => {
+  const f = fakeWatch();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "work (or its idle tail) has the watch armed when the lid closes");
+  assert.equal(f.watch.sleeping(), true);
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "the room holds no watch while the computer sleeps");
+  // A sleep that was called off: the computer stays awake, and work re-arms only once it settles.
+  awake(f, WATCH_SETTLE_MS - WATCH_TICK_MS);
+  assert.equal(f.sent.filter((m) => m.t === "watch").length, 1);
+  awake(f, WATCH_TICK_MS);
+  assert.equal(f.sent.at(-1)?.t, "watch");
+  // With the socket closed it says so, and the watch stays as the room last heard it.
+  const closed = fakeWatch({ send: () => false });
+  assert.equal(closed.watch.sleeping(), false);
+});
+
 test("the kernel's sleep record is read as sleep/wake times and only its change counts", () => {
   const text = "{ sec = 1796648171, usec = 264623 } Mon Dec  7 21:56:11 2026\n{ sec = 1796648171, usec = 393168 } Mon Dec  7 21:56:11 2026\n";
   assert.equal(parseWakeTime(text), 1796648171393);

@@ -73,6 +73,25 @@ test("refresh is authenticated, refuses a busy host and only requests self-exit 
   assert.equal((await refresh()).status, 200); assert.equal(exits, 1);
 });
 
+test("the sleeping route is authenticated and takes the relay's watch away before it answers", async t => {
+  const f = await fixture(t);
+  let calls = 0;
+  const local = new LocalControl({ dir: f.dir, config: f.cfg, version: "test", hostPublicKey: "public", phones: () => [], rotate() {},
+    sleeping: () => { calls++; return true; } });
+  const server = http.createServer((req, res) => { void local.handle(req, res); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/local/sleeping`;
+  assert.equal((await fetch(url, { method: "POST" })).status, 403);
+  assert.equal(calls, 0);
+  const answer = await fetch(url, { method: "POST", headers: { "x-ripple-local": f.secret } });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(await answer.json(), { ok: true, unwatched: true });
+  assert.equal(calls, 1);
+  assert.equal((await fetch(url, { headers: { "x-ripple-local": f.secret } })).status, 404, "only a POST says it");
+});
+
 test("local control requires both a loopback socket and the one persistent 0600 secret", async t => {
   const f = await fixture(t);
   assert.equal(localSecret(f.dir), f.secret);

@@ -261,6 +261,7 @@ async function runHost(): Promise<void> {
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),
+      sleeping: () => watch.sleeping(),
       prepareRefresh: () => host.prepareRefresh(),
       refresh: () => stop(75),
     }),
