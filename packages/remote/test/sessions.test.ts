@@ -2616,6 +2616,7 @@ test("pressing send on a queued message offers it to the app's mod first", async
   const sending = f.sessions.sendQueued(f.id, "held");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held"));
   assert.equal(f.sessions.modInbox.claim("held"), true);
+  assert.equal(f.sessions.modInbox.result("held", "submitted"), true);
   assert.equal(await sending, f.id);
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
@@ -2631,6 +2632,7 @@ test("send-now of a message the Stop hold keeps back is claimed by the mod and d
   const sending = f.sessions.sendQueued(f.id, "held-now");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held-now"));
   assert.equal(f.sessions.modInbox.claim("held-now"), true, "the hold does not make the mod refuse the one message the person sent now");
+  assert.equal(f.sessions.modInbox.result("held-now", "submitted"), true);
   assert.equal(await sending, f.id);
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
   assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true, "the hold stays for the rest");
@@ -2674,6 +2676,7 @@ test("a second send-now on the same message joins the first instead of withdrawi
   const second = f.sessions.sendQueued(f.id, "twice");
   assert.equal(f.sessions.modInbox.pending(f.sdkId).length, 1, "the offer was not withdrawn");
   assert.equal(f.sessions.modInbox.claim("twice"), true);
+  assert.equal(f.sessions.modInbox.result("twice", "submitted"), true);
   assert.equal(await first, f.id);
   assert.equal(await second, f.id, "the second tap answers what the first did");
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
@@ -2692,6 +2695,7 @@ test("a send-now tapped again after a Stop is a new choice, not a join to the at
   await refused;
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "again"));
   assert.equal(f.sessions.modInbox.claim("again"), true, "the tap after the Stop may be claimed");
+  assert.equal(f.sessions.modInbox.result("again", "submitted"), true);
   assert.equal(await second, f.id);
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
@@ -2714,12 +2718,13 @@ for (const answer of ["claimed", "expired", "deadline"] as const) test(`send-now
   await nextTick();
   assert.equal(f.sessions.summaryOf(f.id)?.model, "claude-test", "the later pick still waits");
   if (answer === "claimed") assert.equal(f.sessions.modInbox.claim("ordered-offer"), true);
-  else t.mock.timers.tick(1);
-  await outcome;
+  else { t.mock.timers.tick(1); await outcome; }
+  // The claim frees the lane: the pick goes on while Send Now still waits for the mod's own result.
   assert.deepEqual(await pick, { status: "applied", model: "next-model", effort: null });
   if (answer === "claimed") {
     assert.equal(f.boundary.queries.length, 1, "the host never dispatched a claimed message");
     assert.equal(f.sessions.modInbox.result("ordered-offer", "submitted"), true, "the later result remains tracked independently");
+    await outcome;
   }
   if (answer === "deadline") {
     t.mock.timers.tick(120_000);
@@ -4230,4 +4235,29 @@ test("a Remote Control app session with no mod is still stopped through the brid
   await f.sessions.interrupt(APP_ID);
   assert.ok(f.posts.some(post => post.includes('"subtype":"interrupt"')));
   assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+});
+
+test("Send Now answers only with the mod's own result: a claim alone is not a delivery", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-1", "Do this");
+  f.registry.get(APP_ID)!.status = "idle";
+  // A failure: the phone hears it, not the ok:true it heard four times in experiment 1.
+  const failing = f.sessions.sendQueued(APP_ID, "now-1");
+  let settled = false;
+  void failing.then(() => { settled = true; }, () => { settled = true; });
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "now-1"));
+  assert.equal(f.sessions.modInbox.claim("now-1"), true);
+  await delay(20);
+  assert.equal(settled, false, "the claim does not answer Send Now");
+  assert.equal(f.sessions.modInbox.result("now-1", "failed", "threw"), true);
+  await assert.rejects(failing, (error: unknown) => (error as { code?: unknown }).code === "mod_unknown" && /전송되었는지 확인할 수 없습니다/.test((error as Error).message));
+  // A delivery (the person sends the failed one again) answers with the session.
+  const sent = f.sessions.sendQueued(APP_ID, "now-1");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "now-1"));
+  assert.equal(f.sessions.modInbox.claim("now-1"), true);
+  assert.equal(f.sessions.modInbox.result("now-1", "submitted"), true);
+  assert.equal(await sent, APP_ID);
+  assert.deepEqual(f.posts, []);
 });

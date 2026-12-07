@@ -331,6 +331,10 @@ const HOST_COMMAND = /^\/exit\s*$/;
 const PHOTO_TYPES: readonly string[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 /** How a queued message goes through the mod: its text (with photo lines for photos), a slash command, or an in-place /clear. */
 type ModItemKind = "prompt" | "command" | "clear";
+/** A mod's reported result for one queued item. */
+type ModSettled = { outcome: ModOutcome; reason?: ModReason };
+/** Send Now's message the mod took: settles once the mod reports, and rejects when it did not deliver. */
+type ModDelivery = { delivered: Promise<void> };
 /** What a message is to the mod before asking whether this session has one; null: it does not go that way. */
 function modItemKind(text: string, attachments: readonly { mediaType?: string }[]): ModItemKind | null {
   if (CLEAR_TEXT.test(text) && !attachments.length) return "clear";
@@ -533,6 +537,8 @@ export class Sessions {
   private heldApprovals = new Map<string, { phoneId: string; event: EventBody }>();
   /** Mod-run /clear in place: the CLI id a clear offer was made for, by offer id. */
   private clearFrom = new Map<string, string>();
+  /** Send Now's queued items the mod was offered, awaiting its result (`awaitModResult`), by item id. */
+  private modWaiters = new Map<string, (settled: ModSettled) => void>();
   /** Mod-run abort offers still awaiting the mod's result, by offer id. */
   private abortWaiters = new Map<string, (result: "stopped" | "idle" | "failed") => void>();
   /** Clear offers whose mod reported the new session id (before its result). */
@@ -2120,7 +2126,7 @@ export class Sessions {
     const holdsAtStart = this.sendQueue.holdCount(id);
     const releasesFailure = heldAtStart && this.sendQueue.heldBy(id) === "failure" && item.error !== undefined;
     this.sendQueue.clearError(id, itemId);
-    const sent = await this.inSessionLane(id, async token => {
+    const lane = await this.inSessionLane<string | ModDelivery>(id, async token => {
       if (this.handingOff.has(id) || this.creating.has(this.records.get(id)?.createdBy ?? "")) { this.opts.onSessions(); return id; }
       // Only a completed dispatch, not an edit/removal, can satisfy this send while it waits.
       if (!this.sendQueue.items(id).some(queued => queued.id === itemId) && this.receipts.status(`send:${id}:${itemId}`) === "completed") return id;
@@ -2151,9 +2157,11 @@ export class Sessions {
         if (!this.modConnected(desktopId) || await this.modAbort(desktopId) === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
         mayGo();
         // The stopped turn ends as `aborted`; the mod submits this text as the turn after it.
+        const settled = this.awaitModResult(item.id);
         const offer = this.offerMod(id, desktopId, item);
-        if (!offer) throw new Error(MOD_CLAIMED);
-        if (await offer === "claimed") return id;
+        if (!offer) { settled.cancel(); throw new Error(MOD_CLAIMED); }
+        if (await offer === "claimed") return kind === "command" ? id : this.modDelivery(id, item.id, settled.result);
+        settled.cancel();
         mayGo();
         throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
       }
@@ -2170,10 +2178,14 @@ export class Sessions {
         throw new DesktopBlockedError();
       }
       if (this.modEligible(id, desktopId, item)) {
+        const settled = this.awaitModResult(item.id);
         const offer = this.offerMod(id, desktopId, item);
         const state = offer ? await offer : null;
-        // Acceptance hands ownership to the app; its eventual result uses the receipt path.
-        if (state === "claimed") return id;
+        // A claim is not a delivery: Send Now answers with the mod's own result (it answered ok:true four times
+        // for a message that then failed, experiment 1). A slash command may run for minutes (/compact), longer
+        // than the phone waits for an answer, so it alone is answered once the mod took it.
+        if (state === "claimed") return kind === "command" ? id : this.modDelivery(id, item.id, settled.result);
+        settled.cancel();
         // Withdrawn is not delivered (the mod refused the claim, or a Stop took the offer back): the message is
         // still queued, so Send Now says it was not sent rather than answering success.
         if (state === "withdrawn") { mayGo(); throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE); }
@@ -2181,6 +2193,10 @@ export class Sessions {
       }
       return this.dispatchQueued(id, item, false, token);
     });
+    // The mod's result is waited for outside the session's lane: a mod that claimed and went quiet must not
+    // hold every other send to this session until its result window ends.
+    if (typeof lane !== "string") await lane.delivered;
+    const sent = typeof lane === "string" ? lane : id;
     // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
     if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
       this.sendQueue.resume(id);
@@ -2505,6 +2521,26 @@ export class Sessions {
     return offered.then(state => { if (state !== "claimed") { this.modOwners.delete(item.id); this.clearFrom.delete(item.id); } return state; });
   }
 
+  /**
+   * The mod's result for a queued item about to be offered: registered before the offer, so a result that
+   * comes at once is not missed. `cancel` when the offer was not claimed (no result will come for it).
+   */
+  private awaitModResult(itemId: string): { result: Promise<ModSettled>; cancel: () => void } {
+    let resolve!: (settled: ModSettled) => void;
+    const result = new Promise<ModSettled>(done => { resolve = done; });
+    this.modWaiters.set(itemId, resolve);
+    return { result, cancel: () => { if (this.modWaiters.get(itemId) === resolve) this.modWaiters.delete(itemId); } };
+  }
+
+  /** What Send Now answers once the mod reported: nothing for a delivery, the item's own failure otherwise. */
+  private modDelivery(id: string, itemId: string, result: Promise<ModSettled>): ModDelivery {
+    return { delivered: result.then(({ outcome }) => {
+      if (outcome === "submitted") return;
+      const failed = this.sendQueue.items(id).find(item => item.id === itemId)?.error;
+      throw new CodedError("mod_unknown", failed ?? MOD_UNKNOWN);
+    }) };
+  }
+
   /** The text the mod submits for a queued photo message (`base`: the person's words, or a command's arguments), then where each photo is. */
   private photoText(id: string, sessionId: string, item: QueueItem, base: string): string {
     try {
@@ -2726,7 +2762,15 @@ export class Sessions {
     return undefined;
   }
 
-  private finishMod(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
+  /** The mod's result for a queued item; a Send Now waiting on it hears it once the queue says what happened. */
+  private finishMod(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
+    const waiter = this.modWaiters.get(offer.itemId);
+    this.modWaiters.delete(offer.itemId);
+    try { this.finishModItem(offer, outcome, reason); }
+    finally { waiter?.({ outcome, ...(reason ? { reason } : {}) }); }
+  }
+
+  private finishModItem(offer: ModOffer, outcome: ModOutcome, _reason?: ModReason): void {
     const id = this.modOwners.get(offer.itemId);
     if (!id) throw new Error("Missing mod offer owner");
     if (offer.kind === "clear") return this.finishClear(id, offer, outcome);
