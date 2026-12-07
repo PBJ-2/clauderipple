@@ -20,7 +20,7 @@ import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
-import { DETACH_TOOL, START_TOOL, childSettings, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
+import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
 import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
@@ -2098,12 +2098,17 @@ async function sendUnsentLaunches($: EngineInterface, admin: string): Promise<vo
   }
 }
 
-/** Keeps the result in the store before it is sent: a crash between the call and the post still leaves it to send. */
-async function reportLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+/** Keeps the result to send, in memory and in the store: a crash between the call and the post still leaves it to send. */
+async function keepLaunch($: EngineInterface, body: Record<string, unknown>): Promise<void> {
   const now = await $.clock.now()
   const since = unsentLaunches.get(body.launchId as string)?.since ?? now
   unsentLaunches.set(body.launchId as string, { body, since, retryAt: now + UNSENT_RESULT_RETRY_MS })
   try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since }) } catch { /* kept in memory */ }
+}
+
+/** Keeps the result (keepLaunch), then sends it. */
+async function reportLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+  await keepLaunch($, body)
   await deliverLaunch($, admin, body)
 }
 
@@ -2111,17 +2116,39 @@ async function reportLaunch($: EngineInterface, admin: string, body: Record<stri
 async function launchDecline($: EngineInterface, session: string, offer: PhoneLaunch): Promise<LaunchDecline | null> {
   try {
     if (await $.session.id() !== session) return 'session'
-    if (offer.expect.mode !== undefined && await engineMode($) !== offer.expect.mode) return 'mode'
-    if (offer.expect.model !== undefined && !sameModel(offer.expect.model, await $.session.model())) return 'model'
+    const settings = await launchSettings($, offer)
+    if (settings) return settings
+    // The app starts a child that names this session's own folder in that folder as this session holds it (its
+    // worktree, when it has one), so only a session that runs, and started, in the very folder asked for may start it.
+    const folder = (value: string) => value.length > 1 ? value.replace(/[\\/]+$/, '') : value
+    if (folder(await $.session.cwd()) !== folder(offer.cwd) || folder(await $.session.root()) !== folder(offer.cwd)) return 'cwd'
+    // Read only when the mod saw no input itself; the engine takes no `last` with `as` (2026-12-08), so the tail is cut here.
+    const recent = humanImages.has(session) ? [] : await $.session.messages({ as: 'api' }).then(rows => Array.isArray(rows) ? rows.slice(-40) : null, () => null)
+    if (imagesMayRide(humanImages.get(session), recent)) return 'images'
     if (!(await $.tool.list()).some(tool => tool.name === START_TOOL)) return 'tool'
     return null
   } catch { return 'invalid' }
 }
 
+/** Whether this session's engine still holds the mode and model the offer names: read before the claim and again right before the call. */
+async function launchSettings($: EngineInterface, offer: PhoneLaunch): Promise<'mode' | 'model' | null> {
+  const mode = await engineMode($)
+  if (mode === undefined || mode !== offer.expect.mode || !START_MODES.includes(mode)) return 'mode'
+  if (!sameModel(offer.expect.model!, await $.session.model())) return 'model'
+  return null
+}
+
 /**
- * Runs one launch offer beside the inbox poll: declines it (nothing called) or claims it, makes the one start_session
- * call, reports what the app answered at once, then moves the child to top level (detach_session; left nested when
- * the app refuses) and reports again with that and the child's settings as the app reads them.
+ * Whether this session's latest person input carried an image, by session (`prompt.submit`): the app hands those
+ * images to a child this session starts in its own folder (desktop-create.ts imagesMayRide). Absent: not seen yet.
+ */
+const humanImages = new Map<string, boolean>()
+
+/**
+ * Runs one launch offer beside the inbox poll: declines it (nothing called) or claims it, reads the settings once more
+ * and makes the one start_session call, keeps what the app answered, moves a started child to top level at once
+ * (detach_session, before the host hears of it: a short first turn must not end under this session, which would then
+ * be told and may continue), reports, then reports again with the child's settings as the app reads them.
  */
 async function runPhoneLaunch($: EngineInterface, admin: string, session: string, raw: unknown): Promise<void> {
   const offer = phoneLaunch(raw, session)
@@ -2135,22 +2162,32 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
   if (decline) { await postLaunch($, admin, 'claim', { ...named, decline }); return }
   // Without a 200 nothing is called: a lost answer may have claimed it, and the host then reports the create unknown.
   if (await postLaunch($, admin, 'claim', named) !== 200) return
+  // The person may have changed this session's mode or model since the read above: then nothing is called (the app
+  // would refuse a mode above the session's, and the host chose this session for the settings it had).
+  let changed: 'mode' | 'model' | null
+  try { changed = await launchSettings($, offer) } catch { changed = 'mode' }
   let result: LaunchResult
-  try { result = launchOutcome(await $.tool.call({ tool: START_TOOL, ...startInput(offer) } as never)) }
-  catch { result = { outcome: 'unknown', reason: 'threw' } }
+  if (changed) result = { outcome: 'refused', reason: 'changed' }
+  else {
+    try { result = launchOutcome(await $.tool.call({ tool: START_TOOL, ...startInput(offer) } as never)) }
+    catch { result = { outcome: 'unknown', reason: 'threw' } }
+  }
   const first: Record<string, unknown> = result.outcome === 'started' ? { launchId: offer.launchId, outcome: 'started', childId: result.childId } : { launchId: offer.launchId, outcome: result.outcome, reason: result.reason }
-  await reportLaunch($, admin, first)
-  if (result.outcome !== 'started') return
+  if (result.outcome !== 'started') { await reportLaunch($, admin, first); return }
+  // Kept before anything else: a mod that stops here still sends it when it starts again.
+  await keepLaunch($, first)
   // The session that starts another nests it and is told when its turns end (the app may then continue it): move the
-  // child to top level at once. Refused or unavailable, it stays nested and the host says so; the create stands.
+  // child to top level first. Refused or unavailable, it stays nested and the host says so; the create stands.
   let detached = false
   try {
     const answer = object(await $.tool.call({ tool: DETACH_TOOL, session_id: result.childId } as never))
     detached = typeof answer.deny !== 'string' && answer.isError !== true
   } catch { /* stays nested */ }
+  const placed = { ...first, detached }
+  await reportLaunch($, admin, placed)
   let settings: ReturnType<typeof childSettings> = {}
   try { settings = childSettings(await $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: result.childId })) } catch { /* reported without them */ }
-  await reportLaunch($, admin, { ...first, detached, ...settings })
+  if (Object.keys(settings).length) await reportLaunch($, admin, { ...placed, ...settings })
 }
 
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
@@ -3022,6 +3059,12 @@ export const register: Register = on => {
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
+    // Whether the person's latest input carried an image (a phone launch from this session declines while it did).
+    // Any input with an image counts; only the person's own input without one clears it.
+    try {
+      const image = !!e.attachments?.some(item => item.type === 'image')
+      if (image || ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.isMeta) humanImages.set(await $.session.id(), image)
+    } catch { /* unknown: the launch reads the conversation instead */ }
     // A background task's notification says it ended, and how (tasks.ts taskEnds).
     if (e.origin.kind === 'task-notification') {
       try { await endBackground($, e.text) } catch (error) { await report($, 'prompt.submit tasks', error) }

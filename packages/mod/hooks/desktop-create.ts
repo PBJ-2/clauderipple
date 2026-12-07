@@ -2,9 +2,10 @@
 // packages/remote/src/desktop-create.ts). Pure helpers only; the call itself lives in register.tsx, where the engine is.
 //
 // The host offers a launch to one Claude app session's mod with its inbox read. That mod checks, before claiming and
-// with nothing called, that it is the session the host meant and that its engine holds the settings the child will
-// inherit; then it claims, makes the one start_session call (measured in experiment 2, commit 9c120592), and reports
-// what the app answered. It never calls twice: a result the host did not take is sent again, the call is not.
+// with nothing called, that it is the session the host meant, that its engine holds the model and mode the child is
+// started with, that it runs in the folder asked for, and that no person's image would ride along; then it claims,
+// checks the settings once more, makes the one start_session call (measured in experiment 2, commit 9c120592), and
+// reports what the app answered. It never calls twice: a result the host did not take is sent again, the call is not.
 
 /** The Claude desktop app's own tool that starts a session (its schema: initiation, context, title, background, prompt, cwd, target, use_worktree). */
 export const START_TOOL = 'mcp__ccd_session__start_session'
@@ -20,10 +21,11 @@ export interface PhoneLaunch {
   background: string
   expect: { model?: string; mode?: string }
 }
-export type LaunchDecline = 'model' | 'mode' | 'tool' | 'session' | 'invalid'
+export type LaunchDecline = 'model' | 'mode' | 'tool' | 'session' | 'invalid' | 'cwd' | 'images'
 export type LaunchResult =
   | { outcome: 'started'; childId: string }
-  | { outcome: 'refused'; reason: 'deny' | 'tool-error' }
+  /** `changed`: this session's mode or model moved between the claim and the call, so nothing was called. */
+  | { outcome: 'refused'; reason: 'deny' | 'tool-error' | 'changed' }
   | { outcome: 'unknown'; reason: 'threw' | 'malformed' }
 
 const object = (raw: unknown): Record<string, unknown> => raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
@@ -41,35 +43,56 @@ export function phoneLaunch(raw: unknown, session: string): PhoneLaunch | null {
   // start_session refuses a fresh start with no prompt or a background under 80 characters: such an offer is no launch.
   if (typeof offer.prompt !== 'string' || !offer.prompt.trim() || offer.prompt.length > 32_000) return null
   if (typeof offer.background !== 'string' || offer.background.length < 80 || offer.background.length > 4000) return null
-  for (const key of ['model', 'mode'] as const) if (expect[key] !== undefined && !(typeof expect[key] === 'string' && SETTING.test(expect[key]))) return null
+  // Both are passed to start_session as they are: an offer without them is no launch.
+  for (const key of ['model', 'mode'] as const) if (!(typeof expect[key] === 'string' && SETTING.test(expect[key]))) return null
   return {
     launchId: offer.launchId, ...(typeof offer.rev === 'number' ? { rev: offer.rev } : {}), cwd: offer.cwd, title: offer.title, prompt: offer.prompt, background: offer.background,
-    expect: { ...(typeof expect.model === 'string' ? { model: expect.model } : {}), ...(typeof expect.mode === 'string' ? { mode: expect.mode } : {}) },
+    expect: { model: expect.model as string, mode: expect.mode as string },
   }
 }
 
+/** The permission modes start_session takes (its schema's enum); a session in any other (dontAsk) starts no child. */
+export const START_MODES: readonly string[] = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']
+
 /**
- * The start_session input: a fresh session in the host's folder as it is (the host already made a work-space copy when
- * one was asked for, so the app is never asked for a second one). No model, effort or permission mode: the child
- * inherits this session's, which the host matched to the phone's choice and this mod checked against its engine.
+ * The start_session input: a fresh session in the host's folder as it is, never a second worktree. The model and the
+ * permission mode are named, never inherited: left out, the app takes this session's mode as it is at the call (a
+ * change after the host chose it would carry over) and may take the person's cheaper subagent model instead of this
+ * session's. Named, a mode above this session's is refused and a model above its family ignored (the app's own
+ * checks), so the child starts in the asked mode or not at all. Effort is left to the app: at or below this session's.
  */
 export function startInput(offer: PhoneLaunch): Record<string, unknown> {
-  return { initiation: 'user_asked', context: 'fresh', title: offer.title, background: offer.background, prompt: offer.prompt, cwd: offer.cwd, target: 'local', use_worktree: false }
+  return { initiation: 'user_asked', context: 'fresh', title: offer.title, background: offer.background, prompt: offer.prompt, cwd: offer.cwd, target: 'local', use_worktree: false,
+    ...(offer.expect.model ? { model: offer.expect.model } : {}), ...(offer.expect.mode ? { permission_mode: offer.expect.mode } : {}) }
 }
 
-/** The started session's app id: a structured `session_id`/`sessionId` first, else the app's own sentence (`session_id: local_…`). */
+/**
+ * The app's success sentence, after the title it quotes: `Started session "<title>" (session_id: local_…[, name: …]).
+ * It runs on its own; you get a note here when its turn ends.` The title is the person's words (at most 59 characters)
+ * and may itself hold `session_id: local_…`, so only the id followed by the app's whole closing phrase counts, which no
+ * title is long enough to hold; the name the app derives from the title is a slug (lower-case letters, digits, dashes).
+ */
+const STARTED = /\(session_id: (local_[\w-]{1,94})(?:, name: [a-z0-9-]{1,40})?\)\. It runs on its own; you get a note here when its turn ends\./g
+
+/** The started session's app id: a structured `session_id`/`sessionId` first, else the app's exact success sentence. */
 export function childIdOf(answer: unknown): string | null {
   const reply = object(answer)
   const result = reply.result
   const structured = object(result)
-  for (const value of [structured.session_id, structured.sessionId]) if (typeof value === 'string' && CHILD.test(value)) return value
+  const named = [structured.session_id, structured.sessionId].filter((value): value is string => typeof value === 'string')
+  if (named.length) return named.every(value => value === named[0]) && CHILD.test(named[0]!) ? named[0]! : null
   const texts: string[] = []
   if (typeof reply.text === 'string') texts.push(reply.text)
   if (typeof result === 'string') texts.push(result)
   if (Array.isArray(result)) for (const block of result) { const text = object(block).text; if (typeof text === 'string') texts.push(text) }
   const ids = new Set<string>()
-  for (const text of texts) for (const match of text.matchAll(/session_id:\s*(local_[\w-]{1,94})/g)) ids.add(match[1]!)
-  // Two different ids in one answer name no one session.
+  for (const text of texts) {
+    if (!text.startsWith('Started session "')) continue
+    const found = [...text.matchAll(STARTED)].map(match => match[1]!)
+    // The sentence once in each copy of the answer: twice in one text names no one session.
+    if (found.length !== 1) return null
+    ids.add(found[0]!)
+  }
   return ids.size === 1 ? [...ids][0]! : null
 }
 
@@ -83,6 +106,21 @@ export function launchOutcome(answer: unknown): LaunchResult {
   if (reply.isError === true) return { outcome: 'refused', reason: 'tool-error' }
   const childId = childIdOf(answer)
   return childId ? { outcome: 'started', childId } : { outcome: 'unknown', reason: 'malformed' }
+}
+
+/**
+ * Whether a person's image may still ride into a child this session starts. The app hands a fresh child in this
+ * session's own folder the images of this session's latest person input (its `lastPersonImages`) with the first
+ * message, and no start_session option turns that off. This mod knows that input from `prompt.submit` (`latest`); when
+ * it has seen none (a restarted CLI), any image a user row of the recent conversation carries counts.
+ */
+export function imagesMayRide(latest: boolean | undefined, recent: unknown): boolean {
+  if (latest !== undefined) return latest
+  if (!Array.isArray(recent)) return true
+  return recent.some(message => {
+    const row = object(message)
+    return row.role === 'user' && Array.isArray(row.content) && row.content.some(block => object(block).type === 'image')
+  })
 }
 
 /** The same model, whether or not one side names its context window (`[1m]`) or uses other letter case. */

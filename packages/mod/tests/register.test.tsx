@@ -5,6 +5,7 @@ import type { AgentSpawnInput, ModelCompleteRequest, ModelUsage, On, SessionMess
 import { MOD_SETTINGS_SCHEMA_VERSION, DEFAULTS, normalizeModes, normalizeSettings } from '../hooks/settings'
 import { QUICK_PROMPT } from '../hooks/handoff'
 import { steersTurn, stopsTurn } from '../hooks/inbox'
+import { childIdOf, imagesMayRide } from '../hooks/desktop-create'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -39,7 +40,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void> } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void>; cwd?: string; apiMessages?: unknown[] } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -85,7 +86,7 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
     if ('value' in result && result.value?.isSet) resolvedLanguage = e.value
     return result
   })
-  on('session.cwd', () => ({ value: '/work' }))
+  on('session.cwd', () => ({ value: options.cwd ?? '/work' }))
   on('process.run', ($, e) => {
     processes.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs })
     if (['open', 'xdg-open', 'cmd'].includes(e.argv[0] ?? '') && options.browserFailure) {
@@ -123,7 +124,7 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('command.list', () => ({ value: [{ name: 'clear', description: 'Clear', source: 'builtin' }, { name: 'compact', description: 'Compact', source: 'builtin' }, { name: 'model', description: 'Model', source: 'builtin' }] }))
   on('session.id', () => ({ value: 'session-test' }))
   on('session.model', () => ({ value: model }))
-  on('session.messages', ($, e) => ({ value: e.agentId && options.agentMessages ? options.agentMessages(e.agentId) : options.messages ?? MESSAGES }))
+  on('session.messages', ($, e) => ({ value: (e.as === 'api' ? options.apiMessages ?? [] : e.agentId && options.agentMessages ? options.agentMessages(e.agentId) : options.messages ?? MESSAGES) as never }))
   // `engineWindow`: the window the session's own breakdown measures against, as /context gives it.
   // `context`: the same, movable by a test, so a model or window switch leaves the tokens alone.
   const breakdown = (tokens: number, raw: number, modelId = model) => ({ categories: [], totalTokens: tokens, maxTokens: raw, rawMaxTokens: raw, autocompactSource: 'clientdata' as const, percentage: Math.round(tokens / raw * 100), gridRows: [], model: modelId, memoryFiles: [], mcpTools: [], agents: [], isAutoCompactEnabled: true, apiUsage: null })
@@ -5103,18 +5104,21 @@ for (const surface of ['terminal', 'desktop'] as const) test(`the phone queue st
 // Desktop-first create (hooks/desktop-create.ts): the host offers this session's mod a launch with its inbox read.
 // The mod checks with nothing called, claims, makes the one start_session call, reports at once, then moves the child
 // to top level and reports again with the child's settings. Counts are of real calls at the engine and HTTP boundaries.
+const STARTED_TEXT = 'Started session "Fix the tests" (session_id: local_child-1, name: fix-the-tests). It runs on its own; you get a note here when its turn ends. Don\'t repeat the introduction.'
 const LAUNCH = { launchId: 'launch-1', rev: 3, sessionId: 'session-test', cwd: '/work', title: 'Fix the tests', prompt: 'fix the failing tests',
   background: 'x'.repeat(80), expect: { model: 'claude-opus-5-5', mode: 'auto' } }
-function launchBoundaries(on: On, options: { mode?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: () => number; offers?: () => unknown[] } = {}) {
-  const b = boundaries(on, {}, { env: APP_ENV })
+function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: string; cwd?: string; root?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: () => number; offers?: () => unknown[]; apiMessages?: unknown[] } = {}) {
+  const b = boundaries(on, {}, { env: APP_ENV, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.apiMessages ? { apiMessages: options.apiMessages } : {}) })
   const events: string[] = []
   const starts: Record<string, unknown>[] = []
   const detaches: Record<string, unknown>[] = []
-  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: options.mode ?? 'auto', version: 1 } }))
+  let mode = options.mode ?? 'auto'
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  on('session.root', () => ({ value: options.root ?? '/work' }))
   on('tool.list', () => ({ value: [{ name: 'Read', description: 'Reads', mcp: false }, { name: 'mcp__ccd_session__start_session', description: 'Start', mcp: true }] }))
   on('tool.call', { tool: 'mcp__ccd_session__start_session' }, ($, e) => {
     starts.push(e as unknown as Record<string, unknown>)
-    return (options.tool ?? (() => ({ result: [{ type: 'text', text: 'Started session "Fix the tests" (session_id: local_child-1, name: fix). It runs on its own.' }], text: 'Started session "Fix the tests" (session_id: local_child-1, name: fix). It runs on its own.' })))(e as unknown as Record<string, unknown>) as never
+    return (options.tool ?? (() => ({ result: [{ type: 'text', text: STARTED_TEXT }], text: STARTED_TEXT })))(e as unknown as Record<string, unknown>) as never
   })
   on('tool.call', { tool: 'mcp__ccd_session_mgmt__detach_session' }, ($, e) => {
     detaches.push(e as unknown as Record<string, unknown>)
@@ -5136,6 +5140,7 @@ function launchBoundaries(on: On, options: { mode?: string; claimStatus?: number
     events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
     if (url.pathname.endsWith('/claim')) {
       offered = false
+      if (options.modeAfterClaim) mode = options.modeAfterClaim
       const status = JSON.parse(String(e.init?.body ?? '{}')).decline ? 200 : options.claimStatus ?? 200
       return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
     }
@@ -5146,18 +5151,21 @@ function launchBoundaries(on: On, options: { mode?: string; claimStatus?: number
   http(on)
   return { b, events, starts, detaches }
 }
-test('a launch offer is claimed, started once with the inherited settings, reported, then detached and reported with the child settings', async ($, on) => {
+test('a launch offer is claimed, started once with the model and mode named, detached before the host hears, then reported with the child settings', async ($, on) => {
   const f = launchBoundaries(on)
   await start($)
   await f.b.clock.advance(1500)
   await f.b.clock.settle()
   expect(f.starts).toHaveLength(1)
   expect(f.starts[0]).toMatchObject({ tool: 'mcp__ccd_session__start_session', initiation: 'user_asked', context: 'fresh', title: 'Fix the tests', prompt: 'fix the failing tests', cwd: '/work', target: 'local', use_worktree: false })
-  for (const key of ['model', 'effort', 'permission_mode']) expect(f.starts[0]?.[key]).toBe(undefined)
+  // Named, never inherited: the app would take the mode as it is at the call, and may take the cheaper subagent model.
+  expect(f.starts[0]).toMatchObject({ model: 'claude-opus-5-5', permission_mode: 'auto' })
+  expect(f.starts[0]?.effort).toBe(undefined)
   expect(f.detaches.map(call => call.session_id)).toEqual(['local_child-1'])
+  // The first result the host takes already says the child is at top level: it went there before the host heard.
   expect(f.events).toEqual([
     'claim:{"launchId":"launch-1","rev":3}',
-    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1"}',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true}',
     'get_session:local_child-1',
     'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}',
   ])
@@ -5232,4 +5240,78 @@ test('a child the app will not move to top level stays nested and is reported so
   await f.b.clock.settle()
   expect(f.events.at(-1)).toContain('"detached":false')
   expect(f.starts).toHaveLength(1)
+})
+test('a mode changed between the claim and the call calls nothing and is reported refused, never retried', async ($, on) => {
+  const f = launchBoundaries(on, { modeAfterClaim: 'default' })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}'])
+})
+test('a session in a mode start_session does not take (dontAsk) declines with nothing called', async ($, on) => {
+  const f = launchBoundaries(on, { mode: 'dontAsk', offers: () => [{ ...LAUNCH, expect: { model: 'claude-opus-5-5', mode: 'dontAsk' } }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events[0]).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"mode"}')
+})
+// The app runs a child that names this session's own folder in the folder this session holds (its worktree, when it
+// has one): only a session that runs, and started, in the very folder asked for may start it.
+for (const [label, options] of [['the session runs in another folder', { cwd: '/work/.claude/worktrees/x' }], ['the session moved from the folder it started in', { root: '/elsewhere' }]] as const) {
+  test(`a launch is declined as cwd with nothing called when ${label}`, async ($, on) => {
+    let served = false
+    const f = launchBoundaries(on, { ...options, offers: () => { if (served) return []; served = true; return [LAUNCH] } })
+    await start($)
+    await f.b.clock.advance(1500)
+    await f.b.clock.settle()
+    expect(f.starts).toHaveLength(0)
+    expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"cwd"}'])
+  })
+}
+test('while the person\'s latest input carried an image the launch is declined (the app hands it to the child); a plain input after it clears that', async ($, on) => {
+  let serve = 1
+  const f = launchBoundaries(on, { offers: () => serve-- > 0 ? [LAUNCH] : [] })
+  await start($)
+  await $.prompt.submit({ text: 'look at this', origin: { kind: 'sdk' }, attachments: [{ type: 'image', mediaType: 'image/png', id: 'img-1' }], wait: false } as never)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"images"}'])
+  // A notification with no image changes nothing; the person's own plain message does.
+  await $.prompt.submit({ text: 'done', origin: { kind: 'task-notification' }, wait: false } as never)
+  serve = 1
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"images"}')
+  await $.prompt.submit({ text: 'thanks, carry on', origin: { kind: 'sdk' }, wait: false } as never)
+  serve = 1
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+})
+test('with no input seen since the mod started, an image in the recent conversation declines the launch', () => {
+  expect(imagesMayRide(undefined, [{ role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image', source: {} }] }, { role: 'assistant', content: [] }])).toBe(true)
+  expect(imagesMayRide(undefined, [{ role: 'user', content: 'plain' }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }])).toBe(false)
+  expect(imagesMayRide(undefined, { deny: 'no' })).toBe(true)
+  expect(imagesMayRide(false, [{ role: 'user', content: [{ type: 'image' }] }])).toBe(false)
+})
+test('the child id is read from the app\'s exact success sentence, never from an id the title quotes', () => {
+  const sentence = (title: string, id = 'local_real-1') => ({ text: `Started session "${title}" (session_id: ${id}, name: x). It runs on its own; you get a note here when its turn ends.` })
+  expect(childIdOf(sentence('Fix the tests'))).toBe('local_real-1')
+  expect(childIdOf(sentence('see (session_id: local_fake-1'))).toBe('local_real-1')
+  expect(childIdOf(sentence('a (session_id: local_fake-1, name: '))).toBe('local_real-1')
+  expect(childIdOf({ text: 'Started session "t" (session_id: local_a). It runs on its own; you get a note here when its turn ends. Started session "u" (session_id: local_b). It runs on its own; you get a note here when its turn ends.' })).toBe(null)
+  expect(childIdOf({ text: 'Moved session_id: local_a somewhere' })).toBe(null)
+  expect(childIdOf({ result: { session_id: 'local_struct' }, text: 'Started session "x (session_id: local_fake). It runs on its own; you get a note here when its turn ends.' })).toBe('local_struct')
+})
+test('a mod that has seen no input yet reads the conversation: an image a recent user row carries declines the launch', async ($, on) => {
+  const f = launchBoundaries(on, { apiMessages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }, { type: 'text', text: 'see' }] }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"images"}'])
 })
