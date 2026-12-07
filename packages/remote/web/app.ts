@@ -730,6 +730,8 @@ export class App {
     if (!frame?.events || frame.prompt === undefined || !this.workerPath.includes(frame)) return;
     frame.items = workerConversationItems(frame.events, frame.prompt, this.ui.live?.get(session), workerScope(frame.worker));
     this.renderSheet();
+    // The redraw made the sheet's pictures anew: each gets its loaded image back (cached), not a placeholder.
+    this.hydrateImages($("#sheet"), session);
   }
 
   summary(id: string): SessionSummary | undefined {
@@ -1673,7 +1675,8 @@ export class App {
       for (;;) {
         const page = await this.req<SubPage>({ op: "sub", session, sub: frame.worker.sub, afterSeq });
         if (!current()) return;
-        if (page.events.length) {
+        // An empty first page is still a page: a worker that has written nothing yet shows its live calls (activityV1).
+        if (page.events.length || !frame.events) {
           frame.events = mergeEvents(frame.events ?? [], page.events);
           frame.items = workerConversationItems(frame.events, prompt, this.ui.live?.get(session), workerScope(frame.worker));
           frame.afterSeq = frame.events.at(-1)?.seq ?? afterSeq;

@@ -174,4 +174,9 @@ test('a running session with a live line (activityV1) shows that line and its cl
   assert.doesNotMatch(homeList(ui({ sessions })), /class="live"/);
   // The link to the host is down: no clock keeps counting on what this page last heard.
   assert.doesNotMatch(homeList(ui({ sessions, live, link: { ...LINK, state: "connecting" } })), /class="live"/);
+  // A permission ask holds the call (the host gives it no start): the line shows, but no clock counts the wait,
+  // not even from when the phase began.
+  const { startedAt: _start, ...held } = activity.tool;
+  const asking = new Map([["a", { activity: { ...activity, tool: held }, tools: new Map(), at: 5_000, receivedAt: 9_000 }]]);
+  assert.match(homeList(ui({ sessions, live: asking })), /<span class="live">읽는 중 notes\.md<\/span>/);
 });

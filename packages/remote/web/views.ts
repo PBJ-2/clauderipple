@@ -188,8 +188,10 @@ function liveLine(s: SessionSummary | undefined, ui: UI): string {
   const activity = live?.activity;
   if (ui.link.state !== "open") return "";
   if (!s || !live || !activity || activity.stale || !(s.state === "running" || s.state === "starting" || s.state === "waiting")) return "";
-  const since = activity.tool?.startedAt ?? activity.phaseAt;
-  const seconds = Math.floor(liveElapsedMs(since, live, ui.now) / 1000);
+  // A running call is timed by its own start; one with none is held by a permission ask (or not yet seen by the host),
+  // and no clock runs on it. Every other phase runs from when it began.
+  const since = activity.phase === "tool" && activity.tool ? activity.tool.startedAt : activity.phaseAt;
+  const seconds = since === undefined ? 0 : Math.floor(liveElapsedMs(since, live, ui.now) / 1000);
   return `${activityLine(activity, lang()).text}${seconds >= 1 ? ` · ${duration(seconds * 1000)}` : ""}`;
 }
 

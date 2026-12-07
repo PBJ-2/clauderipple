@@ -514,6 +514,33 @@ test("a running worker's open conversation asks only for the steps after the one
   }
 });
 
+test("a worker that has written nothing yet shows its live calls, and a live redraw gives the sheet's pictures back", async () => {
+  const running = await launch(new Storage());
+  const event = (seq: number, body: Record<string, unknown>) => ({ seq, at: seq, ...body });
+  const launchCall = event(1, { kind: "assistant", msg: "m", model: "sol", text: "", tools: [{ id: "agent", name: "Agent", summary: "Review", input: JSON.stringify({ prompt: "Review the diff." }) }] });
+  const worker = event(2, { kind: "subagent", toolUseId: "agent", sub: "sub-agent", description: "Review", model: "sol", status: "running", steps: 0 });
+  Socket.respond = op => op.op === "sub" ? { events: [], more: false } : null;
+  // The sheet's pictures are given back after each redraw (the fake page has none to load; the call is what counts).
+  const app = running.app as unknown as { hydrateImages: (root: unknown, session: string) => void };
+  const hydrated: string[] = [];
+  const hydrate = app.hydrateImages.bind(app);
+  app.hydrateImages = (root, session) => { if (root === running.sheet()) hydrated.push(session); hydrate(root, session); };
+  try {
+    running.app.go({ name: "session", id: "s1" });
+    running.socket.deliver({ t: "events", session: "s1", epoch: "e", events: [launchCall, worker] });
+    await running.app.act("sub", { dataset: { id: "sub-agent" } });
+    assert.ok(running.sheet().innerHTML.includes("Review the diff."), "the empty first page still draws the sheet");
+    const mark = hydrated.length;
+    running.socket.deliver({ t: "activity", session: "s1", activity: null, at: 5_000, tools: [
+      { id: "toolu_w1", name: "Read", scope: "agent", state: "running", summary: "worker-notes.md", meta: "worker-notes.md", startedAt: 4_000 },
+    ] });
+    assert.ok(running.sheet().innerHTML.includes(`data-id="gtoolu_w1"`), "the worker's live call is drawn before its log has it");
+    assert.ok(hydrated.length > mark, "the live redraw hydrates the sheet's pictures again");
+  } finally {
+    running.app.link?.stop();
+  }
+});
+
 // ---- a Claude Code CLI outside the Claude app holds the session (issue #171) ---------------------
 
 test("a Claude app session stays replyable, but one a CLI outside the app holds is read-only", async () => {
