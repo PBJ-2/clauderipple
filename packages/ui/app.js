@@ -160,7 +160,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "antigravity-cli": "Antigravity CLI" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -268,6 +268,8 @@ function fallbackEffortLevels(provider, model) {
   if (provider.type === "chatgpt") return CHATGPT_ULTRA_MODELS.has(model) ? [...CHATGPT_EFFORT_LEVELS, "ultra"] : [...CHATGPT_EFFORT_LEVELS];
   // What the router's grok adapter sends a model the proxy's listing has not described.
   if (provider.type === "grok") return ["low", "medium", "high", "xhigh"];
+  // agy's own `--effort` ladder, for a model it lists without effort variants.
+  if (provider.type === "antigravity-cli") return ["low", "medium", "high", "xhigh", "max"];
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "openai-compatible") return provider.caps && provider.caps.reasoning === "effort" && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : [];
   return provider.caps && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : (preset && preset.effortLevels) || [];
@@ -3130,6 +3132,8 @@ async function probeProvider(name, provider, onComplete) {
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
+      : provider.type === "antigravity-cli"
+      ? { type: "antigravity-cli", ...(provider.cli ? { cli: provider.cli } : {}) }
       : {
         type: provider.type,
         url: provider.url,
@@ -3262,6 +3266,7 @@ function providerKind(name, provider) {
   if (provider.type === "chatgpt") return t("providers.chatgpt");
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
+  if (provider.type === "antigravity-cli") return t("providers.agyDelegate");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -4790,6 +4795,7 @@ function openProviderChooser() {
     tile(t("providers.anthropic"), t("providers.anthropicHelp"), { kind: "anthropic" }),
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
+    tile(t("providers.agyDelegate"), t("providers.agyDelegateHelp"), { kind: "antigravity-cli" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
@@ -5101,6 +5107,78 @@ function openGrokProviderForm(options) {
   void runProbe();
 }
 
+/**
+ * Gemini through the official Antigravity CLI, as a delegate for workers. Nothing to type: agy keeps
+ * its own sign-in. The form checks that agy is there, lists what `agy models` offers and saves the
+ * ticked models as workers. Never offered in the session's model picker: the router refuses a main
+ * session's turn for it.
+ */
+function openAntigravityCliProviderForm(options) {
+  let formActive = true;
+  const existing = options.provider;
+  const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyDelegate"), maxlength: "60" });
+  const result = el("div", { class: "probe-result" });
+  const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
+  let foundModels = modelsOf(existing);
+  const initialSelection = new Set(foundModels.map((model) => model.id));
+  let listed = false;
+  const modelArea = el("div", { class: "form-field" });
+  function renderModels(checked) {
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: false }));
+  }
+  renderModels(new Set(initialSelection));
+  async function runProbe() {
+    probeButton.disabled = true;
+    result.textContent = t("providers.checking");
+    try {
+      const response = await api("/api/providers/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "antigravity-cli", ...(existing && existing.cli ? { cli: existing.cli } : {}) }) });
+      if (!formActive) return;
+      const failed = response.auth === "missing" || response.auth === "missing-cli" ? t("providers.agySignInFirst") : t("providers.probeFailed");
+      result.replaceChildren(...[
+        el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
+        response.error ? el("div", { class: "small", text: response.error }) : null,
+      ].filter(Boolean));
+      if (Array.isArray(response.models) && response.models.length) {
+        const ticked = modelArea.querySelector(".model-picker").selected();
+        const tickedIds = ticked.map((model) => model.id);
+        const untouched = tickedIds.length === initialSelection.size && tickedIds.every((id) => initialSelection.has(id));
+        const keep = tickedAfterListing(!existing && !listed && untouched, tickedIds, response.models.map((model) => model.id));
+        listed = true;
+        foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
+        renderModels(keep);
+      }
+    } catch (error) { if (formActive) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
+    finally { if (formActive) probeButton.disabled = false; }
+  }
+  probeButton.addEventListener("click", () => void runProbe());
+  const form = el("div", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
+    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
+    el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
+    probeButton, result, modelArea,
+  ]);
+  const saveButton = el("button", { class: "btn", type: "button", "data-default-action": "", text: existing ? t("common.save") : t("providers.add") });
+  saveButton.addEventListener("click", async () => {
+    const typedName = nameInput.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    await pickerSaving.catch(() => {});
+    const next = clone(await latestConfig());
+    const providerName = existing ? options.name : uniqueName(typedName, next.providers);
+    const saved = existing && (next.providers[options.name] || existing);
+    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
+    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models")) : {};
+    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels };
+    applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
+    saveButton.disabled = true;
+    try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); }
+    catch (error) { toast(t("common.saveFailed"), true, error.message); }
+    finally { saveButton.disabled = false; }
+  });
+  form.appendChild(el("div", { class: "actions end" }, [el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }), saveButton]));
+  showModal(form, () => { formActive = false; });
+  void runProbe();
+}
+
 function openGoogleProviderForm(options) {
   let formActive = true;
   const existing = options.provider;
@@ -5229,6 +5307,7 @@ function openProviderForm(options) {
   if (isAnthropic) { openAnthropicProviderForm(options); return; }
   if (options.kind === "google" || (existing && existing.type === "google")) { openGoogleProviderForm(options); return; }
   if (options.kind === "grok" || (existing && existing.type === "grok")) { openGrokProviderForm(options); return; }
+  if (options.kind === "antigravity-cli" || (existing && existing.type === "antigravity-cli")) { openAntigravityCliProviderForm(options); return; }
   const nameInput = el("input", { value: displayName, maxlength: "60" });
   const keyInput = el("input", { type: "password", autocomplete: "off", placeholder: t("providers.keyPlaceholder") });
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
