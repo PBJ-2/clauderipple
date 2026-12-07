@@ -570,6 +570,72 @@ test("Command Code default Provider API routes /messages & /chat/completions wit
   assert.deepEqual(chatReq.body.stop, ["</block>"]);
 });
 
+test("Command Code Provider API enforces stop_sequences for a Responses model", async (t) => {
+  const savedKey = process.env.COMMAND_CODE_API_KEY;
+  delete process.env.COMMAND_CODE_API_KEY;
+  t.after(() => { if (savedKey !== undefined) process.env.COMMAND_CODE_API_KEY = savedKey; });
+  const home = await mkdtemp(join(tmpdir(), "clauderipple-cc-responses-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const bodies: Record<string, unknown>[] = [];
+  const upstream = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c: string) => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      bodies.push(parsed);
+      const deltas = JSON.stringify(parsed.input).includes("split") ? ["a</bl", "x"] : ["keep</bl", "ock>tail"];
+      const send = (data: Record<string, unknown>) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      send({ type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message" } });
+      for (const delta of deltas) send({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta });
+      send({ type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message" } });
+      send({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 4 } } });
+      res.end();
+    });
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+  const up = upstream.address();
+  assert(up && typeof up !== "string");
+  const cfg = { type: "command-code" as const, apiKey: "cmd_studio_secret", url: `http://127.0.0.1:${up.port}`, models: [{ id: "gpt-5.4-pro", wire: "responses" as const }] };
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c: string) => { body += c; });
+    req.on("end", () => {
+      void handleCommandCodeProvider(req, res, req.url!, JSON.parse(body) as AnthropicRequest, "gpt-5.4-pro", "command-code", cfg, new Logger(null, 1e6, 1, false), "turn", { home });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const ask = (content: string, stream: boolean) => fetch(`http://127.0.0.1:${addr.port}/v1/messages`, {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-5.4-pro", stream, stop_sequences: ["</block>"], messages: [{ role: "user", content }] }),
+  });
+
+  const sse = await (await ask("hi", true)).text();
+  const text = sse.split("\n\n").flatMap((frame) => {
+    const line = frame.split("\n").find((l) => l.startsWith("data:"));
+    const parsed = line ? JSON.parse(line.slice(5)) as { type?: string; delta?: { type?: string; text?: string } } : {};
+    return parsed.type === "content_block_delta" && parsed.delta?.type === "text_delta" ? [parsed.delta.text ?? ""] : [];
+  }).join("");
+  assert.equal(text, "keep");
+  assert.match(sse, /"stop_reason":"stop_sequence"/);
+  assert.match(sse, /"stop_sequence":"<\/block>"/);
+  assert.equal("stop" in bodies[0]!, false);
+
+  // A partial match that never completes is handed over whole when the item ends.
+  const whole = await (await ask("split", false)).json() as { content: { text: string }[]; stop_reason: string; stop_sequence: string | null };
+  assert.deepEqual(whole.content.map((block) => block.text), ["a</blx"]);
+  assert.equal(whole.stop_reason, "end_turn");
+  assert.equal(whole.stop_sequence, null);
+});
+
 test("Command Code failover: Proxy records outcomes so a 429 primary falls back on the next turn", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "clauderipple-cc-proxy-failover-"));
   t.after(() => rm(home, { recursive: true, force: true }));

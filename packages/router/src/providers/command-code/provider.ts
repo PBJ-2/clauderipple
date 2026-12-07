@@ -16,7 +16,7 @@ import { mapHttpError, OpenAiCompatibleAdapter, type OpenAiOutcome } from "../op
 import { fetchWithRetry } from "../retry.ts";
 import { COMMAND_CODE_API, readCommandCodeCatalog } from "./catalog.ts";
 import { commandCodeEffort } from "./api.ts";
-import { failureStatus, redactorFor, resolveProviderKey, validateCommandCodeKey, zeroDataRetention } from "./shared.ts";
+import { failureStatus, normalizeStopSequences, redactorFor, resolveProviderKey, StopSequenceFilter, validateCommandCodeKey, zeroDataRetention } from "./shared.ts";
 
 const PROBE_TIMEOUT_MS = 8_000;
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -609,6 +609,11 @@ export async function handleCommandCodeProvider(
     label: "Command Code",
     logTag: "command-code",
     authHint: "set a Command Code Studio API key (COMMAND_CODE_API_KEY) in provider settings",
+    // A Responses-only model never sees `stop_sequences`; Claude Code's classifier stops on `</block>`.
+    responsesStopFilter: (request) => {
+      const stops = normalizeStopSequences(request.stop_sequences);
+      return stops.length ? new StopSequenceFilter(stops) : undefined;
+    },
   });
   return await adapter.handle(req, res, pathname, json, model, routeEffort, { headers }, { kind });
 }

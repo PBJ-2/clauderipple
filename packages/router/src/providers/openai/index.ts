@@ -13,7 +13,7 @@ import { credentialHeaderValues, redactErrorText } from "../../redact.ts";
 import { SseParser } from "../chatgpt/sse.ts";
 import { fetchWithRetry } from "../retry.ts";
 import { StartInputs } from "../start-input.ts";
-import { estimateTokens, formatSse, OpenAiStreamMapper, toOpenAiRequest, type ChatRequest, type ResponsesRequest } from "./translate.ts";
+import { estimateTokens, formatSse, OpenAiStreamMapper, toOpenAiRequest, type AnthropicEvent, type ChatRequest, type ResponsesRequest } from "./translate.ts";
 import { refusesReplayedReasoning, requiresThinkingReplay } from "../../reasoning.ts";
 import { PRESETS, presetUserAgent, withDefaultUserAgent } from "../../presets.ts";
 import { conversationKey, serverToolNames, toolNameRestoreMap } from "../chatgpt/translate.ts";
@@ -148,6 +148,12 @@ export type OpenAiAdapterHooks = {
   authHint?: string;
   /** `fetchWithRetry`'s attempt ceiling. Test seam; the default is its own. */
   attempts?: number;
+  /**
+   * The Responses wire has no `stop` parameter, so a request's `stop_sequences` never reach the
+   * vendor. A provider that returns a filter here has them enforced on the streamed text instead:
+   * text from the first match on is withheld and the turn ends as `stop_sequence`.
+   */
+  responsesStopFilter?: (json: AnthropicRequest) => { push(chunk: string): { emit: string; matched?: string }; flush(): string } | undefined;
 };
 
 export class OpenAiCompatibleAdapter {
@@ -322,6 +328,21 @@ export class OpenAiCompatibleAdapter {
     const decoder = new TextDecoder();
     let bytes = 0;
     let ping: NodeJS.Timeout | undefined;
+    const stops = wire === "responses" ? this.hooks.responsesStopFilter?.(json) : undefined;
+    // Where text the filter is still holding back belongs, so it can be handed over before anything else.
+    let heldFor: { item_id?: unknown; output_index?: unknown } | undefined;
+    const feed = (event: Record<string, unknown>): AnthropicEvent[] => {
+      if (!stops) return mapper.feed(event, wire);
+      if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
+        heldFor = { item_id: event.item_id, output_index: event.output_index };
+        const { emit, matched } = stops.push(event.delta);
+        const out = mapper.feed({ ...event, delta: emit }, wire);
+        return matched === undefined ? out : [...out, ...mapper.finish(matched)];
+      }
+      const rest = stops.flush();
+      const held = rest && heldFor ? mapper.feed({ type: "response.output_text.delta", ...heldFor, delta: rest }, wire) : [];
+      return [...held, ...mapper.feed(event, wire)];
+    };
 
     if (wantStream) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
@@ -338,7 +359,7 @@ export class OpenAiCompatibleAdapter {
         const { done, value } = await reader.read();
         if (done) break;
         for (const event of parser.feed(decoder.decode(value, { stream: true }))) {
-          const output = mapper.feed(event, wire);
+          const output = feed(event);
           this.startInputs.note(key, mapper.usage);
           if (wantStream) for (const anthropic of output) bytes += write(res, formatSse(anthropic));
           if (mapper.isFinished) break;
