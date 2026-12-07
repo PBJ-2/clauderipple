@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { CommandCodeUsage, commandCodeWindowsFromBody, planCredits } from "../src/providers/command-code/usage.ts";
+import { commandCodeReady } from "../src/providers/command-code/index.ts";
 import { startAdmin } from "../src/admin.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
@@ -207,6 +208,29 @@ test("Command Code usage & admin: honors limits: false, strips internal has_cred
   assert.equal(planProbe.ok, false);
   assert.equal(planProbe.auth, "not-entitled");
   assert.equal(planProbe.errorCode, "provider_api_plan_required");
+});
+
+test("Command Code CLI mode is ready only with the executable and a CLI login or COMMAND_CODE_API_KEY", async (t) => {
+  const saved = process.env.COMMAND_CODE_API_KEY;
+  delete process.env.COMMAND_CODE_API_KEY;
+  t.after(() => { if (saved !== undefined) process.env.COMMAND_CODE_API_KEY = saved; else delete process.env.COMMAND_CODE_API_KEY; });
+  const home = await mkdtemp(join(tmpdir(), "clauderipple-cc-ready-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cfg = { type: "command-code" as const, transport: "cli" as const, cli: "/opt/cc/commandcode" };
+  const lookup = { isExecutableFile: async (file: string) => file === "/opt/cc/commandcode" };
+
+  // Found but never signed in: /api/mod-options and Health must not offer it (the quota read is empty, not "spent").
+  const unsigned = await commandCodeReady(cfg, { home, lookup });
+  assert.equal(unsigned.ok, false);
+  assert.equal(unsigned.code, "not_signed_in");
+
+  await writeFile(join(home, "auth.json"), JSON.stringify({ apiKey: "user_cli_login" }));
+  assert.deepEqual(await commandCodeReady(cfg, { home, lookup }), { ok: true, code: "cli_found", detail: "CLI found" });
+
+  await rm(join(home, "auth.json"));
+  process.env.COMMAND_CODE_API_KEY = "user_env_key";
+  assert.equal((await commandCodeReady(cfg, { home, lookup })).ok, true);
+  assert.equal((await commandCodeReady({ ...cfg, cli: "/missing/commandcode" }, { home, lookup })).code, "cli_missing");
 });
 
 test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, and saves refreshed effortLevels without stale overwrite", async () => {

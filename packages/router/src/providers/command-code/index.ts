@@ -137,7 +137,10 @@ export type CommandCodeReadyStatus = {
 export async function commandCodeReady(cfg: CommandCodeProvider, opts: { home?: string; lookup?: ExecutableLookupOptions } = {}): Promise<CommandCodeReadyStatus> {
   if (cfg.transport === "cli") {
     const ok = await commandCodeAvailable(cfg.cli, opts.lookup);
-    return { ok, code: ok ? "cli_found" : "cli_missing", detail: ok ? "CLI found" : "CLI not found" };
+    if (!ok) return { ok, code: "cli_missing", detail: "CLI not found" };
+    // The CLI answers only when signed in (its login file) or given COMMAND_CODE_API_KEY.
+    if (!await readCommandCodeKey(opts.home)) return { ok: false, code: "not_signed_in", detail: "not signed in (run commandcode login)" };
+    return { ok, code: "cli_found", detail: "CLI found" };
   }
   if (cfg.transport === "api") {
     const key = await readCommandCodeKey(opts.home);
