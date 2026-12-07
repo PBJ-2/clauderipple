@@ -166,6 +166,20 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
         .filter((model) => model.effortLevels !== undefined)
         .map((model) => [model.id, [...model.effortLevels!]]),
     );
+    if (provider.type === "command-code") {
+      // Each model's ladder is the catalog's `reasoningEfforts`, saved by the probe. A model
+      // without one is sent no effort unless it is a Claude model routed over Provider API.
+      const models = { ...modelLevels };
+      if ((provider.transport ?? "provider") === "provider") {
+        for (const model of provider.models ?? []) {
+          if (model.effortLevels === undefined && (model.wire === "anthropic" || /^claude-/i.test(model.id))) {
+            models[model.id] = [...ANTHROPIC_EFFORT_LEVELS];
+          }
+        }
+      }
+      providers[name] = { default: [], ...(Object.keys(models).length ? { models } : {}) };
+      continue;
+    }
     if (provider.type === "openai-compatible") {
       providers[name] = {
         default: provider.caps?.reasoning === "effort" ? (provider.caps.effortLevels ?? []) : [],

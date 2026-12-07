@@ -13,7 +13,7 @@ import { credentialHeaderValues, redactErrorText } from "../../redact.ts";
 import { SseParser } from "../chatgpt/sse.ts";
 import { fetchWithRetry } from "../retry.ts";
 import { StartInputs } from "../start-input.ts";
-import { estimateTokens, formatSse, OpenAiStreamMapper, toOpenAiRequest, type ChatRequest, type ResponsesRequest } from "./translate.ts";
+import { estimateTokens, formatSse, OpenAiStreamMapper, toOpenAiRequest, type AnthropicEvent, type ChatRequest, type ResponsesRequest } from "./translate.ts";
 import { refusesReplayedReasoning, requiresThinkingReplay } from "../../reasoning.ts";
 import { PRESETS, presetUserAgent, withDefaultUserAgent } from "../../presets.ts";
 import { conversationKey, serverToolNames, toolNameRestoreMap } from "../chatgpt/translate.ts";
@@ -23,6 +23,25 @@ import type { RequestKind } from "../../routing.ts";
 import { drained, mayPing } from "../stream-writer.ts";
 
 const PING_MS = 15_000;
+/**
+ * How long, after a local stop-sequence match, the stream is read on for the vendor's terminal usage
+ * event. Past it the turn finishes as a stop with the usage that has arrived and the upstream request
+ * is cancelled, so a healthy upstream that keeps generating (or a silent one) does not keep the client
+ * waiting. An object so a test can shorten it.
+ */
+export const STOP_USAGE_GRACE = { ms: 5_000 };
+/**
+ * Responses events before which a `responsesStopFilter` hands over the text it is holding: the ones
+ * that end the text part or the response, and the ones the mapper turns into other output (which
+ * the held text must come before). Anything else is metadata and leaves a partial delimiter held.
+ */
+const RESPONSES_STOP_FLUSH = new Set([
+  "response.output_text.done", "response.content_part.added", "response.content_part.done",
+  "response.output_item.added", "response.output_item.done",
+  "response.function_call_arguments.delta", "response.function_call_arguments.done",
+  "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+  "response.completed", "response.incomplete", "response.failed", "error",
+]);
 
 export type OpenAiCredential = {
   headers: Record<string, string>;
@@ -148,6 +167,12 @@ export type OpenAiAdapterHooks = {
   authHint?: string;
   /** `fetchWithRetry`'s attempt ceiling. Test seam; the default is its own. */
   attempts?: number;
+  /**
+   * The Responses wire has no `stop` parameter, so a request's `stop_sequences` never reach the
+   * vendor. A provider that returns a filter here has them enforced on the streamed text instead:
+   * text from the first match on is withheld and the turn ends as `stop_sequence`.
+   */
+  responsesStopFilter?: (json: AnthropicRequest) => { push(chunk: string): { emit: string; matched?: string }; flush(): string } | undefined;
 };
 
 export class OpenAiCompatibleAdapter {
@@ -322,6 +347,41 @@ export class OpenAiCompatibleAdapter {
     const decoder = new TextDecoder();
     let bytes = 0;
     let ping: NodeJS.Timeout | undefined;
+    const stops = wire === "responses" ? this.hooks.responsesStopFilter?.(json) : undefined;
+    // Where text the filter is still holding back belongs, so it can be handed over before anything else.
+    let heldFor: { item_id?: unknown; output_index?: unknown } | undefined;
+    // The stop sequence the filter matched. Nothing after it is put out, but the stream is read on to
+    // the vendor's terminal event, whose usage is the turn's; the turn finishes there.
+    let stopped: string | undefined;
+    // Ends the read once the grace for that usage event has run out: cancelling the reader makes the
+    // pending read return done, and the turn finishes below as a stop with the usage so far.
+    let graceTimer: NodeJS.Timeout | undefined;
+    const feed = (event: Record<string, unknown>): AnthropicEvent[] => {
+      if (!stops) return mapper.feed(event, wire);
+      if (stopped !== undefined) {
+        if (event.type === "response.completed" || event.type === "response.incomplete") {
+          mapper.setUsage((event.response as { usage?: unknown } | undefined)?.usage);
+          return mapper.finish(stopped);
+        }
+        // The answer up to the stop is whole; a failure after it does not undo it.
+        return event.type === "response.failed" || event.type === "error" || event.error ? mapper.finish(stopped) : [];
+      }
+      if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
+        heldFor = { item_id: event.item_id, output_index: event.output_index };
+        const { emit, matched } = stops.push(event.delta);
+        if (matched !== undefined) {
+          stopped = matched;
+          graceTimer = setTimeout(() => { void reader.cancel().catch(() => undefined); }, STOP_USAGE_GRACE.ms);
+        }
+        return mapper.feed({ ...event, delta: emit }, wire);
+      }
+      // Metadata about the text (an annotation, a keep-alive) leaves a delimiter split around it whole;
+      // only an event that ends the text part or puts out something else hands the held text over first.
+      if (typeof event.type === "string" && !RESPONSES_STOP_FLUSH.has(event.type) && !event.error) return mapper.feed(event, wire);
+      const rest = stops.flush();
+      const held = rest && heldFor ? mapper.feed({ type: "response.output_text.delta", ...heldFor, delta: rest }, wire) : [];
+      return [...held, ...mapper.feed(event, wire)];
+    };
 
     if (wantStream) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
@@ -338,7 +398,7 @@ export class OpenAiCompatibleAdapter {
         const { done, value } = await reader.read();
         if (done) break;
         for (const event of parser.feed(decoder.decode(value, { stream: true }))) {
-          const output = mapper.feed(event, wire);
+          const output = feed(event);
           this.startInputs.note(key, mapper.usage);
           if (wantStream) for (const anthropic of output) bytes += write(res, formatSse(anthropic));
           if (mapper.isFinished) break;
@@ -355,25 +415,27 @@ export class OpenAiCompatibleAdapter {
         // Only a vendor that said it was done is finished. A stream that just stopped — muse went
         // quiet for up to 300s and then closed, 2026-09-19 — is reported as overloaded so the
         // client asks again, instead of taking an empty turn as the model's final answer.
-        const tail = mapper.completed || (wire === "chat" && parser.sawDone)
+        const tail = stopped !== undefined ? mapper.finish(stopped)
+          : mapper.completed || (wire === "chat" && parser.sawDone)
           ? mapper.finish()
           : mapper.fail(`${model}: upstream stream ended before the response completed`, "server_is_overloaded");
         if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
       }
     } catch (error) {
       if (!controller.signal.aborted) {
-        const tail = mapper.fail(`stream interrupted: ${(error as Error).message}`, "server_is_overloaded");
+        const tail = stopped !== undefined ? mapper.finish(stopped) : mapper.fail(`stream interrupted: ${(error as Error).message}`, "server_is_overloaded");
         if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
       }
     } finally {
       if (ping) clearInterval(ping);
+      if (graceTimer) clearTimeout(graceTimer);
       res.off("close", onClose);
       try { await reader.cancel(); } catch { /* already closed */ }
     }
 
     if (controller.signal.aborted) {
       const usage = mapper.usage;
-      return { status: 0, bytes, note: "client closed", usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, output: usage.output_tokens } };
+      return { status: 0, bytes, note: "client closed", usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, ...(usage.cache_creation_input_tokens > 0 ? { cacheWrite: usage.cache_creation_input_tokens } : {}), output: usage.output_tokens } };
     }
 
     const failure = mapper.failure;
@@ -397,7 +459,7 @@ export class OpenAiCompatibleAdapter {
       note: failure
         ? `${wantStream ? "mid-stream " : ""}${failure.type}: ${failure.message} (in=${usage.input_tokens} cached=${usage.cache_read_input_tokens} out=${usage.output_tokens} replayed=${carried.replayed} reasoning=${mapper.reasoningCount})`
         : `in=${usage.input_tokens} cached=${usage.cache_read_input_tokens} out=${usage.output_tokens} stop=${mapper.stopReason} replayed=${carried.replayed} reasoning=${mapper.reasoningCount}`,
-      usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, output: usage.output_tokens },
+      usage: { input: usage.input_tokens, cached: usage.cache_read_input_tokens, ...(usage.cache_creation_input_tokens > 0 ? { cacheWrite: usage.cache_creation_input_tokens } : {}), output: usage.output_tokens },
       stopReason: mapper.stopReason,
       ...(wantStream || !failure ? { messageId: mapper.messageId } : {}),
       ...(mapper.servedTier !== undefined ? { servedTier: mapper.servedTier } : {}),

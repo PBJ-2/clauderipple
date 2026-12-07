@@ -28,6 +28,7 @@ import { withCommandHelp } from "./help-gate.ts";
 import { runtime } from "./runtime.ts";
 import { codexOff, codexOn, ingressPort } from "./codex.ts";
 import { ingressModels } from "../../router/src/ingress/models.ts";
+import { commandCodeReady } from "../../router/src/providers/command-code/index.ts";
 import { GROK_DEFAULT_URL } from "../../router/src/providers/grok/catalog.ts";
 import { claudeLogin, claudeLogout, desktopClaudeCodeDirs } from "./claude-auth.ts";
 import { openBrowser } from "./browser.ts";
@@ -487,6 +488,11 @@ async function status(): Promise<void> {
   for (const [name, p2] of Object.entries(cfg.providers)) {
     // A local CLI, not a host: there is nothing to dial.
     if (p2.type === "antigravity-cli") { rows.push([`provider ${name}`, "local Antigravity CLI (agy)"]); continue; }
+    if (p2.type === "command-code") {
+      const mode = p2.transport === "cli" ? "cli" : p2.transport === "api" ? "api" : "provider";
+      rows.push([`provider ${name}`, `${mode}: ${(await commandCodeReady(p2)).detail}`]);
+      continue;
+    }
     const providerUrl = p2.type === "chatgpt" ? (p2.url ?? "https://chatgpt.com") : p2.type === "anthropic" ? "https://api.anthropic.com" : p2.type === "google" ? (p2.url ?? "https://generativelanguage.googleapis.com") : p2.type === "grok" ? (p2.url ?? GROK_DEFAULT_URL) : p2.url;
     const u = new URL(providerUrl);
     rows.push([`provider ${name}`, await tcpCheck(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80))]);

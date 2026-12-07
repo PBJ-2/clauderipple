@@ -2795,6 +2795,142 @@ plan unless marked otherwise.
   `authHeader` (validation refuses it): `providerFor` would turn it into an openai-compatible
   provider without the session headers. Not available through the OpenAI ingress.
 
+### 4f. `command-code` providers (Provider API + opt-in CLI-key/CLI, updated 2026-12-02)
+
+Command Code models on the user's Command Code Studio key or plan. Three transports, chosen per
+provider:
+
+1. **`transport: "provider"` (default, `provider.ts`).** The documented Command Code Provider API
+   (`https://api.commandcode.ai/provider/v1/...`), authenticated exclusively with a Studio API key
+   (`cfg.apiKey` or `COMMAND_CODE_API_KEY`; never reads `~/.commandcode/auth.json`). Models whose
+   `/provider/v1/models` `supported_endpoints` speak `/messages` (all `claude-*` models) forward as
+   sanitized Anthropic Messages to `/provider/v1/messages`; all other models route through
+   `OpenAiCompatibleAdapter` to `/provider/v1/chat/completions` or `/provider/v1/responses`.
+   Supports native `stop_sequences` (a Responses-only model, whose wire has no `stop`, gets them
+   enforced on the streamed text by `StopSequenceFilter`, which reads on past the match to
+   `response.completed` for the turn's usage, for at most 5 s: past that the turn finishes with the
+   usage so far and the upstream is cancelled), `cache_creation_input_tokens`, and `x-cmd-zdr: 1`.
+2. **`transport: "api"` (opt-in behind confirmation warning, `api.ts`).** Direct `/alpha/generate`
+   HTTP transport with the CLI login key `commandcode login` saved in `~/.commandcode/auth.json`
+   (or `COMMAND_CODE_API_KEY`). Emits `message_stop` immediately when a valid `finish` record
+   arrives (so post-finish socket resets never invalidate completed turns), prioritises normalised
+   `finishReason` over `rawFinishReason`, fails `error`/`content-filter`/unknown finishes instead
+   of mapping them to `end_turn`, validates `Authorization` header values before `fetch` with
+   secret-redacted retry logs, and enforces `stop_sequences` with `StopSequenceFilter` +
+   `stop_reason: "stop_sequence"`, reading on past the match (nothing more is emitted) to the
+   `finish` record so the turn's usage is recorded (for at most 5 s, then the turn ends with the
+   usage so far and the request is aborted).
+3. **`transport: "cli"` (opt-in wrapper, `index.ts`, `mod.ts`).** Runs `commandcode -p` with a
+   per-request mod. Discovers `.exe`/`.cmd`/`.bat` shims on Windows (including `%APPDATA%\npm`),
+   spawns `.cmd`/`.bat` via `cmd.exe` with `CLAUDERIPPLE_COMMAND_CODE_INPUT` temp files in the
+   per-request `workDir` instead of CRT fd 3, enforces `stop_sequences`, emits `overloaded_error`
+   (`529`) on post-header stream failures so Claude Code retries instead of accepting half answers,
+   and forwards `cacheWriteTokens`.
+
+- **Credential (API / CLI-key mode).** `commandcode login` saves a long-lived API key (`user_…`, not an OAuth grant,
+  no refresh token) in `~/.commandcode/auth.json` `{apiKey, userId, userName, keyName,
+  authenticatedAt}`. The router reads `apiKey` read-only on every request, so a re-login applies
+  without a restart. `COMMAND_CODE_API_KEY` wins, as it does for the CLI. If there is no key,
+  the router answers `401 authentication_error` ("run `commandcode login`") locally.
+- **Endpoint.** `POST https://api.commandcode.ai/alpha/generate`, with `Authorization: Bearer
+  <apiKey>`, `x-command-code-version` (read from the installed CLI's `package.json`, else
+  1.93.5), `x-cli-environment: production`, `x-project-slug`, `x-taste-learning: false`, and
+  `x-session-id`. `x-cmd-zdr: 1` is added when `~/.commandcode/zero-data-retention.json` says
+  `{"enabled":true}`, so the user's ZDR choice in the CLI also covers this traffic. The body is
+  `{config, memory:null, taste:null, skills:null, permissionMode, params}`. The server validates
+  `config` strictly: `workingDir`, `date`, `environment`, `structure` (an **array**),
+  `isGitRepo`, `currentBranch`, `mainBranch`, `gitStatus` and `recentCommits` are all required,
+  and anything missing is a 400. `promptCache` accepts only `"off"`, so it is omitted.
+- **`params`.** `{model, messages, tools, system, max_tokens, stream:true, tool_choice?}`.
+  - Messages use the AI SDK shape: `text`, `image` (`data:` URL plus `mimeType`), `reasoning`,
+    `tool-call {toolCallId, toolName, input}`, and `role:"tool"` with `tool-result {toolCallId,
+    toolName, output}`. `output` is `{type:"text"|"error-text", value}`, or `{type:"content",
+    value:[text|media]}` when the result includes images. All of these were accepted live.
+  - `system` is an array of text sections, and `cache_control` is accepted on them.
+  - `tool_choice` uses the Anthropic shape `{type:"auto"|"any"|"tool", name?,
+    disable_parallel_tool_use?}`. A string is a 400.
+  - The server adds no system prompt of its own: a 36-token request was billed 36 input tokens.
+- **Stream.** NDJSON with AI SDK events: `reasoning-delta`, `text-delta`, `tool-input-*`,
+  `tool-call` (complete input), `finish-step`, `finish {finishReason, rawFinishReason,
+  totalUsage{inputTokens, outputTokens, inputTokenDetails{cacheReadTokens}}}`,
+  `provider-metadata`, and `error`. The adapter feeds the Chat mapper: tool calls are sent whole
+  from `tool-call`, and `providerExecuted` calls are skipped. A stream that ends without
+  `finish` is failed as `overloaded_error` and is never finished as `end_turn` (§5).
+- **Errors.** HTTP errors come as `{success:false, error:{code, status, message}}` and go
+  through `mapHttpError`: 401 is invalid key, 403 is "Model/provider not recognized", 400 is
+  validation. Transient failures retry on the shared `fetchWithRetry` ladder before any byte is
+  sent.
+- **Cache.** The adapter puts one `cache_control` breakpoint on the system prompt. Measured with
+  a ~5.9k-token prefix: the second call read 5,760 / 5,916 from cache (glm-5.3-flash), and
+  5,504 / 5,633 (deepseek-v4-flash). A live two-turn Claude Code tool round-trip read 3,840 /
+  3,996 on turn 2. Command Code relays to several upstreams (`providerMetadata` named runinfra,
+  pareto and novita in one session), and a call that lands on another upstream misses the
+  cache. `x-session-id` is a UUID derived from `conversationKey`, so one conversation always
+  sends the same session.
+- **Model catalog** (`catalog.ts`). The CLI caches the server's catalog at
+  `~/.commandcode/cache/model-catalog/v1/catalog-<sha256(API base)[:16]>.json`
+  (`{body:{data:[{id, aliases, reasoningEfforts, …}]}}`) and refreshes it on every run. This
+  catalog has no public route (`/models`, `/v1/models`, `/alpha/models` are all 404). The router
+  reads it again only when the file's mtime changes. It supplies two facts:
+  - **Exact id spelling.** The API matches ids case-sensitively. `zai-org/glm-5.3`, the
+    lower-case form `--list-models` prints, gets 403 "Model/provider not recognized";
+    `zai-org/GLM-5.3` answers. The same holds for Qwen, Kimi and MiniMax. Config keeps the
+    listing's id, and only `params.model` is swapped for the catalog's id (by lower-case match on
+    the id or an alias). An id the catalog doesn't list goes out unchanged.
+  - **Effort ladder** (`reasoningEfforts`). It differs per model, for example: `off/high/max`
+    (deepseek-v4-flash), `low/high/max` (GLM-5.3, Kimi K3), `low/medium/xhigh` (Qwen 3.8),
+    low…max (Claude, GPT). `null` means the model takes no effort (Kimi K2.x, GLM-5.1, MiniMax
+    M2.x and others, 27 models).
+- **Effort** works like OpenCode's (`openai-compatible`). The probe attaches each model's ladder
+  as `effortLevels`, the UI saves it, and `effortLevels()` serves it to the picker per model,
+  with an empty provider default. The adapter clamps the route's `output_config.effort` to that
+  ladder (`clampEffort`) and sends it as `params.reasoning_effort`. A model with no saved levels,
+  or an empty list, is sent nothing. Measured live 2026-11-29: glm-5.3 low→max went from 10 to
+  119 output tokens, deepseek low was clamped to high, Qwen 3.8 high to xhigh, and Kimi K2.6
+  (no effort) answered 200. Models saved before this change have no `effortLevels` until
+  "Refresh models" is pressed again. The CLI transport passes the same clamped level as
+  `--effort <level>`, which `commandcode -p` honors: glm-5.3-flash went from 25 output tokens at
+  low to 337 at max. The CLI validates strictly. It exits before sending anything on an unlisted
+  level (`Unknown effort "low". Supported: off, high, max.`) and on any level for a model without
+  effort (`Kimi K2.6 has no adjustable reasoning effort.`), so it is sent only a level from the
+  model's saved ladder, and nothing when there is none. The CLI's `model_request_start` names the model with the
+  catalog's spelling (`moonshotai/Kimi-K2.6` for `moonshotai/kimi-k2.6`), so the adapter compares
+  it case-insensitively. Before that, the CLI transport answered 502 for every mixed-case model.
+- **Plan usage** (`usage.ts`). These are the same routes the CLI's `/usage` reads, sent with the
+  same key:
+  - `GET /alpha/billing/credits` returns `credits{monthlyCredits` (dollars left this period),
+    `purchasedCredits, freeCredits}` and `windowLimits{limited, fiveHour, weekly}`, each as
+    `{used, cap, exceeded, resetAt(ms)}` in dollars.
+  - `GET /alpha/billing/subscriptions` returns `data{planId, currentPeriodStart,
+    currentPeriodEnd}`.
+  - The monthly allowance appears in neither answer. It is the CLI's per-plan table: Go $10,
+    GOAT $70, Pro $30 (v1 $80), Provider $15, Max $150, Ultra $300, Teams Pro $40. A versioned id
+    matches its base.
+  - Measured on a Go plan: 5-hour $0.074/$3, weekly $0.086/$6, $6.60 left of $10.
+    `/alpha/usage/summary` agrees, reporting $3.39 spent this period.
+
+  The adapter turns this into three windows (`api`/`cli` modes): `five_hour`, `seven_day`, and `window`
+  (the billing period, resetting at `currentPeriodEnd`). They feed `/api/limits` (type `command-code`,
+  title "Command") and the picker's spent-window check. The shared `UsageCache` reads at most once per
+  5 minutes. If the credits read fails, the last good windows are kept. If the subscription read fails,
+  only the monthly window is dropped. While purchased or free credits remain, the honest 100% monthly
+  percentage is preserved in `/api/limits` (`has_credits` stripped cleanly by `withoutReadAt`), while
+  routing/picker skip exhaustion (`spentWindowsOut`) ignores that spent monthly window. `limits: false`
+  turns the read off in both `/api/limits` and `modOptions`. Default `transport: "provider"` does not
+  poll CLI billing endpoints or read `~/.commandcode/auth.json`.
+- **Provider form & health.** The form has a **Connection** select defaulting to Provider API
+  (`transport` omitted), with opt-in choices for CLI-key direct HTTP (gated behind an explicit risk
+  confirmation dialog and inline warning) and CLI wrapper. Probe returns structured `errorCode`s
+  so the UI localises all auth/CLI/plan errors in all 6 languages; refreshing models updates saved
+  `effortLevels`, `wire`, and `contextWindow` without `withSavedModelFields` reverting them. Turn
+  outcomes report to `CredentialPool`, `ProviderHealth`, and `ModelHealth` in `proxy.ts` so failover
+  and recovery behave identically to OpenAI and Google providers. Not available through OpenAI ingress.
+- **Mode limitations (enforced & surfaced in UI):**
+  - **`provider` (Provider API, default):** Go plan monthly/5h/weekly quotas never pay Provider API requests (only purchased/free credits work; GOAT/Pro/Max/Team use plan credits). Official `/provider/v1/*` has no credits/balance endpoint, so status-bar usage gauges do not appear (check Studio > Billing or CLI `/usage`). Isolated from `~/.commandcode/auth.json` (`apiKey` or `COMMAND_CODE_API_KEY` only). With `x-cmd-zdr: 1`, models without a ZDR upstream fail with `422`. Non-supported document/audio parts or wrong endpoints return `400`.
+  - **`api` (CLI-key direct HTTP, opt-in):** Uses undocumented `/alpha/generate` and `~/.commandcode/auth.json`; CLI updates or service policy changes may break it or risk account restrictions. `stop_sequences` are not sent as `stop`: an upstream that honoured it would strip the delimiter and finish as a plain stop, so the client-side `StopSequenceFilter` finds the match and answers `stop_sequence`; `document` blocks flatten to text; server tools (`web_search`) are dropped.
+  - **`cli` (CLI wrapper, opt-in):** Spawns `commandcode -p` per turn (cold-start latency and higher memory; 5 min timeout; requires local `commandcode` install & login). `--max-turns 1` + `--permission-mode plan` + `--mod` cannot pass native `stop_sequences`, `max_tokens`, or `temperature` (`stop_sequences` truncate streamed text and kill the child), tool turns rely on CLI exit code `9`, and effort accepts only the catalog's listed levels for that model.
+  - **All modes:** Not exposed via OpenAI ingress (`ingress/server.ts`).
+
 ## 5. Failure modes that must not exist in the product (all observed)
 
 | Observed | Product requirement |

@@ -160,7 +160,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "antigravity-cli": "Antigravity CLI" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code", "antigravity-cli": "Antigravity CLI" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -177,7 +177,7 @@ function providerTitle(name, provider) {
  * providerColor): a known vendor keeps its own, any other a fixed pick from a palette with no status
  * red, green or amber in it, so a dot is never read as a result.
  */
-const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "xai-grok": "#a8a29e" };
+const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "command-code": "#f97316", "xai-grok": "#a8a29e" };
 const PROVIDER_PALETTE = ["#0891b2", "#db2777", "#7c3aed", "#0d9488", "#c026d3", "#4f46e5", "#0284c7", "#be185d"];
 function providerHue(name, provider) {
   const known = PROVIDER_HUES[name] || (provider && (PROVIDER_HUES[provider.preset] || PROVIDER_HUES[provider.type]));
@@ -3130,6 +3130,8 @@ async function probeProvider(name, provider, onComplete) {
       : provider.type === "google"
       // The name says whose catalogue to read: an Antigravity provider learns its models from its own.
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
+      : provider.type === "command-code"
+      ? { type: "command-code", name, ...(provider.transport ? { transport: provider.transport } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
       : provider.type === "antigravity-cli"
@@ -3267,6 +3269,7 @@ function providerKind(name, provider) {
   if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
   if (provider.type === "antigravity-cli") return t("providers.agyDelegate");
+  if (provider.type === "command-code") return provider.transport === "cli" ? t("providers.commandCodeKindCli") : provider.transport === "api" ? t("providers.commandCodeKindApi") : t("providers.commandCodeKindProvider");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -3440,7 +3443,11 @@ function providerOverview(name, provider) {
     // The kind is already under the page title; this line is only the verdict and what to do about it.
     providerFact(t("health.connection"), [
       providerState(name, provider),
-      state && !state.ok && state.error ? el("span", { class: "cell-sub bad-text", text: shortError(state.error), title: state.error }) : null,
+      state && !state.ok && (state.errorCode || state.error) ? el("span", {
+        class: "cell-sub bad-text",
+        text: provider.type === "command-code" && state.errorCode ? commandCodeErrorText(state) : shortError(state.error),
+        title: state.error || "",
+      }) : null,
       live && live.needsLogin && provider.type === "chatgpt" ? el("div", { class: "cell-actions" }, [chatgptLoginButton(renderProviderDetail)]) : null,
     ]),
     used ? providerFact(t("providers.usedBy"), [
@@ -4797,6 +4804,7 @@ function openProviderChooser() {
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
     tile(t("providers.agyDelegate"), t("providers.agyDelegateHelp"), { kind: "antigravity-cli" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
+    tile("Command Code", t("providers.commandCodeTile"), { kind: "command-code" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
   // Claude's own API key is the native provider's API-key mode, offered here beside the other keys.
@@ -5296,7 +5304,264 @@ function openGoogleProviderForm(options) {
   // the full list is shown straight away.
   if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
 }
+function commandCodeErrorText(response) {
+  switch (response && response.errorCode) {
+    case "missing_api_key": return t("providers.commandCodeErrMissingKey");
+    case "invalid_api_key": return t("providers.commandCodeErrInvalidKey");
+    case "provider_api_plan_required": return t("providers.commandCodeErrPlanRequired");
+    case "not_signed_in": return t("providers.commandCodeSignIn");
+    case "cli_not_found": return t("providers.commandCodeErrCliNotFound");
+    case "cli_exec_failed": return t("providers.commandCodeErrCliExec");
+    case "cli_no_models": return t("providers.commandCodeErrCliNoModels");
+    case "no_credits": return t("providers.probeNoCredits");
+    case "unreachable": return t("providers.commandCodeErrUnreachable");
+    default: return (response && response.error) || t("providers.probeFailed");
+  }
+}
+
+function openCommandCodeProviderForm({ name, provider }) {
+  let active = true;
+  const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
+  const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
+  const initialTransport = provider?.transport === "cli" ? "cli" : provider?.transport === "api" ? "api" : "provider";
+  const transport = el("select", {}, [
+    selectOption("provider", t("providers.commandCodeTransportProvider")),
+    selectOption("api", t("providers.commandCodeTransportApi")),
+    selectOption("cli", t("providers.commandCodeTransportCli")),
+  ]);
+  transport.value = initialTransport;
+  let lastTransport = initialTransport;
+  let acceptedApiWarning = initialTransport === "api";
+
+  const keyInput = el("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: provider?.apiKey ? t("providers.keySaved") : t("providers.keyPlaceholder"),
+  });
+  const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
+  showKey.addEventListener("click", () => {
+    const show = keyInput.type === "password";
+    keyInput.type = show ? "text" : "password";
+    showKey.textContent = show ? t("common.hide") : t("common.show");
+  });
+  const keyField = el("div", { class: "form-field key-field" }, [
+    el("span", { text: t("providers.apiKey") }),
+    el("div", { class: "key-control" }, [keyInput, showKey]),
+    el("small", { text: t("providers.commandCodeKeyHelp") }),
+  ]);
+  const apiWarnNote = el("p", { class: "hint warn-text", text: t("providers.commandCodeApiWarningShort") });
+  const transportHelp = el("small", { class: "small" });
+  const modeLimitsNote = el("p", { class: "hint" });
+  const cliField = inputRow(t("providers.commandCodeCli"), command, t("providers.commandCodeCliHelp"));
+  const signInNote = el("p", { class: "small", text: t("providers.commandCodeSignIn") });
+
+  const refresh = el("button", { class: "btn secondary", type: "button", text: t("providers.commandCodeRefresh") });
+  const status = el("div", { class: "probe-result", role: "status" });
+  const modelArea = el("div", { class: "form-field" });
+  let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
+  let modelsRefreshed = false;
+  // The checklist (probe result and checks) of each mode left behind, restored when it is switched back to.
+  const modeModels = new Map();
+  modelArea.append(el("span", { text: t("providers.models") }), checklist);
+  // Only the latest probe's answer is applied. A mode switch or a key edit makes any probe still in
+  // flight answer for a connection that is no longer the one on screen.
+  let probeSeq = 0;
+  function dropPendingProbe() {
+    probeSeq++;
+    refresh.disabled = false;
+  }
+  keyInput.addEventListener("input", () => {
+    dropPendingProbe();
+    status.textContent = "";
+  });
+
+  function syncTransportFields() {
+    const mode = transport.value;
+    keyField.hidden = mode !== "provider";
+    apiWarnNote.hidden = mode !== "api";
+    cliField.hidden = mode === "provider";
+    signInNote.hidden = mode === "provider";
+    const helpKey = mode === "cli"
+      ? "providers.commandCodeTransportHelpCli"
+      : mode === "api"
+        ? "providers.commandCodeTransportHelpApi"
+        : "providers.commandCodeTransportHelp";
+    transportHelp.textContent = t(helpKey);
+    const limitsKey = mode === "cli"
+      ? "providers.commandCodeLimitsCli"
+      : mode === "api"
+        ? "providers.commandCodeLimitsApi"
+        : "providers.commandCodeLimitsProvider";
+    modeLimitsNote.textContent = `${t("providers.commandCodeLimitsLabel")}: ${t(limitsKey)}`;
+    status.textContent = "";
+  }
+  transport.addEventListener("change", () => {
+    if (transport.value === "api" && !acceptedApiWarning) {
+      if (!confirm(t("providers.commandCodeApiWarning"))) {
+        transport.value = lastTransport;
+        return;
+      }
+      acceptedApiWarning = true;
+    }
+    const leaving = lastTransport;
+    lastTransport = transport.value;
+    dropPendingProbe();
+    // Models probed in another mode carry that mode's routing (`wire`), so each mode keeps its own list:
+    // the last applied probe and the user's checks. Coming back restores them; a mode not seen yet
+    // starts from the saved models until it is probed.
+    modeModels.set(leaving, { checklist, refreshed: modelsRefreshed });
+    const restored = modeModels.get(transport.value);
+    let next = restored && restored.checklist;
+    if (!next) {
+      const saved = modelsOf(provider);
+      next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+    }
+    checklist.replaceWith(next);
+    checklist = next;
+    modelsRefreshed = restored ? restored.refreshed : false;
+    syncTransportFields();
+  });
+  syncTransportFields();
+
+  async function loadModels() {
+    refresh.disabled = true;
+    status.textContent = t("providers.checking");
+    // A probe answers for the mode and key it was sent with; one that comes back after either changed
+    // must not fill the checklist or report its connection.
+    const mode = transport.value;
+    const seq = ++probeSeq;
+    try {
+      const candidateKey = keyInput.value.trim() || (provider && provider.apiKey);
+      const response = await api("/api/providers/probe", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: "command-code",
+          ...(name ? { name } : {}),
+          transport: mode,
+          ...(mode === "provider" && candidateKey ? { apiKey: candidateKey } : {}),
+          ...(provider?.url ? { url: provider.url } : {}),
+        }),
+      });
+      if (!active || seq !== probeSeq) return;
+      if (Array.isArray(response.models) && response.models.length) {
+        modelsRefreshed = true;
+        const selected = checklist.selected();
+        const catalog = new Map(response.models.map((model) => [model.id, model]));
+        // Saved models keep display names while freshly discovered wire/effortLevels/contextWindow win.
+        for (const model of modelsOf(provider)) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          }
+        }
+        // A temporarily unavailable model remains selected until the user removes it.
+        for (const model of selected) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          } else {
+            catalog.set(model.id, model);
+          }
+        }
+        const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
+        checklist.replaceWith(next);
+        checklist = next;
+      }
+      if (!response.ok) {
+        status.replaceChildren(el("span", { class: "bad-text", text: commandCodeErrorText(response) }));
+        return;
+      }
+      const noCredits = response.errorCode === "no_credits" || /^no-credits:/.test(response.error || "");
+      status.replaceChildren(...[
+        el("span", { class: noCredits ? "warn-text" : "ok-text", text: noCredits ? t("providers.probeNoCredits") : t("providers.probeOk") }),
+        noCredits && response.error ? el("div", { class: "small", text: response.error.replace(/^no-credits:\s*/, "") }) : null,
+      ].filter(Boolean));
+    } catch (error) {
+      if (active && seq === probeSeq) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
+    } finally {
+      if (active && seq === probeSeq) refresh.disabled = false;
+    }
+  }
+
+  const advanced = el("details", { class: "details" }, [el("summary", { text: t("common.advanced") })]);
+  const identity = el("input", { type: "checkbox", checked: !(provider && provider.identity === false) });
+  const limitsInput = el("input", { type: "checkbox", checked: !(provider && provider.limits === false) });
+  const append = el("textarea", { rows: "2", value: (provider && provider.instructionsAppend) || "" });
+  advanced.appendChild(el("div", { class: "advanced-content" }, [
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [identity, el("span", { text: t("providers.identity") })]), el("small", { text: t("providers.identityHelp") })]),
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [limitsInput, el("span", { text: t("providers.limits") })]), el("small", { text: t("providers.limitsHelp") })]),
+    inputRow(t("providers.append"), append, t("providers.appendHelp")),
+  ]));
+
+  const save = el("button", { class: "btn primary", type: "submit", text: t("common.save") });
+  const form = el("form", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: "Command Code" }),
+    inputRow(t("providers.name"), label),
+    el("label", { class: "form-field" }, [el("span", { text: t("providers.commandCodeTransport") }), transport, transportHelp]),
+    modeLimitsNote,
+    apiWarnNote,
+    keyField,
+    cliField,
+    signInNote,
+    refresh, status, modelArea,
+    advanced,
+    el("div", { class: "actions end" }, [
+      el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
+      save,
+    ]),
+  ]);
+  refresh.addEventListener("click", () => void loadModels());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const typedName = label.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    save.disabled = true;
+    try {
+      const next = clone(await latestConfig());
+      const key = name ?? uniqueName("command-code", next.providers);
+      const savedKey = next.providers[key]?.apiKey;
+      const enteredKey = keyInput.value.trim();
+      // Each mode's connection settings outlive a switch to another mode, so switching back works
+      // again. Only Provider API sends the Studio key; only CLI-backed modes use the executable.
+      const apiKey = transport.value === "provider" ? (enteredKey || savedKey) : savedKey;
+      const selectedModels = checklist.selected();
+      // Live refreshes update effortLevels / wire / contextWindow directly; do not overwrite them
+      // with stale saved fields via withSavedModelFields when the user explicitly refreshed.
+      const models = modelsRefreshed ? selectedModels : withSavedModelFields(selectedModels, next.providers[key]);
+      const addendum = append.value.trim();
+      next.providers[key] = {
+        type: "command-code", label: typedName,
+        ...(transport.value !== "provider" ? { transport: transport.value } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(next.providers[key]?.url ? { url: next.providers[key].url } : {}),
+        ...(identity.checked ? {} : { identity: false }),
+        ...(addendum ? { instructionsAppend: addendum } : {}),
+        ...(limitsInput.checked ? {} : { limits: false }),
+        ...(command.value.trim() ? { cli: command.value.trim() } : {}),
+        models,
+      };
+      const result = await configRequest(next);
+      currentConfig = next;
+      selectedProviderName = key;
+      providerDetailTab = "overview";
+      slotsLoaded = false;
+      clientsLoaded = false;
+      providersLoaded = false;
+      closeModal();
+      await loadProviders();
+      configSaved(result, t("common.saved"));
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  showModal(form, () => { active = false; });
+  void loadModels();
+}
+
 function openProviderForm(options) {
+  if (options.kind === "command-code" || options.provider?.type === "command-code") { openCommandCodeProviderForm(options); return; }
   const existing = options.provider;
   const preset = options.preset || (existing && existing.preset && presetById(existing.preset));
   const isChatgpt = options.kind === "chatgpt" || (existing && existing.type === "chatgpt");
