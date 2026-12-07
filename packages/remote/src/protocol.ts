@@ -407,6 +407,9 @@ export interface SessionSummary {
    * the Claude app; it is never started again). `nested`: the app keeps it under the session that started it. Absent
    * for every other session and on older hosts. A client keeps the composer's input off until `ready`. */
   desktopCreate?: { phase: "starting" | "started" | "ready" | "failed" | "unknown"; nested?: true };
+  /** What the main turn is doing right now, as the session's own mod observed it (`activityV1`); absent when no
+   * turn is observed, on older hosts and for a client that did not announce `activityV1`. */
+  activity?: SessionActivity;
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;
@@ -422,6 +425,58 @@ export interface SessionSummary {
   lastSeq: number;
   epoch: string;
 }
+
+/**
+ * Live activity (`activityV1`): what a Claude app session's mod saw its engine do, pushed through the router
+ * (`/api/phone-activity` → `/local/activity`) and folded by the host (src/activity-projection.ts). Engine events
+ * establish the phase and the tool rows; the desktop's own spinner words enrich them only while that spinner is drawn
+ * for the same turn (`caption.source: "desktopRender"`). Without them a client words the line itself from `phase` and
+ * `tool` (`derived`), with the Claude app's tool verbs (tool-details.ts `activityLine`).
+ *
+ * Times are host epoch milliseconds; `at` is when the host built this value, so a client measures elapsed time
+ * against `at` and its own receipt of the frame, never against its own clock alone.
+ */
+export type ActivityPhase = "requesting" | "thinking" | "responding" | "building" | "tool" | "idle";
+export interface SessionActivity {
+  turnId: string;
+  phase: ActivityPhase;
+  /** when the main turn started, as the mod saw it */
+  startedAt: number;
+  /** when the mod last saw this phase begin */
+  phaseAt: number;
+  /** the tool the phase is about (`building`: the call being written; `tool`: the newest running call) */
+  tool?: { id: string; name: string; summary: string; meta: string; startedAt?: number };
+  /** the desktop spinner's own words for this turn (`message ?? word`, no ellipsis), only while it is drawn */
+  caption?: { text: string; source: "desktopRender" };
+  /** the mod has not been heard from for a while: the phase may be over, so no clock should run on it */
+  stale?: true;
+  revision: number;
+  at: number;
+}
+export type ToolActivityState = "running" | "done" | "error" | "interrupted";
+/**
+ * One tool call's live state. Keyed by `scope` + `id` (the call's tool_use_id): the transcript's own
+ * `assistant.tools[]` row and `tool_result` event carry the same id, and a client merges the two (web/timeline.ts
+ * `withToolActivity`), so the result text is never stored twice. `durationMs` is measured by the mod around the call.
+ */
+export interface ToolActivity {
+  id: string;
+  name: string;
+  /** "main", or the subagent's id */
+  scope: string;
+  turnId?: string;
+  state: ToolActivityState;
+  /** `denied`: refused (a permission dialog, a hook) rather than failed while running */
+  reason?: "denied";
+  summary: string;
+  /** what a running line says after the verb: a file name, a pattern, a command's description */
+  meta: string;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+}
+/** Host → attached `activityV1` clients: the session's live tool rows (`reset`: the whole set, replacing what the client holds). */
+export interface ActivityFrame { t: "activity"; session: string; activity: SessionActivity | null; tools: ToolActivity[]; reset?: true; at: number }
 
 export interface BackgroundTask {
   id: string; kind: "agent" | "shell" | "monitor" | "schedule" | "subscription" | "other"; label: string; startedAt: number | null;
@@ -519,7 +574,7 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
@@ -669,6 +724,7 @@ export type HostMsg =
   /** Epoch actually read; absent on older hosts. A mismatched request gets no page and a fresh tail. */
   | { t: "history"; session: string; reqId: string; epoch?: string; events: SessionEvent[]; hasOlder: boolean }
   | { t: "sessions"; sessions: SessionSummary[]; groups?: string[] | undefined }
+  | ActivityFrame
   | { t: "host"; host: HostInfo }
   /** `queued: true` when the host kept the message for later (the session was busy, or a Claude app
    * clear is under way) instead of delivering it now. Absent on older hosts and for delivered sends. */

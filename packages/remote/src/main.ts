@@ -36,7 +36,8 @@ import { HostServer } from "./server.ts";
 import { LocalControl } from "./local-control.ts";
 import { findClaude, specFor, cliLoginWarning, resolveHostClaude } from "./service.ts";
 import { installService, uninstallService, serviceStatus, servicePaths, renderService, supervisorName, controlShutdown, refreshPlan, hostStatus, refreshRunningHost } from "./host-service.ts";
-import { Sessions } from "./sessions.ts";
+import { Sessions, summarize } from "./sessions.ts";
+import { ActivityStore } from "./activity-projection.ts";
 import { REMOTE_USAGE } from "./usage.ts";
 import { desktopHandoff } from "./handoff.ts";
 import { installCrashHandlers, syncLineWriter } from "./crash-guard.ts";
@@ -244,6 +245,11 @@ async function runHost(): Promise<void> {
     onLoginProblem: (problem) => { cliLoginProblem = problem; reportLoginProblem(); },
   });
   const live = sessions;
+  // Live activity (activityV1): the Claude app sessions' mods push what their engines do; list watchers get the
+  // status line and attached phones the tool rows. Memory only: the transcript stays the durable history.
+  const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
+  const activitySweep = setInterval(() => activity.sweep(), 5_000);
+  activitySweep.unref();
   const host: HostServer = new HostServer({
     listen: where.listen, port: cfg.port, token: cfg.token, webDir: path.resolve(here, "..", "web"), sessions: live, router,
     hostName: os.hostname().replace(/\.local$/, ""), version: VERSION,
@@ -256,6 +262,7 @@ async function runHost(): Promise<void> {
       for (const id of notifier.devices()) notifier.unsubscribe(id);
       for (const id of expoNotifier.devices()) expoNotifier.unsubscribe(id);
     },
+    activity,
     local: new LocalControl({
       dir, config: cfg, version: VERSION, hostPublicKey: toB64u(loadHostKey(dir, nacl).publicKey),
       phones: () => server?.phones() ?? [],
@@ -263,6 +270,7 @@ async function runHost(): Promise<void> {
       settingsJobs: live.settingsJobs,
       mod: live,
       launches: live,
+      activity: body => activity.push(live.activityTarget(body.session), body).ok,
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),
@@ -308,6 +316,7 @@ async function runHost(): Promise<void> {
 
   const stop = (code = 0): void => {
     engineContract?.stop();
+    clearInterval(activitySweep);
     power.release();
     watch.stop();
     relayHost?.stop();

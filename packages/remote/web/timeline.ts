@@ -1,10 +1,16 @@
 // Events → what the timeline shows. Pure, so the same reduction runs in tests and in the app.
-import type { ArtifactRef, PermissionContent, RuleStatus, Effort, Figures, ImagePart, SessionFile, SessionEvent, SessionState, Text, ToolCall } from "../src/protocol.ts";
+import type { ActivityFrame, ArtifactRef, PermissionContent, RuleStatus, Effort, Figures, ImagePart, SessionActivity, SessionFile, SessionEvent, SessionState, Text, ToolActivity, ToolCall } from "../src/protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpReply } from "../src/wrap-up.ts";
 import { stringField, toolInput, type FinishedAgent } from "../src/tool-details.ts";
 import { settingsOutcome } from "../src/settings-notice.ts";
 
-export interface ToolView extends ToolCall { result?: { ok: boolean; text: Text; images?: ImagePart[]; files?: SessionFile[]; artifact?: ArtifactRef } }
+/**
+ * A call's live state (activityV1) beside its transcript row: running, or how it ended and how long it took. Absent
+ * on an older host, and for a call whose turn is over without the host having seen it end (no clock runs then).
+ * `result` stays the transcript's: a call that ended before its result row arrived has `live` and no `result` yet.
+ */
+export interface LiveCall { state: ToolActivity["state"]; reason?: "denied"; startedAt?: number; endedAt?: number; durationMs?: number }
+export interface ToolView extends ToolCall { result?: { ok: boolean; text: Text; images?: ImagePart[]; files?: SessionFile[]; artifact?: ArtifactRef }; live?: LiveCall }
 
 /**
  * A session command the person sent, drawn as what it does rather than as their words: compaction,
@@ -303,6 +309,85 @@ export class IncrementalTimeline {
     this.seen = events;
     return viewOf(fold, outbox);
   }
+}
+
+// ---- live activity (activityV1) ----------------------------------------------------------------------------------
+
+/**
+ * What a client holds of a session's live activity: the host's status line and its tool rows (keyed by scope and
+ * call id), with the host time of the newest frame and when this client received it, so an elapsed time is the host's
+ * own measure plus the time since receipt, never a difference against this device's clock.
+ */
+export interface LiveActivity { activity: SessionActivity | null; tools: ReadonlyMap<string, ToolActivity>; at: number; receivedAt: number }
+const LIVE_TOOLS_KEPT = 300;
+const liveKey = (row: Pick<ToolActivity, "scope" | "id">): string => `${row.scope}\u0000${row.id}`;
+
+/**
+ * Folds one `activity` frame. `reset` (an attach) replaces the rows; otherwise a row's newest state replaces the one
+ * held, except that an ended call is never reopened by a late `running` (only an abort refines an error). A status line
+ * of the same turn with an older revision does not replace a newer one.
+ */
+export function applyActivityFrame(prev: LiveActivity | undefined, frame: ActivityFrame, receivedAt: number): LiveActivity {
+  const tools = new Map(frame.reset ? [] : prev?.tools ?? []);
+  for (const row of frame.tools) {
+    const key = liveKey(row);
+    const old = tools.get(key);
+    if (old && old.state !== "running") {
+      if (row.state === "running") continue;
+      if (row.state !== old.state && !(row.state === "interrupted" && old.state === "error")) continue;
+    }
+    tools.delete(key);
+    tools.set(key, row);
+  }
+  while (tools.size > LIVE_TOOLS_KEPT) tools.delete(tools.keys().next().value!);
+  const held = prev?.activity, next = frame.activity;
+  const activity = held && next && held.turnId === next.turnId && next.revision < held.revision ? held : next;
+  return { activity, tools, at: frame.at, receivedAt };
+}
+
+/** Milliseconds since `startedAt` (host time), measured against the host's clock at the frame and this client's since. */
+export function liveElapsedMs(startedAt: number, live: Pick<LiveActivity, "at" | "receivedAt">, now: number): number {
+  return Math.max(0, live.at - startedAt + Math.max(0, now - live.receivedAt));
+}
+
+const liveOf = (row: ToolActivity): LiveCall => ({ state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.durationMs !== undefined ? { durationMs: row.durationMs } : {}) });
+const liveVer = (live: LiveCall | undefined): string => live ? `${live.state[0]}${live.durationMs ?? ""}` : "";
+
+/**
+ * The view with each main-loop call's live state merged into its transcript row by call id (the same key the row,
+ * its result and the live state share, so expanding a row keeps working through its end and its result). A call the
+ * transcript has not written yet, of the turn running now, is drawn as a row of its own at the end, under the key its
+ * group will keep once the transcript has it (`g<call id>`). A call still `running` whose turn is not the one the
+ * status line names is shown without a live state: no clock runs on a turn that is over. Pure; the view is not touched.
+ */
+export function withToolActivity(view: SessionView, live: LiveActivity | undefined): SessionView {
+  if (!live || !live.tools.size) return view;
+  const turn = live.activity && !live.activity.stale ? live.activity.turnId : null;
+  const main = new Map<string, ToolActivity>();
+  for (const row of live.tools.values()) if (row.scope === "main") main.set(row.id, row);
+  if (!main.size) return view;
+  const shown = (row: ToolActivity): boolean => row.state !== "running" || (turn !== null && row.turnId === turn);
+  const owned = new Set<string>();
+  const items: Item[] = view.items.map(item => {
+    if (item.type !== "assistant" || !item.tools.length) return item;
+    let changed = false;
+    const tools = item.tools.map(tool => {
+      owned.add(tool.id);
+      const row = main.get(tool.id);
+      if (!row || !shown(row)) return tool;
+      changed = true;
+      return { ...tool, live: liveOf(row) };
+    });
+    return changed ? { ...item, tools, ver: `${item.ver}:L${tools.map(tool => liveVer(tool.live)).join(",")}` } : item;
+  });
+  if (turn !== null) {
+    for (const row of main.values()) {
+      if (row.turnId !== turn || owned.has(row.id)) continue;
+      const live = liveOf(row);
+      items.push({ type: "assistant", key: `L${row.id}`, ver: `L${liveVer(live)}`, text: "", streaming: false, tools: [{ id: row.id, name: row.name, summary: row.summary, live }], model: view.model ?? "", at: row.startedAt ?? 0 });
+    }
+  }
+  return { ...view, items };
 }
 
 /** `next` starts with exactly the events of `prev` (the same objects, in the same places). */

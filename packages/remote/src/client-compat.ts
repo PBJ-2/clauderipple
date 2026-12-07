@@ -31,13 +31,20 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
 }
 
 /**
- * An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
+ * A client that does not announce `activityV1` never gets the `activity` field (nor an `activity` frame: server.ts sends
+ * those only to clients that asked). An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
  * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
  * it sees the queue as it was before such items were listed.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
-  if (features.has("queueSending")) return sessions;
-  return sessions.map(session => {
+  // The live status line (activityV1) is new: a client that did not ask gets the summary it always had.
+  const listed = features.has("activityV1") ? sessions : sessions.map(session => {
+    if (!session.activity) return session;
+    const { activity: _, ...rest } = session;
+    return rest;
+  });
+  if (features.has("queueSending")) return listed;
+  return listed.map(session => {
     if (!session.queue?.some(item => item.sending || item.modHeld)) return session;
     const { queue, ...rest } = session;
     const waiting = queue.filter(item => !item.sending && !item.modHeld);

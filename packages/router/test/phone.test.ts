@@ -428,3 +428,27 @@ test("launch routes validate claims and results on their own, forward only those
   assert.equal((await fetch(`${f.base}/api/phone-launch/claim`, { method: "POST", body: '{"launchId":"l-1"}', headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal(calls.length, 2);
 });
+
+test("the live-activity route validates the mod's push, forwards it to the host once and relays the host's status", async t => {
+  const calls: { url: string; method: string; body?: string; timeout: boolean }[] = [];
+  let answer = 200;
+  const f = await admin(t, { fetch: async (url, init) => {
+    assert.equal(new Headers(init?.headers).get("x-ripple-local"), "s".repeat(43));
+    calls.push({ url: String(url), method: init?.method ?? "GET", timeout: !!init?.signal, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return answer === 200 ? Response.json({ ok: true }) : Response.json({ error: "stale activity" }, { status: answer });
+  } });
+  const body = JSON.stringify({ v: 1, session: "cli-1", producer: "p-one", generation: 0, seq: 1, sentAt: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 1 }, tools: [{ id: "toolu_1", name: "Read", scope: "main", state: "running", startedAt: 1, input: { file_path: "/a" } }] });
+  const ok = await fetch(`${f.base}/api/phone-activity`, { method: "POST", body });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  assert.deepEqual(calls, [{ url: "http://127.0.0.1:18797/local/activity", method: "POST", body, timeout: true }]);
+  answer = 409;
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body })).status, 409);
+  // Malformed, oversized, a GET, or another origin: refused here, the host never asked.
+  for (const bad of ["{", JSON.stringify({ v: 1 }), JSON.stringify({ ...JSON.parse(body), extra: 1 }), JSON.stringify({ ...JSON.parse(body), cwd: "x".repeat(70_000) })]) {
+    assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body: bad })).status, 400);
+  }
+  assert.equal((await fetch(`${f.base}/api/phone-activity`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body, headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 2);
+});

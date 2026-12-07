@@ -17,7 +17,7 @@ import type { RecentSource } from "./folders.ts";
 import { diffScope, diffView } from "./diff.ts";
 import { gitInfo } from "./worktree.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_STALE_MS, STALE_MS } from "./protocol.ts";
-import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent } from "./protocol.ts";
+import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent, SessionSummary } from "./protocol.ts";
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
@@ -25,6 +25,7 @@ import { WithdrawnError } from "./queue.ts";
 import { rippleStatus } from "./router.ts";
 import type { RouterClient } from "./router.ts";
 import type { Sessions } from "./sessions.ts";
+import type { ActivityChange, ActivityStore } from "./activity-projection.ts";
 
 /** Stop writing to a client whose socket has this much queued; its pump resumes when it drains. */
 const HIGH_WATER = 1024 * 1024;
@@ -42,6 +43,8 @@ const machineCode = (e: unknown): string | undefined => {
 /** `/api/limits` makes the router read each provider's quota; once a minute is plenty for percentages. */
 const LIMITS_MS = 60_000;
 const BLOB_CHUNK_CHARS = 60_000;
+/** A session's status line goes to list watchers at most this often; the newest one always follows (activityV1). */
+const ACTIVITY_LIST_MS = 100;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".ts": "text/javascript; charset=utf-8",
@@ -80,6 +83,8 @@ export interface ServerOptions {
   pushDevices?: () => string[];
   clearPush?: () => void;
   now?: () => number;
+  /** Live activity (activityV1, activity-projection.ts): the status line each listed session carries, and what an attach starts from. */
+  activity?: Pick<ActivityStore, "activity" | "snapshot">;
 }
 
 /**
@@ -347,9 +352,45 @@ export class HostServer {
     }, 150);
   }
 
+  /**
+   * Live activity changed for a session (activity-projection.ts). Its status line goes to every `activityV1` client, so a
+   * list shows it with nobody attached (at most every ACTIVITY_LIST_MS per session, the newest always last); changed tool
+   * rows go only to the clients attached to that session. An older client gets neither: its list and timeline are as before.
+   */
+  onActivity(session: string, change: ActivityChange): void {
+    const source = this.opts.activity;
+    if (!source) return;
+    if (change.tools.length) {
+      const frame: HostMsg = { t: "activity", session, activity: source.activity(session) ?? null, tools: change.tools, at: this.now() };
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.send(c, frame);
+    }
+    if (!change.summary) return;
+    if (this.activityTimers.has(session)) return;
+    const wait = Math.max(0, (this.activitySentAt.get(session) ?? 0) + ACTIVITY_LIST_MS - this.now());
+    const flush = (): void => {
+      this.activityTimers.delete(session);
+      this.activitySentAt.set(session, this.now());
+      if (this.activitySentAt.size > 500) this.activitySentAt.delete(this.activitySentAt.keys().next().value!);
+      const frame: HostMsg = { t: "activity", session, activity: source.activity(session) ?? null, tools: [], at: this.now() };
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1")) this.send(c, frame);
+    };
+    if (wait === 0) { this.activityTimers.set(session, null); flush(); return; }
+    this.activityTimers.set(session, setTimeout(flush, wait));
+  }
+  private activityTimers = new Map<string, ReturnType<typeof setTimeout> | null>();
+  private activitySentAt = new Map<string, number>();
+
+  /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */
+  private listed(): SessionSummary[] {
+    const list = this.opts.sessions.list();
+    const source = this.opts.activity;
+    if (!source) return list;
+    return list.map(summary => { const activity = source.activity(summary.id); return activity ? { ...summary, activity } : summary; });
+  }
+
   private sessionList(): Extract<HostMsg, { t: "sessions" }> | null {
     try {
-      return { t: "sessions", sessions: this.opts.sessions.list(), groups: this.opts.sessions.groups() };
+      return { t: "sessions", sessions: this.listed(), groups: this.opts.sessions.groups() };
     } catch (error) {
       this.opts.log?.(`session list failed: ${error instanceof Error ? error.message : String(error)}`);
       return null;
@@ -400,6 +441,16 @@ export class HostServer {
   }
 
   private attach(c: Client, session: string, epoch: string | undefined, afterSeq: number | undefined): void {
+    this.attachLog(c, session, epoch, afterSeq);
+    // After the log: the live rows a client holds are replaced by the host's whole set (a reconnect may have missed some).
+    const source = this.opts.activity;
+    if (source && c.features.has("activityV1") && c.attached.has(session)) {
+      const snapshot = source.snapshot(session);
+      this.send(c, { t: "activity", session, activity: snapshot.activity, tools: snapshot.tools, reset: true, at: this.now() });
+    }
+  }
+
+  private attachLog(c: Client, session: string, epoch: string | undefined, afterSeq: number | undefined): void {
     if (!this.opts.sessions.has(session)) { this.send(c, { t: "error", code: "no_session", message: "no such session", session }); return; }
     this.markSeen(c, session);
     // A Mac session may already have approvals waiting from before this attach (or before the
@@ -529,7 +580,7 @@ export class HostServer {
         c.authed = true;
         c.clientId = clientId;
         c.features = clientFeatures(msg.features);
-        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.opts.sessions.list(), groups: this.opts.sessions.groups() });
+        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.listed(), groups: this.opts.sessions.groups() });
       } else {
         this.send(c, { t: "denied", reason: "token" });
         c.ws.close(4003, "denied");

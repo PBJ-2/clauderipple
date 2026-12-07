@@ -1,0 +1,356 @@
+// Live activity (activityV1): the wire validator, the host's reducer, the host routes and frames, old-client
+// compatibility, the shared timeline merge, and a latency harness for mod push → host → client frame.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { WebSocket } from "ws";
+import { loadConfig, saveConfig } from "../src/config.ts";
+import { LocalControl, localSecret } from "../src/local-control.ts";
+import { HostServer } from "../src/server.ts";
+import { ActivityStore, type ActivityChange } from "../src/activity-projection.ts";
+import { validActivityPush, ACTIVITY_TOOLS_MAX, type ActivityPush, type ActivityToolPush } from "../src/desktop-observation.ts";
+import { summarize } from "../src/sessions.ts";
+import { clientSessions } from "../src/client-compat.ts";
+import { activityLine, liveToolMeta } from "../src/tool-details.ts";
+import { applyActivityFrame, liveElapsedMs, reduce, timelineItems, withToolActivity, type LiveActivity } from "../web/timeline.ts";
+import type { ActivityFrame, SessionEvent, SessionSummary } from "../src/protocol.ts";
+import { phoneRequest } from "../../router/src/phone.ts";
+
+const push = (over: Partial<ActivityPush> = {}): ActivityPush => ({ v: 1, session: "cli-1", producer: "p-one", generation: 0, seq: 1, sentAt: 1_000, cwd: "/work", ...over });
+/** A row; a key given as undefined is left out (as the mod leaves it out). */
+const tool = (over: { [K in keyof ActivityToolPush]?: ActivityToolPush[K] | undefined } = {}): ActivityToolPush => {
+  const row: Record<string, unknown> = { id: "toolu_1", name: "Read", scope: "main", turnId: "turn-1", state: "running", startedAt: 1_000, input: { file_path: "/work/notes.md" }, ...over };
+  for (const key of Object.keys(row)) if (row[key] === undefined) delete row[key];
+  return row as unknown as ActivityToolPush;
+};
+
+function store(now = { t: 10_000 }) {
+  const changes: { session: string; change: ActivityChange }[] = [];
+  const s = new ActivityStore({ now: () => now.t, summarize, onChange: (session, change) => changes.push({ session, change }) });
+  return { s, changes, now };
+}
+
+// ---- wire ------------------------------------------------------------------------------------------------------------
+
+test("the push validator takes the mod's body and refuses anything else", () => {
+  assert.equal(validActivityPush(push({ status: { turnId: "turn-1", phase: "tool", startedAt: 1, phaseAt: 2, tool: { id: "toolu_1", name: "Read", input: { file_path: "/a" } }, caption: "Reading a" }, tools: [tool()] })), true);
+  assert.equal(validActivityPush(push({ status: null })), true);
+  assert.equal(validActivityPush({ ...push(), extra: 1 }), false);
+  assert.equal(validActivityPush(push({ v: 2 as never })), false);
+  assert.equal(validActivityPush(push({ producer: "bad producer" })), false);
+  assert.equal(validActivityPush(push({ tools: [tool({ state: "maybe" as never })] })), false);
+  assert.equal(validActivityPush(push({ tools: [tool({ input: { content: "x".repeat(401) } })] })), false);
+  assert.equal(validActivityPush(push({ tools: [tool({ input: { nested: { a: 1 } as never } })] })), false);
+  assert.equal(validActivityPush(push({ tools: Array.from({ length: ACTIVITY_TOOLS_MAX + 1 }, (_, i) => tool({ id: `t${i}` })) })), false);
+  assert.equal(validActivityPush(push({ status: { turnId: "t", phase: "sleeping" as never, startedAt: 1, phaseAt: 1 } })), false);
+});
+
+// ---- reducer ---------------------------------------------------------------------------------------------------------
+
+test("a call runs, ends with its measured duration, and a late `running` never reopens it", () => {
+  const { s, changes } = store();
+  s.push("cli-1", push({ seq: 1, tools: [tool()] }));
+  s.push("cli-1", push({ seq: 2, tools: [tool({ state: "done", endedAt: 1_750, input: undefined })] }));
+  s.push("cli-1", push({ seq: 3, tools: [tool({ state: "running" })] }));
+  const rows = s.snapshot("cli-1").tools;
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], { id: "toolu_1", name: "Read", scope: "main", turnId: "turn-1", state: "done", summary: "notes.md", meta: "notes.md", startedAt: 1_000, endedAt: 1_750, durationMs: 750 });
+  // The third push changed nothing: no change is announced for it.
+  assert.equal(changes.length, 2);
+});
+
+test("an error is refined into an interruption, never the other way round; a refusal keeps its reason", () => {
+  const { s } = store();
+  s.push("cli-1", push({ seq: 1, tools: [tool({ state: "error", endedAt: 1_200 })] }));
+  s.push("cli-1", push({ seq: 2, tools: [tool({ state: "interrupted", endedAt: 1_300 })] }));
+  s.push("cli-1", push({ seq: 3, tools: [tool({ state: "error" })] }));
+  assert.equal(s.snapshot("cli-1").tools[0]!.state, "interrupted");
+  s.push("cli-1", push({ seq: 4, tools: [tool({ id: "toolu_2", name: "Write", state: "error", reason: "denied", startedAt: undefined, endedAt: 1_400, input: { file_path: "/work/b.ts" } })] }));
+  assert.deepEqual(s.snapshot("cli-1").tools[1], { id: "toolu_2", name: "Write", scope: "main", turnId: "turn-1", state: "error", reason: "denied", summary: "b.ts", meta: "b.ts", endedAt: 1_400 });
+});
+
+test("parallel calls and the same id in another scope keep rows of their own", () => {
+  const { s } = store();
+  s.push("cli-1", push({ tools: [tool(), tool({ id: "toolu_2", name: "Bash", input: { command: "npm test", description: "Run the tests" } }), tool({ scope: "agent-7", turnId: undefined })] }));
+  s.push("cli-1", push({ seq: 2, tools: [tool({ id: "toolu_2", name: "Bash", state: "done", endedAt: 4_000, input: undefined })] }));
+  const rows = s.snapshot("cli-1").tools;
+  assert.deepEqual(rows.map(row => [row.scope, row.id, row.state]), [["main", "toolu_1", "running"], ["main", "toolu_2", "done"], ["agent-7", "toolu_1", "running"]]);
+  assert.equal(rows[1]!.meta, "Run the tests");
+  assert.equal(rows[1]!.durationMs, 3_000);
+});
+
+test("an older producer's or an earlier push is refused; a new generation starts with no status", () => {
+  const { s } = store();
+  const status = { turnId: "turn-1", phase: "thinking" as const, startedAt: 1_000, phaseAt: 1_100 };
+  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000, status })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ seq: 5, sentAt: 2_000 })), { ok: false, reason: "stale" });
+  assert.deepEqual(s.push("cli-1", push({ seq: 4, sentAt: 2_100 })), { ok: false, reason: "stale" });
+  // Another process (a restarted CLI) takes over only with a newer clock; the old one is then refused.
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 1_900 })), { ok: false, reason: "stale" });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 1, sentAt: 2_500, status: { ...status, turnId: "turn-9" } })), { ok: true });
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-one", seq: 6, sentAt: 2_400, status })), { ok: false, reason: "stale" });
+  assert.equal(s.activity("cli-1")!.turnId, "turn-9");
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 2, generation: 1, sentAt: 2_600 })), { ok: true });
+  assert.equal(s.activity("cli-1"), undefined);
+  assert.deepEqual(s.push("cli-1", push({ producer: "p-two", seq: 3, generation: 0, sentAt: 2_700 })), { ok: false, reason: "stale" });
+});
+
+test("a turn that ended is not revived by a status that arrives after its end", () => {
+  const { s } = store();
+  s.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 1_200, tool: { id: "toolu_1", name: "Read", input: { file_path: "/work/notes.md" } } } }));
+  assert.equal(s.activity("cli-1")!.phase, "tool");
+  s.push("cli-1", push({ seq: 2, status: { turnId: "turn-1", phase: "idle", startedAt: 3_000, phaseAt: 3_000 } }));
+  assert.equal(s.activity("cli-1"), undefined);
+  s.push("cli-1", push({ seq: 3, status: { turnId: "turn-1", phase: "responding", startedAt: 1_000, phaseAt: 2_000 } }));
+  assert.equal(s.activity("cli-1"), undefined);
+  s.push("cli-1", push({ seq: 4, status: { turnId: "turn-2", phase: "requesting", startedAt: 4_000, phaseAt: 4_000 } }));
+  assert.equal(s.activity("cli-1")!.turnId, "turn-2");
+});
+
+test("the status line names its call with the call's own start, a redacted summary, and the desktop's words only as given", () => {
+  const { s } = store();
+  s.push("cli-1", push({ seq: 1, tools: [tool({ id: "toolu_b", name: "Bash", startedAt: 1_500, input: { command: "curl -H 'Authorization: Bearer sk-live-abcdef0123456789abcdef' https://api.example.com" } })], status: { turnId: "turn-1", phase: "tool", startedAt: 1_000, phaseAt: 1_500, tool: { id: "toolu_b", name: "Bash", input: { command: "curl -H 'Authorization: Bearer sk-live-abcdef0123456789abcdef' https://api.example.com" } }, caption: "Running curl" } }));
+  const activity = s.activity("cli-1")!;
+  assert.equal(activity.tool!.startedAt, 1_500);
+  assert.doesNotMatch(activity.tool!.summary, /sk-live-abcdef/);
+  assert.doesNotMatch(JSON.stringify(s.snapshot("cli-1")), /sk-live-abcdef/);
+  assert.deepEqual(activity.caption, { text: "Running curl", source: "desktopRender" });
+});
+
+test("a status the mod stops renewing turns stale, then goes; a push brings it back fresh", () => {
+  const { s, changes, now } = store();
+  s.push("cli-1", push({ seq: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1_000, phaseAt: 1_000 } }));
+  now.t += 14_000; s.sweep();
+  assert.equal(s.activity("cli-1")!.stale, undefined);
+  now.t += 2_000; s.sweep();
+  assert.equal(s.activity("cli-1")!.stale, true);
+  s.push("cli-1", push({ seq: 2, status: { turnId: "turn-1", phase: "thinking", startedAt: 1_000, phaseAt: 1_000 } }));
+  assert.equal(s.activity("cli-1")!.stale, undefined);
+  now.t += 121_000; s.sweep();
+  assert.equal(s.activity("cli-1"), undefined);
+  assert.ok(changes.filter(c => c.change.summary).length >= 4);
+});
+
+// ---- presentation ----------------------------------------------------------------------------------------------------
+
+test("the live line is the desktop's own words when given, else the Claude app's tool verbs, else thinking / working", () => {
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "Read", meta: "notes.md" }, caption: { text: "Reading notes.md" } }, "en"), { text: "Reading notes.md", exact: true });
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "Read", meta: "notes.md" } }, "en"), { text: "Reading notes.md", exact: false });
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "Read", meta: "notes.md" } }, "ko"), { text: "읽는 중 notes.md", exact: false });
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "Bash", meta: "Run the tests" } }, "en"), { text: "Running Run the tests", exact: false });
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "mcp__plugin_easel_easel__draw_shapes", meta: "" } }, "en"), { text: "Using easel: draw shapes", exact: false });
+  assert.deepEqual(activityLine({ phase: "tool", tool: { name: "SendMessage", meta: "" } }, "en"), { text: "Using send message", exact: false });
+  assert.deepEqual(activityLine({ phase: "thinking" }, "ko"), { text: "생각 중", exact: false });
+  assert.deepEqual(activityLine({ phase: "responding" }, "en"), { text: "Working", exact: false });
+  assert.equal(liveToolMeta("Grep", { pattern: "needle" }, "needle"), "needle");
+  assert.equal(liveToolMeta("WebFetch", { url: "https://example.com/a/b" }, ""), "example.com");
+});
+
+const ev = (seq: number, body: Record<string, unknown>): SessionEvent => ({ seq, at: seq * 100, ...body }) as SessionEvent;
+const frame = (over: Partial<ActivityFrame>): ActivityFrame => ({ t: "activity", session: "s", activity: null, tools: [], at: 5_000, ...over });
+const activity = (turnId = "turn-1") => ({ turnId, phase: "tool" as const, startedAt: 1_000, phaseAt: 1_000, revision: 1, at: 5_000 });
+const row = (over: Partial<import("../src/protocol.ts").ToolActivity> = {}) => ({ id: "toolu_1", name: "Read", scope: "main", turnId: "turn-1", state: "running" as const, summary: "notes.md", meta: "notes.md", startedAt: 1_000, ...over });
+
+test("a live call is drawn before the transcript has it, keeps its row key when it does, and shows how it ended before its result", () => {
+  let live: LiveActivity | undefined = applyActivityFrame(undefined, frame({ activity: activity(), tools: [row()], reset: true }), 10_000);
+  const events = [ev(1, { kind: "user", text: "Read notes.md", clientMsgId: "m1" }), ev(2, { kind: "state", state: "running" })];
+  const early = timelineItems(withToolActivity(reduce(events), live));
+  const group = early.at(-1)!;
+  assert.equal(group.type, "toolGroup");
+  assert.equal(group.key, "gtoolu_1");
+  assert.equal(group.type === "toolGroup" && group.rows[0]!.type === "tool" ? group.rows[0]!.tool.live?.state : null, "running");
+  // The transcript catches up: same key, now the transcript's row with the live state merged in.
+  const withCall = [...events, ev(3, { kind: "assistant", msg: "msg_1", model: "m", text: "", tools: [{ id: "toolu_1", name: "Read", summary: "notes.md", input: "{\"file_path\":\"/work/notes.md\"}" }] })];
+  live = applyActivityFrame(live, frame({ activity: activity(), tools: [row({ state: "done", endedAt: 1_400, durationMs: 400 })] }), 10_100);
+  const later = timelineItems(withToolActivity(reduce(withCall), live));
+  const same = later.at(-1)!;
+  assert.equal(same.key, "gtoolu_1");
+  const call = same.type === "toolGroup" && same.rows[0]!.type === "tool" ? same.rows[0]!.tool : null;
+  assert.deepEqual(call?.live, { state: "done", startedAt: 1_000, endedAt: 1_400, durationMs: 400 });
+  assert.equal(call?.result, undefined);
+  assert.equal(call?.input, "{\"file_path\":\"/work/notes.md\"}");
+  // The result row then arrives as before: the transcript's text, the live duration beside it.
+  const done = timelineItems(withToolActivity(reduce([...withCall, ev(4, { kind: "tool_result", toolUseId: "toolu_1", ok: true, text: "contents" })]), live)).at(-1)!;
+  const settled = done.type === "toolGroup" && done.rows[0]!.type === "tool" ? done.rows[0]!.tool : null;
+  assert.equal(settled?.result?.text, "contents");
+  assert.equal(settled?.live?.durationMs, 400);
+});
+
+test("no clock runs on a call whose turn is over, and a late `running` frame does not reopen an ended call", () => {
+  let live = applyActivityFrame(undefined, frame({ activity: activity(), tools: [row({ state: "done", endedAt: 1_500, durationMs: 500 })], reset: true }), 1);
+  live = applyActivityFrame(live, frame({ activity: activity(), tools: [row()] }), 2);
+  assert.equal([...live.tools.values()][0]!.state, "done");
+  live = applyActivityFrame(live, frame({ activity: activity(), tools: [row({ id: "toolu_2" })] }), 3);
+  const events = [ev(1, { kind: "assistant", msg: "a", model: "m", text: "", tools: [{ id: "toolu_2", name: "Read", summary: "x" }] })];
+  assert.equal(withToolActivity(reduce(events), live).items.flatMap(i => i.type === "assistant" ? i.tools : [])[0]!.live?.state, "running");
+  // The turn is over (the list says no turn runs): the open call shows no live state, and no row is invented.
+  live = applyActivityFrame(live, frame({ activity: null }), 4);
+  const view = withToolActivity(reduce(events), live);
+  assert.equal(view.items.flatMap(i => i.type === "assistant" ? i.tools : [])[0]!.live, undefined);
+  assert.equal(view.items.filter(i => i.key.startsWith("L")).length, 0);
+  // An attach replaces everything held.
+  live = applyActivityFrame(live, frame({ activity: null, tools: [], reset: true }), 5);
+  assert.equal(live.tools.size, 0);
+});
+
+test("elapsed time is the host's own measure plus the time since the frame arrived, whatever the phone's clock says", () => {
+  // Host: started at 1 000, frame built at 5 000 → 4 s; the phone received it at its own 900 000 and it is now 902 500.
+  assert.equal(liveElapsedMs(1_000, { at: 5_000, receivedAt: 900_000 }, 902_500), 6_500);
+  assert.equal(liveElapsedMs(1_000, { at: 5_000, receivedAt: 900_000 }, 899_000), 4_000);
+});
+
+test("a client that did not announce activityV1 gets the summary it always had", () => {
+  const summary = { id: "s", activity: { ...activity(), revision: 1 } } as unknown as SessionSummary;
+  assert.equal(clientSessions([summary], new Set()).at(0)!.activity, undefined);
+  assert.equal(clientSessions([summary], new Set(["activityV1", "queueSending"])).at(0)!.activity?.turnId, "turn-1");
+});
+
+// ---- host: routes, frames, compatibility, latency --------------------------------------------------------------------
+
+interface Fixture { base: string; port: number; token: string; secret: string; dir: string; store: ActivityStore; host: HostServer }
+async function fixture(t: import("node:test").TestContext): Promise<Fixture> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-activity-"));
+  const cfg = loadConfig(dir);
+  saveConfig(cfg, dir);
+  let host: HostServer | null = null;
+  const activityStore = new ActivityStore({ summarize, onChange: (session, change) => host?.onActivity(session, change) });
+  const summary = (id: string): SessionSummary => ({ id, title: id, cwd: "/work", model: "m", effort: null, state: "running", pending: 0, createdAt: 1, updatedAt: 1, lastSeq: 0, epoch: "e1" });
+  const log = { epoch: "e1", lastSeq: 0, tail: () => ({ events: [], hasOlder: false }), readAfter: () => ({ events: [], more: false }) };
+  const sessions = {
+    list: () => [summary("cli-1"), summary("cli-2")], groups: () => undefined, has: (id: string) => id === "cli-1" || id === "cli-2", log: () => log,
+    syncBridge: async () => {}, repairFiles: () => {}, summaryOf: (id: string) => summary(id),
+    pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, watchAttached: () => {},
+  };
+  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "k", phones: () => [], rotate: () => {}, activity: body => activityStore.push(body.session, body).ok });
+  host = new HostServer({
+    listen: "127.0.0.1", port: 0, token: cfg.token, webDir: fileURLToPath(new URL("../web", import.meta.url)),
+    sessions: sessions as never, router: { status: async () => ({ ok: true, proxyEnv: {} }), models: async () => [] },
+    hostName: "test", version: "test", recentCli: async () => [], local, activity: activityStore,
+  });
+  await host.listen();
+  t.after(async () => { await host!.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const port = host.address().port;
+  return { base: `http://127.0.0.1:${port}`, port, token: cfg.token, secret: localSecret(dir), dir, store: activityStore, host };
+}
+
+/** A phone socket: every frame it receives, with the time it arrived. */
+async function phone(t: import("node:test").TestContext, f: Fixture, features: string[], id: string) {
+  const ws = new WebSocket(`ws://127.0.0.1:${f.port}/ws`);
+  ws.on("error", () => {});
+  t.after(() => ws.terminate());
+  const frames: { at: number; msg: Record<string, unknown> }[] = [];
+  const waiters: (() => void)[] = [];
+  ws.on("message", data => { frames.push({ at: performance.now(), msg: JSON.parse(String(data)) }); for (const w of waiters.splice(0)) w(); });
+  await once(ws, "open");
+  ws.send(JSON.stringify({ t: "hello", token: f.token, clientId: id, features }));
+  const next = async (match: (m: Record<string, unknown>) => boolean, from = 0, ms = 2_000): Promise<{ at: number; msg: Record<string, unknown> }> => {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const found = frames.slice(from).find(fr => match(fr.msg));
+      if (found) return found;
+      if (Date.now() > deadline) throw new Error("no matching frame");
+      await new Promise<void>(resolve => { waiters.push(resolve); setTimeout(resolve, 50); });
+    }
+  };
+  await next(m => m.t === "ready");
+  return { ws, frames, next, send: (m: unknown) => ws.send(JSON.stringify(m)) };
+}
+
+const post = (f: Fixture, body: unknown) => fetch(`${f.base}/local/activity`, { method: "POST", headers: { "x-ripple-local": f.secret }, body: JSON.stringify(body) });
+
+test("the host takes a valid push (and refuses a stale or malformed one); new clients get the line, old ones nothing new", async t => {
+  const f = await fixture(t);
+  const fresh = await phone(t, f, ["activityV1"], "new-phone");
+  const old = await phone(t, f, [], "old-phone");
+  assert.equal((await post(f, { ...push(), extra: true })).status, 400);
+  assert.equal((await post(f, push({ seq: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 2 } }))).status, 200);
+  assert.equal((await post(f, push({ seq: 1 }))).status, 409);
+  // The new phone hears the line with nobody attached; the old phone hears nothing of it.
+  const line = await fresh.next(m => m.t === "activity");
+  assert.deepEqual((line.msg.activity as { phase: string }).phase, "thinking");
+  assert.deepEqual(line.msg.tools, []);
+  // Tool rows go only to a phone attached to the session.
+  const before = fresh.frames.length;
+  assert.equal((await post(f, push({ seq: 2, tools: [tool()] }))).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fresh.frames.slice(before).some(fr => fr.msg.t === "activity" && (fr.msg.tools as unknown[]).length > 0), false);
+  // Attaching sends the whole set (reset), then each change.
+  fresh.send({ t: "attach", session: "cli-1" });
+  const snapshot = await fresh.next(m => m.t === "activity" && m.reset === true);
+  assert.deepEqual((snapshot.msg.tools as { id: string; state: string }[]).map(r => [r.id, r.state]), [["toolu_1", "running"]]);
+  const mark = fresh.frames.length;
+  assert.equal((await post(f, push({ seq: 3, tools: [tool({ state: "done", endedAt: 1_300 })] }))).status, 200);
+  const done = await fresh.next(m => m.t === "activity" && (m.tools as unknown[]).length > 0, mark);
+  assert.equal((done.msg.tools as { durationMs: number }[])[0]!.durationMs, 300);
+  // The list the new phone reads carries the line; the old phone's does not, and it never got an activity frame.
+  fresh.send({ t: "ping", n: 1 });
+  old.send({ t: "attach", session: "cli-1" });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(old.frames.some(fr => fr.msg.t === "activity"), false);
+  const oldReady = old.frames.find(fr => fr.msg.t === "ready")!.msg as { sessions: SessionSummary[] };
+  assert.equal(oldReady.sessions.some(s => "activity" in s), false);
+  f.host.onSessions();
+  const list = await fresh.next(m => m.t === "sessions");
+  assert.equal((list.msg.sessions as SessionSummary[]).find(s => s.id === "cli-1")!.activity?.phase, "thinking");
+});
+
+test("a reconnecting phone gets the current snapshot: the host's newest state, not a replay of every transition", async t => {
+  const f = await fixture(t);
+  for (let seq = 1; seq <= 5; seq++) assert.equal((await post(f, push({ seq, tools: [tool({ id: `toolu_${seq}` }), ...(seq > 1 ? [tool({ id: `toolu_${seq - 1}`, state: "done", endedAt: 1_000 + seq * 100 })] : [])] }))).status, 200);
+  const again = await phone(t, f, ["activityV1"], "phone");
+  again.send({ t: "attach", session: "cli-1" });
+  const snapshot = await again.next(m => m.t === "activity" && m.reset === true);
+  assert.deepEqual((snapshot.msg.tools as { id: string; state: string }[]).map(r => `${r.id}:${r.state}`), ["toolu_1:done", "toolu_2:done", "toolu_3:done", "toolu_4:done", "toolu_5:running"]);
+});
+
+function percentile(sorted: number[], p: number): number { return sorted[Math.min(sorted.length - 1, Math.ceil(p / 100 * sorted.length) - 1)]!; }
+
+test("latency harness: mod push → router hop → host → phone frame (+ timeline fold), p95 under 1 s on the direct socket", async t => {
+  const f = await fixture(t);
+  // The router's own forwarding (phone.ts): it reads the host's port and secret from the host's folder.
+  fs.writeFileSync(path.join(f.dir, "host.json"), JSON.stringify({ port: f.port }));
+  const viewer = await phone(t, f, ["activityV1"], "watcher");
+  const lister = await phone(t, f, ["activityV1"], "lister");
+  viewer.send({ t: "attach", session: "cli-1" });
+  await viewer.next(m => m.t === "activity" && m.reset === true);
+  const hop: number[] = [], toRows: number[] = [], toList: number[] = [], fold: number[] = [];
+  const events = Array.from({ length: 400 }, (_, i) => ev(i + 1, i % 2 ? { kind: "assistant", msg: `m${i}`, model: "x", text: "", tools: [{ id: `old${i}`, name: "Read", summary: "a" }] } : { kind: "user", text: "go", clientMsgId: `c${i}` }));
+  let live: LiveActivity | undefined;
+  const N = 120;
+  for (let i = 1; i <= N; i++) {
+    const rowsFrom = viewer.frames.length, listFrom = lister.frames.length;
+    const id = `toolu_lat${i}`;
+    const body = JSON.stringify(push({ seq: i, sentAt: Date.now(), status: { turnId: "turn-1", phase: i % 2 ? "tool" : "requesting", startedAt: 1_000, phaseAt: i, ...(i % 2 ? { tool: { id, name: "Read", input: { file_path: "/work/notes.md" } } } : {}) }, tools: [tool({ id, state: i % 3 ? "running" : "done", endedAt: i % 3 ? undefined : 2_000 })] }));
+    const sent = performance.now();
+    const answer = await phoneRequest("activity", "POST", body, { home: f.dir });
+    hop.push(performance.now() - sent);
+    assert.equal(answer.status, 200);
+    const rows = await viewer.next(m => m.t === "activity" && (m.tools as { id: string }[]).some(r => r.id === id), rowsFrom);
+    toRows.push(rows.at - sent);
+    const listed = await lister.next(m => m.t === "activity", listFrom);
+    toList.push(listed.at - sent);
+    const start = performance.now();
+    live = applyActivityFrame(live, rows.msg as unknown as ActivityFrame, Date.now());
+    timelineItems(withToolActivity(reduce(events), live));
+    fold.push(performance.now() - start);
+    // The list line is capped at one per 100 ms per session: space the transitions as a working turn does.
+    await new Promise(resolve => setTimeout(resolve, 105));
+  }
+  const report = (name: string, samples: number[]) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    const over = samples.filter(ms => ms > 1_000);
+    t.diagnostic(`${name}: n=${samples.length} p50=${percentile(sorted, 50).toFixed(1)}ms p95=${percentile(sorted, 95).toFixed(1)}ms max=${sorted.at(-1)!.toFixed(1)}ms over1s=${over.length}`);
+    return { p95: percentile(sorted, 95), over };
+  };
+  report("router→host hop (POST answered)", hop);
+  const rows = report("push → attached phone tool-row frame", toRows);
+  const listed = report("push → list watcher status frame", toList);
+  report("phone timeline fold (applyActivityFrame + withToolActivity + timelineItems, 400 events)", fold);
+  assert.ok(rows.p95 < 1_000, `tool rows p95 ${rows.p95}`);
+  assert.ok(listed.p95 < 1_000, `status line p95 ${listed.p95}`);
+  assert.deepEqual(rows.over, []);
+});

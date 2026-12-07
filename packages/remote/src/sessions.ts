@@ -1782,6 +1782,15 @@ export class Sessions {
     return true;
   }
 
+  /**
+   * The listed id a Claude app session's mod means by its CLI session id (`$.session.id()`): the record that holds
+   * that CLI (a phone-created session handed to the app), else the id a /clear in place moved it to, else itself.
+   */
+  activityTarget(cliId: string): string {
+    for (const r of this.records.values()) if (r.sdkSessionId === cliId) return r.id;
+    return this.followed(cliId);
+  }
+
   summaryOf(id: string): SessionSummary | undefined {
     const r = this.records.get(id);
     if (r) return this.summary(r);

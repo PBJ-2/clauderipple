@@ -60,14 +60,14 @@ export async function phoneRequest(route: string, method: string, body: string |
   const inbox = route === "inbox" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs" || route === "settings-jobs/claim" || route === "settings-jobs/result";
   // The mod's approval and move routes read the host's own status: 409 from a move probe means the route
   // is ready, and any other non-200 sends the approval back to the Mac's dialog. So they relay the status.
-  const mod = route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result";
+  const mod = route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result" || route === "activity";
   const queryKey = method === "GET" ? (route === "inbox" ? "session" : route === "settings-jobs" ? "exclude" : route === "mod/approval" ? "askId" : undefined) : undefined;
   const approvalPoll = route === "mod/approval" && method === "GET";
   const sentOk = sentAt === undefined || approvalPoll && /^\d{1,15}$/.test(sentAt);
   const capsOk = caps === undefined || route === "inbox" && method === "GET" && /^[a-z]{1,20}(,[a-z]{1,20}){0,7}$/.test(caps);
   const modeOk = mode === undefined || route === "inbox" && method === "GET" && MOD_MODE.test(mode);
   const holdingOk = holding === undefined || route === "inbox" && method === "GET" && MOD_HOLDING.test(holding);
-  if (!sentOk || !capsOk || !modeOk || !holdingOk ||!((method === "GET" && (route === "status" || route === "pairing" || (queryKey !== undefined && typeof query === "string" && query.length > 0 && query.length <= 200))) || (method === "POST" && (route === "settings" || route === "rotate" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs/claim" || route === "settings-jobs/result" || route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result")))) {
+  if (!sentOk || !capsOk || !modeOk || !holdingOk ||!((method === "GET" && (route === "status" || route === "pairing" || (queryKey !== undefined && typeof query === "string" && query.length > 0 && query.length <= 200))) || (method === "POST" && (route === "settings" || route === "rotate" || route === "inbox/claim" || route === "inbox/result" || route === "settings-jobs/claim" || route === "settings-jobs/result" || route === "mod/approval" || route === "mod/approval/done" || route === "mod/moved" || route === "launch/claim" || route === "launch/result" || route === "activity")))) {
     return { status: 404, body: { error: "unknown phone endpoint or method" } };
   }
   let response: Response;
@@ -75,9 +75,10 @@ export async function phoneRequest(route: string, method: string, body: string |
     const { port, secret } = target(deps.home ?? remoteHome());
     const search = (queryKey !== undefined ? `?${queryKey}=${encodeURIComponent(query!)}` : "") + (approvalPoll && sentAt !== undefined ? `&sentAt=${sentAt}` : "") + (caps !== undefined ? `&caps=${caps}` : "") + (mode !== undefined ? `&mode=${mode}` : "") + (holding !== undefined ? `&holding=${holding}` : "");
     // 5 s is above the host's 3 s approval long-poll (APPROVAL_WAIT_MS), so a poll that answers in time is not cut.
+    // A live-activity push is never waited on that long: the mod sends the next state instead.
     response = await (deps.fetch ?? fetch)(`http://127.0.0.1:${port}/local/${route}${search}`, {
       method, headers: { "x-ripple-local": secret, "content-type": "application/json" },
-      ...(body !== undefined ? { body } : {}), redirect: "error", signal: AbortSignal.timeout(5000),
+      ...(body !== undefined ? { body } : {}), redirect: "error", signal: AbortSignal.timeout(route === "activity" ? 2000 : 5000),
     });
   } catch {
     return route === "status"

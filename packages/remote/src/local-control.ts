@@ -9,6 +9,7 @@ import { MOD_HOLDING, MOD_MODE, STOPS_ONLY, validInboxAction, type ModInbox } fr
 import { LAUNCH_CAP, validLaunchClaim, validLaunchResult, type LaunchDecline, type LaunchOffer, type LaunchResultBody } from "./desktop-create.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
+import { ACTIVITY_BODY_CAP, validActivityPush, type ActivityPush } from "./desktop-observation.ts";
 
 export interface Phone { clientId: string; connected: boolean; lastSeen: number | null; push: boolean }
 export interface LocalControlOptions {
@@ -29,6 +30,8 @@ export interface LocalControlOptions {
   mod?: ModHost;
   /** Desktop-first create: the launch offers a parent's mod reads with its inbox, its claims and its results. */
   launches?: LaunchHost;
+  /** Live activity (activityV1): a Claude app session's mod reports what its engine does. False: an older producer's late push. */
+  activity?(body: ActivityPush): boolean;
   /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
    * True once the `unwatch` has left this process, not when it was only queued. */
   sleeping?(): boolean | Promise<boolean>;
@@ -212,6 +215,15 @@ export class LocalControl {
         if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { json(res, 400, { error: "invalid launch request" }); return; }
         const ok = result ? this.opts.launches.launchResult(raw as LaunchResultBody) : this.opts.launches.launchClaim((raw as { launchId: string }).launchId, (raw as { rev?: number }).rev, (raw as { decline?: LaunchDecline }).decline);
         json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "launch unavailable" });
+        return;
+      }
+      if (route === "/local/activity" && req.method === "POST" && this.opts.activity) {
+        let raw: unknown;
+        try { raw = await settingsBody(req, ACTIVITY_BODY_CAP); } catch { json(res, 400, { error: "invalid activity" }); return; }
+        if (!validActivityPush(raw)) { json(res, 400, { error: "invalid activity" }); return; }
+        // 409 tells the mod that a newer producer (or a later push of its own) is in force: it drops this one.
+        const ok = this.opts.activity(raw);
+        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "stale activity" });
         return;
       }
       if (route === "/local/status" && req.method === "GET") {

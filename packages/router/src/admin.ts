@@ -24,6 +24,7 @@ import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
 import { MOD_HOLDING, MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
 import { validLaunchClaim, validLaunchResult } from "../../remote/src/desktop-create.ts";
+import { ACTIVITY_BODY_CAP, validActivityPush } from "../../remote/src/desktop-observation.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2505,6 +2506,22 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const result = pathname.endsWith("/result");
         if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { sendJson(res, 400, { error: "invalid launch request" }); return; }
         const answer = await phoneRequest(result ? "launch/result" : "launch/claim", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
+        return;
+      }
+      if (pathname === "/api/phone-activity") {
+        // Live activity (activityV1): a Claude app session's mod reports what its engine does, for the phone's status
+        // line and tool rows. Validated here as on the host; the host's status (409: a newer producer is in force) is relayed.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        try { body = (await readBody(req, ACTIVITY_BODY_CAP, new Error("activity body too large"))).toString("utf8"); }
+        catch { sendJson(res, 400, { error: "invalid activity" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid activity" }); return; }
+        if (!validActivityPush(raw)) { sendJson(res, 400, { error: "invalid activity" }); return; }
+        const answer = await phoneRequest("activity", method, body, deps.phone);
         sendJson(res, answer.status, answer.body);
         return;
       }

@@ -3870,3 +3870,45 @@ keeps the real code. The web client's words live in `web/i18n.ts` under
 
 **Not done.** A helper on the machine that runs Desktop to pick the session up (the issue's other
 suggestion) needs a second process and a way to reach the SSH-remote host; it is not built.
+
+## 11. Ripple Remote live activity: the desktop's status line and tool rows on the phone (activityV1, 2026-12-08)
+
+**What.** While Claude works in a Claude app session, the phone shows the same one-line status (thinking, a tool
+with its target and elapsed seconds) and the same tool rows (running / done / error / interrupted, with the measured
+duration), also for sessions nobody has open on the phone. Design: QA-data `paseo-parity-2026-12-08/phase-2-design.md` §B.
+
+**Path.** The session's own mod observes its engine (`packages/mod/hooks/desktop-activity.ts`, wired in
+`register.tsx`) and POSTs `<router admin>/api/phone-activity` (validated by `remote/src/desktop-observation.ts`, body
+≤ 64 KiB) → router `phoneRequest("activity")` (2 s timeout, host status relayed) → host `/local/activity` (local secret,
+loopback) → `ActivityStore` (`remote/src/activity-projection.ts`, memory only) → `HostServer.onActivity`: the status
+line as an `activity` frame to every `activityV1` client (at most one per 100 ms per session, newest last), changed tool
+rows only to clients attached to that session, and the whole set (`reset`) on attach. `SessionSummary.activity` carries
+the line in `ready`/`sessions` lists. A client without `activityV1` never gets the field or the frame
+(`client-compat.ts clientSessions`, `server.ts`): old apps behave exactly as before. Nothing is written to a session's
+event log: the transcript stays the durable history, and a call's result is still its `tool_result` event.
+
+**Sources and precedence.** Engine events establish truth: `turn.start/complete`, each `turn.step` (its one
+`next(request)` stream is observed as it passes by `observed()`, which forwards `next/throw/return` unchanged, so
+routing and usage accounting are untouched), `tool.call` (start, end: `deny` → error+`denied`, `isError` → error, thrown
+abort → interrupted), `session.append` `tool-result` rows (the only sign of a call refused before it ran) and the turn's
+abort (open calls → interrupted). The desktop `Spinner` render's `message ?? word` (ellipsis removed) is sent as
+`caption` only for the phase it was drawn in; any later transition drops it until a new drawing. `ToolUse` render flags
+only refine an end (error → interrupted). Only `CLAUDE_CODE_ENTRYPOINT=claude-desktop` processes push.
+
+**Exact vs derived.** `caption.source: "desktopRender"` is the desktop's own words, available only while its spinner is
+drawn (no contract guarantees a render for an unselected or minimised conversation). Otherwise the line is derived with
+the Claude app's tool verbs already in `tool-details.ts` (`activityLine`: "읽는 중 notes.md"; thinking "생각 중";
+everything else "작업 중"), and a tool without its own wording reads `Using <humanised name>`. Owner decision 2026-12-08:
+semantic fallback accepted.
+
+**Rules.** Coalescing 60 ms at the mod, one push in flight, a status renewal every 5 s while a main turn runs; a failed
+push waits 5 s (404: 60 s). The host refuses (409) an older producer (`sentAt` older than the newest producer's), an
+older generation or a repeated sequence; a terminal tool state never goes back to `running`; a status for a turn that
+ended is ignored; a status silent for 15 s is `stale` (no clock may run on it) and is dropped after 120 s. Rows are bounded
+(mod 100, host 200 per session, 100 sessions). Inputs travel as top-level scalars only (≤ 16 keys, strings ≤ 400, no
+`content`/`old_string`/`new_string`/`edits`/…); the host keeps only a redacted summary (`redactSecrets`) and the line's
+meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: never against the phone's clock alone.
+
+**Measured (loopback, `test/activity.test.ts` harness, 120 transitions):** router→host hop p50 ~1–2 ms; push → attached
+phone tool-row frame p50 ~1–2 ms, p95 < 3 ms; push → list watcher p95 < 3 ms; no sample over 1 s. Relay, Wi-Fi and the
+phone's own paint are not in these numbers.
