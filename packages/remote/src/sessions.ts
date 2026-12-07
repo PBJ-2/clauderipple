@@ -4445,7 +4445,7 @@ export class Sessions {
       turn.check();
       // The bridge's answer is no proof: it answered for a change the app never made (experiment 1b, s5). A Claude app
       // session's mod reports the mode its engine holds with each inbox read, so the change counts once it reads back.
-      // Not in force by then: nothing is recorded, and the answer names the mode the session is in. No mod, or one
+      // Not in force by then: the change is not recorded, and the answer names the mode the session is in. No mod, or one
       // that predates the report: the bridge's answer stands, as before.
       if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId, this.now())) {
         // Never past the lane's own deadline: a bridge that answered late leaves less time to read back, and the lane
@@ -4457,7 +4457,10 @@ export class Sessions {
         turn.check();
         if (seen !== mode && (seen !== undefined || wait >= window)) {
           (this.opts.log ?? console.error)(`[settings] mode ${mode} not read back for ${desktopId.slice(0, 8)}: ${seen ?? "no report"}`);
-          return { status: "unknown", ...(seen && PERMISSION_MODES.includes(seen as PermissionMode) ? { permissionMode: seen as PermissionMode } : {}) };
+          const inForce = seen !== undefined && PERMISSION_MODES.includes(seen as PermissionMode) ? seen as PermissionMode : undefined;
+          // The mode the mod read is the session's: the list shows it, not the one confirmed before.
+          if (inForce && inForce !== r.confirmedSettings?.permissionMode) this.recordMode(r, inForce);
+          return { status: "unknown", ...(inForce ? { permissionMode: inForce } : {}) };
         }
       }
       this.recordMode(r, mode);

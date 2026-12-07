@@ -4909,7 +4909,6 @@ test("a steer the engine holds past the result window is waited for while its tu
   assert.deepEqual(f.posts, []);
 });
 
-
 test("a late result that says the held steer never entered queues it again to wait, with no failure", async t => {
   let now = 5_000_000;
   const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
@@ -4926,7 +4925,6 @@ test("a late result that says the held steer never entered queues it again to wa
   assert.equal(row?.wait, "stopped");
   assert.deepEqual(f.posts, []);
 });
-
 
 test("a claim made from the queue's own steer offer is refused once Send Now replaced it, so the mod takes the tap's offer", async t => {
   let now = 5_000_000;
@@ -4982,4 +4980,22 @@ test("a mode read-back never outlasts the lane: a bridge that answered late leav
   const started = performance.now();
   assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-late"), { status: "applied", permissionMode: "default" });
   assert.ok(performance.now() - started < 1_500, "answered before the lane's deadline");
+});
+
+test("a mode the mod reads back other than the one asked for is the one the session list shows", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
+  const controls: unknown[] = [];
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async (_bridge, _id, request) => { controls.push(request); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  const applied = f.sessions.setMode(APP_ID, "default", "mode-first");
+  await waitFor(() => controls.length === 1);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await applied, { status: "applied", permissionMode: "default" });
+  assert.equal(f.sessions.summaryOf(APP_ID)?.permissionMode, "default");
+  // The app was switched to plan meanwhile, and refuses the next change: the list follows what the mod reads.
+  const stale = f.sessions.setMode(APP_ID, "acceptEdits", "mode-other");
+  await waitFor(() => controls.length === 2);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "plan");
+  assert.deepEqual(await stale, { status: "unknown", permissionMode: "plan" });
+  assert.equal(f.sessions.summaryOf(APP_ID)?.permissionMode, "plan");
 });
