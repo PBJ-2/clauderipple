@@ -14,6 +14,7 @@ import { sessionGroup, sidebarState } from "../web/sidebar.ts";
 import { INLINE_CAP, WATCH_IDLE_MS } from "../src/protocol.ts";
 import type { Effort, SessionEvent } from "../src/protocol.ts";
 import { Sessions, modelArg, nextAttention, summarize, uuidFrom } from "../src/sessions.ts";
+import { ModInbox } from "../src/mod-inbox.ts";
 import { APPROVAL_FRESH_MS } from "../src/mod-approval.ts";
 import { shownPlan } from "../src/task-plan.ts";
 import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DesktopBlockedError } from "../src/bridge-client.ts";
@@ -4333,3 +4334,52 @@ test("Send Now of a message a standing Stop refuses says so, and the message sta
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "stopped");
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
 });
+
+test("a mod that fails three messages in a row is not trusted with the next: it waits as mod_unhealthy until a delivery", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "bad", "First");
+  await answerOffer(f, "bad", "failed", "threw");
+  for (const reason of ["late", "drop:other"] as const) {
+    const again = f.sessions.sendQueued(APP_ID, "bad").catch(() => {});
+    await answerOffer(f, "bad", "failed", reason);
+    await again;
+  }
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), true);
+  assert.equal(f.sessions.modInbox.connected(APP_ID, now), false, "a polling mod that fails every message is not a connection");
+  assert.equal(f.sessions.modInbox.listening(APP_ID, now), true);
+  f.sessions.removeQueued(APP_ID, "bad");
+  // The next message is held with a reason, not offered and failed in its turn.
+  await f.sessions.send(APP_ID, "held", "Second");
+  await f.sessions.send(APP_ID, "behind", "Third");
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "mod_unhealthy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The person's Send Now is a try: it delivers, the mod is healthy again, and the rest go on.
+  const sent = f.sessions.sendQueued(APP_ID, "held");
+  await answerOffer(f, "held", "submitted");
+  assert.equal(await sent, APP_ID);
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), false);
+  await answerOffer(f, "behind", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+});
+
+test("a Stop's refusal does not count against the mod, and a mod back after a gap starts clean", () => {
+  const inbox = new ModInbox(() => true, () => {}, 1000, () => {}, 1000, () => {});
+  t_fail(inbox, "s1", 0, "threw"); t_fail(inbox, "s1", 1, "threw");
+  for (let i = 0; i < 5; i++) t_fail(inbox, "s1", 10 + i, "drop:stopped");
+  assert.equal(inbox.unhealthy("s1"), false);
+  t_fail(inbox, "s1", 20, "drop:other");
+  assert.equal(inbox.unhealthy("s1"), true);
+  inbox.listen("s1", 1_000);
+  inbox.listen("s1", 1_000 + 7_000);
+  assert.equal(inbox.unhealthy("s1"), false, "a poll after a gap longer than MOD_CONNECTED_MS is a mod that came back");
+  inbox.close();
+});
+function t_fail(inbox: ModInbox, session: string, n: number, reason: "threw" | "drop:stopped" | "drop:other"): void {
+  void inbox.offer({ sessionId: session, itemId: `i${n}`, text: "", offeredAt: 0 }, 1000);
+  inbox.claim(`i${n}`);
+  inbox.result(`i${n}`, "failed", reason);
+}

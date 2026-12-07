@@ -2266,7 +2266,7 @@ export class Sessions {
     if (!app && !this.rcAppSession(id, desktopId)) return null;
     if (kind === "command") return this.modInbox.supports(desktopId, "command", this.now()) ? kind : null;
     if (kind === "prompt" && !attachments.length && app) return kind;
-    return this.modConnected(desktopId) ? kind : null;
+    return this.modInbox.listening(desktopId, this.now()) ? kind : null;
   }
 
   /** Whether this queued item reaches the Claude app session through its mod: any item of a session
@@ -2399,6 +2399,12 @@ export class Sessions {
     }
     if (this.modBound(id, desktopId, head) && this.stopHolds(desktopId)) {
       if (this.sendQueue.wait(id, head.id, "stopped")) this.opts.onSessions();
+      return;
+    }
+    // A mod that failed several messages in a row gets no more on its own: the queue waits and says why, and
+    // goes on once the mod delivers one (the person's Send Now) or comes back after a gap (ModInbox.listen).
+    if (this.modBound(id, desktopId, head) && this.modInbox.unhealthy(desktopId)) {
+      if (this.sendQueue.wait(id, head.id, "mod_unhealthy")) this.opts.onSessions();
       return;
     }
     // Registry idle can precede the accepted bridge turn actually starting.
@@ -2576,7 +2582,11 @@ export class Sessions {
     }
   }
 
-  /** Whether the mod answers for this Claude app session now (it read its inbox a moment ago). */
+  /**
+   * Whether the mod answers for this Claude app session now (it read its inbox a moment ago) and is not
+   * failing every message (ModInbox.unhealthy). Where a message goes is decided by `listening` alone
+   * (modKind): an unhealthy mod's messages queue and wait for it (`mod_unhealthy`) instead of failing one by one.
+   */
   private modConnected(desktopId: string): boolean {
     return this.modInbox.connected(desktopId, this.now());
   }
@@ -4056,7 +4066,7 @@ export class Sessions {
     // never ran after one (experiment 1, 2026-12-07). The bridge stays only for a session with no mod. A mod
     // that does not take the stop or fails it is never followed by the bridge's: no second stop on another
     // path (the 30 s hand-off was removed on 2026-11-28 for attaching twice to one conversation).
-    if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modConnected(desktopId)) {
+    if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modInbox.listening(desktopId, this.now())) {
       const stopped = await this.modAbort(desktopId);
       if (stopped === "failed") throw new Error(APP_STOP);
       // No turn was running: nothing stopped, so no notice says so.

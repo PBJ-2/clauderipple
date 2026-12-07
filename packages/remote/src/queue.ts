@@ -28,10 +28,11 @@ export interface QueueAttachment { name: string; mediaType: string; file: string
 /**
  * Why a message waits before it can go, as a machine code (the phone words it). Never a failure.
  * `stopped`: a Stop stands in the Claude app session and the engine refuses the mod's submits until someone
- * types there (nothing was delivered).
+ * types there (nothing was delivered). `mod_unhealthy`: the session's mod failed several messages in a row,
+ * so nothing more is handed to it until it delivers one or reconnects.
  */
-export type QueueWait = "desktop_busy" | "desktop_waiting" | "stopped";
-const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting", "stopped"];
+export type QueueWait = "desktop_busy" | "desktop_waiting" | "stopped" | "mod_unhealthy";
+const WAITS: readonly string[] = ["desktop_busy", "desktop_waiting", "stopped", "mod_unhealthy"];
 /** The stricter permission modes a withheld first prompt may only run under; the app starts a new session in a looser one. */
 export type RequiredMode = "plan" | "default";
 const REQUIRED_MODES: readonly string[] = ["plan", "default"];

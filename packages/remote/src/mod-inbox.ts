@@ -37,6 +37,8 @@ export function validInboxAction(raw: unknown, result: boolean): raw is { itemId
 export const COMMAND_RESULT_MS = 15 * 60_000;
 /** The mod polls its inbox every 1.5 s; a session it has not polled for this long has no mod. */
 export const MOD_CONNECTED_MS = 6_000;
+/** Failed messages in a row (a Stop's refusal aside) after which a session's mod is not trusted with the next one. */
+export const MOD_UNHEALTHY_AFTER = 3;
 
 type OfferState = { offer: ModOffer; claimed: boolean; resolve: (state: "claimed" | "withdrawn" | "expired") => void; timer: ReturnType<typeof setTimeout> };
 
@@ -47,6 +49,11 @@ export class ModInbox {
   private heard = new Map<string, number>();
   /** Session → what its mod announced on its last read (an older mod announces nothing). */
   private caps = new Map<string, Set<string>>();
+  /**
+   * Session → messages (prompts and commands) its mod failed in a row, for any reason but a Stop's refusal
+   * (which says nothing about the mod). A delivery clears it, and so does the mod coming back after a gap.
+   */
+  private failures = new Map<string, number>();
   private persist: (offer: ModOffer) => boolean;
   private finish: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void;
   private resultMs: number;
@@ -107,20 +114,42 @@ export class ModInbox {
 
   /** The mod read this session's inbox: it is connected to the Claude app session for now. */
   listen(sessionId: string, now: number, caps: readonly string[] = []): void {
+    const before = this.heard.get(sessionId);
+    // A mod back after a gap (its CLI or the mod restarted) starts with a clean record.
+    if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.heard.set(sessionId, now);
     this.caps.set(sessionId, new Set(caps.filter(cap => MOD_CAPS.includes(cap))));
-    while (this.heard.size > 200) { const oldest = this.heard.keys().next().value!; this.heard.delete(oldest); this.caps.delete(oldest); }
+    while (this.heard.size > 200) { const oldest = this.heard.keys().next().value!; this.heard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); }
   }
 
-  /** Whether the session's mod has read its inbox within MOD_CONNECTED_MS. */
-  connected(sessionId: string, now: number): boolean {
+  /** Whether the session's mod has read its inbox within MOD_CONNECTED_MS, healthy or not: it can take a stop. */
+  listening(sessionId: string, now: number): boolean {
     const at = this.heard.get(sessionId);
     return at !== undefined && now - at <= MOD_CONNECTED_MS;
   }
 
-  /** Whether the session's mod answers now and announced `cap` on its last read. */
+  /** The session's mod failed MOD_UNHEALTHY_AFTER messages in a row: nothing more is handed to it on its own. */
+  unhealthy(sessionId: string): boolean {
+    return (this.failures.get(sessionId) ?? 0) >= MOD_UNHEALTHY_AFTER;
+  }
+
+  /** Whether the session's mod answers now and is not failing every message: a polling mod that drops them all is no connection. */
+  connected(sessionId: string, now: number): boolean {
+    return this.listening(sessionId, now) && !this.unhealthy(sessionId);
+  }
+
+  /** Whether the session's mod answers now (healthy or not) and announced `cap` on its last read. */
   supports(sessionId: string, cap: string, now: number): boolean {
-    return this.connected(sessionId, now) && this.caps.get(sessionId)?.has(cap) === true;
+    return this.listening(sessionId, now) && this.caps.get(sessionId)?.has(cap) === true;
+  }
+
+  /** A message's result counts toward the session's mod health; a stop, a clear and a Stop's refusal do not. */
+  private count(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
+    if (offer.kind === "abort" || offer.kind === "clear" || reason === "drop:stopped") return;
+    if (outcome === "submitted") { this.failures.delete(offer.sessionId); return; }
+    const failed = (this.failures.get(offer.sessionId) ?? 0) + 1;
+    this.failures.set(offer.sessionId, failed);
+    if (failed === MOD_UNHEALTHY_AFTER) this.note(offer, `unhealthy after ${failed} failures in a row`);
   }
 
   claim(itemId: string): boolean {
@@ -165,6 +194,7 @@ export class ModInbox {
     const state = this.offers.get(itemId);
     if (!state?.claimed) return false;
     this.note(state.offer, `result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
+    this.count(state.offer, outcome, reason);
     this.finish(state.offer, outcome, reason);
     clearTimeout(state.timer);
     this.offers.delete(itemId);
