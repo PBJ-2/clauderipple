@@ -37,6 +37,8 @@
    "store.get",
    "store.keys",
    "store.set",
+   "tool.call",
+   "tool.list",
    "turn.abort",
    "ui.close",
    "ui.copy",
@@ -307,6 +309,19 @@
    "members": {
     "()#4e01f191ca": "(string, unknown, StoreCondition) => Promise<StoreSetResult>",
     "()#fe85711121": "(string, unknown) => Promise<void>"
+   }
+  },
+  "$.tool.call": {
+   "role": "both",
+   "members": {
+    "()#ce612f9590": "<T extends string>(Omit<BuiltinToolCallInputFallback, \"tool_use_id\"> & ToolCallReserved<string> & ToolNamed<T> | Omit<McpToolCallInputFallback, \"tool_use_id\"> & ToolCallReserved<`mcp__${string}__${string}`> & ToolNamed<T>) => Promise<ToolCallResult<T>>",
+    "()#f163596820": "(Omit<BuiltinToolCallInputFallback, \"tool_use_id\"> & ToolCallReserved<string> | Omit<McpToolCallInputFallback, \"tool_use_id\"> & ToolCallReserved<`mcp__${string}__${string}`>) => Promise<ToolCallResult<string>>"
+   }
+  },
+  "$.tool.list": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<ToolInfo[]>"
    }
   },
   "$.turn.abort": {
@@ -2018,12 +2033,44 @@
     "|AgentLoop & McpToolCallInputFallback & ToolRequestMeta": "AgentLoop & McpToolCallInputFallback & ToolRequestMeta"
    }
   },
+  "ToolCallReserved": {
+   "role": "out",
+   "members": {
+    "consent": "?: string",
+    "tool": ": T",
+    "tool_use_id": "?: string"
+   }
+  },
   "ToolCallResult": {
    "role": "both",
    "members": {
     "|#97c16a55d6": "{ content?: undefined; context?: undefined; deny: string; isEnd?: undefined; isError?: undefined; isReadOnly?: undefined; ref?: undefined; result?: undefined; text?: undefined }",
     "|#ce0427ff72": "{ content?: ApiContentBlock[]; context?: string[]; deny?: undefined; isEnd?: false | true; isError?: undefined; isReadOnly?: true; ref?: number; result: ToolResultOf<Name>; text?: string }",
     "|#f4ba20f58f": "{ content?: undefined; context?: string[]; deny?: undefined; isEnd?: undefined; isError: true; isReadOnly?: true; ref?: number; result: unknown; text?: string }"
+   }
+  },
+  "ToolInfo": {
+   "role": "in",
+   "members": {
+    "description": ": string",
+    "inputSchema": "?: Record<string, unknown>",
+    "isConcurrencySafe": "?: true",
+    "isDeferred": "?: false | true",
+    "isDestructive": "?: true",
+    "isReadOnly": "?: true",
+    "mcp": ": false | true",
+    "name": ": string",
+    "registeredBy": "?: Origin",
+    "runsCode": "?: true",
+    "searchHint": "?: string",
+    "title": "?: string",
+    "whenToUse": "?: string"
+   }
+  },
+  "ToolNamed": {
+   "role": "out",
+   "members": {
+    "tool": "ro: T"
    }
   },
   "ToolRequestMeta": {
