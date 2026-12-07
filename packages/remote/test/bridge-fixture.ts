@@ -14,6 +14,8 @@ export interface BridgeFixture {
   root: string; file: string; registry: Map<string, DesktopProcess>;
   sessions: Sessions; posts: Record<string, unknown>[]; permissions: PermissionQueue;
   emit: (payload: unknown, source?: string) => void;
+  /** A live-only frame (`ephemeral_event`, no sequence number), as Remote Control streams a turn's words. */
+  emitEphemeral: (payload: unknown, source?: string) => void;
   closeStream: () => void;
   history: unknown[];
   stateReads: () => number;
@@ -58,6 +60,7 @@ export function bridgeFixture(t: import("node:test").TestContext, opts: { stream
   let sequence = 0;
   return { root, file, registry, sessions, posts, permissions, history,
     emit: (payload, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: client_event\ndata: ${JSON.stringify({ source, event_id: `e${++sequence}`, sequence_num: sequence, payload })}\n\n`)),
+    emitEphemeral: (payload, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: ephemeral_event\ndata: ${JSON.stringify({ source, payload })}\n\n`)),
     closeStream: () => controller!.close(),
     stateReads: () => stateReads, onSessions: () => sessionsCalls,
     advance: () => { now += 4000; }, setNow: (value: number) => { now = value; }, now: () => now,

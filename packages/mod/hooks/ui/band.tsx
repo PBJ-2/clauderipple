@@ -1,13 +1,14 @@
 // The dashboard band above the prompt, and its minimal form in the footer.
 //
-// Desktop: one capsule of the deep (see "Desktop" below, art.ts and kit.tsx): 리플이 glowing at its
-// left, acting out what the band is doing (thinking while Auto picks, busy while a request is out,
-// drowsy as the cache runs out, asleep once it has, otherwise its idle life), the effort as five
-// bars rising shallow to deep, the context ring, the cache clock in whole minutes, the plan limit
-// (its window a gauge, its name and reset in the tip) and the mode when on, the last route, the
-// judge's reason; then the drawn controls and the way out.
+// Desktop: one capsule of the deep (see "Desktop" below, art.ts and kit.tsx): the state glyph
+// glowing at its left (signal.ts), saying what the band is doing (waiting while Auto picks,
+// working while a request is out, red when the router or the last request failed, amber or red
+// with the hottest plan window as its gauge, fading as the cache runs out, asleep once it has,
+// otherwise still), the effort as five bars rising shallow to deep, the context ring, the cache
+// clock in whole minutes, the plan limit (its window a gauge, its name and reset in the tip) and
+// the mode when on, the last route, the judge's reason; then the drawn controls and the way out.
 // What each fact means shows in the reason's place on hover. The terminal draws the same facts as
-// one quiet row of text, without 리플이.
+// one quiet row of text, without the glyph.
 //
 // Facts of the desktop host that shape it (claude.ai assets, read 2026-10-10 and 2026-10-12):
 // - Each answer the band gives is drawn as a freshly built DOM tree swapped in for the last one,
@@ -36,11 +37,12 @@ import { AGENTS_W, CELL_PX, DEPTH, countedWidth, ICON_PX, METER_H, METER_W, MUTE
 import { lookOf } from './look'
 import type { Word } from './look'
 import type { Sea, Tone } from './art'
-import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, press, ripple, rowsOf, segmented, word, wordCells } from './kit'
+import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, press, rowsOf, segmented, signal, word, wordCells } from './kit'
 import { textButton } from './parts'
 import { DISPLAY, displayText } from './display'
 import type { Els } from './parts'
-import type { Face } from './ripple'
+import { gaugeStep } from './signal'
+import type { Signal } from './signal'
 import { cacheTone, chOf, clip, contextTone, displayWidth, limitTone, providerColor, textTone } from './theme'
 import type { BandActions, DashboardView, Frame, LimitGroup } from './view'
 import { EFFORTS, bandClaudeLimit, bandLimitGroups, bandLimitNumbered, bandLimitsHidden, compactNumber, effortIndex, effortLabel, effortName, exhaustLeft, exhaustSentence, exhaustShort, exhaustShortWidest, firstOfProvider, isRich, limitGroupName, limitGroups, limitItemName, limitItemTip, limitItemTone, limitName, minutesLeft, modelName, narrowLimitGroups, rateText, resetsLabel, seconds } from './view'
@@ -58,31 +60,39 @@ const ROUTE_MIN = 14
 const RICH_ROUTE_MIN = 6
 /** Desktop: the slot of the live agents' count after its control. */
 const COUNT_CELLS = 2
-/** The cache's last stretch, when 리플이 grows drowsy: five minutes, or a fifth of a short life. */
+/** The cache's last stretch, when the glyph fades: five minutes, or a fifth of a short life. */
 const DROWSY_MS = 5 * 60_000
 
-/** What 리플이 acts out in the band, and so which of its fixed sources the band shows. */
-export type BandMood = { face: Extract<Face, 'thinking' | 'working' | 'drowsy' | 'sleepy' | 'calm'>; dim: boolean }
+/** What the band's glyph says, and so which of its fixed sources the band shows; `percent` is a gauge's step. */
+export type BandMood = { signal: Extract<Signal, 'waiting' | 'working' | 'error' | 'warning' | 'alarm' | 'fading' | 'asleep' | 'idle'>; dim: boolean; percent?: number }
 
 /**
- * Thinking while Auto picks, working while a request is out, asleep once the cache has run out
- * and drowsy in its last minutes (not while keep-warm holds it), else its idle life; dimmed at
- * rest when Auto is off or paused. Read from whole minutes, as the countdown is, so the mood
- * changes no more often than what the band shows.
+ * Waiting while Auto picks; an error while the router does not answer; working while a request is
+ * out; an error when the last request failed (not one the person cancelled); amber (red from 95%) with the hottest plan window as
+ * its gauge once that window is past 80% and the band shows limits; asleep once the cache has run
+ * out and fading in its last minutes (not while keep-warm holds it); else still. The states at rest
+ * are dimmed when Auto is off or paused. Read from whole minutes and 5% steps, as the band's facts
+ * are, so the glyph changes no more often than what the band shows.
  */
-export function bandMood(frame: Frame, view: DashboardView): BandMood {
+export function bandMood(frame: Frame, view: DashboardView, pressable = true): BandMood {
   const quiet = view.effort.mode === 'off' || view.effort.mode === 'paused'
-  if (view.effort.mode === 'deciding') return { face: 'thinking', dim: false }
-  if (view.isWorking) return { face: 'working', dim: false }
+  if (view.effort.mode === 'deciding') return { signal: 'waiting', dim: false }
+  if (view.noticeKind === 'down') return { signal: 'error', dim: false }
+  if (view.isWorking) return { signal: 'working', dim: false }
+  if (view.route && !view.route.ok && !view.route.resent && !view.route.aborted) return { signal: 'error', dim: false }
+  // The hottest window the band draws: the host's own reading can be another account's or provider's.
+  const shown = bandShownLimits(frame, view, pressable)
+  const hottest = shown.length ? Math.max(...shown) : null
+  if (hottest !== null && limitTone(hottest) !== 'ink') return { signal: limitTone(hottest) === 'bad' ? 'alarm' : 'warning', dim: false, percent: gaugeStep(hottest) }
   const cache = view.cache
   if (cache && !view.hide.includes('timer')) {
     const left = cache.expiresAt - frame.now
-    if (left <= 0) return { face: 'sleepy', dim: quiet }
+    if (left <= 0) return { signal: 'asleep', dim: quiet }
     const shown = Math.ceil(left / 60_000) * 60_000
     const held = view.warm.on && !view.warm.stopped
-    if (!held && shown <= Math.min(DROWSY_MS, cache.ttlMs / 5)) return { face: 'drowsy', dim: quiet }
+    if (!held && shown <= Math.min(DROWSY_MS, cache.ttlMs / 5)) return { signal: 'fading', dim: quiet }
   }
-  return { face: 'calm', dim: quiet }
+  return { signal: 'idle', dim: quiet }
 }
 /** The reason's slot on a wide terminal. */
 const WHY_CELLS = 28
@@ -350,9 +360,10 @@ function factsFor(frame: Frame, view: DashboardView, actions: BandActions, room:
 
 // ---- Desktop -----------------------------------------------------------------------------------
 //
-// One capsule of the deep (kit.tsx `capsule`): 리플이 at its left in a glow, ripples spreading from
-// it (quick while a request is out, a current running along the floor), a sonar sweep while the
-// judge sounds how deep to think, amber light as the cache runs out, frost and snow once it has. On
+// One capsule of the deep (kit.tsx `capsule`): the state glyph at its left in a glow, ripples
+// spreading from it (quick while a request is out, a current running along the floor), a sonar
+// sweep while the judge sounds how deep to think, amber light as the cache runs out or a plan
+// window nears its cap, red when something failed, frost and snow once the cache has run out. On
 // it, left to right: the effort as five bars rising shallow to deep and its word; a rule; the
 // context ring, the cache clock, the plan limit and the mode when on; a rule; the last route (its
 // model the way into the log); the judge's reason in what is left. Then the controls, each lit
@@ -365,10 +376,10 @@ function factsFor(frame: Frame, view: DashboardView, actions: BandActions, room:
 // pressed, it opens the limits pane, where every account's windows, their shares and when they reset
 // are spelled out.
 
-/** 리플이 in the band, px: the mini drawing (ripple.ts), a little taller than a line of text. */
-export const BAND_RIPPLE = 24
-/** 리플이's slot at the row's start, in cells: 24 px and its air. */
-export const CREST_CELLS = 4
+/** The state glyph in the band, px (signal.ts), a little taller than a line of text. */
+export const BAND_SIGNAL = 20
+/** The glyph's slot at the row's start, in cells: the glyph and its air. */
+export const SIGNAL_CELLS = 4
 /** The row's height, px: a pill's, whether or not one shows, so nothing moves the band. */
 const ROW_H = 26
 // Fact and control widths alone decide the row, never a value, so a changing figure never moves its
@@ -388,13 +399,15 @@ const WORDLESS = ['clear', 'compact', 'settings', 'agents', 'warm'] as const
 const PAD_X = 1
 const PAD_Y = 0.5
 
-/** The water's light and motion for what 리플이 is acting out. */
+/** The water's light and motion for what the glyph says. */
 function bandSea(mood: BandMood): Omit<Sea, 'at'> {
   const strength = mood.dim ? 0.5 : 1
-  if (mood.face === 'thinking') return { tone: 'violet', ripples: 'calm', sweep: true, motes: true }
-  if (mood.face === 'working') return { tone: 'violet', ripples: 'busy', current: true, strength }
-  if (mood.face === 'drowsy') return { tone: 'amber', ripples: 'calm', motes: true, strength }
-  if (mood.face === 'sleepy') return { tone: 'ice', weather: 'snow', strength: 0.8 }
+  if (mood.signal === 'waiting') return { tone: 'violet', ripples: 'calm', sweep: true, motes: true }
+  if (mood.signal === 'working') return { tone: 'violet', ripples: 'busy', current: true, strength }
+  if (mood.signal === 'error' || mood.signal === 'alarm') return { tone: 'red', ripples: 'calm' }
+  if (mood.signal === 'warning') return { tone: 'amber', ripples: 'calm' }
+  if (mood.signal === 'fading') return { tone: 'amber', ripples: 'calm', motes: true, strength }
+  if (mood.signal === 'asleep') return { tone: 'ice', weather: 'snow', strength: 0.8 }
   return { tone: 'violet', ripples: 'calm', motes: true, strength }
 }
 
@@ -566,7 +579,7 @@ function modeDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | null
 
 // ---- Limits row ----------------------------------------------------------------------------------
 //
-// The capsule's second row, under the first and starting where the effort does (a CREST_CELLS
+// The capsule's second row, under the first and starting where the effort does (a SIGNAL_CELLS
 // indent): each plan window as a small gauge — Claude's 5-hour, weekly and per-model weeklies,
 // then every other provider's (GPT, Gemini, Go, …). Of each provider the row shows the account in
 // use, unless the owner chose in the dashboard (bandLimits) to hide the provider, show all its
@@ -733,27 +746,10 @@ function forecastTips(groups: readonly LimitGroup[], numbered: (g: LimitGroup) =
  */
 function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: number, onPress?: () => void): { node: RenderNode; tips: { key: string; text: string }[] } | null {
   const { Box } = el
-  const items = view.limits ?? []
-  if (!items.length || !view.extras.includes('limits')) return null
-  // The providers and accounts the owner chose, by default one account each, the one in use.
-  const full = limitGroups(items)
-  const all = bandLimitGroups(full, view.bandLimits)
-  // Numbering follows the whole set of accounts a provider has, decided before any narrowing.
-  const numbered = bandLimitNumbered(full, all, view.bandLimits)
-  // Save mode's word sat beside the first row's limit; with this row drawn it follows Claude's
-  // windows, once however many Claude accounts the row shows.
-  const save = !!view.limit?.save
-  const first = firstOfProvider(all)
-  const width = (density: LimitDensity) => (gs: readonly LimitGroup[]) => gs.reduce((n, g) => n + limitGroupCells(g, limitGroupName(g, numbered(g)), frame.lang, frame.now, density, save && first(g)), 0) + RULE_CELLS * Math.max(0, gs.length - 1) + LIMITS_GAP * Math.max(0, 2 * gs.length - 2)
-  // Pressable, the row's light keeps a fact's air either side of the figures, which the row takes
-  // from its budget.
-  const room = onPress ? budget - PRESS_PAD * 2 : budget
-  // Every provider at the roomiest density that holds them all; past compact, windows and then
-  // groups give way (narrowLimitGroups), compact as the row is then.
-  const density = DENSITIES.find(d => width(d)(all) <= room) ?? 'compact'
-  const groups = narrowLimitGroups(all, room, width(density))
-  if (!groups) return null
-  const drawn = groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
+  const plan = limitsRowPlan(frame, view, budget, !!onPress)
+  if (!plan) return null
+  const { groups, numbered, density, save, first, width } = plan
+  const drawn =groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
   const children: RenderNode[] = []
   drawn.forEach((d, i) => {
     if (i > 0) children.push(rule(el, frame, 'limits-' + groups[i]!.key))
@@ -770,10 +766,10 @@ function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: numb
   const lit = onPress ? { ...hoverLight(frame, tipScope('limits-open')), paddingX: PRESS_PAD, paddingY: 0 } : {}
   return {
     node: (
-      <Box key="band-limits" flexDirection="row" alignItems="center" paddingLeft={onPress ? CREST_CELLS - PRESS_PAD : CREST_CELLS} paddingTop={onPress ? LIMITS_TOP - LIGHT_EDGE : LIMITS_TOP}>
+      <Box key="band-limits" flexDirection="row" alignItems="center" paddingLeft={onPress ? SIGNAL_CELLS - PRESS_PAD : SIGNAL_CELLS} paddingTop={onPress ? LIMITS_TOP - LIGHT_EDGE : LIMITS_TOP}>
         <Box key="limits-row" position="relative" flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
           {children}
-          {onPress ? press(el, 'limits-open', (width(density)(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
+          {onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
         </Box>
       </Box>
     ),
@@ -781,6 +777,54 @@ function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: numb
       ? [{ key: 'limits-open', text: [t(frame.lang, 'band.limitsOpen'), ...forecastTips(groups, numbered, frame)].join(' · ') }]
       : drawn.flatMap(d => d.tips),
   }
+}
+
+/**
+ * What the second row draws, decided from widths alone: the groups left after the owner's choice and
+ * the narrowing, their numbering, the density, and the row's width at a density. Null when the row
+ * draws nothing (no `limits` extra, no windows, none that fit). `budget` is the row's cells, `pressable`
+ * whether it is a button (its light keeps a fact's air either side, taken from the budget).
+ */
+function limitsRowPlan(frame: Frame, view: DashboardView, budget: number, pressable: boolean) {
+  const items = view.limits ?? []
+  if (!items.length || !view.extras.includes('limits')) return null
+  // The providers and accounts the owner chose, by default one account each, the one in use.
+  const full = limitGroups(items)
+  const all = bandLimitGroups(full, view.bandLimits)
+  // Numbering follows the whole set of accounts a provider has, decided before any narrowing.
+  const numbered = bandLimitNumbered(full, all, view.bandLimits)
+  // Save mode's word sat beside the first row's limit; with this row drawn it follows Claude's
+  // windows, once however many Claude accounts the row shows.
+  const save = !!view.limit?.save
+  const first = firstOfProvider(all)
+  const width = (density: LimitDensity) => (gs: readonly LimitGroup[]) => gs.reduce((n, g) => n + limitGroupCells(g, limitGroupName(g, numbered(g)), frame.lang, frame.now, density, save && first(g)), 0) + RULE_CELLS * Math.max(0, gs.length - 1) + LIMITS_GAP * Math.max(0, 2 * gs.length - 2)
+  // Pressable, the row's light keeps a fact's air either side of the figures, which the row takes
+  // from its budget.
+  const room = pressable ? budget - PRESS_PAD * 2 : budget
+  // Every provider at the roomiest density that holds them all; past compact, windows and then
+  // groups give way (narrowLimitGroups), compact as the row is then.
+  const density = DENSITIES.find(d => width(d)(all) <= room) ?? 'compact'
+  const groups = narrowLimitGroups(all, room, width(density))
+  if (!groups) return null
+  return { groups, numbered, density, save, first, width: width(density) }
+}
+
+/** The cells the band's rows have after the capsule's air and edge. */
+function bandCols(frame: Frame): number {
+  return Math.max(30, frame.columns) - 2 * PAD_X - 1
+}
+
+/**
+ * The percents of the plan windows the band draws now: the second row's windows after narrowing,
+ * else the first row's limit chip, else none. The glyph's gauge reads these, not the host's own
+ * reading (`view.limit`), which can be another account's or another provider's than the band shows.
+ */
+export function bandShownLimits(frame: Frame, view: DashboardView, pressable = true): number[] {
+  if (!view.extras.includes('limits')) return []
+  const plan = limitsRowPlan(frame, view, bandCols(frame) - SIGNAL_CELLS, pressable)
+  if (plan) return plan.groups.flatMap(g => g.items.map(item => item.percent))
+  const chip = bandClaudeLimit(view)
+  return chip ? [chip.percent] : []
 }
 
 /**
@@ -880,7 +924,7 @@ function routeDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAct
  */
 function whyDrawn(el: Els, frame: Frame, tips: { key: string; text: string; at?: number }[], at: number, right: number): RenderNode[] {
   const { Box, Text } = el
-  // Placed Box offsets are whole cells; a tip starts at the first cell past 리플이 and the effort,
+  // Placed Box offsets are whole cells; a tip starts at the first cell past the glyph and the effort,
   // or past its own fact when that is a button.
   const width = Math.max(40, frame.columns) * CELL_PX
   return tips.map(tip => (
@@ -971,7 +1015,7 @@ function effortMenuDrawn(el: Els, frame: Frame, view: DashboardView, actions: Ba
   const { Box } = el
   const current = view.effort.mode === 'manual' || view.effort.mode === 'off' ? view.effort.level : null
   return (
-    <Box key="effort-menu" flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={2} rowGap={1} paddingTop={1} paddingLeft={CREST_CELLS}>
+    <Box key="effort-menu" flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={2} rowGap={1} paddingTop={1} paddingLeft={SIGNAL_CELLS}>
       {word(el, frame, 'pick-auto', view.auto, t(frame.lang, 'band.auto'), actions.toggleAuto)}
       {segmented(el, frame, 'pick', EFFORTS.map(effort => ({ value: effort, label: effortName(effort, frame.lang) })), current, effort => actions.pickEffort(effort), 'violet', DEPTH)}
     </Box>
@@ -1040,10 +1084,10 @@ function pinRowDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
   const releaseLabel = t(frame.lang, 'band.releasePin')
   const releaseCells = release ? Math.ceil((textPx(releaseLabel) * 1.05) / CELL_PX + 1.2) : 0
   // The row's own air: the indent, the mark and its gap, the release control and the gap before it.
-  const taken = CREST_CELLS + Math.ceil((ICON_PX + CELL_PX) / CELL_PX) + (release ? releaseCells + 1 : 0)
+  const taken = SIGNAL_CELLS + Math.ceil((ICON_PX + CELL_PX) / CELL_PX) + (release ? releaseCells + 1 : 0)
   const room = pinReasonRoom(frame, words, taken, cols)
   return (
-    <Box key="delegation-pin" flexDirection="row" alignItems="center" columnGap={1} width="100%" minWidth={0} height={rowsOf(PIN_ROW_PX)} paddingLeft={CREST_CELLS}>
+    <Box key="delegation-pin" flexDirection="row" alignItems="center" columnGap={1} width="100%" minWidth={0} height={rowsOf(PIN_ROW_PX)} paddingLeft={SIGNAL_CELLS}>
       {pic(el, 'pin-mark', k.art.icon('pin', true, 'violet'), '', ICON_PX, 16)}
       <Box key="pin-words" flexGrow={1} flexShrink={1} minWidth={0}>
         <Text wrap="truncate">
@@ -1061,16 +1105,16 @@ function pinRowDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
 function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActions): RenderNode {
   const { Box } = el
   // The capsule's air and edge take their share of the frame.
-  const cols = Math.max(30, frame.columns) - 2 * PAD_X - 1
-  const mood = bandMood(frame, view)
-  // The row's budget, widths alone (never values): 리플이, the facts at their slots, the rules, a
+  const cols = bandCols(frame)
+  const mood = bandMood(frame, view, !!actions.toggleLimits)
+  // The row's budget, widths alone (never values): the glyph, the facts at their slots, the rules, a
   // route at its least, the controls, the way out. Narrow, the controls drop their words first,
   // then the quietest facts go.
   const close = actions.hide ? CLOSE_CELLS : 0
   const effort = effortDrawn(el, frame, view, actions)
   // The second row is decided before the first row's budget: when it draws, the first row's limit
   // fact steps aside and the route takes its room.
-  const limitsRow = limitsRowDrawn(el, frame, view, cols - CREST_CELLS, actions.toggleLimits)
+  const limitsRow = limitsRowDrawn(el, frame, view, cols - SIGNAL_CELLS, actions.toggleLimits)
   // A row the owner's choice emptied leaves its press with the first row's limit (limitDrawn).
   const limitsOpen = !limitsRow && bandLimitsHidden(view) ? actions.toggleLimits : undefined
   const optional = [modeDrawn(el, frame, view), contextDrawn(el, frame, view, actions.toggleContext), cacheDrawn(el, frame, view), ...(limitsRow ? [] : [limitDrawn(el, frame, view, limitsOpen)])].filter((f): f is DrawnFact => f !== null)
@@ -1089,7 +1133,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
   let ruled = true
   const span = (facts: DrawnFact[]) => facts.reduce((n, f) => n + countedCells(f) + DRAWN_GAP, 0)
   const rules = (facts: DrawnFact[]) => (ruled ? (facts.length ? RULE_CELLS + DRAWN_GAP : 0) + (route ? RULE_CELLS + DRAWN_GAP : 0) : 0)
-  const need = (facts: DrawnFact[]) => CREST_CELLS + DRAWN_GAP + countedCells(effort) + DRAWN_GAP + rules(facts) + span(facts) + (route ? route + DRAWN_GAP : 0) + controlCells + close + 1
+  const need = (facts: DrawnFact[]) => SIGNAL_CELLS + DRAWN_GAP + countedCells(effort) + DRAWN_GAP + rules(facts) + span(facts) + (route ? route + DRAWN_GAP : 0) + controlCells + close + 1
   let facts = optional
   // Narrow, things go in this order until the row fits: the icons' words (clear, compact,
   // settings, agents, keep-warm), the rules, then the route draws in to its least, then the mode
@@ -1107,7 +1151,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
   const controls = controlsDrawn(el, frame, view, actions, words)
   // A fact that is a button keeps its light in sight: its tip starts where the next fact does.
   const past: Record<string, number> = {}
-  let x = CREST_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP + (ruled && facts.length ? RULE_CELLS + DRAWN_GAP : 0)
+  let x = SIGNAL_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP + (ruled && facts.length ? RULE_CELLS + DRAWN_GAP : 0)
   for (const f of facts) {
     x += f.cells + DRAWN_GAP
     if (f.press) past[f.key] = x
@@ -1117,9 +1161,9 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
   // Handoff names itself in its pill: no tip of its own.
   for (const c of controls) if (c.key !== 'handoff') tips.push({ key: c.key, text: c.tip })
   if (actions.hide) tips.push({ key: 'hide', text: t(frame.lang, 'band.hideBand') })
-  const crest = (
-    <Box key="band-crest" width={CREST_CELLS} flexShrink={0} alignItems="center">
-      {ripple(el, frame, 'band-' + mood.face + (mood.dim ? '-dim' : ''), mood.face, 'ClaudeRipple', BAND_RIPPLE, undefined, mood.dim)}
+  const glyph = (
+    <Box key="band-signal" width={SIGNAL_CELLS} flexShrink={0} alignItems="center">
+      {signal(el, frame, 'band-' + mood.signal + (mood.percent ?? '') + (mood.dim ? '-dim' : ''), mood.signal, 'ClaudeRipple', BAND_SIGNAL, mood.percent, mood.dim)}
     </Box>
   )
   const routeNode = route > 0 ? routeDrawn(el, frame, view, actions, route) : ''
@@ -1131,7 +1175,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
           allowed to shrink let the route draw over them, and a facts box that grew left a short
           model name far right with a gap before it (2026-10-14). */}
       <Box key="band-facts" flexDirection="row" alignItems="center" columnGap={DRAWN_GAP} flexShrink={0}>
-        {crest}
+        {glyph}
         {effort.node}
         {ruled && facts.length ? rule(el, frame, 'facts') : null}
         {facts.map(f => f.node)}
@@ -1143,18 +1187,18 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
         </Box>
       ) : null}
       <Box key="band-free" flexGrow={1} flexShrink={1} minWidth={0} />
-      {whyDrawn(el, frame, tips, CREST_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP, controlCells + close + 0.5)}
+      {whyDrawn(el, frame, tips, SIGNAL_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP, controlCells + close + 0.5)}
       <Box key="band-controls" flexDirection="row" alignItems="center" columnGap={0.15} flexShrink={0} marginLeft={0.5}>
         {controls.map(c => c.node)}
         {actions.hide ? closeButton(el, frame, 'hide', t(frame.lang, 'band.hideBand'), () => actions.hide!(), tipScope('hide')) : null}
       </Box>
     </Box>
   )
-  // A pinned model adds one line at the top of the capsule; the sea and its glow follow 리플이 down.
+  // A pinned model adds one line at the top of the capsule; the sea and its glow follow the glyph down.
   const pinned = !!view.delegationPin
   return capsule(el, frame, {
     key: 'band',
-    sea: { ...bandSea(mood), reach: 120, at: { x: PAD_X * CELL_PX + (CREST_CELLS * CELL_PX) / 2, y: PAD_Y * ROW_PX * 0.5 + ROW_H / 2 + (pinned ? PIN_ROW_PX : 0) } },
+    sea: { ...bandSea(mood), reach: 120, at: { x: PAD_X * CELL_PX + (SIGNAL_CELLS * CELL_PX) / 2, y: PAD_Y * ROW_PX * 0.5 + ROW_H / 2 + (pinned ? PIN_ROW_PX : 0) } },
     rows: (view.effortMenu ? (limitsRow ? 4.6 : 3.4) : limitsRow ? 3 : 1.8) + (pinned ? rowsOf(PIN_ROW_PX) : 0),
     paddingX: PAD_X,
     paddingY: PAD_Y,

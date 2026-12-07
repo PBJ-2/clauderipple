@@ -51,12 +51,14 @@ export class CodedError extends Error {
   readonly code: string;
   constructor(code: string, message: string) { super(message); this.code = code; }
 }
-export const LOGIN_EXPIRED = "이 컴퓨터의 Claude 로그인이 만료되었습니다. Claude 앱을 한 번 열어 주십시오.";
-export const LOGIN_REFUSED = "이 컴퓨터의 Claude 로그인이 거절되었습니다 (401). Claude 앱을 한 번 열어 주십시오.";
+export const LOGIN_EXPIRED = "이 컴퓨터의 Claude 로그인이 만료되었습니다. Claude 앱을 한 번 열어 주세요.";
+export const LOGIN_REFUSED = "이 컴퓨터의 Claude 로그인이 거절되었습니다 (401). Claude 앱을 한 번 열어 주세요.";
 // The Claude Code CLI has no login of its own. The host starts the CLI through the Agent SDK and
 // passes no credential, so the CLI's own "Not logged in · Please run /login" is the whole error a
 // phone sees; this says it in the host's words (issue #71).
-export const CLI_NOT_LOGGED_IN = "이 컴퓨터의 Claude Code에 로그인되어 있지 않습니다. 터미널에서 Claude Code를 한 번 실행해 /login 해 주십시오.";
+export const CLI_NOT_LOGGED_IN = "이 컴퓨터의 Claude Code에 로그인되어 있지 않습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요.";
+/** A session started on the phone could not move to the Claude app for the same reason (web/i18n.ts notice.desktop_handoff_login). */
+export const DESKTOP_HANDOFF_LOGIN = "이 컴퓨터의 Claude Code에 로그인되어 있지 않아 Claude 앱에서 대화를 열지 못했습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요. 휴대폰의 대화 기록은 유지됩니다.";
 /** The CLI's own words for the same thing, tolerant of the spacing around them. */
 export function isCliNotLoggedIn(text: string): boolean {
   return /^\s*not\s+logged\s+in\b/i.test(text);
@@ -64,10 +66,13 @@ export function isCliNotLoggedIn(text: string): boolean {
 /**
  * The CLI's words when its own login cannot be used, wherever they land in a longer message (a
  * result's `errors` are joined): "Not logged in · Please run /login", and the expired-OAuth line,
- * both of which tell the person to run /login.
+ * both of which tell the person to run /login. CLI 2.1.331 says "Failed to authenticate: OAuth session
+ * expired and could not be refreshed" with no /login (2026-12-01, a session started from the phone),
+ * and `--desktop` says "--desktop requires signing in with a Claude account".
  */
 export function isLoginRefusal(text: string): boolean {
-  return isCliNotLoggedIn(text) || /please\s+run\s+\/login\b/i.test(text);
+  return isCliNotLoggedIn(text) || /please\s+run\s+\/login\b/i.test(text)
+    || /\bfailed to authenticate\b/i.test(text) || /\boauth session expired\b/i.test(text) || /requires signing in with a claude account/i.test(text);
 }
 export interface BridgeAuth {
   accessToken: string; organizationUuid: string; accountUuid?: string; expiresAt: number;
@@ -200,15 +205,38 @@ export function slashCommands(init: Record<string, unknown>): string[] | null {
   return init.slash_commands.filter((c): c is string => typeof c === "string" && !!c && !terminal.has(c));
 }
 
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+/** A connection that stayed up this long, or delivered a frame, was healthy: its next drop starts over at the base delay. */
+const HEALTHY_MS = 30_000;
+
+/**
+ * How long a Remote Control stream waits before reconnecting: 1 s doubling to 30 s with each
+ * consecutive failure of that stream, never below half the time the whole client has been in an
+ * outage (so a stream that starts late in one does not begin again at 1 s), jittered between half
+ * and all of it so streams that dropped together do not return together.
+ */
+export function reconnectDelay(failures: number, outageMs: number, random: () => number = Math.random): number {
+  const backoff = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(Math.max(0, failures), 10));
+  const shared = Math.min(RECONNECT_MAX_MS, Math.max(0, outageMs) / 2);
+  return Math.round(Math.max(backoff, shared) * (0.5 + 0.5 * random()));
+}
+
 export class BridgeClient {
   private fetchFn: typeof fetch;
   private loadAuth: () => BridgeAuth;
+  /** When the streams last all went unhealthy, shared by every stream of this client; null while one is healthy. */
+  private outageSince: number | null = null;
+  private random: () => number = Math.random;
+  private sleep: (ms: number, signal: AbortSignal) => Promise<unknown> = (ms, signal) => delay(ms, undefined, { signal });
   private cached: BridgeAuth | null = null;
   private readAt = 0;
   /** What the last read threw, kept with `readAt` so the same failure answers requests for one window. */
   private readFailure: { error: unknown } | null = null;
   private now: () => number;
-  constructor(options: { fetch?: typeof fetch; auth?: () => BridgeAuth; now?: () => number } = {}) {
+  constructor(options: { fetch?: typeof fetch; auth?: () => BridgeAuth; now?: () => number; random?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<unknown> } = {}) {
+    if (options.random) this.random = options.random;
+    if (options.sleep) this.sleep = options.sleep;
     this.fetchFn = options.fetch ?? fetch;
     this.loadAuth = options.auth ?? loadBridgeAuth;
     this.now = options.now ?? Date.now;
@@ -467,13 +495,22 @@ export class BridgeClient {
   }
   async stream(id: string, signal: AbortSignal, handle: (frame: BridgeFrame) => void, onConnect?: () => void): Promise<void> {
     let sequence: number | null = null;
+    // Consecutive drops of this stream; the outage itself is shared with the client's other streams.
+    let failures = 0;
+    const pause = async (): Promise<void> => {
+      const now = this.now();
+      this.outageSince ??= now;
+      const wait = reconnectDelay(failures, now - this.outageSince, this.random);
+      failures++;
+      await this.sleep(wait, signal).catch(error => { if (!signal.aborted) throw error; });
+    };
     while (!signal.aborted) {
       if (sequence === null) {
         try { sequence = await this.latest(id, signal); }
         catch (error) {
           if (signal.aborted) return;
           if (!(error instanceof BridgeNetworkError)) throw error;
-          await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+          await pause();
           continue;
         }
       }
@@ -482,16 +519,19 @@ export class BridgeClient {
       catch (error) {
         if (signal.aborted) return;
         if (!(error instanceof BridgeNetworkError)) throw error;
-        await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+        await pause();
         continue;
       }
       if (!response.body) throw new Error("Remote Control stream is empty.");
       // Connected (or reconnected): the caller replays approvals already waiting, which the
       // newest-event cursor above would otherwise skip.
       onConnect?.();
+      const connectedAt = this.now();
+      let delivered = false;
       let handling = false;
       try {
         for await (const frame of decodeSse(response.body)) {
+          delivered = true;
           handling = true;
           // Only live permission prompts come from here; the conversation itself is read from the transcript.
           if (frame.event === "catch_up_truncated") { handling = false; continue; }
@@ -508,7 +548,10 @@ export class BridgeClient {
         if (handling) throw error;
         // A broken read reconnects; HTTP rejection above is terminal. Writes are never retried.
       }
-      await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+      // A connection that delivered something or stayed up was healthy: the outage, if any, is over, and
+      // this drop is a fresh one. One that came and went at once is another failure of the same outage.
+      if (delivered || this.now() - connectedAt >= HEALTHY_MS) { failures = 0; this.outageSince = null; }
+      await pause();
     }
   }
 }

@@ -1,17 +1,18 @@
-// The pieces every drawing is made of: the element table, 리플이, the way it speaks (its face on
-// the left, what it says in one column beside it), and the controls of the cards and panels.
+// The pieces every drawing is made of: the element table, the state glyph, the way a card or pane
+// speaks (its glyph on the left, what it says in one column beside it), and the controls of the
+// cards and panels.
 //
-// These are the terminal's pieces and 리플이 everywhere; the desktop's drawn surfaces and controls
-// (2026-10-12) are art.ts and kit.tsx, which build on the facts below.
+// These are the terminal's pieces and the glyph everywhere; the desktop's drawn surfaces and
+// controls (2026-10-12) are art.ts and kit.tsx, which build on the facts below.
 // Engine and host facts (Claude Code 2.1.293, the desktop app's assets, 2026-10-10):
 // - The desktop draws every answer as a new DOM tree, each Svg a new element. What blinked was the
 //   interactive Svg: isInteractive makes it a sandboxed <iframe srcdoc>, which the host rebuilds
 //   blank on every redraw. A plain Svg is an <img> of a data URL; it does not blink across
 //   redraws, and CSS @keyframes inside the SVG run in it (seen in the owner's desktop app on
-//   2026-10-11 at commit 8d43b97: 리플이 moving in the band and the quick settings with no
-//   flicker; Effortless animates its band the same way). So 리플이 is always a plain image, never
-//   interactive. A redraw still starts its motion over, so every loop opens on a natural pose
-//   (ripple.ts).
+//   2026-10-11 at commit 8d43b97: the then mascot moving in the band and the quick settings with
+//   no flicker; Effortless animates its band the same way). So the glyph is always a plain image,
+//   never interactive. A redraw still starts its motion over, so every loop opens on its drawn
+//   pose (signal.ts).
 // - A Button's label is text only and its colours are the host's. A drawn control takes its press
 //   from a blank native button laid over it, and that blank label has to be sized a little short
 //   of the drawing and made of no-break spaces, or the host cuts it to an ellipsis or folds it to
@@ -30,46 +31,28 @@ import type { ElementTable, RenderNode } from 'claude-code'
 import { CELL_PX, SVG_MAX_PX } from './art'
 import type { Frame } from './view'
 import { isRich } from './view'
-import { GAUGE_FACES, GRID, detailOf, gaugeStep, rippleBody, rippleCss } from './ripple'
-import type { Face } from './ripple'
+import { GAUGE_SIGNALS, GRID, detailOf, gaugeStep, signalBody, signalCss } from './signal'
+import type { Signal } from './signal'
 import { svgDoc } from './theme'
 import type { Appearance } from './theme'
 
 export type Els = ElementTable
 
-/** 리플이's size on a card (alerts, quick settings), px: the sheet's card badge. */
-export const FACE_SIZE = 44
-/** Where it greets or waits with nothing else to show (setup, empty panes), px: a bigger presence. */
-export const GREET_SIZE = 56
-
 const sources = new Map<string, string>()
 
 /**
- * 리플이's SVG document: `face` at `size` px (the mini drawing below 34 px), the gauge in its 5%
- * steps, dimmed or not. One fixed string per state, built once: the host is handed the same
- * source until the state changes.
+ * The glyph's SVG document: `signal` at `size` px, the gauge in its 5% steps, dimmed or not. One
+ * fixed string per state, built once: the host is handed the same source until the state changes.
  */
-export function rippleSource(face: Face, size: number, appearance: Appearance, percent?: number, dim = false): string {
-  const step = percent !== undefined && GAUGE_FACES.includes(face) ? gaugeStep(percent) : undefined
-  const key = [face, size, appearance, step ?? '', dim ? 'dim' : ''].join('|')
+export function signalSource(signal: Signal, size: number, appearance: Appearance, percent?: number, dim = false): string {
+  const step = percent !== undefined && GAUGE_SIGNALS.includes(signal) ? gaugeStep(percent) : undefined
+  const key = [signal, size, appearance, step ?? '', dim ? 'dim' : ''].join('|')
   let source = sources.get(key)
   if (!source) {
-    const detail = detailOf(size)
-    source = svgDoc(size, size, appearance, rippleBody(face, step, detail), rippleCss(face, step, detail) + (dim ? 'svg>g{opacity:.5}' : ''), '0 0 ' + GRID + ' ' + GRID)
+    source = svgDoc(size, size, appearance, signalBody(signal, step, detailOf(size)), signalCss(signal) + (dim ? 'svg>g{opacity:.5}' : ''), '0 0 ' + GRID + ' ' + GRID)
     sources.set(key, source)
   }
   return source
-}
-
-/**
- * 리플이 with one of its faces (ripple.ts), `size` px square, alive: a plain image whose CSS motion
- * runs inside it and survives redraws without a blink (never isInteractive, see above). `percent`
- * fills the ring of a gauge face. Desktop and the editor only.
- */
-export function mascot(el: Els, frame: Frame, key: string, face: Face, alt: string, size = FACE_SIZE, percent?: number): RenderNode {
-  if (!('Svg' in el)) return ''
-  // In a Box of its own that never shrinks: beside a column of text it keeps its size.
-  return filled(el, 'ripple-' + key, rippleSource(face, size, frame.appearance, percent), alt, size)
 }
 
 /**
@@ -96,26 +79,21 @@ export function filled(el: Els, key: string, source: string, alt: string, width:
   )
 }
 
-/** True where 리플이 can be drawn: the desktop and the editor, with an Svg in the table. */
+/** True where pictures can be drawn: the desktop and the editor, with an Svg in the table. */
 export function canDraw(el: Els, frame: Frame): boolean {
   return isRich(frame) && 'Svg' in el
 }
 
 export type Speech = {
   key: string
-  face: Face
   /** What it says: one short sentence, bold. */
   title: string
   /** Quiet words on the title's line after it (a step count, a panel's name). */
   aside?: string
-  /** Colour of the title on the terminal, where there is no face to carry it. */
+  /** Colour of the title on the terminal, where no picture carries the state. */
   titleColor?: string
   /** One line of why, dim. */
   line?: string
-  /** The ring as a gauge (a percent). */
-  percent?: number
-  /** 리플이's size, px (FACE_SIZE unless it greets or waits: GREET_SIZE). */
-  size?: number
   /** What follows, each block a row apart: fields, options, the actions. */
   blocks?: RenderNode[]
   /** The site's close control (desktop: the host's native ×; terminal: in the last block). */
@@ -123,9 +101,9 @@ export type Speech = {
 }
 
 /**
- * 리플이 speaks: on the desktop its face on the left and beside it one column, the title and its
- * line of why held together, then each block a row apart. The terminal draws the same column
- * without the face. Every card and panel uses this, so they share one rhythm.
+ * A card or pane in words: one column, the title and its line of why held together, then each
+ * block a row apart, and on the desktop the way out beside it. The terminal's cards and panels and
+ * the desktop's empty panes use this, so they share one rhythm.
  */
 export function speak(el: Els, frame: Frame, s: Speech): RenderNode {
   const { Box, Text } = el
@@ -141,8 +119,8 @@ export function speak(el: Els, frame: Frame, s: Speech): RenderNode {
   )
   const blocks = (s.blocks ?? []).filter(b => b !== '' && b !== null && b !== undefined)
   const column = (
-    // The text takes the width the face leaves and wraps in it (a row that wraps sizes its items
-    // to their whole line, which ran a body past the card: seen 2026-10-10).
+    // The text takes the width the way out leaves and wraps in it (a row that wraps sizes its
+    // items to their whole line, which ran a body past the card: seen 2026-10-10).
     <Box key="column" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} rowGap={rich ? 1 : 0}>
       {head}
       {blocks}
@@ -158,7 +136,6 @@ export function speak(el: Els, frame: Frame, s: Speech): RenderNode {
   }
   return (
     <Box key={'say-' + s.key} flexDirection="row" alignItems="flex-start" columnGap={2} width="100%">
-      {mascot(el, frame, s.key, s.face, s.title, s.size ?? FACE_SIZE, s.percent)}
       {column}
       {s.dismiss ?? null}
     </Box>

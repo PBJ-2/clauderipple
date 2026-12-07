@@ -65,7 +65,7 @@ import { ClaudeCodeAuthStore, nativeAnthropicHeaders, type ClaudeCodeCredentialR
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
 import { fetchClaudeModels, newClaudeReleases, type ClaudeModel } from "./providers/anthropic-models.ts";
 import { codexEnabled, codexHome } from "../../cli/src/codex.ts";
-import { openBrowser } from "../../cli/src/browser.ts";
+import { openBrowserAsync } from "../../cli/src/browser.ts";
 import { caTrustedAsync, currentAppProxy } from "../../cli/src/picker.ts";
 import { PickerTrust } from "./picker-trust.ts";
 import { certPaths } from "../../cli/src/certs.ts";
@@ -222,7 +222,7 @@ export type AdminDeps = {
   modelScoresFetch?: typeof fetch;
   /** Test seams for the Claude subscription sign-in: the token endpoint and the browser. */
   claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
-  openBrowser?: (url: string) => boolean;
+  openBrowser?: (url: string) => boolean | Promise<boolean>;
   /** Begin a graceful drain and exit. Supplied by the router; absent in tests. */
   shutdown?: () => void;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
@@ -1458,6 +1458,9 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
       ...(deps.claudeCodeCredentialReaders ? { credentialReaders: deps.claudeCodeCredentialReaders } : {}),
     });
     claudeAuthStores.set(deps, store);
+    // The first read of Claude Code's login starts now, so the synchronous readers below find it
+    // after the first poll instead of answering "not signed in" while it is still being read.
+    void store.ready();
   }
   return store;
 }
@@ -1485,7 +1488,11 @@ async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, in
 }
 
 async function probeClaudeCodeAuth(deps: AdminDeps): Promise<{ ok: boolean; auth: "ok" | "missing"; source: "observed" | "env" | "keychain" | "credentials-file" | "token-file" | null; signedIn: "oauth" | "setup-token" | null; accountCount: number; models: ModelEntry[] }> {
-  const source = claudeAuthStore(deps).describeSource();
+  const store = claudeAuthStore(deps);
+  // The Keychain or credential file may be the only source, and it is read off the loop: the first check
+  // waits for that read rather than reporting "not signed in" for a login that is only not read yet.
+  await store.ready();
+  const source = store.describeSource();
   // Our own accounts are reported separately: a Claude Desktop session can outrank them, and without
   // this the screen would answer a finished sign-in with the source it was already showing.
   const accounts = listClaudeAccounts(homeDir());
@@ -3178,7 +3185,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const session = new ClaudeOAuthSession({ home: homeDir(), manual, ...(replaceId ? { replaceId } : {}), ...(deps.claudeOAuthFetch ? { fetch: deps.claudeOAuthFetch } : {}) });
         claudeOAuth = session;
         const { url, manual: needsCode } = await session.start();
-        const opened = deps.openBrowser ? deps.openBrowser(url) : openBrowser(url);
+        // Awaited with its own deadline: a launcher that hangs must not stall the router's other requests.
+        const opened = await (deps.openBrowser ? deps.openBrowser(url) : openBrowserAsync(url));
         deps.log.info(`admin: claude sign-in via GUI -> started (${needsCode ? "paste the code" : "loopback callback"}, browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {
@@ -3249,7 +3257,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 500, { ...session.snapshot, error: (error as Error).message });
           return;
         }
-        const opened = deps.openBrowser ? deps.openBrowser(started.url) : openBrowser(started.url);
+        const opened = await (deps.openBrowser ? deps.openBrowser(started.url) : openBrowserAsync(started.url));
         deps.log.info(`admin: google sign-in via GUI -> started (browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {

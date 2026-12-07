@@ -1,6 +1,7 @@
 // Native Anthropic account rotation through the real TLS proxy. No request translation is involved:
 // only the OAuth identity changes when one account is rate-limited or rejected.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -9,13 +10,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import zlib from "node:zlib";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
 import { UpstreamHealth } from "../src/health.ts";
 import { Logger } from "../src/log.ts";
 import { ObservedClaudeCodeAuth } from "../src/providers/anthropic-observed.ts";
-import { ClaudeCodeAuthStore } from "../src/providers/anthropic.ts";
+import { ClaudeCodeAuthStore, type ClaudeCodeCredentialReaders } from "../src/providers/anthropic.ts";
 import { readClaudeAccountsFile, removeClaudeAccount, replaceClaudeOAuthAccount, saveClaudeOAuthAccount, updateClaudeAccount } from "../src/providers/anthropic-accounts.ts";
 import { loginAuthKey } from "../src/providers/anthropic-identity.ts";
 import { Proxy } from "../src/proxy.ts";
@@ -36,7 +38,7 @@ function freePort(): Promise<number> {
 
 type Seen = { authorization?: string; apiKey?: string; currentOnly?: string; beta?: string; body: Record<string, unknown> };
 /** `chunks`, when given, are written one by one as an event stream, and the end waits `holdEndMs`. */
-type Reply = { status: number; headers?: Record<string, string>; body?: string; chunks?: string[]; holdEndMs?: number };
+type Reply = { status: number; headers?: Record<string, string>; body?: string | Buffer; chunks?: (string | Buffer)[]; holdEndMs?: number };
 
 const POOL: Config["providers"][string] = { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-opus-5" }] };
 
@@ -46,7 +48,7 @@ const FAMILY_ROUTES: Config["routes"] = {
   "claude-sonnet-4-8": { provider: "claude", model: "claude-sonnet-5-5" },
 };
 
-async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: Config["providers"][string] = POOL, clientBeta = "claude-code-20250219,prompt-caching-scope-2026-01-05") {
+async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: Config["providers"][string] = POOL, clientBeta = "claude-code-20250219,prompt-caching-scope-2026-01-05", extra: { readers?: ClaudeCodeCredentialReaders; observe?: boolean; accounts?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-native-account-proxy-"));
   const ca = createCa({ cn: "clauderipple native account test" });
   const leaf = createLeaf({ host: "localhost", caCertPem: ca.certPem, caKeyPem: ca.keyPem });
@@ -82,11 +84,13 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
   const upstreamPort = (upstream.address() as net.AddressInfo).port;
 
   const observed = new ObservedClaudeCodeAuth();
-  observed.observe([
-    "authorization", "Bearer current-token",
-    "anthropic-version", "2023-06-01",
-    "anthropic-client-current-only", "current-fingerprint",
-  ]);
+  if (extra.observe !== false) {
+    observed.observe([
+      "authorization", "Bearer current-token",
+      "anthropic-version", "2023-06-01",
+      "anthropic-client-current-only", "current-fingerprint",
+    ]);
+  }
   const stored = saveClaudeOAuthAccount(home, {
     accessToken: "stored-token",
     refreshToken: "stored-refresh",
@@ -101,6 +105,11 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     accountId: "third-upstream-uuid",
     email: "third@example.test",
   });
+
+  if (extra.accounts === false) {
+    removeClaudeAccount(home, stored.id);
+    removeClaudeAccount(home, third.id);
+  }
 
   const proxyPort = await freePort();
   const cfg: Config = {
@@ -120,14 +129,15 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     home,
     requests,
     observedClaudeCodeAuth: observed,
-    claudeCodeCredentialReaders: noClaudeCodeCredentialReaders,
+    claudeCodeCredentialReaders: extra.readers ?? noClaudeCodeCredentialReaders,
     upstreamPort,
     upstreamAgent: new https.Agent({ ca: ca.certPem }),
   });
   await proxy.listen();
 
   let lastHeaders: Record<string, string> = {};
-  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string } = {}): Promise<number> => {
+  const open: tls.TLSSocket[] = [];
+  const send = async (conversation = "conversation-1", options: { content?: string; previous?: string; model?: string; auth?: string; path?: string; effort?: string; stream?: boolean; until?: string; leaveOpen?: boolean; leaveAfterMs?: number } = {}): Promise<number> => {
     const socket = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -154,6 +164,12 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
       `anthropic-beta: ${clientBeta}\r\n` +
       `content-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
     );
+    // A client that gives up: it leaves this long after sending, whatever has been answered.
+    if (options.leaveAfterMs !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, options.leaveAfterMs));
+      secure.destroy();
+      return 0;
+    }
     // With `until`, read until that text has arrived (and no longer: the stream may still be open).
     // A refusal never carries it, so a non-200 head ends the read too, and nothing waits past 5 s.
     const first = options.until !== undefined
@@ -171,7 +187,9 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
         secure.on("data", onData);
       })
       : await new Promise<Buffer>((resolve) => secure.once("data", (chunk: Buffer) => setTimeout(() => resolve(chunk), 30)));
-    secure.destroy();
+    // A client that has read the answer keeps its connection (the CLI does), so the upstream is not cut.
+    if (options.leaveOpen) open.push(secure);
+    else secure.destroy();
     const head = first.toString("latin1").split("\r\n\r\n")[0] ?? "";
     const parsed: Record<string, string> = {};
     for (const line of head.split("\r\n").slice(1)) {
@@ -195,6 +213,7 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
     send,
     lastHeaders: () => lastHeaders,
     stop: async () => {
+      for (const socket of open) socket.destroy();
       proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       fs.rmSync(home, { recursive: true, force: true });
@@ -219,7 +238,7 @@ test("a native Claude turn survives 429, keeps the replacement account, and pres
     const logs = JSON.stringify(rig.requests.list(20));
     assert.doesNotMatch(logs, /current-token|stored-token|stored-refresh|stored-upstream-uuid|stored@example\.test/);
     const runtimeDigest = crypto.createHash("sha256").update("stored-refresh").digest("hex").slice(0, 12);
-    assert.doesNotMatch(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), new RegExp(runtimeDigest));
+    assert.doesNotMatch(await readLogged(path.join(rig.home, "router.log")), new RegExp(runtimeDigest));
   } finally {
     await rig.stop();
   }
@@ -339,7 +358,7 @@ test("a Fable-only 429 retries on the next account and rests only Fable on the f
     assert.equal(current.cooldownSeconds, undefined);
     assert.ok((current.scopes?.fable ?? 0) > 200 && (current.scopes?.fable ?? 0) <= 300, `Fable rests the stated retry-after: ${current.scopes?.fable}`);
     assert.equal(Object.keys(current.scopes ?? {}).length, 1, "only Fable rests");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, /RETRY claude: #1 answered 429 \(fable\), trying #2/);
   } finally {
     await rig.stop();
@@ -469,7 +488,7 @@ test("an in-turn retry is logged and recorded against the credential that answer
     assert.equal(await rig.send("retry-naming"), 200);
     assert.deepEqual(rig.seen.map((item) => item.authorization), ["Bearer current-token", "Bearer stored-refreshed"]);
     const storedPin = rig.stored.id.slice(0, 8);
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, new RegExp(`CLAUDE .*account=${storedPin} .*-> 200`), "the completion line names the account that answered");
     assert.doesNotMatch(log, /CLAUDE .*account=current .*-> 200/);
     assert.match(log, /RETRY claude: .*trying #2/, "the retry line names the account, not #0");
@@ -667,6 +686,83 @@ test("a streamed answer's effort is remembered at message_stop, before the upstr
     assert.equal(await rig.send("streamed", { model: "claude-opus-5@high", stream: true, until: "message_stop", content: "a tool result", previous: "msg_effort_1" }), 200,
       "the continue already finds its thread's effort");
     assert.equal(sentEffort(rig, 1), "xhigh");
+  } finally {
+    await rig.stop();
+  }
+});
+
+// A gzip answer is decoded and its thread recorded when the upstream ends, before the client's response
+// is ended: a `continue` sent the moment the client has the whole answer must find the effort its thread
+// went out with, not route before it is recorded.
+test("a gzip answer's thread is recorded before a continue that follows its message_stop is routed", async () => {
+  let answered = 0;
+  const rig = await nativeRig((seen) => {
+    const id = `msg_gzip_${++answered}`;
+    if (seen.body.stream !== true) return { status: 200, body: JSON.stringify({ id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: {} }) };
+    const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    const plain = event("message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model: seen.body.model, content: [], usage: { input_tokens: 1, output_tokens: 0 } } })
+      + event("message_stop", { type: "message_stop" });
+    return { status: 200, headers: { "content-encoding": "gzip" }, chunks: [zlib.gzipSync(plain)] };
+  });
+  try {
+    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", stream: true, content: "[[ripple: claude-opus-5@xhigh]]\nreview this" }), 200);
+    assert.equal(await rig.send("gz", { model: "claude-opus-5@high", content: "a tool result", previous: "msg_gzip_1" }), 200);
+    assert.equal(sentEffort(rig, 0), "xhigh");
+    assert.equal(sentEffort(rig, 1), "xhigh", "the continue repeats the effort of the thread whose gzip answer it follows");
+  } finally {
+    await rig.stop();
+  }
+});
+
+const delayMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const validLogin = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-token", expiresAt: Date.now() + 3_600_000 } });
+
+// The Keychain's first read can take seconds. A client that cancels in that wait has already fired its
+// close; the abort handler installed afterwards never ran, so the turn went out anyway.
+test("a client that leaves during the Keychain's first read does not start an upstream turn", async () => {
+  const rig = await nativeRig(() => ({ status: 200 }), POOL, undefined, {
+    observe: false,
+    accounts: false,
+    readers: { keychain: () => null, credentialsFile: () => null, keychainAsync: async () => { await delayMs(400); return validLogin; } },
+  });
+  try {
+    await rig.send("cancelled", { auth: "", leaveAfterMs: 100 });
+    await delayMs(700);
+    assert.equal(rig.seen.length, 0, "nothing reached the upstream for a turn nobody waits for");
+  } finally {
+    await rig.stop();
+  }
+});
+
+test("a turn an observed login can answer does not wait for the Keychain's first read", async () => {
+  const rig = await nativeRig(() => ({ status: 200 }), POOL, undefined, {
+    readers: { keychain: () => null, credentialsFile: () => null, keychainAsync: () => new Promise<string | null>(() => {}) },
+  });
+  try {
+    const status = await Promise.race([rig.send("observed"), delayMs(3_000).then(() => "waited")]);
+    assert.equal(status, 200);
+    assert.equal(rig.seen.length, 1);
+  } finally {
+    await rig.stop();
+  }
+});
+
+// A gzip answer with a content-length is whole once its bytes are in; the client hangs up as soon as it
+// has them. That turn is finished, not cancelled, and carries the usage read from the answer.
+test("a client that hangs up once it holds a whole gzip answer has a completed turn, not an aborted one", async () => {
+  const answer = zlib.gzipSync(JSON.stringify({ id: "msg_whole", type: "message", role: "assistant", model: "claude-opus-5", content: [], usage: { input_tokens: 3, output_tokens: 2 } }));
+  const rig = await nativeRig(() => {
+    return { status: 200, headers: { "content-encoding": "gzip", "content-length": String(answer.length) }, body: answer };
+  });
+  try {
+    assert.equal(await rig.send("whole"), 200);
+    for (let waited = 0; rig.proxy.stats.inFlight > 0 && waited < 3_000; waited += 20) await delayMs(20);
+    assert.equal(rig.proxy.stats.failed, 0, "the answer arrived whole; nothing failed");
+    assert.equal(rig.proxy.stats.completed, 1);
+    await rig.requests.flush();
+    const row = rig.requests.list(1)[0]!;
+    assert.equal(row.status, 200);
+    assert.notEqual(row.note, "client closed");
   } finally {
     await rig.stop();
   }
@@ -877,7 +973,7 @@ test("a pinned worker runs on its stored Claude account and forwards the bare mo
     assert.equal(rig.seen[1]!.authorization, "Bearer stored-token", "the pin wins over the conversation's claim");
     assert.equal(rig.seen[1]!.body.model, "claude-opus-5", "the pin never reaches the upstream");
     assert.doesNotMatch(JSON.stringify(rig.seen[1]!.body), /#/);
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.match(log, new RegExp(`CLAUDE claude#${pin}:claude-opus-5->claude-opus-5 account=${pin}`), "the log names the account that answered");
     assert.match(log, /reason=account-pin/);
 
@@ -905,7 +1001,7 @@ test("a pinned account that is paused or removed falls back to the pool instead 
     removeClaudeAccount(rig.home, rig.stored.id);
     assert.equal(await rig.send("removed-pin", { model }), 200);
     assert.equal(rig.seen[2]!.authorization, "Bearer current-token", "a removed account's pin falls back too");
-    const log = fs.readFileSync(path.join(rig.home, "router.log"), "utf8");
+    const log = await readLogged(path.join(rig.home, "router.log"));
     assert.equal((log.match(new RegExp(`account-pin fallback ${pin} → current`, "g")) ?? []).length, 2, "logged once per fallback turn");
   } finally {
     await rig.stop();
@@ -925,7 +1021,7 @@ test("a cooling pin falls back on the next turn, and an in-turn retry honours th
 
     assert.equal(await rig.send("after-cooling", { model: `claude#${pin}:claude-opus-5` }), 200);
     assert.deepEqual(rig.seen.at(-1)!.authorization, "Bearer current-token", "a cooling pin is not retried while it rests");
-    assert.match(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), new RegExp(`account-pin fallback ${pin} → current`));
+    assert.match(await readLogged(path.join(rig.home, "router.log")), new RegExp(`account-pin fallback ${pin} → current`));
   } finally {
     await rig.stop();
   }
@@ -954,7 +1050,7 @@ test("a Claude id the pool does not list still rotates when the app's own login 
     assert.equal(await rig.send("unlisted-1", { model: "claude-sonnet-5-9" }), 200, "the 429 on the current login is retried on the next account");
     assert.deepEqual(rig.seen.map((item) => item.authorization), ["Bearer current-token", "Bearer stored-token"]);
     assert.equal(rig.seen[1]!.body.model, "claude-sonnet-5-9", "the id reaches the account unchanged");
-    assert.match(fs.readFileSync(path.join(rig.home, "router.log"), "utf8"), /CLAUDE claude-sonnet-5-9->claude-sonnet-5-9/);
+    assert.match(await readLogged(path.join(rig.home, "router.log")), /CLAUDE claude-sonnet-5-9->claude-sonnet-5-9/);
   } finally {
     await rig.stop();
   }

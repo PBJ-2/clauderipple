@@ -146,7 +146,7 @@ const FONT = "-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',system-u
 /**
  * One SVG document. The palette is set as CSS variables on the root: fixed for dark or light, and
  * for auto switched by the frame's `prefers-color-scheme`. `viewBox` draws a grid of its own at
- * this size (the mascot's 56 units); absent, one unit is one pixel.
+ * this size (the state glyph's 24 units); absent, one unit is one pixel.
  */
 export function svgDoc(width: number, height: number, appearance: Appearance, body: string, css = '', viewBox = '0 0 ' + width + ' ' + height): string {
   const vars =

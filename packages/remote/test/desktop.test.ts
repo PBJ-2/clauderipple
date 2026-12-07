@@ -98,7 +98,8 @@ test("the main turn starts at the person's message, not a compaction summary or 
   tasks.accept(line({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } }));
   assert.equal(tasks.turnStartedAt, null);
   user("2026-10-12T16:00:00.000Z", "again", { kind: "human" });
-  user("2026-10-12T16:00:05.000Z", "[Request interrupted by user]");
+  // The marker as the CLI writes it: one text block (every top-level marker in real transcripts, 2026-12-01).
+  user("2026-10-12T16:00:05.000Z", [{ type: "text", text: "[Request interrupted by user for tool use]" }]);
   assert.equal(tasks.turnStartedAt, null);
 });
 
@@ -189,6 +190,13 @@ test("defensive transcript conversion preserves users, tools, failure and result
   assert.equal(transcriptEvents(line({ ...user, isMeta: true }), "", summarize).bodies.length, 0);
   // The summary compaction writes is hidden in the app, so it is not drawn on the phone either.
   assert.equal(transcriptEvents(line({ ...user, isCompactSummary: true, isVisibleInTranscriptOnly: true }), "", summarize).bodies.length, 0);
+  // The app's own context ahead of the person's words in one message: the words are still theirs
+  // (2026-12-01: a reply to a closing box sent after a side session's report was dropped with it).
+  const reminder = "<system-reminder>\nThe session \"x\" you started finished a turn.\n</system-reminder>\n\n";
+  const reply = transcriptEvents(line({ ...user, message: { content: [{ type: "text", text: reminder }, { type: "text", text: "사다리 고쳤어" }] } }), "", summarize).bodies;
+  assert.deepEqual(reply.map(b => b.kind === "user" ? b.text : b.kind), ["사다리 고쳤어"]);
+  assert.equal(transcriptEvents(line({ ...user, message: { content: [{ type: "text", text: reminder }] } }), "", summarize).bodies.length, 0);
+  assert.equal(transcriptEvents(line({ ...user, message: { content: `${reminder}${reminder}` } }), "", summarize).bodies.length, 0);
 });
 
 test("desktop Agent and Task calls preserve prompts behind compact descriptions", () => {
@@ -231,8 +239,82 @@ test("listing uses bounded windows, own title, cwd and last model without import
   assert.equal(f.desktop.log(id), log);
   fs.appendFileSync(file, line({ ...user, uuid: "u2", message: { content: "Second prompt" } }));
   const updated = f.desktop.log(id);
-  assert.notEqual(updated.epoch, log.epoch);
+  assert.equal(updated, log, "a transcript that only grew extends its snapshot");
   assert.equal(updated.lastSeq, 3);
+});
+
+test("tailing a snapshot by offset gives the same events as a full import, and only a replaced or shortened transcript rebuilds it", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  const prompt = (n: number) => line({ ...user, uuid: `n${n}`, message: { content: `prompt ${n}` } });
+  const reply = (n: number) => line({ ...assistant, uuid: `a${n}` });
+  fs.writeFileSync(file, prompt(1) + reply(1));
+  const log = f.desktop.log(id);
+  const epoch = log.epoch;
+  assert.equal(log.lastSeq, 2);
+  // An unterminated append is not read until its newline arrives; nothing is read twice.
+  const partial = prompt(2);
+  fs.appendFileSync(file, partial.slice(0, 20));
+  assert.equal(f.desktop.log(id), log);
+  assert.equal(log.lastSeq, 2);
+  fs.appendFileSync(file, partial.slice(20) + reply(2) + prompt(3));
+  assert.equal(f.desktop.log(id), log);
+  assert.equal(log.epoch, epoch);
+  const reference = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "" });
+  t.after(() => reference.close());
+  const kinds = (events: { kind: string; seq: number }[]) => events.map(e => `${e.kind}`);
+  const full = reference.log(id);
+  assert.deepEqual(kinds(log.tail(1 << 20).events), kinds(full.tail(1 << 20).events));
+  assert.deepEqual(log.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""), full.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""));
+  // A truncation, and a replacement with the same name, rebuild under a new epoch.
+  fs.writeFileSync(file, prompt(1));
+  const shorter = f.desktop.log(id);
+  assert.notEqual(shorter.epoch, epoch);
+  assert.equal(shorter.lastSeq, 1);
+  fs.rmSync(file);
+  // The replacement rewrites what came before. One that began with the old bytes would be an append
+  // wherever the new file gets the old inode back (Linux does), and read as one, correctly.
+  fs.writeFileSync(file, prompt(8) + prompt(9) + reply(9));
+  const replaced = f.desktop.log(id);
+  assert.notEqual(replaced.epoch, shorter.epoch);
+  assert.equal(replaced.lastSeq, 3);
+});
+
+test("a line many read windows long is delivered whole, once, with the lines around it", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  const big = "q".repeat(3 * 1024 * 1024 + 17);
+  fs.writeFileSync(file, line(user) + line({ ...user, uuid: "u-big", message: { content: big } }) + line({ ...user, uuid: "u-after", message: { content: "after" } }));
+  // The conversion shortens a huge message for display; what matters is that the line was read whole.
+  const texts = f.desktop.log(id).tail(1 << 20).events.map(e => e.kind === "user" ? e.text : "");
+  assert.equal(texts.length, 3);
+  assert.deepEqual([texts[0], texts[2]], ["First prompt", "after"]);
+  assert.ok(texts[1]!.startsWith("qqqq"));
+  // The same line arriving in pieces across tails is read once its newline is there.
+  const piece = line({ ...user, uuid: "u-late", message: { content: big } });
+  const log = f.desktop.log(id);
+  for (let at = 0; at < piece.length; at += 1024 * 1024) { fs.appendFileSync(file, piece.slice(at, at + 1024 * 1024)); f.desktop.log(id); }
+  assert.equal(f.desktop.log(id), log);
+  const events = log.tail(1 << 20).events;
+  assert.equal(events.length, 4, "the piecewise line arrived as one message");
+  const last = events.at(-1);
+  assert.ok(last?.kind === "user" && last.text.startsWith("qqqq"));
+});
+
+test("a transcript rewritten in place before the cursor rebuilds the snapshot", t => {
+  const f = fixture(t);
+  const file = path.join(f.project, `${id}.jsonl`);
+  // The marker is the last key, so the edit lands in the bytes just before the cursor.
+  const prompt = (text: string, mark: string) => line({ ...user, uuid: `n-${text}`, message: { content: text }, mark });
+  fs.writeFileSync(file, prompt("first", "AAAA") + prompt("second", "AAAA"));
+  const log = f.desktop.log(id);
+  const rewritten = prompt("first", "AAAA") + prompt("second", "BBBB") + prompt("third", "AAAA");
+  const fd = fs.openSync(file, "r+");
+  fs.writeSync(fd, rewritten);
+  fs.closeSync(fd);
+  const updated = f.desktop.log(id);
+  assert.notEqual(updated.epoch, log.epoch);
+  assert.deepEqual(updated.tail(1 << 20).events.map(e => e.kind === "user" ? e.text : ""), ["first", "second", "third"]);
 });
 
 test("desktop summary takes the newest user prompt's permissionMode, ignoring unknown values", t => {
@@ -364,7 +446,7 @@ test("live desktop states use fake ps and bounded cached filesystem reads", t =>
   }
   for (const ending of [completed, { type: "system", subtype: "turn_duration" }, { type: "result", subtype: "success" },
     { type: "system", subtype: "stop_hook_summary", preventedContinuation: false },
-    { type: "user", message: { content: "[Request interrupted by user]" } }]) {
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }]) {
     write([user, assistant, ending, { type: "custom-title", customTitle: "new title" }, { ...user, isSidechain: true }, { ...user, isMeta: true }]);
     desktop.poll();
     assert.equal(desktop.list()[0]?.state, "stopped");
@@ -603,7 +685,7 @@ for (const content of ["[Request interrupted by user]", [{ type: "text", text: "
     assert.equal(f.desktop.backgroundTasks(id), 0);
     assert.equal(f.desktop.backgroundTaskHistory(id).find(task => task.id === worker)?.state, "stopped");
     const after = f.desktop.log(id);
-    assert.notEqual(after, before, "worker-only changes invalidate the parent snapshot");
+    assert.equal(after, before, "worker-only changes update the parent snapshot in place");
     assert.equal(subagentEvents(after).at(-1)?.status, "stopped");
     const replay = new BackgroundActivity();
     for (const event of after.tail(1 << 20).events) replay.accept(event, text => typeof text === "string" ? text : after.blob(text.blob) ?? "");
@@ -669,6 +751,22 @@ test("a Mac session's worker log is readable and grows with its transcript", t =
   const second = f.desktop.subLog(id, "sub-toolu_grow");
   assert.ok(second!.lastSeq > before, "the worker log grows as its transcript does");
   assert.equal(f.desktop.subLog(id, "sub-toolu_missing"), null, "an unknown worker has no log");
+});
+
+test("a worker's compaction summary is hidden in its log, as the app hides it, while its task prompt shows", t => {
+  const f = fixture(t);
+  subagent(f.project, "compacted", { toolUseId: "toolu_compacted", model: "sol@high", description: "sol·high · Task" }, [
+    line({ isSidechain: true, type: "user", uuid: "w-task", message: { role: "user", content: "Fix the drag list" } }),
+    assistantTurn("sol", "tool_use", [{ type: "tool_use", id: "t", name: "Read", input: {} }]),
+    // The worker's own compaction, as the CLI writes it (15 in 536 worker transcripts, 2026-12-01).
+    line({ parentUuid: "w-a", isSidechain: true, agentId: "compacted", type: "user", uuid: "w-summary", isCompactSummary: true, isVisibleInTranscriptOnly: true,
+      message: { role: "user", content: "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation." } }),
+    assistantTurn("sol", "end_turn", [{ type: "text", text: "done" }]),
+  ]);
+  fs.writeFileSync(path.join(f.project, `${id}.jsonl`), line(user));
+  f.desktop.list();
+  const users = f.desktop.subLog(id, "sub-toolu_compacted")!.readAfter(0, 1 << 20).events.flatMap(e => e.kind === "user" ? [e.text] : []);
+  assert.deepEqual(users, ["Fix the drag list"]);
 });
 
 test("sidechain records open children only inside their own worker conversation", () => {
@@ -1053,6 +1151,28 @@ test("an assistant's final reply is not the turn's end until its Stop hook repor
   assert.equal(desktop.liveProcess(id)?.turnEndedAt, Date.parse("2026-11-19T12:40:05.000Z"));
 });
 
+test("an interrupted turn has ended: a registry busy from before the interruption is background work", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-test-"));
+  const projects = path.join(root, "projects");
+  const project = path.join(projects, "project");
+  fs.mkdirSync(project, { recursive: true });
+  const registry = new Map<string, DesktopProcess>();
+  const now = Date.parse("2026-11-19T12:45:00.000Z");
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: () => now, processes: () => "", registry: () => registry });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const file = path.join(project, `${id}.jsonl`);
+  fs.writeFileSync(file, line({ ...user, timestamp: "2026-11-19T12:30:00.000Z", origin: { kind: "human" } })
+    + line({ type: "assistant", timestamp: "2026-11-19T12:30:05.000Z", message: { id: "m-1", model: "test-model", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t-1", name: "Bash", input: { command: "sleep 600" } }] } })
+    // The CLI's marker, as written: a content array of one text block, not a string.
+    + line({ type: "user", isSidechain: false, timestamp: "2026-11-19T12:31:00.000Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }));
+  desktop.list();
+  registry.set(id, { sessionId: id, pid: 42, status: "busy", bridgeSessionId: "cse_x", statusAt: Date.parse("2026-11-19T12:30:00.000Z") });
+  const live = desktop.liveProcess(id);
+  assert.equal(live?.status, "idle", "the person stopped the turn");
+  assert.equal(live?.backgroundOnly, true);
+  assert.equal(desktop.turnStartedAt(id), null);
+});
+
 test("a wakeup past its time has fired, and a conversation no process holds runs nothing it started", t => {
   const f = fixture(t);
   const file = path.join(f.project, `${id}.jsonl`);
@@ -1064,11 +1184,13 @@ test("a wakeup past its time has fired, and a conversation no process holds runs
   fs.writeFileSync(file, line(user)
     + call("ScheduleWakeup", "wake", new Date(wakeAt - 60_000).toISOString(), { reason: "Waiting on the publish job", prompt: "check" }, { scheduledFor: wakeAt })
     + call("Monitor", "mon", new Date(wakeAt).toISOString(), { description: "Rank check", command: "tail -f x" }, { taskId: "mon-1" })
-    + call("CronCreate", "cron", new Date(wakeAt).toISOString(), { prompt: "daily", cron: "0 9 * * *" }, { id: "cron-1" }));
+    // CronCreate's result as the CLI writes it (2026-11-05): `durable` says whether the job was kept on disk.
+    + call("CronCreate", "cron", new Date(wakeAt).toISOString(), { prompt: "daily", cron: "0 9 * * *", recurring: true, durable: true }, { id: "cron-1", humanSchedule: "0 9 * * *", recurring: true, durable: true, nextFireAt: wakeAt + 3_600_000 })
+    + call("CronCreate", "cron-s", new Date(wakeAt).toISOString(), { prompt: "watch the job", cron: "7,27,47 * * * *", recurring: true }, { id: "cron-2", humanSchedule: "7,27,47 * * * *", recurring: true, durable: false, nextFireAt: wakeAt + 600_000 }));
   f.desktop.list();
   f.live();
   // The turn that scheduled it still runs: its prompt waits for that turn, so it has not fired.
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["dynamic-wakeup", "mon-1", "cron-1"]);
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["dynamic-wakeup", "mon-1", "cron-1", "cron-2"]);
   const at = (ms: number) => new Date(wakeAt + ms).toISOString();
   const end = (when: string, hook = true) => line({ type: "assistant", timestamp: when, message: { id: `m-${when}`, model: "test-model", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } })
     + (hook ? line({ type: "system", subtype: "stop_hook_summary", timestamp: when }) : "");
@@ -1078,13 +1200,66 @@ test("a wakeup past its time has fired, and a conversation no process holds runs
   fs.appendFileSync(file, line({ type: "user", timestamp: at(1000), message: { content: "check" } }) + end(at(2000), false));
   assert.ok(f.desktop.backgroundTaskList(id).some(task => task.id === "dynamic-wakeup"));
   fs.appendFileSync(file, line({ type: "system", subtype: "stop_hook_summary", timestamp: at(2000) }));
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1"], "the fired wakeup left; the live process may still run the rest");
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1", "cron-2"], "the fired wakeup left; the live process may still run the rest");
   // A later turn does not bring it back.
   fs.appendFileSync(file, line({ type: "user", timestamp: at(3000), origin: { kind: "human" }, message: { content: "Next" } }));
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1"]);
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["mon-1", "cron-1", "cron-2"]);
   assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["dynamic-wakeup", "done"]]);
   f.registry.delete(id);
-  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["cron-1"], "a durable schedule outlives its process");
+  assert.deepEqual(f.desktop.backgroundTaskList(id).map(task => task.id), ["cron-1"], "a durable schedule outlives its process; a session-only one dies with it");
   // With the process gone, nothing says the wakeup fired: its outcome is unknown, however late it is.
-  assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["mon-1", "unknown"], ["dynamic-wakeup", "unknown"]]);
+  assert.deepEqual(f.desktop.backgroundTaskHistory(id).map(task => [task.id, task.state]), [["mon-1", "unknown"], ["cron-2", "unknown"], ["dynamic-wakeup", "unknown"]]);
+});
+
+test("a worker the lead resumes with SendMessage runs again on the host list, the timeline row and the overview until its next notification", t => {
+  const f = fixture(t);
+  f.live();
+  const time = (s: number) => new Date(Date.UTC(2026, 11, 1, 1, 0, s)).toISOString();
+  // The worker's own transcript: it answered once (10s) and was resumed at 40s.
+  const answered = (s: number, stop: string) => line({ isSidechain: true, type: "assistant", timestamp: time(s), message: { model: "sol", stop_reason: stop, content: stop === "end_turn" ? [{ type: "text", text: "report" }] : [{ type: "tool_use", id: `r${s}`, name: "Read", input: {} }] } });
+  subagent(f.project, "w", { toolUseId: "toolu_w", model: "sol" }, [answered(5, "tool_use"), answered(10, "end_turn")]);
+  const workerFile = path.join(f.project, id, "subagents", "agent-w.jsonl");
+  const file = path.join(f.project, `${id}.jsonl`);
+  const call = (tid: string, name: string, input: Record<string, unknown>, s: number) => line({ type: "assistant", timestamp: time(s), message: { id: `m-${tid}`, model: "m", content: [{ type: "tool_use", id: tid, name, input }] } });
+  const reply = (tid: string, result: Record<string, unknown>, s: number) => line({ type: "user", timestamp: time(s), toolUseResult: result, message: { content: [{ type: "tool_result", tool_use_id: tid, content: [{ type: "text", text: JSON.stringify(result) }] }] } });
+  const notice = (status: string, s: number) => line({ type: "user", timestamp: time(s), message: { content: `<task-notification>\n<task-id>w</task-id>\n<tool-use-id>toolu_w</tool-use-id>\n<status>${status}</status>\n<result>report</result>\n</task-notification>` } });
+  const launch = call("toolu_w", "Agent", { description: "Review", run_in_background: true }, 1) + reply("toolu_w", { isAsync: true, agentId: "w" }, 2) + notice("completed", 12);
+  const resume = call("send", "SendMessage", { to: "w", message: "go on" }, 39) + reply("send", { success: true, message: "Resuming agent w", resumedAgentId: "w", revivedAgentId: "w" }, 40);
+  const states = () => {
+    const log = f.desktop.log(id);
+    const view = reduce(log.tail(1 << 20).events);
+    const row = view.items.flatMap(item => item.type === "subagent" ? [item] : []);
+    const overview = activityOverview(view.items, f.desktop.backgroundTaskList(id), f.desktop.backgroundTaskHistory(id));
+    return { events: subagentEvents(log).map(e => e.status), row: row.map(item => item.status), active: overview.active.map(task => task.sub), history: f.desktop.backgroundTaskHistory(id).map(task => task.state), list: f.desktop.backgroundTaskList(id).map(task => [task.id, task.startedAt]), counts: overview.counts.running };
+  };
+  fs.writeFileSync(file, line(user) + launch);
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  // The message reaches a worker that is already running: nothing changes.
+  fs.appendFileSync(file, call("early", "SendMessage", { to: "w" }, 20) + reply("early", { success: true, message: "Message queued" }, 21));
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  // The resume wakes it: its transcript still ends on the earlier answer, which is not the new run's end.
+  fs.appendFileSync(file, resume);
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done", "running"], row: ["running"], active: ["sub-toolu_w"], history: [], list: [["w", Date.parse(time(40))]], counts: 1 });
+  // Its own transcript grows under the same agent id: steps keep counting while it runs. A snapshot keeps its
+  // own worker state (it is extended by its cursor), so the live tail is seeded first, as a host record's is.
+  const seen: import("../src/protocol.ts").EventBody[] = [];
+  const tailAt = f.desktop.tail(id, fs.statSync(file).size, body => seen.push(body));
+  assert.equal(seen.length, 0, "seeding the tail repeats nothing");
+  fs.appendFileSync(workerFile, answered(45, "tool_use"));
+  f.desktop.tail(id, tailAt, body => seen.push(body));
+  assert.deepEqual(seen.filter(e => e.kind === "subagent").map(e => e.kind === "subagent" ? [e.status, e.steps] : null), [["running", 3]]);
+  // A replay of the whole transcript from scratch (a restarted host) gives the same state.
+  const restarted = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "", registry: () => new Map([[id, { sessionId: id, pid: 42, status: "idle" }]]) });
+  t.after(() => restarted.close());
+  assert.equal(subagentEvents(restarted.log(id)).at(-1)?.status, "running");
+  assert.deepEqual(restarted.backgroundTaskList(id).map(task => task.id), ["w"]);
+  // Its later notification ends it again.
+  fs.appendFileSync(workerFile, answered(60, "end_turn"));
+  fs.appendFileSync(file, notice("completed", 61));
+  f.advance();
+  assert.deepEqual(states(), { events: ["running", "done", "running", "done"], row: ["done"], active: [], history: ["done"], list: [], counts: 0 });
+  assert.equal(subagentEvents(new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "" }).log(id)).at(-1)?.status, "done");
 });

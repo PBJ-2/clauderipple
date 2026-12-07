@@ -7,11 +7,12 @@ import { DISPLAY, displayChars, displayText } from './display'
 import type { RenderNode } from 'claude-code'
 
 import type { JudgeRun, StatusRequest } from '../../types'
-import { GREET_SIZE, action, actions as actions_, speak } from './parts'
+import { action, actions as actions_, speak } from './parts'
 import type { Els } from './parts'
+import { closeButton } from './kit'
 import { cacheTone, providerColor, textTone } from './theme'
 import type { Frame, LogActions, LogView } from './view'
-import { cachePercent, clockTime, effortLabel, limitAccountLabel, modelOf, outputRate, promptTokens, rateText, seconds } from './view'
+import { cachePercent, clockTime, effortLabel, isRich, limitAccountLabel, modelOf, outputRate, promptTokens, rateText, seconds } from './view'
 
 /**
  * The router's answer to a thread continue on a model without server-side threads: answered here at
@@ -126,15 +127,20 @@ export function renderLog(el: Els, frame: Frame, view: LogView, actions: LogActi
   }
   const scopeName = view.mineOnly ? t(frame.lang, 'log.thisSession') : t(frame.lang, 'log.allSessions')
   const scope = action(el, frame, 'scope', view.mineOnly ? t(frame.lang, 'log.showAll') : t(frame.lang, 'log.onlySession'), actions.toggleScope, { hotkey: 'a' })
+  const closeLabel = t(frame.lang, 'settings.close')
+  const close = isRich(frame)
+    ? closeButton(el, frame, 'log-close', closeLabel, actions.close)
+    : action(el, frame, 'log-close', closeLabel, actions.close, { hotkey: 'x' })
   const legend = !view.mineOnly ? <Text key="legend" dimColor wrap="wrap">{t(frame.lang, 'log.legend')}</Text> : ''
-  // Empty, the pane has nothing to redraw it, so 리플이 can live out its idle loops here; with
-  // requests every poll redraws it and would start its motion over, so the list has no picture.
-  if (items.length === 0) return speak(el, frame, { key: 'log', face: 'calm', size: GREET_SIZE, title: scopeName, line: t(frame.lang, 'log.empty'), blocks: [legend, actions_(el, frame, [scope])] })
+  if (items.length === 0) return speak(el, frame, { key: 'log', title: scopeName, line: t(frame.lang, 'log.empty'), blocks: [legend, actions_(el, frame, [scope, close])] })
   return (
     <Box flexDirection="column" gap={1} width="100%">
-      <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={2}>
-        <Text bold>{scopeName}</Text>
-        {scope}
+      <Box flexDirection="row" alignItems="center" columnGap={1}>
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={2} flexGrow={1} minWidth={0}>
+          <Text bold>{scopeName}</Text>
+          {scope}
+        </Box>
+        {close}
       </Box>
       {legend}
       {shown}

@@ -1,5 +1,5 @@
 // The skin (2026-10-14): which pictures the desktop draws with and what colours its host Text takes.
-// The deep (art.ts) is the first look: dark water on either theme, 리플이's glow, drawn controls in
+// The deep (art.ts) is the first look: dark water on either theme, a glow at the state glyph, drawn controls in
 // glass. Flat (flat.ts) is the app's own surfaces: a hairline card that follows the theme, the
 // host's own ink, the accent only where something is on. Those two share one layout and change
 // paint alone: every size is art.ts's and every cell count the same under both, so band.tsx's
@@ -10,8 +10,8 @@ import type { Skin } from '../../types'
 import * as deep from './art'
 import type { Glyph, Icon, PillLook, Sea, TileArt, Tone } from './art'
 import { flatPictures } from './flat'
-import { rippleSource } from './parts'
-import type { Face } from './ripple'
+import { signalSource } from './parts'
+import type { Signal } from './signal'
 import { textTone } from './theme'
 import type { Appearance } from './theme'
 import type { Frame } from './view'
@@ -51,8 +51,8 @@ export type Paint = {
 }
 
 export type Pictures = Paint & {
-  /** 리플이's document at `size` px, in the skin's palette (parts.tsx `rippleSource`). */
-  mascot: (face: Face, size: number, percent?: number, dim?: boolean) => string
+  /** The state glyph's document at `size` px, in the skin's palette (parts.tsx `signalSource`). */
+  signal: (signal: Signal, size: number, percent?: number, dim?: boolean) => string
 }
 
 export type Look = {
@@ -87,8 +87,8 @@ const DEEP: Look = {
   capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.55)' },
   tile: { borderStyle: 'round', borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.045)', hover: { borderColor: 'rgba(255,255,255,0.26)', backgroundColor: 'rgba(255,255,255,0.075)' } },
   lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(255,255,255,0.09)', borderColor: 'rgba(255,255,255,0.16)' } },
-  // 리플이 drawn for the deep: the dark palette, light ink and lavender tone, whatever the theme.
-  art: { ...DEEP_PAINT, mascot: (face, size, percent, dim) => rippleSource(face, size, 'dark', percent, dim) },
+  // The glyph drawn for the deep: the dark palette, its lavender tone, whatever the theme.
+  art: { ...DEEP_PAINT, signal: (signal, size, percent, dim) => signalSource(signal, size, 'dark', percent, dim) },
 }
 
 /**
@@ -119,7 +119,7 @@ function flat(appearance: Appearance): Look {
     capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.3)' },
     tile: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.22)', backgroundColor: 'rgba(128,124,116,0.04)', hover: { borderColor: 'rgba(128,124,116,0.4)', backgroundColor: 'rgba(128,124,116,0.08)' } },
     lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(128,124,116,0.12)', borderColor: 'rgba(0,0,0,0)' } },
-    art: { ...flatPictures(appearance), mascot: (face, size, percent, dim) => rippleSource(face, size, appearance, percent, dim) },
+    art: { ...flatPictures(appearance), signal: (signal, size, percent, dim) => signalSource(signal, size, appearance, percent, dim) },
   }
   FLATS.set(appearance, look)
   return look

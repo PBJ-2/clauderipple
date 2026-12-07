@@ -31,6 +31,8 @@ import { candidateKey, isAllowed } from "../../mod/hooks/settings.ts";
 import { readCompactModel, readModRoutingSettings } from "./mod-settings.ts";
 import { CompactPicks, THREAD_UNSUPPORTED, continuesTranslatedTurn, decide, effortOf, isSmallFastSideRequest, requestKind, resolve, rewriteBody, stripThreadFields, threadDecision, type RequestKind, type Resolved } from "./routing.ts";
 import { defaultAgentDir, imageLine, withAgentAliases } from "./agents.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { forwardCompatibleHeader, resolveCompatibleCaps, sanitizeForCompatible } from "./compat.ts";
 import { applyIdentityToAnthropicBody, promptAdditions } from "./identity.ts";
 import { anthropicServerToolBackend, webPluginBackend, webSearchBlocks, webSearchErrorBlocks, webSearchMessage, webSearchQuery, webSearchSse, type WebSearchQuery } from "./websearch.ts";
@@ -51,7 +53,7 @@ import { chatPickerModels, injectPickerModels, isBootstrapPath } from "./picker.
 import { effortLevelsForModel } from "./admin.ts";
 import { CLAUDE_SMALL_MODEL, claudeLastResortProviders, effortLevels, isTargetProvider, runsServerTools } from "./targets.ts";
 import { attachModPhotos, hintModPhotos, modPhotosFolder, modPhotosRoot, PhotoBlocklist, REQUEST_LIMIT } from "./photo-blocks.ts";
-import { requestConversationKey, ResponseUsageTap, requestId, type RequestLog, type RequestRecord, type RequestUsage } from "./requestlog.ts";
+import { requestConversationKey, ResponseUsageTap, requestId, type ObservedResponse, type RequestLog, type RequestRecord, type RequestUsage } from "./requestlog.ts";
 import { credentialHeaderValues, redactErrorText, redactHeaders } from "./redact.ts";
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
 import { nativeAnthropicHeaders, type ClaudeCodeCredentialReaders } from "./providers/anthropic.ts";
@@ -61,7 +63,8 @@ import { ClaudeUsage, claudeLimitResetMs, claudeModelFamily } from "./providers/
 import { ClaudeCurrentIdentity, LoginEmailWatch, PendingRowWrites } from "./providers/anthropic-identity.ts";
 import { dropForeignThinking, ThinkingOrigins } from "./thinking.ts";
 
-const MAX_BODY = 64 * 1024 * 1024;
+const MAX_BODY = 64 * 1024 * 1024;/** A pass-through request body at least this large (or of unknown length) is piped, not collected. */
+const STREAM_BODY_MIN = 256 * 1024;
 
 /** The headers a client sent that identify its login, for the profile lookup that names it. */
 function loginHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
@@ -81,6 +84,15 @@ const CLIENT_AUTH = new Set(["authorization", "x-api-key"]);
 const ERROR_HEAD_MAX = 4096;
 /** Methods safe to send twice (RFC 9110 §9.2.2), and so the only ones resent after a stale socket. */
 const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * What an adapter is keyed by: a fingerprint of the provider's settings. It used to be the settings'
+ * whole JSON, built again for every request (a provider's model list is the bulk of it); the walk
+ * behind this allocates nothing, and an adapter is still rebuilt exactly when the settings differ.
+ */
+function providerKey(cfg: object): string {
+  return fingerprint(cfg);
+}
 
 /** What a native answer went out as, so a `continue` of its thread can go out the same way. */
 type ThreadEffort = {
@@ -347,6 +359,8 @@ export class Proxy {
   readonly compactPicks = new CompactPicks();
   /** Phone photos an upstream refused as images (a small file of the data dir): they stay text from then on. */
   private photoBlocked: PhotoBlocklist | undefined;
+  /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
+  private readonly reconciledProviders = new Map<string, string>();
   private readonly healthConfig = new Map<string, { config: string; credentials: string; keys: Record<string, string> }>();
   /** Agent/session-scoped spawn snapshots survive compaction, never shared by model id. */
   private readonly workerLadders = new Map<string, WorkerLadderRoute>();
@@ -519,7 +533,7 @@ export class Proxy {
   }
 
   private chatgpt(name: string, cfg: Extract<Config["providers"][string], { type: "chatgpt" }>): ChatGptAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.chatgptAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new ChatGptAdapter(name, cfg, this.deps.home, this.deps.log, this.pool);
@@ -528,7 +542,7 @@ export class Proxy {
   }
 
   private openai(name: string, cfg: Extract<Config["providers"][string], { type: "openai-compatible" }>): OpenAiCompatibleAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.openaiAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new OpenAiCompatibleAdapter(name, cfg, this.deps.log);
@@ -537,7 +551,7 @@ export class Proxy {
   }
 
   private grok(name: string, cfg: Extract<Config["providers"][string], { type: "grok" }>): GrokAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.grokAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new GrokAdapter(name, cfg, this.deps.log);
@@ -546,7 +560,7 @@ export class Proxy {
   }
 
   private google(name: string, cfg: Extract<Config["providers"][string], { type: "google" }>): GoogleAdapter {
-    const key = JSON.stringify(cfg);
+    const key = providerKey(cfg);
     const cur = this.googleAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     // A rebuilt adapter keeps what the one it replaces learned from the catalogue: the provider form
@@ -634,6 +648,12 @@ export class Proxy {
   reconcileConfig(cfg: Config): void {
     const digest = (value: unknown): string => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
     for (const [name, provider] of Object.entries(cfg.providers)) {
+      // Settings that fingerprint as they did when last judged need no new digests: those stringify
+      // and hash the whole provider, models included, and this runs on every request. The fingerprint
+      // is read from the settings themselves, so a config edited in place is seen like a reloaded one.
+      const seen = fingerprint(provider);
+      if (this.reconciledProviders.get(name) === seen) continue;
+      this.reconciledProviders.set(name, seen);
       const authentication = Object.entries(provider).filter(([field]) =>
         ["type", "auth", "headers", "credentials", "apiKey", "accountPool", "home"].includes(field));
       const credentials = digest(authentication);
@@ -655,6 +675,7 @@ export class Proxy {
     for (const name of this.healthConfig.keys()) {
       if (cfg.providers[name]) continue;
       this.healthConfig.delete(name);
+      this.reconciledProviders.delete(name);
       this.modelHealth.clear(name);
       this.providerHealth.clear(name);
       this.pool.clear(name);
@@ -728,7 +749,7 @@ export class Proxy {
    * for: the CLI reconnects those on its own, while a cut /v1/messages stream surfaces as
    * "Connection lost mid-response" to the user (observed 2026-09-11, in-flight=5).
    */
-  async drain(maxMs: number, onProgress?: (n: number) => void): Promise<void> {
+  async drain(maxMs: number, onProgress?: (n: number) => void, flushMs = DRAIN_FLUSH_MS): Promise<void> {
     // server.close() only stops new TCP connections; the CLI keeps sending new requests down
     // its existing tunnels (measured 2026-09-13: in-flight went 2→1→2 and the budget ran out).
     this.draining = true;
@@ -744,6 +765,11 @@ export class Proxy {
     }
     // A finished call's row may still wait for its login's email (at most FINAL_WAIT_MS): it is written first.
     await this.rows.settled();
+    // The log and the request history are written off the loop (append-writer.ts): the drain is what
+    // makes them whole before the process goes, so wait for what is queued to reach the files.
+    // Bounded: this runs after the call budget, and a stalled disk must not carry the restart past the
+    // time `clauderipple restart` waits; the exit hook then writes whatever is still queued.
+    if (!await flushWithin(flushMs, this.deps.requests, this.deps.log)) this.deps.log.warn(`drain: the log and request history were not on disk after ${flushMs}ms; the exit writes what is queued`);
     this.close();
   }
 
@@ -916,12 +942,17 @@ export class Proxy {
       }
     }
     // The agent files' derived aliases join the config's own, so a marker naming a worker resolves
-    // the same way here as it does everywhere else. Explicit aliases win; the scan is mtime-cached.
-    const cfg = withAgentAliases(this.deps.config(), this.deps.agentDir ?? defaultAgentDir(), log);
-    this.reconcileConfig(cfg);
+    // the same way here as it does everywhere else. Explicit aliases win; the agent files are read
+    // into a snapshot (agents.ts), and only a request that routes a model, or answers with the model
+    // list built from the same aliases, asks for it — a web page or an event post has no use for it.
     const t0 = Date.now();
     const method = req.method ?? "?";
     const path = req.url ?? "/";
+    const baseConfig = this.deps.config();
+    const cfg = path.startsWith("/v1/messages") || path.startsWith(BOOTSTRAP_PATH) || isBootstrapPath(path)
+      ? withAgentAliases(baseConfig, this.deps.agentDir ?? defaultAgentDir(), log)
+      : baseConfig;
+    this.reconcileConfig(cfg);
     this.stats.started++;
     this.stats.inFlight++;
     const isMessages = path.startsWith("/v1/messages");
@@ -1042,20 +1073,38 @@ export class Proxy {
       return;
     }
 
-    let body: Buffer;
-    try {
-      body = await readBody(req);
-    } catch (e) {
-      finish("-", 0, `body read failed: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(400).end();
-      return;
-    }
-
     // Which terminated host is this request for? Only the Anthropic API host is routed;
     // anything else (claude.ai in picker mode) is passed through, with bootstrap injection.
     const reqHost = (req.headers.host ?? cfg.upstream).split(":")[0]!;
     const isApiHost = reqHost === cfg.upstream;
     const ownKey = isApiHost && isMessages && callerOwnsKey(req.headers);
+
+    // A body nothing here reads or rewrites — an upload or a large post to anything but /v1/messages — is
+    // piped to the upstream as it arrives instead of being collected whole first. Only what is large or
+    // of unknown length goes this way; the sent-twice paths (a stale socket, a refused credential, a
+    // photo resent as text) all need the bytes again, and none of them applies to it: a stale-socket
+    // resend is for GET/HEAD/OPTIONS only (§5: a POST is never resent), and the others belong to a
+    // routed /v1/messages turn, which is always collected.
+    const declaredLength = Number(req.headers["content-length"]);
+    // A body that says up front it is over the cap is refused before a byte of it is read or sent, as it
+    // was when the whole body was collected first (a 64 MiB+ upload never reached the upstream).
+    if (declaredLength > MAX_BODY) {
+      finish("-", 0, "body read failed: body too large");
+      if (!res.headersSent) res.writeHead(400, { connection: "close" }).end();
+      return;
+    }
+    const streamedBody = !(isApiHost && isMessages) && (method === "POST" || method === "PUT" || method === "PATCH") &&
+      (req.headers["transfer-encoding"] !== undefined || declaredLength > STREAM_BODY_MIN);
+    let body: Buffer = Buffer.alloc(0);
+    if (!streamedBody) {
+      try {
+        body = await readBody(req);
+      } catch (e) {
+        finish("-", 0, `body read failed: ${(e as Error).message}`);
+        if (!res.headersSent) res.writeHead(400).end();
+        return;
+      }
+    }
 
     // Route decision: only Messages requests carry a model.
     let json: Record<string, unknown> | null = null;
@@ -1965,7 +2014,10 @@ export class Proxy {
       if (route && compatChanges.length > 0) log.info(`COMPAT ${route.provider}: ${compatChanges.join(", ")}`);
       headers.push("host", target.protocol === "https:" && target.port === 443 ? target.host : `${target.host}:${target.port}`);
       // No content-length on body-less GET/HEAD: some edges reject it; Chromium never sends it.
-      if (body.length > 0 || (method !== "GET" && method !== "HEAD")) headers.push("content-length", String(body.length));
+      // A piped body keeps the client's own framing: its length when it stated one, chunked otherwise.
+      if (streamedBody) {
+        if (Number.isFinite(declaredLength)) headers.push("content-length", String(declaredLength));
+      } else if (body.length > 0 || (method !== "GET" && method !== "HEAD")) headers.push("content-length", String(body.length));
       if (isPickerBootstrap) {
         const shown: string[] = [];
         for (const [rawName, value] of Array.from({ length: headers.length / 2 }, (_, i) => [headers[i * 2]!, headers[i * 2 + 1]!] as [string, string])) {
@@ -1994,6 +2046,8 @@ export class Proxy {
       /** The headers of the attempt in flight, so a stale-socket resend repeats exactly that attempt. */
       let lastAttemptHeaders: string[] = headers;
       let staleRetries = 0;
+      /** A piped body went past the size cap: our own limit, not the upstream's doing. */
+      let bodyTooLarge = false;
       const send = (attemptHeaders: string[]): void => {
         // Buffered refusal bytes and truncation belong only to the response of this attempt.
         headFilled = false;
@@ -2012,7 +2066,22 @@ export class Proxy {
         });
         upReq.on("error", onUpstreamError);
         upReq.on("response", onUpstreamResponse);
-        upReq.end(body);
+        if (!streamedBody) {
+          upReq.end(body);
+          return;
+        }
+        // Piped once: nothing here sends it twice. The cap that readBody enforces holds here too; a body
+        // that crosses it is the local limit (onUpstreamError says so), not a failure of the upstream.
+        let received = 0;
+        const attempt = upReq;
+        req.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > MAX_BODY && !bodyTooLarge) {
+            bodyTooLarge = true;
+            if (!attempt.destroyed) attempt.destroy(new Error("body too large"));
+          }
+        });
+        req.pipe(attempt);
       };
 
       /**
@@ -2070,6 +2139,14 @@ export class Proxy {
       });
 
       const onUpstreamError = (e: Error): void => {
+        // Our own cut-off of an over-long piped body: reported as the local limit with the status a
+        // collected body got, and it counts against neither the upstream's health nor a credential.
+        if (bodyTooLarge) {
+          finish("-", 0, "body read failed: body too large");
+          if (!res.headersSent) res.writeHead(400, { connection: "close" }).end();
+          else res.destroy();
+          return;
+        }
         // A kept-alive socket the upstream had already closed: the reset arrives before any response,
         // so the request never reached it. claude.ai did this 259 times in four days of picker mode
         // (2026-10-03..06), each one a 502 on an app request such as `current_user_access`. Send an
@@ -2354,7 +2431,10 @@ export class Proxy {
         res.writeHead(status, outHeaders);
         // This observer is deliberately side-band: it sees the exact chunks after they are written
         // to the client, retains only a 64 KiB line/object fragment, and never changes backpressure.
-        const tap = new ResponseUsageTap(
+        // Only a model request's answer has anything to observe (usage, stop reason, message id, thinking
+        // origin, thread effort — all consumed in finish() for logged requests); a web page or an event
+        // post that passes through is not parsed, nor inflated, for nothing.
+        const tap = isLoggedRequest ? new ResponseUsageTap(
           typeof upRes.headers["content-type"] === "string" ? upRes.headers["content-type"] : undefined,
           typeof upRes.headers["content-encoding"] === "string" ? upRes.headers["content-encoding"] : undefined,
           status >= 200 && status < 300 && pathname === "/v1/messages"
@@ -2363,7 +2443,7 @@ export class Proxy {
           // its `continue` before the upstream closes the stream. The end below covers the rest.
           threadRoute && status >= 200 && status < 300
             ? messageId => { if (threadRoute) this.threadEffort.remember(messageId, threadRoute); } : undefined,
-        );
+        ) : undefined;
         // An error body is the only thing that says why the provider refused; keep its head for the
         // log and the Logs page. A DeepSeek 401 went unexplained for a day because only the status
         // code was recorded (2026-09-15).
@@ -2383,7 +2463,7 @@ export class Proxy {
         upRes.on("data", (c: Buffer) => {
           bytes += c.length;
           const writable = res.write(c);
-          tap.feed(c);
+          tap?.feed(c);
           if (status >= 400 && errorHeadBytes < ERROR_HEAD_MAX) {
             const remaining = ERROR_HEAD_MAX - errorHeadBytes;
             errorHead.push(c.subarray(0, remaining));
@@ -2392,8 +2472,7 @@ export class Proxy {
           if (!writable) upRes.pause();
         });
         res.on("drain", () => upRes.resume());
-        upRes.on("end", () => {
-          const observed = tap.finish();
+        const complete = (observed: ObservedResponse): void => {
           observedUsage = observed.usage;
           observedStopReason = observed.stopReason;
           if (!native && observed.messageId !== undefined) record.messageId = observed.messageId;
@@ -2423,13 +2502,24 @@ export class Proxy {
             return;
           }
           finish(String(status), bytes, note);
-        });
+        };
+        // A compressed answer is decoded here, in one step with recording what it names (thread, effort,
+        // pool account), before the client's response is ended: a `continue` sent the moment the client
+        // has the whole answer finds all of it recorded.
+        upRes.on("end", () => complete(tap?.finish() ?? {}));
         upRes.on("error", (e) => {
           finish(String(status), bytes, `upstream stream error ${(e as Error).message}`);
           res.destroy();
         });
       };
 
+      // A client that left while this turn waited (the Keychain's first read, a photo's disk read) has
+      // already fired its close: the abort handler above was installed after it and never runs, so
+      // nothing would stop the turn. It does not start an upstream call.
+      if (clientClosed || res.destroyed) {
+        finish("-", 0, "client closed", true, { upstreamCalled: false });
+        return;
+      }
       send(headers);
       } catch (error) {
         finish("502", 0, `request dispatch error: ${(error as Error).message}`);

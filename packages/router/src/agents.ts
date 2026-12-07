@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { adminPort, homeDir, type Config, type Provider } from "./config.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { withFileLock } from "./locked-file.ts";
 import { accountPinFor, declaredBy, pinnedModel, qualifiedModel } from "./routing.ts";
 import { pinnableAccountsFor, storedAccountsSignature, type PinnedAccount } from "./pinned-accounts.ts";
@@ -38,8 +39,45 @@ export function defaultAgentDir(): string {
  * name wins over an old one, since the derived and explicit entries sit above them.
  */
 export function withAgentAliases(cfg: Config, dir: string, log?: AgentLog): Config {
-  const derived = agentAliases(dir, log);
-  return { ...cfg, aliases: { ...legacyAgentAliases(cfg, dir, log), ...derived, ...cfg.aliases } };
+  return { ...cfg, aliases: { ...derivedAliasesOf(cfg, dir, log), ...cfg.aliases } };
+}
+
+/**
+ * The aliases the agent files and the old names add, as one snapshot per config and folder. Building
+ * them lists the folder, stats and parses every file, and re-derives every worker from the config;
+ * a request did that once per call. The snapshot is rebuilt when the settings it derives from differ
+ * (a reload), when this module wrote or removed an agent file (`generation`), when the folder's own
+ * mtime moved (a file added, removed or renamed over), and after `SNAPSHOT_MS` for what that cannot
+ * see — a hand edit of a file in place.
+ */
+const SNAPSHOT_MS = 5_000;
+type AliasSnapshot = { settings: string; generation: number; stamp: number; at: number; aliases: Record<string, string> };
+const aliasSnapshots = new Map<string, AliasSnapshot>();
+let snapshotGeneration = 0;
+
+/** The folder changed through this module: the next lookup rebuilds. */
+function agentFilesChanged(): void {
+  snapshotGeneration++;
+}
+
+function dirStamp(dir: string): number {
+  try {
+    return fs.statSync(dir).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function derivedAliasesOf(cfg: Config, dir: string, log?: AgentLog): Record<string, string> {
+  const stamp = dirStamp(dir);
+  const now = Date.now();
+  // What the aliases are derived from, read from the settings themselves: a reload or an edit in place.
+  const settings = fingerprint([cfg.providers, cfg.aliases, cfg.cli]);
+  const hit = aliasSnapshots.get(dir);
+  if (hit && hit.settings === settings && hit.generation === snapshotGeneration && hit.stamp === stamp && now - hit.at >= 0 && now - hit.at < SNAPSHOT_MS) return hit.aliases;
+  const aliases = { ...legacyAgentAliases(cfg, dir, log), ...agentAliases(dir, log) };
+  aliasSnapshots.set(dir, { settings, generation: snapshotGeneration, stamp, at: now, aliases });
+  return aliases;
 }
 
 /** The body every generated worker carries, verbatim. */
@@ -510,6 +548,7 @@ export function removeGeneratedAgentFiles(dir: string, manifestPath: string, sha
     }
     fs.rmSync(manifestPath);
     cache.delete(dir);
+    agentFilesChanged();
   });
 }
 
@@ -575,7 +614,13 @@ export type SyncOptions = {
 export function syncAgentFiles(cfg: Config, dir: string, log?: AgentLog, opts: SyncOptions = {}): string[] {
   if (cfg.cli.agentFiles === false) return [];
   try {
-    return withFileLock(agentDirLock(dir), () => syncAgentFilesLocked(cfg, dir, log, opts));
+    return withFileLock(agentDirLock(dir), () => {
+      try {
+        return syncAgentFilesLocked(cfg, dir, log, opts);
+      } finally {
+        agentFilesChanged();
+      }
+    });
   } catch (e) {
     // Another installation's sync holds the folder (or it cannot be locked): skip this pass.
     // Nothing is left half-written; the next start or file change syncs again.

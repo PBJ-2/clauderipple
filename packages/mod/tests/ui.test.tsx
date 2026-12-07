@@ -16,10 +16,10 @@ import { DONE_SHOWN, cardRows, renderAgents, talkOf, timeCells } from '../hooks/
 import { chOf, displayWidth } from '../hooks/ui/theme'
 import { commandLine, editLines, runDiff, runSummary, shortPath, toolDetail } from '../hooks/ui/tools'
 import { renderAlert } from '../hooks/ui/alerts'
-import { BAND_RIPPLE, CREST_CELLS, bandMood, besideBand, limitItemCells, modeLabel, renderBand, renderFooter, routeFact } from '../hooks/ui/band'
+import { BAND_SIGNAL, SIGNAL_CELLS, bandMood, besideBand, limitItemCells, modeLabel, renderBand, renderFooter, routeFact } from '../hooks/ui/band'
 import { renderLimits } from '../hooks/ui/limits'
 import { renderPhoneQueue } from '../hooks/ui/queue'
-import { rippleSource } from '../hooks/ui/parts'
+import { signalSource } from '../hooks/ui/parts'
 import { pic } from '../hooks/ui/kit'
 import { CELL_PX, SVG_MAX_PX, barArt, labelPx, svg } from '../hooks/ui/art'
 import { renderLog } from '../hooks/ui/log'
@@ -340,16 +340,16 @@ function ownPx(picture: Drawn): number {
   return Number(/^<svg\b[^>]*?\swidth="([\d.]+)"/.exec(String(picture.props?.source))?.[1])
 }
 
-/** The mascot pictures in a drawn tree: the Svgs on its 56 grid. */
-function mascots(tree: unknown): Drawn[] {
+/** The state glyphs in a drawn tree (signal.ts). */
+function glyphs(tree: unknown): Drawn[] {
   const out: Drawn[] = []
   walk(tree, n => {
-    if (n.type === 'Svg' && String(n.props?.source).includes('viewBox="0 0 56 56"')) out.push(n)
+    if (n.type === 'Svg' && String(n.props?.source).includes('<g class="glyph">')) out.push(n)
   })
   return out
 }
 
-test('each alert shows 리플이 with the face of its state, its gauge in 5% steps; the terminal keeps a text mark', async ($, on) => {
+test('each alert shows the state glyph of its state, its gauge in 5% steps; the terminal keeps a text mark', async ($, on) => {
   const noop = () => undefined
   const actions = { compact: noop, clear: noop, dismiss: noop, toggleSave: noop, openSettings: noop, noteInput: noop, toggleTidy: noop, pickCompactModel: noop, copy: noop }
   const variants: [string, AlertView][] = [
@@ -359,28 +359,32 @@ test('each alert shows 리플이 with the face of its state, its gauge in 5% ste
     ['hot-94', { kind: 'hot', limitKind: 'five_hour', percent: 94, save: false }],
     ['hot-95', { kind: 'hot', limitKind: 'five_hour', percent: 95, save: false }],
   ]
-  ALERTS.forEach((alert, i) => drawPane(on, 'face-' + i, (el, surface) => renderAlert(el, frameOf(surface), alert, actions)))
+  ALERTS.forEach((alert, i) => drawPane(on, 'glyph-' + i, (el, surface) => renderAlert(el, frameOf(surface), alert, actions)))
   for (const [id, alert] of variants) drawPane(on, id, (el, surface) => renderAlert(el, frameOf(surface), alert, actions))
   const sources: string[] = []
   for (let i = 0; i < ALERTS.length; i++) {
-    const ui = await mount($, 'face-' + i, 'desktop')
-    const found = mascots(await ui.drawn())
+    const ui = await mount($, 'glyph-' + i, 'desktop')
+    const found = glyphs(await ui.drawn())
     expect(found.length, 'alert ' + i).toBe(1)
-    // The full drawing (34 px up): brows and mouth say what the card is about.
-    expect(ownPx(found[0]!)).toBe(34)
+    expect(ownPx(found[0]!)).toBe(28)
     // An image, not a frame: the desktop rebuilds a frame blank on each redraw.
     expect(found[0]!.props?.isInteractive, 'alert ' + i).toBeFalsy()
     sources.push(String(found[0]!.props?.source))
     await ui.unmount()
-    const terminal = await mount($, 'face-' + i, 'terminal')
-    expect(mascots(await terminal.drawn()).length).toBe(0)
+    const terminal = await mount($, 'glyph-' + i, 'terminal')
+    expect(glyphs(await terminal.drawn()).length).toBe(0)
     await terminal.unmount()
   }
-  // handoffDone, compacted and kept share the pleased face; every other state has its own.
-  expect(new Set(sources).size).toBe(ALERTS.length - 2)
+  // Seven states among the twelve: asleep (cold); done (kept, handoff done, compacted); the
+  // warning's gauge at 65% (swamp) and 85% (hot); error (judge, failed); working (handing off,
+  // tidying, compacting); waiting (the compact note).
+  expect(new Set(sources).size).toBe(7)
+  expect(sources[1]).toBe(sources[6])
+  expect(sources[4]).toBe(sources[10])
+  expect(sources[5]).toBe(sources[8])
   const source = async (id: string) => {
     const ui = await mount($, id, 'desktop')
-    const s = String(mascots(await ui.drawn())[0]?.props?.source)
+    const s = String(glyphs(await ui.drawn())[0]?.props?.source)
     await ui.unmount()
     return s
   }
@@ -392,7 +396,7 @@ test('each alert shows 리플이 with the face of its state, its gauge in 5% ste
   expect(await terminal.find({ type: 'Text', text: /^✕ / })).toBeDefined()
 })
 
-test('리플이 greets in setup and quick settings and waits in empty panes, never among running agents', async ($, on) => {
+test('the state glyph heads setup only where it says something; the panels and empty panes have no picture', async ($, on) => {
   const noop = () => undefined
   const setupActions = { patch: noop, jevKey: noop, testJev: noop, openAllSettings: noop, back: noop, next: noop, finish: noop, skip: noop }
   drawPane(on, 'm-setup-1', (el, surface) => renderSetup(el, frameOf(surface), { step: 1, draft: SETTINGS, jev: { source: 'env', test: { state: 'idle' } } }, setupActions))
@@ -400,18 +404,18 @@ test('리플이 greets in setup and quick settings and waits in empty panes, nev
   drawPane(on, 'm-quick', (el, surface) => renderSettings(el, frameOf(surface), { settings: SETTINGS, jev: { source: null, test: { state: 'idle' } } }, QUICK_ACTIONS))
   drawPane(on, 'm-agents', (el, surface) => renderAgents(el, frameOf(surface, 64), { agents: AGENTS, now: NOW, showDone: true }, { ...AGENT_NOOP, toggleDone: noop }))
   drawPane(on, 'm-agents-empty', (el, surface) => renderAgents(el, frameOf(surface, 64), { agents: [], now: NOW, showDone: false }, { ...AGENT_NOOP, toggleDone: noop }))
-  drawPane(on, 'm-log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: noop }))
-  // It greets and waits at 56 px, and heads the quick settings at 48.
-  const expected: [string, number, string, number][] = [['m-setup-1', 1, 'var(--accent)', 56], ['m-setup-4', 1, 'var(--ok)', 56], ['m-quick', 1, 'var(--accent)', 48], ['m-agents', 0, '', 0], ['m-agents-empty', 1, 'var(--accent)', 56], ['m-log-empty', 1, 'var(--accent)', 56]]
+  drawPane(on, 'm-log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: noop, close: noop }))
+  // Setup waits on each step and is done at the end; nothing else carries a glyph (2026-11-30: no mascot, no mark for its own sake).
+  const expected: [string, number, string, number][] = [['m-setup-1', 1, 'var(--accent)', 32], ['m-setup-4', 1, 'var(--ok)', 32], ['m-quick', 0, '', 0], ['m-agents', 0, '', 0], ['m-agents-empty', 0, '', 0], ['m-log-empty', 0, '', 0]]
   for (const [id, count, tone, size] of expected) {
     const ui = await mount($, id, 'desktop', 64)
-    const found = mascots(await ui.drawn())
+    const found = glyphs(await ui.drawn())
     expect(found.length, id).toBe(count)
     if (tone) expect(String(found[0]!.props?.source).includes('stroke="' + tone + '"'), id).toBe(true)
     if (size) expect(ownPx(found[0]!), id).toBe(size)
     await ui.unmount()
     const terminal = await mount($, id, 'terminal', 64)
-    expect(mascots(await terminal.drawn()).length, id).toBe(0)
+    expect(glyphs(await terminal.drawn()).length, id).toBe(0)
     await terminal.unmount()
   }
 })
@@ -433,7 +437,7 @@ test('quick settings draw on both surfaces with only session controls', async ($
     } else {
       expect((await ui.find({ type: 'Text', text: 'Quick settings' }))?.props.bold).toBe(true)
       expect(await ui.find({ type: 'Text', text: 'ClaudeRipple' })).toBeDefined()
-      // 리플이 says what the settings do now.
+      // The head says what the settings do now.
       expect(await ui.find({ type: 'Text', text: 'Jev picks the effort for every prompt.' })).toBeDefined()
     }
     for (const key of [...QUICK_KEYS, 'all-settings', 'close']) expect(await ui.find({ key }), surface + ' ' + key).toBeDefined()
@@ -535,7 +539,7 @@ test('band, settings and log pictures stay within the SVG limit on every surface
     const variants: [string, Draw][] = [
       ['band', (el, surface) => renderBand(el, frame(surface), { ...DASH, effortMenu: true }, BAND_ACTIONS)],
       ['settings', (el, surface) => renderSettings(el, frame(surface), { settings: SETTINGS, jev: { source: null, test: { state: 'idle' } } }, QUICK_ACTIONS)],
-      ['log', (el, surface) => renderLog(el, frame(surface), { rows: logRows, mineOnly: false }, { toggleScope: () => undefined })],
+      ['log', (el, surface) => renderLog(el, frame(surface), { rows: logRows, mineOnly: false }, { toggleScope: () => undefined, close: () => undefined })],
     ]
     for (const [name, draw] of variants) {
       const id = [name, skin, appearance, columns].join('-')
@@ -1046,8 +1050,8 @@ test('the log pane lists this session\'s verdicts among its requests, a fallback
     { at: Date.parse('2026-10-10T13:19:09'), for: 'prompt' as const, asked: 'jev' as const, by: 'jev' as const, ms: 610, effort: 'low' as const, sure: 0.94 },
     { at: Date.parse('2026-10-10T13:20:00'), for: 'prompt' as const, asked: 'jev' as const, by: 'haiku' as const, ms: 3400, effort: 'medium' as const, error: 'Jev timed out' },
   ]
-  drawPane(on, 'log-judges', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true, judges }, { toggleScope: () => undefined }))
-  drawPane(on, 'log-all', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: false, judges }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-judges', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true, judges }, { toggleScope: () => undefined, close: () => undefined }))
+  drawPane(on, 'log-all', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: false, judges }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-judges', surface, 80)
     expect(await ui.find({ type: 'Text', text: 'Effort judge' }), surface).toBeDefined()
@@ -1070,8 +1074,8 @@ test('the log pane keeps its content', async ($, on) => {
     { at: '2026-10-10T13:19:10', source: 'gpt-6-1-sol@high', target: 'gpt-6.1-sol', provider: 'chatgpt', status: 200, ok: true, ms: 2140, effort: 'high', usage: { input: 3000, cached: 41_000, output: 900 }, mine: true },
     { at: '2026-10-10T13:18:55', source: 'deepseek-v4.1-flash', target: 'deepseek-v4.1-flash', provider: 'opencode-go', status: 429, ok: false, ms: 310, note: 'rate limited', mine: false },
   ]
-  drawPane(on, 'log', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: false }, { toggleScope: fn('scope') }))
-  drawPane(on, 'log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: fn('scope') }))
+  drawPane(on, 'log', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: false }, { toggleScope: fn('scope'), close: fn('close') }))
+  drawPane(on, 'log-empty', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: [], mineOnly: true }, { toggleScope: fn('scope'), close: fn('close') }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log', surface, 64)
     expect(await ui.find({ type: 'Text', text: 'gpt-6.1-sol (gpt-6-1-sol)' })).toBeDefined()
@@ -1080,10 +1084,12 @@ test('the log pane keeps its content', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: '✕ 429' }), "ui { type: 'Text', text: '✕ 429' } " + surface).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'rate limited' }), "ui { type: 'Text', text: 'rate limited' } " + surface).toBeDefined()
     await ui.press({ key: 'scope' })
+    await ui.press({ key: 'log-close' })
     const empty = await mount($, 'log-empty', surface, 64)
     expect(await empty.find({ type: 'Text', text: 'No model requests yet.' }), "empty { type: 'Text', text: 'No model requests yet.' } " + surface).toBeDefined()
+    await empty.press({ key: 'log-close' })
   }
-  expect(calls).toEqual(['scope', 'scope'])
+  expect(calls).toEqual(['scope', 'close', 'close', 'scope', 'close', 'close'])
 })
 
 test('a log row names its account by the local part of the email, as the limits pane does', async ($, on) => {
@@ -1091,7 +1097,7 @@ test('a log row names its account by the local part of the email, as the limits 
     { at: '2026-11-10T09:00:00', source: 'claude-opus-5-5', target: 'claude-opus-5-5', provider: 'anthropic', status: 200, ok: true, ms: 1200, accountLabel: 'work@example.com', mine: true },
     { at: '2026-11-10T08:59:00', source: 'claude-opus-5-5', target: 'claude-opus-5-5', provider: 'anthropic', status: 200, ok: true, ms: 1200, accountLabel: 'Claude account 2', mine: true },
   ]
-  drawPane(on, 'log-accounts', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-accounts', (el, surface) => renderLog(el, frameOf(surface, 80), { rows, mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-accounts', surface, 80)
     expect(await ui.find({ type: 'Text', text: 'work' }), surface).toBeDefined()
@@ -1108,8 +1114,8 @@ test('a request made on the Fast tier shows FAST beside its effort, and no other
     { ...base, at: '2026-10-10T13:18:55' },
     { ...base, at: '2026-10-10T13:18:40', requestedTier: 'flex' },
   ]
-  drawPane(on, 'log-fast', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: true }, { toggleScope: () => undefined }))
-  drawPane(on, 'log-fast-none', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: rows.slice(1), mineOnly: true }, { toggleScope: () => undefined }))
+  drawPane(on, 'log-fast', (el, surface) => renderLog(el, frameOf(surface, 64), { rows, mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
+  drawPane(on, 'log-fast-none', (el, surface) => renderLog(el, frameOf(surface, 64), { rows: rows.slice(1), mineOnly: true }, { toggleScope: () => undefined, close: () => undefined }))
   for (const surface of SURFACES) {
     const ui = await mount($, 'log-fast', surface, 64)
     // One badge for the one priority request, on the effort line (the line after the model's).
@@ -1153,7 +1159,7 @@ function presses(tree: unknown): { key: string; over: boolean }[] {
   return out
 }
 
-test('every picture is a plain image, 리플이 the one face, and every blank press lies over a drawn control', async ($, on) => {
+test('every picture is a plain image, a card has one state glyph, and every blank press lies over a drawn control', async ($, on) => {
   // Each Svg is a new <img> (or, interactive, a frame that reloads blank) on every desktop redraw
   // (parts.tsx). A control is drawn (art.ts) and takes its press from a blank native button laid
   // over it (kit.tsx), never from a blank button over nothing.
@@ -1171,7 +1177,8 @@ test('every picture is a plain image, 리플이 the one face, and every blank pr
     const ui = await mount($, id, 'desktop', 64)
     const tree = await ui.drawn()
     walk(tree, n => { if (n.type === 'Svg') expect(n.props?.isInteractive, id).toBeFalsy() })
-    expect(mascots(tree).length, id).toBe(1)
+    // The quick settings have none: their head is words.
+    expect(glyphs(tree).length, id).toBe(id === 'one-quick' ? 0 : 1)
     for (const press of presses(tree)) expect(press.over, id + ' ' + press.key).toBe(true)
     await ui.unmount()
   }
@@ -1215,7 +1222,7 @@ test('no drawing cuts its text, but for the agent card\'s title and model name, 
   const settingsActions = QUICK_ACTIONS
   const cases: [string, Draw][] = [
     ['cut-quick', (el, surface) => renderSettings(el, frameOf(surface, 60, 30), { settings: SETTINGS, jev: { source: null, test: { state: 'fail', message: 'key rejected (401) '.repeat(4) } } }, settingsActions)],
-    ['cut-log', (el, surface) => renderLog(el, frameOf(surface, 40), { rows: [{ at: '2026-10-10T13:19:10', source: 'a-very-long-requested-model-name@high', target: 'another-very-long-routed-model-name', provider: 'opencode-go', status: 200, ok: true, ms: 2140 }], mineOnly: false }, { toggleScope: noop })],
+    ['cut-log', (el, surface) => renderLog(el, frameOf(surface, 40), { rows: [{ at: '2026-10-10T13:19:10', source: 'a-very-long-requested-model-name@high', target: 'another-very-long-routed-model-name', provider: 'opencode-go', status: 200, ok: true, ms: 2140 }], mineOnly: false }, { toggleScope: noop, close: noop })],
     ...ALERTS.map((alert, i): [string, Draw] => ['cut-alert-' + i, (el, surface) => renderAlert(el, frameOf(surface, 40), alert, { compact: noop, clear: noop, dismiss: noop, toggleSave: noop, openSettings: noop, noteInput: noop, toggleTidy: noop, pickCompactModel: noop, copy: noop })]),
   ]
   for (const [id, draw] of cases) drawPane(on, id, draw)
@@ -1325,18 +1332,28 @@ test('while it works the current runs along the capsule\'s true bottom, in a pic
   }
 })
 
-test('리플이 acts out the band: thinking, working, drowsy, asleep or idle, one fixed source per mood in a slot that never moves', async ($, on) => {
+test('the band\'s glyph says what it is doing: waiting, working, error, warning, fading, asleep or still, one fixed source per state in a slot that never moves', async ($, on) => {
   const cache = (minutes: number) => ({ cache: { expiresAt: NOW + minutes * 60_000 - 1, ttlMs: 3_600_000 } })
+  const limit = (percent: number, extras: string[] = ['context', 'limits']) => ({ limit: { kind: 'five_hour', percent, save: false }, extras })
   const cases: [string, DashboardView, ReturnType<typeof bandMood>][] = [
-    ['idle', DASH, { face: 'calm', dim: false }],
-    ['deciding', { ...DASH, effort: { level: null, mode: 'deciding' }, isWorking: true }, { face: 'thinking', dim: false }],
-    ['working', { ...DASH, isWorking: true, ...cache(2) }, { face: 'working', dim: false }],
-    ['drowsy-4', { ...DASH, ...cache(4) }, { face: 'drowsy', dim: false }],
-    ['drowsy-2', { ...DASH, ...cache(2) }, { face: 'drowsy', dim: false }],
-    ['held', { ...DASH, ...cache(2), warm: { on: true, pings: 1, cost: 0 } }, { face: 'calm', dim: false }],
-    ['short-life', { ...DASH, cache: { expiresAt: NOW + 3 * 60_000, ttlMs: 300_000 } }, { face: 'calm', dim: false }],
-    ['asleep', { ...DASH, cache: { expiresAt: NOW - 1, ttlMs: 3_600_000 } }, { face: 'sleepy', dim: false }],
-    ['off', { ...DASH, effort: { level: 'high', mode: 'off' } }, { face: 'calm', dim: true }],
+    ['idle', DASH, { signal: 'idle', dim: false }],
+    ['deciding', { ...DASH, effort: { level: null, mode: 'deciding' }, isWorking: true }, { signal: 'waiting', dim: false }],
+    ['working', { ...DASH, isWorking: true, ...cache(2), ...limit(97) }, { signal: 'working', dim: false }],
+    ['router-down', { ...DASH, isWorking: true, route: null, notice: STRINGS.en['band.routerDown'], noticeKind: 'down' }, { signal: 'error', dim: false }],
+    ['router-restart', { ...DASH, route: null, notice: STRINGS.en['band.routerRestart'], noticeKind: 'restart' }, { signal: 'idle', dim: false }],
+    ['failed', { ...DASH, route: { ...DASH.route!, ok: false, status: '529' }, ...limit(97) }, { signal: 'error', dim: false }],
+    ['resent', { ...DASH, route: { ...DASH.route!, ok: false, resent: true, status: '429' } }, { signal: 'idle', dim: false }],
+    ['limit-79', { ...DASH, ...limit(79) }, { signal: 'idle', dim: false }],
+    ['limit-86', { ...DASH, ...limit(86), ...cache(2), effort: { level: 'high', mode: 'off' } }, { signal: 'warning', dim: false, percent: 85 }],
+    ['limit-84', { ...DASH, ...limit(84) }, { signal: 'warning', dim: false, percent: 85 }],
+    ['limit-97', { ...DASH, ...limit(97) }, { signal: 'alarm', dim: false, percent: 95 }],
+    ['limit-unshown', { ...DASH, ...limit(97, ['context']) }, { signal: 'idle', dim: false }],
+    ['drowsy-4', { ...DASH, ...cache(4) }, { signal: 'fading', dim: false }],
+    ['drowsy-2', { ...DASH, ...cache(2) }, { signal: 'fading', dim: false }],
+    ['held', { ...DASH, ...cache(2), warm: { on: true, pings: 1, cost: 0 } }, { signal: 'idle', dim: false }],
+    ['short-life', { ...DASH, cache: { expiresAt: NOW + 3 * 60_000, ttlMs: 300_000 } }, { signal: 'idle', dim: false }],
+    ['asleep', { ...DASH, cache: { expiresAt: NOW - 1, ttlMs: 3_600_000 } }, { signal: 'asleep', dim: false }],
+    ['off', { ...DASH, effort: { level: 'high', mode: 'off' } }, { signal: 'idle', dim: true }],
   ]
   for (const [id, view, mood] of cases) {
     expect(bandMood(frameOf('desktop'), view), id).toEqual(mood)
@@ -1346,21 +1363,77 @@ test('리플이 acts out the band: thinking, working, drowsy, asleep or idle, on
   for (const [id, , mood] of cases) {
     const ui = await mount($, 'mood-' + id, 'desktop')
     const tree = await ui.drawn()
-    const found = mascots(tree)
+    const found = glyphs(tree)
     expect(found.length, id).toBe(1)
-    expect(ownPx(found[0]!), id).toBe(BAND_RIPPLE)
+    expect(ownPx(found[0]!), id).toBe(BAND_SIGNAL)
     expect(found[0]!.props?.isInteractive, id).toBeFalsy()
     sources[id] = String(found[0]!.props?.source)
     // Drawn for the capsule's dark water whatever the app's theme.
-    expect(sources[id], id).toBe(rippleSource(mood.face, BAND_RIPPLE, 'dark', undefined, mood.dim))
-    // The mini drawing below 34 px: every part in the tone, no ink face.
-    expect(/="var\(--ink\)"/.test(sources[id]!), id).toBe(false)
-    expect((await ui.find({ type: 'Box', key: 'band-crest' }))?.props.width, id).toBe(CREST_CELLS)
+    expect(sources[id], id).toBe(signalSource(mood.signal, BAND_SIGNAL, 'dark', mood.percent, mood.dim))
+    expect((await ui.find({ type: 'Box', key: 'band-signal' }))?.props.width, id).toBe(SIGNAL_CELLS)
     await ui.unmount()
   }
-  // The source changes with the mood alone: four minutes or two, drowsy is one picture.
+  // The source changes with the state alone: four minutes or two, fading is one picture, and a
+  // window at 84% or 86% one gauge.
   expect(sources['drowsy-4']).toBe(sources['drowsy-2'])
-  expect(new Set(Object.values(sources)).size).toBe(6)
+  expect(sources['limit-84']).toBe(sources['limit-86'])
+  expect(sources['limit-97']!.includes('var(--bad)')).toBe(true)
+  expect(sources['limit-86']!.includes('var(--warn)')).toBe(true)
+  expect(new Set(Object.values(sources)).size).toBe(9)
+})
+
+test('the glyph reads the router-down state, not the words of the notice', () => {
+  // The notice was written in Korean and the frame is English (a language switched between the poll
+  // and the draw): the words differ, the state is the same.
+  const ko = { ...DASH, route: null, notice: STRINGS.ko['band.routerDown'], noticeKind: 'down' as const }
+  expect(bandMood(frameOf('desktop'), ko)).toEqual({ signal: 'error', dim: false })
+  // A notice that is not the router down is not red whatever it says, and a cleared one is not either.
+  expect(bandMood(frameOf('desktop'), { ...ko, noticeKind: 'restart' })).toEqual({ signal: 'idle', dim: false })
+  expect(bandMood(frameOf('desktop'), { ...ko, notice: null, noticeKind: null })).toEqual({ signal: 'idle', dim: false })
+})
+
+test('a request the person stopped does not turn the glyph red, and the next one that succeeds leaves it still', () => {
+  const record: StatusRequest = { at: '2026-10-10T13:19:10', source: 'gpt-6-1-sol@high', target: 'gpt-6.1-sol', provider: 'chatgpt', status: 200, ok: true, ms: 2140 }
+  // The router logs a cancelled request as ok:false with status "aborted" (proxy.ts finish).
+  const stopped = routeOf({ ...record, ok: false, status: 'aborted', note: 'client closed' })
+  expect(stopped).toMatchObject({ ok: false, aborted: true })
+  expect(routeOf({ ...record, ok: false, status: 529 }).aborted).toBeUndefined()
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: stopped })).toEqual({ signal: 'idle', dim: false })
+  // A real failure still turns it red, and the next success replaces the last route and clears it.
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: routeOf({ ...record, ok: false, status: 529 }) })).toEqual({ signal: 'error', dim: false })
+  expect(bandMood(frameOf('desktop'), { ...DASH, route: routeOf(record) })).toEqual({ signal: 'idle', dim: false })
+})
+
+test('the glyph\'s quota gauge reads the windows the band draws, not the host session\'s own reading', () => {
+  const host = { kind: 'five_hour' as const, percent: 97, save: false }
+  // The host is logged into account A (97%); the band shows the chosen account B (32%).
+  const chosen: DashboardView = {
+    ...DASH,
+    extras: ['limits'],
+    limit: host,
+    bandLimits: [{ provider: 'claude', show: 'accounts', accounts: ['b'] }],
+    limits: [
+      { provider: 'claude', account: 0, accountId: 'a', kind: 'five_hour', label: '', percent: 97 },
+      { provider: 'claude', account: 1, accountId: 'b', inUse: true, kind: 'five_hour', label: '', percent: 32 },
+    ],
+  }
+  expect(bandMood(frameOf('desktop'), chosen)).toEqual({ signal: 'idle', dim: false })
+  // A session on GPT: the host has no Claude reading, and the band shows GPT at 98%.
+  const gpt: DashboardView = {
+    ...DASH,
+    extras: ['limits'],
+    limit: null,
+    limits: [
+      { provider: 'claude', account: 0, kind: 'five_hour', label: '', percent: 10 },
+      { provider: 'openai', account: 0, kind: 'five_hour', label: '', percent: 98 },
+    ],
+  }
+  expect(bandMood(frameOf('desktop'), gpt)).toEqual({ signal: 'alarm', dim: false, percent: 100 })
+  // The hottest drawn window sets the gauge; Claude's own at 86% is amber while GPT's 40% is not.
+  const amber: DashboardView = { ...gpt, limits: [{ ...gpt.limits![0]!, percent: 86 }, { ...gpt.limits![1]!, percent: 40 }] }
+  expect(bandMood(frameOf('desktop'), amber)).toEqual({ signal: 'warning', dim: false, percent: 85 })
+  // Limits hidden from the band: no quota state, whatever the host reads.
+  expect(bandMood(frameOf('desktop'), { ...chosen, extras: ['context'] })).toEqual({ signal: 'idle', dim: false })
 })
 
 /** Each fact's slot width and each control's label, by key, as drawn. */

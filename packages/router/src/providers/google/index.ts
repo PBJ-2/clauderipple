@@ -39,6 +39,7 @@ import { antigravityQuotaScope, GoogleUsage, type QuotaGroup } from "./usage.ts"
 import { ANTIGRAVITY_PROMPT_REFUSAL_MESSAGE, isAntigravityPromptRefusal } from "./prompt-refusal.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { RequestKind } from "../../routing.ts";
+import { drained, mayPing } from "../stream-writer.ts";
 
 const PING_MS = 15_000;
 /** How long the CCA model list is reused before asking again. */
@@ -987,13 +988,15 @@ export class GoogleAdapter {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
       for (const event of mapper.start()) bytes += write(res, formatSse(event));
       ping = setInterval(() => {
-        if (!res.writableEnded) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
+        if (mayPing(res)) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
       }, PING_MS);
     }
 
     try {
       if (wantStream) {
         for (;;) {
+          // A client that is not reading holds the upstream where it is (the native relay's contract).
+          await drained(res);
           const { done, value } = await reader.read();
           if (done) break;
           for (const raw of parser.feed(decoder.decode(value, { stream: true }))) {

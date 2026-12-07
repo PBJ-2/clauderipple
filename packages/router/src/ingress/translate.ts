@@ -457,6 +457,8 @@ export class ResponsesEventMapper {
   readonly output: OutputItem[] = [];
   usage: OpenAiUsage = { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0, total_tokens: 0 };
   stopReason: string | null = null;
+  /** Set when the upstream reported an error (an `error` event, or an error envelope on a 200): the turn failed, whatever else arrived. */
+  failure: { message: string; type: string } | null = null;
   /**
    * The answer was cut short, so the client must not read it as finished: the output ceiling was hit
    * (`max_tokens`) or the context window ran out (`model_context_window_exceeded`, which a larger
@@ -475,8 +477,11 @@ export class ResponsesEventMapper {
 
   private summary = "";
   private readonly compaction: boolean;
+  /** Applied to an upstream error message before it is recorded or emitted: an upstream may echo the credential it was given. */
+  private readonly redact: (text: string) => string;
 
-  constructor(model: string, translation?: ToolTranslation, compaction = false) {
+  constructor(model: string, translation?: ToolTranslation, compaction = false, redact: (text: string) => string = (text) => text) {
+    this.redact = redact;
     this.model = model;
     this.translation = translation;
     this.compaction = compaction;
@@ -616,7 +621,9 @@ export class ResponsesEventMapper {
     if (type === "message_stop") return [...out, ...this.finish(true)];
     if (type === "error") {
       const error = object(event.error);
-      return [...out, ...this.settleTool(), { type: "error", error: { message: string(error?.message) ?? "Anthropic upstream error", type: string(error?.type) ?? "api_error", code: null } }];
+      const failure = { message: this.redact(string(error?.message) ?? "Anthropic upstream error"), type: string(error?.type) ?? "api_error" };
+      this.failure = failure;
+      return [...out, ...this.settleTool(), { type: "error", error: { ...failure, code: null } }];
     }
     return out;
   }
@@ -706,12 +713,25 @@ export function responsesToChatCompletion(mapper: ResponsesEventMapper): Json {
   };
 }
 
+const toolIndexCache = new WeakMap<ResponsesEventMapper, { scanned: number; indexes: Map<string, number> }>();
+
+/** The Chat index of each function_call item, extended as the mapper's output grows rather than rebuilt per call. */
+function chatToolIndexes(mapper: ResponsesEventMapper): Map<string, number> {
+  let entry = toolIndexCache.get(mapper);
+  if (!entry) toolIndexCache.set(mapper, entry = { scanned: 0, indexes: new Map() });
+  for (; entry.scanned < mapper.output.length; entry.scanned++) {
+    const item = mapper.output[entry.scanned]!;
+    if (item.type === "function_call") entry.indexes.set(item.id, entry.indexes.size);
+  }
+  return entry.indexes;
+}
+
 /** Convert Responses mapper events to OpenAI Chat Completions streaming chunks. */
 export function responsesEventsToChatChunks(events: Json[], mapper: ResponsesEventMapper): Json[] {
   const chunks: Json[] = [];
   const chatId = `chatcmpl_${mapper.responseId.slice(5)}`;
   // Chat indexes count tool calls only, not Responses output items or Anthropic content blocks.
-  const toolIndexes = new Map(mapper.output.filter((item) => item.type === "function_call").map((item, index) => [item.id, index]));
+  const toolIndexes = chatToolIndexes(mapper);
   for (const event of events) {
     const type = string(event.type);
     const base = { id: chatId, object: "chat.completion.chunk", created: mapper.created, model: mapper.model };
@@ -724,6 +744,10 @@ export function responsesEventsToChatChunks(events: Json[], mapper: ResponsesEve
     } else if (type === "response.function_call_arguments.delta") {
       const index = toolIndexes.get(string(event.item_id) ?? "");
       if (index !== undefined) chunks.push({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index, function: { arguments: string(event.delta) ?? "" } }] }, finish_reason: null }] });
+    } else if (type === "error") {
+      // OpenAI's own streams report a failure as a data chunk holding `error`; without it the client
+      // only sees the stream stop.
+      chunks.push({ error: { ...(object(event.error) ?? {}), param: null } });
     } else if (type === "response.completed" || type === "response.incomplete") {
       const hasTools = mapper.output.some((item) => item.type === "function_call");
       chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: mapper.truncated ? "length" : hasTools ? "tool_calls" : "stop" }], usage: { prompt_tokens: mapper.usage.input_tokens, prompt_tokens_details: mapper.usage.input_tokens_details, completion_tokens: mapper.usage.output_tokens, total_tokens: mapper.usage.total_tokens } });

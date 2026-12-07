@@ -145,3 +145,55 @@ test("a shell's output that quotes a worker's launch words launched nothing", ()
   activity.result("agent", true, "Async agent launched successfully\nagentId: real-worker", 10, {});
   assert.deepEqual(activity.active.map(task => [task.id, task.kind]), [["real-worker", "agent"]]);
 });
+
+test("a SendMessage that resumes an ended worker runs it again until its next notification; one to a running worker changes nothing", () => {
+  const activity = new BackgroundActivity();
+  launch(activity, "agent", "Agent", { description: "Review", run_in_background: true }, { isAsync: true, agentId: "ace" });
+  activity.notice("<task-notification><task-id>ace</task-id><status>completed</status></task-notification>", 20);
+  assert.deepEqual(activity.history.map(task => [task.id, task.state, task.endedAt]), [["ace", "done", 20]]);
+  // A message to a worker still running names no resumed id.
+  launch(activity, "early", "SendMessage", { to: "ace" }, { success: true, message: "Message queued" });
+  assert.equal(activity.active.length, 0);
+  // The resume result comes as the record's structured result, or as the text an SDK event carries.
+  activity.call("send", "SendMessage", { to: "ace", message: "go on" });
+  activity.result("send", true, "{}", 30, { success: true, message: "Resuming agent ace", resumedAgentId: "ace", revivedAgentId: "ace" });
+  assert.deepEqual(activity.active.map(task => [task.id, task.sub, task.state, task.startedAt, task.endedAt ?? null]), [["ace", "sub-agent", "running", 30, null]]);
+  assert.equal(activity.history.length, 0);
+  // A repeated message to it, now running, keeps its start.
+  launch(activity, "again", "SendMessage", { to: "ace" }, { success: true, resumedAgentId: "ace" });
+  assert.equal(activity.active[0]?.startedAt, 30, "a message to a worker already running again restarts nothing");
+  activity.notice("<task-notification><task-id>ace</task-id><status>failed</status></task-notification>", 50);
+  assert.deepEqual(activity.history.map(task => [task.id, task.state, task.endedAt]), [["ace", "failed", 50]]);
+  // Resumed once more from the text form alone.
+  activity.call("third", "SendMessage", { to: "ace" });
+  activity.result("third", true, JSON.stringify({ success: true, resumedAgentId: "ace" }), 60);
+  assert.deepEqual(activity.active.map(task => [task.state, task.startedAt]), [["running", 60]]);
+  // The SDK event path: the worker's subagent events agree, and an event after the resume keeps its start.
+  const sdk = new BackgroundActivity();
+  const accept = (event: Parameters<BackgroundActivity["accept"]>[0]) => sdk.accept(event, text => String(text));
+  accept({ kind: "subagent", toolUseId: "w", sub: "sub-w", description: "Review", model: null, status: "done", steps: 1, at: 5 });
+  accept({ kind: "subagent", toolUseId: "w", sub: "sub-w", description: "Review", model: null, status: "running", steps: 1, at: 9 });
+  assert.deepEqual(sdk.active.map(task => [task.id, task.startedAt]), [["w", 9]]);
+  accept({ kind: "subagent", toolUseId: "w", sub: "sub-w", description: "Review", model: null, status: "running", steps: 2, at: 12 });
+  assert.equal(sdk.active[0]?.startedAt, 9);
+});
+
+test("the overview lists a resumed worker as running; a transcript replay from scratch reaches the same state", () => {
+  const records: unknown[] = [
+    { type: "assistant", timestamp: "2026-12-01T01:00:01Z", message: { content: [{ type: "tool_use", id: "toolu_a", name: "Agent", input: { description: "Review", run_in_background: true } }] } },
+    { type: "user", timestamp: "2026-12-01T01:00:02Z", toolUseResult: { isAsync: true, agentId: "ace" }, message: { content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "launched" }] } },
+    { type: "user", timestamp: "2026-12-01T01:00:10Z", message: { content: "<task-notification><task-id>ace</task-id><tool-use-id>toolu_a</tool-use-id><status>completed</status></task-notification>" } },
+    { type: "assistant", timestamp: "2026-12-01T01:00:20Z", message: { content: [{ type: "tool_use", id: "send", name: "SendMessage", input: { to: "ace" } }] } },
+    { type: "user", timestamp: "2026-12-01T01:00:21Z", toolUseResult: { success: true, resumedAgentId: "ace" }, message: { content: [{ type: "tool_result", tool_use_id: "send", content: "{}" }] } },
+  ];
+  const replay = (upTo: number) => { const tasks = new BackgroundTasks(); for (const record of records.slice(0, upTo)) tasks.accept(JSON.stringify(record)); return tasks; };
+  const ended = replay(3), resumed = replay(5);
+  assert.deepEqual([ended.count, ended.history[0]?.state], [0, "done"]);
+  assert.deepEqual([resumed.count, resumed.list[0]?.startedAt, resumed.history.length], [1, Date.parse("2026-12-01T01:00:21Z"), 0]);
+  const items: TimelineItem[] = [{ type: "subagent", key: "s", ver: "1", toolUseId: "toolu_a", sub: "sub-toolu_a", description: "Review", model: null, status: "running", steps: 0 }];
+  const view = activityOverview(items, resumed.list, resumed.history);
+  assert.deepEqual(view.active.map(task => [task.sub, task.state]), [["sub-toolu_a", "running"]]);
+  assert.deepEqual(view.counts, { running: 1, unknown: 0, done: 0, failed: 0, stopped: 0 });
+  // Before the host list catches up, the timeline row alone still reads running.
+  assert.equal(activityOverview(items).counts.running, 1);
+});

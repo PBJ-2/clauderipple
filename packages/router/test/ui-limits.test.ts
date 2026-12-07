@@ -73,6 +73,7 @@ function limitsUi(api: (path: string) => Promise<unknown>, status: Record<string
   const card = el("div"), desktop = el("div"), header = el("div"), meters = el("div");
   const selectAll = () => [card, desktop, meters].flatMap((root) => findAll(root, (node) => node.attrs["data-quota-windows"] !== undefined));
   const build = new Function("api", "el", "t", "$", "status", "config", "localStorage", "$all", `
+    const CURRENT_LANG = "en";
     let currentConfig = config;
     const stateFor = () => null, chevronIcon = () => null, openProvider = () => {}, refreshProviderUsage = () => {}, chatgptLoginButton = () => el("button", { text: "Sign in" }), chatgptLoginMessage = "", providerLabel = (name) => name, providerTitle = (name) => name, providerDisplayName = (name) => name, offline = () => false, providerHue = () => "#000";
     const svgIcon = () => el("svg", { "aria-hidden": "true" });
@@ -113,6 +114,39 @@ const weekly = { kind: "seven_day", used_percent: 125, window_minutes: 10080, re
 const current = { id: "current", account: 0, inUse: true, at: now, windows: [weekly, five] };
 const connected = { claude: { reachable: true }, gpt: { reachable: true }, other: { reachable: true } };
 
+test("credit balances appear below the account badges on Status and below the meters in Accounts", async () => {
+  const accounts = [
+    { label: "Funded", credits: { has_credits: true, balance: "36031.1100185001" } },
+    { label: "No credits", credits: { has_credits: false, balance: "0" } },
+    { label: "Unlimited", credits: { unlimited: true } },
+    { label: "Unknown", credits: { has_credits: true, balance: "" } },
+    { label: "Unreported" },
+  ].map(({ label, credits }, id) => ({
+    id: String(id), label, source: "codex", ...(id === 0 ? { state: "cooling", cooldownSeconds: 240 } : { state: "ready" }),
+    quota: { at: now, credits, rate_limits: { primary: five } },
+  }));
+  const limits = { providers: [{ type: "chatgpt", provider: "gpt", accounts: accounts.map(({ id }) => ({ id, at: now, windows: [five] })) }] };
+  const status = { providers: connected, chatgpt: { accounts: { gpt: accounts } } };
+  const ui = limitsUi(async (route) => route === "/api/limits" ? limits : {}, status);
+  await ui.refresh();
+  const target = el("div");
+  const expected = ["36,031.11 credits remaining", null, "Unlimited credits", null, null];
+  for (const remaining of [false, true]) {
+    ui.setQuotaRemaining(remaining);
+    ui.renderChatgptAccountRows(target, { accounts }, "gpt", 0);
+    const rows = findAll(ui.card, hasClass("limits-account"));
+    const cards = findAll(target, hasClass("account-card-copy"));
+    assert.deepEqual(rows.map((row) => findAll(row, hasClass("limits-credits"))[0]?.attrs.text ?? null), expected);
+    assert.deepEqual(cards.map((card) => findAll(card, hasClass("account-credits"))[0]?.attrs.text ?? null), expected);
+    const head = findAll(rows[0]!, hasClass("limits-account-head"))[0]!;
+    const badge = head.children.findIndex(hasClass("limits-badges"));
+    assert.ok(badge >= 0 && text(head.children[badge]!).includes("available again in 4m"));
+    assert.ok(hasClass("limits-credits")(head.children[badge + 1]!));
+    const meter = cards[0]!.children.findIndex(hasClass("account-meters"));
+    assert.ok(meter >= 0 && hasClass("account-credits")(cards[0]!.children[meter + 1]!));
+  }
+});
+
 test("Status's header toggle stays mounted and changes figures, not account states or source data", async () => {
   const accounts = [
     { id: "a", label: "Work", inUse: true, stale: true, windows: [{ ...five, used_percent: 93 }] },
@@ -143,6 +177,7 @@ test("Status's header toggle stays mounted and changes figures, not account stat
     assert.equal(button.title, t(remaining ? "quota.showUsed" : "quota.showRemaining"));
     const values = remaining ? [7, 0] : [93, 100];
     assert.deepEqual(findAll(ui.card, (node) => node.attrs.role === "progressbar").map((node) => node.attrs["aria-valuenow"]), values);
+    assert.deepEqual(findAll(ui.card, hasClass("limits-window-figure")).map(text), remaining ? ["7% remaining", "0% remaining"] : ["93% used", "100% used"]);
     assert.deepEqual(findAll(meters, hasClass("meter-fill")).map((node) => node.style.width), values.map((n) => `${n}%`));
     assert.equal(meters.attrs["aria-label"], ui.quotaWindowsText(accounts.flatMap((account) => account.windows)));
     assert.deepEqual(markers(), originalMarkers);
@@ -181,7 +216,7 @@ test("toggling account meters keeps their original reset instants as the clock a
     assert.deepEqual(resets(), initialResets, "toggling must not move a full window's reset into the future");
     assert.ok(String(meters.title).includes(expectedReset));
     assert.equal(meters.attrs["aria-label"], meters.title);
-    assert.deepEqual(findAll(meters, hasClass("account-meter-figure")).map(text), remaining ? ["0% remaining", "0% remaining", "18% remaining", "0% remaining"] : ["100%", "100%", "82%", "100%"]);
+    assert.deepEqual(findAll(meters, hasClass("account-meter-figure")).map(text), remaining ? ["0% remaining", "0% remaining", "18% remaining", "0% remaining"] : ["100% used", "100% used", "82% used", "100% used"]);
     assert.deepEqual(findAll(meters, hasClass("account-meter")).map((node) => node.attrs.class), tones);
     assert.equal(meters.dataset.quotaWindows, stored);
   }
@@ -278,8 +313,12 @@ test("quota display preference persists locally, tolerates blocked storage and f
   assert.equal(blocked.quotaMeters([{ used_percent: NaN }, { used_percent: Infinity }]), null);
   assert.match(text(blocked.quotaMeters([{ used_percent: 125 }])!), /0% remaining/);
   for (const dict of Object.values(dictionaries)) {
-    for (const key of ["quota.remainingLine", "quota.showUsed", "quota.showRemaining", "providers.usage", "providers.remaining"]) assert.ok(dict[key]);
+    for (const key of ["quota.line", "quota.remainingLine", "quota.showUsed", "quota.showRemaining", "providers.usage", "providers.remaining"]) assert.ok(dict[key]);
   }
+  const ko = dictionaries.ko!;
+  assert.equal(ko["quota.line"]?.replace("{window}", "").replace("{percent}", "100").trim(), "100% 사용");
+  assert.equal(ko["quota.remainingLine"]?.replace("{window}", "").replace("{percent}", "100").trim(), "100% 남음");
+  assert.equal(ko["health.quota"]?.replace("{percent}", "100").replace("{reset}", ""), "100% 사용");
 });
 
 test("the used/remaining toggle reaches the one-line quota text and the overview's usage heading, and redraws the open overview", () => {
@@ -330,7 +369,7 @@ test("Status replaces subscription text lines with per-account gauges, leaving o
   assert.deepEqual(findAll(gpt, (node) => node.attrs.role === "progressbar").map((bar) => bar.attrs["aria-label"]), ["GPT · Weekly", "GPT · 5-hour"]);
   assert.equal(findAll(ui.card, (node) => node.attrs.text === "Active").length, 1);
   assert.match(text(ui.card.children[0]!), /23%/);
-  assert.doesNotMatch(text(ui.card.children[1]!), /used/);
+  assert.equal(findAll(ui.card.children[1]!, (node) => node.attrs.text === "23% used").length, 1, "the gauge replaces the duplicate text quota");
   assert.match(text(ui.card.children[2]!), /23%/, "a provider outside the view keeps its text quota");
   assert.equal(findAll(ui.card, (node) => node.attrs.text === "Connected").length, 3);
 });

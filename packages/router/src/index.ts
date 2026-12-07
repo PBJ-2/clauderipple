@@ -36,6 +36,7 @@ import { RemoteTunnels, proxyConnectHost } from "./remote-tunnel.ts";
 import { syncContextWindows } from "./context-windows.ts";
 import { reconcileIdleCompaction } from "./mod-settings.ts";
 import { applyProcessPriority } from "./process-priority.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
 
 // Startup timing. Claude Desktop routes *all* its traffic through us in picker mode, so every
 // second before the socket is open is a second the app cannot reach anything (ERR_PROXY_-
@@ -219,9 +220,13 @@ function beginDrain(reason: string): void {
     proxy.drain(DRAIN_MS, () => {}),
     ingress.drain(DRAIN_MS, () => {}),
   ])
-    .then(() => {
+    .then(async () => {
       const left = proxy.stats.messagesInFlight + ingress.stats.messagesInFlight;
       if (left !== lastReported) log!.info(`drain complete, exiting (model calls still open: ${left})`);
+      // Each drain has waited for its own rows; this is the last stage, for what was written since (this
+      // line, the tunnels' and the updater's) and for the request history, in the files before the exit.
+      // Bounded: a disk that stalls must not carry the restart past the 120 s its command waits.
+      await flushWithin(DRAIN_FLUSH_MS, requests, log!);
       // The sleep bit is left as it is (awake.ts header): the successor reconciles it within one
       // tick, and the journal carries the working window across the restart.
       tether.stop();

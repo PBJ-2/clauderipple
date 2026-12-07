@@ -48,6 +48,8 @@ export type RouteView = {
   ok: boolean
   resent: boolean
   status: string
+  /** The person cancelled the request (the router logs it "aborted", not ok): not a failure to show. */
+  aborted?: true
   effort?: string
   /** Prompt tokens read from cache, in percent. */
   cachePct?: number
@@ -90,6 +92,8 @@ export type DashboardView = {
   route: RouteView | null
   /** A line from the router side ("router not answering"), shown in place of the route. */
   notice: string | null
+  /** Which state the notice is: the router not answering (`down`) or restarted (`restart`); the glyph reads this, not the words. */
+  noticeKind?: 'down' | 'restart' | null
   auto: boolean
   agents: { live: number; total: number }
   /** Times this chat was compacted (manual, automatic or by the band), shown on the Compact icon. */
@@ -267,6 +271,7 @@ export type LogView = {
 
 export type LogActions = {
   toggleScope: () => void
+  close: () => void
 }
 
 /** The limits pane: every plan window the router answered, grouped by provider account. */
@@ -394,6 +399,7 @@ export function routeOf(record: StatusRequest): RouteView {
     seconds: record.ms / 1000,
   }
   const cache = cachePercent(record.usage)
+  if (String(record.status) === 'aborted') route.aborted = true
   if (record.effort) route.effort = record.effort
   if (cache !== undefined) route.cachePct = cache
   const rate = outputRate(record)

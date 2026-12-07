@@ -1,0 +1,156 @@
+// A Claude app turn's words as Remote Control streams them (sessions.ts DesktopStream, desktop.ts
+// MessageKeys). Measured 2026-12-01: the bridge sends `stream_event` text deltas about every 420 ms,
+// and a durable `assistant` event per block as it closes, while the transcript gets a message's lines
+// only when the whole message has ended.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { reduce, timelineItems } from "../web/timeline.ts";
+import type { SessionEvent } from "../src/protocol.ts";
+
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
+const start = (id: string) => stream({ type: "message_start", message: { id } });
+const textBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+const toolBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_${index}`, name: "Bash", input: {} } });
+const words = (index: number, text: string, parent: string | null = null) => stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } }, parent);
+const stop = (index: number) => stream({ type: "content_block_stop", index });
+const durable = (uuid: string, id: string, content: unknown[]) => ({ type: "assistant", uuid, session_id: bridgeId, parent_tool_use_id: null, message: { id, model: "claude-opus-5-5", content } });
+const transcript = (uuid: string, id: string, block: Record<string, unknown>) => line({ type: "assistant", uuid, sessionId: bridgeId, message: { id, model: "claude-opus-5-5", role: "assistant", content: [block] } });
+
+async function opened(t: import("node:test").TestContext, attached = true) {
+  const appended: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_id, event) => { if (event) appended.push(event); } });
+  f.sessions.log(bridgeId);
+  if (attached) f.sessions.watchAttached(new Set([bridgeId]));
+  await tick(); await tick();
+  return { f, appended };
+}
+const deltas = (events: SessionEvent[]) => events.flatMap(e => e.kind === "delta" ? [`${e.msg}=${e.text}`] : []);
+
+test("a Claude app turn's words reach the log as they are written, and the transcript line replaces that row in place", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "안녕"));
+  await wait(80);
+  f.emitEphemeral(words(0, "하세요"));
+  await wait(80);
+  assert.deepEqual(deltas(appended), ["msg_1:0=안녕", "msg_1:0=하세요"], "each frame's words go out under the block's stream key");
+  f.emit(durable("line-1", "msg_1", [{ type: "text", text: "안녕하세요" }]));
+  f.emitEphemeral(stop(0));
+  await tick();
+  fs.appendFileSync(f.file, transcript("line-1", "msg_1", { type: "text", text: "안녕하세요" }));
+  await f.sessions.pollDesktop();
+  const final = appended.filter(e => e.kind === "assistant");
+  assert.equal(final.length, 1);
+  assert.equal(final[0]!.kind === "assistant" && final[0]!.msg, "msg_1:0", "the line takes the key its words streamed under");
+  // A frame that comes after the line is not drawn twice.
+  f.emitEphemeral(words(0, " 또"));
+  await wait(80);
+  assert.equal(deltas(appended).length, 2, "no delta follows the block's transcript line");
+  const rows = timelineItems(reduce(appended)).filter(item => item.type === "assistant");
+  assert.equal(rows.length, 1, "one row for the streamed words and their line");
+  assert.equal(rows[0]!.type === "assistant" && rows[0]!.text, "안녕하세요");
+  assert.equal(rows[0]!.type === "assistant" && rows[0]!.streaming, false);
+});
+
+test("a message's words wait for the lines of the message before them, so they never stand above its work", async t => {
+  const { f, appended } = await opened(t);
+  // Message 1 ends on a tool call: Remote Control names its line at once, the transcript writes it later.
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(toolBlock(0));
+  f.emit(durable("tool-line", "msg_1", [{ type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "ls" } }]));
+  f.emitEphemeral(stop(0));
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "다음 답"));
+  await wait(150);
+  assert.deepEqual(deltas(appended), [], "the words wait while the earlier line is missing");
+  fs.appendFileSync(f.file, transcript("tool-line", "msg_1", { type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "ls" } }));
+  await wait(200);
+  const kinds = appended.filter(e => e.kind === "assistant" || e.kind === "delta").map(e => e.kind === "delta" ? `delta:${e.msg}` : `assistant:${e.kind === "assistant" ? e.tools.map(tool => tool.id).join() : ""}`);
+  assert.deepEqual(kinds, ["assistant:toolu_a", "delta:msg_2:0"], "the earlier work is in the log before the words that follow it");
+  const shown = timelineItems(reduce(appended)).map(item => item.type).filter(type => type === "toolGroup" || type === "assistant");
+  assert.deepEqual(shown, ["toolGroup", "assistant"]);
+});
+
+test("words do not wait for good on a line that never comes", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emit(durable("lost-line", "msg_1", [{ type: "tool_use", id: "toolu_b", name: "Bash", input: {} }]));
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "기다림"));
+  await wait(150);
+  assert.deepEqual(deltas(appended), []);
+  f.setNow(f.now() + 3_000);
+  await wait(200);
+  assert.deepEqual(deltas(appended), ["msg_2:0=기다림"]);
+});
+
+test("no words go out while no phone views the session; a phone that opens mid-answer gets the words so far", async t => {
+  const { f, appended } = await opened(t, false);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "앞부분 "));
+  await wait(80);
+  assert.deepEqual(deltas(appended), []);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  f.emitEphemeral(words(0, "뒷부분"));
+  await wait(80);
+  assert.deepEqual(deltas(appended), ["msg_1:0=앞부분 뒷부분"]);
+});
+
+test("a worker's own stream and a thinking block are not drawn as the turn's words", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(stream({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }));
+  f.emitEphemeral(stream({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "속생각" } }));
+  f.emitEphemeral(words(1, "일꾼의 말", "toolu_worker"));
+  await wait(80);
+  assert.deepEqual(deltas(appended), []);
+});
+
+test("a text line the stream did not name keeps its place in its message as its key, as the stream counts blocks", async t => {
+  const { f, appended } = await opened(t);
+  // Every line holds one block, in the message's block order: thinking is block 0, the words block 1.
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "think-line", sessionId: bridgeId, message: { id: "msg_9", model: "m", content: [{ type: "thinking", thinking: "", signature: "" }] } })
+    + transcript("text-line", "msg_9", { type: "text", text: "답" }));
+  await f.sessions.pollDesktop();
+  const answer = appended.find(e => e.kind === "assistant");
+  assert.equal(answer?.kind === "assistant" && answer.msg, "msg_9:1");
+});
+
+test("words of a request the CLI gave up and retried leave no row above the retry's answer", async t => {
+  const { f, appended } = await opened(t);
+  // An earlier message shows Remote Control names lines in this session.
+  f.emitEphemeral(start("msg_0"));
+  f.emit(durable("tool-line", "msg_0", [{ type: "tool_use", id: "toolu_a", name: "Bash", input: {} }]));
+  fs.appendFileSync(f.file, transcript("tool-line", "msg_0", { type: "tool_use", id: "toolu_a", name: "Bash", input: {} }));
+  await f.sessions.pollDesktop();
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "끊긴 답"));
+  await wait(80);
+  assert.deepEqual(deltas(appended), ["msg_1:0=끊긴 답"]);
+  // The request failed: no line for msg_1, and the retry streams as a new message.
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "다시 쓴 답"));
+  await wait(80);
+  const shown = timelineItems(reduce(appended)).flatMap(item => item.type === "assistant" && typeof item.text === "string" && item.text.trim() ? [item.text] : []);
+  assert.deepEqual(shown, ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
+});
+
+test("a CLI that never names lines keeps its streamed words until the transcript brings them", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "첫 답"));
+  await wait(80);
+  f.emitEphemeral(start("msg_2"));
+  await wait(20);
+  assert.equal(appended.some(e => e.kind === "assistant"), false, "no row is emptied without evidence the line will not come");
+});

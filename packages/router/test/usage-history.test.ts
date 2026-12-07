@@ -247,3 +247,54 @@ test("an unwritable history path never throws from add", () => {
     assert.equal(log.list(10).length, 2);
   });
 });
+
+test("the last hour counts every request of the hour, not only the newest in the ring", () => {
+  withDir((dir) => {
+    const log = new RequestLog(path.join(dir, "requests.jsonl"), 50);
+    const now = Date.now();
+    for (let i = 0; i < 120; i++) log.add(record(`r${i}`, new Date(now - 30 * 60_000 + i).toISOString(), { usage: usage(1, 0, 1) }));
+    // Beyond the hour never counts.
+    log.add(record("old", new Date(now - 70 * 60_000).toISOString(), { usage: usage(1, 0, 1) }));
+    assert.equal(log.summary(now - HOUR).total.count, 120);
+    // A longer window than the hour kept still reads the ring, as before.
+    assert.equal(log.summary(now - 2 * HOUR).total.count, 50);
+  });
+});
+
+test("the last hour survives a restart from the persisted records", () => {
+  withDir((dir) => {
+    const file = path.join(dir, "requests.jsonl");
+    const now = Date.now();
+    const first = new RequestLog(file);
+    for (let i = 0; i < 5; i++) first.add(record(`r${i}`, new Date(now - 10 * 60_000 + i).toISOString(), { usage: usage(1, 0, 1) }));
+    assert.equal(new RequestLog(file).summary(now - HOUR).total.count, 5);
+  });
+});
+
+test("a range summary stays right as hours close, late records land and the open hour grows", () => {
+  withDir((dir) => {
+    const log = new RequestLog(path.join(dir, "requests.jsonl"));
+    const from = Date.parse("2026-10-20T00:00:00.000Z");
+    const to = Date.parse("2026-10-21T00:00:00.000Z");
+    log.add(record("a", "2026-10-20T10:05:00.000Z", { usage: usage(10, 0, 1), conversation: "a".repeat(32) }));
+    log.add(record("b", "2026-10-20T11:05:00.000Z", { usage: usage(20, 0, 2), conversation: "a".repeat(32) }));
+    log.add(record("c", "2026-10-20T12:05:00.000Z", { usage: usage(5, 0, 3), conversation: "b".repeat(32) }));
+    const first = log.usage(from, to);
+    assert.equal(first.total.count, 3);
+    // The same range again: the closed hours come from the cached sum, the open one is read.
+    assert.deepEqual(log.usage(from, to), first);
+    // The open hour grows, then a late record reaches a closed hour; both show at once.
+    log.add(record("d", "2026-10-20T12:30:00.000Z", { usage: usage(7, 0, 4), conversation: "b".repeat(32) }));
+    log.add(record("e", "2026-10-20T10:50:00.000Z", { usage: usage(1, 0, 1) }));
+    const later = log.usage(from, to);
+    assert.equal(later.total.count, 5);
+    assert.equal(later.total.input, 43);
+    // A fresh log over the same files, with nothing cached, agrees on every figure.
+    const fresh = new RequestLog(path.join(dir, "requests.jsonl")).usage(from, to);
+    assert.deepEqual(fresh.total, later.total);
+    assert.deepEqual(fresh.providers, later.providers);
+    // Narrower ranges pick only their hours.
+    assert.equal(log.usage(Date.parse("2026-10-20T11:00:00.000Z"), Date.parse("2026-10-20T12:00:00.000Z")).total.count, 1);
+    assert.equal(log.usage(Date.parse("2026-10-22T00:00:00.000Z"), Date.parse("2026-10-23T00:00:00.000Z")).total.count, 0);
+  });
+});

@@ -143,13 +143,14 @@ test("a resent request is counted, but neither as a success nor as a failure", (
   }
 });
 
-test("RequestLog rotates once at its configured size and keeps one previous file", () => {
+test("RequestLog rotates once at its configured size and keeps one previous file", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-request-rotate-"));
   const file = path.join(dir, "requests.jsonl");
   try {
     const log = new RequestLog(file, 100, 300);
     log.add(record("one", { note: "x".repeat(180) }));
     log.add(record("two", { note: "y".repeat(180) }));
+    await log.flush();
     assert.ok(fs.existsSync(file));
     assert.ok(fs.existsSync(`${file}.1`));
     assert.match(fs.readFileSync(`${file}.1`, "utf8"), /"id":"one"/);
@@ -369,4 +370,30 @@ test("a restart replays the unflushed hours priced from the AA cache on disk, no
     setAaPriceDataset(null);
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("ResponseUsageTap reads a gzip and a Brotli SSE answer at its end: final usage, stop reason and message_stop", async () => {
+  const zlib = await import("node:zlib");
+  const sse = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_enc","usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join("");
+  for (const [encoding, bytes] of [["gzip", zlib.gzipSync(Buffer.from(sse))], ["br", zlib.brotliCompressSync(Buffer.from(sse))]] as const) {
+    const stops: string[] = [];
+    const tap = new ResponseUsageTap("text/event-stream", encoding, undefined, (id) => stops.push(id));
+    for (let i = 0; i < bytes.length; i += 5) tap.feed(bytes.subarray(i, i + 5));
+    assert.deepEqual(stops, [], `${encoding}: nothing is read before the end`);
+    const observed = tap.finish();
+    assert.equal(observed.usage?.input, 10, encoding);
+    assert.equal(observed.usage?.output, 9, encoding);
+    assert.equal(observed.stopReason, "end_turn", encoding);
+    assert.deepEqual(stops, ["msg_enc"], `${encoding}: message_stop is seen when the answer is decoded`);
+  }
+});
+
+test("ResponseUsageTap: bytes that do not inflate observe nothing and never throw", () => {
+  const tap = new ResponseUsageTap("application/json", "gzip");
+  tap.feed(Buffer.from("this is not gzip"));
+  assert.deepEqual(tap.finish(), {});
 });

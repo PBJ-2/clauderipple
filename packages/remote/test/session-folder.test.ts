@@ -38,6 +38,17 @@ test("the session folder lists folders first, without dotfiles, and marks an esc
   assert.equal(listing.truncated, false);
 });
 
+test("a folder whose hidden entries fill the sample still says the listing is cut", async t => {
+  const { root } = fixture(t);
+  const crowded = path.join(root, "crowded");
+  fs.mkdirSync(crowded);
+  for (let i = 0; i < 801; i++) fs.writeFileSync(path.join(crowded, `.h${i}`), "");
+  fs.writeFileSync(path.join(crowded, "seen.txt"), "");
+  const listing = await listSessionFolder(root, "crowded");
+  assert.ok(listing.entries.length <= 200);
+  assert.equal(listing.truncated, true, "802 entries were there; only a sample was looked at");
+});
+
 test("walking down and back up stays inside the session folder", async t => {
   const { root } = fixture(t);
   const down = await listSessionFolder(root, "src");

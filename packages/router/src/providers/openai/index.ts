@@ -20,6 +20,7 @@ import { conversationKey, serverToolNames, toolNameRestoreMap } from "../chatgpt
 import type { AnthropicRequest } from "../chatgpt/translate.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { RequestKind } from "../../routing.ts";
+import { drained, mayPing } from "../stream-writer.ts";
 
 const PING_MS = 15_000;
 
@@ -326,12 +327,14 @@ export class OpenAiCompatibleAdapter {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
       for (const event of mapper.start()) bytes += write(res, formatSse(event));
       ping = setInterval(() => {
-        if (!res.writableEnded) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
+        if (mayPing(res)) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
       }, PING_MS);
     }
 
     try {
       for (;;) {
+        // A client that is not reading holds the upstream where it is (the native relay's contract).
+        if (wantStream) await drained(res);
         const { done, value } = await reader.read();
         if (done) break;
         for (const event of parser.feed(decoder.decode(value, { stream: true }))) {

@@ -79,7 +79,7 @@ test("Insomnia cleanup: agent out, plist and app to the Trash, app quit, keychai
     assert.deepEqual(steps.map((s) => (s.kind === "run" ? [s.file, ...s.args].join(" ") : `trash ${s.path}`)), [
       "/bin/launchctl bootout gui/501/com.insomnia.backstop",
       "trash /Users/pbj/Library/LaunchAgents/com.insomnia.backstop.plist",
-      "/usr/bin/killall -TERM Insomnia",
+      "/usr/bin/pkill -TERM -f ^/Users/pbj/Applications/Insomnia\\.app/Contents/MacOS/",
       "trash /Users/pbj/Applications/Insomnia.app",
       "/usr/bin/security delete-generic-password -s insomnia-hotspot",
     ]);
@@ -89,8 +89,21 @@ test("Insomnia cleanup: agent out, plist and app to the Trash, app quit, keychai
 
 test("Insomnia cleanup leaves another app named Insomnia running and in place", () => {
   const steps = insomniaCleanupSteps({ uid: 501, home: "/Users/pbj", exists: () => true, insomniaApp: false });
-  assert.ok(!steps.some((s) => s.kind === "run" && s.file === "/usr/bin/killall"));
+  assert.ok(!steps.some((s) => s.kind === "run" && (s.file === "/usr/bin/killall" || s.file === "/usr/bin/pkill")));
   assert.ok(!steps.some((s) => s.kind === "trash" && s.path.endsWith("Insomnia.app")));
+});
+
+test("Insomnia is quit by the verified bundle's own path, never by process name", () => {
+  const steps = insomniaCleanupSteps({ uid: 501, home: "/Users/p.b+j", exists: () => true, insomniaApp: true });
+  const quit = steps.find((s) => s.kind === "run" && s.label === "quit Insomnia");
+  assert.ok(quit && quit.kind === "run");
+  assert.ok(!steps.some((s) => s.kind === "run" && s.file === "/usr/bin/killall"));
+  assert.equal(quit.file, "/usr/bin/pkill");
+  // The pattern is anchored to the start of the command line and the path's regex characters are literal.
+  const pattern = quit.args.at(-1)!;
+  assert.ok(pattern.startsWith("^") && pattern.includes("p\\.b\\+j"), pattern);
+  assert.ok(new RegExp(pattern).test("/Users/p.b+j/Applications/Insomnia.app/Contents/MacOS/Insomnia"));
+  assert.ok(!new RegExp(pattern).test("/Applications/Insomnia.app/Contents/MacOS/Insomnia"), "another Insomnia elsewhere is not matched");
 });
 
 // ---- Orchestration with a fake Mac --------------------------------------------------------------
@@ -147,14 +160,14 @@ test("setup: one privileged call with the rule's own hash, a sudo -n check, then
   assert.deepEqual(t.calls[sudoCheck]!.args, ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "1"]);
   assert.ok(files.indexOf("/usr/bin/plutil") < files.indexOf("/usr/bin/osascript"), "the app is identified before the dialog");
   const after = files.slice(sudoCheck + 1);
-  assert.deepEqual(after, ["/bin/launchctl", "/usr/bin/trash", "/usr/bin/killall", "/usr/bin/trash", "/usr/bin/security"]);
+  assert.deepEqual(after, ["/bin/launchctl", "/usr/bin/trash", "/usr/bin/pkill", "/usr/bin/trash", "/usr/bin/security"]);
 });
 
 test("setup with another app at ~/Applications/Insomnia.app neither quits nor trashes it, and says so", { skip: needsPosixPaths }, async () => {
   const t = deps({ insomnia: true, appId: "com.insomnia.app" });
   const app = path.join("/Users/u", "Applications", "Insomnia.app");
   assert.equal((await awakeSetup({}, t.d)).ok, true);
-  assert.ok(!t.calls.some((c) => c.file === "/usr/bin/killall"));
+  assert.ok(!t.calls.some((c) => c.file === "/usr/bin/killall" || c.file === "/usr/bin/pkill"));
   assert.ok(!t.calls.some((c) => c.file === "/usr/bin/trash" && c.args[0] === app));
   assert.ok(t.printed.some((l) => l.includes(`left ${app} alone`) && l.includes("com.insomnia.app")));
   // Insomnia's own leftovers (its sudoers rule, its backstop agent) are still cleared.
