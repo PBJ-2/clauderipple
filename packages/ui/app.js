@@ -252,6 +252,12 @@ function groupedModels(config) {
   }
   return groups;
 }
+// The Antigravity CLI delegate answers a subagent's turn only: the router refuses the main session's
+// turns and Claude Code's side requests (titles, search, compaction) for it. Its models are offered
+// where a worker is chosen — the worker slot, the ladder — and nowhere a session model is.
+function isDelegateProvider(provider) { return Boolean(provider) && provider.type === "antigravity-cli"; }
+function sessionModelGroups(config) { return groupedModels(config).filter((group) => !isDelegateProvider(group.provider)); }
+function slotModelGroups(groups, slot) { return slot === "subagent" ? groups : groups.filter((group) => !isDelegateProvider(group.provider)); }
 function presetById(id) { return presets.find((preset) => preset.id === id); }
 function modelEffortLevels(provider, model) {
   const entry = modelsOf(provider).find((item) => item.id === model);
@@ -1593,7 +1599,8 @@ function renderClientPickerModels(enabled) {
   if (!enabled) return;
   const box = $("#client-picker-models");
   const checked = new Set(((currentConfig.cli && currentConfig.cli.extraModels) || []).map((item) => item.model));
-  const groups = groupedModels(currentConfig);
+  // What this picker adds is chosen as the session's model, which a worker-only delegate refuses.
+  const groups = sessionModelGroups(currentConfig);
   const key = JSON.stringify([
     [...checked].sort(),
     groups.map((group) => [group.name, providerDisplayName(group.name, group.provider), group.models.map((model) => [
@@ -1801,7 +1808,9 @@ function renderModelSlots() {
   const nodes = MODEL_SLOTS.map((slot) => {
     const select = el("select", {});
     select.appendChild(el("option", { value: "", text: t("slots.slotDefault") }));
-    for (const group of groups) for (const model of group.models) {
+    // Only the worker slot runs subagents; a delegate's model in `main` or `smallFast` could only be refused.
+    const slotGroups = slotModelGroups(groups, slot);
+    for (const group of slotGroups) for (const model of group.models) {
       const option = el("option", { value: model.id, text: `${labelOf(model)} · ${providerDisplayName(group.name, group.provider)}` });
       if (chosen[slot] === model.id) option.selected = true;
       // `smallFast` is what a WebSearch runs on, so an inability to search is fatal there and
@@ -1812,8 +1821,10 @@ function renderModelSlots() {
       }
       select.appendChild(option);
     }
-    // A model the config names but no provider offers any more would otherwise vanish silently.
-    if (chosen[slot] && !allKnownModelIds(currentConfig).has(chosen[slot])) {
+    // A model the config names but no provider offers any more — or not in this slot — would
+    // otherwise vanish silently while it stays saved.
+    const offered = slotGroups.some((group) => group.models.some((model) => model.id === chosen[slot]));
+    if (chosen[slot] && !offered) {
       const orphan = el("option", { value: chosen[slot], text: `${chosen[slot]} (?)` });
       orphan.selected = true;
       select.appendChild(orphan);
@@ -1842,7 +1853,7 @@ function renderWebSearchSlot() {
     select.appendChild(native);
   }
   let found = false;
-  for (const group of groupedModels(currentConfig)) for (const model of group.models) {
+  for (const group of sessionModelGroups(currentConfig)) for (const model of group.models) {
     if (providerCannotSearch(group.name, model.id)) continue;
     // A Claude account searches on its own when routed to, but `serveWebSearch` has no backend for
     // that provider kind: named here, the search would quietly fall back to `smallFast`.
@@ -1952,7 +1963,8 @@ const CLASSIFIER_REFUSES_STAGE2 = new Set(["claude-sonnet-5-5", "claude-opus-5-5
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
 function classifierGroups(config) {
-  const groups = groupedModels(config);
+  // The classifier is one of Claude Code's own side requests, which the worker-only delegate refuses.
+  const groups = sessionModelGroups(config);
   for (const [name, provider] of Object.entries(config.providers || {})) {
     if (provider.type !== "anthropic" || !isTargetProvider(provider) || modelsOf(provider).length) continue;
     groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: labelOf(model) })) });
@@ -6836,8 +6848,10 @@ function modCompactModelItems() {
   const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: `Claude ${modCap(name)}` }));
   const seen = new Set(claude.map((item) => item.value));
   const groups = new Map();
+  // Compaction is a side request of the session, which a worker-only delegate refuses.
+  const delegates = new Set(((modState.options && modState.options.providers) || []).filter((provider) => isDelegateProvider(provider)).map((provider) => provider.name));
   for (const model of (modState.options && modState.options.models) || []) {
-    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model)) continue;
+    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model) || delegates.has(model.provider)) continue;
     seen.add(model.model);
     if (!groups.has(model.provider)) groups.set(model.provider, []);
     groups.get(model.provider).push({ value: model.model, label: model.name || model.model });
