@@ -191,11 +191,11 @@ test("a late timer without a sleep is not a wake, so real work keeps its watch a
   assert.equal(f.sent.at(-1)?.t, "watch");
 });
 
-test("a sleep the OS announces takes the watch away at once, and nothing re-arms it until the computer settles", () => {
+test("a sleep the OS announces takes the watch away at once, and nothing re-arms it until the computer settles", async () => {
   const f = fakeWatch();
   f.tick();
   assert.equal(f.sent.at(-1)?.t, "watch", "work (or its idle tail) has the watch armed when the lid closes");
-  assert.equal(f.watch.sleeping(), true);
+  assert.equal(await f.watch.sleeping(), true);
   assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "the room holds no watch while the computer sleeps");
   // A sleep that was called off: the computer stays awake, and work re-arms only once it settles.
   awake(f, WATCH_SETTLE_MS - WATCH_TICK_MS);
@@ -204,7 +204,24 @@ test("a sleep the OS announces takes the watch away at once, and nothing re-arms
   assert.equal(f.sent.at(-1)?.t, "watch");
   // With the socket closed it says so, and the watch stays as the room last heard it.
   const closed = fakeWatch({ send: () => false });
-  assert.equal(closed.watch.sleeping(), false);
+  assert.equal(await closed.watch.sleeping(), false);
+});
+
+test("a sleep announcement says the watch is gone only once the unwatch has left the host", async () => {
+  // Queued on an open socket, but still in its send buffer at the deadline: the network may stop
+  // before the relay hears it, so the answer must not claim it was taken away.
+  const waited: number[] = [];
+  const stuck = fakeWatch({ flushed: async (ms) => { waited.push(ms); return false; } });
+  stuck.tick();
+  assert.equal(await stuck.watch.sleeping(), false);
+  assert.deepEqual(stuck.sent.at(-1), { t: "unwatch" }, "the frame was still sent");
+  assert.deepEqual(waited, [1_000], "waits at most a second, inside the tray's 1.5 s timeout");
+  const drained = fakeWatch({ flushed: async () => true });
+  drained.tick();
+  assert.equal(await drained.watch.sleeping(), true);
+  const broken = fakeWatch({ flushed: async () => { throw new Error("socket gone"); } });
+  broken.tick();
+  assert.equal(await broken.watch.sleeping(), false);
 });
 
 test("a forward wall-clock step during a turn is not a sleep where the kernel keeps a sleep record", () => {

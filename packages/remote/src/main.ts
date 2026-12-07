@@ -203,6 +203,7 @@ async function runHost(): Promise<void> {
     targets: () => expoNotifier.targets(),
     host: hostKey,
     send: (msg) => relayHost?.control(msg) ?? false,
+    flushed: (ms) => relayHost?.flushed(ms) ?? Promise.resolve(false),
     recover: (minutes) => expoNotifier.system((lang) => recoveredBody(lang, minutes), WATCH_TTL_S),
     stateFile: path.join(dir, "watch.json"),
     // Every sleep, a dark wake's few seconds included, must reset the settle time (watch.ts `clock`).

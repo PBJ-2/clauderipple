@@ -14,6 +14,9 @@ import { readJson, writeFileAtomic } from "./fsutil.ts";
 import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_SLEEP_SKEW_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, WATCH_WAKE_GAP_MS, outageMinutes } from "./protocol.ts";
 import type { HostControlMsg } from "./protocol.ts";
 
+/** How long a sleep announcement waits for the `unwatch` to leave: inside the tray's 1.5 s request timeout. */
+export const WATCH_SLEEP_FLUSH_MS = 1_000;
+
 export interface WatchDeps {
   /** Whether Claude is working here now (Sessions.workActive). */
   active: () => boolean;
@@ -23,6 +26,9 @@ export interface WatchDeps {
   host: string;
   /** One control frame on the relay's control socket; false while it is not open (retried). */
   send: (msg: HostControlMsg) => boolean;
+  /** Everything `send` queued has left this process within `ms` (RelayHost.flushed). Left out, a
+   * frame `send` accepted counts as delivered. */
+  flushed?: (ms: number) => Promise<boolean>;
   /** The room alerted while we were away: push one notice for `minutes`. */
   recover: (minutes: number) => Promise<void> | void;
   /** Where the last reported `firedAt` is kept, so a host restart cannot send the same notice twice. */
@@ -185,16 +191,26 @@ export class RelayWatch {
    * two idle minutes after it — made the room push "disconnected" for every closed lid (8 of the 25
    * false pushes, 2026-12-03..07). Take the watch away while the socket still works, and count the
    * computer as just woken so nothing re-arms it before it has been awake WATCH_SETTLE_MS; a sleep
-   * that is called off re-arms after that. Best effort: false when the socket was not open.
+   * that is called off re-arms after that. Best effort: false when the socket was not open, or
+   * when the frame was only queued — it had not left this process within WATCH_SLEEP_FLUSH_MS
+   * (`flushed`), so the network may stop before the relay hears it.
    * A Mac that stays awake with its lid closed (clamshell with a display, a sleep hold) never
    * says this, so it keeps its alerts.
    */
-  sleeping(): boolean {
+  async sleeping(): Promise<boolean> {
     const now = this.now();
     this.wokeAt = now;
     const sent = this.sendUnwatch();
-    this.log(sent ? "watch: the computer is going to sleep; the watch is taken away" : "watch: the computer is going to sleep; the relay was not reachable to take the watch away");
-    return sent;
+    if (!sent) {
+      this.log("watch: the computer is going to sleep; the relay was not reachable to take the watch away");
+      return false;
+    }
+    let flushed = true;
+    if (this.deps.flushed) {
+      try { flushed = await this.deps.flushed(WATCH_SLEEP_FLUSH_MS); } catch { flushed = false; }
+    }
+    this.log(flushed ? "watch: the computer is going to sleep; the watch is taken away" : "watch: the computer is going to sleep; the unwatch was queued but had not left before the deadline");
+    return flushed;
   }
 
   /** Push the recovery notice once per outage, then tell the room it may forget `firedAt`. */

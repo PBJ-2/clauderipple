@@ -92,6 +92,31 @@ test("the sleeping route is authenticated and takes the relay's watch away befor
   assert.equal((await fetch(url, { headers: { "x-ripple-local": f.secret } })).status, 404, "only a POST says it");
 });
 
+test("the sleeping route waits for the unwatch to leave and says so honestly", async t => {
+  const f = await fixture(t);
+  let flushed = false;
+  let settle: (() => void) | null = null;
+  const local = new LocalControl({ dir: f.dir, config: f.cfg, version: "test", hostPublicKey: "public", phones: () => [], rotate() {},
+    sleeping: () => new Promise<boolean>(resolve => { settle = () => resolve(flushed); }) });
+  const server = http.createServer((req, res) => { void local.handle(req, res); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/local/sleeping`;
+  const ask = (): Promise<unknown> => fetch(url, { method: "POST", headers: { "x-ripple-local": f.secret } }).then(r => r.json());
+  // Still in the send buffer at the deadline: queued is not delivered.
+  let answer = ask();
+  while (!settle) await new Promise(resolve => setImmediate(resolve));
+  (settle as () => void)();
+  assert.deepEqual(await answer, { ok: true, unwatched: false });
+  settle = null;
+  flushed = true;
+  answer = ask();
+  while (!settle) await new Promise(resolve => setImmediate(resolve));
+  (settle as () => void)();
+  assert.deepEqual(await answer, { ok: true, unwatched: true });
+});
+
 test("local control requires both a loopback socket and the one persistent 0600 secret", async t => {
   const f = await fixture(t);
   assert.equal(localSecret(f.dir), f.secret);
