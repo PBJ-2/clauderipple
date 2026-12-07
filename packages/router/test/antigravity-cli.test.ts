@@ -19,6 +19,8 @@ import {
 import { Logger } from "../src/log.ts";
 import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
 import { probeAntigravityCli } from "../src/admin.ts";
+import { decide, resolve } from "../src/routing.ts";
+import { syncAgentFiles } from "../src/agents.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -57,11 +59,11 @@ function workdir(): string {
   return dir;
 }
 
-const MODELS: ProviderModel[] = [{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" }];
+const MODELS: ProviderModel[] = [{ id: "agy-gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "medium", "high", "xhigh"] }, { id: "agy-gemini-pro-orchestrator", name: "Orchestrator (Carbon)" }];
 
 function request(cwd: string | null, messages: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    model: "gemini-4-hydrogen",
+    model: "agy-gemini-4-hydrogen",
     max_tokens: 32000,
     system: [{ type: "text", text: "You are Claude Code. SECRET-SYSTEM-PROMPT." }, ...(cwd ? [{ type: "text", text: `Notes:\n - Primary working directory: ${cwd}\n - Is a git repository: true` }] : [])],
     tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }],
@@ -120,20 +122,23 @@ function answer(text: string): string {
 
 // ---- Units -------------------------------------------------------------------------------------
 
-test("agy models collapse into one worker per model with its effort variants; Claude and GPT ids are left out", () => {
-  const listed = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngpt-6-sol-high\tGPT 6 Sol (High)\n";
+test("agy models collapse into one agy- worker per model with its effort variants, Claude's included", () => {
+  const listed = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
   assert.deepEqual(parseAgyModels(listed), [
-    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "high", "xhigh"] },
-    { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+    { id: "agy-gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "high", "xhigh"] },
+    { id: "agy-gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+    { id: "agy-claude-opus-5-5", name: "Claude Opus 5.5", effortLevels: ["low", "medium", "high"] },
+    { id: "agy-claude-sonnet-5-5", name: "Claude Sonnet 5.5", effortLevels: ["high"] },
   ]);
 });
 
-test("the model and effort agy is given: the variant for a listed level, --effort for a model without variants", () => {
-  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", "xhigh", MODELS), { model: "gemini-4-hydrogen-xhigh" });
-  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", "max", MODELS), { model: "gemini-4-hydrogen-xhigh" }, "clamped to the nearest listed variant");
-  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", undefined, MODELS), { model: "gemini-4-hydrogen-high" });
-  assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", "medium", MODELS), { model: "gemini-pro-orchestrator", effort: "medium" });
-  assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", undefined, MODELS), { model: "gemini-pro-orchestrator" });
+test("the model and effort agy is given: agy's own id, the variant for a listed level, --effort for a model without variants", () => {
+  assert.deepEqual(agyModelChoice("agy-gemini-4-hydrogen", "xhigh", MODELS), { model: "gemini-4-hydrogen-xhigh" });
+  assert.deepEqual(agyModelChoice("agy-gemini-4-hydrogen", "max", MODELS), { model: "gemini-4-hydrogen-xhigh" }, "clamped to the nearest listed variant");
+  assert.deepEqual(agyModelChoice("agy-gemini-4-hydrogen", undefined, MODELS), { model: "gemini-4-hydrogen-high" });
+  assert.deepEqual(agyModelChoice("agy-gemini-pro-orchestrator", "medium", MODELS), { model: "gemini-pro-orchestrator", effort: "medium" });
+  assert.deepEqual(agyModelChoice("agy-gemini-pro-orchestrator", undefined, MODELS), { model: "gemini-pro-orchestrator" });
+  assert.deepEqual(agyModelChoice("agy-claude-opus-5-5", "xhigh", [{ id: "agy-claude-opus-5-5", effortLevels: ["low", "medium", "high"] }]), { model: "claude-opus-5-5-high" });
   const args = agyArgs({ task: "--not an option", model: "m", effort: "high", conversation: "c-1" });
   assert.deepEqual(args.slice(0, -2), ["--output-format", "stream-json", "--mode", "auto", "--model", "m", "--effort", "high", "--conversation", "c-1", "--print-timeout", "0"]);
   assert.deepEqual(args.slice(-2), ["-p", "Task:\n--not an option"], "the prompt is last and cannot be read as an option");
@@ -170,7 +175,7 @@ test("a worker turn runs one agy task in its working directory and answers one e
   process.env.ANTHROPIC_API_KEY_TEST_LEAK = "sk-ant-must-not-leak";
   process.env.AGY_TEST_PASSTHROUGH = "yes";
   try {
-    const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "[[ripple: gemini-4-hydrogen@xhigh]]\nWrite the report." }], { stream: true }), { effort: "xhigh", conversation: "k1" });
+    const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "[[ripple: agy-gemini-4-hydrogen@xhigh]]\nWrite the report." }], { stream: true }), { effort: "xhigh", conversation: "k1" });
     assert.equal(served.status, 200);
     assert.match(served.text, /"stop_reason":"end_turn"/);
     assert.doesNotMatch(served.text, /tool_use/);
@@ -311,13 +316,45 @@ test("concurrent worker turns each run their own agy at the same time", async ()
 
 test("the dashboard probe lists agy's models, and says how to sign in when listing fails", async () => {
   const listing = fakeAgy(`if (process.argv[2] === "models") { process.stderr.write("Fetching available models...\\n"); process.stdout.write("gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon-low\\tGemini 4 Neon (Low)\\n"); }`);
-  assert.deepEqual(await probeAntigravityCli({ cli: listing.cli }), { ok: true, auth: "ok", models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", effortLevels: ["low", "high"] }] });
+  assert.deepEqual(await probeAntigravityCli({ cli: listing.cli }), { ok: true, auth: "ok", models: [{ id: "agy-gemini-4-neon", name: "Gemini 4 Neon", effortLevels: ["low", "high"] }] });
   const signedOut = fakeAgy(`process.stderr.write("You are currently not signed in.\\n"); process.exit(1);`);
   const failed = await probeAntigravityCli({ cli: signedOut.cli });
   assert.equal(failed.ok, false);
   assert.equal(failed.auth, "missing");
   assert.match(failed.error ?? "", /run `agy` once on the router host to sign in/);
   assert.equal((await probeAntigravityCli({ cli: path.join(root, "no-such-agy") })).auth, "missing-cli");
+});
+
+test("agy's models never collide with the Google provider's or the Claude pool's ids; their workers and markers route to agy", () => {
+  const listed = "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+  const cfg = {
+    ...DEFAULTS, routes: {}, direct: [], aliases: {},
+    providers: {
+      gemini: { type: "google" as const, auth: "api-key" as const, apiKey: "k", models: [{ id: "gemini-4-hydrogen", effortLevels: ["low", "high"] }] },
+      claude: { type: "anthropic" as const, auth: "claude-code" as const, accountPool: true, models: [{ id: "claude-opus-5-5" }] },
+      agy: { type: "antigravity-cli" as const, models: parseAgyModels(listed) },
+    },
+  };
+  assert.deepEqual(validate(cfg), []);
+  const marker = (text: string) => ({ messages: [{ role: "user", content: `${text}\nDo it.` }] });
+  // The Google provider's and the Claude pool's bare ids keep their owners.
+  assert.equal(resolve("gemini-4-hydrogen", {}, cfg)?.provider, "gemini");
+  assert.equal(decide("claude-opus-5-5", marker("plain"), cfg, "turn", true).route?.provider, "claude");
+  assert.equal(decide("claude-opus-5-5", marker("[[ripple: claude-opus-5-5]]"), cfg, "turn", true).route?.provider, "claude");
+  // agy's own ids route to agy, by model or by marker, and agy is handed its own id.
+  for (const [asked, effort, sent] of [["agy-gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"], ["agy-claude-opus-5-5", "high", "claude-opus-5-5-high"]] as const) {
+    const byMarker = decide("claude-opus-5-5", marker(`[[ripple: ${asked}@${effort}]]`), cfg, "turn");
+    assert.equal(byMarker.refusal, null, asked);
+    assert.deepEqual([byMarker.route?.provider, byMarker.route?.model, byMarker.route?.effort], ["agy", asked, effort]);
+    assert.equal(agyModelChoice(byMarker.route!.model, byMarker.route!.effort, cfg.providers.agy.models).model, sent);
+  }
+  // Each model gets its own unqualified worker named after its agy- id.
+  const dir = fs.mkdtempSync(path.join(root, "agents-"));
+  syncAgentFiles(cfg, dir, undefined, { manifestPath: path.join(dir, "manifest.json") });
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith(".md")).sort();
+  assert.ok(files.includes("agy-gemini-4-hydrogen.md") && files.includes("agy-claude-opus-5-5.md") && files.includes("gemini-4-hydrogen.md"), files.join(" "));
+  assert.match(fs.readFileSync(path.join(dir, "agy-gemini-4-hydrogen.md"), "utf8"), /^model: agy-gemini-4-hydrogen(?:@\w+)?$/m);
+  assert.match(fs.readFileSync(path.join(dir, "gemini-4-hydrogen.md"), "utf8"), /^model: gemini-4-hydrogen(?:@\w+)?$/m);
 });
 
 test("config accepts an antigravity-cli connection and refuses a model wire on it", () => {

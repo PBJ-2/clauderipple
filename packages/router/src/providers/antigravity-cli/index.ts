@@ -97,11 +97,27 @@ export function agyEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 const LEVEL_BY_SUFFIX: Record<string, string> = { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
 
 /**
+ * Every model of this connection is offered under `agy-<agy's id>`. agy lists Gemini and, on the
+ * same Antigravity quota, Claude (`claude-opus-5-5-high`) — ids other routes already own: a bare
+ * `claude-*` id belongs to the Claude pool and passes through to Anthropic, and the Google
+ * provider declares the same `gemini-*` ids. A declared id two providers share is ambiguous and is
+ * refused unqualified (targets.ts `declaredBy`), so a prefix of its own keeps every worker name,
+ * marker and slot on this delegate, and leaves the others' bare ids where they were. The prefix
+ * never reaches agy (`agyModelId`).
+ */
+export const AGY_MODEL_PREFIX = "agy-";
+
+/** agy's own id for one of this connection's models: the `agy-` prefix taken off. */
+export function agyModelId(model: string): string {
+  return model.startsWith(AGY_MODEL_PREFIX) ? model.slice(AGY_MODEL_PREFIX.length) : model;
+}
+
+/**
  * `agy models` prints `<id>\t<name>` per line (1.5.25: `gemini-4-hydrogen-high\tGemini 4 Hydrogen
  * (High)`), after a progress line it may also print. One model's effort variants are one worker here
- * — `gemini-4-hydrogen` with the levels it was listed at — so a `[[ripple: gemini-4-hydrogen@xhigh]]`
- * marker picks the variant, as it does for every other provider. Claude and GPT ids are left out:
- * they would sit beside the same models' own routes (and a bare `claude-*` id beside the Claude pool).
+ * — `agy-gemini-4-hydrogen` with the levels it was listed at — so a
+ * `[[ripple: agy-gemini-4-hydrogen@xhigh]]` marker picks the variant, as it does for every other
+ * provider. Every listed model is offered, Claude's included, under its `agy-` id.
  */
 export function parseAgyModels(stdout: string): ProviderModel[] {
   const out: ProviderModel[] = [];
@@ -111,9 +127,8 @@ export function parseAgyModels(stdout: string): ProviderModel[] {
     if (!match) continue;
     const id = match[1]!;
     const name = match[2]!;
-    if (/^(?:claude|gpt)-/i.test(id)) continue;
     const variant = /^(.+)-(low|medium|high|xhigh|max)$/.exec(id);
-    const base = variant ? variant[1]! : id;
+    const base = `${AGY_MODEL_PREFIX}${variant ? variant[1]! : id}`;
     const level = variant ? LEVEL_BY_SUFFIX[variant[2]!] : undefined;
     let entry = byId.get(base);
     if (!entry) {
@@ -161,19 +176,20 @@ function nearestLevel(wanted: string, levels: readonly string[]): string | undef
 }
 
 /**
- * What `--model`/`--effort` say for a request. A model listed as effort variants is run as the
- * variant (`gemini-4-hydrogen` at `xhigh` → `--model gemini-4-hydrogen-xhigh`); its id already says
- * the effort, so `--effort` is not sent beside it. A model with no variants takes the request's
- * effort as `--effort`, clamped to agy's ladder.
+ * What `--model`/`--effort` say for a request, in agy's own ids. A model listed as effort variants is
+ * run as the variant (`agy-gemini-4-hydrogen` at `xhigh` → `--model gemini-4-hydrogen-xhigh`); its
+ * id already says the effort, so `--effort` is not sent beside it. A model with no variants takes the
+ * request's effort as `--effort`, clamped to agy's ladder.
  */
 export function agyModelChoice(model: string, effort: string | undefined, models: readonly ProviderModel[] | undefined): { model: string; effort?: string } {
   const levels = models?.find((entry) => entry.id === model)?.effortLevels;
+  const id = agyModelId(model);
   if (levels && levels.length > 0) {
     const level = nearestLevel(effort ?? "high", levels) ?? nearestLevel("high", levels) ?? levels[0]!;
-    return { model: `${model}-${level}` };
+    return { model: `${id}-${level}` };
   }
   const level = effort ? nearestLevel(effort, AGY_EFFORT_LEVELS) : undefined;
-  return level ? { model, effort: level } : { model };
+  return level ? { model: id, effort: level } : { model: id };
 }
 
 // ---- Reading the request -----------------------------------------------------------------------

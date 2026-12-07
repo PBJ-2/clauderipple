@@ -95,18 +95,19 @@ const SUCCESS = `out({ type: "init", conversation_id: "conv-p" }); out({ type: "
 
 test("a subagent's turn runs an agy task; the main session's turn is refused without running one", async () => {
   const fake = fakeAgy("ok", SUCCESS);
-  const r = await rig({ agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "gemini-4-hydrogen", effortLevels: ["low", "high"] }] } });
+  const r = await rig({ agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen", effortLevels: ["low", "high"] }] } });
   try {
-    const main = await r.send("gemini-4-hydrogen");
+    const main = await r.send("agy-gemini-4-hydrogen");
     assert.equal(main.status, 400);
     assert.match(main.body, /runs worker tasks only/);
     assert.equal(fs.existsSync(fake.calls), false, "nothing ran for the main session");
-    const worker = await r.send("gemini-4-hydrogen", "agent-1");
+    const worker = await r.send("agy-gemini-4-hydrogen", "agent-1");
     assert.equal(worker.status, 200);
     assert.match(worker.body, /Report from Antigravity\./);
     assert.match(worker.body, /"stop_reason":"end_turn"/);
     const args = JSON.parse(fs.readFileSync(fake.calls, "utf8").trim()) as string[];
     assert.deepEqual(args.slice(-2), ["-p", "Do the task."]);
+    assert.equal(args[args.indexOf("--model") + 1], "gemini-4-hydrogen-high", "agy is handed its own id, without the agy- prefix");
     const rows = r.records().filter((row) => row.kind === "messages");
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && row.subagent));
   } finally {
@@ -123,8 +124,8 @@ test("quota spent: the turn goes to the route's fallback before anything is writ
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   const port = (upstream.address() as net.AddressInfo).port;
   const r = await rig(
-    { agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "gemini-4-hydrogen" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] } },
-    { gem: { provider: "agy", model: "gemini-4-hydrogen", fallbacks: [{ provider: "compat", model: "m2" }] } },
+    { agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-hydrogen", fallbacks: [{ provider: "compat", model: "m2" }] } },
   );
   try {
     const served = await r.send("gem", "agent-2");
@@ -132,7 +133,7 @@ test("quota spent: the turn goes to the route's fallback before anything is writ
     assert.match(served.body, /from fallback/);
     const row = r.records().find((x) => x.kind === "messages")!;
     assert.equal(row.provider, "compat");
-    assert.match(row.note ?? "", /agy quota exhausted; fallback agy\/gemini-4-hydrogen → compat\/m2/);
+    assert.match(row.note ?? "", /agy quota exhausted; fallback agy\/agy-gemini-4-hydrogen → compat\/m2/);
   } finally {
     r.stop();
     upstream.close();

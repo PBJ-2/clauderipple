@@ -270,7 +270,10 @@ export type AntigravityCliProvider = ProviderLabel & {
   type: "antigravity-cli";
   /** The `agy` binary. Default: PATH, then ~/.local/bin, ~/.gemini/bin (and %LOCALAPPDATA%\agy\bin on Windows). */
   cli?: string;
-  /** Models offered as workers (the probe fills this from `agy models`, one entry per model family). */
+  /**
+   * Models offered as workers: the probe fills this from `agy models`, one entry per model with its
+   * effort variants as levels, each as `agy-<agy's id>` so it never shares an id with another route.
+   */
   models?: ProviderModel[];
 };
 

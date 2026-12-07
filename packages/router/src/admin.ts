@@ -1637,7 +1637,7 @@ export async function probeAntigravityCli(body: { cli?: unknown }): Promise<{ ok
   if (!cli) return { ok: false, auth: "missing-cli", models: [], error: explicit ? `${explicit} is not an executable file` : "Antigravity CLI (agy) is not installed on the router host" };
   try {
     const models = await listAgyModels(cli);
-    return models.length ? { ok: true, auth: "ok", models } : { ok: false, auth: "unknown", models: [], error: "agy models listed no Gemini models" };
+    return models.length ? { ok: true, auth: "ok", models } : { ok: false, auth: "unknown", models: [], error: "agy models listed no models" };
   } catch (error) {
     const text = errorText(error);
     const signIn = /not signed in|sign in|authentication|login/i.test(text);

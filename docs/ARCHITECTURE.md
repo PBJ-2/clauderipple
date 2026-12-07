@@ -2657,11 +2657,18 @@ the worker's working directory — and Claude Code gets back one assistant text 
   translation, no account pool), and every `type === "google"` branch would have needed a guard. Like
   `grok`, a CLI-backed connection is its own type; it still generates workers from `models` like any
   provider (agents.ts), so ripple:auto's ladder and the dashboard worker slots can pick them.
-- **Models** come from `agy models` (`<id>\t<name>` lines, 1.5.25). One model's effort variants
-  (`gemini-4-hydrogen-{low,medium,high,xhigh}`) are one worker whose `effortLevels` are the variants;
-  a request's effort picks the variant (clamped, ties up), which goes out as `--model`. A model
-  without variants gets `--effort` from agy's ladder (low…max). `claude-*`/`gpt-*` ids are left out:
-  they would sit beside those models' own routes.
+- **Models** come from `agy models` (`<id>\t<name>` lines, 1.5.25), Gemini and the Claude models
+  Antigravity's quota offers (`claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-…`) alike. Every
+  one is declared as **`agy-<agy id>`** (`agy-gemini-4-hydrogen`, `agy-claude-opus-5-5`; owner,
+  2026-12-07): agy's own ids are ids other routes already own — a bare `claude-*` id belongs to the
+  Claude pool and passes through to Anthropic, the Google provider declares the same `gemini-*` ids,
+  and an id two providers declare is ambiguous and refused unqualified (`declaredBy`). With the
+  prefix every worker name (`agy-gemini-4-hydrogen.md`), marker (`[[ripple: agy-claude-opus-5-5@high]]`)
+  and slot names this delegate alone, and the others' bare ids keep their owners. The prefix never
+  reaches agy (`agyModelId`). One model's effort variants (`gemini-4-hydrogen-{low,medium,high,xhigh}`)
+  are one worker whose `effortLevels` are the variants; a request's effort picks the variant
+  (clamped, ties up), which goes out as `--model gemini-4-hydrogen-xhigh`. A model without variants
+  gets `--effort` from agy's ladder (low…max).
 - **Subagents only.** The `x-claude-code-agent-id` header (§4, CLI 2.1.304) is present only on a
   subagent's request; without it the turn is refused 400 with a clear message, and so is any
   non-`turn` kind (compaction, web search/fetch, classifier). count_tokens is answered locally.
