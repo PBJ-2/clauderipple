@@ -33,6 +33,8 @@ async function build() {
   fs.cpSync(path.join(root, "packages", "ui"), path.join(dist, "ui"), { recursive: true });
   // Host runtime metadata and browser modules are not TypeScript server compilation outputs.
   fs.copyFileSync(path.join(root, "packages", "remote", "package.json"), path.join(dist, "remote", "package.json"));
+  // The reviewed engine API the host's update check compares against (src/engine-contract.ts reads it from beside src/).
+  fs.copyFileSync(path.join(root, "packages", "remote", "engine-contract.snapshot.json"), path.join(dist, "remote", "engine-contract.snapshot.json"));
   const remoteWeb = path.join(root, "packages", "remote", "web");
   if (fs.existsSync(remoteWeb)) fs.cpSync(remoteWeb, path.join(dist, "remote", "web"), { recursive: true });
   // SHARED keeps .ts browser URLs in both checkout and installed host layouts. The list is SHARED's own:

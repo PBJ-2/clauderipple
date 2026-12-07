@@ -48,6 +48,7 @@ import { VERSION } from "../../router/src/version.ts";
 import { requestHostUpdate, refreshHostUpdate } from "./host-update.ts";
 import { applyProcessPriority } from "../../router/src/process-priority.ts";
 import { processSnapshot } from "./processes.ts";
+import { engineTypesPath, startEngineContractMonitor } from "./engine-contract.ts";
 
 /** How long the host waits for the first process list before it starts anyway with an empty one. */
 const PROCESS_PRIME_WAIT_MS = 10_000;
@@ -277,6 +278,15 @@ async function runHost(): Promise<void> {
   try { permissions.open(); live.recover(); }
   catch (error) { await host.close(); throw error; }
   power.update(live.busy());
+  // Advisory: says whether the engine's plugin API still matches what the mod was reviewed against.
+  // Whatever goes wrong in it, the host keeps serving.
+  let engineContract: { stop(): void } | null = null;
+  try {
+    engineContract = startEngineContractMonitor({
+      file: engineTypesPath(homeDir()), dir: path.join(dir, "engine-compat"), log,
+      onReport: info => host.setEngineCompatibility(info),
+    });
+  } catch (error) { log(`[engine contract] not started: ${error instanceof Error ? error.message : String(error)}`); }
   if (cfg.relay) {
     relayHost = new RelayHost({
       relay: cfg.relay, serverId: cfg.serverId, secret: cfg.relaySecret, hostKey: loadHostKey(dir, nacl), nacl, log,
@@ -296,6 +306,7 @@ async function runHost(): Promise<void> {
   else out("Pairing QR: run `ripple-host pair` (npm run remote -- pair) in a terminal.\n");
 
   const stop = (code = 0): void => {
+    engineContract?.stop();
     power.release();
     watch.stop();
     relayHost?.stop();

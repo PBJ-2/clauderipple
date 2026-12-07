@@ -461,6 +461,32 @@ export interface FolderListing { path: string; parent: string | null; entries: S
 /** One small file from a session folder, base64. Larger files are refused, never truncated. */
 export interface FolderFile { path: string; name: string; mediaType: string; bytes: number; data: string }
 
+/** How far the Claude app's plugin API (the declarations it writes for mods) moved from what the mod was reviewed against. */
+export type EngineCompatibilitySeverity = "cosmetic" | "additive" | "breaking";
+/**
+ * `engineCompatibility`: the host's own check of the installed engine declarations against the
+ * reviewed snapshot (src/engine-contract.ts). Read-only and advisory: nothing here changes what the
+ * host does by itself. Hashes are shortened and no path or file text travels; `symbols` names the
+ * consumed API that moved. `action` is a code for the phone to word: none | warn-once | review-soon |
+ * review | recheck.
+ */
+export interface EngineCompatibility {
+  status: "matches" | "changed" | "not-checked";
+  checkedAt: number;
+  severity?: EngineCompatibilitySeverity;
+  /** why status is not-checked: missing | unreadable | partial | unstable | compiler-unavailable | snapshot-unavailable */
+  reason?: string;
+  /** the Claude Code version that wrote the installed declarations, and the one the snapshot was reviewed on */
+  appVersion?: string;
+  reviewedAppVersion?: string;
+  /** the reviewed file's hash and the installed one's, first 12 hex digits */
+  oldHash?: string;
+  newHash?: string;
+  reviewedHash?: string;
+  symbols?: string[];
+  action: string;
+}
+
 /**
  * `desktopProblem`: why sends, approvals and live state for Claude app (Mac) sessions cannot work
  * right now — this Mac's Claude login, in the host's words — absent when they can.
@@ -480,7 +506,9 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
      * the SLOW_PING_MS cadence. Absent on an older host: clients keep PING_MS. */
     slowHeartbeat?: boolean };
   /** the mod's mode, effort range and provider limits; absent on older hosts or when the router is down */
-  ripple?: RippleStatus }
+  ripple?: RippleStatus;
+  /** the host's drift check of the engine's plugin API; absent on older hosts. Old apps ignore it. */
+  engineCompatibility?: EngineCompatibility }
 
 // ---- client → host --------------------------------------------------------------------
 

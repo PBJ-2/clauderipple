@@ -17,7 +17,7 @@ import type { RecentSource } from "./folders.ts";
 import { diffScope, diffView } from "./diff.ts";
 import { gitInfo } from "./worktree.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_STALE_MS, STALE_MS } from "./protocol.ts";
-import type { BlobChunk, ClientMsg, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent } from "./protocol.ts";
+import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent } from "./protocol.ts";
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
@@ -827,6 +827,16 @@ export class HostServer {
     if ((problem ?? undefined) === this.hostInfo.desktopProblem) return;
     const next: HostInfo = { ...this.hostInfo, ...(problem ? { desktopProblem: problem } : {}) };
     if (!problem) delete next.desktopProblem;
+    this.setHostInfo(next);
+  }
+
+  /** The engine-contract check finished (host start, or the engine rewrote its declarations). Advisory; the phone only shows it. */
+  setEngineCompatibility(info: EngineCompatibility | null): void {
+    // `checkedAt` moves on every check; only a change a phone could see is worth a message.
+    const shown = (value: EngineCompatibility | null | undefined): string => value ? JSON.stringify({ ...value, checkedAt: 0 }) : "";
+    if (shown(info) === shown(this.hostInfo.engineCompatibility)) return;
+    const next: HostInfo = { ...this.hostInfo, ...(info ? { engineCompatibility: info } : {}) };
+    if (!info) delete next.engineCompatibility;
     this.setHostInfo(next);
   }
 

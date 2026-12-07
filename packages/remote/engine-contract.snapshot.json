@@ -1,0 +1,2630 @@
+{
+ "schema": 1,
+ "engineVersion": "2.1.335",
+ "fullHash": "0473c4145bc63d184095abdbc6a1ab5513095eaa8f621f73a061073bf418e9b7",
+ "consumes": {
+  "calls": [
+   "agent.list",
+   "agent.register",
+   "clock.after",
+   "clock.every",
+   "clock.now",
+   "clock.sleep",
+   "command.list",
+   "command.register",
+   "command.run",
+   "env.get",
+   "fs.exists",
+   "fs.read",
+   "fs.write",
+   "http.fetch",
+   "mcp.call",
+   "model.complete",
+   "model.fork",
+   "process.run",
+   "prompt.fill",
+   "prompt.read",
+   "prompt.submit",
+   "session.cwd",
+   "session.id",
+   "session.messages",
+   "session.model",
+   "session.root",
+   "session.usage",
+   "settings.read",
+   "store.delete",
+   "store.get",
+   "store.keys",
+   "store.set",
+   "turn.abort",
+   "ui.close",
+   "ui.copy",
+   "ui.invalidate",
+   "ui.log",
+   "ui.open",
+   "ui.panes",
+   "ui.resolve",
+   "ui.scroll",
+   "ui.status",
+   "ui.toast",
+   "ui.view"
+  ],
+  "events": [
+   "agent.spawn",
+   "classic.PermissionRequest",
+   "classic.SessionStart",
+   "classic.Stop",
+   "command.run",
+   "prompt.submit",
+   "session.append",
+   "session.compact",
+   "session.end",
+   "session.receive",
+   "session.start",
+   "tool.call",
+   "turn.complete",
+   "turn.start",
+   "turn.step",
+   "ui.close",
+   "ui.render",
+   "ui.scroll"
+  ],
+  "types": [
+   "AgentSpawnInput",
+   "ContextCategory",
+   "ContextGridSquare",
+   "ElementTable",
+   "EngineInterface",
+   "ModelCompleteResult",
+   "ModelForkResult",
+   "PermissionRequestDecision",
+   "Register",
+   "RenderChildren",
+   "RenderElement",
+   "RenderInput",
+   "RenderNode",
+   "SessionCompactResult",
+   "SessionContextBreakdown",
+   "SessionContextUsage",
+   "SessionMessage",
+   "SessionRateLimit",
+   "ToolCallInput",
+   "ToolCallResult",
+   "TurnStepInput",
+   "TurnUsage",
+   "atom",
+   "read",
+   "update"
+  ]
+ },
+ "symbols": {
+  "$.agent.list": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<AgentInfo[]>"
+   }
+  },
+  "$.agent.register": {
+   "role": "both",
+   "members": {
+    "()": "(AgentSpec) => Promise<{ agent: string; dispose: (() => Promise<void>) }>"
+   }
+  },
+  "$.clock.after": {
+   "role": "both",
+   "members": {
+    "()": "(number, (() => void)) => Timer"
+   }
+  },
+  "$.clock.every": {
+   "role": "both",
+   "members": {
+    "()": "(number, (() => void)) => Timer"
+   }
+  },
+  "$.clock.now": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<number>"
+   }
+  },
+  "$.clock.sleep": {
+   "role": "both",
+   "members": {
+    "()": "(number, SleepOptions?) => Promise<void>"
+   }
+  },
+  "$.command.list": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<CommandInfo[]>"
+   }
+  },
+  "$.command.register": {
+   "role": "both",
+   "members": {
+    "()": "(CommandSpec) => Promise<{ command: string; dispose: (() => Promise<void>) }>"
+   }
+  },
+  "$.command.run": {
+   "role": "both",
+   "members": {
+    "()": "(CommandRunArgs) => Promise<CommandRunResult>"
+   }
+  },
+  "$.env.get": {
+   "role": "both",
+   "members": {
+    "()": "(string) => Promise<string | undefined>"
+   }
+  },
+  "$.fs.exists": {
+   "role": "both",
+   "members": {
+    "()": "(string) => Promise<false | true>"
+   }
+  },
+  "$.fs.read": {
+   "role": "both",
+   "members": {
+    "()#3dbb4bf797": "(string, FsReadBytesOptions) => Promise<FsBytes>",
+    "()#f30cb77f96": "(string) => Promise<string>",
+    "()#f8e60085df": "(string, FsReadOptions) => Promise<FsBytes | string>",
+    "()#f914c27264": "(string, FsReadTextOptions) => Promise<string>"
+   }
+  },
+  "$.fs.write": {
+   "role": "both",
+   "members": {
+    "()#3e575c09a0": "(string, FsBytes | string, StoreCondition) => Promise<StoreSetResult>",
+    "()#c815884350": "(string, FsBytes | string) => Promise<void>"
+   }
+  },
+  "$.http.fetch": {
+   "role": "both",
+   "members": {
+    "()": "(string, HttpInit?) => Promise<HttpResponse>"
+   }
+  },
+  "$.mcp.call": {
+   "role": "both",
+   "members": {
+    "()": "(string, string, Record<string, unknown>?) => Promise<McpToolResult>"
+   }
+  },
+  "$.model.complete": {
+   "role": "both",
+   "members": {
+    "()": "(ModelCompleteRequest, ModelCompleteOptions?) => Promise<ModelCompleteResult>"
+   }
+  },
+  "$.model.fork": {
+   "role": "both",
+   "members": {
+    "()": "(ModelForkRequest) => Promise<ModelForkResult>"
+   }
+  },
+  "$.process.run": {
+   "role": "both",
+   "members": {
+    "()": "(string[], ProcessRunInit?) => Promise<ProcessRunResult>"
+   }
+  },
+  "$.prompt.fill": {
+   "role": "both",
+   "members": {
+    "()": "(PromptFillArgs) => Promise<PromptFilled>"
+   }
+  },
+  "$.prompt.read": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<PromptBox>"
+   }
+  },
+  "$.prompt.submit": {
+   "role": "both",
+   "members": {
+    "()": "(PromptSubmitArgs) => Promise<PromptSubmitResult>"
+   }
+  },
+  "$.session.cwd": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<string>"
+   }
+  },
+  "$.session.id": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<string>"
+   }
+  },
+  "$.session.messages": {
+   "role": "both",
+   "members": {
+    "()#0382d27314": "(SessionMessagesArgs) => Promise<SessionMessagesValue>",
+    "()#34f3087164": "() => Promise<SessionMessage[]>",
+    "()#665a8598c0": "(SessionMessagesAgentArgs) => Promise<SessionMessagesResult>",
+    "()#99dce47fc8": "(SessionMessagesApiArgs) => Promise<SessionMessagesApiResult>",
+    "()#9eef6c8d6e": "(SessionMessagesMainApiArgs) => Promise<ApiMessage[]>"
+   }
+  },
+  "$.session.model": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<string>"
+   }
+  },
+  "$.session.root": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<string>"
+   }
+  },
+  "$.session.usage": {
+   "role": "both",
+   "members": {
+    "()": "(SessionUsageArgs?) => Promise<SessionUsage>"
+   }
+  },
+  "$.settings.read": {
+   "role": "both",
+   "members": {
+    "()#06a4da7520": "(SettingsObjectRead?) => Promise<Readonly<Record<string, unknown>>>",
+    "()#d30b4fabd4": "(SettingsKeyRead) => Promise<unknown>"
+   }
+  },
+  "$.store.delete": {
+   "role": "both",
+   "members": {
+    "()#603f1c4a17": "(string, StoreCondition) => Promise<StoreDeleteResult>",
+    "()#dc25ad709f": "(string) => Promise<void>"
+   }
+  },
+  "$.store.get": {
+   "role": "both",
+   "members": {
+    "()#642183349f": "(string) => Promise<unknown>",
+    "()#972adc1873": "(string, { isVersioned: true }) => Promise<StoreRead>"
+   }
+  },
+  "$.store.keys": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<string[]>"
+   }
+  },
+  "$.store.set": {
+   "role": "both",
+   "members": {
+    "()#4e01f191ca": "(string, unknown, StoreCondition) => Promise<StoreSetResult>",
+    "()#fe85711121": "(string, unknown) => Promise<void>"
+   }
+  },
+  "$.turn.abort": {
+   "role": "both",
+   "members": {
+    "()": "({ turnId: string }) => Promise<void>"
+   }
+  },
+  "$.ui.close": {
+   "role": "both",
+   "members": {
+    "()": "(PaneCloseArgs) => Promise<void>"
+   }
+  },
+  "$.ui.copy": {
+   "role": "both",
+   "members": {
+    "()": "(UiCopyArgs) => Promise<UiCopyResult>"
+   }
+  },
+  "$.ui.invalidate": {
+   "role": "both",
+   "members": {
+    "()": "(InvalidatableEventName, { agentId?: string }?) => void"
+   }
+  },
+  "$.ui.log": {
+   "role": "both",
+   "members": {
+    "()": "(string, UiLogOptions?) => void"
+   }
+  },
+  "$.ui.open": {
+   "role": "both",
+   "members": {
+    "()": "(PaneOpenArgs) => Promise<UiOpenResult>"
+   }
+  },
+  "$.ui.panes": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<UiPane[]>"
+   }
+  },
+  "$.ui.resolve": {
+   "role": "both",
+   "members": {
+    "()": "<E extends ResolveInputOf<RenderComponent, \"desktop\"> | ResolveInputOf<RenderComponent, \"mobile\"> | ResolveInputOf<RenderComponent, \"terminal\"> | ResolveInputOf<RenderComponent, \"vscode\"> | { component: Uncapitalize<string>; plugin: string; surface: RenderSurface }>(E) => Elements[E[\"surface\"]]"
+   }
+  },
+  "$.ui.scroll": {
+   "role": "both",
+   "members": {
+    "()": "(UiScrollArgs) => Promise<UiScrollResult>"
+   }
+  },
+  "$.ui.status": {
+   "role": "both",
+   "members": {
+    "()": "(string | undefined) => void"
+   }
+  },
+  "$.ui.toast": {
+   "role": "both",
+   "members": {
+    "()": "(string | undefined, ToastOptions?) => void"
+   }
+  },
+  "$.ui.view": {
+   "role": "both",
+   "members": {
+    "()": "(SiteView) => Promise<UiViewResult>"
+   }
+  },
+  "AbortSignal": {
+   "role": "out",
+   "members": {
+    "aborted": "ro: false | true",
+    "addEventListener": ": ((\"abort\", (() => void), { once?: false | true }?) => void)",
+    "reason": "ro: unknown",
+    "removeEventListener": ": ((\"abort\", (() => void)) => void)",
+    "throwIfAborted": ": (() => void)"
+   }
+  },
+  "AgentInfo": {
+   "role": "in",
+   "members": {
+    "contextWindowSize": "?: number",
+    "cost": "?: SessionCost",
+    "cwd": ": string",
+    "description": ": string",
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\" | number",
+    "hasRow": ": false | true",
+    "id": ": string",
+    "kind": ": \"in_process_teammate\" | \"local_agent\"",
+    "label": ": string",
+    "lastRequest": "?: AgentRequest",
+    "model": "?: string",
+    "name": "?: string",
+    "parentId": "?: string",
+    "spawnedBy": "?: string",
+    "startTime": ": number",
+    "status": ": AgentStatus",
+    "taskStatus": ": \"completed\" | \"failed\" | \"killed\" | \"paused\" | \"pending\" | \"running\"",
+    "teammateId": "?: string",
+    "tokenCount": ": number",
+    "tokenSamples": ": number[]",
+    "type": ": string",
+    "usage": "?: TurnUsage[]"
+   }
+  },
+  "AgentLoop": {
+   "role": "both",
+   "members": {
+    "agentId": "?: string"
+   }
+  },
+  "AgentRequest": {
+   "role": "in",
+   "members": {
+    "at": ": number",
+    "cacheTtl": "?: \"1h\" | \"5m\"",
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\" | number",
+    "model": ": string"
+   }
+  },
+  "AgentSpawnInput": {
+   "role": "both",
+   "members": {
+    "background": ": false | true",
+    "cwd": "?: string",
+    "description": ": string",
+    "fork": ": false | true",
+    "isTeammate": "?: true",
+    "model": "?: string",
+    "name": "?: string",
+    "parentAgentId": "?: string",
+    "parentModel": ": string",
+    "permissionMode": "?: string",
+    "prompt": ": string",
+    "provider": ": Origin",
+    "resume": "?: { agentId: string }",
+    "subagentType": ": string",
+    "tool_use_id": ": string",
+    "workflow": "?: { agentIndex: number; runId: string }"
+   }
+  },
+  "AgentSpawnResult": {
+   "role": "out",
+   "members": {
+    "|#5de632392c": "{ agentId?: string; deny?: undefined; model: string; teammateId?: string }",
+    "|#cb252586c8": "{ agentId?: undefined; deny: string; model?: undefined; teammateId?: undefined }"
+   }
+  },
+  "AgentSpec": {
+   "role": "out",
+   "members": {
+    "autoCompactWindow": "?: number",
+    "background": "?: true",
+    "description": ": string",
+    "disallowedTools": "?: string[]",
+    "effort": "?: number | string",
+    "hooks": "?: Record<string, unknown>",
+    "initialPrompt": "?: string",
+    "isolation": "?: \"remote\" | \"worktree\"",
+    "maxTurns": "?: number",
+    "mcpServers": "?: Record<string, unknown> | string[]",
+    "memory": "?: \"local\" | \"project\" | \"user\"",
+    "model": "?: string",
+    "name": ": string",
+    "omitClaudeMd": "?: true",
+    "permissionMode": "?: string",
+    "prompt": ": string",
+    "skills": "?: string[]",
+    "tools": "?: string[]"
+   }
+  },
+  "AgentStatus": {
+   "role": "in",
+   "members": {
+    "|\"completed\"": "\"completed\"",
+    "|\"failed\"": "\"failed\"",
+    "|\"idle\"": "\"idle\"",
+    "|\"killed\"": "\"killed\"",
+    "|\"pending\"": "\"pending\"",
+    "|\"running\"": "\"running\"",
+    "|\"waiting\"": "\"waiting\""
+   }
+  },
+  "ApiContentBlock": {
+   "role": "both",
+   "members": {
+    "[string]": "unknown",
+    "type": ": string"
+   }
+  },
+  "ApiMessage": {
+   "role": "in",
+   "members": {
+    "content": ": ApiContentBlock[]",
+    "role": ": \"assistant\" | \"user\""
+   }
+  },
+  "Atom": {
+   "role": "both",
+   "members": {
+    "initial": "ro: T",
+    "ref": "ro: StateAddress",
+    "shape": "ro?: string"
+   }
+  },
+  "AtomOptions": {
+   "role": "out",
+   "members": {
+    "shape": ": string"
+   }
+  },
+  "BackgroundTaskSummary": {
+   "role": "in",
+   "members": {
+    "agent_type": "?: string",
+    "command": "?: string",
+    "description": ": string",
+    "id": ": string",
+    "name": "?: string",
+    "server": "?: string",
+    "status": ": string",
+    "tool": "?: string",
+    "type": ": string"
+   }
+  },
+  "BaseHookInput": {
+   "role": "in",
+   "members": {
+    "agent_id": "?: string",
+    "agent_type": "?: string",
+    "cwd": ": string",
+    "effort": "?: { level: string }",
+    "permission_mode": "?: string",
+    "prompt_id": "?: string",
+    "session_id": ": string",
+    "transcript_path": ": string"
+   }
+  },
+  "BoxHoverProps": {
+   "role": "both",
+   "members": {
+    "backgroundColor": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "borderColor": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "borderDimColor": "?: false | true",
+    "borderStyle": "?: string",
+    "bottom": "?: number",
+    "display": "?: \"flex\"",
+    "left": "?: number",
+    "right": "?: number",
+    "scope": "?: string",
+    "top": "?: number"
+   }
+  },
+  "BuiltinToolCallInputFallback": {
+   "role": "both",
+   "members": {
+    "[string]": "unknown",
+    "tool": ": string",
+    "tool_use_id": ": string"
+   }
+  },
+  "ChunkRef": {
+   "role": "both",
+   "members": {
+    "ref": "?: number"
+   }
+  },
+  "ClientProps": {
+   "role": "both",
+   "members": {
+    "autoFocus": "?: true",
+    "flexGrow": "?: number",
+    "height": "?: number | string",
+    "key": ": string",
+    "module": ": string",
+    "props": "?: unknown",
+    "width": "?: number | string"
+   }
+  },
+  "CodeProps": {
+   "role": "both",
+   "members": {
+    "format": "?: \"diff\" | \"source\"",
+    "language": "?: string",
+    "path": "?: string",
+    "source": ": string",
+    "startLine": "?: number",
+    "wrap": "?: \"truncate-end\" | \"wrap\""
+   }
+  },
+  "CommandInfo": {
+   "role": "in",
+   "members": {
+    "description": ": string",
+    "name": ": string",
+    "plugin": "?: string",
+    "source": ": CommandSource"
+   }
+  },
+  "CommandPresentation": {
+   "role": "in",
+   "members": {
+    "columns": ": number",
+    "isColorless": "?: true",
+    "isFullscreen": ": false | true"
+   }
+  },
+  "CommandRunArgs": {
+   "role": "out",
+   "members": {
+    "args": "?: string",
+    "command": ": string"
+   }
+  },
+  "CommandRunInput": {
+   "role": "in",
+   "members": {
+    "args": ": string",
+    "command": ": string",
+    "origin": ": PromptOrigin",
+    "presentation": ": CommandPresentation"
+   }
+  },
+  "CommandRunResult": {
+   "role": "both",
+   "members": {
+    "context": "?: string[]",
+    "exitCode": "?: number",
+    "isTextDisplayOnly": "?: true",
+    "ref": "?: number",
+    "text": "?: string"
+   }
+  },
+  "CommandSource": {
+   "role": "in",
+   "members": {
+    "|\"builtin\"": "\"builtin\"",
+    "|\"mcp\"": "\"mcp\"",
+    "|\"plugin\"": "\"plugin\"",
+    "|\"user\"": "\"user\""
+   }
+  },
+  "CommandSpec": {
+   "role": "out",
+   "members": {
+    "aliases": "?: string[]",
+    "argumentHint": "?: string",
+    "description": ": string",
+    "immediate": "?: true",
+    "isHidden": "?: true",
+    "isTerminalOnly": "?: true",
+    "isWorkspaceFree": "?: true",
+    "name": ": string"
+   }
+  },
+  "ContextAgent": {
+   "role": "both",
+   "members": {
+    "agentType": ": string",
+    "source": ": string",
+    "tokens": ": number"
+   }
+  },
+  "ContextCategory": {
+   "role": "both",
+   "members": {
+    "color": ": string",
+    "id": "?: \"autocompact_buffer\" | \"compact_buffer\" | \"custom_agents\" | \"free_space\" | \"mcp_instructions\" | \"mcp_tools\" | \"mcp_tools_deferred\" | \"memory_files\" | \"messages\" | \"skills\" | \"system_prompt\" | \"system_tools\" | \"system_tools_deferred\"",
+    "isDeferred": ": false | true",
+    "kind": ": ContextCategoryKind",
+    "name": ": string",
+    "tokens": ": number"
+   }
+  },
+  "ContextCategoryKind": {
+   "role": "both",
+   "members": {
+    "|\"buffer\"": "\"buffer\"",
+    "|\"deferred\"": "\"deferred\"",
+    "|\"free\"": "\"free\"",
+    "|\"used\"": "\"used\""
+   }
+  },
+  "ContextDeferredTool": {
+   "role": "both",
+   "members": {
+    "isLoaded": ": false | true",
+    "name": ": string",
+    "tokens": ": number"
+   }
+  },
+  "ContextGridSquare": {
+   "role": "both",
+   "members": {
+    "categoryName": ": string",
+    "color": ": string",
+    "isFilled": ": false | true",
+    "percentage": ": number",
+    "squareFullness": ": number",
+    "tokens": ": number"
+   }
+  },
+  "ContextMcpTool": {
+   "role": "both",
+   "members": {
+    "isLoaded": ": false | true",
+    "name": ": string",
+    "serverName": ": string",
+    "tokens": ": number"
+   }
+  },
+  "ContextMemoryFile": {
+   "role": "both",
+   "members": {
+    "path": ": string",
+    "tokens": ": number",
+    "type": ": string"
+   }
+  },
+  "ContextMessageBreakdown": {
+   "role": "both",
+   "members": {
+    "assistantMessageTokens": ": number",
+    "attachmentTokens": ": number",
+    "attachmentsByType": ": ContextNamedTokens[]",
+    "redirectedContextTokens": ": number",
+    "toolCallTokens": ": number",
+    "toolCallsByType": ": ContextToolCalls[]",
+    "toolResultTokens": ": number",
+    "unattributedTokens": ": number",
+    "userMessageTokens": ": number"
+   }
+  },
+  "ContextNamedTokens": {
+   "role": "both",
+   "members": {
+    "name": ": string",
+    "tokens": ": number"
+   }
+  },
+  "ContextSkill": {
+   "role": "both",
+   "members": {
+    "name": ": string",
+    "pluginName": "?: string",
+    "source": ": SkillSource",
+    "tokens": ": number"
+   }
+  },
+  "ContextSkills": {
+   "role": "both",
+   "members": {
+    "includedSkills": ": number",
+    "skillFrontmatter": ": ContextSkill[]",
+    "tokens": ": number",
+    "totalSkills": ": number"
+   }
+  },
+  "ContextSlashCommands": {
+   "role": "both",
+   "members": {
+    "includedCommands": ": number",
+    "tokens": ": number",
+    "totalCommands": ": number"
+   }
+  },
+  "ContextToolCalls": {
+   "role": "both",
+   "members": {
+    "callTokens": ": number",
+    "name": ": string",
+    "resultTokens": ": number"
+   }
+  },
+  "ContextWindowSource": {
+   "role": "both",
+   "members": {
+    "|\"auto\"": "\"auto\"",
+    "|\"clientdata\"": "\"clientdata\"",
+    "|\"env\"": "\"env\"",
+    "|\"experiment\"": "\"experiment\"",
+    "|\"model-default\"": "\"model-default\"",
+    "|\"settings\"": "\"settings\"",
+    "|\"unknown-model\"": "\"unknown-model\""
+   }
+  },
+  "Derived": {
+   "role": "out",
+   "members": {
+    "compute": "ro: ((...never[]) => T)",
+    "sources": "ro: Atom<unknown> | StateAddress[]"
+   }
+  },
+  "ElementTable": {
+   "role": "both",
+   "members": {
+    "=": "ElementTable<P>"
+   }
+  },
+  "EngineInterface": {
+   "role": "both",
+   "members": {
+    "=": "opaque"
+   }
+  },
+  "FsBytes": {
+   "role": "both",
+   "members": {
+    "base64": ": string"
+   }
+  },
+  "FsReadBytesOptions": {
+   "role": "out",
+   "members": {
+    "as": ": \"bytes\"",
+    "length": "?: number",
+    "offset": "?: number"
+   }
+  },
+  "FsReadOptions": {
+   "role": "out",
+   "members": {
+    "__@iterator@111": "?: undefined",
+    "as": "?: \"bytes\" | \"text\"",
+    "length": "?: number",
+    "offset": "?: number"
+   }
+  },
+  "FsReadTextOptions": {
+   "role": "out",
+   "members": {
+    "__@iterator@111": "?: undefined",
+    "as": "?: \"text\"",
+    "length": "?: number",
+    "offset": "?: number"
+   }
+  },
+  "HttpInit": {
+   "role": "out",
+   "members": {
+    "auth": "?: string",
+    "body": "?: string | { base64: string }",
+    "compress": "?: \"br\" | \"deflate\" | \"gzip\" | \"zstd\" | false | true | { encoding: \"br\" | \"deflate\" | \"gzip\" | \"zstd\"; level?: number }",
+    "headers": "?: Record<string, string>",
+    "method": "?: string",
+    "redirect": "?: \"follow\" | \"manual\"",
+    "socketPath": "?: string",
+    "timeoutMs": "?: number"
+   }
+  },
+  "HttpResponse": {
+   "role": "in",
+   "members": {
+    "headers": ": Record<string, string>",
+    "isStreaming": "?: true",
+    "ok": ": false | true",
+    "sendIndex": "?: number",
+    "status": ": number",
+    "text": ": string"
+   }
+  },
+  "ImageProps": {
+   "role": "both",
+   "members": {
+    "alt": ": string",
+    "columns": ": number",
+    "key": "?: string",
+    "rows": ": number",
+    "source": ": ImageSource"
+   }
+  },
+  "ImageSource": {
+   "role": "both",
+   "members": {
+    "|#42bd385333": "{ height: number; rgba: string; width: number }",
+    "|#6b84d18f54": "{ file: string; format: \"rgb\" | \"rgba\"; generation?: number; height: number; width: number }",
+    "|#8da3f46bd1": "{ file: string; format: \"png\"; generation?: number }",
+    "|#d669dc78e9": "{ format: \"rgb\" | \"rgba\"; generation?: number; height: number; shm: string; width: number }",
+    "|#f6d356251d": "{ png: string }"
+   }
+  },
+  "InvalidatableEventName": {
+   "role": "out",
+   "members": {
+    "|\"command.describe\"": "\"command.describe\"",
+    "|\"config.describe\"": "\"config.describe\"",
+    "|\"prompt.attachment\"": "\"prompt.attachment\"",
+    "|\"prompt.context\"": "\"prompt.context\"",
+    "|\"prompt.section\"": "\"prompt.section\"",
+    "|\"tool.describe\"": "\"tool.describe\"",
+    "|\"tool.list\"": "\"tool.list\"",
+    "|\"tool.offer\"": "\"tool.offer\"",
+    "|\"ui.offer\"": "\"ui.offer\"",
+    "|\"ui.render\"": "\"ui.render\""
+   }
+  },
+  "LinkProps": {
+   "role": "both",
+   "members": {
+    "href": ": string",
+    "label": "?: string"
+   }
+  },
+  "MarkdownLeafProps": {
+   "role": "both",
+   "members": {
+    "dimColor": "?: false | true",
+    "key": "?: string",
+    "pressableLinks": "?: string[]",
+    "text": ": string"
+   }
+  },
+  "McpContentBlock": {
+   "role": "in",
+   "members": {
+    "[string]": "unknown",
+    "mimeType": "?: string",
+    "text": "?: string",
+    "type": ": string",
+    "uri": "?: string"
+   }
+  },
+  "McpServerProvenance": {
+   "role": "in",
+   "members": {
+    "name": ": string",
+    "source": ": string"
+   }
+  },
+  "McpToolCallInputFallback": {
+   "role": "both",
+   "members": {
+    "[string]": "unknown",
+    "tool": ": `mcp__${string}__${string}`",
+    "tool_use_id": ": string"
+   }
+  },
+  "McpToolResult": {
+   "role": "in",
+   "members": {
+    "content": ": McpContentBlock[]",
+    "isError": ": false | true",
+    "structuredContent": "?: unknown"
+   }
+  },
+  "ModelCompleteOptions": {
+   "role": "out",
+   "members": {
+    "signal": "?: AbortSignal"
+   }
+  },
+  "ModelCompleteRequest": {
+   "role": "out",
+   "members": {
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"",
+    "maxTokens": "?: number",
+    "model": ": string",
+    "prompt": ": ModelTextBlock[] | string",
+    "schema": "?: Record<string, unknown>",
+    "system": "?: ModelTextBlock[] | string",
+    "thinking": "?: false | true",
+    "timeoutMs": "?: number"
+   }
+  },
+  "ModelCompleteResult": {
+   "role": "both",
+   "members": {
+    "|#3436dc13b3": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
+    "|#9bf973d1fa": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"empty-reply\"; usage: ModelUsage }",
+    "|#deb631c3be": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"aborted\"; usage: ModelUsage }",
+    "|#e6cb0c0150": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; error: SDKAssistantMessageError; isAnswered: false; model?: string; reason: \"api-error\"; status: null | number; usage: ModelUsage }"
+   }
+  },
+  "ModelForkRequest": {
+   "role": "out",
+   "members": {
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"",
+    "prompt": ": string"
+   }
+  },
+  "ModelForkResult": {
+   "role": "both",
+   "members": {
+    "|#3436dc13b3": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
+    "|#3b3455c7b7": "{ isAnswered: false; reason: \"nothing-to-fork\" }",
+    "|#9bf973d1fa": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"empty-reply\"; usage: ModelUsage }",
+    "|#deb631c3be": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"aborted\"; usage: ModelUsage }",
+    "|#e6cb0c0150": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; error: SDKAssistantMessageError; isAnswered: false; model?: string; reason: \"api-error\"; status: null | number; usage: ModelUsage }"
+   }
+  },
+  "ModelTextBlock": {
+   "role": "out",
+   "members": {
+    "cache": "?: true",
+    "text": ": string"
+   }
+  },
+  "ModelUsage": {
+   "role": "both",
+   "members": {
+    "cache_creation_input_tokens": ": number",
+    "cache_read_input_tokens": ": number",
+    "input_tokens": ": number",
+    "output_tokens": ": number"
+   }
+  },
+  "Origin": {
+   "role": "both",
+   "members": {
+    "plugin": "ro: string",
+    "tier": "ro: \"append\" | \"builtin\" | \"core\" | \"prepend\" | \"user\""
+   }
+  },
+  "PaneCloseArgs": {
+   "role": "out",
+   "members": {
+    "id": ": string",
+    "value": "?: unknown"
+   }
+  },
+  "PaneCloseInput": {
+   "role": "in",
+   "members": {
+    "id": ": string",
+    "origin": ": PaneCloseOrigin",
+    "value": "?: unknown"
+   }
+  },
+  "PaneCloseOrigin": {
+   "role": "in",
+   "members": {
+    "kind": ": \"person\" | \"plugin\" | \"unload\""
+   }
+  },
+  "PaneOpenArgs": {
+   "role": "out",
+   "members": {
+    "backgroundColor": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "closeOnEscape": "?: true",
+    "columns": "?: number",
+    "focus": "?: true",
+    "holdToasts": "?: true",
+    "id": ": string",
+    "placement": "?: \"full\" | \"widget\"",
+    "rows": "?: number",
+    "title": "?: string",
+    "wait": "?: true"
+   }
+  },
+  "PermissionBehavior": {
+   "role": "both",
+   "members": {
+    "|\"allow\"": "\"allow\"",
+    "|\"ask\"": "\"ask\"",
+    "|\"deny\"": "\"deny\""
+   }
+  },
+  "PermissionMode": {
+   "role": "both",
+   "members": {
+    "|\"acceptEdits\"": "\"acceptEdits\"",
+    "|\"auto\"": "\"auto\"",
+    "|\"bypassPermissions\"": "\"bypassPermissions\"",
+    "|\"default\"": "\"default\"",
+    "|\"dontAsk\"": "\"dontAsk\"",
+    "|\"plan\"": "\"plan\""
+   }
+  },
+  "PermissionRequestDecision": {
+   "role": "both",
+   "members": {
+    "|#afbe4216fb": "{ behavior: \"deny\"; interrupt?: true; message?: string }",
+    "|#b5d38a8f93": "{ behavior: \"allow\"; updatedInput?: Record<string, unknown>; updatedPermissions?: PermissionUpdate[] }"
+   }
+  },
+  "PermissionRuleValue": {
+   "role": "both",
+   "members": {
+    "ruleContent": "?: string",
+    "toolName": ": string"
+   }
+  },
+  "PermissionUpdate": {
+   "role": "both",
+   "members": {
+    "|type=addDirectories": "{ destination: PermissionUpdateDestination; directories: string[]; type: \"addDirectories\" }",
+    "|type=addRules": "{ behavior: PermissionBehavior; destination: PermissionUpdateDestination; rules: PermissionRuleValue[]; type: \"addRules\" }",
+    "|type=removeDirectories": "{ destination: PermissionUpdateDestination; directories: string[]; type: \"removeDirectories\" }",
+    "|type=removeRules": "{ behavior: PermissionBehavior; destination: PermissionUpdateDestination; rules: PermissionRuleValue[]; type: \"removeRules\" }",
+    "|type=replaceRules": "{ behavior: PermissionBehavior; destination: PermissionUpdateDestination; rules: PermissionRuleValue[]; type: \"replaceRules\" }",
+    "|type=setMode": "{ destination: PermissionUpdateDestination; mode: PermissionMode; type: \"setMode\" }"
+   }
+  },
+  "PermissionUpdateDestination": {
+   "role": "both",
+   "members": {
+    "|\"cliArg\"": "\"cliArg\"",
+    "|\"localSettings\"": "\"localSettings\"",
+    "|\"projectSettings\"": "\"projectSettings\"",
+    "|\"session\"": "\"session\"",
+    "|\"userSettings\"": "\"userSettings\""
+   }
+  },
+  "PluginStamp": {
+   "role": "both",
+   "members": {
+    "plugin": ": string"
+   }
+  },
+  "ProcessRunInit": {
+   "role": "out",
+   "members": {
+    "cwd": "?: string",
+    "env": "?: Record<string, string>",
+    "sandbox": "?: true",
+    "stdin": "?: string",
+    "terminal": "?: true",
+    "timeoutMs": "?: number"
+   }
+  },
+  "ProcessRunResult": {
+   "role": "in",
+   "members": {
+    "exitCode": ": number",
+    "isStderrTruncated": ": false | true",
+    "isStdoutTruncated": ": false | true",
+    "stderr": ": string",
+    "stdout": ": string"
+   }
+  },
+  "ProgressProps": {
+   "role": "both",
+   "members": {
+    "color": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "label": ": string",
+    "max": "?: number",
+    "value": "?: number",
+    "valueText": "?: string"
+   }
+  },
+  "PromptBox": {
+   "role": "in",
+   "members": {
+    "cursor": ": number",
+    "text": ": string"
+   }
+  },
+  "PromptCacheMissCause": {
+   "role": "in",
+   "members": {
+    "|\"auto_mode_changed\"": "\"auto_mode_changed\"",
+    "|\"betas_changed\"": "\"betas_changed\"",
+    "|\"cache_scope_or_ttl_changed\"": "\"cache_scope_or_ttl_changed\"",
+    "|\"defer_loading_changed\"": "\"defer_loading_changed\"",
+    "|\"effort_changed\"": "\"effort_changed\"",
+    "|\"extra_body_changed\"": "\"extra_body_changed\"",
+    "|\"fast_mode_changed\"": "\"fast_mode_changed\"",
+    "|\"likely_server_side\"": "\"likely_server_side\"",
+    "|\"messages_rewritten\"": "\"messages_rewritten\"",
+    "|\"model_changed\"": "\"model_changed\"",
+    "|\"overage_changed\"": "\"overage_changed\"",
+    "|\"system_prompt_changed\"": "\"system_prompt_changed\"",
+    "|\"thinking_display_changed\"": "\"thinking_display_changed\"",
+    "|\"thinking_mode_changed\"": "\"thinking_mode_changed\"",
+    "|\"tools_changed\"": "\"tools_changed\"",
+    "|\"ttl_expired_1h\"": "\"ttl_expired_1h\"",
+    "|\"ttl_expired_5m\"": "\"ttl_expired_5m\"",
+    "|\"unknown\"": "\"unknown\""
+   }
+  },
+  "PromptDecoration": {
+   "role": "out",
+   "members": {
+    "backgroundColor": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "bold": "?: false | true",
+    "color": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "dimColor": "?: false | true",
+    "end": ": number",
+    "italic": "?: false | true",
+    "start": ": number",
+    "strikethrough": "?: false | true",
+    "underline": "?: false | true",
+    "virtualText": "?: string"
+   }
+  },
+  "PromptFillArgs": {
+   "role": "out",
+   "members": {
+    "cursor": "?: number",
+    "decorations": "?: PromptDecoration[]",
+    "mode": "?: \"append\" | \"insert\" | \"replace\"",
+    "text": ": string"
+   }
+  },
+  "PromptFilled": {
+   "role": "in",
+   "members": {
+    "cursor": ": number",
+    "isFilled": ": false | true",
+    "refusal": "?: \"dialog\" | \"no_composer\" | \"unanswered\"",
+    "text": ": string"
+   }
+  },
+  "PromptOrigin": {
+   "role": "in",
+   "members": {
+    "|kind=auto-continuation": "{ kind: \"auto-continuation\" }",
+    "|kind=bridge": "{ kind: \"bridge\" }",
+    "|kind=channel": "{ kind: \"channel\"; server: string }",
+    "|kind=composer": "{ kind: \"composer\" }",
+    "|kind=coordinator": "{ kind: \"coordinator\" }",
+    "|kind=observer": "{ kind: \"observer\" }",
+    "|kind=observer-activity": "{ kind: \"observer-activity\" }",
+    "|kind=peer": "{ kind: \"peer\" }",
+    "|kind=peer-send-message": "{ kind: \"peer-send-message\" }",
+    "|kind=plugin": "{ asUser?: true; kind: \"plugin\"; name: string }",
+    "|kind=projects-relay": "{ kind: \"projects-relay\" }",
+    "|kind=scheduled-trigger": "{ kind: \"scheduled-trigger\" }",
+    "|kind=sdk": "{ kind: \"sdk\" }",
+    "|kind=slack-ping": "{ kind: \"slack-ping\" }",
+    "|kind=task-notification": "{ kind: \"task-notification\" }",
+    "|kind=unclassified": "{ kind: \"unclassified\" }"
+   }
+  },
+  "PromptSubmitArgs": {
+   "role": "out",
+   "members": {
+    "asUser": "?: true",
+    "attachments": "?: PromptSubmitAttachment[]",
+    "consent": "?: string",
+    "text": ": string",
+    "wait": "?: false | true"
+   }
+  },
+  "PromptSubmitAttachment": {
+   "role": "both",
+   "members": {
+    "filename": "?: string",
+    "id": "?: string",
+    "mediaType": "?: string",
+    "type": ": \"audio\" | \"document\" | \"image\""
+   }
+  },
+  "PromptSubmitCommand": {
+   "role": "in",
+   "members": {
+    "args": ": string",
+    "name": ": string"
+   }
+  },
+  "PromptSubmitInput": {
+   "role": "in",
+   "members": {
+    "attachments": "?: PromptSubmitAttachment[]",
+    "command": "?: PromptSubmitCommand",
+    "context": "?: string[]",
+    "isMeta": "?: true",
+    "origin": ": PromptOrigin",
+    "text": ": string",
+    "turnId": "?: string",
+    "wait": ": false | true"
+   }
+  },
+  "PromptSubmitResult": {
+   "role": "both",
+   "members": {
+    "|#e602d2c533": "{ context?: undefined; drop: string; origin?: undefined; text?: undefined }",
+    "|#ebc3734e24": "{ context?: string[]; drop?: undefined; origin?: { asUser?: true; kind: \"plugin\"; name: string } | { kind: \"auto-continuation\" } | { kind: \"bridge\" } | { kind: \"channel\"; server: string } | { kind: \"composer\" } | { kind: \"coordinator\" } | { kind: \"observer\" } | { kind: \"observer-activity…#ebc3734e"
+   }
+  },
+  "RasterProps": {
+   "role": "both",
+   "members": {
+    "cells": ": string",
+    "columns": ": number",
+    "key": ": string",
+    "rows": ": number"
+   }
+  },
+  "Register": {
+   "role": "both",
+   "members": {
+    "()": "(On, Readonly<Record<string, string | number | boolean | readonly string[]>>) => unknown"
+   }
+  },
+  "RenderChildren": {
+   "role": "both",
+   "members": {
+    "|RenderChildren[]": "RenderChildren[]",
+    "|StyledElement<\"Box\", BoxHoverProps>": "StyledElement<\"Box\", BoxHoverProps>",
+    "|StyledElement<\"Text\", TextHoverProps>": "StyledElement<\"Text\", TextHoverProps>",
+    "|false": "false",
+    "|null": "null",
+    "|number": "number",
+    "|string": "string",
+    "|true": "true",
+    "|type=Button": "{ children?: RenderNode[]; hover?: TextHoverProps; press: { handle: number; plugin: string }; props: { action?: string; autoFocus?: true; dimColor?: false | true; hotkey?: string; key: string; label: string; plain?: true; role?: \"dismiss\"; variant?: \"primary\" | \"secondary\" }; type: \"Button\" }",
+    "|type=Client": "{ children?: undefined; client: { plugin: string }; props: ClientProps; type: \"Client\" }",
+    "|type=Code": "{ children?: undefined; props: CodeProps; type: \"Code\" }",
+    "|type=Image": "{ children?: undefined; image: { plugin: string }; props: ImageProps; type: \"Image\" }",
+    "|type=Input": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; placeholder?: string; rows?: number; submitLabel?: string; value?: string }; type: \"Input\" }",
+    "|type=Link": "{ children?: RenderNode[]; props: LinkProps; type: \"Link\" }",
+    "|type=Markdown": "{ children?: undefined; press: { handle: number; plugin: string }; props: MarkdownLeafProps; type: \"Markdown\" }",
+    "|type=Progress": "{ children?: undefined; props: ProgressProps; type: \"Progress\" }",
+    "|type=Raster": "{ children?: undefined; props: RasterProps; raster: { plugin: string }; type: \"Raster\" }",
+    "|type=Select": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; options: SelectOption[]; value?: string }; type: \"Select\" }",
+    "|type=Shader": "{ children?: RenderNode[]; props: ShaderProps; shader?: PluginStamp; type: \"Shader\" }",
+    "|type=Svg": "{ children?: undefined; props: SvgProps; type: \"Svg\" }",
+    "|type=engine": "{ ref: number; type: \"engine\" }",
+    "|undefined": "undefined"
+   }
+  },
+  "RenderComponent": {
+   "role": "both",
+   "members": {
+    "|\"AbovePrompt\"": "\"AbovePrompt\"",
+    "|\"AbovePromptList\"": "\"AbovePromptList\"",
+    "|\"AgentRow\"": "\"AgentRow\"",
+    "|\"Ask\"": "\"Ask\"",
+    "|\"AskUserQuestion\"": "\"AskUserQuestion\"",
+    "|\"AssistantMessage\"": "\"AssistantMessage\"",
+    "|\"Backdrop\"": "\"Backdrop\"",
+    "|\"BesidePrompt\"": "\"BesidePrompt\"",
+    "|\"BesidePromptList\"": "\"BesidePromptList\"",
+    "|\"CodeBlock\"": "\"CodeBlock\"",
+    "|\"CommandOutput\"": "\"CommandOutput\"",
+    "|\"CommandRow\"": "\"CommandRow\"",
+    "|\"ContextMenu\"": "\"ContextMenu\"",
+    "|\"InfoNotice\"": "\"InfoNotice\"",
+    "|\"Pane\"": "\"Pane\"",
+    "|\"Placed\"": "\"Placed\"",
+    "|\"Placeholder\"": "\"Placeholder\"",
+    "|\"PromptHint\"": "\"PromptHint\"",
+    "|\"SessionMode\"": "\"SessionMode\"",
+    "|\"Spinner\"": "\"Spinner\"",
+    "|\"StatusLine\"": "\"StatusLine\"",
+    "|\"ToolGroup\"": "\"ToolGroup\"",
+    "|\"ToolProgress\"": "\"ToolProgress\"",
+    "|\"ToolResult\"": "\"ToolResult\"",
+    "|\"ToolUse\"": "\"ToolUse\"",
+    "|\"TurnDuration\"": "\"TurnDuration\"",
+    "|\"Underlay\"": "\"Underlay\"",
+    "|\"UnderlayList\"": "\"UnderlayList\"",
+    "|\"UserMessage\"": "\"UserMessage\"",
+    "|\"Welcome\"": "\"Welcome\""
+   }
+  },
+  "RenderElement": {
+   "role": "both",
+   "members": {
+    "|StyledElement<\"Box\", BoxHoverProps>": "StyledElement<\"Box\", BoxHoverProps>",
+    "|StyledElement<\"Text\", TextHoverProps>": "StyledElement<\"Text\", TextHoverProps>",
+    "|type=Button": "{ children?: RenderNode[]; hover?: TextHoverProps; press: { handle: number; plugin: string }; props: { action?: string; autoFocus?: true; dimColor?: false | true; hotkey?: string; key: string; label: string; plain?: true; role?: \"dismiss\"; variant?: \"primary\" | \"secondary\" }; type: \"Button\" }",
+    "|type=Client": "{ children?: undefined; client: { plugin: string }; props: ClientProps; type: \"Client\" }",
+    "|type=Code": "{ children?: undefined; props: CodeProps; type: \"Code\" }",
+    "|type=Image": "{ children?: undefined; image: { plugin: string }; props: ImageProps; type: \"Image\" }",
+    "|type=Input": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; placeholder?: string; rows?: number; submitLabel?: string; value?: string }; type: \"Input\" }",
+    "|type=Link": "{ children?: RenderNode[]; props: LinkProps; type: \"Link\" }",
+    "|type=Markdown": "{ children?: undefined; press: { handle: number; plugin: string }; props: MarkdownLeafProps; type: \"Markdown\" }",
+    "|type=Progress": "{ children?: undefined; props: ProgressProps; type: \"Progress\" }",
+    "|type=Raster": "{ children?: undefined; props: RasterProps; raster: { plugin: string }; type: \"Raster\" }",
+    "|type=Select": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; options: SelectOption[]; value?: string }; type: \"Select\" }",
+    "|type=Shader": "{ children?: RenderNode[]; props: ShaderProps; shader?: PluginStamp; type: \"Shader\" }",
+    "|type=Svg": "{ children?: undefined; props: SvgProps; type: \"Svg\" }",
+    "|type=engine": "{ ref: number; type: \"engine\" }"
+   }
+  },
+  "RenderInput": {
+   "role": "both",
+   "members": {
+    "=": "RenderInput<C, P>"
+   }
+  },
+  "RenderInputOf": {
+   "role": "in",
+   "members": {
+    "component": ": C",
+    "plugin": "?: string",
+    "props": ": RenderPropsOf[C]",
+    "requestId": ": string",
+    "surface": ": P",
+    "viewport": "?: RenderViewport"
+   }
+  },
+  "RenderNode": {
+   "role": "both",
+   "members": {
+    "|StyledElement<\"Box\", BoxHoverProps>": "StyledElement<\"Box\", BoxHoverProps>",
+    "|StyledElement<\"Text\", TextHoverProps>": "StyledElement<\"Text\", TextHoverProps>",
+    "|string": "string",
+    "|type=Button": "{ children?: RenderNode[]; hover?: TextHoverProps; press: { handle: number; plugin: string }; props: { action?: string; autoFocus?: true; dimColor?: false | true; hotkey?: string; key: string; label: string; plain?: true; role?: \"dismiss\"; variant?: \"primary\" | \"secondary\" }; type: \"Button\" }",
+    "|type=Client": "{ children?: undefined; client: { plugin: string }; props: ClientProps; type: \"Client\" }",
+    "|type=Code": "{ children?: undefined; props: CodeProps; type: \"Code\" }",
+    "|type=Image": "{ children?: undefined; image: { plugin: string }; props: ImageProps; type: \"Image\" }",
+    "|type=Input": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; placeholder?: string; rows?: number; submitLabel?: string; value?: string }; type: \"Input\" }",
+    "|type=Link": "{ children?: RenderNode[]; props: LinkProps; type: \"Link\" }",
+    "|type=Markdown": "{ children?: undefined; press: { handle: number; plugin: string }; props: MarkdownLeafProps; type: \"Markdown\" }",
+    "|type=Progress": "{ children?: undefined; props: ProgressProps; type: \"Progress\" }",
+    "|type=Raster": "{ children?: undefined; props: RasterProps; raster: { plugin: string }; type: \"Raster\" }",
+    "|type=Select": "{ children?: undefined; press: { handle: number; plugin: string }; props: { autoFocus?: true; key: string; label?: string; options: SelectOption[]; value?: string }; type: \"Select\" }",
+    "|type=Shader": "{ children?: RenderNode[]; props: ShaderProps; shader?: PluginStamp; type: \"Shader\" }",
+    "|type=Svg": "{ children?: undefined; props: SvgProps; type: \"Svg\" }",
+    "|type=engine": "{ ref: number; type: \"engine\" }"
+   }
+  },
+  "RenderSurface": {
+   "role": "both",
+   "members": {
+    "|\"desktop\"": "\"desktop\"",
+    "|\"mobile\"": "\"mobile\"",
+    "|\"terminal\"": "\"terminal\"",
+    "|\"vscode\"": "\"vscode\""
+   }
+  },
+  "RenderViewport": {
+   "role": "in",
+   "members": {
+    "columns": ": number",
+    "isFullscreen": "?: false | true",
+    "rows": ": number"
+   }
+  },
+  "ResolveInputOf": {
+   "role": "both",
+   "members": {
+    "component": ": C",
+    "surface": ": P"
+   }
+  },
+  "SDKAssistantMessageError": {
+   "role": "both",
+   "members": {
+    "|\"account_on_hold\"": "\"account_on_hold\"",
+    "|\"authentication_failed\"": "\"authentication_failed\"",
+    "|\"billing_error\"": "\"billing_error\"",
+    "|\"cloud_credential_error\"": "\"cloud_credential_error\"",
+    "|\"invalid_request\"": "\"invalid_request\"",
+    "|\"max_output_tokens\"": "\"max_output_tokens\"",
+    "|\"model_not_found\"": "\"model_not_found\"",
+    "|\"oauth_org_not_allowed\"": "\"oauth_org_not_allowed\"",
+    "|\"overloaded\"": "\"overloaded\"",
+    "|\"rate_limit\"": "\"rate_limit\"",
+    "|\"server_error\"": "\"server_error\"",
+    "|\"unknown\"": "\"unknown\"",
+    "|\"verification_required\"": "\"verification_required\""
+   }
+  },
+  "SelectOption": {
+   "role": "both",
+   "members": {
+    "label": "?: string",
+    "value": ": string"
+   }
+  },
+  "SessionAppendDoor": {
+   "role": "in",
+   "members": {
+    "|\"attachment\"": "\"attachment\"",
+    "|\"command\"": "\"command\"",
+    "|\"compaction\"": "\"compaction\"",
+    "|\"delivery\"": "\"delivery\"",
+    "|\"hook-context\"": "\"hook-context\"",
+    "|\"note\"": "\"note\"",
+    "|\"notice\"": "\"notice\"",
+    "|\"prompt\"": "\"prompt\"",
+    "|\"queue\"": "\"queue\"",
+    "|\"response\"": "\"response\"",
+    "|\"tool-message\"": "\"tool-message\"",
+    "|\"tool-result\"": "\"tool-result\""
+   }
+  },
+  "SessionAppendInput": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "door": ": SessionAppendDoor",
+    "message": ": SessionAppendMessage",
+    "origin": ": SessionAppendOrigin",
+    "uuid": ": string"
+   }
+  },
+  "SessionAppendMessage": {
+   "role": "both",
+   "members": {
+    "content": ": ApiContentBlock[]",
+    "data": "?: unknown",
+    "isMeta": "?: true",
+    "name": "?: string",
+    "role": "?: \"assistant\" | \"user\"",
+    "type": ": \"assistant\" | \"attachment\" | \"system\" | \"user\""
+   }
+  },
+  "SessionAppendOrigin": {
+   "role": "in",
+   "members": {
+    "|kind=auto-continuation": "{ kind: \"auto-continuation\" }",
+    "|kind=bridge": "{ kind: \"bridge\" }",
+    "|kind=channel": "{ kind: \"channel\"; server: string }",
+    "|kind=composer": "{ kind: \"composer\" }",
+    "|kind=coordinator": "{ kind: \"coordinator\" }",
+    "|kind=engine": "{ kind: \"engine\" }",
+    "|kind=hook": "{ event: string; kind: \"hook\" }",
+    "|kind=model": "{ kind: \"model\"; model: string }",
+    "|kind=observer": "{ kind: \"observer\" }",
+    "|kind=observer-activity": "{ kind: \"observer-activity\" }",
+    "|kind=peer": "{ kind: \"peer\" }",
+    "|kind=peer-send-message": "{ kind: \"peer-send-message\" }",
+    "|kind=plugin": "{ event: string; kind: \"plugin\" }",
+    "|kind=projects-relay": "{ kind: \"projects-relay\" }",
+    "|kind=scheduled-trigger": "{ kind: \"scheduled-trigger\" }",
+    "|kind=sdk": "{ kind: \"sdk\" }",
+    "|kind=slack-ping": "{ kind: \"slack-ping\" }",
+    "|kind=task-notification": "{ kind: \"task-notification\" }",
+    "|kind=tool": "{ kind: \"tool\"; tool: string }",
+    "|kind=unclassified": "{ kind: \"unclassified\" }"
+   }
+  },
+  "SessionAppendResult": {
+   "role": "out",
+   "members": {
+    "|#605ddab997": "{ deny?: undefined; message: SessionAppendMessage; uuid: string }",
+    "|#f80b72d418": "{ deny: string; message?: undefined; uuid?: undefined }"
+   }
+  },
+  "SessionCompactInput": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "instructions": "?: string",
+    "messages": ": SessionMessage[]",
+    "trigger": ": SessionCompactTrigger"
+   }
+  },
+  "SessionCompactResult": {
+   "role": "both",
+   "members": {
+    "|SessionCompactSkipped": "SessionCompactSkipped",
+    "|SessionCompacted": "SessionCompacted"
+   }
+  },
+  "SessionCompactSkipped": {
+   "role": "both",
+   "members": {
+    "messages": "?: undefined",
+    "skip": ": string"
+   }
+  },
+  "SessionCompactTrigger": {
+   "role": "in",
+   "members": {
+    "|\"auto\"": "\"auto\"",
+    "|\"manual\"": "\"manual\"",
+    "|\"plugin\"": "\"plugin\"",
+    "|\"precompute\"": "\"precompute\""
+   }
+  },
+  "SessionCompacted": {
+   "role": "both",
+   "members": {
+    "messages": ": SessionMessage[]",
+    "skip": "?: undefined",
+    "tokensAfter": "?: number",
+    "tokensBefore": "?: number",
+    "usage": "?: ModelUsage"
+   }
+  },
+  "SessionContextBreakdown": {
+   "role": "both",
+   "members": {
+    "agents": ": ContextAgent[]",
+    "apiUsage": ": ModelUsage | null",
+    "autoCompactThreshold": "?: number",
+    "autocompactSource": ": ContextWindowSource",
+    "categories": ": ContextCategory[]",
+    "deferredBuiltinTools": "?: ContextDeferredTool[]",
+    "gridRows": ": ContextGridSquare[][]",
+    "isAutoCompactEnabled": ": false | true",
+    "isPersistedOffBox": "?: false | true",
+    "maxTokens": ": number",
+    "mcpTools": ": ContextMcpTool[]",
+    "memoryFiles": ": ContextMemoryFile[]",
+    "messageBreakdown": "?: ContextMessageBreakdown",
+    "model": ": string",
+    "modelLabel": "?: string",
+    "percentage": ": number",
+    "rawMaxTokens": ": number",
+    "skills": "?: ContextSkills",
+    "slashCommands": "?: ContextSlashCommands",
+    "systemPromptSections": "?: ContextNamedTokens[]",
+    "systemTools": "?: ContextNamedTokens[]",
+    "totalTokens": ": number"
+   }
+  },
+  "SessionContextUsage": {
+   "role": "both",
+   "members": {
+    "breakdown": "?: SessionContextBreakdown",
+    "percent": "?: number",
+    "tokens": "?: number",
+    "window": ": number"
+   }
+  },
+  "SessionCost": {
+   "role": "in",
+   "members": {
+    "hasUnknownPrice": "?: true",
+    "usd": ": number"
+   }
+  },
+  "SessionCronSummary": {
+   "role": "in",
+   "members": {
+    "id": ": string",
+    "prompt": ": string",
+    "recurring": ": false | true",
+    "schedule": ": string"
+   }
+  },
+  "SessionEndInput": {
+   "role": "in",
+   "members": {
+    "reason": ": SessionEndReason",
+    "resume": ": SessionResume",
+    "sessionId": ": string"
+   }
+  },
+  "SessionEndReason": {
+   "role": "in",
+   "members": {
+    "|\"clear\"": "\"clear\"",
+    "|\"logout\"": "\"logout\"",
+    "|\"other\"": "\"other\"",
+    "|\"prompt_input_exit\"": "\"prompt_input_exit\"",
+    "|\"resume\"": "\"resume\"",
+    "|\"unload\"": "\"unload\""
+   }
+  },
+  "SessionEndResult": {
+   "role": "out",
+   "members": {
+    "sessionId": ": string"
+   }
+  },
+  "SessionMessage": {
+   "role": "both",
+   "members": {
+    "data": "?: unknown",
+    "handle": "?: string",
+    "name": "?: string",
+    "role": ": \"assistant\" | \"user\"",
+    "text": ": string",
+    "toolResults": "?: ToolResultSummary[]",
+    "toolUses": ": ToolUseSummary[]",
+    "uuid": "?: string"
+   }
+  },
+  "SessionMessagesAgentArgs": {
+   "role": "out",
+   "members": {
+    "after": "?: string",
+    "agentId": "?: string",
+    "as": "?: undefined",
+    "id": "?: string",
+    "last": "?: number",
+    "name": "?: string"
+   }
+  },
+  "SessionMessagesApiArgs": {
+   "role": "out",
+   "members": {
+    "after": "?: undefined",
+    "agentId": "?: string",
+    "as": ": \"api\"",
+    "last": "?: number"
+   }
+  },
+  "SessionMessagesApiResult": {
+   "role": "in",
+   "members": {
+    "|ApiMessage[]": "ApiMessage[]",
+    "|SessionMessagesDeny": "SessionMessagesDeny"
+   }
+  },
+  "SessionMessagesArgs": {
+   "role": "out",
+   "members": {
+    "after": "?: string",
+    "agentId": "?: string",
+    "as": "?: \"api\"",
+    "id": "?: string",
+    "last": "?: number",
+    "name": "?: string"
+   }
+  },
+  "SessionMessagesDeny": {
+   "role": "in",
+   "members": {
+    "deny": ": string"
+   }
+  },
+  "SessionMessagesMainApiArgs": {
+   "role": "out",
+   "members": {
+    "after": "?: undefined",
+    "agentId": "?: undefined",
+    "as": ": \"api\"",
+    "last": "?: number"
+   }
+  },
+  "SessionMessagesResult": {
+   "role": "in",
+   "members": {
+    "|SessionMessage[]": "SessionMessage[]",
+    "|SessionMessagesDeny": "SessionMessagesDeny"
+   }
+  },
+  "SessionMessagesValue": {
+   "role": "in",
+   "members": {
+    "|ApiMessage[]": "ApiMessage[]",
+    "|SessionMessage[]": "SessionMessage[]",
+    "|SessionMessagesDeny": "SessionMessagesDeny"
+   }
+  },
+  "SessionPromptCache": {
+   "role": "in",
+   "members": {
+    "expiresAt": "?: number",
+    "isWarm": ": false | true",
+    "lastMissCauses": "?: PromptCacheMissCause[]",
+    "recacheTokens": "?: number",
+    "ttl": ": \"1h\" | \"5m\""
+   }
+  },
+  "SessionRateLimit": {
+   "role": "both",
+   "members": {
+    "kind": ": string",
+    "percentUsed": ": number",
+    "resetsAt": "?: string"
+   }
+  },
+  "SessionReceiveEvent": {
+   "role": "in",
+   "members": {
+    "data": ": Record<string, unknown>",
+    "from": "?: string",
+    "kind": ": string",
+    "source": ": string",
+    "untrustedKeys": ": string[]"
+   }
+  },
+  "SessionReceiveInput": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "event": "?: SessionReceiveEvent",
+    "origin": ": SessionReceiveOrigin",
+    "text": ": string"
+   }
+  },
+  "SessionReceiveOrigin": {
+   "role": "in",
+   "members": {
+    "|#2be699c7ab": "{ kind: \"coordinator\" | \"peer\"; plugin?: string }",
+    "|#613a9b975d": "{ kind: \"bridge\" | \"peer-send-message\" | \"projects-relay\" | \"scheduled-trigger\" | \"slack-ping\" | \"task-notification\" | \"unclassified\" }",
+    "|#f2ce69c713": "{ isVerified: false | true; kind: \"coordinator\" | \"peer\"; plugin?: string; teammate: string }"
+   }
+  },
+  "SessionReceiveResult": {
+   "role": "out",
+   "members": {
+    "|#409b647780": "{ consumed: string; text?: undefined }",
+    "|#a9a0193211": "{ consumed?: undefined; text: string }"
+   }
+  },
+  "SessionResume": {
+   "role": "in",
+   "members": {
+    "id": ": string"
+   }
+  },
+  "SessionStartInput": {
+   "role": "in",
+   "members": {
+    "cwd": ": string",
+    "isInteractive": ": false | true",
+    "surface": ": \"desktop\" | \"mobile\" | \"terminal\" | \"vscode\" | null"
+   }
+  },
+  "SessionStartResult": {
+   "role": "out",
+   "members": {
+    "cwd": ": string"
+   }
+  },
+  "SessionUsage": {
+   "role": "in",
+   "members": {
+    "context": ": SessionContextUsage",
+    "cost": "?: SessionCost",
+    "promptCache": "?: SessionPromptCache",
+    "rateLimits": ": SessionRateLimit[]",
+    "startedAt": ": number"
+   }
+  },
+  "SessionUsageArgs": {
+   "role": "out",
+   "members": {
+    "breakdown": "?: \"full\" | \"summary\"",
+    "columns": "?: number"
+   }
+  },
+  "SettingsKeyRead": {
+   "role": "out",
+   "members": {
+    "key": ": string",
+    "source": "?: \"flag\" | \"local\" | \"policy\" | \"project\" | \"user\""
+   }
+  },
+  "SettingsObjectRead": {
+   "role": "out",
+   "members": {
+    "key": "?: undefined",
+    "source": "?: \"flag\" | \"local\" | \"policy\" | \"project\" | \"user\""
+   }
+  },
+  "ShaderProps": {
+   "role": "both",
+   "members": {
+    "module": ": string",
+    "values": "?: { [string]: number }"
+   }
+  },
+  "ShapedValue": {
+   "role": "both",
+   "members": {
+    "=": "ShapedValue<V>"
+   }
+  },
+  "SiteView": {
+   "role": "out",
+   "members": {
+    "agentId": "?: string"
+   }
+  },
+  "SkillSource": {
+   "role": "both",
+   "members": {
+    "|\"built-in\"": "\"built-in\"",
+    "|\"mcp\"": "\"mcp\"",
+    "|\"plugin\"": "\"plugin\"",
+    "|\"policySettings\"": "\"policySettings\"",
+    "|\"projectSettings\"": "\"projectSettings\"",
+    "|\"syncedSkills\"": "\"syncedSkills\"",
+    "|\"userSettings\"": "\"userSettings\"",
+    "|#65c04774b4": "string & {  }"
+   }
+  },
+  "SleepOptions": {
+   "role": "out",
+   "members": {
+    "signal": "?: AbortSignal"
+   }
+  },
+  "StateAddress": {
+   "role": "both",
+   "members": {
+    "id": "?: string",
+    "key": ": string",
+    "plugin": ": string"
+   }
+  },
+  "StateDollar": {
+   "role": "out",
+   "members": {
+    "state": ": { get: (<P extends \"engine\", K extends string>(StateRef<P, K>) => Promise<StateRead<StateValue<P, K>>>); set: (<P extends never, K extends string>(StateRef<P, K>, StateValue<P, K>, StateSetOptions?) => Promise<StateSetResult>) }"
+   }
+  },
+  "StateName": {
+   "role": "out",
+   "members": {
+    "key": "ro: K",
+    "plugin": "ro: P"
+   }
+  },
+  "StateRead": {
+   "role": "in",
+   "members": {
+    "value": ": T | undefined",
+    "version": ": number"
+   }
+  },
+  "StateRef": {
+   "role": "out",
+   "members": {
+    "id": "?: string",
+    "key": "ro: K",
+    "plugin": "ro: P"
+   }
+  },
+  "StateSetOptions": {
+   "role": "out",
+   "members": {
+    "ifVersion": "?: number",
+    "lasts": "?: \"transcript\""
+   }
+  },
+  "StateSetResult": {
+   "role": "in",
+   "members": {
+    "|#6c1e7a0ec1": "{ isSet: true; version: number }",
+    "|#eb79fbde55": "{ isSet: false; version: number }"
+   }
+  },
+  "StateValue": {
+   "role": "both",
+   "members": {
+    "=": "StateValue<P, K>"
+   }
+  },
+  "StoreCondition": {
+   "role": "out",
+   "members": {
+    "ifVersion": ": number"
+   }
+  },
+  "StoreDeleteResult": {
+   "role": "in",
+   "members": {
+    "isDeleted": ": false | true",
+    "version": ": number"
+   }
+  },
+  "StoreRead": {
+   "role": "in",
+   "members": {
+    "value": ": unknown",
+    "version": ": number"
+   }
+  },
+  "StoreSetResult": {
+   "role": "in",
+   "members": {
+    "isSet": ": false | true",
+    "version": ": number"
+   }
+  },
+  "StyledElement": {
+   "role": "both",
+   "members": {
+    "children": "?: RenderNode[]",
+    "group": "?: PluginStamp",
+    "hover": "?: Hover",
+    "part": "?: PluginStamp",
+    "props": "?: Record<string, string | number | boolean>",
+    "type": ": Tag"
+   }
+  },
+  "SvgProps": {
+   "role": "both",
+   "members": {
+    "alt": ": string",
+    "height": "?: number",
+    "isInteractive": "?: false | true",
+    "source": ": string",
+    "width": "?: number"
+   }
+  },
+  "TextHoverProps": {
+   "role": "both",
+   "members": {
+    "backgroundColor": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "bold": "?: false | true",
+    "color": "?: \"autoAccept\" | \"bashBorder\" | \"claude\" | \"diffAdded\" | \"diffAddedDimmed\" | \"diffAddedWord\" | \"diffRemoved\" | \"diffRemovedDimmed\" | \"diffRemovedWord\" | \"error\" | \"ide\" | \"inactive\" | \"inverseText\" | \"merged\" | \"permission\" | \"planMode\" | \"promptBorder\" | \"remember\" | \"subtle\" | \"succes…#f4b5f89b",
+    "dimColor": "?: false | true",
+    "inverse": "?: false | true",
+    "italic": "?: false | true",
+    "scope": "?: string",
+    "strikethrough": "?: false | true",
+    "underline": "?: false | true"
+   }
+  },
+  "Timer": {
+   "role": "in",
+   "members": {
+    "cancel": ": (() => void)"
+   }
+  },
+  "ToastOptions": {
+   "role": "out",
+   "members": {
+    "key": "?: string",
+    "place": "?: \"bar\"",
+    "priority": "?: \"low\" | \"medium\"",
+    "timeoutMs": "?: number"
+   }
+  },
+  "ToolCallInput": {
+   "role": "both",
+   "members": {
+    "|AgentLoop & BuiltinToolCallInputFallback & ToolRequestMeta": "AgentLoop & BuiltinToolCallInputFallback & ToolRequestMeta",
+    "|AgentLoop & McpToolCallInputFallback & ToolRequestMeta": "AgentLoop & McpToolCallInputFallback & ToolRequestMeta"
+   }
+  },
+  "ToolCallResult": {
+   "role": "both",
+   "members": {
+    "|#97c16a55d6": "{ content?: undefined; context?: undefined; deny: string; isEnd?: undefined; isError?: undefined; isReadOnly?: undefined; ref?: undefined; result?: undefined; text?: undefined }",
+    "|#ce0427ff72": "{ content?: ApiContentBlock[]; context?: string[]; deny?: undefined; isEnd?: false | true; isError?: undefined; isReadOnly?: true; ref?: number; result: ToolResultOf<Name>; text?: string }",
+    "|#f4ba20f58f": "{ content?: undefined; context?: string[]; deny?: undefined; isEnd?: undefined; isError: true; isReadOnly?: true; ref?: number; result: unknown; text?: string }"
+   }
+  },
+  "ToolRequestMeta": {
+   "role": "both",
+   "members": {
+    "requestMeta": "?: Record<string, string>"
+   }
+  },
+  "ToolResultOf": {
+   "role": "both",
+   "members": {
+    "=": "ToolResultOf<Name>"
+   }
+  },
+  "ToolResultSummary": {
+   "role": "both",
+   "members": {
+    "isError": ": false | true",
+    "meta": "?: Record<string, unknown>",
+    "result": "?: unknown",
+    "text": ": string",
+    "tool_use_id": ": string"
+   }
+  },
+  "ToolUseSummary": {
+   "role": "both",
+   "members": {
+    "agentId": "?: string",
+    "durationMs": "?: number",
+    "input": ": Record<string, unknown>",
+    "isError": "?: true",
+    "meta": "?: Record<string, unknown>",
+    "result": "?: unknown",
+    "text": "?: string",
+    "tool": ": string",
+    "tool_use_id": ": string"
+   }
+  },
+  "TurnCompleteFields": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "answer": ": string",
+    "durationMs": ": number",
+    "isAborted": ": false | true",
+    "turnId": ": string",
+    "usage": "?: TurnUsage"
+   }
+  },
+  "TurnCompleteInput": {
+   "role": "in",
+   "members": {
+    "|TurnCompleteFields & TurnCompleteRefused": "TurnCompleteFields & TurnCompleteRefused",
+    "|TurnCompleteFields & TurnCompleteUnrefused": "TurnCompleteFields & TurnCompleteUnrefused"
+   }
+  },
+  "TurnCompleteRefused": {
+   "role": "in",
+   "members": {
+    "reason": ": \"refusal\"",
+    "refusal": ": TurnRefusal"
+   }
+  },
+  "TurnCompleteResult": {
+   "role": "out",
+   "members": {
+    "by": "?: string[]",
+    "text": ": string",
+    "usage": "?: TurnUsage"
+   }
+  },
+  "TurnCompleteUnrefused": {
+   "role": "in",
+   "members": {
+    "reason": ": \"aborted\" | \"answer\" | \"error\""
+   }
+  },
+  "TurnRefusal": {
+   "role": "in",
+   "members": {
+    "category": ": null | string",
+    "explanation": ": null | string"
+   }
+  },
+  "TurnStartInput": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "text": ": string",
+    "turnId": ": string"
+   }
+  },
+  "TurnStartResult": {
+   "role": "out",
+   "members": {
+    "turnId": ": string"
+   }
+  },
+  "TurnStepChunk": {
+   "role": "both",
+   "members": {
+    "|TurnStepEngineChunk": "TurnStepEngineChunk",
+    "|TurnStepInputChunk": "TurnStepInputChunk",
+    "|TurnStepStopChunk": "TurnStepStopChunk",
+    "|TurnStepTextChunk": "TurnStepTextChunk",
+    "|TurnStepThinkingChunk": "TurnStepThinkingChunk",
+    "|TurnStepToolChunk": "TurnStepToolChunk"
+   }
+  },
+  "TurnStepEngineChunk": {
+   "role": "both",
+   "members": {
+    "kind": ": \"engine\"",
+    "ref": ": number"
+   }
+  },
+  "TurnStepInput": {
+   "role": "both",
+   "members": {
+    "agentId": "?: string",
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\" | number",
+    "index": ": number",
+    "messageCount": ": number",
+    "model": ": string",
+    "turnId": ": string"
+   }
+  },
+  "TurnStepInputChunk": {
+   "role": "both",
+   "members": {
+    "&ChunkRef": "",
+    "index": ": number",
+    "json": ": string",
+    "kind": ": \"input\"",
+    "ref": "?: number"
+   }
+  },
+  "TurnStepResult": {
+   "role": "out",
+   "members": {
+    "answer": ": string",
+    "index": ": number",
+    "serverToolUses": "?: TurnStepServerToolUse[]",
+    "stopReason": ": TurnStopReason",
+    "toolUses": ": TurnStepToolUse[]",
+    "turnId": ": string",
+    "usage": ": TurnUsage | null"
+   }
+  },
+  "TurnStepServerToolUse": {
+   "role": "out",
+   "members": {
+    "endedAt": "?: number",
+    "id": ": string",
+    "input": ": unknown",
+    "name": ": string",
+    "startedAt": ": number"
+   }
+  },
+  "TurnStepStopChunk": {
+   "role": "both",
+   "members": {
+    "&ChunkRef": "",
+    "kind": ": \"stop\"",
+    "ref": "?: number",
+    "stopReason": ": TurnStopReason",
+    "usage": ": TurnUsage | null"
+   }
+  },
+  "TurnStepTextChunk": {
+   "role": "both",
+   "members": {
+    "&ChunkRef": "",
+    "index": ": number",
+    "kind": ": \"text\"",
+    "ref": "?: number",
+    "text": ": string"
+   }
+  },
+  "TurnStepThinkingChunk": {
+   "role": "both",
+   "members": {
+    "&ChunkRef": "",
+    "index": ": number",
+    "kind": ": \"thinking\"",
+    "ref": "?: number",
+    "text": ": string"
+   }
+  },
+  "TurnStepToolChunk": {
+   "role": "both",
+   "members": {
+    "&ChunkRef": "",
+    "id": ": string",
+    "index": ": number",
+    "kind": ": \"tool\"",
+    "name": ": string",
+    "ref": "?: number"
+   }
+  },
+  "TurnStepToolUse": {
+   "role": "out",
+   "members": {
+    "input": ": unknown",
+    "name": ": string"
+   }
+  },
+  "TurnStopReason": {
+   "role": "both",
+   "members": {
+    "|\"compaction\"": "\"compaction\"",
+    "|\"end_turn\"": "\"end_turn\"",
+    "|\"max_tokens\"": "\"max_tokens\"",
+    "|\"model_context_window_exceeded\"": "\"model_context_window_exceeded\"",
+    "|\"pause_turn\"": "\"pause_turn\"",
+    "|\"refusal\"": "\"refusal\"",
+    "|\"stop_sequence\"": "\"stop_sequence\"",
+    "|\"tool_use\"": "\"tool_use\"",
+    "|null": "null"
+   }
+  },
+  "TurnUsage": {
+   "role": "both",
+   "members": {
+    "&ModelUsage": "",
+    "cache_creation_input_tokens": ": number",
+    "cache_read_input_tokens": ": number",
+    "ephemeral_1h_input_tokens": "?: number",
+    "ephemeral_5m_input_tokens": "?: number",
+    "input_tokens": ": number",
+    "model": ": string",
+    "output_tokens": ": number"
+   }
+  },
+  "UiCopyArgs": {
+   "role": "out",
+   "members": {
+    "surface": "?: \"desktop\" | \"mobile\" | \"terminal\" | \"vscode\"",
+    "text": ": string"
+   }
+  },
+  "UiCopyResult": {
+   "role": "in",
+   "members": {
+    "|#c01f8abaa1": "{ isCopied: false; reason: \"no-clipboard\" | \"no-surface\" | \"refused\" | \"unanswered\" }",
+    "|#fc5ec82a84": "{ isCopied: true }"
+   }
+  },
+  "UiLogOptions": {
+   "role": "out",
+   "members": {
+    "to": "?: \"debug\" | \"transcript\""
+   }
+  },
+  "UiOpenResult": {
+   "role": "in",
+   "members": {
+    "|#1dbfef3869": "{ isPlaced: true; origin?: PaneCloseOrigin; value?: unknown }",
+    "|#478f3b1c61": "{ isPlaced: false; reason: string }"
+   }
+  },
+  "UiPane": {
+   "role": "in",
+   "members": {
+    "id": ": string",
+    "isFocused": ": false | true",
+    "isPlaced": ": false | true",
+    "isShown": ": false | true",
+    "title": ": string"
+   }
+  },
+  "UiScrollArgs": {
+   "role": "out",
+   "members": {
+    "block": "?: \"center\" | \"end\" | \"nearest\" | \"start\"",
+    "in": "?: string",
+    "to": ": UiScrollTarget"
+   }
+  },
+  "UiScrollComponent": {
+   "role": "in",
+   "members": {
+    "|\"AbovePrompt\"": "\"AbovePrompt\"",
+    "|\"Pane\"": "\"Pane\""
+   }
+  },
+  "UiScrollInput": {
+   "role": "in",
+   "members": {
+    "bodyRows": ": number",
+    "by": ": number",
+    "component": ": UiScrollComponent",
+    "contentRows": ": number",
+    "offset": ": number",
+    "origin": ": UiScrollOrigin",
+    "pointer": "?: UiScrollPointer",
+    "requestId": ": string"
+   }
+  },
+  "UiScrollOrigin": {
+   "role": "in",
+   "members": {
+    "|kind=person": "{ kind: \"person\" }",
+    "|kind=plugin": "{ kind: \"plugin\"; name: string }"
+   }
+  },
+  "UiScrollPointer": {
+   "role": "in",
+   "members": {
+    "column": ": number",
+    "row": ": number"
+   }
+  },
+  "UiScrollResult": {
+   "role": "both",
+   "members": {
+    "deny": "?: string"
+   }
+  },
+  "UiScrollTarget": {
+   "role": "out",
+   "members": {
+    "|\"end\"": "\"end\"",
+    "|\"start\"": "\"start\"",
+    "|#32bdd113de": "{ requestId: string }",
+    "|#db7dc00883": "{ key: string }"
+   }
+  },
+  "UiViewResult": {
+   "role": "in",
+   "members": {
+    "deny": "?: string"
+   }
+  },
+  "ValueOrDeny": {
+   "role": "out",
+   "members": {
+    "|#0dad591016": "{ deny: string; value?: undefined }",
+    "|#b186d2b215": "{ deny?: undefined; value: Value }"
+   }
+  },
+  "on:agent.spawn": {
+   "role": "both",
+   "members": {
+    "input": "AgentSpawnInput",
+    "result": "AgentSpawnResult"
+   }
+  },
+  "on:classic.PermissionRequest": {
+   "role": "both",
+   "members": {
+    "input": "BaseHookInput & { hook_event_name: \"PermissionRequest\"; mcp_server?: McpServerProvenance; permission_suggestions?: PermissionUpdate[]; tool_input: unknown; tool_name: string }",
+    "result": "Pick<ClassicResult, \"block\" | \"preventContinuation\" | \"stopReason\" | \"decision\">"
+   }
+  },
+  "on:classic.SessionStart": {
+   "role": "both",
+   "members": {
+    "input": "BaseHookInput & { agent_type?: string; context_tokens?: number; estimated_cache_write_usd?: number; hook_event_name: \"SessionStart\"; model?: string; prompt_cache_likely_expired?: false | true; seconds_since_last_response?: number; session_title?: string; source: \"clear\" | \"compact\" | \"fo…#0df4b9b8",
+    "result": "Pick<ClassicResult, \"block\" | \"preventContinuation\" | \"stopReason\" | \"additionalContext\" | \"initialUserMessage\" | \"sessionTitle\" | \"watchPaths\" | \"reloadSkills\">"
+   }
+  },
+  "on:classic.Stop": {
+   "role": "both",
+   "members": {
+    "input": "BaseHookInput & { background_tasks?: BackgroundTaskSummary[]; hook_event_name: \"Stop\"; last_assistant_message?: string; session_crons?: SessionCronSummary[]; stop_hook_active: false | true }",
+    "result": "Pick<ClassicResult, \"block\" | \"preventContinuation\" | \"stopReason\" | \"additionalContext\">"
+   }
+  },
+  "on:command.run": {
+   "role": "both",
+   "members": {
+    "input": "CommandRunInput",
+    "result": "CommandRunResult"
+   }
+  },
+  "on:prompt.submit": {
+   "role": "both",
+   "members": {
+    "input": "PromptSubmitInput",
+    "result": "PromptSubmitResult"
+   }
+  },
+  "on:session.append": {
+   "role": "both",
+   "members": {
+    "input": "SessionAppendInput",
+    "result": "SessionAppendResult"
+   }
+  },
+  "on:session.compact": {
+   "role": "both",
+   "members": {
+    "input": "SessionCompactInput",
+    "result": "SessionCompactResult"
+   }
+  },
+  "on:session.end": {
+   "role": "both",
+   "members": {
+    "input": "SessionEndInput",
+    "result": "SessionEndResult"
+   }
+  },
+  "on:session.receive": {
+   "role": "both",
+   "members": {
+    "input": "SessionReceiveInput",
+    "result": "SessionReceiveResult"
+   }
+  },
+  "on:session.start": {
+   "role": "both",
+   "members": {
+    "input": "SessionStartInput",
+    "result": "SessionStartResult"
+   }
+  },
+  "on:tool.call": {
+   "role": "both",
+   "members": {
+    "input": "ToolCallInput",
+    "result": "ToolCallResult<string>"
+   }
+  },
+  "on:turn.complete": {
+   "role": "both",
+   "members": {
+    "input": "TurnCompleteInput",
+    "result": "TurnCompleteResult"
+   }
+  },
+  "on:turn.start": {
+   "role": "both",
+   "members": {
+    "input": "TurnStartInput",
+    "result": "TurnStartResult"
+   }
+  },
+  "on:turn.step": {
+   "role": "both",
+   "members": {
+    "chunk": "TurnStepChunk",
+    "input": "TurnStepInput",
+    "result": "TurnStepResult"
+   }
+  },
+  "on:ui.close": {
+   "role": "both",
+   "members": {
+    "input": "PaneCloseInput",
+    "result": "ValueOrDeny<void>"
+   }
+  },
+  "on:ui.render": {
+   "role": "both",
+   "members": {
+    "input|RenderInputOf<\"AbovePrompt\", \"desktop\">": "RenderInputOf<\"AbovePrompt\", \"desktop\">",
+    "input|RenderInputOf<\"AbovePrompt\", \"mobile\">": "RenderInputOf<\"AbovePrompt\", \"mobile\">",
+    "input|RenderInputOf<\"AbovePrompt\", \"terminal\">": "RenderInputOf<\"AbovePrompt\", \"terminal\">",
+    "input|RenderInputOf<\"AbovePrompt\", \"vscode\">": "RenderInputOf<\"AbovePrompt\", \"vscode\">",
+    "input|RenderInputOf<\"AbovePromptList\", \"desktop\">": "RenderInputOf<\"AbovePromptList\", \"desktop\">",
+    "input|RenderInputOf<\"AbovePromptList\", \"mobile\">": "RenderInputOf<\"AbovePromptList\", \"mobile\">",
+    "input|RenderInputOf<\"AbovePromptList\", \"terminal\">": "RenderInputOf<\"AbovePromptList\", \"terminal\">",
+    "input|RenderInputOf<\"AbovePromptList\", \"vscode\">": "RenderInputOf<\"AbovePromptList\", \"vscode\">",
+    "input|RenderInputOf<\"AgentRow\", \"desktop\">": "RenderInputOf<\"AgentRow\", \"desktop\">",
+    "input|RenderInputOf<\"AgentRow\", \"mobile\">": "RenderInputOf<\"AgentRow\", \"mobile\">",
+    "input|RenderInputOf<\"AgentRow\", \"terminal\">": "RenderInputOf<\"AgentRow\", \"terminal\">",
+    "input|RenderInputOf<\"AgentRow\", \"vscode\">": "RenderInputOf<\"AgentRow\", \"vscode\">",
+    "input|RenderInputOf<\"Ask\", \"desktop\">": "RenderInputOf<\"Ask\", \"desktop\">",
+    "input|RenderInputOf<\"Ask\", \"mobile\">": "RenderInputOf<\"Ask\", \"mobile\">",
+    "input|RenderInputOf<\"Ask\", \"terminal\">": "RenderInputOf<\"Ask\", \"terminal\">",
+    "input|RenderInputOf<\"Ask\", \"vscode\">": "RenderInputOf<\"Ask\", \"vscode\">",
+    "input|RenderInputOf<\"AskUserQuestion\", \"desktop\">": "RenderInputOf<\"AskUserQuestion\", \"desktop\">",
+    "input|RenderInputOf<\"AskUserQuestion\", \"mobile\">": "RenderInputOf<\"AskUserQuestion\", \"mobile\">",
+    "input|RenderInputOf<\"AskUserQuestion\", \"terminal\">": "RenderInputOf<\"AskUserQuestion\", \"terminal\">",
+    "input|RenderInputOf<\"AskUserQuestion\", \"vscode\">": "RenderInputOf<\"AskUserQuestion\", \"vscode\">",
+    "input|RenderInputOf<\"AssistantMessage\", \"desktop\">": "RenderInputOf<\"AssistantMessage\", \"desktop\">",
+    "input|RenderInputOf<\"AssistantMessage\", \"mobile\">": "RenderInputOf<\"AssistantMessage\", \"mobile\">",
+    "input|RenderInputOf<\"AssistantMessage\", \"terminal\">": "RenderInputOf<\"AssistantMessage\", \"terminal\">",
+    "input|RenderInputOf<\"AssistantMessage\", \"vscode\">": "RenderInputOf<\"AssistantMessage\", \"vscode\">",
+    "input|RenderInputOf<\"Backdrop\", \"desktop\">": "RenderInputOf<\"Backdrop\", \"desktop\">",
+    "input|RenderInputOf<\"Backdrop\", \"mobile\">": "RenderInputOf<\"Backdrop\", \"mobile\">",
+    "input|RenderInputOf<\"Backdrop\", \"terminal\">": "RenderInputOf<\"Backdrop\", \"terminal\">",
+    "input|RenderInputOf<\"Backdrop\", \"vscode\">": "RenderInputOf<\"Backdrop\", \"vscode\">",
+    "input|RenderInputOf<\"BesidePrompt\", \"desktop\">": "RenderInputOf<\"BesidePrompt\", \"desktop\">",
+    "input|RenderInputOf<\"BesidePrompt\", \"mobile\">": "RenderInputOf<\"BesidePrompt\", \"mobile\">",
+    "input|RenderInputOf<\"BesidePrompt\", \"terminal\">": "RenderInputOf<\"BesidePrompt\", \"terminal\">",
+    "input|RenderInputOf<\"BesidePrompt\", \"vscode\">": "RenderInputOf<\"BesidePrompt\", \"vscode\">",
+    "input|RenderInputOf<\"BesidePromptList\", \"desktop\">": "RenderInputOf<\"BesidePromptList\", \"desktop\">",
+    "input|RenderInputOf<\"BesidePromptList\", \"mobile\">": "RenderInputOf<\"BesidePromptList\", \"mobile\">",
+    "input|RenderInputOf<\"BesidePromptList\", \"terminal\">": "RenderInputOf<\"BesidePromptList\", \"terminal\">",
+    "input|RenderInputOf<\"BesidePromptList\", \"vscode\">": "RenderInputOf<\"BesidePromptList\", \"vscode\">",
+    "input|RenderInputOf<\"CodeBlock\", \"desktop\">": "RenderInputOf<\"CodeBlock\", \"desktop\">",
+    "input|RenderInputOf<\"CodeBlock\", \"mobile\">": "RenderInputOf<\"CodeBlock\", \"mobile\">",
+    "input|RenderInputOf<\"CodeBlock\", \"terminal\">": "RenderInputOf<\"CodeBlock\", \"terminal\">",
+    "input|RenderInputOf<\"CodeBlock\", \"vscode\">": "RenderInputOf<\"CodeBlock\", \"vscode\">",
+    "input|RenderInputOf<\"CommandOutput\", \"desktop\">": "RenderInputOf<\"CommandOutput\", \"desktop\">",
+    "input|RenderInputOf<\"CommandOutput\", \"mobile\">": "RenderInputOf<\"CommandOutput\", \"mobile\">",
+    "input|RenderInputOf<\"CommandOutput\", \"terminal\">": "RenderInputOf<\"CommandOutput\", \"terminal\">",
+    "input|RenderInputOf<\"CommandOutput\", \"vscode\">": "RenderInputOf<\"CommandOutput\", \"vscode\">",
+    "input|RenderInputOf<\"CommandRow\", \"desktop\">": "RenderInputOf<\"CommandRow\", \"desktop\">",
+    "input|RenderInputOf<\"CommandRow\", \"mobile\">": "RenderInputOf<\"CommandRow\", \"mobile\">",
+    "input|RenderInputOf<\"CommandRow\", \"terminal\">": "RenderInputOf<\"CommandRow\", \"terminal\">",
+    "input|RenderInputOf<\"CommandRow\", \"vscode\">": "RenderInputOf<\"CommandRow\", \"vscode\">",
+    "input|RenderInputOf<\"ContextMenu\", \"desktop\">": "RenderInputOf<\"ContextMenu\", \"desktop\">",
+    "input|RenderInputOf<\"ContextMenu\", \"mobile\">": "RenderInputOf<\"ContextMenu\", \"mobile\">",
+    "input|RenderInputOf<\"ContextMenu\", \"terminal\">": "RenderInputOf<\"ContextMenu\", \"terminal\">",
+    "input|RenderInputOf<\"ContextMenu\", \"vscode\">": "RenderInputOf<\"ContextMenu\", \"vscode\">",
+    "input|RenderInputOf<\"InfoNotice\", \"desktop\">": "RenderInputOf<\"InfoNotice\", \"desktop\">",
+    "input|RenderInputOf<\"InfoNotice\", \"mobile\">": "RenderInputOf<\"InfoNotice\", \"mobile\">",
+    "input|RenderInputOf<\"InfoNotice\", \"terminal\">": "RenderInputOf<\"InfoNotice\", \"terminal\">",
+    "input|RenderInputOf<\"InfoNotice\", \"vscode\">": "RenderInputOf<\"InfoNotice\", \"vscode\">",
+    "input|RenderInputOf<\"Pane\", \"desktop\">": "RenderInputOf<\"Pane\", \"desktop\">",
+    "input|RenderInputOf<\"Pane\", \"mobile\">": "RenderInputOf<\"Pane\", \"mobile\">",
+    "input|RenderInputOf<\"Pane\", \"terminal\">": "RenderInputOf<\"Pane\", \"terminal\">",
+    "input|RenderInputOf<\"Pane\", \"vscode\">": "RenderInputOf<\"Pane\", \"vscode\">",
+    "input|RenderInputOf<\"Placed\", \"desktop\">": "RenderInputOf<\"Placed\", \"desktop\">",
+    "input|RenderInputOf<\"Placed\", \"mobile\">": "RenderInputOf<\"Placed\", \"mobile\">",
+    "input|RenderInputOf<\"Placed\", \"terminal\">": "RenderInputOf<\"Placed\", \"terminal\">",
+    "input|RenderInputOf<\"Placed\", \"vscode\">": "RenderInputOf<\"Placed\", \"vscode\">",
+    "input|RenderInputOf<\"Placeholder\", \"desktop\">": "RenderInputOf<\"Placeholder\", \"desktop\">",
+    "input|RenderInputOf<\"Placeholder\", \"mobile\">": "RenderInputOf<\"Placeholder\", \"mobile\">",
+    "input|RenderInputOf<\"Placeholder\", \"terminal\">": "RenderInputOf<\"Placeholder\", \"terminal\">",
+    "input|RenderInputOf<\"Placeholder\", \"vscode\">": "RenderInputOf<\"Placeholder\", \"vscode\">",
+    "input|RenderInputOf<\"PromptHint\", \"desktop\">": "RenderInputOf<\"PromptHint\", \"desktop\">",
+    "input|RenderInputOf<\"PromptHint\", \"mobile\">": "RenderInputOf<\"PromptHint\", \"mobile\">",
+    "input|RenderInputOf<\"PromptHint\", \"terminal\">": "RenderInputOf<\"PromptHint\", \"terminal\">",
+    "input|RenderInputOf<\"PromptHint\", \"vscode\">": "RenderInputOf<\"PromptHint\", \"vscode\">",
+    "input|RenderInputOf<\"SessionMode\", \"desktop\">": "RenderInputOf<\"SessionMode\", \"desktop\">",
+    "input|RenderInputOf<\"SessionMode\", \"mobile\">": "RenderInputOf<\"SessionMode\", \"mobile\">",
+    "input|RenderInputOf<\"SessionMode\", \"terminal\">": "RenderInputOf<\"SessionMode\", \"terminal\">",
+    "input|RenderInputOf<\"SessionMode\", \"vscode\">": "RenderInputOf<\"SessionMode\", \"vscode\">",
+    "input|RenderInputOf<\"Spinner\", \"desktop\">": "RenderInputOf<\"Spinner\", \"desktop\">",
+    "input|RenderInputOf<\"Spinner\", \"mobile\">": "RenderInputOf<\"Spinner\", \"mobile\">",
+    "input|RenderInputOf<\"Spinner\", \"terminal\">": "RenderInputOf<\"Spinner\", \"terminal\">",
+    "input|RenderInputOf<\"Spinner\", \"vscode\">": "RenderInputOf<\"Spinner\", \"vscode\">",
+    "input|RenderInputOf<\"StatusLine\", \"desktop\">": "RenderInputOf<\"StatusLine\", \"desktop\">",
+    "input|RenderInputOf<\"StatusLine\", \"mobile\">": "RenderInputOf<\"StatusLine\", \"mobile\">",
+    "input|RenderInputOf<\"StatusLine\", \"terminal\">": "RenderInputOf<\"StatusLine\", \"terminal\">",
+    "input|RenderInputOf<\"StatusLine\", \"vscode\">": "RenderInputOf<\"StatusLine\", \"vscode\">",
+    "input|RenderInputOf<\"ToolGroup\", \"desktop\">": "RenderInputOf<\"ToolGroup\", \"desktop\">",
+    "input|RenderInputOf<\"ToolGroup\", \"mobile\">": "RenderInputOf<\"ToolGroup\", \"mobile\">",
+    "input|RenderInputOf<\"ToolGroup\", \"terminal\">": "RenderInputOf<\"ToolGroup\", \"terminal\">",
+    "input|RenderInputOf<\"ToolGroup\", \"vscode\">": "RenderInputOf<\"ToolGroup\", \"vscode\">",
+    "input|RenderInputOf<\"ToolProgress\", \"desktop\">": "RenderInputOf<\"ToolProgress\", \"desktop\">",
+    "input|RenderInputOf<\"ToolProgress\", \"mobile\">": "RenderInputOf<\"ToolProgress\", \"mobile\">",
+    "input|RenderInputOf<\"ToolProgress\", \"terminal\">": "RenderInputOf<\"ToolProgress\", \"terminal\">",
+    "input|RenderInputOf<\"ToolProgress\", \"vscode\">": "RenderInputOf<\"ToolProgress\", \"vscode\">",
+    "input|RenderInputOf<\"ToolResult\", \"desktop\">": "RenderInputOf<\"ToolResult\", \"desktop\">",
+    "input|RenderInputOf<\"ToolResult\", \"mobile\">": "RenderInputOf<\"ToolResult\", \"mobile\">",
+    "input|RenderInputOf<\"ToolResult\", \"terminal\">": "RenderInputOf<\"ToolResult\", \"terminal\">",
+    "input|RenderInputOf<\"ToolResult\", \"vscode\">": "RenderInputOf<\"ToolResult\", \"vscode\">",
+    "input|RenderInputOf<\"ToolUse\", \"desktop\">": "RenderInputOf<\"ToolUse\", \"desktop\">",
+    "input|RenderInputOf<\"ToolUse\", \"mobile\">": "RenderInputOf<\"ToolUse\", \"mobile\">",
+    "input|RenderInputOf<\"ToolUse\", \"terminal\">": "RenderInputOf<\"ToolUse\", \"terminal\">",
+    "input|RenderInputOf<\"ToolUse\", \"vscode\">": "RenderInputOf<\"ToolUse\", \"vscode\">",
+    "input|RenderInputOf<\"TurnDuration\", \"desktop\">": "RenderInputOf<\"TurnDuration\", \"desktop\">",
+    "input|RenderInputOf<\"TurnDuration\", \"mobile\">": "RenderInputOf<\"TurnDuration\", \"mobile\">",
+    "input|RenderInputOf<\"TurnDuration\", \"terminal\">": "RenderInputOf<\"TurnDuration\", \"terminal\">",
+    "input|RenderInputOf<\"TurnDuration\", \"vscode\">": "RenderInputOf<\"TurnDuration\", \"vscode\">",
+    "input|RenderInputOf<\"Underlay\", \"desktop\">": "RenderInputOf<\"Underlay\", \"desktop\">",
+    "input|RenderInputOf<\"Underlay\", \"mobile\">": "RenderInputOf<\"Underlay\", \"mobile\">",
+    "input|RenderInputOf<\"Underlay\", \"terminal\">": "RenderInputOf<\"Underlay\", \"terminal\">",
+    "input|RenderInputOf<\"Underlay\", \"vscode\">": "RenderInputOf<\"Underlay\", \"vscode\">",
+    "input|RenderInputOf<\"UnderlayList\", \"desktop\">": "RenderInputOf<\"UnderlayList\", \"desktop\">",
+    "input|RenderInputOf<\"UnderlayList\", \"mobile\">": "RenderInputOf<\"UnderlayList\", \"mobile\">",
+    "input|RenderInputOf<\"UnderlayList\", \"terminal\">": "RenderInputOf<\"UnderlayList\", \"terminal\">",
+    "input|RenderInputOf<\"UnderlayList\", \"vscode\">": "RenderInputOf<\"UnderlayList\", \"vscode\">",
+    "input|RenderInputOf<\"UserMessage\", \"desktop\">": "RenderInputOf<\"UserMessage\", \"desktop\">",
+    "input|RenderInputOf<\"UserMessage\", \"mobile\">": "RenderInputOf<\"UserMessage\", \"mobile\">",
+    "input|RenderInputOf<\"UserMessage\", \"terminal\">": "RenderInputOf<\"UserMessage\", \"terminal\">",
+    "input|RenderInputOf<\"UserMessage\", \"vscode\">": "RenderInputOf<\"UserMessage\", \"vscode\">",
+    "input|RenderInputOf<\"Welcome\", \"desktop\">": "RenderInputOf<\"Welcome\", \"desktop\">",
+    "input|RenderInputOf<\"Welcome\", \"mobile\">": "RenderInputOf<\"Welcome\", \"mobile\">",
+    "input|RenderInputOf<\"Welcome\", \"terminal\">": "RenderInputOf<\"Welcome\", \"terminal\">",
+    "input|RenderInputOf<\"Welcome\", \"vscode\">": "RenderInputOf<\"Welcome\", \"vscode\">",
+    "result": "RenderElement"
+   }
+  },
+  "on:ui.scroll": {
+   "role": "both",
+   "members": {
+    "input": "UiScrollInput",
+    "result": "UiScrollResult"
+   }
+  },
+  "value:atom": {
+   "role": "both",
+   "members": {
+    "()#6304314854": "<P extends \"engine\", K extends string>(Readonly<Pick<StateAddress, \"id\">> & StateName<P, K>, StateValue<P, K>) => Atom<StateValue<P, K>>",
+    "()#757922ae94": "<P extends \"engine\", K extends string>(Readonly<Pick<StateAddress, \"id\">> & StateName<P, K>, ShapedValue<StateValue<P, K>>, AtomOptions) => Atom<ShapedValue<StateValue<P, K>>>"
+   }
+  },
+  "value:read": {
+   "role": "both",
+   "members": {
+    "()#04b3b4050c": "<P extends \"engine\", K extends string>(StateDollar, StateRef<P, K>) => Promise<StateValue<P, K> | undefined>",
+    "()#78cb953372": "<T>(StateDollar, Atom<T>) => Promise<T>",
+    "()#cbf2d1cc4b": "<T>(StateDollar, Derived<T>) => Promise<T>"
+   }
+  },
+  "value:update": {
+   "role": "both",
+   "members": {
+    "()#10ff1ae704": "<T>(StateDollar, Atom<T>, ((T) => T), Pick<StateSetOptions, \"lasts\">?) => Promise<T>",
+    "()#4e5046dba8": "<P extends never, K extends string>(StateDollar, StateRef<P, K>, ((StateValue<P, K> | undefined) => StateValue<P, K>), Pick<StateSetOptions, \"lasts\">?) => Promise<StateValue<P, K>>"
+   }
+  }
+ }
+}
