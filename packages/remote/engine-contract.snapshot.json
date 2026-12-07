@@ -93,7 +93,9 @@
    "SessionRateLimit",
    "ToolCallInput",
    "ToolCallResult",
+   "TurnStepChunk",
    "TurnStepInput",
+   "TurnStepResult",
    "TurnUsage",
    "atom",
    "read",
@@ -2209,7 +2211,7 @@
    }
   },
   "TurnStepResult": {
-   "role": "out",
+   "role": "both",
    "members": {
     "answer": ": string",
     "index": ": number",
@@ -2221,7 +2223,7 @@
    }
   },
   "TurnStepServerToolUse": {
-   "role": "out",
+   "role": "both",
    "members": {
     "endedAt": "?: number",
     "id": ": string",
@@ -2272,7 +2274,7 @@
    }
   },
   "TurnStepToolUse": {
-   "role": "out",
+   "role": "both",
    "members": {
     "input": ": unknown",
     "name": ": string"

@@ -1,7 +1,7 @@
 // Engine wiring lives here: imported logic and drawings never receive the engine interface.
 // Timers own background work; hooks only admit/rewrite a request and record its result.
 import { atom, read, update } from 'claude-code'
-import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepInput, TurnUsage } from 'claude-code'
+import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
 import type { AgentRec, BgTask, CacheMemory, CostSummary, Effort, JudgeInput, JudgeKind, JudgeRun, LimitItem, ModSettingsSnapshot, Pick, Settings, StatusRequest, TierTarget, Verdict, WorkerCandidate, WorkerPick, WorkerVerdict } from '../types'
 import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normalizeSettings, settingsChanges } from './settings'
 import { rungOf, workerLadderLine } from './ladder'
@@ -21,6 +21,7 @@ import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, 
 import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
 import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
+import { ActivityRecorder, observed, producerId } from './desktop-activity'
 import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
@@ -1702,6 +1703,34 @@ async function tick($: EngineInterface): Promise<void> {
   } catch (error) { await report($, 'session tick', error) }
   finally { ticking = false }
 }
+/**
+ * Live activity for the phone (desktop-activity.ts): one recorder per mod instance, made with the first `$` a hook
+ * hands it (timers run on that engine handle, as startTimers' do). Only the Claude app's own CLI reports: a terminal
+ * or SDK run of the same session is the host's to observe some other way.
+ */
+let activityRecorder: ActivityRecorder | null = null
+let activityAdmin: { url: string; at: number } | null = null
+let activityDesktop: boolean | null = null
+function activityOf($: EngineInterface): ActivityRecorder {
+  activityRecorder ??= new ActivityRecorder({
+    now: () => $.clock.now(),
+    after: (ms, fn) => { $.clock.after(ms, async () => { await fn() }) },
+    session: async () => {
+      activityDesktop ??= await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop'
+      if (!activityDesktop) return null
+      return { id: await $.session.id(), cwd: await $.session.cwd().catch(() => '') }
+    },
+    post: async body => {
+      const now = await $.clock.now()
+      if (!activityAdmin || now - activityAdmin.at > 30_000) activityAdmin = { url: await adminUrl($), at: now }
+      const answer = await $.http.fetch(`${activityAdmin.url}/api/phone-activity`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      return answer.status
+    },
+    generation: () => generation,
+    failed: (where, error) => { void report($, where, error).catch(() => undefined) },
+  }, producerId())
+  return activityRecorder
+}
 let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
@@ -3089,6 +3118,17 @@ export const register: Register = on => {
         try { await endBackground($, text) } catch (error) { await report($, 'session.append tasks', error) }
       }
     }
+    // A tool's result row confirms how its call ended (and is the only sign of a call refused before it ran).
+    if (e.door === 'tool-result') { try { activityOf($).appended(e.message.content, e.agentId) } catch (error) { await report($, 'session.append activity', error) } }
+    return next(e)
+  })
+  // The desktop's own words for what the turn does, and its tool rows' end flags: read as drawn, the drawing passed on unchanged.
+  on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
+    try { if (e.surface === 'desktop') activityOf($).spinner(e.props) } catch (error) { await report($, 'spinner activity', error) }
+    return next(e)
+  })
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    try { activityOf($).toolRow(e.props) } catch (error) { await report($, 'tool row activity', error) }
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
@@ -3171,7 +3211,19 @@ export const register: Register = on => {
       const sent = { model: request.model, appEffort: e.effort, sentEffort: request.effort }
       if (!e.agentId && !ownFork && !same(await read($, lastRequest), sent)) await update($, lastRequest, () => sent)
     } catch (error) { request = e; await report($, 'turn.step prepare', error) }
-    const answer = yield* next(request)
+    // The phone's live line watches the one stream as it passes (desktop-activity.ts `observed`): every chunk once, in
+    // order, and the same result, so the routing and accounting around it are unchanged. The mod's own forks are not
+    // the person's turn and are not watched.
+    const stream = next(request)
+    let watched: AsyncIterable<TurnStepChunk, TurnStepResult, unknown> = stream
+    if (!ownFork) {
+      try {
+        const live = activityOf($)
+        live.stepStart(e.turnId, e.agentId)
+        watched = observed(stream, chunk => live.chunk(e.turnId, e.index, e.agentId, chunk))
+      } catch (error) { await report($, 'turn.step activity', error) }
+    }
+    const answer = yield* watched
     try {
       if (epoch !== generation) return answer
       if (ownFork) { if (answer.usage) forkUsage = answer.usage; return answer }
@@ -3203,10 +3255,12 @@ export const register: Register = on => {
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)
+    if (!forking || e.agentId) { try { activityOf($).turnStart(e.turnId, e.agentId) } catch (error) { await report($, 'turn.start activity', error) } }
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId && currentTurn === e.turnId) currentTurn = null
+    try { activityOf($).turnComplete(e.turnId, e.isAborted, e.agentId) } catch (error) { await report($, 'turn.complete activity', error) }
     try {
       if (!e.agentId && tidy?.turnId === e.turnId) {
         const { note, model, compacted } = tidy
@@ -3402,9 +3456,16 @@ export const register: Register = on => {
       // would have woken the card first): a new run, its earlier time kept (wakeAgent).
       if (e.agentId) await update($, agents, list => list.map(a => a.id === e.agentId ? { ...wakeAgent(a, started), now: line, toolSince: started, state: 'running', tools: (a.tools ?? 0) + 1 } : a))
     } catch (error) { await report($, 'tool.call start', error) }
+    // The phone's tool row: the call's own boundary, its input as far as it may travel, and how it ended.
+    const { tool_use_id: _id, agentId: _agent, requestMeta: _meta, tool: _tool, ...callInput } = e as ToolCallInput & { requestMeta?: unknown }
+    try { activityOf($).toolStart(e.tool_use_id, e.tool, callInput, e.agentId) } catch (error) { await report($, 'tool.call activity', error) }
     let answer: ToolCallResult | undefined
+    let thrown: unknown
     try { answer = await next(e); return answer }
+    catch (error) { thrown = error; throw error }
     finally {
+      try { activityOf($).toolEnd(e.tool_use_id, e.tool, !answer ? 'threw' : 'deny' in answer && answer.deny !== undefined ? 'deny' : answer.isError ? 'error' : 'done', thrown, e.agentId) }
+      catch (error) { await report($, 'tool.call activity', error) }
       try {
         if (e.agentId) await update($, agents, list => list.map(a => a.id === e.agentId && a.toolSince === started ? { ...a, now: undefined, toolSince: undefined } : a))
       } catch (error) { await report($, 'tool.call finish', error) }

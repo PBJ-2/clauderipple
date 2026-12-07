@@ -6,6 +6,7 @@ import { MOD_SETTINGS_SCHEMA_VERSION, DEFAULTS, normalizeModes, normalizeSetting
 import { QUICK_PROMPT } from '../hooks/handoff'
 import { steersTurn, stopsTurn } from '../hooks/inbox'
 import { childIdOf, imagesMayRide } from '../hooks/desktop-create'
+import { CACHE_MEMORY_PREFIX } from '../hooks/cache'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -5380,4 +5381,183 @@ test('a mod that has seen no input yet reads the conversation: an image a recent
   await f.b.clock.settle()
   expect(f.starts).toHaveLength(0)
   expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"images"}'])
+})
+
+// ---- live activity for the phone (desktop-activity.ts, activityV1) -------------------------------------------------
+type ActivityBody = { session: string; producer: string; generation: number; seq: number; status?: { turnId: string; phase: string; tool?: { id: string; name: string; input?: Record<string, unknown> }; caption?: string | null } | null; tools?: { id: string; name: string; scope: string; state: string; reason?: string; startedAt?: number; endedAt?: number; input?: Record<string, unknown> }[] }
+/** The pushes the mod sends to /api/phone-activity, as the router would receive them; `status` is what it answers. */
+function activityPushes(on: On, status: () => number = () => 200) {
+  const pushes: ActivityBody[] = []
+  on('http.fetch', { url: /\/api\/phone-activity$/ }, ($, e) => {
+    pushes.push(JSON.parse(e.init?.body as string))
+    return { value: { ok: status() === 200, status: status(), headers: {}, text: '{"ok":true}' } }
+  })
+  return pushes
+}
+const DESKTOP = { env: { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } }
+/** Every row the pushes carried for a call, newest last. */
+const rowsOf = (pushes: ActivityBody[], id: string) => pushes.flatMap(p => p.tools ?? []).filter(row => row.id === id)
+const lastStatus = (pushes: ActivityBody[]) => pushes.filter(p => p.status !== undefined).at(-1)?.status
+
+test('live activity: the step stream passes through once, in order, with its result and accounting; transitions leave as one push', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  const usage = { ...USAGE, model: 'claude-opus-5-5' }
+  const CHUNKS = [
+    { kind: 'thinking', index: 0, text: 'Let me ' }, { kind: 'thinking', index: 0, text: 'look.' },
+    { kind: 'text', index: 1, text: 'Reading ' }, { kind: 'text', index: 1, text: 'the notes.' },
+    { kind: 'tool', index: 2, id: 'toolu_read1', name: 'Read' },
+    { kind: 'input', index: 2, json: '{"file_path":"/work/no' }, { kind: 'input', index: 2, json: 'tes.md"}' },
+    { kind: 'stop', stopReason: 'tool_use', usage },
+  ]
+  const RESULT = { turnId: 'turn-1', index: 0, answer: 'Reading the notes.', toolUses: [{ name: 'Read', input: { file_path: '/work/notes.md' } }], stopReason: 'tool_use', usage }
+  let opened = 0
+  on('turn.step', async function* () { opened++; for (const chunk of CHUNKS) yield chunk as never; return RESULT as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read notes.md' })
+  const before = b.storeWrites.filter(key => key.startsWith(CACHE_MEMORY_PREFIX)).length
+  const stream = $.turn.step({ turnId: 'turn-1', index: 0, messageCount: 2, model: 'claude-opus-5-5', effort: 'medium' })
+  const seen: unknown[] = []
+  let next = await stream.next()
+  while (next.done !== true) { const { ref: _ref, ...chunk } = next.value as { ref?: number }; seen.push(chunk); next = await stream.next() }
+  expect(seen).toEqual(CHUNKS)
+  expect(next.value).toEqual(RESULT)
+  expect(opened).toBe(1)
+  // The step's usage is still recorded (keep-warm's memo is written from it).
+  expect(b.storeWrites.filter(key => key.startsWith(CACHE_MEMORY_PREFIX)).length).toBeGreaterThan(before)
+  expect(pushes).toHaveLength(0)
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  expect(pushes[0]!).toMatchObject({ session: 'session-test', generation: 0, seq: 1, status: { turnId: 'turn-1', phase: 'building', tool: { id: 'toolu_read1', name: 'Read' }, caption: null } })
+  expect(pushes[0]!.tools).toBeUndefined()
+})
+
+test('live activity: parallel calls keep a row each with its own duration, and the line names the newest open call', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async ($, e) => { await b.clock.sleep(e.tool === 'Read' ? 1000 : 3000); return { result: e.tool === 'Bash' ? { stdout: '', stderr: '', interrupted: false } : 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Check both.' })
+  const read = $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput)
+  await b.clock.advance(10)
+  const bash = $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Run the tests' } as ToolCallInput)
+  await b.clock.advance(100)
+  const running = pushes.flatMap(p => p.tools ?? [])
+  expect(running.map(row => [row.name, row.state])).toEqual([['Read', 'running'], ['Bash', 'running']])
+  expect(running.find(row => row.name === 'Bash')!.input).toEqual({ command: 'npm test', description: 'Run the tests' })
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { name: 'Bash' } })
+  await b.clock.advance(1000)
+  await read
+  await b.clock.advance(100)
+  const readId = running.find(row => row.name === 'Read')!.id, bashId = running.find(row => row.name === 'Bash')!.id
+  const readDone = rowsOf(pushes, readId).at(-1)!
+  expect(readDone.state).toBe('done')
+  expect(readDone.endedAt! - readDone.startedAt!).toBe(1000)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { id: bashId } })
+  await b.clock.advance(2000)
+  await bash
+  await b.clock.advance(100)
+  const bashDone = rowsOf(pushes, bashId).at(-1)!
+  expect(bashDone.state).toBe('done')
+  expect(bashDone.endedAt! - bashDone.startedAt!).toBe(3000)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'requesting' })
+  expect(lastStatus(pushes)!.tool).toBeUndefined()
+  // One row per call: a later push repeats a call only when its state moved.
+  expect(rowsOf(pushes, readId).map(row => row.state)).toEqual(['running', 'done'])
+})
+
+test('live activity: a refusal, a tool error, an abort and a call refused before it ran end differently; an unknown MCP tool keeps no file bytes', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async ($, e) => {
+    if (e.tool === 'Write') return { deny: 'blocked by policy' }
+    if ((e.tool as string) === 'Grep') return { result: 'no such path', isError: true } as never
+    if (e.tool === 'Bash') { await b.clock.sleep(60_000); throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) }
+    return { result: 'ok' } as never
+  })
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'tool', index: 0, id: 'toolu_refused', name: 'Edit' } as never
+    yield { kind: 'input', index: 0, json: '{"file_path":"/work/a.ts","old_string":"x","new_string":"y"}' } as never
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: 'Edit', input: {} }], stopReason: 'tool_use', usage: null } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Try everything.' })
+  await $.tool.call({ tool: 'Write', file_path: '/work/b.ts', content: 'SECRET FILE BYTES' } as ToolCallInput).catch(() => undefined)
+  await $.tool.call({ tool: 'Grep', pattern: 'needle' } as never).catch(() => undefined)
+  await $.tool.call({ tool: 'mcp__notes__search', query: 'weekly plan', content: 'SECRET FILE BYTES', limit: 3 } as never).catch(() => undefined)
+  const step = $.turn.step({ turnId: 'turn-1', index: 1, messageCount: 4, model: 'claude-opus-5-5', effort: 'medium' })
+  for (let r = await step.next(); r.done !== true; r = await step.next()) { /* drain */ }
+  await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_refused', is_error: true, content: 'The user doesn\'t want to proceed' }] }, door: 'tool-result', origin: { kind: 'tool', tool: 'Edit' }, uuid: 'u-refused' } as never)
+  const bash = $.tool.call({ tool: 'Bash', command: 'sleep 100' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(100)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'aborted', durationMs: 500, isAborted: true })
+  await b.clock.advance(60_000)
+  await bash
+  await b.clock.advance(100)
+  const last = (name: string) => pushes.flatMap(p => p.tools ?? []).filter(row => row.name === name).at(-1)!
+  expect(last('Write')).toMatchObject({ state: 'error', reason: 'denied' })
+  expect(last('Grep').state).toBe('error')
+  expect(last('Grep').reason).toBeUndefined()
+  expect(last('Bash').state).toBe('interrupted')
+  expect(last('Edit')).toMatchObject({ id: 'toolu_refused', state: 'error', reason: 'denied', input: { file_path: '/work/a.ts' } })
+  expect(last('mcp__notes__search')).toMatchObject({ state: 'done', input: { query: 'weekly plan', limit: 3 } })
+  expect(JSON.stringify(pushes)).not.toContain('SECRET FILE BYTES')
+  // The turn's end retires the line: the host is told which turn ended.
+  expect(lastStatus(pushes)).toMatchObject({ turnId: 'turn-1', phase: 'idle' })
+})
+
+test('live activity: the desktop spinner words the line only for the phase it was drawn in, and the drawing is passed on unchanged', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(5000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput)
+  await b.clock.advance(10)
+  const ui = await $.ui.mount({ plugin: 'engine', component: 'Spinner', requestId: 'main', surface: 'desktop', props: { word: 'Reading notes.md', message: null, suffix: '…', mode: 'tool-use' } } as never)
+  expect(await ui.find({ type: 'Text', text: 'host drawing' })).toBeDefined()
+  await b.clock.advance(100)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', caption: 'Reading notes.md' })
+  // The call ends: the words drawn for it lapse with it, until a new drawing says otherwise.
+  await b.clock.advance(5000)
+  await call
+  await b.clock.advance(100)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'requesting', caption: null })
+})
+
+test('live activity: a running turn is renewed every 5 s; a host without the route is asked again a minute later', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let answer = 200
+  const pushes = activityPushes(on, () => answer)
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long work.' })
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  // The renewal comes 5 s after the push (and its 60 ms window).
+  await b.clock.advance(5_100)
+  expect(pushes).toHaveLength(2)
+  expect(pushes[1]!.seq).toBe(2)
+  answer = 404
+  await b.clock.advance(5_000)
+  expect(pushes).toHaveLength(3)
+  await b.clock.advance(30_000)
+  expect(pushes).toHaveLength(3)
+  await b.clock.advance(31_000)
+  expect(pushes).toHaveLength(4)
+})
+
+test('live activity: a terminal session of the same CLI reports nothing', async ($, on) => {
+  const b = boundaries(on)
+  const pushes = activityPushes(on)
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Work.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(10_000)
+  expect(pushes).toHaveLength(0)
 })
