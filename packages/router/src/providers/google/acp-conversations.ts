@@ -188,10 +188,8 @@ export class AcpConversations {
   private readonly directory: string;
   private readonly warn: (message: string) => void;
   private restored: Map<string, SavedSession> | undefined;
-  /** "purge": the provider was removed, so its directory goes once the last worker has. */
+  /** "purge": the provider was removed, so its workspaces go, each live worker's once it has. */
   private closing: false | "retire" | "purge" = false;
-  private purged = false;
-  private readonly disposals = new Set<Promise<void>>();
   constructor(home: string, provider: string, warn: (message: string) => void) {
     this.warn = warn;
     this.directory = acpSessionsDirectory(home, provider);
@@ -288,28 +286,34 @@ export class AcpConversations {
   }
   private dispose(session: AcpConversation, preserveWorkspace: boolean) {
     this.all.delete(session);
-    const done = session.dispose(preserveWorkspace);
-    this.disposals.add(done);
-    void done.catch(() => {}).finally(() => {
-      this.disposals.delete(done);
-      this.settle();
-    });
-    return done;
-  }
-  private settle() {
-    if (this.closing !== "purge" || this.purged || this.all.size || this.disposals.size) return;
-    this.purged = true;
-    void fs.promises.rm(this.directory, { recursive: true, force: true }).catch(() => this.warn("ACP session cleanup failed"));
+    return session.dispose(preserveWorkspace);
   }
   /**
    * Retire these workers without cutting a reply: idle ones go now, a worker serving a request when
-   * that request ends. `purge` (the provider was removed) then deletes every workspace and
-   * checkpoint it had. `close` is for shutdown, after the drain.
+   * that request ends. `purge` (the provider was removed) also deletes every workspace and
+   * checkpoint it had: those no worker holds now, and each worker's own as it is retired. Nothing
+   * is deleted by directory later, because the provider can come back under the same name meanwhile
+   * and a newer adapter's workspaces would share it. `close` is for shutdown, after the drain.
    */
   closeWhenIdle(purge = false) {
+    const purging = purge && this.closing !== "purge";
     if (this.closing !== "purge") this.closing = purge ? "purge" : "retire";
+    const held = new Set([...this.all].map(session => session.cwd));
     for (const session of [...this.all]) if (session.checkpoint) this.retire(session);
-    this.settle();
+    if (purging) this.purgeUnheld(held);
+  }
+  private purgeUnheld(held: Set<string | undefined>) {
+    this.restored = new Map();
+    let entries: string[];
+    try { entries = fs.readdirSync(this.directory); } catch { return; }
+    for (const entry of entries) {
+      const cwd = path.join(this.directory, entry);
+      if (held.has(cwd)) continue;
+      // A worker retired to a checkpoint may still be acknowledging session/close in it.
+      void Promise.resolve(closingWorkspaces.get(cwd)).catch(() => {})
+        .then(() => fs.promises.rm(cwd, { recursive: true, force: true }))
+        .catch(() => this.warn("ACP session cleanup failed"));
+    }
   }
   async close() {
     const all = [...this.all];

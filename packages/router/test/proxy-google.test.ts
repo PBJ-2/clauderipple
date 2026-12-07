@@ -930,8 +930,37 @@ test("removing an ACP provider deletes its workspaces and checkpoints", { timeou
   assert.deepEqual(fs.readdirSync(root), [dir]);
   delete r.config.providers.google;
   r.proxy().reconcileConfig(r.config);
-  for (let i = 0; i < 40 && fs.existsSync(path.join(root, dir!)); i++) await new Promise(resolve => setTimeout(resolve, 50));
-  assert.equal(fs.existsSync(path.join(root, dir!)), false);
+  const left = () => fs.existsSync(path.join(root, dir!)) ? fs.readdirSync(path.join(root, dir!)) : [];
+  for (let i = 0; i < 40 && left().length; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(left(), []);
+});
+
+test("switching ACP off and back on while a reply streams keeps the new adapter's sessions", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: url => ({ type: "google", auth: "antigravity-acp", url, models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const google = r.config.providers.google as Extract<Config["providers"][string], { type: "google" }>;
+  const streaming = r.send({ model, stream: true, messages: [{ role: "user", content: "slow" }] });
+  await new Promise(resolve => setTimeout(resolve, 250));
+  google.auth = "api-key";
+  google.apiKey = "test-key";
+  r.proxy().reconcileConfig(r.config);
+  google.auth = "antigravity-acp";
+  delete google.apiKey;
+  // A new conversation on the re-enabled provider, checkpointed before the old reply ends.
+  const one = { role: "user", content: "history one" };
+  const first = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [one] });
+  assert.equal(first.status, 200, first.body);
+  const reply = await streaming;
+  assert.match(reply.body, /event: message_stop/);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const content = JSON.parse(first.body).content[0].text;
+  const next = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [one, { role: "assistant", content }, { role: "user", content: "history two" }] });
+  assert.equal(next.status, 200, next.body);
+  const continued = JSON.parse(JSON.parse(next.body).content[0].text);
+  assert.equal(continued.sessionId, JSON.parse(content).sessionId, "the new conversation kept its session");
+  assert.equal(continued.prompts, 1);
 });
 
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
