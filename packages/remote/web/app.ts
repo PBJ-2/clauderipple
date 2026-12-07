@@ -1673,7 +1673,10 @@ export class App {
       // the steps that are new, and each page is drawn as it lands.
       let afterSeq = frame.afterSeq ?? 0;
       for (;;) {
-        const page = await this.req<SubPage>({ op: "sub", session, sub: frame.worker.sub, afterSeq });
+        // A worker whose log the host cannot find yet (no file, or not mapped to its call) has written nothing the
+        // host can read: an empty page, so the sheet still draws its live calls (activityV1) and follows it later.
+        const page = await this.req<SubPage>({ op: "sub", session, sub: frame.worker.sub, afterSeq })
+          .catch((error: unknown): SubPage => { if (error instanceof Error && error.message === "no such subagent") return { events: [], more: false }; throw error; });
         if (!current()) return;
         // An empty first page is still a page: a worker that has written nothing yet shows its live calls (activityV1).
         if (page.events.length || !frame.events) {

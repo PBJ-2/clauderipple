@@ -541,6 +541,29 @@ test("a worker that has written nothing yet shows its live calls, and a live red
   }
 });
 
+test("a worker whose log the host cannot find yet still shows its live calls in the sheet", async () => {
+  const running = await launch(new Storage());
+  const event = (seq: number, body: Record<string, unknown>) => ({ seq, at: seq, ...body });
+  const launchCall = event(1, { kind: "assistant", msg: "m", model: "sol", text: "", tools: [{ id: "agent", name: "Agent", summary: "Review", input: JSON.stringify({ prompt: "Review the diff." }) }] });
+  const worker = event(2, { kind: "subagent", toolUseId: "agent", sub: "sub-agent", description: "Review", model: "sol", status: "running", steps: 0 });
+  // The host's answer for a worker with no file or mapping (server.ts `sub`): the error text as the host sends it.
+  Socket.respond = op => { if (op.op === "sub") throw "no such subagent"; return null; };
+  try {
+    running.app.go({ name: "session", id: "s1" });
+    running.socket.deliver({ t: "events", session: "s1", epoch: "e", events: [launchCall, worker] });
+    await running.app.act("sub", { dataset: { id: "sub-agent" } });
+    assert.ok(running.sheet().innerHTML.includes("Review the diff."), "the sheet draws as for an empty page");
+    assert.equal(running.sheet().innerHTML.includes("no such subagent"), false, "no error is shown for it");
+    running.socket.deliver({ t: "activity", session: "s1", activity: null, at: 5_000, tools: [
+      { id: "toolu_w1", name: "Read", scope: "agent", state: "running", summary: "worker-notes.md", meta: "worker-notes.md", startedAt: 4_000 },
+    ] });
+    assert.ok(running.sheet().innerHTML.includes(`data-id="gtoolu_w1"`), "the worker's live call is drawn");
+  } finally {
+    Socket.respond = null;
+    running.app.link?.stop();
+  }
+});
+
 // ---- a Claude Code CLI outside the Claude app holds the session (issue #171) ---------------------
 
 test("a Claude app session stays replyable, but one a CLI outside the app holds is read-only", async () => {
