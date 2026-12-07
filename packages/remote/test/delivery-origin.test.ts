@@ -6,11 +6,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DesktopSessions } from "../src/desktop.ts";
+import { DesktopSessions, type DesktopOptions } from "../src/desktop.ts";
 import { summarize } from "../src/sessions.ts";
 import { deliveryRelationship, peerMessage, type SenderRecord } from "../src/delivery-origin.ts";
-import type { EventBody, SessionEvent } from "../src/protocol.ts";
-import { reduce, timelineItems } from "../web/timeline.ts";
+import { clientEvent } from "../src/client-compat.ts";
+import type { ClientFeature, EventBody, SessionEvent } from "../src/protocol.ts";
+import { bridgeFixture, bridgeId, environmentSession } from "./bridge-fixture.ts";
+import { reduce, timelineItems, type Item } from "../web/timeline.ts";
 import { setLang } from "../web/i18n.ts";
 import * as V from "../web/views.ts";
 import type { UI } from "../web/views.ts";
@@ -53,7 +55,7 @@ test("nested only when the sender's own app record names the receiving session a
 });
 
 /** A Claude app transcript in a temporary projects folder, with app records the test changes as it goes. */
-function deliveryFixture(t: import("node:test").TestContext) {
+function deliveryFixture(t: import("node:test").TestContext, extra: Partial<DesktopOptions> = {}, cwd = "/synthetic/project") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-"));
   const project = path.join(root, "projects", "project");
   fs.mkdirSync(project, { recursive: true });
@@ -61,11 +63,11 @@ function deliveryFixture(t: import("node:test").TestContext) {
   const listed = new Map<string, string>();
   let now = Date.parse("2026-12-08T02:00:00Z");
   const desktop = new DesktopSessions({ projects: path.join(root, "projects"), summarize, excluded: () => new Set(), processes: () => "", now: () => now,
-    appRecords: { appIdFor: cli => cli === id ? PARENT : undefined, senderFor: app => senders.get(app), publicIdFor: app => listed.get(app) } });
+    appRecords: { appIdFor: cli => cli === id ? PARENT : undefined, senderFor: app => senders.get(app), publicIdFor: app => listed.get(app) }, ...extra });
   t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const file = path.join(project, `${id}.jsonl`);
-  fs.writeFileSync(file, line({ type: "user", uuid: uuid(60), cwd: "/synthetic/project", timestamp: "2026-12-08T00:59:00Z", message: { content: "Start" } }) + "\n");
-  return { desktop, senders, listed, append: (value: unknown) => fs.appendFileSync(file, line(value) + "\n"), advance: (ms: number) => { now += ms; } };
+  fs.writeFileSync(file, line({ type: "user", uuid: uuid(60), cwd, timestamp: "2026-12-08T00:59:00Z", message: { content: "Start" } }) + "\n");
+  return { root, file, desktop, senders, listed, append: (value: unknown) => fs.appendFileSync(file, line(value) + "\n"), advance: (ms: number) => { now += ms; } };
 }
 const users = (events: readonly SessionEvent[]) => events.filter((e): e is Extract<SessionEvent, { kind: "user" }> => e.kind === "user");
 
@@ -119,10 +121,9 @@ test("a sender record written after its message updates the same row; a replayed
   f.listed.set(CHILD, "cccccccc-cccc-cccc-cccc-cccccccccccc");
   assert.equal(f.desktop.log(id), log);
   const update = log.tail().events.at(-1);
-  assert.ok(update?.kind === "user");
+  assert.ok(update?.kind === "delivery_update", "an update is its own kind, never a user event");
   assert.equal(update.clientMsgId, uuid(70));
-  assert.equal(update.text, "First report");
-  assert.equal(update.delivery?.relationship, "nested");
+  assert.equal(update.delivery.relationship, "nested");
   assert.equal(update.src, undefined, "an update is not a transcript line of its own");
   assert.equal(f.desktop.log(id).lastSeq, log.lastSeq, "settled: asked once");
   const view = reduce(log.tail().events);
@@ -160,9 +161,99 @@ test("a live tail tells a settled delivery once, as an update without a transcri
   f.senders.set(CHILD, { spawnedFrom: PARENT, detached: false });
   f.listed.set(CHILD, "cccccccc-cccc-cccc-cccc-cccccccccccc");
   assert.equal(f.desktop.tail(id, offset, body => seen.push(body)), offset);
-  assert.deepEqual(seen, [{ kind: "user", text: "Tail report", images: [], files: [], clientMsgId: uuid(90),
+  assert.deepEqual(seen, [{ kind: "delivery_update", clientMsgId: uuid(90),
     delivery: { kind: "peer", senderAppId: CHILD, senderPublicId: "cccccccc-cccc-cccc-cccc-cccccccccccc", relationship: "nested" } }]);
   seen.length = 0;
   f.desktop.tail(id, offset, body => seen.push(body));
   assert.deepEqual(seen, [], "once settled, never again");
+});
+
+test("a delivered message is plain text: a quoted image reference reads no file and no phone id or mod photo is taken", t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-workspace-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(workspace, "secret.png"), Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"));
+  const asked: string[] = [];
+  const f = deliveryFixture(t, {
+    userId: (_id, uuid, text) => { asked.push(`id:${text}`); return `phone-${uuid}`; },
+    userPhotos: (_id, text) => { asked.push(`photos:${text}`); return { text: "rewritten", photos: [{ data: "QUJD", mediaType: "image/png" }] }; },
+  }, workspace);
+  const words = `Look at [Image: source: ${path.join(workspace, "secret.png")}] please`;
+  f.append(peerLine(100, { from: CHILD, body: words }));
+  const delivered = users(f.desktop.log(id).tail().events).find(e => e.delivery);
+  assert.ok(delivered);
+  assert.equal(delivered.text, words, "the sender's words as they are");
+  assert.deepEqual([delivered.images ?? [], delivered.files ?? []], [[], []], "no file of this computer is read or shown");
+  assert.equal(delivered.clientMsgId, uuid(100), "its own transcript id, never a phone message's");
+  assert.ok(!asked.some(entry => entry.includes("Look at")), "neither the phone-id matcher nor the mod photo reader is asked");
+});
+
+test("a delivery on a tailed session never takes a pending phone message's id", async t => {
+  const f = bridgeFixture(t);
+  f.sessions.log(bridgeId);
+  environmentSession(f);
+  // The phone's message waits for its echo by its words; another session happens to send the same words.
+  const echoes = (f.sessions as unknown as { modEchoes: Map<string, { id: string; text: string; expires: number }> }).modEchoes;
+  echoes.set("phone-item", { id: bridgeId, text: "Build finished", expires: f.now() + 60_000 });
+  fs.appendFileSync(f.file, line(peerLine(110, { from: CHILD, body: "Build finished" })) + "\n");
+  await f.sessions.pollDesktop();
+  const shown = users(f.sessions.log(bridgeId).tail().events).filter(e => e.delivery);
+  assert.deepEqual(shown.map(e => [e.clientMsgId, e.text]), [[uuid(110), "Build finished"]]);
+  assert.ok(echoes.has("phone-item"), "the phone's message is still waiting for its own echo");
+});
+
+test("an app without deliveryV1 gets nothing it draws for a delivered message or its update, under the same seq", () => {
+  const delivered: SessionEvent = { kind: "user", text: "Build finished", clientMsgId: uuid(120), delivery: { kind: "peer", senderAppId: CHILD, title: "Child", relationship: "peer" }, seq: 5, at: 50 };
+  const update: SessionEvent = { kind: "delivery_update", clientMsgId: uuid(120), delivery: { kind: "peer", senderAppId: CHILD, relationship: "nested" }, seq: 6, at: 60 };
+  const own: SessionEvent = { kind: "user", text: "Mine", clientMsgId: "m1", seq: 4, at: 40 };
+  const old = new Set<ClientFeature>(["activityV1", "genericItemsV1"]);
+  const sent = [own, delivered, update].map(event => clientEvent(event, old));
+  assert.equal(sent[0], own);
+  assert.deepEqual(sent.slice(1).map(e => [e.kind, e.seq, e.at]), [["delivery_update", 5, 50], ["delivery_update", 6, 60]]);
+  assert.ok(!JSON.stringify(sent).includes(CHILD) && !JSON.stringify(sent).includes("Build finished"), "nothing of the sender or its words");
+  const view = reduce(sent);
+  assert.equal(view.lastSeq, 6);
+  assert.deepEqual(view.items.filter(item => item.type === "user").map(item => item.type === "user" ? item.text : ""), ["Mine"], "only the person's own bubble");
+  const current = new Set<ClientFeature>(["deliveryV1"]);
+  assert.equal(clientEvent(delivered, current), delivered);
+  assert.equal(clientEvent(update, current), update);
+});
+
+test("an update patches only a loaded row and is never a new turn", () => {
+  const delivered: SessionEvent = { kind: "user", text: "Build finished", clientMsgId: uuid(130), delivery: { kind: "peer", senderAppId: CHILD, relationship: "peer" }, seq: 2, at: 20 };
+  const update: SessionEvent = { kind: "delivery_update", clientMsgId: uuid(130), delivery: { kind: "peer", senderAppId: CHILD, relationship: "nested" }, seq: 5, at: 500 };
+  const own: SessionEvent = { kind: "user", text: "Mine", clientMsgId: "m1", seq: 3, at: 30 };
+  // The row is loaded: its label changes, the turn clock does not.
+  const loaded = reduce([delivered, own, update]);
+  const row = loaded.items.find(item => item.type === "user" && item.delivery);
+  assert.ok(row?.type === "user" && row.delivery?.relationship === "nested");
+  assert.equal(loaded.turnStartedAt, 30);
+  // An older page is not loaded: the update adds nothing and starts nothing.
+  const unloaded = reduce([own, update]);
+  assert.deepEqual(unloaded.items.filter(item => item.type === "user").map(item => item.type === "user" ? item.text : ""), ["Mine"]);
+  assert.equal(unloaded.turnStartedAt, 30);
+  assert.equal(unloaded.lastSeq, 5);
+});
+
+test("an import hands its unsettled deliveries to the tail that goes on from it", t => {
+  const f = deliveryFixture(t);
+  f.append(peerLine(140, { from: CHILD, body: "Adopted report" }));
+  const log = f.desktop.importInto(id, path.join(f.root, "host", id), () => Date.parse("2026-12-08T02:00:00Z"));
+  t.after(() => log.close());
+  assert.equal(users(log.tail().events).find(e => e.delivery)?.delivery?.relationship, "peer");
+  const seen: EventBody[] = [];
+  const offset = fs.statSync(f.file).size;
+  f.senders.set(CHILD, { spawnedFrom: PARENT, detached: false });
+  f.listed.set(CHILD, "cccccccc-cccc-cccc-cccc-cccccccccccc");
+  f.desktop.tail(id, offset, body => seen.push(body));
+  assert.deepEqual(seen.map(b => b.kind === "delivery_update" ? [b.clientMsgId, b.delivery.relationship] : b.kind), [[uuid(140), "nested"]]);
+});
+
+test("another session's message does not answer a closing question; the person's own does", () => {
+  const wrap: Item = { type: "assistant", key: "w", ver: "w", text: "", streaming: false, tools: [{ id: "w-0", name: "mcp__ccd_turn__wrap_up", summary: "", input: JSON.stringify({ recap: "Found the leak.", ask: "Fix it now?", blocked: true }) }], model: "test", at: 1 };
+  const delivered: Item = { type: "user", key: "u1", ver: "1", text: "Build finished", at: 2, delivery: { kind: "peer", senderAppId: CHILD, relationship: "nested" } };
+  const own: Item = { type: "user", key: "u2", ver: "1", text: "Yes, fix it", at: 3 };
+  const open = timelineItems({ state: "idle", items: [wrap, delivered] });
+  assert.ok(open[0]?.type === "wrapUp" && !open[0].answered, "a peer's report leaves the question open");
+  const answered = timelineItems({ state: "idle", items: [wrap, delivered, own] });
+  assert.ok(answered[0]?.type === "wrapUp" && answered[0].answered);
 });

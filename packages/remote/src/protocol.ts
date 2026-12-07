@@ -253,8 +253,14 @@ export type EventBody = MessageImages & {
    * different message still emits, as it did before #126. */
   srcHash?: number;
 } & (
-  /** `delivery`: the message was delivered from another Claude app session (see Delivery); absent for the person's own words and on older hosts. */
+  /** `delivery`: the message was delivered from another Claude app session (see Delivery); absent for the person's own
+   * words and on older hosts. A delivered message is the sender's words as plain text: never images or files, and
+   * never matched to a message the phone sent. Sent only to a client that announces `deliveryV1` (client-compat.ts). */
   | { kind: "user"; text: string; clientMsgId: string; delivery?: Delivery }
+  /** A delivered message's `delivery` as the app's records tell it now (the sender's record came after the message):
+   * it patches the user row with this clientMsgId when that row is present and is ignored otherwise. It is not a
+   * message: it starts no turn and ends no stream. Sent only to a client that announces `deliveryV1`. */
+  | { kind: "delivery_update"; clientMsgId: string; delivery: Delivery }
   | { kind: "turn"; model: string; effort: Effort | null }
   /** Streamed text, coalesced by the host (~80 ms). Superseded by the `assistant` event with the same `msg`. */
   | { kind: "delta"; msg: string; text: string }
@@ -607,7 +613,7 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =

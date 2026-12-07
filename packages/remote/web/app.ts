@@ -228,7 +228,7 @@ export class App {
       url: viaRelay ? relayClientUrl(viaRelay) : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`,
       token, clientId,
       // The transport chunks and the one notice this page has words for; the rest of its answers stay as they are.
-      features: ["chunkedFrames", "handoffUnavailableNotice", "activityV1", "genericItemsV1"],
+      features: ["chunkedFrames", "handoffUnavailableNotice", "activityV1", "genericItemsV1", "deliveryV1"],
       makeSocket: viaRelay
         ? (url) => new RelaySocket(new WebSocket(url) as unknown as RawSocket, viaRelay, browserNacl())
         : (url) => new WebSocket(url) as unknown as import("./conn.ts").SocketLike,

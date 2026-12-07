@@ -496,7 +496,9 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   if (peer) {
     if (peer.body) {
       const delivery: Delivery = { kind: "peer", ...(peer.senderAppId ? { senderAppId: peer.senderAppId } : {}), ...(peer.title ? { title: peer.title } : {}), relationship: peer.senderAppId ? "peer" : "unknown" };
-      bodies.push({ kind: "user", ...messageContent(peer.body, sink, scope), clientMsgId: src, delivery });
+      // Plain text only: the sender's words never resolve an image reference or a file path, which would read them
+      // against this session's folder and could show a file of this computer the sender only named.
+      bodies.push({ kind: "user", text: peer.body, images: [], files: [], clientMsgId: src, delivery });
     }
   } else if (r.type === "user" || queued) {
     const content = text(message?.content).trim();
@@ -1485,10 +1487,13 @@ export class DesktopSessions {
   /** One transcript line's events into `log`, a person's message under the id the phone sent it with. */
   private appendConverted(id: string, log: EventLog, body: EventBody): void {
     if (body.kind !== "user") { log.append(body); return; }
+    // Another session's message is never one the phone sent, nor a photo the mod passed on: it takes no phone id and
+    // reads no file, under its own transcript id.
+    if (body.delivery) { log.append(this.delivered(id, this.pendingOf(log), { ...body, clientMsgId: body.clientMsgId || `desktop-${log.lastSeq + 1}` })); return; }
     const phoneId = body.clientMsgId ? this.opts.userId?.(id, body.clientMsgId, body.text) : undefined;
     const sent = body.images?.length || body.files?.length ? undefined : this.opts.userPhotos?.(id, body.text);
     const shown = sent ? { text: sent.text, images: sent.photos.map(photo => ({ type: "image" as const, blob: log.image(photo.data), mediaType: photo.mediaType })) } : {};
-    log.append(this.delivered(id, this.pendingOf(log), { ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) }));
+    log.append({ ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) });
   }
 
   private pendingOf(log: EventLog): PendingDeliveries {
@@ -1520,7 +1525,8 @@ export class DesktopSessions {
   private delivered(id: string, pending: PendingDeliveries, body: EventBody): EventBody {
     if (body.kind !== "user" || !body.delivery) return body;
     const settled = this.settleDelivery(id, body);
-    if (!settled.settled) {
+    // A message without an id of its own has no row an update could name.
+    if (!settled.settled && body.clientMsgId) {
       pending.set(body.clientMsgId, { body: settled.body, since: (this.opts.now ?? Date.now)() });
       if (pending.size > DELIVERY_PENDING_MAX) pending.delete(pending.keys().next().value!);
     }
@@ -1529,8 +1535,9 @@ export class DesktopSessions {
 
   /**
    * A delivered message whose relationship the app's records now tell differently (the sender's record was written
-   * after the message, as a child started a moment ago is): the same user event again, same clientMsgId and words, with
-   * the new `delivery`, so the row is updated in place. It carries no transcript line (`src`): the line was emitted.
+   * after the message, as a child started a moment ago is): a `delivery_update` naming its clientMsgId, which patches
+   * that row where it is shown and is nothing else (never a user event: it must not replay as a new message where the
+   * row is not loaded). It carries no transcript line (`src`): the line was emitted.
    */
   private recheckDeliveries(id: string, pending: PendingDeliveries | undefined, emit: (body: EventBody) => void): void {
     if (!pending?.size) return;
@@ -1541,8 +1548,7 @@ export class DesktopSessions {
       if (next.settled) pending.delete(key);
       if (sameDelivery(next.body.delivery, entry.body.delivery)) continue;
       entry.body = next.body;
-      const { src: _src, srcHash: _hash, ...update } = next.body;
-      emit(update);
+      emit({ kind: "delivery_update", clientMsgId: key, delivery: next.body.delivery! });
     }
   }
 
@@ -1582,6 +1588,15 @@ export class DesktopSessions {
       if (handsOverToTail) {
         this.tailSubs.set(id, state);
         this.tailCopies.delete(id); // an import writes line identities to the log, which dedupes from here
+        // Delivered messages still waiting on their sender's record are the tail's to look at again from here: the
+        // tail goes on in this log, and it asks only its own list.
+        const waiting = this.logDeliveries.get(log);
+        if (waiting?.size) {
+          const tail = this.tailPendingOf(id);
+          for (const [key, entry] of waiting) tail.set(key, entry);
+          while (tail.size > DELIVERY_PENDING_MAX) tail.delete(tail.keys().next().value!);
+          this.logDeliveries.delete(log);
+        }
       }
       clock.importing = false;
       for (const body of this.opts.held?.(id) ?? []) log.append(body);

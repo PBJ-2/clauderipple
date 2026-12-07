@@ -1374,10 +1374,19 @@ export class Sessions {
         const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
       }
-      // A delivered message's late relationship update (DesktopSessions.recheckDeliveries: no transcript line of its
-      // own) restates a message already shown, under its id: it replaces that row and is nothing else.
-      if (body.kind === "user" && body.delivery && body.src === undefined) {
+      // A delivered message's late relationship update (DesktopSessions.recheckDeliveries) patches a row this log
+      // holds, and is nothing without it.
+      if (body.kind === "delivery_update") {
         if (this.seen(r.id, body.clientMsgId)) this.append(r.id, body);
+        return;
+      }
+      // Another session's message is never the phone's own: it matches no launch prompt, Remote Control echo, mod
+      // echo or mod photo (any of which would give it a pending phone message's id), and keeps its transcript id.
+      if (body.kind === "user" && body.delivery) {
+        if (!this.seen(r.id, body.clientMsgId)) {
+          this.rememberClientMsgId(r.id, body.clientMsgId);
+          this.append(r.id, body);
+        }
         return;
       }
       // A desktop-first create's child: its first user line is the start_session prompt, the person's first message

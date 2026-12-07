@@ -11,6 +11,12 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
   // An app without genericItemsV1 shows a visible record's words as the one notice it draws as plain text, in the
   // same place (seq and at kept: no gap in its replay); a record with nothing to show goes as it is, a kind its
   // timeline does not draw.
+  // An app without deliveryV1 never had these lines (a delivered message was a meta line the host dropped), and would
+  // draw one as the person's own bubble: it gets them as an update its timeline does not draw (the same seq and at, so
+  // no gap in its replay), with nothing of the sender in it.
+  if ((event.kind === "user" && event.delivery || event.kind === "delivery_update") && !features.has("deliveryV1")) {
+    return { kind: "delivery_update", clientMsgId: event.clientMsgId, delivery: { kind: "peer", relationship: "unknown" }, seq: event.seq, at: event.at };
+  }
   if (event.kind === "generic_item" && !features.has("genericItemsV1")) {
     if (event.visibility !== "visible" || !event.preview) return event;
     return { kind: "notice", code: "desktop_settings_failed", text: event.preview, seq: event.seq, at: event.at };

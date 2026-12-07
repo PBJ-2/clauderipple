@@ -144,13 +144,6 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
       case "user":
         // A message the host took back without running it (its words wait in the queue) is an empty one: not drawn.
         if (!e.text && !e.images?.length && !e.files?.length) break;
-        // A delivered message told again with its sender settled (the app's records came later): the same row, its
-        // label updated. It starts no turn and ends no stream: it is not a new message.
-        if (e.delivery && seenUser.has(e.clientMsgId)) {
-          const at = byKey.get(`u${e.clientMsgId}`);
-          const shown = at === undefined ? undefined : items[at];
-          if (shown?.type === "user") { items[at!] = { ...shown, delivery: e.delivery, ver: `${shown.ver}:${e.delivery.relationship}${e.seq}` }; break; }
-        }
         finishStream();
         seenUser.add(e.clientMsgId);
         // The app counts "working for" from the person's message; Mac sessions have no turn event to say so.
@@ -167,6 +160,14 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         }
         put({ type: "user", key: `u${e.clientMsgId}`, ver: `u${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), ...(e.delivery ? { delivery: e.delivery } : {}), at: e.at });
         break;
+      case "delivery_update": {
+        // A delivered message's sender settled after it was shown: its row's label changes. Not a message: it starts
+        // no turn and ends no stream, and without its row loaded (an older page) there is nothing to change.
+        const at = byKey.get(`u${e.clientMsgId}`);
+        const shown = at === undefined ? undefined : items[at];
+        if (shown?.type === "user" && shown.delivery) items[at!] = { ...shown, delivery: e.delivery, ver: `${shown.ver}:${e.delivery.relationship}${e.seq}` };
+        break;
+      }
       case "generic_item":
         put({ type: "generic", key: e.sourceId ? `x${e.sourceId}` : `x#${e.seq}`, ver: `x${e.seq}`, sourceKind: e.sourceKind, visibility: e.visibility,
           ...(e.preview ? { preview: e.preview } : {}), ...(e.detail !== undefined ? { detail: e.detail } : {}), at: e.at });
@@ -674,7 +675,8 @@ export function timelineItems(view: Pick<SessionView, "items" | "state" | "settl
   let answered = false;
   for (let i = result.length - 1; i >= 0; i--) {
     const it = result[i]!;
-    if (it.type === "user") answered = true;
+    // Only the person's own message answers it: another session's message is not their reply.
+    if (it.type === "user" && !it.delivery) answered = true;
     else if (it.type === "wrapUp") {
       if (answered) result[i] = { ...it, answered: true, ver: `${it.ver}a` };
       answered = true;
