@@ -123,6 +123,7 @@ test("Command Code usage & admin: honors limits: false, strips internal has_cred
       "cc-opted-out": { type: "command-code", transport: "api", limits: false, models: [{ id: "m1" }] },
       "cc-provider": { type: "command-code", models: [{ id: "m2" }] },
       "cc-topped": { type: "command-code", transport: "api", limits: true, models: [{ id: "m3" }] },
+      "cc-no-cli": { type: "command-code", transport: "cli", cli: "/nonexistent/clauderipple-test/commandcode", limits: false, models: [{ id: "m4" }] },
     },
     routes: {},
     direct: [],
@@ -169,15 +170,24 @@ test("Command Code usage & admin: honors limits: false, strips internal has_cred
   assert.equal("read_at" in lastWin, false);
   assert.equal(usageCalls, 1);
 
-  // /api/mod-options likewise skips opted-out & default provider mode, and keeps cc-topped usable because has_credits is true.
+  // /api/mod-options offers a provider only when its transport can answer: no Studio key in Provider
+  // API mode, or no executable in CLI mode, keeps it out of the picker whatever the quota says.
+  const unready = Object.fromEntries((await (await fetch(`${base}/api/mod-options`)).json() as { providers: { name: string; usable: boolean }[] }).providers.map((p) => [p.name, p.usable]));
+  assert.equal(unready["cc-provider"], false);
+  assert.equal(unready["cc-no-cli"], false);
+
+  // With a key, it likewise skips opted-out & default provider mode, and keeps cc-topped usable because has_credits is true.
+  process.env.COMMAND_CODE_API_KEY = "user_test_key";
   usageCalls = 0;
-  const modRes = await fetch(`${base}/api/mod-options`);
+  const modRes = await fetch(`${base}/api/mod-options`).finally(() => { delete process.env.COMMAND_CODE_API_KEY; });
   assert.equal(modRes.status, 200);
   const mod = await modRes.json() as { providers: { name: string; usable: boolean }[] };
   assert.equal(usageCalls, 1);
   const byName = Object.fromEntries(mod.providers.map((p) => [p.name, p]));
   assert.equal(byName["cc-topped"]!.usable, true);
   assert.equal(byName["cc-opted-out"]!.usable, true);
+  assert.equal(byName["cc-provider"]!.usable, true);
+  assert.equal(byName["cc-no-cli"]!.usable, false);
 
   // Probe returns structured errorCode values for UI localization.
   const missingProbe = await (await fetch(`${base}/api/providers/probe`, {

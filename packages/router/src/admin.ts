@@ -1049,8 +1049,11 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
         if (usageOut) usable = false;
       }
     } else if (p.type === "command-code") {
+      // The selected transport must be able to answer: a Studio key (Provider API), the CLI's saved
+      // key (CLI-key HTTP) or the executable (CLI). Quota alone says nothing about that.
+      usable = (await commandCodeReady(p)).ok;
       // A spent five-hour, weekly or monthly window, so the picker skips it until the reset.
-      if (p.limits !== false && (p.transport === "api" || p.transport === "cli")) {
+      if (usable && p.limits !== false && (p.transport === "api" || p.transport === "cli")) {
         const read = deps.commandCodeUsage;
         usageOut = await spentWindowsOut(read ? (provider) => read(provider) : undefined, name, undefined, now);
         if (usageOut) usable = false;
