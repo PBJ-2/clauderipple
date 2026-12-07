@@ -768,6 +768,19 @@ test("ACP tool handoff accepts only the current bridge's declared tools and rest
   assert.deepEqual(((await (await waiting).json()) as { result: unknown }).result, { isError: true, content: [{ type: "text", text: "lookup failed" }] });
 });
 
+test("an ACP quota refusal hands the same turn to the configured fallback before anything is written", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  // The fake upstream answers SSE only, so the backup is asked for a stream.
+  const turn = await r.send({ model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "quota" }] });
+  assert.equal(turn.status, 200, turn.body + "\n" + await r.logs());
+  assert.match(turn.body, /"model":"gemini-backup"/);
+  assert.match(turn.body, /"text":"Hi"/);
+  assert.match(await r.logs(), /FAILOVER .*google\/gemini-acp → backup\/gemini-backup/);
+  assert.equal(r.health().google?.[0]?.state, "cooling");
+});
+
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

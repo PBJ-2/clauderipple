@@ -220,11 +220,14 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
     if (res.headersSent) { send(failure); res.end(); }
     else {
       const body = JSON.stringify({ type: "error", error: mapper.failure });
-      bytes = Buffer.byteLength(body);
-      res.writeHead(status, { "content-type": "application/json",
+      const headers = {
         ...(retryAfterMs ? { "retry-after": String(Math.ceil(retryAfterMs / 1000)) } : {}),
         ...(exhaustion ? exhaustionHeaders(exhaustion) : {}),
-      }).end(body);
+      };
+      // Nothing has reached the client: the proxy can hand the turn to a configured fallback.
+      if (status === 429) return { kind: "rate-limited", status, bytes: 0, errorBody: body, headers, note: message, retryAfterMs, exhaustion };
+      bytes = Buffer.byteLength(body);
+      res.writeHead(status, { "content-type": "application/json", ...headers }).end(body);
     }
     return { status, bytes, note: message, retryAfterMs, exhaustion };
   } finally {

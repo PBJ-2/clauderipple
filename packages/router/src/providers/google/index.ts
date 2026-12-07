@@ -53,6 +53,9 @@ export type GoogleOutcome = { account?: string; upstreamStatus?: number; retryAf
   | { kind: "prompt-incompatible"; status: 400; bytes: 0; errorBody: string }
   // Google has no capacity for the model (see `isModelCapacityExhausted`). Unwritten as above.
   | { kind: "model-capacity"; status: 529; bytes: 0; errorBody: string }
+  // The local ACP agent hit a rate or quota limit before anything was written. Unwritten as above;
+  // `headers` carry its retry-after and exhaustion evidence when no fallback takes the turn.
+  | { kind: "rate-limited"; status: 429; bytes: 0; errorBody: string; headers: Record<string, string> }
 );
 
 /**

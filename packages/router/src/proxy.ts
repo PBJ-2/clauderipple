@@ -1694,6 +1694,30 @@ export class Proxy {
             } : undefined;
             try {
               const o = await this.google(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, using ? { headers: provider.credentials?.length ? using.headers : {}, ...(next ? { next } : {}) } : undefined, { kind: route.kind, ...(record.conversation ? { conversation: record.conversation } : {}), ...(route.accountPin ? { accountPin: route.accountPin } : {}) });
+              if (o.kind === "rate-limited") {
+                // The local ACP agent's limit is the provider's: charge it as any answer is, so later
+                // turns start on the fallback, and let this turn take that fallback too while nothing
+                // has been written.
+                this.pool.penalise(poolName, "default", o.status, o.retryAfterMs);
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                const alreadyRetried = unwrittenSeen;
+                unwrittenSeen = true;
+                if (res.destroyed || res.writableEnded || res.headersSent) {
+                  finish("0", 0, "client closed before quota fallback", true);
+                  if (!res.destroyed && !res.writableEnded) res.destroy();
+                  return;
+                }
+                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota") : null;
+                if (fallback) {
+                  unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  route = fallback;
+                  continue;
+                }
+                res.writeHead(o.status, { "content-type": "application/json", ...o.headers }).end(o.errorBody);
+                finish(String(o.status), Buffer.byteLength(o.errorBody), o.note, true);
+                return;
+              }
               if (o.kind === "prompt-incompatible" || o.kind === "model-capacity") {
                 const why = o.kind === "prompt-incompatible" ? "prompt" : "capacity";
                 const alreadyRetried = unwrittenSeen;
@@ -2777,7 +2801,7 @@ export class Proxy {
   }
 
   /** Only configured route fallbacks, not another account or an invented provider. */
-  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity"): Resolved | null {
+  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota"): Resolved | null {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === attempted.provider && f.model === attempted.model) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
