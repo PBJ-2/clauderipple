@@ -1,0 +1,696 @@
+// Gemini through the official Antigravity CLI (`agy`), as a delegate for workers (ARCHITECTURE §4d-iii).
+//
+// This is deliberately not a model wire. Google's Antigravity terms allow the CLI to be "called as a
+// tool or subagent from another harness" and run headless with `agy -p`; they do not allow another
+// client to drive Antigravity turn by turn. So a request for one of these models never becomes a
+// translated turn: the newest user message of a Claude Code subagent is handed to one complete
+// `agy -p` task — Antigravity's own system prompt, agent loop and tools, run in the subagent's
+// working directory — and the answer is that task's final report as a single assistant text message
+// with `stop_reason: end_turn`. Claude Code's system prompt and tool definitions are never passed on,
+// and a `tool_use` is never answered. The CLI keeps its own sign-in; this module holds no credential.
+
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import type http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import type { AntigravityCliProvider, ProviderModel } from "../../config.ts";
+import type { ProviderExhaustion } from "../../health.ts";
+import type { Logger } from "../../log.ts";
+import type { RequestUsage } from "../../requestlog.ts";
+import { redactErrorText, redactTokenLike } from "../../redact.ts";
+import { mayPing } from "../stream-writer.ts";
+
+/** agy's own `--effort` ladder (`agy --help`, 1.5.25). */
+export const AGY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * A task is stopped only when agy goes silent this long: no stream-json event and no stderr byte.
+ * The run itself has no total limit (`--print-timeout 0`): a long task that keeps reporting steps is
+ * working, and one that has said nothing for ten minutes is hung.
+ */
+export const AGY_STALL_MS = 10 * 60_000;
+/** How long an answer may stay unwritten. Before this a failure is still a clean HTTP error that the ladder can fall back from. */
+const COMMIT_MS = 15_000;
+/** The keepalive cadence the translated adapters use for a quiet stream. */
+const PING_MS = 15_000;
+/** After SIGTERM, how long a task's process group has before SIGKILL. */
+const KILL_GRACE_MS = 5_000;
+/** Remembered agy conversations, one per Claude Code worker conversation. */
+const MAX_CONVERSATIONS = 2_000;
+const MAX_STDERR = 64 * 1024;
+const MAX_GIT_LINES = 200;
+
+export const AGY_SIGN_IN_HINT = "run `agy` once on the router host to sign in";
+
+// ---- Finding and starting agy ------------------------------------------------------------------
+
+function executable(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `agy` binary: the configured one, else PATH, then the installer's own locations. The router
+ * runs under launchd with PATH=/usr/bin:/bin:/usr/sbin:/sbin, where the CLI never is, so the
+ * installer's `~/.local/bin` is searched as well.
+ */
+export function findAgy(explicit?: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (explicit) return executable(explicit) ? explicit : null;
+  const name = process.platform === "win32" ? "agy.exe" : "agy";
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const dirs = [
+    ...(env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean),
+    path.join(home, ".local", "bin"),
+    path.join(home, ".gemini", "bin"),
+    ...(process.platform === "win32" && env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin")] : []),
+  ];
+  return dirs.map((dir) => path.join(dir, name)).find(executable) ?? null;
+}
+
+// agy gets only what a CLI needs to find itself, its sign-in and the network on macOS, Windows and
+// Linux, never the router's own credentials (an env-backed Anthropic key, other providers' keys).
+// Matched case-insensitively: Windows spells the same variable `Path` or `PATH`.
+const AGY_ENVIRONMENT_NAMES = new Set([
+  "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "LOGNAME", "SHELL",
+  "LANG", "LANGUAGE", "TZ", "TERM", "TMPDIR", "TMP", "TEMP",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+]);
+const AGY_ENVIRONMENT_PREFIXES = ["LC_", "XDG_", "ANTIGRAVITY_", "AGY_"];
+
+export function agyEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) => {
+    const upper = name.toUpperCase();
+    return value !== undefined && (AGY_ENVIRONMENT_NAMES.has(upper) || AGY_ENVIRONMENT_PREFIXES.some((prefix) => upper.startsWith(prefix)));
+  }));
+}
+
+// ---- Models ------------------------------------------------------------------------------------
+
+const LEVEL_BY_SUFFIX: Record<string, string> = { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+
+/**
+ * `agy models` prints `<id>\t<name>` per line (1.5.25: `gemini-4-hydrogen-high\tGemini 4 Hydrogen
+ * (High)`), after a progress line it may also print. One model's effort variants are one worker here
+ * — `gemini-4-hydrogen` with the levels it was listed at — so a `[[ripple: gemini-4-hydrogen@xhigh]]`
+ * marker picks the variant, as it does for every other provider. Claude and GPT ids are left out:
+ * they would sit beside the same models' own routes (and a bare `claude-*` id beside the Claude pool).
+ */
+export function parseAgyModels(stdout: string): ProviderModel[] {
+  const out: ProviderModel[] = [];
+  const byId = new Map<string, ProviderModel>();
+  for (const raw of stdout.split(/\r?\n/)) {
+    const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)\t+(.+?)\s*$/.exec(raw);
+    if (!match) continue;
+    const id = match[1]!;
+    const name = match[2]!;
+    if (/^(?:claude|gpt)-/i.test(id)) continue;
+    const variant = /^(.+)-(low|medium|high|xhigh|max)$/.exec(id);
+    const base = variant ? variant[1]! : id;
+    const level = variant ? LEVEL_BY_SUFFIX[variant[2]!] : undefined;
+    let entry = byId.get(base);
+    if (!entry) {
+      entry = { id: base, name: variant ? name.replace(/\s*\((?:low|medium|high|xhigh|max)\)\s*$/i, "") : name };
+      byId.set(base, entry);
+      out.push(entry);
+    }
+    if (level) entry.effortLevels = [...new Set([...(entry.effortLevels ?? []), level])];
+  }
+  for (const entry of out) entry.effortLevels?.sort((a, b) => AGY_EFFORT_LEVELS.indexOf(a as never) - AGY_EFFORT_LEVELS.indexOf(b as never));
+  return out;
+}
+
+/** `agy models`, parsed. Throws with agy's (redacted) words when it fails. */
+export function listAgyModels(cli: string, timeoutMs = 60_000): Promise<ProviderModel[]> {
+  return new Promise((resolve, reject) => {
+    execFile(cli, ["models"], { env: agyEnvironment(), timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(redactErrorText(redactTokenLike(`${String(stderr)} ${String(stdout)}`.trim() || error.message), [], 400)));
+        return;
+      }
+      resolve(parseAgyModels(String(stdout)));
+    });
+  });
+}
+
+/** The nearest level `levels` holds, ties going up (the router clamps efforts the same way). */
+function nearestLevel(wanted: string, levels: readonly string[]): string | undefined {
+  if (levels.includes(wanted)) return wanted;
+  const order = AGY_EFFORT_LEVELS as readonly string[];
+  const at = order.indexOf(wanted);
+  if (at < 0) return undefined;
+  let best: string | undefined;
+  let distance = Infinity;
+  for (const level of levels) {
+    const index = order.indexOf(level);
+    if (index < 0) continue;
+    const d = Math.abs(index - at);
+    if (d < distance || (d === distance && index > at)) {
+      best = level;
+      distance = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * What `--model`/`--effort` say for a request. A model listed as effort variants is run as the
+ * variant (`gemini-4-hydrogen` at `xhigh` → `--model gemini-4-hydrogen-xhigh`); its id already says
+ * the effort, so `--effort` is not sent beside it. A model with no variants takes the request's
+ * effort as `--effort`, clamped to agy's ladder.
+ */
+export function agyModelChoice(model: string, effort: string | undefined, models: readonly ProviderModel[] | undefined): { model: string; effort?: string } {
+  const levels = models?.find((entry) => entry.id === model)?.effortLevels;
+  if (levels && levels.length > 0) {
+    const level = nearestLevel(effort ?? "high", levels) ?? nearestLevel("high", levels) ?? levels[0]!;
+    return { model: `${model}-${level}` };
+  }
+  const level = effort ? nearestLevel(effort, AGY_EFFORT_LEVELS) : undefined;
+  return level ? { model, effort: level } : { model };
+}
+
+// ---- Reading the request -----------------------------------------------------------------------
+
+type Block = { type?: unknown; text?: unknown };
+type Message = { role?: unknown; content?: unknown };
+
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+// The routing marker and the mod's ladder line are ClaudeRipple's own; Antigravity is not told them.
+const MARKER_LINE = /^\s*\[\[\s*(?:ripple|gpt)\s*:[^\]\n]*\]\][ \t]*/gm;
+const LADDER_LINE = /^\s*<!-- clauderipple-ladder \S+ -->[ \t]*\r?\n?/gm;
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content.replace(REMINDER, "");
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block: Block) => block && block.type === "text" && typeof block.text === "string")
+    .map((block: Block) => (block.text as string).replace(REMINDER, "").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * The task: the text of the newest user turn — on the first turn the worker brief, later a
+ * SendMessage follow-up. Claude Code's reminders (`<system-reminder>`), its routing marker and the
+ * mod's ladder line are taken out. Undefined when the newest user turn has no text.
+ */
+export function extractTask(messages: unknown): string | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as Message | null;
+    if (!message || message.role !== "user") continue;
+    const text = textOf(message.content).replace(LADDER_LINE, "").replace(MARKER_LINE, "").trim();
+    return text || undefined;
+  }
+  return undefined;
+}
+
+/** Whether Claude Code already holds an answer of this conversation: a later turn, not the first. */
+function laterTurn(messages: unknown): boolean {
+  return Array.isArray(messages) && messages.some((message: Message | null) => message?.role === "assistant");
+}
+
+/**
+ * The worker's working directory, from the environment block Claude Code writes into a subagent's
+ * system prompt (` - Primary working directory: /path`, or `Working directory: /path` in older CLIs).
+ * A worktree-isolated worker is told its worktree there.
+ */
+export function workingDirectory(system: unknown): string | undefined {
+  const text = typeof system === "string"
+    ? system
+    : Array.isArray(system) ? system.map((block: Block) => (typeof block?.text === "string" ? block.text : "")).join("\n") : "";
+  const match = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/m.exec(text)
+    ?? /^[ \t]*(?:-[ \t]*)?Working directory:[ \t]*(.+?)[ \t]*$/m.exec(text);
+  return match ? match[1] : undefined;
+}
+
+/**
+ * argv for one task, no shell. Every option comes first and `-p <task>` last: whether agy reads the
+ * prompt as `-p`'s value or as the first positional argument, it is the prompt either way, and no
+ * option after it can be mistaken for prompt text.
+ */
+export function agyArgs(opts: { task: string; model: string; effort?: string; conversation?: string }): string[] {
+  // A task that starts with `-` must not be read as an option.
+  const task = opts.task.startsWith("-") ? `Task:\n${opts.task}` : opts.task;
+  return [
+    "--output-format", "stream-json",
+    "--mode", "auto",
+    "--sandbox",
+    "--model", opts.model,
+    ...(opts.effort ? ["--effort", opts.effort] : []),
+    ...(opts.conversation ? ["--conversation", opts.conversation] : []),
+    "--print-timeout", "0",
+    "-p", task,
+  ];
+}
+
+// ---- Running a task ----------------------------------------------------------------------------
+
+/** The terminal event of `--output-format json`/`stream-json` (the shape `agy usage --json` prints). */
+export type AgyResult = {
+  type?: string;
+  conversation_id?: string;
+  status?: string;
+  response?: string;
+  finished_reason?: string;
+  duration_seconds?: number;
+  num_turns?: number;
+  usage?: { input_tokens?: number; output_tokens?: number; thinking_tokens?: number; cache_read_tokens?: number; total_tokens?: number };
+  error?: unknown;
+};
+
+export type AgyRun = {
+  code: number | null;
+  /** The terminal `result` event, when agy wrote one. */
+  result?: AgyResult;
+  /** agy's conversation id, from any event that named one. */
+  conversationId?: string;
+  /** The `AGY_ERROR: {…}` line agy prints on stderr when a turn fails. */
+  agyError?: Record<string, unknown>;
+  stderr: string;
+  stalled: boolean;
+  aborted: boolean;
+  spawnError?: NodeJS.ErrnoException;
+};
+
+function conversationIdOf(event: Record<string, unknown>): string | undefined {
+  for (const key of ["conversation_id", "conversationId", "session_id", "sessionId"]) {
+    const value = event[key];
+    if (typeof value === "string" && /^[\w.:-]{1,200}$/.test(value)) return value;
+  }
+  return undefined;
+}
+
+/**
+ * The stream-json shape is documented only in agy's changelog ("typed `init`, `step_update`, and
+ * terminal `result` events"); the result is taken to be the object `--output-format json` prints
+ * (`conversation_id`, `status`, `response`, `usage`, `finished_reason`). Read tolerantly: the result
+ * is the event typed `result`, else the last event carrying a string `response`.
+ */
+function resultOf(event: Record<string, unknown>): AgyResult | undefined {
+  if (event.type === "result") return event as AgyResult;
+  if (typeof event.response === "string" && event.type === undefined) return event as AgyResult;
+  return undefined;
+}
+
+/** Stop a task and everything it started: its process group on POSIX, its tree on Windows. */
+function killTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined || child.exitCode !== null) return;
+  if (process.platform === "win32") {
+    execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    return;
+  }
+  try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* gone */ } }
+  const hard = setTimeout(() => {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+  }, KILL_GRACE_MS);
+  hard.unref();
+}
+
+export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs: number; signal: AbortSignal }): Promise<AgyRun> {
+  return new Promise((resolve) => {
+    const run: AgyRun = { code: null, stderr: "", stalled: false, aborted: false };
+    let child: ChildProcess;
+    try {
+      // Its own process group (POSIX), so a stall or a cancelled worker stops the tools it started too.
+      // Detached also leaves it without a controlling terminal: a sign-in it cannot do fails at once.
+      child = spawn(cli, args, { cwd, env: agyEnvironment(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true });
+    } catch (error) {
+      resolve({ ...run, spawnError: error as NodeJS.ErrnoException });
+      return;
+    }
+    let stall: NodeJS.Timeout | undefined;
+    const arm = (): void => {
+      if (stall) clearTimeout(stall);
+      stall = setTimeout(() => {
+        run.stalled = true;
+        killTree(child);
+      }, opts.stallMs);
+    };
+    const onAbort = (): void => {
+      run.aborted = true;
+      killTree(child);
+    };
+    if (opts.signal.aborted) onAbort();
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+    arm();
+    let carry = "";
+    const line = (text: string): void => {
+      const trimmed = text.trim();
+      if (!trimmed.startsWith("{")) return;
+      let event: Record<string, unknown>;
+      try { event = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
+      if (!event || typeof event !== "object") return;
+      const id = conversationIdOf(event);
+      if (id) run.conversationId = id;
+      const result = resultOf(event);
+      if (result) run.result = result;
+    };
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => {
+      arm();
+      carry += chunk;
+      let at: number;
+      while ((at = carry.indexOf("\n")) >= 0) {
+        line(carry.slice(0, at));
+        carry = carry.slice(at + 1);
+      }
+    });
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => {
+      arm();
+      run.stderr = (run.stderr + chunk).slice(-MAX_STDERR);
+    });
+    let settled = false;
+    const finish = (code: number | null, error?: NodeJS.ErrnoException): void => {
+      if (settled) return;
+      settled = true;
+      if (stall) clearTimeout(stall);
+      opts.signal.removeEventListener("abort", onAbort);
+      if (carry) line(carry);
+      for (const raw of run.stderr.split(/\r?\n/)) {
+        const match = /^AGY_ERROR:\s*(\{.*\})\s*$/.exec(raw.trim());
+        if (!match) continue;
+        try { run.agyError = JSON.parse(match[1]!) as Record<string, unknown>; } catch { /* prose */ }
+      }
+      resolve({ ...run, code, ...(error ? { spawnError: error } : {}) });
+    };
+    child.once("error", (error: NodeJS.ErrnoException) => finish(null, error));
+    child.once("close", (code) => finish(code));
+  });
+}
+
+// ---- Classifying a failure ---------------------------------------------------------------------
+
+export type AgyFailure = {
+  status: number;
+  type: string;
+  message: string;
+  /** Not this task's fault: the provider cannot answer now. A ladder may take the turn elsewhere. */
+  unavailable: boolean;
+  exhaustion?: ProviderExhaustion;
+  note: string;
+};
+
+const SIGN_IN = /not signed in|sign in first|authentication failed|no authentication methods|unauthenticated|please (?:log|sign) ?in|login required/i;
+const QUOTA_SPENT = /exhausted your quota|quota (?:is )?(?:exhausted|exceeded|used up)|credits balance is too low|prepaid balance is insufficient/i;
+const RATE_LIMITED = /RESOURCE_EXHAUSTED|\b429\b|rate.?limit|too many requests|quota/i;
+
+export function classifyAgyFailure(run: AgyRun, stallMs: number, now = Date.now()): AgyFailure | null {
+  if (run.spawnError) {
+    const missing = run.spawnError.code === "ENOENT" || run.spawnError.code === "EACCES";
+    return {
+      status: 502, type: "api_error", unavailable: missing,
+      message: missing ? "Antigravity CLI (agy) could not be started on the router host; install it, then run `agy` once to sign in." : `Antigravity CLI could not be started: ${redactErrorText(run.spawnError.message, [], 200)}`,
+      note: `agy spawn failed: ${run.spawnError.code ?? run.spawnError.message}`,
+    };
+  }
+  if (run.stalled) {
+    return { status: 529, type: "overloaded_error", unavailable: false, note: `agy silent ${Math.round(stallMs / 1000)}s; stopped`,
+      message: `Antigravity CLI reported nothing for ${Math.round(stallMs / 60_000)} minutes, so the task was stopped. Edits it made before that remain in the working directory.` };
+  }
+  const result = run.result;
+  const succeeded = run.code === 0 && !!result && typeof result.response === "string" && !result.finished_reason &&
+    (result.status === undefined || /^success$/i.test(result.status));
+  if (succeeded) return null;
+  const evidence = [
+    run.agyError ? JSON.stringify(run.agyError) : "",
+    result?.error !== undefined ? JSON.stringify(result.error) : "",
+    result && result.status && !/^success$/i.test(result.status) ? `${result.status} ${result.response ?? ""}` : "",
+    run.stderr.slice(-4000),
+  ].filter(Boolean).join(" ");
+  const detail = redactErrorText(redactTokenLike(
+    (typeof run.agyError?.short_error === "string" ? run.agyError.short_error : "") ||
+    (typeof run.agyError?.message === "string" ? run.agyError.message : "") ||
+    run.stderr.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("AGY_ERROR")).slice(-3).join(" ") ||
+    (result?.status ?? ""),
+  ), [], 300);
+  if (SIGN_IN.test(evidence)) {
+    return { status: 401, type: "authentication_error", unavailable: true, note: "agy not signed in",
+      message: `Antigravity CLI is not signed in on the router host: ${AGY_SIGN_IN_HINT}.` };
+  }
+  if (QUOTA_SPENT.test(evidence)) {
+    return { status: 429, type: "rate_limit_error", unavailable: true, note: "agy quota exhausted",
+      exhaustion: { reason: "quota_exhausted", at: now, until: now + 30 * 60_000 },
+      message: `Antigravity quota is used up${detail ? `: ${detail}` : ""}` };
+  }
+  if (RATE_LIMITED.test(evidence)) {
+    return { status: 429, type: "rate_limit_error", unavailable: true, note: "agy rate limited",
+      message: `Antigravity is rate limited${detail ? `: ${detail}` : ""}` };
+  }
+  if (result?.finished_reason === "print_timeout" || result?.finished_reason === "interrupted") {
+    return { status: 529, type: "overloaded_error", unavailable: false, note: `agy ${result.finished_reason}`,
+      message: `Antigravity CLI stopped before the task finished (${result.finished_reason}).` };
+  }
+  return { status: 502, type: "api_error", unavailable: false, note: `agy exit ${run.code ?? "-"}${result?.finished_reason ? ` ${result.finished_reason}` : ""}`,
+    message: `Antigravity CLI failed (exit ${run.code ?? "?"})${detail ? `: ${detail}` : ""}` };
+}
+
+// ---- The answer --------------------------------------------------------------------------------
+
+function git(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", cwd, ...args], { env: agyEnvironment(), timeout: 30_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+      resolve(error ? null : String(stdout));
+    });
+  });
+}
+
+function capLines(text: string): string {
+  const lines = text.replace(/\s+$/, "").split("\n");
+  return lines.length > MAX_GIT_LINES ? [...lines.slice(0, MAX_GIT_LINES), `… ${lines.length - MAX_GIT_LINES} more lines`].join("\n") : lines.join("\n");
+}
+
+/** `git status --short` and `git diff --stat` after the run, when the working directory is a git repo. */
+export async function gitSummary(cwd: string): Promise<string | undefined> {
+  if ((await git(cwd, ["rev-parse", "--is-inside-work-tree"]))?.trim() !== "true") return undefined;
+  const [status, diff] = await Promise.all([git(cwd, ["status", "--short"]), git(cwd, ["diff", "--stat"])]);
+  return [
+    "`git status --short`:",
+    "```",
+    status === null ? "(git status failed)" : capLines(status) || "(clean)",
+    "```",
+    "`git diff --stat`:",
+    "```",
+    diff === null ? "(git diff failed)" : capLines(diff) || "(no unstaged changes to tracked files)",
+    "```",
+  ].join("\n");
+}
+
+function elapsed(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+}
+
+export function answerText(report: string, git: string | undefined, footer: { conversation?: string; model: string; ms: number }): string {
+  return [
+    report.trim() || "(Antigravity returned an empty report.)",
+    ...(git ? ["", "---", git] : []),
+    "",
+    `— Antigravity CLI · conversation \`${footer.conversation ?? "unknown"}\` · model \`${footer.model}\` · ${elapsed(footer.ms)}`,
+  ].join("\n");
+}
+
+function usageOf(result: AgyResult | undefined): RequestUsage | undefined {
+  const u = result?.usage;
+  if (!u || typeof u !== "object") return undefined;
+  const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
+  // Reasoning is billed as output, as Anthropic counts it.
+  return { input: n(u.input_tokens), cached: n(u.cache_read_tokens), output: n(u.output_tokens) + n(u.thinking_tokens) };
+}
+
+function sse(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function errorBody(type: string, message: string): string {
+  return JSON.stringify({ type: "error", error: { type, message } });
+}
+
+export type AgyOutcome = {
+  status: number;
+  bytes: number;
+  note: string;
+  usage?: RequestUsage;
+  stopReason?: string;
+  messageId?: string;
+  exhaustion?: ProviderExhaustion;
+  /**
+   * Set when nothing was written and the provider could not take the task at all (not signed in, quota
+   * spent, agy missing): the caller may hand the turn to a fallback, or write `body` itself.
+   */
+  unwritten?: { status: number; body: string; headers: Record<string, string> };
+};
+
+export type AntigravityCliOptions = { stallMs?: number; commitMs?: number; pingMs?: number };
+
+export class AntigravityCliAdapter {
+  readonly name: string;
+  private readonly cfg: AntigravityCliProvider;
+  private readonly log: Logger;
+  private readonly stallMs: number;
+  private readonly commitMs: number;
+  private readonly pingMs: number;
+  /**
+   * Claude Code conversation key → agy conversation id, so a SendMessage follow-up continues it.
+   * Handed in by the caller so it outlives an adapter rebuilt by a config save.
+   */
+  private readonly conversations: Map<string, string>;
+
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, options: AntigravityCliOptions = {}, conversations = new Map<string, string>()) {
+    this.name = name;
+    this.cfg = cfg;
+    this.log = log;
+    this.conversations = conversations;
+    this.stallMs = options.stallMs ?? AGY_STALL_MS;
+    this.commitMs = options.commitMs ?? COMMIT_MS;
+    this.pingMs = options.pingMs ?? PING_MS;
+  }
+
+  private remember(key: string, id: string): void {
+    this.conversations.delete(key);
+    this.conversations.set(key, id);
+    if (this.conversations.size > MAX_CONVERSATIONS) this.conversations.delete(this.conversations.keys().next().value!);
+  }
+
+  /** Answer before anything ran: a request this delegate cannot take. Never a fallback. */
+  private refuse(res: http.ServerResponse, status: number, type: string, message: string, note: string): AgyOutcome {
+    const body = errorBody(type, message);
+    res.writeHead(status, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
+    return { status, bytes: Buffer.byteLength(body), note };
+  }
+
+  async handle(res: http.ServerResponse, requestPath: string, json: Record<string, unknown>, model: string, effort: string | undefined, options: { conversation?: string } = {}): Promise<AgyOutcome> {
+    if (requestPath.startsWith("/v1/messages/count_tokens")) {
+      // Nothing of the request reaches agy but the task; a rough count of it is honest enough.
+      const task = extractTask(json.messages) ?? "";
+      const body = JSON.stringify({ input_tokens: Math.ceil(task.length / 4) });
+      res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
+      return { status: 200, bytes: Buffer.byteLength(body), note: "estimated" };
+    }
+    const task = extractTask(json.messages);
+    if (!task) return this.refuse(res, 400, "invalid_request_error", "Antigravity CLI delegate: the newest user turn has no text to hand to Antigravity.", "no task text");
+    const cwd = workingDirectory(json.system);
+    let cwdOk = false;
+    try { cwdOk = !!cwd && path.isAbsolute(cwd) && fs.statSync(cwd).isDirectory(); } catch { cwdOk = false; }
+    if (!cwd || !cwdOk) {
+      return this.refuse(res, 400, "invalid_request_error",
+        cwd ? `Antigravity CLI delegate: the worker's working directory ${cwd} does not exist; the task was not run.` : "Antigravity CLI delegate: no working directory was found in the worker's environment block; the task was not run.",
+        cwd ? "working directory missing" : "no working directory");
+    }
+    const cli = findAgy(this.cfg.cli);
+    const choice = agyModelChoice(model, effort, this.cfg.models);
+    const key = options.conversation;
+    const known = key ? this.conversations.get(key) : undefined;
+    const prompt = !known && laterTurn(json.messages)
+      ? `(Note: this continues an earlier Antigravity task whose conversation is no longer available, so its context was lost. Work from the message below and the current state of the working directory.)\n\n${task}`
+      : task;
+    const args = agyArgs({ task: prompt, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}), ...(known ? { conversation: known } : {}) });
+    const wantStream = json.stream === true;
+    const messageId = `msg_${crypto.randomBytes(12).toString("hex")}`;
+    const t0 = Date.now();
+
+    let bytes = 0;
+    let committed = false;
+    let ping: NodeJS.Timeout | undefined;
+    const write = (text: string): void => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(text);
+      bytes += Buffer.byteLength(text);
+    };
+    const startMessage = (usage: RequestUsage | undefined): Record<string, unknown> => ({
+      id: messageId, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null,
+      usage: { input_tokens: usage?.input ?? 0, output_tokens: 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 },
+    });
+    // The answer stays unwritten while a failure could still be a clean HTTP error. A task that runs
+    // longer opens the stream and keeps it alive with pings, so Claude Code does not time out.
+    const commit = (): void => {
+      if (committed || !wantStream || res.headersSent || res.destroyed) return;
+      committed = true;
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      write(sse("message_start", { type: "message_start", message: startMessage(undefined) }));
+      ping = setInterval(() => { if (mayPing(res)) write(sse("ping", { type: "ping" })); }, this.pingMs);
+    };
+    const commitTimer = wantStream ? setTimeout(commit, this.commitMs) : undefined;
+    const controller = new AbortController();
+    const onClose = (): void => { if (!res.writableEnded) controller.abort(); };
+    res.on("close", onClose);
+
+    this.log.info(`agy ${this.name}: start model=${choice.model}${choice.effort ? ` effort=${choice.effort}` : ""}${known ? ` conversation=${known}` : ""} cwd=${cwd}`);
+    let run: AgyRun;
+    try {
+      run = cli
+        ? await runAgy(cli, args, cwd, { stallMs: this.stallMs, signal: controller.signal })
+        : { code: null, stderr: "", stalled: false, aborted: false, spawnError: Object.assign(new Error("agy not found"), { code: "ENOENT" }) };
+    } finally {
+      if (commitTimer) clearTimeout(commitTimer);
+      if (ping) clearInterval(ping);
+      res.off("close", onClose);
+    }
+    const ms = Date.now() - t0;
+    const conversation = run.conversationId ?? (typeof run.result?.conversation_id === "string" && run.result.conversation_id ? run.result.conversation_id : undefined);
+    if (key && conversation) this.remember(key, conversation);
+    if (run.aborted || controller.signal.aborted) {
+      this.log.info(`agy ${this.name}: client left after ${elapsed(ms)}; task stopped`);
+      return { status: 0, bytes, note: "client closed; agy stopped" };
+    }
+
+    const failure = classifyAgyFailure(run, this.stallMs);
+    if (failure) {
+      this.log.warn(`agy ${this.name}: ${failure.note} after ${elapsed(ms)}: ${redactErrorText(redactTokenLike(run.stderr.slice(-1000)), [], 300)}`);
+      const body = errorBody(failure.type, failure.message);
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...(failure.exhaustion ? { "x-should-retry": "false", "retry-after": String(Math.max(1, Math.ceil((failure.exhaustion.until - Date.now()) / 1000))) } : {}),
+      };
+      const note = `${failure.note}${conversation ? ` conversation=${conversation}` : ""}`;
+      if (committed) {
+        write(sse("error", JSON.parse(body)));
+        if (!res.writableEnded) res.end();
+        return { status: failure.status, bytes, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
+      }
+      if (failure.unavailable) {
+        return { status: failure.status, bytes: 0, note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}), unwritten: { status: failure.status, body, headers } };
+      }
+      res.writeHead(failure.status, { ...headers, "content-length": String(Buffer.byteLength(body)) }).end(body);
+      return { status: failure.status, bytes: Buffer.byteLength(body), note, ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}) };
+    }
+
+    const usage = usageOf(run.result);
+    const text = answerText(run.result!.response ?? "", await gitSummary(cwd), { ...(conversation ? { conversation } : {}), model: choice.model, ms });
+    const outUsage = { input_tokens: usage?.input ?? 0, output_tokens: usage?.output ?? 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 };
+    if (wantStream) {
+      if (!committed && !res.headersSent) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        write(sse("message_start", { type: "message_start", message: startMessage(usage) }));
+      }
+      write(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+      write(sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }));
+      write(sse("content_block_stop", { type: "content_block_stop", index: 0 }));
+      write(sse("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: outUsage }));
+      write(sse("message_stop", { type: "message_stop" }));
+      if (!res.writableEnded) res.end();
+    } else {
+      const body = JSON.stringify({ ...startMessage(usage), content: [{ type: "text", text }], stop_reason: "end_turn", usage: outUsage });
+      res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
+      bytes = Buffer.byteLength(body);
+    }
+    this.log.info(`agy ${this.name}: done model=${choice.model} conversation=${conversation ?? "-"} in ${elapsed(ms)}`);
+    return {
+      status: 200,
+      bytes,
+      note: `agy ${elapsed(ms)} conversation=${conversation ?? "-"}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}`,
+      ...(usage ? { usage } : {}),
+      stopReason: "end_turn",
+      messageId,
+    };
+  }
+}

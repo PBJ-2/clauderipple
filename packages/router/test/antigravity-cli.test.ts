@@ -1,0 +1,325 @@
+// The Antigravity CLI delegate (ARCHITECTURE §4d-iii), driven against a fake `agy` that records how
+// it was started and plays one scenario. The real CLI is never run here.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import {
+  AntigravityCliAdapter,
+  agyArgs,
+  agyEnvironment,
+  agyModelChoice,
+  extractTask,
+  parseAgyModels,
+  workingDirectory,
+} from "../src/providers/antigravity-cli/index.ts";
+import { Logger } from "../src/log.ts";
+import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
+import { probeAntigravityCli } from "../src/admin.ts";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+let counter = 0;
+
+type Call = { args: string[]; cwd: string; env: Record<string, string>; pid: number; at: number };
+
+/** A fake `agy`: records argv, cwd, env and pid to calls.jsonl, then runs `body` (an ES module fragment). */
+function fakeAgy(body: string): { cli: string; calls: () => Call[]; dir: string } {
+  const dir = path.join(root, `fake-${++counter}`);
+  fs.mkdirSync(dir);
+  const record = path.join(dir, "calls.jsonl");
+  fs.writeFileSync(path.join(dir, "agy.mjs"), [
+    'import fs from "node:fs";',
+    `fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env, pid: process.pid, at: Date.now() }) + "\\n");`,
+    "const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    body,
+  ].join("\n"));
+  const cli = path.join(dir, "agy");
+  fs.writeFileSync(cli, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(dir, "agy.mjs"))} "$@"\n`, { mode: 0o755 });
+  return { cli, dir, calls: () => fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Call) : [] };
+}
+
+const SUCCESS = `
+out({ type: "init", conversation_id: "conv-1" });
+out({ type: "step_update", step_type: "planner_response" });
+out({ type: "result", conversation_id: "conv-1", status: "SUCCESS", response: "Did the task.", usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 40 } });
+`;
+
+function workdir(): string {
+  const dir = path.join(root, `work-${++counter}`);
+  fs.mkdirSync(dir);
+  return dir;
+}
+
+const MODELS: ProviderModel[] = [{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" }];
+
+function request(cwd: string | null, messages: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    model: "gemini-4-hydrogen",
+    max_tokens: 32000,
+    system: [{ type: "text", text: "You are Claude Code. SECRET-SYSTEM-PROMPT." }, ...(cwd ? [{ type: "text", text: `Notes:\n - Primary working directory: ${cwd}\n - Is a git repository: true` }] : [])],
+    tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }],
+    messages,
+    ...extra,
+  };
+}
+
+type Served = { status: number; headers: http.IncomingHttpHeaders; text: string; outcome: Awaited<ReturnType<AntigravityCliAdapter["handle"]>> };
+
+/** One request through the adapter, over a real HTTP response. */
+async function serve(adapter: AntigravityCliAdapter, json: Record<string, unknown>, opts: { effort?: string; conversation?: string; abortAfterMs?: number; model?: string } = {}): Promise<Served> {
+  let outcome!: Served["outcome"];
+  let done!: () => void;
+  const handled = new Promise<void>((resolve) => { done = resolve; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    void adapter.handle(res, "/v1/messages", json, opts.model ?? String(json.model), opts.effort, opts.conversation ? { conversation: opts.conversation } : {}).then((o) => {
+      // An unwritten answer is the caller's to write (the proxy may fall back first); here it is written as is.
+      if (o.unwritten && !res.headersSent) res.writeHead(o.unwritten.status, o.unwritten.headers).end(o.unwritten.body);
+      outcome = o;
+      done();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  try {
+    const controller = new AbortController();
+    if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    let status = 0;
+    let headers: http.IncomingHttpHeaders = {};
+    let text = "";
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", body: "{}", signal: controller.signal });
+      status = response.status;
+      headers = Object.fromEntries(response.headers);
+      text = await response.text();
+    } catch { /* aborted on purpose */ }
+    await handled;
+    return { status, headers, text, outcome };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+const log = new Logger(null, 1e6, 1, false);
+const adapter = (cli: string, options: ConstructorParameters<typeof AntigravityCliAdapter>[3] = {}, conversations?: Map<string, string>) =>
+  new AntigravityCliAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, options, conversations);
+
+/** The assembled text of an SSE or JSON answer. */
+function answer(text: string): string {
+  if (!text.startsWith("event:")) return ((JSON.parse(text) as { content: { text: string }[] }).content[0]!.text);
+  return text.split("\n\n").filter((frame) => frame.includes("text_delta")).map((frame) => (JSON.parse(frame.split("\ndata: ")[1]!) as { delta: { text: string } }).delta.text).join("");
+}
+
+// ---- Units -------------------------------------------------------------------------------------
+
+test("agy models collapse into one worker per model with its effort variants; Claude and GPT ids are left out", () => {
+  const listed = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngpt-6-sol-high\tGPT 6 Sol (High)\n";
+  assert.deepEqual(parseAgyModels(listed), [
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "high", "xhigh"] },
+    { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  ]);
+});
+
+test("the model and effort agy is given: the variant for a listed level, --effort for a model without variants", () => {
+  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", "xhigh", MODELS), { model: "gemini-4-hydrogen-xhigh" });
+  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", "max", MODELS), { model: "gemini-4-hydrogen-xhigh" }, "clamped to the nearest listed variant");
+  assert.deepEqual(agyModelChoice("gemini-4-hydrogen", undefined, MODELS), { model: "gemini-4-hydrogen-high" });
+  assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", "medium", MODELS), { model: "gemini-pro-orchestrator", effort: "medium" });
+  assert.deepEqual(agyModelChoice("gemini-pro-orchestrator", undefined, MODELS), { model: "gemini-pro-orchestrator" });
+  const args = agyArgs({ task: "--not an option", model: "m", effort: "high", conversation: "c-1" });
+  assert.deepEqual(args.slice(0, -2), ["--output-format", "stream-json", "--mode", "auto", "--sandbox", "--model", "m", "--effort", "high", "--conversation", "c-1", "--print-timeout", "0"]);
+  assert.deepEqual(args.slice(-2), ["-p", "Task:\n--not an option"], "the prompt is last and cannot be read as an option");
+  assert.ok(!args.includes("--dangerously-skip-permissions"));
+});
+
+test("the task is the newest user turn's text, without reminders, the routing marker or the ladder line", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md contents</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: gemini-4-hydrogen@xhigh]]\nFix the bug in a.ts." }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+    { role: "user", content: "[[ripple: gemini-4-hydrogen]] Now also add a test.<system-reminder>x</system-reminder>" },
+  ];
+  assert.equal(extractTask(messages), "Now also add a test.");
+  assert.equal(extractTask(messages.slice(0, 1)), "Fix the bug in a.ts.");
+  assert.equal(extractTask([{ role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "y" }] }]), undefined);
+});
+
+test("the working directory comes from the environment block, in either spelling", () => {
+  assert.equal(workingDirectory([{ type: "text", text: "a\n - Primary working directory: /w/one\n - Platform: darwin" }]), "/w/one");
+  assert.equal(workingDirectory("<env>\nWorking directory: /w/two\n</env>"), "/w/two");
+  assert.equal(workingDirectory("nothing here"), undefined);
+});
+
+test("agy gets an allow-listed environment, never the router's credentials", () => {
+  const env = agyEnvironment({ PATH: "/bin", Path: "C:\\x", HOME: "/h", ANTHROPIC_API_KEY: "sk-ant-x", OPENAI_API_KEY: "k", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a", LC_ALL: "C", HTTPS_PROXY: "http://p" });
+  assert.deepEqual(Object.keys(env).sort(), ["AGY_DEBUG", "ANTIGRAVITY_HOME", "HOME", "HTTPS_PROXY", "LC_ALL", "PATH", "Path"]);
+});
+
+// ---- Runs against a fake agy -------------------------------------------------------------------
+
+test("a worker turn runs one agy task in its working directory and answers one end_turn text message", async () => {
+  const fake = fakeAgy(SUCCESS);
+  const cwd = workdir();
+  process.env.ANTHROPIC_API_KEY_TEST_LEAK = "sk-ant-must-not-leak";
+  process.env.AGY_TEST_PASSTHROUGH = "yes";
+  try {
+    const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "[[ripple: gemini-4-hydrogen@xhigh]]\nWrite the report." }], { stream: true }), { effort: "xhigh", conversation: "k1" });
+    assert.equal(served.status, 200);
+    assert.match(served.text, /"stop_reason":"end_turn"/);
+    assert.doesNotMatch(served.text, /tool_use/);
+    const text = answer(served.text);
+    assert.match(text, /^Did the task\./);
+    assert.match(text, /conversation `conv-1` · model `gemini-4-hydrogen-xhigh`/);
+    assert.doesNotMatch(text, /git status/, "not a git repo: no git summary");
+    assert.deepEqual(served.outcome.usage, { input: 100, cached: 40, output: 25 });
+    const [call] = fake.calls();
+    assert.equal(fs.realpathSync(call!.cwd), fs.realpathSync(cwd));
+    assert.deepEqual(call!.args.slice(-2), ["-p", "Write the report."]);
+    assert.ok(call!.args.includes("gemini-4-hydrogen-xhigh"));
+    assert.ok(!call!.args.includes("--conversation"));
+    assert.ok(!call!.args.join(" ").includes("SECRET"), "Claude Code's system prompt and tools are not passed");
+    assert.equal(call!.env.ANTHROPIC_API_KEY_TEST_LEAK, undefined);
+    assert.equal(call!.env.AGY_TEST_PASSTHROUGH, "yes");
+  } finally {
+    delete process.env.ANTHROPIC_API_KEY_TEST_LEAK;
+    delete process.env.AGY_TEST_PASSTHROUGH;
+  }
+});
+
+test("a SendMessage follow-up continues the same agy conversation; a lost id starts fresh with a note", async () => {
+  const fake = fakeAgy(SUCCESS);
+  const cwd = workdir();
+  const conversations = new Map<string, string>();
+  await serve(adapter(fake.cli, {}, conversations), request(cwd, [{ role: "user", content: "First brief." }]), { conversation: "k2" });
+  const followUp = [{ role: "user", content: "First brief." }, { role: "assistant", content: [{ type: "text", text: "Did the task." }] }, { role: "user", content: "Second message." }];
+  await serve(adapter(fake.cli, {}, conversations), request(cwd, followUp), { conversation: "k2" });
+  const [, second] = fake.calls();
+  assert.deepEqual(second!.args.slice(second!.args.indexOf("--conversation"), second!.args.indexOf("--conversation") + 2), ["--conversation", "conv-1"]);
+  assert.equal(second!.args.at(-1), "Second message.");
+  // Another worker conversation, and one whose id is gone (a fresh map), get neither.
+  await serve(adapter(fake.cli), request(cwd, followUp), { conversation: "k3" });
+  const third = fake.calls()[2]!;
+  assert.ok(!third.args.includes("--conversation"));
+  assert.match(third.args.at(-1)!, /context was lost[\s\S]*Second message\.$/);
+});
+
+test("in a git repo the answer adds git status --short and git diff --stat taken after the run", async () => {
+  const cwd = workdir();
+  const git = (...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
+  git("init", "-q");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+  fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
+  git("add", "a.txt");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "a");
+  const fake = fakeAgy(`fs.writeFileSync("a.txt", "one\\ntwo\\n"); fs.writeFileSync("b.txt", "new\\n");\n${SUCCESS}`);
+  const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "Edit." }]));
+  const text = answer(served.text);
+  assert.match(text, /`git status --short`:\n```\n M a\.txt\n\?\? b\.txt\n```/);
+  assert.match(text, /`git diff --stat`:\n```\n a\.txt \| 1 \+\n 1 file changed, 1 insertion\(\+\)\n```/);
+});
+
+test("no working directory, or one that does not exist: refused, nothing runs", async () => {
+  const fake = fakeAgy(SUCCESS);
+  const none = await serve(adapter(fake.cli), request(null, [{ role: "user", content: "x" }]));
+  assert.equal(none.status, 400);
+  assert.match(none.text, /no working directory/);
+  const gone = await serve(adapter(fake.cli), request(path.join(root, "missing"), [{ role: "user", content: "x" }]));
+  assert.equal(gone.status, 400);
+  assert.match(gone.text, /does not exist/);
+  assert.equal(fake.calls().length, 0);
+});
+
+test("not signed in: nothing written, a 401 that says how to sign in, offered to a fallback", async () => {
+  const fake = fakeAgy(`process.stderr.write("Welcome back! You are currently not signed in.\\n"); process.exit(1);`);
+  const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }], { stream: true }));
+  assert.equal(served.outcome.status, 401);
+  assert.ok(served.outcome.unwritten, "left unwritten for the caller's fallback");
+  assert.match(served.outcome.unwritten!.body, /run `agy` once on the router host to sign in/);
+});
+
+test("quota spent: an unwritten 429 with an exhaustion, so the ladder falls back", async () => {
+  const fake = fakeAgy(`process.stderr.write('AGY_ERROR: {"short_error":"You have exhausted your quota on this model."}\\n'); out({ type: "result", status: "ERROR", finished_reason: "error", response: "" }); process.exit(3);`);
+  const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(served.outcome.status, 429);
+  assert.equal(served.outcome.exhaustion?.reason, "quota_exhausted");
+  assert.equal(served.outcome.unwritten?.headers["x-should-retry"], "false");
+  assert.match(served.outcome.unwritten!.body, /rate_limit_error/);
+});
+
+test("a task failure is answered as an error with agy's words, token-like text redacted", async () => {
+  const fake = fakeAgy(`process.stderr.write("boom: token=abcdefghijklmnopqrstuvwxyz0123456789\\n"); process.exit(1);`);
+  const served = await serve(adapter(fake.cli), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(served.status, 502);
+  assert.equal(served.outcome.unwritten, undefined, "a failed task is not re-run elsewhere");
+  assert.match(served.text, /Antigravity CLI failed \(exit 1\)/);
+  assert.doesNotMatch(served.text, /abcdefghijklmnop/);
+});
+
+test("a silent agy is stopped after the stall window and answered as retryable overload", async () => {
+  const fake = fakeAgy(`out({ type: "init", conversation_id: "conv-s" }); setInterval(() => {}, 1000);`);
+  const served = await serve(adapter(fake.cli, { stallMs: 400 }), request(workdir(), [{ role: "user", content: "x" }]));
+  assert.equal(served.status, 529);
+  assert.match(served.text, /overloaded_error/);
+  const pid = fake.calls()[0]!.pid;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.throws(() => process.kill(pid, 0), "the stalled process was killed");
+});
+
+test("a long task that keeps reporting steps is not stopped, and the open stream is kept alive with pings", async () => {
+  const fake = fakeAgy(`out({ type: "init", conversation_id: "conv-l" }); for (let i = 0; i < 8; i++) { await sleep(100); out({ type: "step_update", step_type: "tool" }); }\n${SUCCESS.replace(/conv-1/g, "conv-l")}`);
+  const served = await serve(adapter(fake.cli, { stallMs: 400, commitMs: 50, pingMs: 100 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true }));
+  assert.equal(served.status, 200);
+  assert.match(served.text, /^event: message_start/);
+  assert.match(served.text, /event: ping/);
+  assert.match(answer(served.text), /^Did the task\./);
+  assert.match(served.text, /"stop_reason":"end_turn"/);
+});
+
+test("a stream already open reports a later failure as an SSE error", async () => {
+  const fake = fakeAgy(`await sleep(200); process.stderr.write("internal failure\\n"); process.exit(2);`);
+  const served = await serve(adapter(fake.cli, { commitMs: 50, pingMs: 1000 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true }));
+  assert.equal(served.status, 200);
+  assert.match(served.text, /event: error\ndata: \{"type":"error","error":\{"type":"api_error"/);
+  assert.equal(served.outcome.status, 502);
+});
+
+test("a worker that leaves stops its agy task", async () => {
+  const fake = fakeAgy(`out({ type: "init" }); setInterval(() => out({ type: "step_update" }), 50);`);
+  const served = await serve(adapter(fake.cli, { commitMs: 20 }), request(workdir(), [{ role: "user", content: "x" }], { stream: true }), { abortAfterMs: 300 });
+  assert.equal(served.outcome.status, 0);
+  const pid = fake.calls()[0]!.pid;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.throws(() => process.kill(pid, 0), "the task's process was killed");
+});
+
+test("concurrent worker turns each run their own agy at the same time", async () => {
+  const fake = fakeAgy(`await sleep(400);\n${SUCCESS}`);
+  const a = adapter(fake.cli);
+  await Promise.all([serve(a, request(workdir(), [{ role: "user", content: "one" }])), serve(a, request(workdir(), [{ role: "user", content: "two" }]))]);
+  const [first, second] = fake.calls();
+  assert.ok(Math.abs(first!.at - second!.at) < 350, "the second started before the first finished");
+});
+
+// ---- Connection: probe and config --------------------------------------------------------------
+
+test("the dashboard probe lists agy's models, and says how to sign in when listing fails", async () => {
+  const listing = fakeAgy(`if (process.argv[2] === "models") { process.stderr.write("Fetching available models...\\n"); process.stdout.write("gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon-low\\tGemini 4 Neon (Low)\\n"); }`);
+  assert.deepEqual(await probeAntigravityCli({ cli: listing.cli }), { ok: true, auth: "ok", models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", effortLevels: ["low", "high"] }] });
+  const signedOut = fakeAgy(`process.stderr.write("You are currently not signed in.\\n"); process.exit(1);`);
+  const failed = await probeAntigravityCli({ cli: signedOut.cli });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.auth, "missing");
+  assert.match(failed.error ?? "", /run `agy` once on the router host to sign in/);
+  assert.equal((await probeAntigravityCli({ cli: path.join(root, "no-such-agy") })).auth, "missing-cli");
+});
+
+test("config accepts an antigravity-cli connection and refuses a model wire on it", () => {
+  const base = { ...DEFAULTS, routes: {}, direct: [], aliases: {} };
+  assert.deepEqual(validate({ ...base, providers: { agy: { type: "antigravity-cli", models: [{ id: "gemini-4-neon", effortLevels: ["low"] }] } } }), []);
+  assert.match(validate({ ...base, providers: { agy: { type: "antigravity-cli", models: [{ id: "m", wire: "chat" }] } } }).join(" "), /cannot set wire/);
+});

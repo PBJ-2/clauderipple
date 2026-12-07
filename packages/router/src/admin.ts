@@ -89,6 +89,7 @@ import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/lo
 import { GROK_AUTH_HINT, grokAuthPath, grokHome, readGrokToken, sharedGrokAuth } from "./providers/grok/auth.ts";
 import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from "./providers/grok/catalog.ts";
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
+import { AGY_SIGN_IN_HINT, findAgy, listAgyModels } from "./providers/antigravity-cli/index.ts";
 import type { TunnelStatus } from "./remote-tunnel.ts";
 import { parsePowerChange, persistPowerChange, type PowerApi } from "./power.ts";
 import { processPriorityState, type ProcessPriorityState } from "./process-priority.ts";
@@ -630,7 +631,7 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
   const chatgpt = deps.chatgpt?.();
   const accounts = chatgpt?.accounts?.() ?? {};
   for (const [name, p] of Object.entries(deps.config().providers)) {
-    if (p.limits === false) continue;
+    if (p.type === "antigravity-cli" || p.limits === false) continue;
     if (p.type === "anthropic" && p.auth === "claude-code") {
       const rows = await anthropicLimitAccounts(deps, name);
       if (rows.length) providers.push({ provider: name, type: "anthropic", title: "Claude", accounts: rows });
@@ -1155,9 +1156,11 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
+      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "antigravity-cli" ? (findAgy(p.cli) ?? "agy") : p.url;
       let reachable = false;
-      try {
+      // A local CLI has no host to dial: it is reachable when its binary is there.
+      if (p.type === "antigravity-cli") reachable = findAgy(p.cli) !== null;
+      else try {
         const u = new URL(url);
         reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
       } catch {
@@ -1592,6 +1595,25 @@ type GrokProbeResult = { ok: boolean; auth: ProbeAuth; models: ModelEntry[]; mod
  * through the CLI here too — and the listing is asked with the headers live traffic sends, since a
  * test that presents another auth set certifies a path nobody uses (§5).
  */
+/**
+ * `{type:"antigravity-cli"}`: whether `agy` is installed on this host, and the models `agy models`
+ * lists (one entry per model, its effort variants as `effortLevels`). Listing runs no task; a CLI
+ * that is not signed in fails it, and says so.
+ */
+export async function probeAntigravityCli(body: { cli?: unknown }): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
+  const explicit = typeof body.cli === "string" && body.cli ? body.cli : undefined;
+  const cli = findAgy(explicit);
+  if (!cli) return { ok: false, auth: "missing-cli", models: [], error: explicit ? `${explicit} is not an executable file` : "Antigravity CLI (agy) is not installed on the router host" };
+  try {
+    const models = await listAgyModels(cli);
+    return models.length ? { ok: true, auth: "ok", models } : { ok: false, auth: "unknown", models: [], error: "agy models listed no Gemini models" };
+  } catch (error) {
+    const text = errorText(error);
+    const signIn = /not signed in|sign in|authentication|login/i.test(text);
+    return { ok: false, auth: signIn ? "missing" : "unknown", models: [], error: signIn ? `${text} (${AGY_SIGN_IN_HINT})` : text };
+  }
+}
+
 async function probeGrok(
   body: { home?: unknown; cli?: unknown; url?: unknown; clientVersion?: unknown },
   log: Logger,
@@ -2731,6 +2753,10 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         if (probe.type === "grok") {
           sendJson(res, 200, await probeGrok(probe, deps.log, deps.probeFetch));
+          return;
+        }
+        if (probe.type === "antigravity-cli") {
+          sendJson(res, 200, await probeAntigravityCli(probe));
           return;
         }
         if (probe.type === "google") {

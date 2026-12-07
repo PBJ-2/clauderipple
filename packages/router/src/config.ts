@@ -260,7 +260,21 @@ export type GrokProvider = ProviderLabel & {
   limits?: boolean;
 };
 
-export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider;
+export type AntigravityCliProvider = ProviderLabel & {
+  /**
+   * Gemini through the official Antigravity CLI, as a delegate for workers only (ARCHITECTURE §4d-iii).
+   * Not a model wire: a subagent's request runs one whole `agy -p` task — Antigravity's own prompt,
+   * agent loop and tools, in the worker's working directory — and the answer is its final report as
+   * a single assistant message. The CLI keeps its own sign-in; nothing here holds a credential.
+   */
+  type: "antigravity-cli";
+  /** The `agy` binary. Default: PATH, then ~/.local/bin, ~/.gemini/bin (and %LOCALAPPDATA%\agy\bin on Windows). */
+  cli?: string;
+  /** Models offered as workers (the probe fills this from `agy models`, one entry per model family). */
+  models?: ProviderModel[];
+};
+
+export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider | AntigravityCliProvider;
 
 /**
  * A provider's Fast switches as two plain booleans.
@@ -1024,6 +1038,15 @@ export function validate(c: Config): string[] {
         // provider, which would go out without the session headers this one exists to add.
         else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
           errors.push(`provider ${name}: a grok model cannot set wire, url or authHeader`);
+        }
+      }
+    } else if (p.type === "antigravity-cli") {
+      if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli)) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.models !== undefined) {
+        if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
+        // `providerFor` would turn such a model into a model wire, and this provider has none.
+        else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
+          errors.push(`provider ${name}: an antigravity-cli model cannot set wire, url or authHeader`);
         }
       }
     } else {

@@ -46,6 +46,7 @@ import { OpenCodeUsage, isOpenCodeGo, type OpenCodeWindow } from "./providers/op
 import { MiniMaxUsage, isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
+import { AntigravityCliAdapter } from "./providers/antigravity-cli/index.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -294,6 +295,8 @@ export type ProxyDeps = {
   hold?: HoldGate;
   /** The folder the remote host keeps phone photos for app sessions in (`<host dir>/mod-photos`); tests inject a tmp dir. */
   modPhotosRoot?: string;
+  /** Test seam for the Antigravity CLI delegate's stall window, commit delay and ping cadence. */
+  antigravityCli?: { stallMs?: number; commitMs?: number; pingMs?: number };
 };
 
 export type Stats = {
@@ -327,6 +330,9 @@ export class Proxy {
   private readonly openaiAdapters = new Map<string, { key: string; adapter: OpenAiCompatibleAdapter }>();
   private readonly googleAdapters = new Map<string, { key: string; adapter: GoogleAdapter }>();
   private readonly grokAdapters = new Map<string, { key: string; adapter: GrokAdapter }>();
+  private readonly agyAdapters = new Map<string, { key: string; adapter: AntigravityCliAdapter }>();
+  /** Per Antigravity CLI provider: worker conversation → agy conversation id, kept across adapter rebuilds. */
+  private readonly agyConversations = new Map<string, Map<string, string>>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -556,6 +562,17 @@ export class Proxy {
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new GrokAdapter(name, cfg, this.deps.log);
     this.grokAdapters.set(name, { key, adapter });
+    return adapter;
+  }
+
+  private antigravityCli(name: string, cfg: Extract<Config["providers"][string], { type: "antigravity-cli" }>): AntigravityCliAdapter {
+    const key = providerKey(cfg);
+    const cur = this.agyAdapters.get(name);
+    if (cur && cur.key === key) return cur.adapter;
+    let conversations = this.agyConversations.get(name);
+    if (!conversations) this.agyConversations.set(name, conversations = new Map());
+    const adapter = new AntigravityCliAdapter(name, cfg, this.deps.log, this.deps.antigravityCli ?? {}, conversations);
+    this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }
 
@@ -1534,8 +1551,8 @@ export class Proxy {
               this.thinkingOrigins.dropKnownForeign(json, targetProvider);
             }
           }
-          // Only the Google adapter can return a turn unwritten, so only it pays for the copy.
-          if (!pristine && provider.type === "google") pristine = structuredClone(json);
+          // Only the Google adapter and the Antigravity CLI delegate can return a turn unwritten, so only they pay for the copy.
+          if (!pristine && (provider.type === "google" || provider.type === "antigravity-cli")) pristine = structuredClone(json);
           // Anthropic stores a thread's `output_config` and refuses a `continue` whose own differs
           // (400 "differing field(s): output_config"). A continue carries only its delta, so a
           // `[[ripple: x@xhigh]]` marker in the task prompt is not there to be read and the model
@@ -1724,6 +1741,70 @@ export class Proxy {
               if (using) this.pool.penalise(poolName, using.id, 0);
               else this.recordOutcome(route.provider, 0);
               finish("-", 0, `google error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
+              if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
+              else res.destroy();
+            }
+            return;
+          }
+          if (provider.type === "antigravity-cli") {
+            // A delegate, not a model wire (ARCHITECTURE §4d-iii): one whole `agy -p` task answers the
+            // worker's turn as a single text message. Only a subagent's own turn is taken — the
+            // `x-claude-code-agent-id` header is what tells it from the main session — so the main
+            // session, and Claude Code's side requests, can never drive Antigravity turn by turn.
+            const counting = path.startsWith("/v1/messages/count_tokens");
+            const refusal = counting ? undefined
+              : !subagent ? `ClaudeRipple: ${route.provider} (Antigravity CLI) runs worker tasks only. Use ${route.model} as a worker (subagent), not as the session's model.`
+              : route.kind !== "turn" ? `ClaudeRipple: ${route.provider} (Antigravity CLI) runs worker tasks only and does not answer Claude Code's ${route.kind} requests.`
+              : undefined;
+            if (refusal) {
+              const out = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: refusal } });
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              tag = `AGY-REFUSE ${route.tag}`;
+              finish("400", Buffer.byteLength(out), refusal, true, { ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "unroutable" });
+              return;
+            }
+            // agy keeps the conversation itself; Claude Code's own thread is not ours, so a `continue`
+            // is refused as on the translated providers and the CLI resends the turn whole.
+            const td = threadDecision(json);
+            if (td === "refuse") {
+              const out = JSON.stringify(THREAD_UNSUPPORTED);
+              res.writeHead(400, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              finish("400", out.length, "thread continue refused → CLI resends stateless", false, { resent: true, ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "thread-continue" });
+              return;
+            }
+            if (td === "strip") stripThreadFields(json);
+            const routeEffort = effortOf(json);
+            if (routeEffort) record.effort = routeEffort;
+            tag = `AGY ${route.tag} effort=${routeEffort ?? "-"}`;
+            try {
+              const o = await this.antigravityCli(route.provider, provider).handle(res, path, json, route.model, routeEffort, record.conversation ? { conversation: record.conversation } : {});
+              // 400 is a request this delegate cannot take (no task text, no working directory): not the provider's health.
+              if (!counting && o.status > 0 && o.status !== 400) {
+                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                this.recordOutcome(route.provider, o.status);
+              }
+              if (o.unwritten) {
+                // Not signed in, quota spent, agy missing: nothing ran and nothing was written, so the
+                // route's own fallbacks (a worker ladder's next rung) may take the turn, once.
+                const fallback = !unwrittenSeen && resolved && !res.headersSent && !res.destroyed
+                  ? this.unwrittenFallback(resolved, route, cfg, "capacity") : null;
+                unwrittenSeen = true;
+                if (fallback) {
+                  unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  route = fallback;
+                  continue;
+                }
+                if (!res.headersSent && !res.destroyed) {
+                  res.writeHead(o.unwritten.status, { ...o.unwritten.headers, "content-length": String(Buffer.byteLength(o.unwritten.body)) }).end(o.unwritten.body);
+                }
+                finish(String(o.status), Buffer.byteLength(o.unwritten.body), o.note, true);
+                return;
+              }
+              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}) });
+            } catch (e) {
+              this.recordOutcome(route.provider, 0);
+              finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
             }
