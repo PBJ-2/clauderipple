@@ -98,7 +98,7 @@ const I18N = {
     "providers.googleHelp": "AI Studio API 키, Antigravity 직접 로그인 또는 로컬 Antigravity CLI (ACP)로 연결합니다.",
     "providers.googleKeyHelp": "aistudio.google.com/apikey에서 발급받을 수 있습니다. 무료 등급은 입력한 내용이 제품 개선에 활용될 수 있으므로 민감한 코드에는 유료 키 사용을 권장합니다.",
     "providers.googleAntigravity": "Antigravity 로그인",
-    "providers.googleAcpHelp": "공식 Antigravity CLI(agy)를 ACP 방식으로 실행하여 Gemini를 메인 세션 모델이나 워커로 사용할 수 있습니다. 로그인 정보는 agy에만 보관됩니다. Google 측은 다른 프로그램에서 agy를 호출하는 것을 허용한다고 밝혔습니다. 다만 이용약관이 금지하는 원시 모델 프록시(\"raw model proxy for an external agent loop\") 사용에 이 방식이 해당한다는 해석도 있어, Antigravity 이용이 정지될 가능성을 배제할 수는 없습니다. 라우터를 실행하는 컴퓨터에 Antigravity CLI를 설치하고 터미널에서 agy acp --login을 실행한 다음 연결을 확인해 주세요.",
+    "providers.googleAcpHelp": "공식 Antigravity CLI(agy)를 ACP 방식으로 실행하여 Gemini를 메인 세션 모델이나 워커로 사용할 수 있습니다. 로그인 정보는 agy에만 보관됩니다. Google 측은 다른 프로그램에서 agy를 호출하는 것을 허용한다고 밝혔습니다. 다만 이 방식이 이용약관에서 금지하는 \"raw model proxy for an external agent loop\"에 해당한다는 해석도 있어, Antigravity 이용이 정지될 가능성을 배제할 수는 없습니다. 라우터를 실행하는 컴퓨터에 Antigravity CLI를 설치하고 터미널에서 agy acp --login을 실행한 다음 연결을 확인해 주세요.",
     "providers.googleAcpMissing": "라우터를 실행하는 컴퓨터에 Antigravity CLI(agy)를 설치하세요.",
     "providers.googleAcpLogin": "라우터를 실행하는 컴퓨터에서 agy acp --login으로 로그인하세요.",
     "providers.googleAuthApiKey": "AI Studio API 키",
