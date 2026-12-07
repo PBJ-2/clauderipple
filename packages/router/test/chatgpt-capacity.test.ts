@@ -530,3 +530,116 @@ test("/api/mod-options usability stays aligned with adapter ready/cooling state 
     fs.rmSync(home, { recursive: true, force: true });
   });
 });
+
+test("a dashboard poll's quota refresh does not end a Codex capacity cooldown early", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-cap-refresh-"));
+  let turnHits = 0;
+  let usageHits = 0;
+  let turnReply: { status: number; headers?: Record<string, string>; body?: string } = {
+    status: 429,
+    headers: { "retry-after": "30", ...FULL_WEEKLY_HEADERS },
+    body: CAPACITY_BODY,
+  };
+
+  const backend = await startServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if ((req.url ?? "").split("?")[0] === "/wham/usage") {
+        usageHits++;
+        // The plan window has plenty of room: only the backend's pool is short.
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          plan_type: "prolite",
+          rate_limit: { allowed: true, primary_window: { used_percent: 40, limit_window_seconds: 604800, reset_after_seconds: 535755 }, secondary_window: null },
+        }));
+        return;
+      }
+      turnHits++;
+      res
+        .writeHead(turnReply.status, { "content-type": turnReply.status === 200 ? "text/event-stream" : "application/json", ...(turnReply.headers ?? {}) })
+        .end(turnReply.body ?? codexOkSse);
+    });
+  });
+
+  await withIsolatedEnv(home, async () => {
+    saveChatGptAccount(home, grant("ws-refresh", "refresh@example.test", "tok-refresh"));
+
+    let clock = Date.now();
+    const pool = new CredentialPool({ now: () => clock });
+    const adapter = new ChatGptAdapter("chatgpt", { type: "chatgpt", auth: "own", url: backend.url }, home, new Logger(null, 1e9, 0, false), pool, undefined, () => clock);
+    const front = await startServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => void adapter.handle(req, res, "/v1/messages", JSON.parse(Buffer.concat(chunks).toString()) as AnthropicRequest, "gpt-6-sol", "high"));
+    });
+
+    const cfg: Config = {
+      ...DEFAULTS,
+      admin: { port: 0 },
+      providers: { chatgpt: { type: "chatgpt", auth: "own", url: backend.url, models: [{ id: "gpt-6-sol" }] } },
+      routes: {},
+      direct: [],
+      aliases: {},
+    };
+    const configFile = path.join(home, "config.json");
+    fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2));
+
+    const admin = await startAdmin({
+      config: () => cfg,
+      configFile,
+      log: new Logger(null, 1_000_000, 1, false),
+      stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }),
+      health: () => 0,
+      version: "0.0.0-test",
+      requests: new RequestLog(path.join(home, "logs", "requests.jsonl")),
+      claudeCodeCredentialReaders: noClaudeCodeCredentialReaders,
+      modelScoresFetch: async () => new Response("{}"),
+      // The production wiring: a poll with no fresh reading asks /wham/usage through the adapter.
+      chatgpt: () => ({
+        quota: { chatgpt: adapter.lastRateLimits },
+        auth: { chatgpt: adapter.describeAuth() },
+        refresh: () => adapter.fetchRateLimits(),
+        accounts: () => ({ chatgpt: adapter.accountStatus() }),
+      }),
+    });
+
+    const modUsable = async (): Promise<boolean | undefined> => {
+      const res = await fetch(`http://127.0.0.1:${admin.port}/api/mod-options`);
+      assert.equal(res.status, 200);
+      return ((await res.json()) as ModOptions).providers.find((p) => p.name === "chatgpt")?.usable;
+    };
+
+    try {
+      const refused = await callAdapterFront(front.port, "conv-refresh");
+      assert.equal(refused.status, 429);
+      assert.equal(turnHits, 1);
+      assert.equal(adapter.accountStatus()[0]?.quota, null, "the capacity 429's headers are not recorded");
+
+      clock += 5_000;
+      assert.equal(await modUsable(), false, "the poll still sees the capacity cooldown");
+      assert.equal(usageHits, 1, "the poll refreshed the reading through the adapter");
+      const quota = adapter.accountStatus()[0]?.quota as { rate_limits?: { primary?: { used_percent?: number } } } | null;
+      assert.equal(quota?.rate_limits?.primary?.used_percent, 40, "the refreshed reading shows room");
+      assert.equal(adapter.accountStatus()[0]?.state, "cooling");
+      assert.equal(adapter.accountStatus()[0]?.cooldownSeconds, 25, "the capacity rest keeps its own Retry-After");
+      assert.equal(adapter.hasUsable(), false, "the next turn goes to the fallback, not back to the overloaded backend");
+
+      const during = await callAdapterFront(front.port, "conv-refresh");
+      assert.equal(during.status, 429);
+      assert.equal(turnHits, 1, "no turn reaches the backend while the capacity rest runs");
+
+      clock += 26_000; // past the 30 s Retry-After
+      assert.equal(adapter.accountStatus()[0]?.state, "ready");
+      assert.equal(await modUsable(), true);
+      turnReply = { status: 200 };
+      const recovered = await callAdapterFront(front.port, "conv-refresh");
+      assert.equal(recovered.status, 200);
+      assert.equal(turnHits, 2);
+    } finally {
+      admin.close();
+      await front.close();
+      await backend.close();
+    }
+  }).finally(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+});

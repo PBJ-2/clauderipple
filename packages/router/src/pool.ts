@@ -172,8 +172,12 @@ export type Credential = { id: string; headers: Record<string, string>; label?: 
 /** An owner's hold on one durable account: until when, and what the dashboard should say about it. */
 export type AccountHold = { until: number; detail?: Record<string, unknown> };
 
-/** Cooldowns and failures belong to the durable account, so a token refresh never clears a rest. */
-type Health = { cooldownUntil: number; failures: number };
+/**
+ * Cooldowns and failures belong to the durable account, so a token refresh never clears a rest.
+ * `capacityUntil` is the part of `cooldownUntil` a backend-capacity 429 asked for: a fresh quota
+ * reading says nothing about the backend's pool, so `clearQuotaRest` leaves it running.
+ */
+type Health = { cooldownUntil: number; failures: number; capacityUntil?: number };
 
 export type CredentialReport = {
   id: string;
@@ -395,6 +399,10 @@ export class CredentialPool {
     h.failures++;
     if (verdict.quarantine) this.quarantined.add(this.key(provider, id));
     else h.cooldownUntil = Math.max(h.cooldownUntil, this.now() + verdict.cooldownMs);
+    // Only `classify`'s capacity branch yields a rate-limit for a 429 with this body (a relay's is transient).
+    if (verdict.kind === "rate-limit" && status === 429 && UPSTREAM_AT_CAPACITY.test(body)) {
+      h.capacityUntil = Math.max(h.capacityUntil ?? 0, this.now() + verdict.cooldownMs);
+    }
     return verdict;
   }
 
@@ -464,6 +472,21 @@ export class CredentialPool {
     }
     for (const key of [...this.health.keys()]) if (key.startsWith(`${provider}/`)) this.health.delete(key);
     for (const key of [...this.quarantined]) if (key.startsWith(`${provider}/`)) this.quarantined.delete(key);
+  }
+
+  /**
+   * A fresh usage reading shows room: end the credential's quota rest as `clear` does, but keep a
+   * backend-capacity rest running to its own Retry-After. The reading is about the plan window, not
+   * the backend's pool; clearing that rest sent the next turn straight back into the overloaded
+   * backend instead of the fallback (a dashboard poll refreshing the reading, PR #195 review).
+   */
+  clearQuotaRest(provider: string, id: string): void {
+    const capacityUntil = this.healthOf(provider, id).capacityUntil ?? 0;
+    this.clear(provider, id);
+    if (capacityUntil > this.now()) {
+      const h = this.healthOf(provider, id);
+      h.cooldownUntil = h.capacityUntil = capacityUntil;
+    }
   }
 
   /**

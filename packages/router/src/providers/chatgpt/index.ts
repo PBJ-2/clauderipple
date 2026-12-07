@@ -853,9 +853,11 @@ export class ChatGptAdapter {
     // otherwise (2026-10-14: credits added at 15:50, still "cooling" until 21:42). Only this asked-for
     // figure does it, never the headers of the 429 that started the cooldown.
     // Under a usage cap "room" means room under the cap, so an account the owner capped stays out.
-    if (exhaustedForMs(parsed, this.now(), true, this.currentCap(tokens.ownerId)?.cap) === undefined && this.accounts.peekCredentials().some((c) => c.id === tokens.id && !this.pool.hasUsable(this.name, [c]))) {
-      this.pool.clear(this.name, tokens.id);
-      this.log.info(`chatgpt ${this.name}: account ${tokens.ownerId.slice(0, 8)} has room again; back in rotation`);
+    // A backend-capacity rest is not a quota rest: it keeps running to its own Retry-After.
+    const current = this.accounts.peekCredentials().find((c) => c.id === tokens.id);
+    if (current && exhaustedForMs(parsed, this.now(), true, this.currentCap(tokens.ownerId)?.cap) === undefined && !this.pool.hasUsable(this.name, [current])) {
+      this.pool.clearQuotaRest(this.name, tokens.id);
+      if (this.pool.hasUsable(this.name, [current])) this.log.info(`chatgpt ${this.name}: account ${tokens.ownerId.slice(0, 8)} has room again; back in rotation`);
     }
     return parsed;
   }
