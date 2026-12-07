@@ -123,6 +123,18 @@ test("the inbox poll forwards the session's mode the mod read, and refuses anyth
   assert.equal(calls.length, 1);
 });
 
+test("the inbox poll forwards the items the mod still holds, an empty list included, and refuses anything but item ids", async t => {
+  const calls: string[] = [];
+  const f = await admin(t, { fetch: async url => { calls.push(String(url)); return Response.json({ offers: [] }); } });
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=steer&holding=item-1,item_2`)).status, 200);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=steer&holding=`)).status, 200);
+  assert.deepEqual(calls, ["http://127.0.0.1:18797/local/inbox?session=s&caps=steer&holding=item-1,item_2", "http://127.0.0.1:18797/local/inbox?session=s&caps=steer&holding="]);
+  for (const held of ["a b", "a,,b", "a&x=1", Array.from({ length: 21 }, (_, n) => `i${n}`).join(",")]) assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&holding=${encodeURIComponent(held)}`)).status, 400);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&holding=a&holding=b`)).status, 400);
+  assert.equal((await phoneRequest("inbox/claim", "POST", "{}", {}, undefined, undefined, undefined, undefined, "a")).status, 404);
+  assert.equal(calls.length, 2);
+});
+
 test("every inbox route reports an unreachable host", async t => {
   const f = await admin(t, { fetch: async () => { throw new Error("private"); } });
   for (const [route, init] of [["?session=a", {}], ["/claim", { method: "POST", body: '{"itemId":"a"}' }], ["/result", { method: "POST", body: '{"itemId":"a","outcome":"failed"}' }]] as const) {

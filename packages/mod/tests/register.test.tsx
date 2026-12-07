@@ -4558,6 +4558,65 @@ test('a claim names the offer revision it read, and goes again without it to a h
   await b.clock.advance(1500)
   expect(events).toEqual(['claim:{"itemId":"item-r","rev":7}', 'claim:{"itemId":"item-r"}', 'result:{"itemId":"item-r","outcome":"submitted"}'])
 })
+// A steer the engine took whose result did not get through would end, once the host's window ran out, as unknown though
+// it went in. The mod sends it again, and its reads say it still holds the item until the host has the result.
+test('a result the host did not take is sent again on later ticks, and every read names the item as held until it is taken', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let offered = true
+  let results = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      events.push(`read:holding=${url.searchParams.get('holding')}`)
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-u', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(url.pathname.split('/').pop()!)
+    if (url.pathname.endsWith('/result') && ++results <= 2) throw new Error('router restarting')
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  for (let tick = 0; tick < 10; tick++) await b.clock.advance(1500)
+  expect(events).toEqual([
+    'read:holding=', 'claim', 'result',
+    // Not taken: the reads go on naming it, and the result goes again once 5 s have passed, until the host takes it.
+    'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u',
+    'result', 'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u',
+    'result', 'read:holding=', 'read:holding=', 'read:holding=',
+  ])
+})
+test('a result the host never takes is sent again for ten minutes, then let go: the host decides it as unknown', async ($, on) => {
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let offered = true
+  let results = 0
+  let holding: string | null = null
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      holding = url.searchParams.get('holding')
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'gone-u', text: 'lost' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    if (!url.pathname.endsWith('/result')) return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+    results++
+    return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  for (let tick = 0; tick < 450; tick++) await b.clock.advance(1500)
+  expect(holding).toBe('')
+  const sent = results
+  // Ten minutes at most, once every five seconds: bounded.
+  expect(sent).toBeLessThanOrEqual(10 * 60 / 5 + 2)
+  for (let tick = 0; tick < 10; tick++) await b.clock.advance(1500)
+  expect(results).toBe(sent)
+})
 
 test('phone inbox handles offers in order and refuses a different session', async ($, on) => {
   const events: string[] = []

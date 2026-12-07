@@ -22,7 +22,7 @@
 import crypto from "node:crypto";
 import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
-import { MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
+import { MOD_HOLDING, MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2460,6 +2460,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         let session: string | undefined;
         let caps: string | undefined;
         let mode: string | undefined;
+        let holding: string | undefined;
         if (isList) {
           const query = new URL(url, "http://127.0.0.1").searchParams;
           session = query.get("session") ?? undefined;
@@ -2472,6 +2473,10 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const modes = query.getAll("mode");
           if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { sendJson(res, 400, { error: "invalid mode" }); return; }
           mode = modes[0];
+          // What the mod has claimed and not yet answered (empty when nothing; a mod that predates it sends none).
+          const held = query.getAll("holding");
+          if (held.length > 1 || held.length === 1 && !MOD_HOLDING.test(held[0]!)) { sendJson(res, 400, { error: "invalid holding" }); return; }
+          holding = held[0];
         } else {
           try { body = (await readBody(req, 4096, new Error("inbox body too large"))).toString("utf8"); }
           catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
@@ -2481,7 +2486,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           if (!validInboxAction(raw, pathname.endsWith("/result"))) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
         }
         const route = isList ? "inbox" : `inbox/${pathname.endsWith("/claim") ? "claim" : "result"}`;
-        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps, mode);
+        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps, mode, holding);
         sendJson(res, result.status, result.body);
         return;
       }

@@ -5012,6 +5012,44 @@ test("a mode the mod reads back other than the one asked for is the one the sess
 
 // ---- Red team round 2 (2026-12-08) -------------------------------------------------------------
 
+test("a held steer is waited for only while the mod says it holds it: once it does not, the person decides, and nothing goes again on its own", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "hold-e", "Held by the mod", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "hold-e"));
+  assert.equal(f.sessions.modInbox.claim("hold-e"), true);
+  // The engine took it and the turn ended, but the mod's result did not get through: it says it still holds the item
+  // (it sends the result again), so the claim is kept past several windows though no turn runs.
+  f.registry.get(APP_ID)!.status = "idle";
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, ["hold-e"]);
+  await delay(350);
+  assert.equal(f.sessions.modInbox.claimed("hold-e"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // Its reads stop naming it (it gave up sending), though they keep coming: the window runs out, and the item is the
+  // person's to decide, never offered again by itself.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a mod that names what it holds is not waited for on a steer it does not hold, even while the turn runs", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "hold-f", "Lost by the mod", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "hold-f"));
+  assert.equal(f.sessions.modInbox.claim("hold-f"), true);
+  // The mod restarted after claiming: its reads hold nothing, so the turn running on is no reason to wait.
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+});
+
 test("a prompt whose window ran out counts once toward the mod's health, its late failure included", async () => {
   const now = 1_000;
   const inbox = new ModInbox(() => true, () => {}, 20, () => {}, 60_000, () => {}, () => now);

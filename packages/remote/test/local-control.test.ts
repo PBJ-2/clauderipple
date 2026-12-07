@@ -225,6 +225,19 @@ test("an inbox read may carry the mode the mod read from its engine, and nothing
   assert.equal(f.inbox.reportsMode("cli-mode", Date.now() + 31_000), false);
 });
 
+test("an inbox read may say which items the mod still holds, and a read without it says nothing either way", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.call("inbox?session=cli-hold&caps=steer&holding=item-1,item-2")).status, 200);
+  assert.equal(f.inbox.holds("cli-hold", "item-2"), true);
+  assert.equal(f.inbox.holds("cli-hold", "item-3"), false);
+  assert.equal((await f.call("inbox?session=cli-hold&caps=steer&holding=")).status, 200);
+  assert.equal(f.inbox.holds("cli-hold", "item-2"), false, "an empty list holds nothing");
+  assert.equal((await f.call("inbox?session=cli-hold&caps=steer")).status, 200);
+  assert.equal(f.inbox.holds("cli-hold", "item-2"), undefined, "an older mod reports nothing");
+  for (const bad of ["a%20b", "a,,b", ",a", Array.from({ length: 21 }, (_, n) => `i${n}`).join(",")]) assert.equal((await f.call(`inbox?session=cli-hold&holding=${bad}`)).status, 400);
+  assert.equal((await f.call("inbox?session=cli-hold&holding=a&holding=b")).status, 400);
+});
+
 test("a claim may name the offer's revision, and one for an offer since replaced is refused", async t => {
   const f = await fixture(t);
   void f.inbox.offer({ sessionId: "cli-rev", itemId: "item-r", text: "x", offeredAt: 1 }, 1000);

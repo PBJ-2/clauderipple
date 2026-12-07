@@ -783,8 +783,11 @@ export class Sessions {
       }
       return claimed;
     }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line), () => this.now());
-    // A claimed steer is waited for as long as the engine may hold it: its mod is there and the turn it waits behind runs.
-    this.modInbox.keepWaiting = offer => !this.shuttingDown && this.modInbox.present(offer.sessionId, this.now()) && this.appBusy(offer.sessionId);
+    // A claimed steer is waited for as long as the engine may hold it, while its mod is there. A mod that says what it
+    // holds is believed (its engine may still hold the steer, or the mod is sending a result it could not deliver);
+    // once it no longer names the item, the window runs out and the person decides (MOD_UNKNOWN), never a resend on
+    // its own. An older mod, or a router that predates the report: while the turn it waits behind runs, as before.
+    this.modInbox.keepWaiting = offer => !this.shuttingDown && this.modInbox.present(offer.sessionId, this.now()) && (this.modInbox.holds(offer.sessionId, offer.itemId) ?? this.appBusy(offer.sessionId));
     this.modInbox.late = (offer, outcome, reason) => this.lateMod(offer, outcome, reason);
     this.approvals = new Approvals(() => this.now());
     this.sendQueue.retryFailures("Claude 앱에서 열려 있는 세션에 지금은 보낼 수 없습니다.", "desktop_waiting");

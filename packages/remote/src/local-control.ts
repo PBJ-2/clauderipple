@@ -5,7 +5,7 @@ import type http from "node:http";
 import qrcode from "qrcode-generator";
 import { DEFAULT_RELAY, loadConfig, newToken, normalizeRelay, pairingUrl, relayPairingUrl, resolveBind, saveConfig, tokenMatches } from "./config.ts";
 import type { HostConfig } from "./config.ts";
-import { MOD_MODE, validInboxAction, type ModInbox } from "./mod-inbox.ts";
+import { MOD_HOLDING, MOD_MODE, validInboxAction, type ModInbox } from "./mod-inbox.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
 
@@ -139,7 +139,10 @@ export class LocalControl {
         // `mode` is the session's permission mode as the mod read it from its engine: a mode change is checked by it.
         const modes = url.searchParams.getAll("mode");
         if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { json(res, 400, { error: "invalid mode" }); return; }
-        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean), modes[0]);
+        // `holding` is what the mod has claimed and not yet answered: a held steer is waited for only while it says so.
+        const holding = url.searchParams.getAll("holding");
+        if (holding.length > 1 || holding.length === 1 && !MOD_HOLDING.test(holding[0]!)) { json(res, 400, { error: "invalid holding" }); return; }
+        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean), modes[0], holding.length ? holding[0]!.split(",").filter(Boolean) : undefined);
         json(res, 200, { offers: this.opts.inbox.pending(session) });
         return;
       }

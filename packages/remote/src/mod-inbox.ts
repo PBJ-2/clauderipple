@@ -19,6 +19,11 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
 /** A permission mode as a mod reads it from its engine (`default`, `bypassPermissions`) and reports it with its inbox read. */
 export const MOD_MODE = /^[A-Za-z]{1,30}$/;
 /**
+ * The items a mod says it still holds, with its inbox read: claimed and not yet answered (in its engine, running, or a
+ * result it could not deliver and sends again). Empty when it holds none; a mod that predates it sends no `holding`.
+ */
+export const MOD_HOLDING = /^(?:[\w-]{1,100}(?:,[\w-]{1,100}){0,19})?$/;
+/**
  * A mod that reported its engine's mode this recently is one that reports it: a mode change waits for a read that names
  * it, and a single read without a mode (its engine read failed) does not turn the bridge's answer back into proof.
  */
@@ -104,6 +109,11 @@ export class ModInbox {
    */
   private lapsed = new Map<string, { offer: ModOffer }>();
   /**
+   * Session → the items its mod said on its last read it still holds (MOD_HOLDING). Absent: the mod (or the router
+   * between) predates the report, and a held steer is waited for by the session's turn alone, as before.
+   */
+  private holding = new Map<string, Set<string>>();
+  /**
    * Whether a claimed offer whose result window ran out is still worth waiting for (a steer the engine holds while
    * the session's mod is there and its turn runs): its window starts again rather than ending it. Set by the owner.
    */
@@ -183,7 +193,7 @@ export class ModInbox {
    * STOPS_ONLY (its inbox run is busy) keeps it reachable for a stop alone: it does not make the mod one that
    * takes a message now, and does not change what it announced.
    */
-  listen(sessionId: string, now: number, caps: readonly string[] = [], mode?: string): void {
+  listen(sessionId: string, now: number, caps: readonly string[] = [], mode?: string, holding?: readonly string[]): void {
     const before = this.active.get(sessionId);
     // A read without a mode (its engine served none this once, or an older mod took over) leaves the last report: a mod
     // that reported one within MOD_MODE_RECENT_MS still has a change checked by a read that names it (reportsMode).
@@ -191,6 +201,8 @@ export class ModInbox {
       this.modes.set(sessionId, { mode, seq: ++this.modeSeq, at: now });
       for (const heard of [...this.modeWaiters]) heard(sessionId);
     }
+    if (holding === undefined) this.holding.delete(sessionId);
+    else this.holding.set(sessionId, new Set(holding));
     // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.active.set(sessionId, Math.max(before ?? now, now));
@@ -201,8 +213,16 @@ export class ModInbox {
     }
     while (this.active.size > 200) {
       const oldest = this.active.keys().next().value!;
-      this.heard.delete(oldest); this.stopHeard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.modes.delete(oldest); this.active.delete(oldest);
+      this.heard.delete(oldest); this.stopHeard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.modes.delete(oldest); this.holding.delete(oldest); this.active.delete(oldest);
     }
+  }
+
+  /**
+   * Whether the session's mod said on its last read that it still holds `itemId` (claimed, not yet answered). Undefined
+   * when it does not report what it holds (it, or the router between, predates the report).
+   */
+  holds(sessionId: string, itemId: string): boolean | undefined {
+    return this.holding.get(sessionId)?.has(itemId);
   }
 
   /** The mod claimed or reported on one of this session's offers: it is still there, whether or not it polled meanwhile. */
