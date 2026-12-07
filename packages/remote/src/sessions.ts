@@ -2201,6 +2201,12 @@ export class Sessions {
         if (this.sendQueue.wait(id, itemId, "desktop_waiting")) this.opts.onSessions();
         throw new DesktopBlockedError();
       }
+      // A mod whose inbox run is busy takes only a Stop now: the message would expire unclaimed and fail as if
+      // no mod were there. It waits, as for a running turn (queueHead).
+      if (this.modBound(id, desktopId, item) && this.modInbox.busy(desktopId, this.now())) {
+        if (this.sendQueue.wait(id, itemId, "desktop_busy")) this.opts.onSessions();
+        throw new CodedError("desktop_busy", DESKTOP_BUSY_NOW);
+      }
       if (this.modEligible(id, desktopId, item)) {
         const settled = this.awaitModResult(item.id);
         const offer = this.offerMod(id, desktopId, item);
@@ -2293,7 +2299,9 @@ export class Sessions {
     if (!app && !this.rcAppSession(id, desktopId)) return null;
     if (kind === "command") return this.modInbox.supports(desktopId, "command", this.now()) ? kind : null;
     if (kind === "prompt" && !attachments.length && app) return kind;
-    return this.modInbox.listening(desktopId, this.now()) ? kind : null;
+    // A mod whose inbox run is busy (it reads only for a Stop meanwhile) is still this session's mod: what it would
+    // run waits for it (queueHead) rather than going another way and failing as if no mod were there.
+    return this.modInbox.present(desktopId, this.now()) ? kind : null;
   }
 
   /** Whether this queued item reaches the Claude app session through its mod: any item of a session
@@ -2479,6 +2487,12 @@ export class Sessions {
     // goes on once the mod delivers one (the person's Send Now) or comes back after a gap (ModInbox.listen).
     if (awaitsMod && this.modInbox.unhealthy(desktopId)) {
       if (this.sendQueue.wait(id, head.id, "mod_unhealthy")) this.opts.onSessions();
+      return;
+    }
+    // A mod whose inbox run is busy (a steer waiting for the turn's next step, a slow submit hook) reads only for a
+    // Stop meanwhile: an offer now would expire unclaimed and the message fail as if no mod were there. It waits.
+    if (awaitsMod && this.modInbox.busy(desktopId, this.now())) {
+      if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions();
       return;
     }
     // Registry idle can precede the accepted bridge turn actually starting.
@@ -4174,7 +4188,8 @@ export class Sessions {
     // never ran after one (experiment 1, 2026-12-07). The bridge stays only for a session with no mod. A mod
     // that does not take the stop or fails it is never followed by the bridge's: no second stop on another
     // path (the 30 s hand-off was removed on 2026-11-28 for attaching twice to one conversation).
-    if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modInbox.listening(desktopId, this.now())) {
+    // A mod whose inbox run is busy still reads for a Stop (`present`).
+    if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modInbox.present(desktopId, this.now())) {
       const stopped = await this.modAbort(desktopId, pressedAt);
       if (stopped === "failed") throw new Error(APP_STOP);
       // No turn was running: nothing stopped, so no notice says so.

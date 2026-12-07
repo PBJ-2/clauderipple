@@ -4477,6 +4477,22 @@ for (const pressed of ['before', 'after'] as const) test(`a phone Stop pressed $
     : ['claim:{"itemId":"abort-1"}', 'result:{"itemId":"abort-1","outcome":"failed","reason":"no-turn"}'])
   await $.turn.complete({ turnId: 'turn-newer', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
 })
+// A read beside a busy inbox run takes only a Stop: it says so, so the host does not take it for a mod that would claim a message.
+test('the read for a Stop beside a busy inbox run tells the host it is for a Stop alone', async ($, on) => {
+  const polls: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(() => {}) })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { polls.push(url.searchParams.get('caps') ?? ''); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  await b.clock.advance(1500)
+  expect(polls).toEqual(['command,steer', 'command,steer,stops'])
+})
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })

@@ -15,6 +15,12 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
    */ sentAt?: number }
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
 export const MOD_CAPS: readonly string[] = ["command", "steer"];
+/**
+ * Not a capability: the mod adds it to a read it makes only for a Stop, beside an inbox run that is still busy
+ * (a steer waiting for the turn's next step, a slow submit hook). Such a read keeps the Stop's route alive but
+ * says nothing about whether the mod would take a message now: it takes only an abort.
+ */
+export const STOPS_ONLY = "stops";
 /** `unknown` is the host's own: a command's result window ran out, so nobody knows whether it ran. The mod only reports the other two. */
 export type ModOutcome = "submitted" | "failed" | "unknown";
 /**
@@ -50,8 +56,10 @@ type OfferState = { offer: ModOffer; claimed: boolean; resolve: (state: "claimed
 /** In-memory arbitration; the claim callback must persist before the winner is told. */
 export class ModInbox {
   private offers = new Map<string, OfferState>();
-  /** Session → when its mod last read this session's inbox (every poll reads it). */
+  /** Session → when its mod's inbox run last read this session's inbox: it takes messages (`listening`). */
   private heard = new Map<string, number>();
+  /** Session → when its mod last read the inbox for a Stop alone (STOPS_ONLY), its inbox run busy: it takes a stop only. */
+  private stopHeard = new Map<string, number>();
   /** Session → what its mod announced on its last read (an older mod announces nothing). */
   private caps = new Map<string, Set<string>>();
   /**
@@ -125,26 +133,50 @@ export class ModInbox {
     return this.offers.get(itemId)?.claimed === true;
   }
 
-  /** The mod read this session's inbox: it is connected to the Claude app session for now. */
+  /**
+   * The mod read this session's inbox: it is connected to the Claude app session for now. A read marked
+   * STOPS_ONLY (its inbox run is busy) keeps it reachable for a stop alone: it does not make the mod one that
+   * takes a message now, and does not change what it announced.
+   */
   listen(sessionId: string, now: number, caps: readonly string[] = []): void {
     const before = this.active.get(sessionId);
     // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
-    this.heard.set(sessionId, now);
     this.active.set(sessionId, Math.max(before ?? now, now));
-    this.caps.set(sessionId, new Set(caps.filter(cap => MOD_CAPS.includes(cap))));
-    while (this.heard.size > 200) { const oldest = this.heard.keys().next().value!; this.heard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.active.delete(oldest); }
+    if (caps.includes(STOPS_ONLY)) this.stopHeard.set(sessionId, now);
+    else {
+      this.heard.set(sessionId, now);
+      this.caps.set(sessionId, new Set(caps.filter(cap => MOD_CAPS.includes(cap))));
+    }
+    while (this.active.size > 200) {
+      const oldest = this.active.keys().next().value!;
+      this.heard.delete(oldest); this.stopHeard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.active.delete(oldest);
+    }
   }
 
   /** The mod claimed or reported on one of this session's offers: it is still there, whether or not it polled meanwhile. */
   private touch(sessionId: string): void {
-    if (this.heard.has(sessionId)) this.active.set(sessionId, Math.max(this.active.get(sessionId) ?? 0, this.clock()));
+    if (this.active.has(sessionId)) this.active.set(sessionId, Math.max(this.active.get(sessionId) ?? 0, this.clock()));
   }
 
-  /** Whether the session's mod has read its inbox within MOD_CONNECTED_MS, healthy or not: it can take a stop. */
+  /** Whether the session's mod's inbox run has read its inbox within MOD_CONNECTED_MS, healthy or not: it takes a message now. */
   listening(sessionId: string, now: number): boolean {
     const at = this.heard.get(sessionId);
     return at !== undefined && now - at <= MOD_CONNECTED_MS;
+  }
+
+  /** Whether the session's mod is there at all: its inbox run, or a read for a Stop beside a busy run, within MOD_CONNECTED_MS. It can take a stop. */
+  present(sessionId: string, now: number): boolean {
+    const at = this.stopHeard.get(sessionId);
+    return this.listening(sessionId, now) || at !== undefined && now - at <= MOD_CONNECTED_MS;
+  }
+
+  /**
+   * The session's mod is there but its inbox run is busy (only its reads for a Stop come): a message offered
+   * now would not be claimed until that run is free, so it waits rather than expiring into a failure.
+   */
+  busy(sessionId: string, now: number): boolean {
+    return this.present(sessionId, now) && !this.listening(sessionId, now);
   }
 
   /** The session's mod failed MOD_UNHEALTHY_AFTER messages in a row: nothing more is handed to it on its own. */
@@ -157,9 +189,9 @@ export class ModInbox {
     return this.listening(sessionId, now) && !this.unhealthy(sessionId);
   }
 
-  /** Whether the session's mod answers now (healthy or not) and announced `cap` on its last read. */
+  /** Whether the session's mod is there (healthy or not, its inbox run free or busy) and announced `cap` on its last inbox read. */
   supports(sessionId: string, cap: string, now: number): boolean {
-    return this.listening(sessionId, now) && this.caps.get(sessionId)?.has(cap) === true;
+    return this.present(sessionId, now) && this.caps.get(sessionId)?.has(cap) === true;
   }
 
   /** A message's result counts toward the session's mod health; a stop, a clear and a Stop's refusal do not. */
@@ -215,6 +247,9 @@ export class ModInbox {
     if (!state?.claimed) return false;
     // `timeout` is the host's own (giveUp): no word from the mod.
     if (reason !== "timeout") this.touch(state.offer.sessionId);
+    // A message's result comes from the mod's inbox run as it moves on to the next read (a command's, from beside a
+    // run that kept polling): the run is free again, so what came in behind a long steer is offered at once.
+    if (reason !== "timeout" && state.offer.kind !== "abort" && this.heard.has(state.offer.sessionId)) this.heard.set(state.offer.sessionId, Math.max(this.heard.get(state.offer.sessionId)!, this.clock()));
     this.note(state.offer, `result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
     this.count(state.offer, outcome, reason);
     this.finish(state.offer, outcome, reason);

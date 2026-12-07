@@ -4681,3 +4681,81 @@ test("Send Now of a failed head the mod answers too late ends the failure hold, 
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
   assert.deepEqual(f.posts, []);
 });
+
+test("a mod's reads for a Stop alone keep the Stop's route but are no sign it takes a message now", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now, ["command", "steer"]);
+  now += 7_000;
+  inbox.listen("s1", now, ["command", "steer", "stops"]);
+  assert.equal(inbox.listening("s1", now), false);
+  assert.equal(inbox.present("s1", now), true);
+  assert.equal(inbox.busy("s1", now), true);
+  assert.equal(inbox.supports("s1", "steer", now), true, "a read for a Stop does not change what the mod announced");
+  // A message's result is the inbox run moving on: it takes messages again.
+  void inbox.offer({ sessionId: "s1", itemId: "m1", text: "", offeredAt: now }, 1000);
+  inbox.claim("m1");
+  now += 100;
+  inbox.result("m1", "submitted");
+  assert.equal(inbox.listening("s1", now), true);
+  // An abort's result comes from the read for a Stop: it does not.
+  now += 7_000;
+  inbox.listen("s1", now, ["stops"]);
+  void inbox.offer({ sessionId: "s1", itemId: "a1", text: "", offeredAt: now, kind: "abort" }, 1000);
+  inbox.claim("a1");
+  inbox.result("a1", "submitted");
+  assert.equal(inbox.listening("s1", now), false);
+  assert.equal(inbox.busy("s1", now), true);
+  inbox.close();
+});
+
+test("while the mod's inbox run is busy, a new message waits instead of failing offline, a Stop still goes through the mod, and the message goes once the run is free", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // A steer is claimed and waits for the running turn's next step; meanwhile only reads for a Stop come.
+  await f.sessions.send(APP_ID, "steer-long", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-long"));
+  assert.equal(f.sessions.modInbox.claim("steer-long"), true);
+  now += 7_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer", "stops"]);
+  // A message sent now is not refused as if no mod were there, and nothing goes to the bridge.
+  assert.equal(await f.sessions.send(APP_ID, "behind-steer", "And this", [], "steer"), APP_ID);
+  await delay(100);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.find(item => item.id === "behind-steer")?.error, undefined);
+  assert.deepEqual(f.posts, []);
+  // The phone's Stop still reaches the mod.
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+  assert.deepEqual(f.posts, []);
+  // The steer enters; its result frees the run, and the message behind it is offered at once.
+  assert.equal(f.sessions.modInbox.result("steer-long", "submitted"), true);
+  await answerOffer(f, "behind-steer", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a message for an idle session whose mod's inbox run is stuck waits as busy, never offered to expire into an offline failure", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  now += 7_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer", "stops"]);
+  assert.equal(await f.sessions.send(APP_ID, "stuck", "Hello"), APP_ID);
+  f.sessions.pollQueued(); await delay(100);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // Send Now says it is busy, and fails nothing.
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "stuck"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The run is free again: the queue offers it.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.sessions.pollQueued();
+  await answerOffer(f, "stuck", "submitted");
+  assert.deepEqual(f.posts, []);
+});

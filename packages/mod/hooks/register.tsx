@@ -1893,8 +1893,10 @@ let stopsPolling = false
 /**
  * A tick that finds the inbox run still busy (a steer waits for the running turn's next step, which may be
  * minutes of tool calls; a submit hook is slow) reads the inbox for a stop alone and runs it. The phone's Stop
- * expired unread after 6 s while a steer waited, and the turn ran on (red team 2026-12-08). The read is also
- * the host's heartbeat. Everything else stays for the inbox run, which takes one thing at a time, in order.
+ * expired unread after 6 s while a steer waited, and the turn ran on (red team 2026-12-08). The read is marked
+ * `stops` (the host's STOPS_ONLY): it keeps the Stop's route alive without telling the host the mod would take a
+ * message now; a message offered meanwhile would expire unclaimed, so the host keeps it waiting instead. Everything
+ * else stays for the inbox run, which takes one thing at a time, in order.
  */
 async function pollPhoneStops($: EngineInterface): Promise<void> {
   if (stopsPolling) return
@@ -1904,7 +1906,7 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
     if (await $.clock.now() < inboxRetryAt) return
     const session = await $.session.id()
     const admin = await adminUrl($)
-    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
+    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops`)
     if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
     const offers = object(JSON.parse(list.text)).offers
     if (!Array.isArray(offers)) throw new Error('invalid inbox response')
