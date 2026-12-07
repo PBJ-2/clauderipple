@@ -781,6 +781,25 @@ test("an ACP quota refusal hands the same turn to the configured fallback before
   assert.equal(r.health().google?.[0]?.state, "cooling");
 });
 
+test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const tools = [{ name: "Lookup", input_schema: { type: "object" } }];
+  const first = JSON.parse((await r.send({ model, messages, tools })).body);
+  assert.equal(first.stop_reason, "tool_use");
+  const result = { type: "tool_result", tool_use_id: first.content[0].id, content: "limit" };
+  const next = await r.send({ model, tools, messages: [...messages, { role: "assistant", content: first.content }, { role: "user", content: [result, { type: "text", text: "history correction" }] }] });
+  assert.equal(next.status, 200, next.body);
+  const answer = JSON.parse(next.body);
+  const text = answer.content.map((b: { text?: string }) => b.text ?? "").join("");
+  assert.match(text, /cut short/);
+  assert.match(text, /"prompts":1/, "the correction reached the agent as its own prompt");
+  assert.equal(answer.stop_reason, "end_turn");
+});
+
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

@@ -170,7 +170,8 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
           mapper.usage.cache_read_input_tokens += count("cachedReadTokens");
           mapper.usage.cache_creation_input_tokens += count("cachedWriteTokens");
         }
-        if (answer.stopReason === "end_turn" && current.queuedUser.length) {
+        // A suspended prompt that ran out of output budget still owes the user's correction its turn.
+        if (current.queuedUser.length) {
           current.prompt(current.queuedUser.splice(0));
           continue;
         }

@@ -111,6 +111,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         break;
       }
       const response = await (await rpc("tools/call", { name: "Lookup", arguments: { key: "abc" } })).json();
+      if (response.result.content[0].text === "limit") {
+        chunk("cut short");
+        reply(pending, { stopReason: "max_tokens" });
+        break;
+      }
       assert.equal(response.result.content[0].text, "from-client");
       chunk("done in original prompt");
       reply(pending, { stopReason: "end_turn", usage: { inputTokens: 12, outputTokens: 2 } });
