@@ -2950,7 +2950,7 @@ test("a /clear from the phone runs in place when the mod answers: the session mo
   const projects = path.dirname(path.dirname(f.file));
   f.sessions.modInbox.listen(APP_ID, f.clock.now());
   assert.equal(await f.sessions.send(APP_ID, "clear-1", "/clear"), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "clear-1"), true, "the ack says queued");
+  assert.equal(f.sessions.takeQueued(APP_ID, "clear-1"), false, "an idle session takes it at once: the ack does not say queued");
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "clear-1"));
   assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "clear-1")?.kind, "clear");
   assert.equal(f.sessions.reportMoved("clear-1", APP_ID, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), false, "a move is only taken from the offer the mod claimed");
@@ -3095,7 +3095,7 @@ test("a Remote Control app session takes plain text through the mod and sends no
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
   assert.equal(await f.sessions.send(APP_ID, "rc-mod", "Phone message"), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "rc-mod"), true, "the ack says queued");
+  assert.equal(f.sessions.takeQueued(APP_ID, "rc-mod"), false, "an idle session takes it at once: the ack does not say queued");
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rc-mod" && offer.kind === undefined));
   assert.equal(f.sessions.modInbox.claim("rc-mod"), true);
   assert.equal(f.sessions.modInbox.result("rc-mod", "submitted"), true);
@@ -3330,7 +3330,7 @@ test("a Remote Control app session's photo goes through the mod as a file the te
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
   assert.equal(await f.sessions.send(APP_ID, "rc-photo", "Look at this", [photo(f.sessions, APP_ID)]), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "rc-photo"), true);
+  assert.equal(f.sessions.takeQueued(APP_ID, "rc-photo"), false);
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rc-photo"));
   const offer = f.sessions.modInbox.pending(APP_ID).find(o => o.itemId === "rc-photo")!;
   assert.equal(offer.kind, undefined, "a photo is a prompt to an older mod too");
@@ -3428,7 +3428,7 @@ for (const rc of [true, false]) test(`a slash command goes to the mod as a comma
   const id = rc ? APP_ID : f.id;
   f.sessions.modInbox.listen(id, Date.now(), ["command"]);
   assert.equal(await f.sessions.send(id, "cmd-1", "/compact  keep the plan"), id);
-  assert.equal(f.sessions.takeQueued(id, "cmd-1"), true);
+  assert.equal(f.sessions.takeQueued(id, "cmd-1"), false);
   await waitFor(() => f.sessions.modInbox.pending(id).some(offer => offer.itemId === "cmd-1"));
   const offer = f.sessions.modInbox.pending(id)[0]!;
   assert.deepEqual([offer.kind, offer.command, offer.text], ["command", "compact", "keep the plan"]);
@@ -4437,3 +4437,11 @@ test("a resend of a message whose delivery is unknown is acked but never offered
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "maybe"));
 });
 
+test("the send ack says queued only for a message that waits", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "at-once", "Now");
+  assert.equal(f.sessions.takeQueued(APP_ID, "at-once"), false, "an idle session takes it at once");
+  await f.sessions.send(APP_ID, "behind", "After it");
+  assert.equal(f.sessions.takeQueued(APP_ID, "behind"), true, "behind the message on its way in");
+});

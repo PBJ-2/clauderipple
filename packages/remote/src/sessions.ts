@@ -2038,10 +2038,15 @@ export class Sessions {
     // with that start's reason (refuseEnvironmentFirst), as from send().
     if (!this.sendQueue.items(id).some(item => item.id === clientMsgId)) this.refuseEnvironmentFirst(id, clientMsgId);
     if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files, ...(steer ? { steer } : {}) }, this.now(), desktopId, front)) return;
-    this.noteQueued(id, clientMsgId);
     this.watchQueueRegistry();
     this.opts.onSessions();
+    const idle = !this.draining.has(id);
     void this.drainQueue(id);
+    // The ack says `queued` only for a message that waits. One that is the head the drain just took (to an idle
+    // session, or steering a running turn) goes now: experiment 1 acked an immediate delivery as queued.
+    const item = this.sendQueue.items(id).find(queued => queued.id === clientMsgId);
+    const goesNow = idle && this.draining.has(id) && !!item && this.sendQueue.items(id)[0] === item && !this.sendQueue.held(id) && !item.wait && !item.error;
+    if (!goesNow) this.noteQueued(id, clientMsgId);
   }
 
   /** Throws the failed environment start's reason for the first new message after it, once; a replay of
