@@ -2706,7 +2706,11 @@ the worker's working directory — and Claude Code gets back one assistant text 
   destroyed — never on `close`: a process agy left running in the background (a dev server, a
   watcher) inherits stdout/stderr, and `close` would wait for it (§5, the inherited-pipe failure). On
   POSIX a stop signals the group even after agy has exited, so what it left is stopped too; on
-  Windows `taskkill /T` is sent only while agy runs (pid reuse).
+  Windows `taskkill /T` is sent only while agy runs (pid reuse). The task also ends with agy: on
+  POSIX its exit sends the group SIGTERM, and SIGKILL when the run settles, before the git summary
+  and the answer — a command left in the background must not go on changing the folder after the
+  router reported the task finished. Windows cannot name the tree of an exited agy (pid reuse), so
+  there a process agy left running outlives it.
 - **stream-json shape (measured on agy 1.5.25, 2026-12-07):** NDJSON, each object named by `event`
   and carrying its body under that name: `{"event":"init","conversation_id":…}`,
   `{"event":"step_update","step_update":{…,"text_delta","usage"}}`, and the terminal

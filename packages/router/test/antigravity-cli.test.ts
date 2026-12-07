@@ -427,6 +427,25 @@ test("a process agy leaves running with its pipes does not hold the answer", asy
   }
 });
 
+test("when agy exits, what it left running is stopped before the answer, so nothing changes files after it", { skip: process.platform === "win32" }, async () => {
+  // A background command agy started keeps editing the folder after agy itself has finished.
+  const cwd = workdir();
+  const late = path.join(cwd, "late.txt");
+  const writer = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(late)}, "x"), 600); setTimeout(() => {}, 60000);`;
+  const fake = fakeAgy(`const { spawn } = await import("node:child_process"); const bg = spawn(process.execPath, ["-e", ${JSON.stringify(writer)}], { stdio: "ignore" }); bg.unref(); fs.writeFileSync("bg.pid", String(bg.pid));\n${SUCCESS}`);
+  const served = await serve(adapter(fake.cli), request(cwd, [{ role: "user", content: "x" }]));
+  const background = Number(fs.readFileSync(path.join(cwd, "bg.pid"), "utf8"));
+  try {
+    assert.equal(served.status, 200);
+    assert.match(answer(served.text), /^Did the task\./);
+    assert.throws(() => process.kill(background, 0), "the process agy left was stopped by the time the answer came");
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(fs.existsSync(late), false, "nothing agy left behind changed the folder after the answer");
+  } finally {
+    try { process.kill(background, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
 test("a stall stops agy's whole process group, the tools it started included", async () => {
   const cwd = workdir();
   const fake = fakeAgy(`const { spawn } = await import("node:child_process"); const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }); fs.writeFileSync("bg.pid", String(bg.pid)); out({ event: "init", conversation_id: "conv-g" }); setInterval(() => {}, 1000);`);

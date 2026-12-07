@@ -398,6 +398,15 @@ function killTree(child: ChildProcess): void {
   hard.unref();
 }
 
+/**
+ * Signal what is left of an exited agy's process group (POSIX only). The group id stays agy's while
+ * any member lives, so this reaches only what agy started; an empty group is ESRCH and ignored.
+ */
+function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform === "win32" || child.pid === undefined) return;
+  try { process.kill(-child.pid, signal); } catch { /* nothing left */ }
+}
+
 export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs: number; signal: AbortSignal; routerPort?: number }): Promise<AgyRun> {
   return new Promise((resolve) => {
     const run: AgyRun = { code: null, stderr: "", stalled: false, aborted: false };
@@ -457,6 +466,7 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
       run.stderr = (run.stderr + chunk).slice(-MAX_STDERR);
     });
     let settled = false;
+    let exited = false;
     let drain: NodeJS.Timeout | undefined;
     const finish = (code: number | null, error?: NodeJS.ErrnoException): void => {
       if (settled) return;
@@ -464,6 +474,8 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
       if (stall) clearTimeout(stall);
       if (drain) clearTimeout(drain);
       opts.signal.removeEventListener("abort", onAbort);
+      // agy is done; whatever of its group is still there gets no further say (see the exit handler).
+      if (exited) signalGroup(child, "SIGKILL");
       // Something agy started may still hold our pipes; they are ours to let go of (ARCHITECTURE §5).
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -479,7 +491,13 @@ export function runAgy(cli: string, args: string[], cwd: string, opts: { stallMs
     // Settled when agy exits, not when its pipes close: a process it left running in the background
     // inherits stdout/stderr, and `close` would wait for that process — for ever, for a dev server.
     // What agy itself wrote is read for a short drain first, then our ends are destroyed.
+    // The task ends with agy: a command it left in the background (a watcher, a build, a dev server)
+    // would otherwise go on changing the working directory after the answer, and the git summary,
+    // said it was finished. Its group is asked to stop now and killed when the run settles. On
+    // Windows agy's pid may be reused as soon as it exits, so its tree cannot be named safely then.
     child.once("exit", (code) => {
+      exited = true;
+      signalGroup(child, "SIGTERM");
       drain = setTimeout(() => finish(code), AGY_DRAIN_MS);
     });
     child.once("close", (code) => finish(code));
