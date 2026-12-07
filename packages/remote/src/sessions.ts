@@ -2434,13 +2434,19 @@ export class Sessions {
       if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions();
       return;
     }
-    if (this.modBound(id, desktopId, head) && this.stopHolds(desktopId)) {
+    // A message that waits for the mod (a Stop's hold, an unhealthy mod) keeps waiting while the mod is away too.
+    // A Remote Control session's message is no longer the mod's once it stops polling (modKind): the drain would
+    // post it to the bridge, fail it as desktop_mod_offline and hold the queue on that failure, which the mod's
+    // return never cleared (red team 2026-12-08).
+    const runs = modItemKind(head.text, head.attachments);
+    const awaitsMod = this.modBound(id, desktopId, head) || this.rcAppSession(id, desktopId) && (runs === "prompt" || runs === "command");
+    if (awaitsMod && this.stopHolds(desktopId)) {
       if (this.sendQueue.wait(id, head.id, "stopped")) this.opts.onSessions();
       return;
     }
     // A mod that failed several messages in a row gets no more on its own: the queue waits and says why, and
     // goes on once the mod delivers one (the person's Send Now) or comes back after a gap (ModInbox.listen).
-    if (this.modBound(id, desktopId, head) && this.modInbox.unhealthy(desktopId)) {
+    if (awaitsMod && this.modInbox.unhealthy(desktopId)) {
       if (this.sendQueue.wait(id, head.id, "mod_unhealthy")) this.opts.onSessions();
       return;
     }

@@ -4420,6 +4420,41 @@ test("a mod that fails three messages in a row is not trusted with the next: it 
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
 });
 
+test("a Remote Control session's message waiting for an unhealthy mod keeps waiting while the mod is away, and goes when it comes back", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "bad", "First");
+  await answerOffer(f, "bad", "failed", "threw");
+  for (const reason of ["threw", "drop:other"] as const) {
+    const again = f.sessions.sendQueued(APP_ID, "bad").catch(() => {});
+    await answerOffer(f, "bad", "failed", reason);
+    await again;
+  }
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), true);
+  f.sessions.removeQueued(APP_ID, "bad");
+  f.sessions.resumeQueue(APP_ID);
+  await f.sessions.send(APP_ID, "waits", "Second");
+  f.sessions.pollQueued(); await delay(20);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "mod_unhealthy");
+  // The mod stops polling for longer than MOD_CONNECTED_MS (its CLI restarts): the message is not posted to the
+  // bridge, not failed as offline, and the queue is not held.
+  now += 7_000;
+  f.sessions.pollQueued(); await delay(20);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.id, "waits");
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "mod_unhealthy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  assert.deepEqual(f.posts, []);
+  // The mod comes back: a clean record, and the queue goes on by itself.
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "waits", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
 test("a Stop's refusal does not count against the mod, and a mod back after a gap starts clean", () => {
   const inbox = new ModInbox(() => true, () => {}, 1000, () => {}, 1000, () => {});
   t_fail(inbox, "s1", 0, "threw"); t_fail(inbox, "s1", 1, "threw");
