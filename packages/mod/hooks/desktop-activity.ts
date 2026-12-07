@@ -16,6 +16,8 @@ export const ACTIVITY_HEARTBEAT_MS = 5_000
 /** After a failed push, the next one waits this long (404: a router or host that predates the route). */
 export const ACTIVITY_RETRY_MS = 5_000
 export const ACTIVITY_ABSENT_MS = 60_000
+/** After a router or host refused a field it does not know (400), pushes leave the newer optional fields out this long. */
+export const ACTIVITY_COMPAT_MS = 10 * 60_000
 /** Calls kept (newest), and rows one push carries (the host's ACTIVITY_TOOLS_MAX). */
 const ROWS_KEPT = 100
 const PUSH_ROWS = 64
@@ -32,6 +34,7 @@ const CAPTION_CHARS = 200
 /** Input fields that hold file bytes, edits or media: never sent. */
 const HEAVY_KEYS: ReadonlySet<string> = new Set(['content', 'old_string', 'new_string', 'edits', 'new_source', 'data', 'base64', 'image', 'images', 'file_data', 'source', 'body', 'patch', 'diff'])
 
+export type PostAnswer = { status: number; reset?: boolean; running?: number }
 export type Phase = 'requesting' | 'thinking' | 'responding' | 'building' | 'tool' | 'idle'
 export type ToolState = 'running' | 'done' | 'error' | 'interrupted'
 export type SafeInput = Record<string, string | number | boolean>
@@ -44,8 +47,9 @@ export interface ActivityTransport {
   /** The session as it is now: its CLI id and folder; null when this process should not report (not the Claude app's). */
   session(): Promise<{ id: string; cwd: string } | null>
   /** Sends one body; resolves with the HTTP status and, on 200, whether the host holds nothing earlier of this producer
-   * (`reset`: a restarted host), so the live rows it lost are sent again. */
-  post(body: string): Promise<{ status: number; reset?: boolean }>
+   * (`reset`: a restarted host), so the live rows it lost are sent again, and how many rows it holds as running for the
+   * session (`running`; absent from an older host). */
+  post(body: string): Promise<PostAnswer>
   /** The mod's conversation generation (clear, resume and fork move it). */
   generation(): number
   /** An observation or push failed in a way the code did not expect (the debug log). */
@@ -132,6 +136,12 @@ export class ActivityRecorder {
   private caption: { text: string; key: string } | null = null
   private readonly rows = new Map<string, Row>()
   private readonly sent = new Map<string, number>()
+  /** rows whose state the host last took was `running`: what its `running` count should match */
+  private readonly sentRunning = new Set<string>()
+  /** the last mismatch of `running` counts answered by sending the rows again (it is not answered twice in a row) */
+  private resynced = ''
+  /** until then, pushes leave out the optional fields an older router or host refuses (`untimed`) */
+  private compatUntil = 0
   private readonly names = new Map<string, string>()
   private readonly inputs = new Map<string, { id: string; json: string }>()
   /** calls still open, by loop and id: their tool and input as sent, so a permission ask (which names no id) finds its call */
@@ -188,6 +198,7 @@ export class ActivityRecorder {
     this.off = true
     this.rows.clear()
     this.sent.clear()
+    this.sentRunning.clear()
     this.main = null
     this.ended = null
   }
@@ -451,6 +462,7 @@ export class ActivityRecorder {
       if (this.sent.get(oldest) !== this.rows.get(oldest)!.version) this.gap = true
       this.rows.delete(oldest)
       this.sent.delete(oldest)
+      this.sentRunning.delete(oldest)
     }
     this.schedule()
   }
@@ -518,7 +530,7 @@ export class ActivityRecorder {
     let again = false
     if (session === undefined) {
       // Its id was never learnt while it was current (a clear came first): its work is not the next conversation's.
-      for (const [key] of mine) { this.rows.delete(key); this.sent.delete(key) }
+      for (const [key] of mine) { this.rows.delete(key); this.sent.delete(key); this.sentRunning.delete(key) }
       if (this.ended?.gen === gen) this.ended = null
       if (this.main?.gen === gen) this.statusDirty = false
       this.t.failed?.('activity', `conversation ${gen} has no session id; ${mine.length} rows dropped`)
@@ -538,12 +550,16 @@ export class ActivityRecorder {
       ...(status !== undefined ? { status } : {}),
       ...(gap ? { gap: true as const } : {}),
     }
-    // Oldest first, as many as fit under the body cap and the host's row limit.
+    // Oldest first, as many as fit under the body cap and the host's row limit. A router or host that refused a newer
+    // optional field (`untimed`, 400) is sent the rows without it for a while: an untimed call then keeps its first start.
+    const compat = now < this.compatUntil
+    let carriesNew = false
     let bytes = utf8Bytes(JSON.stringify(head)) + 16
     const rows: [string, Row, object][] = []
     for (const [key, row] of mine) {
       if (rows.length >= this.rowCap) break
-      const wire = { id: row.id, name: row.name, scope: row.scope, ...(row.turnId ? { turnId: row.turnId } : {}), state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.untimed ? { untimed: true } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.input ? { input: row.input } : {}) }
+      if (row.untimed && !compat) carriesNew = true
+      const wire = { id: row.id, name: row.name, scope: row.scope, ...(row.turnId ? { turnId: row.turnId } : {}), state: row.state, ...(row.reason ? { reason: row.reason } : {}), ...(row.untimed && !compat ? { untimed: true } : {}), ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.input ? { input: row.input } : {}) }
       const size = utf8Bytes(JSON.stringify(wire)) + 1
       if (rows.length && bytes + size > PUSH_BYTES) break
       bytes += size
@@ -553,13 +569,17 @@ export class ActivityRecorder {
     const body = { ...head, ...(rows.length ? { tools: rows.map(([, , wire]) => wire) } : {}) }
     this.seq++
     if (mainHere) this.statusDirty = false
-    let answer: { status: number; reset?: boolean } = { status: 0 }
+    let answer: PostAnswer = { status: 0 }
     try { answer = await this.t.post(JSON.stringify(body)) } catch { answer = { status: 0 } }
+    // Only what this push carried is settled by its answer. The end it carried (or, when it carried a newer turn's
+    // status, the earlier end that status supersedes: the host ends that turn on it) is the one pending when the push
+    // was made; an end queued while it was in flight is a later one, and it goes in the next push.
     const taken = () => {
-      for (const [key, row] of rows) this.sent.set(key, row.version)
+      for (const [key, row] of rows) {
+        this.sent.set(key, row.version)
+        if (row.state === 'running') this.sentRunning.add(key); else this.sentRunning.delete(key)
+      }
       if (ended && this.ended === ended) this.ended = null
-      // A newer turn's status in the same conversation supersedes an earlier turn's end (the host ends that turn on it).
-      if (mainHere && this.ended?.gen === gen) this.ended = null
       if (gap) this.gap = false
       this.retryAt = 0
     }
@@ -572,7 +592,22 @@ export class ActivityRecorder {
         // The host holds nothing earlier of this producer (it restarted): every row it lost is sent again.
         for (const [key, row] of this.rows) if (row.gen === gen) this.sent.delete(key)
         again = true
+      } else if (answer.status === 200 && typeof answer.running === 'number') {
+        // The host holds fewer running calls than this mod has had taken (an answer lost on the way, a session it
+        // dropped): the running ones are sent again. One resend per mismatch, so a host that keeps fewer never loops.
+        const expected = [...this.sentRunning].filter(key => this.rows.get(key)?.gen === gen).length
+        const mismatch = answer.running < expected ? `${gen}:${expected}:${answer.running}` : ''
+        if (mismatch && mismatch !== this.resynced) {
+          for (const [key, row] of this.rows) if (row.gen === gen && row.state === 'running') this.sent.delete(key)
+          again = true
+        }
+        this.resynced = mismatch
       }
+    } else if (answer.status === 400 && carriesNew) {
+      // A router or host from before `untimed` refuses it: the same rows go again without it, never dropped for it.
+      if (mainHere) this.statusDirty = true
+      this.compatUntil = now + ACTIVITY_COMPAT_MS
+      again = true
     } else if (answer.status === 413 && rows.length > 1) {
       // Too large after all: the same rows go again in smaller pushes; none is dropped.
       if (mainHere) this.statusDirty = true

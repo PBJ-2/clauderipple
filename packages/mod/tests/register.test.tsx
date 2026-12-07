@@ -5687,6 +5687,79 @@ test('live activity: a host that lost this producer\'s state (a restart) is sent
   await call
 })
 
+test('live activity: a turn\'s end queued while a push is in flight is not settled by that push\'s answer', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes: ActivityBody[] = []
+  // A slow router: each push is answered half a second after it left.
+  on('http.fetch', { url: /\/api\/phone-activity$/ }, async (_$, e) => {
+    pushes.push(JSON.parse(e.init?.body as string))
+    await b.clock.sleep(500)
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Quick.' })
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  expect(pushes[0]!.status).toMatchObject({ turnId: 'turn-1', phase: 'requesting' })
+  // The turn ends while that push (its running status) is still on the way.
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(2_000)
+  expect(lastStatus(pushes)).toMatchObject({ turnId: 'turn-1', phase: 'idle' })
+})
+
+test('live activity: a router or host that refuses `untimed` (400) is sent the same rows without it, none dropped', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on, body => body.includes('"untimed"') ? 400 : 200)
+  http(on)
+  const engine = $
+  on('classic.PermissionRequest', async () => { await b.clock.sleep(2_000); return {} })
+  on('tool.call', async ($, e) => {
+    await engine.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: (e as { file_path: string }).file_path }, permission_suggestions: [] } as never)
+    await b.clock.sleep(1_000)
+    return { result: 'ok' } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const refused = pushes.findIndex(p => JSON.stringify(p).includes('"untimed"'))
+  expect(refused).toBeGreaterThanOrEqual(0)
+  // The same row went again, without the field the host does not know; later pushes leave it out too.
+  const after = pushes.slice(refused + 1)
+  expect(after.some(p => p.tools?.some(row => row.input?.file_path === '/work/a.md' && row.state === 'running'))).toBe(true)
+  await b.clock.advance(2_200)
+  await call
+  await b.clock.advance(200)
+  expect(pushes.slice(refused + 1).some(p => JSON.stringify(p).includes('"untimed"'))).toBe(false)
+  expect(rowsOf(pushes, after.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!.state).toBe('done')
+  expect(b.logs.some(line => line.includes('host refused a push'))).toBe(false)
+})
+
+test('live activity: a host that answers holding fewer running calls than it took is sent them again, once per mismatch', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let held = 1
+  const pushes = activityPushes(on, () => ({ status: 200, text: JSON.stringify({ ok: true, running: held }) }))
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(60_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long read.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  const id = pushes.flatMap(p => p.tools ?? [])[0]!.id
+  expect(rowsOf(pushes, id)).toHaveLength(1)
+  // An answer was lost on the way and the host holds the call no more: the next renewal's answer says so.
+  held = 0
+  await b.clock.advance(5_300)
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running', 'running'])
+  // A host that keeps holding fewer is not sent the same rows again and again.
+  await b.clock.advance(20_000)
+  expect(rowsOf(pushes, id)).toHaveLength(2)
+  held = 1
+  await b.clock.advance(60_000)
+  await call
+})
+
 test('live activity: a worker\'s calls are scoped by the Agent call that started it, the id the phone\'s worker view knows', async ($, on) => {
   const b = boundaries(on, {}, DESKTOP)
   const pushes = activityPushes(on)

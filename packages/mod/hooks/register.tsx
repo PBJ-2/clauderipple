@@ -1725,8 +1725,15 @@ function activityOf($: EngineInterface): ActivityRecorder {
       if (!activityAdmin || now - activityAdmin.at > 30_000) activityAdmin = { url: await adminUrl($), at: now }
       const answer = await $.http.fetch(`${activityAdmin.url}/api/phone-activity`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
       let reset = false
-      if (answer.status === 200) { try { reset = object(JSON.parse(answer.text)).reset === true } catch { reset = false } }
-      return { status: answer.status, ...(reset ? { reset } : {}) }
+      let running: number | undefined
+      if (answer.status === 200) {
+        try {
+          const said = object(JSON.parse(answer.text))
+          reset = said.reset === true
+          if (typeof said.running === 'number' && Number.isSafeInteger(said.running) && said.running >= 0) running = said.running
+        } catch { reset = false }
+      }
+      return { status: answer.status, ...(reset ? { reset } : {}), ...(running !== undefined ? { running } : {}) }
     },
     generation: () => generation,
     failed: (where, error) => { void report($, where, error).catch(() => undefined) },
@@ -3087,15 +3094,15 @@ export const register: Register = on => {
         }
       }
     } catch { await report($, 'permission hold', 'request failed') }
+    // The call's clock starts again once the ask is cleaned up (the host told it is over), just before the hook hands
+    // the decision back and the call runs: the cleanup's round trip is not the call's run either.
     if (answer) {
-      answered()
-      await forgetAsk($, admin, ask)
+      try { await forgetAsk($, admin, ask) } finally { answered() }
       return { decision: decisionOf(answer) as PermissionRequestDecision }
     }
     // The Mac's own dialog answers: the phone waits on it until the dialog is done, then the ask is over.
     const result = await next(e)
-    answered()
-    await forgetAsk($, admin, ask)
+    try { await forgetAsk($, admin, ask) } finally { answered() }
     return result
   })
   on('session.receive', { origin: { kind: 'coordinator' } }, async ($, e, next) => {
