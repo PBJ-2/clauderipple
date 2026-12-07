@@ -2148,6 +2148,9 @@ export class Sessions {
     // earlier attempt is refused by that Stop, so this one starts on its own.
     const holds = this.sendQueue.holdCount(this.followed(id0));
     const flying = this.sendingNow.get(itemId);
+    // Once the mod has claimed it, the message is the engine's (a steer it may hold until the turn ends): a tap now
+    // is told so (MOD_CLAIMED), as after the first attempt answered, rather than given the first attempt's answer.
+    if (flying && this.sendQueue.items(this.followed(id0)).some(queued => queued.id === itemId && queued.claimedBy)) return Promise.reject(new Error(MOD_CLAIMED));
     if (flying && flying.holds === holds) return flying.result;
     const flight = { holds, result: undefined as unknown as Promise<string> };
     flight.result = this.sendQueuedOnce(id0, itemId, options, receivedAt).finally(() => { if (this.sendingNow.get(itemId) === flight) this.sendingNow.delete(itemId); });

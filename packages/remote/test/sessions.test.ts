@@ -4948,3 +4948,17 @@ test("a claim made from the queue's own steer offer is refused once Send Now rep
   assert.equal(f.sessions.modInbox.result("rev-c", "submitted"), true);
   assert.equal(await sending, APP_ID);
 });
+
+test("a second Send Now on a steer the mod already claimed is refused, not joined to the first one's answer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "twice-d", "Only once");
+  const first = f.sessions.sendQueued(APP_ID, "twice-d");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "twice-d" && offer.steer === true));
+  assert.equal(f.sessions.modInbox.claim("twice-d"), true);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "twice-d"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  assert.equal(f.sessions.modInbox.result("twice-d", "submitted"), true);
+  assert.equal(await first, APP_ID);
+});
