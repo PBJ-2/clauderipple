@@ -10,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -20,6 +21,7 @@ import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
 import { saveGoogleAccount } from "../src/providers/google/accounts.ts";
 import { PRESETS } from "../src/presets.ts";
+import { agyEnvironmentNames } from "../src/providers/google/acp-session.ts";
 
 function freePort(): Promise<number> {
   return new Promise((resolve) => {
@@ -31,7 +33,7 @@ function freePort(): Promise<number> {
   });
 }
 
-type Rig = { health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
+type Rig = { config: Config; proxy: () => Proxy; restart: () => Promise<void>; health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
 
 /** What the fake upstream answers: fixed, or decided per request (1-based) — a credential differs per key. */
 type Reply = { status: number; body: string; headers?: Record<string, string> };
@@ -42,6 +44,7 @@ type RigOptions = {
   /** Which google wire the test drives: a native `google` provider, or OpenCode's folded `google` model. */
   argon?: "google" | "opencode";
   reply?: (n: number, headers: http.IncomingHttpHeaders) => Reply | undefined;
+  acpFallback?: boolean;
   provider?: (url: string) => Config["providers"][string];
   /** Several keys on the OpenCode provider, in configured order; `headers` mirrors the first. */
   credentials?: { id: string; label?: string; headers: Record<string, string> }[];
@@ -106,8 +109,12 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     aliases: {},
   };
   if (options.provider) cfg.providers = { google: options.provider(`http://127.0.0.1:${upstreamPort}`) };
+  if (options.acpFallback) {
+    cfg.providers.backup = { type: "google", auth: "api-key", apiKey: "test-key", url: `http://127.0.0.1:${upstreamPort}`, models: [{ id: "gemini-backup" }] };
+    cfg.routes["claude-opus-4-8"] = { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "backup", model: "gemini-backup" }] };
+  }
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
-  const proxy = new Proxy({
+  const makeProxy = () => new Proxy({
     config: () => cfg,
     log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
     certs: new CertStore(home),
@@ -116,6 +123,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     requests,
     agentDir: path.join(home, "agents"),
   });
+  let proxy = makeProxy();
   await proxy.listen();
   if (promptRefusal) {
     const originalFetch = globalThis.fetch;
@@ -178,13 +186,16 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
 
   return {
     home,
+    config: cfg,
+    proxy: () => proxy,
+    restart: async () => { await proxy.close(); proxy = makeProxy(); await proxy.listen(); },
     health: () => proxy.credentialHealth(),
     logs: () => readLogged(path.join(home, "router.log")),
     send,
     records: () => requests.list(20),
     seen,
     stop: async () => {
-      proxy.close();
+      await proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       fs.rmSync(home, { recursive: true, force: true });
     },
@@ -529,4 +540,529 @@ test("a thread: continue to a google provider is refused 400, not forwarded", as
   } finally {
     await r.stop();
   }
+});
+
+function installTestAgy(t: import("node:test").TestContext) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fake-agy-"));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  const fixture = new URL("./fixtures/agy-acp.mjs", import.meta.url);
+  const env = (key: string, value: string) => {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  };
+  // agy receives an allow-listed environment; the fake one also reads the test's own switches.
+  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", "RIPPLE_TEST_AGY_STALL", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
+  agyEnvironmentNames.push(...passed);
+  t.after(() => { for (const name of passed) agyEnvironmentNames.splice(agyEnvironmentNames.lastIndexOf(name), 1); });
+  if (process.platform === "win32") {
+    // Exercise the native executable and the installer's path with a stale PATH.
+    const dir = path.join(bin, "agy", "bin");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(process.execPath, path.join(dir, "agy.exe"));
+    env("LOCALAPPDATA", bin);
+    env("PATH", path.dirname(process.execPath));
+    env("NODE_OPTIONS", `--import=${fixture.href}`);
+  } else {
+    const exe = path.join(bin, "agy");
+    fs.copyFileSync(fileURLToPath(fixture), exe);
+    fs.chmodSync(exe, 0o700);
+    env("PATH", bin + path.delimiter + process.env.PATH);
+  }
+}
+
+test("Antigravity ACP discovers models, hands a client tool back, and streams the next turn through the proxy", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const loginFlag = process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+  t.after(() => {
+    if (loginFlag === undefined) delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    else process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = loginFlag;
+  });
+  process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = "1";
+  const signedOut = await probeAcp();
+  assert.equal(signedOut.ok, false);
+  assert.equal(signedOut.errorCode, "agy_login");
+  delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+  assert.equal((await probeAcp(false)).ok, false);
+  const probe = await probeAcp();
+  assert.equal(probe.ok, true, probe.error);
+  assert.deepEqual(probe.models, [{ id: "gemini-acp", name: "Test Gemini" }]);
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: probe.models }) });
+  t.after(() => r.stop());
+  const model = "gemini-acp";
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const first = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+  assert.equal(first.status, 200, first.body);
+  const response = JSON.parse(first.body);
+  assert.equal(response.stop_reason, "tool_use");
+  const [call] = response.content;
+  assert.equal(call.name, "Lookup");
+  assert.deepEqual(call.input, { key: "abc" });
+  // An edited result id forks off the visible transcript and cannot consume
+  // the MCP socket waiting for the authentic id.
+  const fork = await r.send({ model, messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "another-id", content: "from-client" }] }] });
+  assert.equal(JSON.parse(fork.body).content[0].text, "done");
+  const next = await r.send({ model, stream: true, tools: [{ name: "AnotherTool", input_schema: { type: "object" } }], messages: [...messages, { role: "assistant", content: [call] }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "from-client" }] }] });
+  assert.match(next.body, /"text":"done in original prompt"/);
+  assert.match(next.body, /"input_tokens":12/);
+  assert.match(next.body, /event: message_stop/);
+  assert.equal(r.seen.length, 0);
+});
+
+test("ACP rebuilds the visible tool exchange if the router loses the pending MCP connection", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const first = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+  const answer = JSON.parse(first.body);
+  assert.equal(answer.stop_reason, "tool_use");
+  await r.restart();
+  const result = { type: "tool_result", tool_use_id: answer.content[0].id, content: "from-client" };
+  const replay = await r.send({ model, messages: [...messages, { role: "assistant", content: answer.content }, { role: "user", content: [result] }] });
+  assert.equal(replay.status, 200, replay.body);
+  assert.equal(JSON.parse(replay.body).content[0].text, "done");
+});
+
+test("ACP returns parallel MCP results to their own requests and delivers accompanying user text separately", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages: { role: string; content: unknown }[] = [{ role: "user", content: "parallel lookup" }];
+  const send = async () => {
+    const response = await r.send({ model, messages, tools: [{ name: "Lookup", input_schema: { type: "object" } }] });
+    assert.equal(response.status, 200, response.body);
+    return JSON.parse(response.body);
+  };
+  const keys = [];
+  for (let i = 0; i < 2; i++) {
+    const answer = await send();
+    assert.equal(answer.stop_reason, "tool_use");
+    const [call] = answer.content;
+    keys.push(call.input.key);
+    const result = { type: "tool_result", tool_use_id: call.id, content: call.input.key, is_error: call.input.key === "left" };
+    messages.push({ role: "assistant", content: answer.content }, { role: "user", content: i === 0 ? [result] : [result, { type: "text", text: "history extra" }] });
+  }
+  assert.deepEqual(keys.sort(), ["left", "right"]);
+  const answer = await send();
+  assert.equal(answer.stop_reason, "end_turn");
+  assert.match(answer.content[0].text, /both tools completed.*"prompts":1/);
+});
+
+test("ACP sends only new messages on continuation, forks edited history, and recovers a disconnected session", { timeout: 30_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  type Message = { role: string; content: string };
+  const user = (content: string): Message => ({ role: "user", content: "history " + content });
+  const send = async (messages: Message[], owner = "thread-1", toolNames: string[] = []) => {
+    const tools = toolNames.map(name => ({ name, input_schema: { type: "object" } }));
+    const { body, status } = await r.send({ model, metadata: { user_id: owner }, messages, tools });
+    assert.equal(status, 200, body);
+    const content = JSON.parse(body).content[0].text;
+    return { ...JSON.parse(content), messages: [...messages, { role: "assistant", content }] };
+  };
+  const first = await send([user("one")]);
+  const next = await send([...first.messages, user("two")]);
+  assert.equal(next.sessionId, first.sessionId);
+  assert.equal(next.prompts, 1, "only the suffix reaches the live agent");
+  const sibling = await send([...first.messages, user("branch")]);
+  assert.notEqual(sibling.sessionId, next.sessionId);
+  assert.equal(sibling.prompts, 2, "the fork receives its own full history");
+  const other = await send([...next.messages, user("two")], "thread-2");
+  assert.notEqual(other.sessionId, next.sessionId);
+  const edited = await send([...next.messages.slice(0, -1), { role: "assistant", content: "edited" }, user("edit")]);
+  assert.notEqual(edited.sessionId, next.sessionId);
+
+  const offline = await send([...next.messages, user("disconnect")]);
+  assert.equal(offline.sessionId, next.sessionId);
+  const restored = await send([...offline.messages, user("resume")]);
+  assert.equal(restored.opened, "resumed");
+  assert.equal(restored.sessionId, next.sessionId);
+  assert.equal(restored.prompts, 1);
+  await r.restart();
+  const restarted = await send([...restored.messages, user("router-restart")]);
+  assert.equal(restarted.opened, "loaded");
+  assert.equal(restarted.sessionId, next.sessionId);
+  assert.equal(restarted.prompts, 1);
+  const changedTools = await send([...restarted.messages, user("new tools")], "thread-1", ["AnotherTool"]);
+  assert.equal(changedTools.sessionId, restarted.sessionId);
+  assert.equal(changedTools.opened, "loaded");
+  assert.equal(changedTools.prompts, 1);
+  const missing = await send([...changedTools.messages, user("lose")]);
+  const rebuilt = await send([...missing.messages, user("rebuild")]);
+  assert.notEqual(rebuilt.sessionId, missing.sessionId);
+  assert.equal(rebuilt.prompts, missing.messages.filter((m: Message) => m.role === "user").length + 1);
+});
+
+test("ACP enforces text limits, preserves terminal reasons, and sends exhausted workers to their fallback", { timeout: 30_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const send = (content: string, options: Record<string, unknown> = {}) => r.send({
+    model: "gemini-acp", messages: [{ role: "user", content }], ...options,
+  });
+  for (const stream of [true, false]) {
+    const { body } = await send("stop", { stream, stop_sequences: ["</block>"] });
+    assert.doesNotMatch(body, /EXTRA|answer<\/bl/);
+    assert.match(body, /"text":"answer"/);
+    assert.match(body, /"stop_reason":"stop_sequence","stop_sequence":"<\/block>"/);
+    const limited = await send("budget", { stream, max_tokens: 1 });
+    assert.match(limited.body, /"text":"answ"/);
+    assert.match(limited.body, /"stop_reason":"max_tokens"/);
+  }
+  const partial = JSON.parse((await send("partial-stop", { stop_sequences: ["</block>"] })).body);
+  assert.equal(partial.content[0].text, "text</bl");
+  assert.equal(partial.stop_reason, "end_turn");
+  for (const [scenario, reason] of [["complete", "end_turn"], ["max_tokens", "max_tokens"]]) {
+    const result = await send(scenario!, { stream: true });
+    assert.match(result.body, /event: message_stop/);
+    assert.ok(result.body.includes(`"stop_reason":"${reason}"`));
+    assert.match(result.body, /"cache_creation_input_tokens":6/);
+  }
+  for (const [scenario, type] of [["refusal", "invalid_request_error"], ["drop", "overloaded_error"]]) {
+    const result = await send(scenario!, { stream: true });
+    assert.match(result.body, /"text":"partial"/);
+    assert.ok(result.body.includes(`"type":"${type}"`));
+    assert.doesNotMatch(result.body, /event: message_stop/);
+  }
+  assert.equal((await send("refusal")).status, 400);
+  assert.equal((await send("login")).status, 401);
+  assert.equal(r.health().google?.[0]?.state, "cooling");
+  const rate = await send("rate", { stream: true });
+  assert.equal(rate.status, 429);
+  assert.match(rate.headers, /retry-after: 180/i);
+  assert.doesNotMatch(rate.headers, /x-should-retry/i);
+  const quota = await send("quota");
+  assert.equal(quota.status, 429);
+  assert.equal(JSON.parse(quota.body).error.type, "rate_limit_error");
+  assert.match(quota.headers, /x-should-retry: false/i);
+  assert.ok((r.health().google?.[0]?.cooldownSeconds ?? 0) >= 179);
+  const backup = await send("quota", { model: "claude-opus-4-8", stream: true });
+  assert.equal(backup.status, 200, backup.body + "\n" + await r.logs());
+  assert.match(backup.body, /"model":"gemini-backup"/);
+  assert.match(backup.body, /"text":"Hi"/);
+});
+
+test("ACP tool handoff accepts only the current bridge's declared tools and restores long names", async t => {
+  const { openToolBridge } = await import("../src/providers/google/acp-tools.ts");
+  const name = "lookup_" + "a".repeat(56);
+  const pending = Promise.withResolvers<import("../src/providers/google/acp-tools.ts").ClientToolCall>();
+  const bridge = await openToolBridge([{ name, description: "Lookup", parametersJsonSchema: { type: "object" } }], pending.resolve);
+  t.after(() => bridge.close());
+  const rpc = (method: string, params: unknown = {}) => fetch(bridge.mcp.url, {
+    method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  assert.equal((await fetch(bridge.mcp.url + "wrong")).status, 403);
+  const list = await (await rpc("tools/list")).json() as { result: { tools: { name: string }[] } };
+  const wire = list.result.tools[0]!.name;
+  assert.ok(("mcp_client_" + wire).length <= 64);
+  assert.ok(bridge.allows("Run mcp_client_" + wire));
+  assert.equal(bridge.allows("Run mcp_client_absent"), false);
+  const invalid = await (await rpc("tools/call", { name: "absent" })).json() as { error: { code: number } };
+  assert.equal(invalid.error.code, -32602);
+  const waiting = rpc("tools/call", { name: wire, arguments: { key: "123" } });
+  const call = await pending.promise;
+  assert.equal(call.name, name);
+  assert.deepEqual(call.args, { key: "123" });
+  assert.ok(call.reply({ type: "tool_result", tool_use_id: "t", is_error: true, content: "lookup failed" }));
+  assert.deepEqual(((await (await waiting).json()) as { result: unknown }).result, { isError: true, content: [{ type: "text", text: "lookup failed" }] });
+});
+
+test("an ACP quota refusal hands the same turn to the configured fallback before anything is written", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  // The fake upstream answers SSE only, so the backup is asked for a stream.
+  const turn = await r.send({ model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "quota" }] });
+  assert.equal(turn.status, 200, turn.body + "\n" + await r.logs());
+  assert.match(turn.body, /"model":"gemini-backup"/);
+  assert.match(turn.body, /"text":"Hi"/);
+  assert.match(await r.logs(), /FAILOVER .*google\/gemini-acp → backup\/gemini-backup/);
+  assert.equal(r.health().google?.[0]?.state, "cooling");
+});
+
+test("a quota refusal after a silent ACP stream still goes to the fallback; a longer silence opens the stream", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { acpStreamTiming } = await import("../src/providers/google/acp.ts");
+  const timing = { ...acpStreamTiming };
+  t.after(() => Object.assign(acpStreamTiming, timing));
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  // Several keepalive intervals pass before agy answers 429.
+  acpStreamTiming.pingMs = 50;
+  const turn = await r.send({ model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "slow quota" }] });
+  assert.equal(turn.status, 200, turn.body);
+  assert.match(turn.body, /"model":"gemini-backup"/, turn.body);
+  assert.match(turn.body, /"text":"Hi"/);
+  // Past the hold the client hears message_start and pings, and a later refusal arrives in-stream.
+  acpStreamTiming.holdMs = 100;
+  const held = await r.send({ model: "gemini-acp", stream: true, messages: [{ role: "user", content: "slow quota" }] });
+  assert.equal(held.status, 200);
+  assert.match(held.body, /event: message_start[\s\S]*event: ping[\s\S]*"type":"rate_limit_error"/, held.body);
+});
+
+test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const messages = [{ role: "user", content: "Look up abc" }];
+  const tools = [{ name: "Lookup", input_schema: { type: "object" } }];
+  const first = JSON.parse((await r.send({ model, messages, tools })).body);
+  assert.equal(first.stop_reason, "tool_use");
+  const result = { type: "tool_result", tool_use_id: first.content[0].id, content: "limit" };
+  const next = await r.send({ model, tools, messages: [...messages, { role: "assistant", content: first.content }, { role: "user", content: [result, { type: "text", text: "history correction" }] }] });
+  assert.equal(next.status, 200, next.body);
+  const answer = JSON.parse(next.body);
+  const text = answer.content.map((b: { text?: string }) => b.text ?? "").join("");
+  assert.match(text, /cut short/);
+  assert.match(text, /"prompts":1/, "the correction reached the agent as its own prompt");
+  assert.equal(answer.stop_reason, "end_turn");
+});
+
+test("a correction sent with a tool result reaches the agent when the router's own max_tokens cutoff stops first", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const metadata = { user_id: "thread-1" };
+  const tools = [{ name: "Lookup", input_schema: { type: "object" } }];
+  const messages: { role: string; content: unknown }[] = [{ role: "user", content: "Look up abc" }];
+  const first = JSON.parse((await r.send({ model, metadata, messages, tools })).body);
+  assert.equal(first.stop_reason, "tool_use");
+  const result = { type: "tool_result", tool_use_id: first.content[0].id, content: "long" };
+  messages.push({ role: "assistant", content: first.content }, { role: "user", content: [result, { type: "text", text: "history correction" }] });
+  const cut = await r.send({ model, metadata, tools, max_tokens: 2, messages });
+  assert.equal(cut.status, 200, cut.body);
+  const answer = JSON.parse(cut.body);
+  assert.equal(answer.stop_reason, "max_tokens");
+  assert.equal(answer.content[0].text, "a long a");
+  // The client continues after its limit; the agent must have the correction by then.
+  messages.push({ role: "assistant", content: answer.content }, { role: "user", content: "history continue" });
+  const next = await r.send({ model, metadata, tools, messages });
+  assert.equal(next.status, 200, next.body);
+  const seen = JSON.parse(JSON.parse(next.body).content[0].text);
+  assert.equal(seen.corrected, true, "the correction reached the agent");
+});
+
+test("agy is started with an allow-listed environment, not the router's credentials", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const set = (key: string, value: string) => {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  };
+  set("ANTHROPIC_API_KEY", "test-anthropic-key");
+  set("RIPPLE_TEST_UNRELATED_TOKEN", "test-token");
+  set("ANTIGRAVITY_TEST_SETTING", "1");
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const { body, status } = await r.send({ model, messages: [{ role: "user", content: "env" }] });
+  assert.equal(status, 200, body);
+  const names: string[] = JSON.parse(JSON.parse(body).content[0].text);
+  const upper = names.map(name => name.toUpperCase());
+  assert.ok(upper.includes("PATH"));
+  assert.ok(upper.includes(process.platform === "win32" ? "USERPROFILE" : "HOME"));
+  assert.ok(names.includes("ANTIGRAVITY_TEST_SETTING"));
+  assert.ok(!names.includes("ANTHROPIC_API_KEY"));
+  assert.ok(!names.includes("RIPPLE_TEST_UNRELATED_TOKEN"));
+});
+
+test("the polled ACP status answers at once while agy stalls on startup, and refreshes in the background", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  const started = Date.now();
+  const before = peekAcp(true);
+  assert.ok(Date.now() - started < 1_000, "the status poll did not wait for the stalled probe");
+  assert.equal(typeof before.ok, "boolean");
+  await new Promise(r => setTimeout(r, 300));
+  const pending = probeAcp(true); // joins the background probe still held by the stalled CLI
+  assert.equal(peekAcp().ok, before.ok, "still the last known state while the probe is held");
+  fs.rmSync(stall);
+  const after = await pending;
+  assert.equal(after.ok, true, after.error);
+  assert.equal(peekAcp().ok, true);
+});
+
+test("an ACP success past its TTL reads as checking, not usable, while it is checked again", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  assert.equal((await probeAcp(true)).ok, true);
+  assert.equal(peekAcp().ok, true);
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+  const stale = peekAcp();
+  assert.equal(stale.ok, false, "a minute-old success is not a current one");
+  assert.equal(stale.checking, true);
+  assert.equal(stale.auth, "checking");
+  const pending = probeAcp(true);
+  fs.rmSync(stall);
+  assert.equal((await pending).ok, true);
+  assert.deepEqual([peekAcp().ok, peekAcp().checking], [true, undefined]);
+});
+
+test("saving the provider while an ACP reply streams lets that reply finish", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: url => ({ type: "google", auth: "antigravity-acp", url, models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const google = r.config.providers.google as Extract<Config["providers"][string], { type: "google" }>;
+  const edits: (() => void)[] = [
+    // An ACP setting changes: the rebuilt adapter carries the worker on.
+    () => { google.models = [{ id: model }, { id: "gemini-acp-2" }]; },
+    // The provider leaves ACP: the old worker is retired only after its reply.
+    () => { google.auth = "api-key"; google.apiKey = "test-key"; google.models = [{ id: model }]; },
+  ];
+  for (const edit of edits) {
+    const streaming = r.send({ model, stream: true, messages: [{ role: "user", content: "slow" }] });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    edit();
+    // Any request reaching the provider rebuilds its adapter from the saved settings.
+    const other = await r.send({ model, stream: true, messages: [{ role: "user", content: "history other" }] });
+    assert.equal(other.status, 200, other.body);
+    const reply = await streaming;
+    assert.match(reply.body, /"text":"second"/, reply.body);
+    assert.match(reply.body, /event: message_stop/);
+  }
+});
+
+test("ACP system instructions are written owner-only", { skip: process.platform === "win32" && "POSIX modes" }, async t => {
+  const { createWorkspace, removeWorkspace } = await import("../src/providers/google/acp-session.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-mode-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = await createWorkspace("secret system instructions", root);
+  t.after(() => removeWorkspace(cwd));
+  const dir = path.join(cwd, ".agents", "agents", "clauderipple");
+  assert.equal(fs.statSync(path.join(dir, "agent.md")).mode & 0o777, 0o600);
+  for (const d of [cwd, path.join(cwd, ".agents"), path.join(cwd, ".agents", "agents"), dir]) assert.equal(fs.statSync(d).mode & 0o077, 0, d);
+});
+
+test("ACP checkpoints expire after their bounded lifetime", async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-ttl-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const fresh = save("a", Date.now());
+  const old = save("b", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  // A checkpoint from before `at` existed is dated by its file.
+  const legacy = path.join(root, "workspace-c");
+  fs.mkdirSync(legacy);
+  const marker = path.join(legacy, `.ripple-${"c".repeat(64)}.json`);
+  fs.writeFileSync(marker, JSON.stringify({ key: "c".repeat(64), sessionId: "c" }));
+  const past = new Date(Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  fs.utimesSync(marker, past, past);
+  const saved = store.read();
+  assert.deepEqual([...saved.keys()], [fresh]);
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(legacy), false);
+});
+
+test("removing an ACP provider deletes its workspaces and checkpoints", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const { body, status } = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [{ role: "user", content: "history one" }] });
+  assert.equal(status, 200, body);
+  const root = path.join(r.home, "acp-sessions");
+  const [dir] = fs.readdirSync(root);
+  assert.ok(dir, "the completed turn left a checkpointed workspace");
+  // A provider removed while the router was down is pruned at the next start.
+  fs.mkdirSync(path.join(root, "f".repeat(64)));
+  await r.restart();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(fs.readdirSync(root), [dir]);
+  delete r.config.providers.google;
+  r.proxy().reconcileConfig(r.config);
+  const left = () => fs.existsSync(path.join(root, dir!)) ? fs.readdirSync(path.join(root, dir!)) : [];
+  for (let i = 0; i < 40 && left().length; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(left(), []);
+});
+
+test("a start expires the checkpoints of a configured ACP provider nobody uses", { timeout: 20_000 }, async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const { acpSessionsDirectory } = await import("../src/providers/google/acp-conversations.ts");
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const root = acpSessionsDirectory(r.home, "google");
+  fs.mkdirSync(root, { recursive: true });
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at?: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    if (at !== undefined) store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const old = save("a", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  const fresh = save("b", Date.now());
+  const active = save("c"); // no checkpoint: a worker may be using it
+  await r.restart();
+  for (let i = 0; i < 40 && fs.existsSync(old); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fs.existsSync(old), false, "the expired checkpoint and its agent file are gone");
+  assert.equal(fs.existsSync(fresh), true);
+  assert.equal(fs.existsSync(active), true);
+});
+
+test("switching ACP off and back on while a reply streams keeps the new adapter's sessions", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: url => ({ type: "google", auth: "antigravity-acp", url, models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const google = r.config.providers.google as Extract<Config["providers"][string], { type: "google" }>;
+  const streaming = r.send({ model, stream: true, messages: [{ role: "user", content: "slow" }] });
+  await new Promise(resolve => setTimeout(resolve, 250));
+  google.auth = "api-key";
+  google.apiKey = "test-key";
+  r.proxy().reconcileConfig(r.config);
+  google.auth = "antigravity-acp";
+  delete google.apiKey;
+  // A new conversation on the re-enabled provider, checkpointed before the old reply ends.
+  const one = { role: "user", content: "history one" };
+  const first = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [one] });
+  assert.equal(first.status, 200, first.body);
+  const reply = await streaming;
+  assert.match(reply.body, /event: message_stop/);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const content = JSON.parse(first.body).content[0].text;
+  const next = await r.send({ model, metadata: { user_id: "thread-1" }, messages: [one, { role: "assistant", content }, { role: "user", content: "history two" }] });
+  assert.equal(next.status, 200, next.body);
+  const continued = JSON.parse(JSON.parse(next.body).content[0].text);
+  assert.equal(continued.sessionId, JSON.parse(content).sessionId, "the new conversation kept its session");
+  assert.equal(continued.prompts, 1);
+});
+
+test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  assert.equal((await r.send({ model, messages: [{ role: "user", content: "history one" }] })).status, 200);
+  // A workspace Windows keeps locked makes the adapter's cleanup reject.
+  const adapters = (r.proxy() as unknown as { googleAdapters: Map<string, { adapter: { close(): Promise<void> } }> }).googleAdapters;
+  adapters.get("google")!.adapter.close = () => Promise.reject(new Error("EBUSY: resource busy or locked"));
+  await r.proxy().drain(0, undefined, 1_000);
+  assert.match(await r.logs(), /Google adapter cleanup failed: google: EBUSY/);
 });

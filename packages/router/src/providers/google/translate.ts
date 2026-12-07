@@ -479,7 +479,8 @@ export class GoogleStreamMapper {
   readonly messageId = `msg_${crypto.randomBytes(12).toString("hex")}`;
   readonly content: OutputBlock[] = [];
   usage: AnthropicUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-  stopReason: "end_turn" | "tool_use" | "max_tokens" = "end_turn";
+  private stopSequence: string | null = null;
+  stopReason: "end_turn" | "tool_use" | "max_tokens" | "stop_sequence" = "end_turn";
   failure: { type: string; message: string } | undefined;
   redactError: (message: string) => string = (message) => message;
 
@@ -605,19 +606,23 @@ export class GoogleStreamMapper {
     return out;
   }
 
-  finish(): AnthropicEvent[] {
+  finish(stopSequence: string | null = null): AnthropicEvent[] {
     if (this.finished) return [];
     this.finished = true;
-    this.stopReason = this.finishReason === "MAX_TOKENS" ? "max_tokens" : this.sawTool ? "tool_use" : "end_turn";
-    return [...this.start(), ...this.closeBlock(), { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: this.stopReason, stop_sequence: null }, usage: this.usage } }, { event: "message_stop", data: { type: "message_stop" } }];
+    this.stopSequence = stopSequence;
+    this.stopReason = stopSequence !== null ? "stop_sequence" : this.finishReason === "MAX_TOKENS" ? "max_tokens" : this.sawTool ? "tool_use" : "end_turn";
+    return [...this.start(), ...this.closeBlock(), { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: this.stopReason, stop_sequence: this.stopSequence }, usage: this.usage } }, { event: "message_stop", data: { type: "message_stop" } }];
   }
 
   fail(message: string, status?: string): AnthropicEvent[] {
+    // Claude Code retries mid-stream overloads and backs off from a rate limit.
+    const type = status === "RESOURCE_EXHAUSTED" ? "rate_limit_error" : status === "UNAVAILABLE" || status === "INTERNAL" || status === "DEADLINE_EXCEEDED" ? "overloaded_error" : "api_error";
+    return this.failWithType(message, type);
+  }
+
+  failWithType(message: string, type: string): AnthropicEvent[] {
     if (this.finished) return [];
     this.finished = true;
-    // `overloaded_error` is the one mid-stream error Claude Code retries on its own; `api_error` is
-    // final. Gemini's RESOURCE_EXHAUSTED becomes a rate limit the client backs off from.
-    const type = status === "RESOURCE_EXHAUSTED" ? "rate_limit_error" : status === "UNAVAILABLE" || status === "INTERNAL" || status === "DEADLINE_EXCEEDED" ? "overloaded_error" : "api_error";
     message = this.redactError(message);
     this.failure = { type, message };
     return [...this.start(), ...this.closeBlock(), { event: "error", data: { type: "error", error: { type, message } } }];
@@ -630,7 +635,7 @@ export class GoogleStreamMapper {
       try { input = block.args ? JSON.parse(block.args) : {}; } catch { /* malformed vendor arguments become an empty tool input */ }
       return { type: "tool_use", id: block.id, name: block.name, input };
     });
-    return { id: this.messageId, type: "message", role: "assistant", model: this.model, content, stop_reason: this.stopReason, stop_sequence: null, usage: this.usage };
+    return { id: this.messageId, type: "message", role: "assistant", model: this.model, content, stop_reason: this.stopReason, stop_sequence: this.stopSequence, usage: this.usage };
   }
 }
 

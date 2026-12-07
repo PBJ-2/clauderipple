@@ -2184,7 +2184,7 @@ adapter lives in `packages/router/src/providers/google/` and separates translati
 (`translate.ts`), the wire (`transport.ts`) and the signature store
 (`thoughtSignatures.ts`) so Stage 2 (Antigravity Code Assist) is a new transport only.
 
-Both modes are implemented: `api-key` (AI Studio) below, and `auth: "antigravity"` (Cloud
+The two HTTP modes are implemented: `api-key` (AI Studio) below, and `auth: "antigravity"` (Cloud
 Code Assist) in its own subsection. At the original implementation on 2026-10-01, no live
 key or Antigravity subscription was available in the implementation environment, so those
 initial facts were doc- and source-derived, **not measured**. Later dated observations,
@@ -2766,6 +2766,65 @@ the worker's working directory — and Claude Code gets back one assistant text 
   tool calls (edits, commands) happen inside agy, so Claude Code's permission prompts and
   `PreToolUse` hooks never see them — inherent to delegating a whole task; only agy's `--mode auto`
   and its own settings govern them (owner, 2026-12-07: no `--sandbox`, see above).
+- **Not the ACP connection.** Google's `auth: "antigravity-acp"` (§4d-iv) also runs the local
+  `agy`, but as a model wire (`agy acp`) with Claude Code's own tools served back to it; the
+  delegate is a separate provider type that hands agy a whole task with its own tools.
+
+### 4d-iv. Google `auth: "antigravity-acp"`
+
+The router runs the installed `agy acp` over stdio. The CLI owns its login.
+The dashboard probe initializes an ACP v1 session and reads its model selector.
+At request time the router selects the routed model, then applies a supported
+thinking level from that model's updated session options. [Google ACP guide](https://antigravity.google/docs/ide/extensions/acp)
+
+Each conversation uses a private workspace and a custom agent with only
+`send_message` on its built-in tool allowlist. A new ACP session receives the
+system instructions and full visible history. For a continuation the router
+matches the client conversation/worker identity, provider, model, thinking level,
+system instructions and a digest of the history including its last assistant reply.
+It sends only the added user messages on the same ACP session. A changed prefix
+or ambiguous match starts a separate session. Anonymous clients can continue a
+tool exchange via its router-issued call ID. An anonymous text-only request has
+no reliable conversation identity and uses its submitted history.
+
+Client tools are served by a session-local loopback MCP server. When agy requests
+a tool, the router returns Anthropic `tool_use` and holds the MCP request open.
+The matching `tool_result` answers that request, including error status and
+attachments, and the original ACP prompt continues. Concurrent tool calls are
+delivered to Claude Code one at a time. Additional user text accompanying a
+result is sent as user input after the agent finishes the outstanding prompt.
+When the client changes tool definitions, an outstanding call can still receive
+its result. The next ordinary prompt restores the same session with the new
+definitions.
+
+Completed boundaries are checkpointed in a private directory under
+`<router home>/acp-sessions`. The checkpoint stores a session ID and transcript
+digest. The workspace contains the custom agent instructions. A checkpoint is
+claimed before advancing the session. Up to eight completed workers stay warm
+for ten minutes. Their checkpoints remain available for later native recovery,
+including after a router restart, for seven days; an older one is deleted and its
+conversation replays its history. The expiry runs at start and hourly for every
+configured ACP provider, used or not, without opening a session. The agent file is owner-only (0600 in a 0700
+workspace). Removing the provider, or switching it away from ACP, deletes its
+workspaces and checkpoints once replies still streaming on them end; a start
+deletes those of providers removed while the router was down. Up to 32 tool exchanges can wait for the
+client while their original MCP connections remain open. If the session cannot be restored, the router starts a
+fresh session with the client's history. A lost pending MCP socket requires this
+replay because only its original worker can receive the result. Disconnects or
+local output truncation discard an unfinished request. A stream that already
+delivered content reports interruption to the client.
+
+This path supports streamed and buffered replies. A streamed reply writes nothing
+until agy's first output, for up to 120 s, so a quota refusal in that silence is
+still an unwritten 429 the proxy hands to a configured fallback; past that the
+stream opens with `message_start` and 15 s pings. Token usage comes from agy's
+final prompt response. A tool handoff or local output limit can precede this
+report. The router matches stop sequences across text chunks and returns
+the matched delimiter in `stop_sequence`. ACP v1 exposes no per-turn tokenizer
+or output budget. The router therefore bounds visible text using its local
+four-UTF-16-unit token estimate and reports `max_tokens` on truncation.
+This estimate excludes reasoning and tool arguments. Temperature, account selection
+and billing follow the local CLI configuration. The worker ladder conservatively classifies this path as pay-as-you-go.
 
 ### 4e. `grok` providers (implemented 2026-10-08)
 

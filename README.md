@@ -170,8 +170,12 @@ terms. Only Anthropic can say how an account is treated, so nothing here is a pr
 
 ### What about Gemini through a Google account?
 
-An AI Studio API key is the way Google supports, and the safe one. The Google account
-sign-in (Antigravity) is different: Google's [Antigravity terms](https://antigravity.google/terms)
+To use the account signed in to **Antigravity CLI (ACP)**, install Antigravity CLI on the
+router host and run `agy acp --login` there. In **Providers → Google Gemini**, choose
+**Antigravity CLI (ACP)**, check the connection, select a model and save. The CLI handles
+authentication. [Google’s ACP setup guide](https://antigravity.google/docs/cli/acp)
+
+The separate **Antigravity sign-in** option sends OAuth credentials directly from the router: Google's [Antigravity terms](https://antigravity.google/terms)
 (section 6) and the [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) name using
 those credentials from another program as a breach. In February 2026 Google suspended
 accounts used this way — the suspension also cut off Gemini CLI and Code Assist — and
@@ -721,6 +725,7 @@ provider you configured is available the same way.
 |---|---|---|---|---|
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
+| Google Gemini | Antigravity CLI (ACP) | Local CLI login with `agy acp --login` | discovered | Streamed replies and client tool calls |
 | Antigravity CLI (delegate) | official `agy` CLI, one headless task per worker turn | `agy`'s own sign-in | `agy models`, Gemini and Antigravity's Claude models, each as `agy-<id>` (one worker per model, effort variants as levels) | workers only, off by default; not a model wire — see the FAQ and [§4d-iii](docs/ARCHITECTURE.md#4d-iii-antigravity-cli-delegate-implemented-2026-12-07) |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | Command Code | Command Code Provider API (CLI-login modes optional) | Studio API key (or `COMMAND_CODE_API_KEY`); the opt-in modes use `commandcode login` | discovered from `/provider/v1/models` (CLI modes: `commandcode --list-models`) | client tools, per-model effort; in the CLI-login modes, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-provider-api--opt-in-cli-keycli-updated-2026-12-02)) |

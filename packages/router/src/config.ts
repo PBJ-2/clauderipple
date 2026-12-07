@@ -184,7 +184,8 @@ export type GoogleProvider = ProviderLabel & {
    * is against Google's terms — the backend returns that warning to the GUI and the CLI prints it.
    */
   type: "google";
-  auth: "api-key" | "antigravity";
+  /** antigravity-acp uses the local agy CLI and its own login. */
+  auth: "api-key" | "antigravity" | "antigravity-acp";
   /** AI Studio API key. Required for `api-key` unless GEMINI_API_KEY or GOOGLE_API_KEY is set. Never logged. */
   apiKey?: string;
   /** Override the API base (default https://generativelanguage.googleapis.com). */
@@ -374,6 +375,7 @@ function googleKeyed(headers: Record<string, string>): Record<string, string> {
  * ordinary path pays for this.
  */
 export function providerFor(provider: Provider, model: string | undefined): Provider {
+  if (provider.type === "google" && provider.auth === "antigravity-acp") return provider;
   if (provider.type === "command-code") return provider;
   if (!model || !("models" in provider) || !provider.models) return provider;
   const entry = provider.models.find((m) => m.id === model)
@@ -1030,7 +1032,7 @@ export function validate(c: Config): string[] {
         errors.push(`provider ${name}: caps must contain effortLevels?: string[], reasoning?: "effort"|"none"`);
       }
     } else if (p.type === "google") {
-      if (p.auth !== "api-key" && p.auth !== "antigravity") errors.push(`provider ${name}: auth must be "api-key" or "antigravity"`);
+      if (!["api-key", "antigravity", "antigravity-acp"].includes(p.auth)) errors.push(`provider ${name}: auth must be "api-key", "antigravity" or "antigravity-acp"`);
       // The api-key is required, but a key may also come from the environment. The router, not the
       // GUI save, is where that is settled — so this only refuses a key of the wrong type.
       if (p.apiKey !== undefined && typeof p.apiKey !== "string") errors.push(`provider ${name}: apiKey must be a string`);

@@ -150,7 +150,11 @@ ClaudeRipple이 Claude에 하는 일은 작고 확인할 수 있습니다. Claud
 
 ### Gemini를 Google 계정으로 쓰면요?
 
-AI Studio API 키는 Google이 공식 지원하는 방식이고 안전합니다. Google 계정 로그인(Antigravity)은 다릅니다.
+**Antigravity CLI (ACP)**로 연결하려면 라우터를 실행하는 컴퓨터에 Antigravity CLI를 설치하고
+터미널에서 `agy acp --login`으로 로그인하세요. **프로바이더 → Google Gemini → Antigravity CLI (ACP)**에서
+연결을 확인한 뒤 모델을 선택해 저장하면 됩니다. 인증은 CLI가 처리합니다. [Google ACP 설정 가이드](https://antigravity.google/docs/cli/acp)
+
+별도 옵션인 **Antigravity 로그인**을 선택하면 라우터가 OAuth 토큰을 직접 전송합니다.
 Google [Antigravity 약관](https://antigravity.google/terms) 6조와 [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/)는
 그 로그인 정보를 다른 프로그램에서 쓰는 것을 위반으로 명시합니다. Google은 2026년 2월 이렇게 쓰인 계정을 정지했고(정지되면
 Gemini CLI와 Code Assist도 막혔습니다), [2차 위반은 영구 정지](https://github.com/google-gemini/gemini-cli/discussions/20632)라고
@@ -570,6 +574,7 @@ Anthropic API 키로 갑니다. 구독 로그인 재사용은 Anthropic 약관�
 |---|---|---|---|---|
 | ChatGPT 구독 | Codex 백엔드 | 로그인 여러 개, 한도 차면 자동 전환(Codex 로그인도 재사용) | 구독에서 자동으로 읽음(GPT-6 Sol·Luna·Astra, GPT-5.6 …) | 추론 강도 low…max(Luna는 ultra), 프롬프트 캐시 94~99 % |
 | Google Gemini | Gemini API | AI Studio API 키, 또는 Google 계정 로그인(Antigravity, 위 FAQ 참고) | 자동 검색 | 번역(Messages ⇄ generateContent), 턴 사이 thought signature 유지 |
+| Google Gemini | Antigravity CLI (ACP) | `agy acp --login`으로 로컬 CLI 로그인 | 자동 검색 | 응답 스트리밍과 클라이언트 도구 호출 |
 | Grok 구독 | Grok CLI 채팅 프록시 | Grok CLI 로그인(`grok login`), 갱신은 CLI가 함 | 구독에서 자동으로 읽음(Grok 4.7, 4.7 Fast, 4.6, 4.5) | 번역(Chat Completions), 추론 강도 low…xhigh. 공개 API가 아닌 CLI 전용 채널([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | OpenRouter | Anthropic 호환 | API 키 | 400+, 자동 검색 | 모델별 추론 강도 지원을 API에서 읽음 |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen(국제/중국) | Anthropic 호환 | API 키 | 프리셋 | 벤더 공식 문서로 확인 |
