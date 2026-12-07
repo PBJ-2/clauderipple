@@ -17,6 +17,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   switch (method) {
     case "initialize":
       assert.deepEqual(params.clientCapabilities, {});
+      // A CLI that stalls on startup: hold the handshake while the test's marker file exists.
+      while (process.env.RIPPLE_TEST_AGY_STALL && fs.existsSync(process.env.RIPPLE_TEST_AGY_STALL)) await new Promise(r => setTimeout(r, 25));
       reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } });
       break;
     case "session/new":

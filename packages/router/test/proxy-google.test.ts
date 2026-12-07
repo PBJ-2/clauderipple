@@ -552,7 +552,7 @@ function installTestAgy(t: import("node:test").TestContext) {
     t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
   };
   // agy receives an allow-listed environment; the fake one also reads the test's own switches.
-  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
+  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", "RIPPLE_TEST_AGY_STALL", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
   agyEnvironmentNames.push(...passed);
   t.after(() => { for (const name of passed) agyEnvironmentNames.splice(agyEnvironmentNames.lastIndexOf(name), 1); });
   if (process.platform === "win32") {
@@ -827,6 +827,28 @@ test("agy is started with an allow-listed environment, not the router's credenti
   assert.ok(names.includes("ANTIGRAVITY_TEST_SETTING"));
   assert.ok(!names.includes("ANTHROPIC_API_KEY"));
   assert.ok(!names.includes("RIPPLE_TEST_UNRELATED_TOKEN"));
+});
+
+test("the polled ACP status answers at once while agy stalls on startup, and refreshes in the background", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  const started = Date.now();
+  const before = peekAcp(true);
+  assert.ok(Date.now() - started < 1_000, "the status poll did not wait for the stalled probe");
+  assert.equal(typeof before.ok, "boolean");
+  await new Promise(r => setTimeout(r, 300));
+  const pending = probeAcp(true); // joins the background probe still held by the stalled CLI
+  assert.equal(peekAcp().ok, before.ok, "still the last known state while the probe is held");
+  fs.rmSync(stall);
+  const after = await pending;
+  assert.equal(after.ok, true, after.error);
+  assert.equal(peekAcp().ok, true);
 });
 
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {

@@ -200,3 +200,14 @@ export async function probeAcp(refresh = true) {
   }).finally(() => { pendingProbe = undefined; });
   return pendingProbe;
 }
+
+/**
+ * The last known probe result, never waiting for agy: provider status and mod options are polled
+ * for every provider at once, and a CLI that stalls on startup must not hold the healthy ones for
+ * the probe's 30 s. A missing or stale result (or `refresh`) starts a probe in the background; until
+ * the first one ends this answers "checking".
+ */
+export function peekAcp(refresh = false): Awaited<ReturnType<typeof readAcpModels>> & { checking?: true } {
+  if (refresh || !lastProbe || Date.now() - lastProbe.at >= 60_000) void probeAcp(true);
+  return lastProbe?.result ?? { ok: false, auth: "checking", models: [], checking: true };
+}
