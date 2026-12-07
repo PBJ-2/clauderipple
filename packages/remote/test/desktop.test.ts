@@ -891,6 +891,52 @@ test("once the sidebar lists a named transcript, the sidebar alone keeps it", t 
   assert.deepEqual(desktop.list().map(s => s.id), [id], "no longer named, and the sidebar no longer lists it");
 });
 
+test("a CLI id the app's sidebar starts naming is listed at once, not at the next 30 s scan, and the id it left is not kept", t => {
+  const f = fixture(t);
+  const listed = new Set([id]);
+  let now = Date.now();
+  const desktop = new DesktopSessions({ projects: f.projects, summarize, excluded: () => f.excluded, now: () => now, processes: () => "", sidebarIds: () => listed });
+  t.after(() => desktop.close());
+  fs.writeFileSync(path.join(f.project, `${id}.jsonl`), line(user));
+  assert.deepEqual(desktop.list().map(s => s.id), [id]);
+  // A /clear in the Code tab: the app's row names no CLI id until the next turn starts the new CLI (experiment 1b).
+  listed.delete(id);
+  now += 1_500;
+  desktop.list();
+  // The first turn writes the new transcript and the app moves its row to the new id: listed a moment later.
+  fs.writeFileSync(path.join(f.project, `${other}.jsonl`), line(user));
+  listed.add(other);
+  now += 1_500;
+  assert.deepEqual(desktop.list().map(s => s.id), [other], "the new id is listed and the old one is not kept beside it");
+});
+
+test("an id the app names a moment before its transcript is written is looked for again for a minute, then left to the 30 s scan", t => {
+  const f = fixture(t);
+  const listed = new Set([id]);
+  let now = Date.now();
+  const desktop = new DesktopSessions({ projects: f.projects, summarize, excluded: () => f.excluded, now: () => now, processes: () => "", sidebarIds: () => listed });
+  t.after(() => desktop.close());
+  fs.writeFileSync(path.join(f.project, `${id}.jsonl`), line(user));
+  assert.deepEqual(desktop.list().map(s => s.id), [id]);
+  listed.add(other);
+  now += 1_500;
+  assert.deepEqual(desktop.list().map(s => s.id), [id], "named, but no transcript yet");
+  fs.writeFileSync(path.join(f.project, `${other}.jsonl`), line(user));
+  now += 2_500;
+  assert.deepEqual(desktop.list().map(s => s.id).sort(), [id, other].sort(), "found on a look a moment later");
+  // A name that never gets a transcript stops costing scans after a minute.
+  const never = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  listed.add(never);
+  now += 1_500;
+  desktop.list();
+  now += 61_000;
+  desktop.list();
+  const scanned = (desktop as unknown as { scannedAt: number }).scannedAt;
+  now += 2_500;
+  desktop.list();
+  assert.equal((desktop as unknown as { scannedAt: number }).scannedAt, scanned, "no rescan for an old name with no transcript");
+});
+
 // ---- a Claude Code CLI alive outside the Claude app (issue #171) ---------------------------------
 
 const outside = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";

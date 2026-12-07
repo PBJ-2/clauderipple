@@ -94,9 +94,12 @@ export class DesktopSidebar {
     const rows: SidebarSession[] = [];
     for (const name of names.filter(n => /^local_[0-9a-f-]+\.json$/i.test(n))) {
       const v = object(this.json(path.join(dir, name)));
-      if (!v || !UUID.test(string(v.cliSessionId))) continue;
-      const sessionId = string(v.sessionId) || name.slice(0, -5), group = string(assignments?.[`code:${sessionId}`]);
+      if (!v) continue;
+      // The ids a session left are left even while it names none: after a /clear in the Code tab the row holds no CLI
+      // id until the next turn starts one (experiment 1b), and the id it cleared is a finished conversation, not this row.
       for (const prior of array(v.priorCliSessionIds)) if (typeof prior === "string" && UUID.test(prior)) result.superseded.add(prior);
+      if (!UUID.test(string(v.cliSessionId))) continue;
+      const sessionId = string(v.sessionId) || name.slice(0, -5), group = string(assignments?.[`code:${sessionId}`]);
       const routine = typeof v.scheduledTaskId === "string" && v.scheduledTaskId.length > 0;
       // The app persists its unread set to Local Storage late; a session focused in the app after
       // its last activity is read even while the stored set still lists it (2026-10-13: 데이리플

@@ -51,6 +51,15 @@ test("a session the app re-keyed by a /clear names the ids it left, malformed on
   assert.equal(listed.find(s => s.id === other)?.supersedes, undefined, "a session that never moved names nothing");
 });
 
+test("a session cleared in the Code tab, its row naming no CLI id until the next turn, does not list the id it left", t => {
+  const f = fixture(t);
+  const old = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+  f.write(`claude-code-sessions/${account}/${org}/local_${id}.json`, { sessionId: `local_${id}`, title: "앱 제목 c", lastActivityAt: 100, lastFocusedAt: 1, priorCliSessionIds: [old] });
+  f.advance();
+  const listed = f.sidebar.join([summary(old), summary(other)], v => v);
+  assert.deepEqual(listed.map(s => s.id), [other], "the cleared conversation is not listed as if it were the session");
+});
+
 test("Windows sidebar discovers only one complete, verified packaged-app layout", t => {
   const f = fixture(t);
   const appData = fs.mkdtempSync(path.join(os.tmpdir(), "sidebar-appdata-"));

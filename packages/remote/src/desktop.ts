@@ -29,6 +29,15 @@ const WAKEUP_ID = "dynamic-wakeup";const RECENT_MS = 14 * 24 * 60 * 60 * 1000;
 const NAMED_MS = 10 * 60 * 1000;
 /** How long a transcript found older than RECENT_MS is left alone before it is stat'ed again. */
 const STALE_RECHECK_MS = 5 * 60 * 1000;
+/**
+ * Discovery runs every 30 s, but a CLI id the app names that no scan has seen yet (a new conversation, or the one a
+ * /clear typed in the Code tab starts, whose id exists only once its first turn launches the CLI) is looked for at
+ * once: experiment 1b found a cleared session missing from the list. The app's names are checked at most this often.
+ */
+const NAMED_CHECK_MS = 1_000;
+/** An id the app names whose transcript a scan did not find yet is looked for again every NAMED_RESCAN_MS for this long. */
+const NAMED_YOUNG_MS = 60_000;
+const NAMED_RESCAN_MS = 2_000;
 type RecordValue = Record<string, unknown>;
 type Summarize = (tool: string, input: RecordValue, cwd: string) => string;
 interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary }
@@ -786,6 +795,13 @@ export class DesktopSessions {
   /** Transcripts the host was told the Claude app moved on to (a /clear in place): listed at once, even
    * before the app's sidebar names them. id → when it was named; forgotten once the sidebar lists it. */
   private named = new Map<string, number>();
+  /**
+   * CLI ids the app names (its sidebar rows, its own live processes) that the last scan did not list, with when they
+   * were first named: -Infinity for one named before this process's first scan, which is no news.
+   */
+  private unlisted = new Map<string, number>();
+  private scannedOnce = false;
+  private namedCheckAt = -Infinity;
 
   constructor(opts: DesktopOptions) {
     this.opts = opts;
@@ -1532,9 +1548,34 @@ export class DesktopSessions {
     this.checkedAt = now;
   }
 
+  /** The CLI ids the Claude app names now: its sidebar's rows and its own live processes. */
+  private appNamed(): Set<string> {
+    const ids = new Set(this.opts.sidebarIds?.() ?? []);
+    for (const id of (this.opts.registry?.() ?? liveDesktopProcesses(path.join(path.dirname(this.projects), "sessions"))).keys()) ids.add(id);
+    return ids;
+  }
+
+  /**
+   * Whether the app names an id the last scan neither listed nor knew it could not: a conversation that has just
+   * begun, or the new id a /clear in the Code tab moved the row to. One the scan did not find yet is looked for again
+   * for a minute (the app may name it a moment before the transcript is written).
+   */
+  private newlyNamed(now: number): boolean {
+    if (!this.scannedOnce || now - this.namedCheckAt < NAMED_CHECK_MS) return false;
+    this.namedCheckAt = now;
+    const excluded = this.opts.excluded();
+    for (const id of this.appNamed()) {
+      if (this.sources.has(id) || excluded.has(id)) continue;
+      const since = this.unlisted.get(id);
+      if (since === undefined || now - since < NAMED_YOUNG_MS && now - this.scannedAt >= NAMED_RESCAN_MS) return true;
+    }
+    return false;
+  }
+
   private refresh(): void {
     const now = (this.opts.now ?? Date.now)();
-    if (now - this.scannedAt < 30_000) return; // Discovery is slower than the cheap live-state poll.
+    // Discovery is slower than the cheap live-state poll, but not for an id the app has just named.
+    if (now - this.scannedAt < 30_000 && !this.newlyNamed(now)) return;
     this.scannedAt = now;
     const candidates: { id: string; file: string; stat: fs.Stats }[] = [];
     const excluded = this.opts.excluded();
@@ -1582,6 +1623,10 @@ export class DesktopSessions {
       next.set(id, source);
     }
     this.sources = next;
+    const unlisted = new Map<string, number>();
+    for (const id of this.appNamed()) if (!next.has(id)) unlisted.set(id, this.unlisted.get(id) ?? (this.scannedOnce ? now : -Infinity));
+    this.unlisted = unlisted;
+    this.scannedOnce = true;
     for (const id of this.tasks.keys()) if (!next.has(id)) this.tasks.delete(id);
     for (const id of this.tailSubs.keys()) if (!next.has(id)) this.tailSubs.delete(id);
     for (const id of this.tailCopies.keys()) if (!next.has(id)) this.tailCopies.delete(id);
