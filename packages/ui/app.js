@@ -5320,6 +5320,9 @@ function openCommandCodeProviderForm({ name, provider }) {
   async function loadModels() {
     refresh.disabled = true;
     status.textContent = t("providers.checking");
+    // A probe answers for the mode it was sent in; one that comes back after a mode switch must not
+    // fill the new mode's checklist or report its connection.
+    const mode = transport.value;
     try {
       const candidateKey = keyInput.value.trim() || (provider && provider.apiKey);
       const response = await api("/api/providers/probe", {
@@ -5327,12 +5330,12 @@ function openCommandCodeProviderForm({ name, provider }) {
         body: JSON.stringify({
           type: "command-code",
           ...(name ? { name } : {}),
-          transport: transport.value,
-          ...(transport.value === "provider" && candidateKey ? { apiKey: candidateKey } : {}),
+          transport: mode,
+          ...(mode === "provider" && candidateKey ? { apiKey: candidateKey } : {}),
           ...(provider?.url ? { url: provider.url } : {}),
         }),
       });
-      if (!active) return;
+      if (!active || transport.value !== mode) return;
       if (Array.isArray(response.models) && response.models.length) {
         modelsRefreshed = true;
         const selected = checklist.selected();
@@ -5367,7 +5370,7 @@ function openCommandCodeProviderForm({ name, provider }) {
         noCredits && response.error ? el("div", { class: "small", text: response.error.replace(/^no-credits:\s*/, "") }) : null,
       ].filter(Boolean));
     } catch (error) {
-      if (active) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
+      if (active && transport.value === mode) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
     } finally {
       if (active) refresh.disabled = false;
     }

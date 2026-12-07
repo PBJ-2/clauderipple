@@ -276,6 +276,8 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
     models: [{ id: "m-fresh", name: "Fresh Model", effortLevels: ["low"] }],
   };
   const refreshedModel = { id: "m-fresh", name: "Fresh Model", wire: "anthropic", effortLevels: ["high", "max"] };
+  let savedProvider: Record<string, unknown> = staleSaved;
+  let apiImpl: (...args: unknown[]) => Promise<unknown> = async () => ({ ok: true, models: [refreshedModel] });
 
   const fn = new Function(
     "deps",
@@ -297,14 +299,14 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
     modelEffortTag: () => "",
     labelOf: (m: { name?: string; id: string }) => m.name || m.id,
     clone: (v: unknown) => JSON.parse(JSON.stringify(v)),
-    latestConfig: async () => ({ providers: { cc: JSON.parse(JSON.stringify(staleSaved)) }, routes: {}, direct: [] }),
+    latestConfig: async () => ({ providers: { cc: JSON.parse(JSON.stringify(savedProvider)) }, routes: {}, direct: [] }),
     configRequest: async (next: Record<string, unknown>) => { savedPayload = next; return {}; },
     showModal: (form: FakeEl) => { modalForm = form; },
     closeModal: () => {},
     loadProviders: async () => {},
     configSaved: () => {},
     toast: () => {},
-    api: async () => ({ ok: true, models: [refreshedModel] }),
+    api: (...args: unknown[]) => apiImpl(...args),
     uniqueName: () => "cc",
     hint: (text: string) => el("small", { text }),
     confirm: () => { confirmCount++; return confirmAnswer; },
@@ -349,4 +351,24 @@ test("Command Code UI form: defaults to Provider API, confirms opt-in API mode, 
   const savedCc = (savedPayload.providers as Record<string, { transport?: string; models: { id: string; wire?: string; effortLevels?: string[] }[] }>).cc!;
   assert.equal("transport" in savedCc, false);
   assert.deepEqual(savedCc.models, [refreshedModel]);
+
+  // A probe still pending when the mode changes answers for the old mode: its models and its
+  // "connected" status must not land in the new mode's form or its save.
+  const savedModel = { id: "m-fresh", name: "Fresh Model", effortLevels: ["low"] };
+  savedProvider = { type: "command-code", label: "Command Code", apiKey: "cmd_saved", cli: "/opt/cc/commandcode", models: [savedModel] };
+  let answer: (value: unknown) => void = () => {};
+  apiImpl = () => new Promise((resolve) => { answer = resolve; });
+  savedPayload = undefined;
+  openCommandCodeProviderForm({ name: "cc", provider: savedProvider });
+  const form2 = modalForm!;
+  const select2 = all(form2).find((n) => n.tag === "select")!;
+  select2.value = "cli";
+  await select2.trigger("change");
+  answer({ ok: true, models: [refreshedModel] });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(all(form2).some((n) => n.textContent === "providers.probeOk"), false);
+  await form2.trigger("submit");
+  const savedCli = (savedPayload!.providers as Record<string, Record<string, unknown>>).cc!;
+  assert.equal(savedCli.transport, "cli");
+  assert.deepEqual(savedCli.models, [savedModel]);
 });
