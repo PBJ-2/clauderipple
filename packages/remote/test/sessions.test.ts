@@ -2164,7 +2164,7 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
@@ -2758,7 +2758,10 @@ for (const outcome of ["failed", "timeout", "restart"] as const) test(`a mod cla
   assert.match(active.summaryOf(f.id)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/);
   active.pollQueued(); await delay(40);
   assert.equal(f.boundary.queries.length, 1);
-  assert.equal(active.modInbox.result("uncertain", "submitted"), false);
+  // A result after the window ran out still settles the item (the mod was slow, not wrong); after another result or a restart there is none to take.
+  assert.equal(active.modInbox.result("uncertain", "submitted"), outcome === "timeout");
+  if (outcome === "timeout") assert.equal(active.summaryOf(f.id)?.queue, undefined);
+  assert.equal(f.boundary.queries.length, 1);
 });
 
 test("withdrawing an offer for editing or send-now never runs the original offer", async t => {
@@ -3084,7 +3087,7 @@ test("send-now on a busy Claude app session answers desktop_busy, and interrupts
 
 // Anthropic's server stopped marking our bridge posts as a person's (2026-11-18): the CLI ran none of them.
 // A Remote Control app session whose mod answers therefore takes plain text through the mod.
-function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number) {
+function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number, extra: Partial<Pick<SessionsOptions, "modResultMs">> = {}) {
   const posts: string[] = [];
   const history: unknown[] = [];
   const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
@@ -3093,7 +3096,7 @@ function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, c
     return Response.json({ data: history, worker_status: "idle" });
   } });
   bridgeClient.control = async () => {};
-  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}), ...(modeReadbackMs !== undefined ? { modeReadbackMs } : {}) });
+  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}), ...(modeReadbackMs !== undefined ? { modeReadbackMs } : {}), ...extra });
   f.registry.get(f.id)!.bridgeSessionId = "session_rc";
   return { ...f, posts, history };
 }
@@ -4878,6 +4881,51 @@ test("a mode change through the bridge keeps the bridge's answer when no mod rep
 });
 
 // ---- Red team on experiment 1b (2026-12-08) -----------------------------------------------------
+
+test("a steer the engine holds past the result window is waited for while its turn runs, and its result after the window still settles it", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "long-a", "Hold me", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "long-a"));
+  assert.equal(f.sessions.modInbox.claim("long-a"), true);
+  // Several result windows go by while the turn runs and the mod is there: still the mod's, nothing to resend.
+  await delay(350);
+  assert.equal(f.sessions.modInbox.claimed("long-a"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The turn ended and the mod went quiet: the window runs out and the person decides (nothing goes on its own).
+  f.registry.get(APP_ID)!.status = "idle";
+  now += 10_000;
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+  // The held steer went in as the turn ended: its late result takes it off the queue, and the hold it caused ends.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  assert.equal(f.sessions.modInbox.result("long-a", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  assert.equal(f.sessions.modInbox.result("long-a", "submitted"), false, "settled once");
+  assert.deepEqual(f.posts, []);
+});
+
+
+test("a late result that says the held steer never entered queues it again to wait, with no failure", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "long-b", "Hold me too", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "long-b"));
+  assert.equal(f.sessions.modInbox.claim("long-b"), true);
+  now += 10_000;
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.equal(f.sessions.modInbox.result("long-b", "failed", "drop:stopped"), true);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "stopped");
+  assert.deepEqual(f.posts, []);
+});
+
 
 test("a claim made from the queue's own steer offer is refused once Send Now replaced it, so the mod takes the tap's offer", async t => {
   let now = 5_000_000;

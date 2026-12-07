@@ -778,6 +778,9 @@ export class Sessions {
       }
       return claimed;
     }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line), () => this.now());
+    // A claimed steer is waited for as long as the engine may hold it: its mod is there and the turn it waits behind runs.
+    this.modInbox.keepWaiting = offer => !this.shuttingDown && this.modInbox.present(offer.sessionId, this.now()) && this.appBusy(offer.sessionId);
+    this.modInbox.late = (offer, outcome, reason) => this.lateMod(offer, outcome, reason);
     this.approvals = new Approvals(() => this.now());
     this.sendQueue.retryFailures("Claude 앱에서 열려 있는 세션에 지금은 보낼 수 없습니다.", "desktop_waiting");
     this.sendQueue.retryFailures(DESKTOP_BLOCKED, "desktop_waiting");
@@ -3000,6 +3003,30 @@ export class Sessions {
     this.modWaiters.delete(offer.itemId);
     try { this.finishModItem(offer, outcome, reason); }
     finally { waiter?.({ outcome, ...(reason ? { reason } : {}) }); }
+  }
+
+  /**
+   * The mod's result for a prompt whose result window had run out: the item was shown as MOD_UNKNOWN for the person
+   * to decide. The result settles it as any result would (delivered: off the queue; not entered: queued to wait, or
+   * failed as shown), so a held steer that went in when its turn ended is not sent a second time. An item no longer
+   * queued, or one the mod has taken again, is left alone: a later decision of the person's stands.
+   */
+  private lateMod(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
+    if (this.shuttingDown || offer.kind === "clear" || offer.kind === "command") return;
+    const id = this.sendQueue.sessions().find(session => this.sendQueue.items(session).some(item => item.id === offer.itemId && !item.claimedBy));
+    if (!id || this.modInbox.claimed(offer.itemId) || this.dispatching.has(offer.itemId)) return;
+    // Offered again (the person's Send Now or resume) and not taken yet: this result answers it.
+    if (this.modOwners.has(offer.itemId)) this.modInbox.withdraw(offer.itemId);
+    this.modOwners.set(offer.itemId, id);
+    this.sendQueue.claimMod(id, offer.itemId);
+    if (outcome === "submitted") this.rememberModEcho(id, offer);
+    this.finishMod(offer, outcome, reason);
+    // The failure hold the timeout put on the queue ends once no failed item is left in it.
+    if (this.sendQueue.heldBy(id) === "failure" && !this.sendQueue.items(id).some(item => item.error)) {
+      this.sendQueue.resume(id);
+      void this.drainQueue(id);
+    }
+    this.opts.onSessions();
   }
 
   private finishModItem(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {

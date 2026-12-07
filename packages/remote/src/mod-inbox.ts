@@ -93,6 +93,18 @@ export class ModInbox {
   private modeSeq = 0;
   /** The last revision given to an offer (ModOffer.rev). */
   private revSeq = 0;
+  /**
+   * Claimed prompts whose result window ran out (`timeout`), by item id: the mod may still report on them. A steer
+   * the engine held past the window enters once the turn ends, and its result must settle the item (`late`).
+   */
+  private lapsed = new Map<string, { offer: ModOffer }>();
+  /**
+   * Whether a claimed offer whose result window ran out is still worth waiting for (a steer the engine holds while
+   * the session's mod is there and its turn runs): its window starts again rather than ending it. Set by the owner.
+   */
+  keepWaiting: (offer: ModOffer) => boolean = () => false;
+  /** The mod's result for a claimed prompt whose window had already run out (`lapsed`). Set by the owner. */
+  late: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void = () => {};
   private modeWaiters = new Set<(sessionId: string) => void>();
   /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
   private quiet = new Set<string>();
@@ -114,7 +126,19 @@ export class ModInbox {
   /** Sets the timer that ends a claimed offer nobody reported on: a prompt failed, a command unknown (it may still be running). */
   private giveUp(itemId: string, offer: ModOffer): ReturnType<typeof setTimeout> {
     const command = offer.kind === "command";
-    return setTimeout(() => { try { this.result(itemId, command ? "unknown" : "failed", "timeout"); } catch (error) { this.onError(error); } }, command ? this.commandResultMs : this.resultMs);
+    return setTimeout(() => {
+      try {
+        const state = this.offers.get(itemId);
+        // A steer the engine still holds behind a running turn is not given up on: that turn may run for an hour, and
+        // an item given up on is the person's to send again, which ran it twice once the held one went in (red team 2026-12-08).
+        if (state?.claimed && state.offer === offer && offer.steer && this.keepWaiting(offer)) { state.timer = this.giveUp(itemId, offer); return; }
+        if ((offer.kind === undefined || offer.kind === "prompt") && state?.claimed) {
+          this.lapsed.set(itemId, { offer: state.offer });
+          while (this.lapsed.size > 200) this.lapsed.delete(this.lapsed.keys().next().value!);
+        }
+        this.result(itemId, command ? "unknown" : "failed", "timeout");
+      } catch (error) { this.onError(error); }
+    }, command ? this.commandResultMs : this.resultMs);
   }
 
   offer(offer0: ModOffer, waitMs: number): Promise<"claimed" | "withdrawn" | "expired"> | null {
@@ -300,7 +324,8 @@ export class ModInbox {
   /** The claimed offer's outcome; `reason` says why a failure failed (a mod that predates reasons gives none). */
   result(itemId: string, outcome: ModOutcome, reason?: ModReason): boolean {
     const state = this.offers.get(itemId);
-    if (!state?.claimed) return false;
+    if (!state?.claimed) return reason === "timeout" ? false : this.lateResult(itemId, outcome, reason);
+    if (reason !== "timeout") this.lapsed.delete(itemId);
     // `timeout` is the host's own (giveUp): no word from the mod.
     if (reason !== "timeout") this.touch(state.offer.sessionId);
     // A message's result comes from the mod's inbox run as it moves on to the next read (a command's, from beside a
@@ -311,6 +336,18 @@ export class ModInbox {
     this.finish(state.offer, outcome, reason);
     clearTimeout(state.timer);
     this.offers.delete(itemId);
+    return true;
+  }
+
+  /** The mod's result for a prompt given up on (`lapsed`): it still settles the item, once. */
+  private lateResult(itemId: string, outcome: ModOutcome, reason?: ModReason): boolean {
+    const lapsed = this.lapsed.get(itemId);
+    if (!lapsed) return false;
+    this.lapsed.delete(itemId);
+    this.touch(lapsed.offer.sessionId);
+    this.note(lapsed.offer, `late result outcome=${outcome}${reason ? ` reason=${reason}` : outcome === "submitted" ? "" : " reason=unreported"}`);
+    this.count(lapsed.offer, outcome, reason);
+    this.late(lapsed.offer, outcome, reason);
     return true;
   }
 
