@@ -12,7 +12,10 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
    * prompt only into a turn that started no later; a turn started after it (the one the person meant ended
    * first) gets an ordinary submit. With `abort`: the mod stops only a turn that started no later; a turn
    * started after the Stop was pressed is not the one the person meant, and the mod reports `no-turn`.
-   */ sentAt?: number }
+   */ sentAt?: number; /**
+   * Set by the inbox on each offer: a later offer of the same item (a Send Now that replaced the queue's own) has a
+   * higher one. A mod names it in its claim, so a claim made from an earlier read is refused and the mod reads again.
+   */ rev?: number }
 /** A permission mode as a mod reads it from its engine (`default`, `bypassPermissions`) and reports it with its inbox read. */
 export const MOD_MODE = /^[A-Za-z]{1,30}$/;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
@@ -37,11 +40,12 @@ export type ModReason = "drop:stopped" | "drop:other" | "threw" | "late" | "no-t
 export const MOD_REASONS: readonly string[] = ["drop:stopped", "drop:other", "threw", "late", "no-turn"];
 
 /** A mod's claim or result body, as the router and the host's local API both accept it. */
-export function validInboxAction(raw: unknown, result: boolean): raw is { itemId: string; outcome?: "submitted" | "failed"; reason?: ModReason } {
+export function validInboxAction(raw: unknown, result: boolean): raw is { itemId: string; rev?: number; outcome?: "submitted" | "failed"; reason?: ModReason } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
   if (typeof body.itemId !== "string" || !/^[\w-]{1,100}$/.test(body.itemId)) return false;
-  if (!result) return Object.keys(body).every(key => key === "itemId");
+  // A claim may name the offer's revision (a mod that predates it names none).
+  if (!result) return Object.keys(body).every(key => key === "itemId" || key === "rev") && (body.rev === undefined || Number.isSafeInteger(body.rev) && (body.rev as number) > 0);
   if (!Object.keys(body).every(key => key === "itemId" || key === "outcome" || key === "reason")) return false;
   if (body.outcome !== "submitted" && body.outcome !== "failed") return false;
   return body.reason === undefined || typeof body.reason === "string" && MOD_REASONS.includes(body.reason);
@@ -87,6 +91,8 @@ export class ModInbox {
    */
   private modes = new Map<string, { mode: string; seq: number }>();
   private modeSeq = 0;
+  /** The last revision given to an offer (ModOffer.rev). */
+  private revSeq = 0;
   private modeWaiters = new Set<(sessionId: string) => void>();
   /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
   private quiet = new Set<string>();
@@ -111,8 +117,9 @@ export class ModInbox {
     return setTimeout(() => { try { this.result(itemId, command ? "unknown" : "failed", "timeout"); } catch (error) { this.onError(error); } }, command ? this.commandResultMs : this.resultMs);
   }
 
-  offer(offer: ModOffer, waitMs: number): Promise<"claimed" | "withdrawn" | "expired"> | null {
-    if (this.offers.has(offer.itemId)) return null;
+  offer(offer0: ModOffer, waitMs: number): Promise<"claimed" | "withdrawn" | "expired"> | null {
+    if (this.offers.has(offer0.itemId)) return null;
+    const offer: ModOffer = { ...offer0, rev: ++this.revSeq };
     if (!this.quiet.has(offer.itemId)) this.note(offer, "offer");
     return new Promise(resolve => {
       const timer = setTimeout(() => {
@@ -247,9 +254,14 @@ export class ModInbox {
     if (failed === MOD_UNHEALTHY_AFTER) this.note(offer, `unhealthy after ${failed} failures in a row`);
   }
 
-  claim(itemId: string): boolean {
+  /**
+   * The mod takes an offer. With `rev` it names the offer it read: a claim for an offer since replaced (a Send Now
+   * offered the item again, dated and marked anew) is refused, and the mod's next read finds the new one.
+   */
+  claim(itemId: string, rev?: number): boolean {
     const state = this.offers.get(itemId);
     if (!state || state.claimed) return false;
+    if (rev !== undefined && state.offer.rev !== rev) { this.note(state.offer, `claim superseded rev=${rev}`); return false; }
     state.claimed = true;
     clearTimeout(state.timer);
     this.quiet.delete(itemId);

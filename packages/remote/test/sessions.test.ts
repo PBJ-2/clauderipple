@@ -4876,3 +4876,27 @@ test("a mode change through the bridge keeps the bridge's answer when no mod rep
   assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-old-mod"), { status: "applied", permissionMode: "default" });
   assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
 });
+
+// ---- Red team on experiment 1b (2026-12-08) -----------------------------------------------------
+
+test("a claim made from the queue's own steer offer is refused once Send Now replaced it, so the mod takes the tap's offer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "rev-c", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rev-c"));
+  const read = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "rev-c")!;
+  now += 1_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  const tapped = now;
+  const sending = f.sessions.sendQueued(APP_ID, "rev-c");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rev-c" && offer.sentAt === tapped));
+  // The mod read the earlier offer (its date) before the tap: that claim is refused, and it reads again.
+  assert.equal(f.sessions.modInbox.claim("rev-c", read.rev), false);
+  const fresh = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "rev-c")!;
+  assert.notEqual(fresh.rev, read.rev);
+  assert.equal(f.sessions.modInbox.claim("rev-c", fresh.rev), true);
+  assert.equal(f.sessions.modInbox.result("rev-c", "submitted"), true);
+  assert.equal(await sending, APP_ID);
+});

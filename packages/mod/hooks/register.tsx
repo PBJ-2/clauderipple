@@ -1843,6 +1843,17 @@ function dropReason(drop: unknown): InboxReason {
  * Reports a claimed offer's outcome, with why it failed. A router or host that predates reasons answers
  * 400 to the extra field: the result is sent again without it, so the host still hears the outcome.
  */
+/**
+ * Claims an inbox offer, naming the revision it was read with: the host refuses (409) a claim for an offer it has
+ * since replaced (a Send Now offers the same message again, dated anew), and the next read finds the new one. A host
+ * or router that predates revisions refuses the field (400): the claim goes again without it.
+ */
+async function claimOffer($: EngineInterface, admin: string, itemId: string, rev: unknown): Promise<{ status: number }> {
+  const post = (body: Record<string, unknown>) => $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const withRev = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0
+  const claim = await post(withRev ? { itemId, rev } : { itemId })
+  return claim.status === 400 && withRev ? post({ itemId }) : claim
+}
 async function postInboxResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason): Promise<number> {
   const post = (body: Record<string, string>) => $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const withReason = outcome === 'failed' && reason !== undefined
@@ -1971,7 +1982,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (phoneCommandRunning && kind !== 'abort') continue
         if (kind === 'abort') { if (await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })) took = true; continue }
         const claimAt = await $.clock.now()
-        const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
+        const claim = await claimOffer($, admin, offer.itemId, offer.rev)
         if (claim.status === 409) continue
         if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
         let outcome: 'submitted' | 'failed' = 'failed'

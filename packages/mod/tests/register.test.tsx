@@ -4536,6 +4536,28 @@ test('a host that predates failure reasons gets the result again without one', a
   await b.clock.advance(1500)
   expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:other"}', 'result:{"itemId":"item-1","outcome":"failed"}'])
 })
+// A Send Now offers a message again under its id, dated anew: the claim names the offer it was read with.
+test('a claim names the offer revision it read, and goes again without it to a host that predates revisions', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-r', text: 'x', offeredAt: NOW, rev: 7 }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    // An older host or router refuses a claim with any key beyond itemId.
+    const old = url.pathname.endsWith('/claim') && String(e.init?.body).includes('"rev"')
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-r","rev":7}', 'claim:{"itemId":"item-r"}', 'result:{"itemId":"item-r","outcome":"submitted"}'])
+})
 
 test('phone inbox handles offers in order and refuses a different session', async ($, on) => {
   const events: string[] = []

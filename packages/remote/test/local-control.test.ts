@@ -193,7 +193,7 @@ test("inbox routes authenticate, validate and enforce first-wins without logging
   assert.equal((await fetch(`${f.base}/local/inbox?session=cli-1`)).status, 403);
   assert.equal((await f.call("inbox")).status, 400);
   assert.deepEqual(await (await f.call("inbox?session=other")).json(), { offers: [] });
-  assert.deepEqual(await (await f.call("inbox?session=cli-1")).json(), { offers: [{ sessionId: "cli-1", itemId: "item-1", text: "private inbox text", offeredAt: 123 }] });
+  assert.deepEqual(await (await f.call("inbox?session=cli-1")).json(), { offers: [{ sessionId: "cli-1", itemId: "item-1", text: "private inbox text", offeredAt: 123, rev: 1 }] });
   for (const bad of [null, [], {}, { itemId: "bad id" }, { itemId: "item-1", extra: true }]) assert.equal((await f.call("inbox/claim", bad)).status, 400);
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "other" })).status, 400);
   assert.equal((await f.call("inbox/result", { itemId: "item-1", outcome: "submitted" })).status, 409);
@@ -217,6 +217,22 @@ test("an inbox read may carry the mode the mod read from its engine, and nothing
   assert.equal((await f.call("inbox?session=cli-mode&mode=plan&mode=default")).status, 400);
   assert.equal(f.inbox.reportsMode("cli-other"), false);
 });
+
+test("a claim may name the offer's revision, and one for an offer since replaced is refused", async t => {
+  const f = await fixture(t);
+  void f.inbox.offer({ sessionId: "cli-rev", itemId: "item-r", text: "x", offeredAt: 1 }, 1000);
+  const first = (await (await f.call("inbox?session=cli-rev")).json() as { offers: { rev: number }[] }).offers[0]!.rev;
+  // Send Now replaces the queue's offer of the same message.
+  f.inbox.withdraw("item-r");
+  const replaced = f.inbox.offer({ sessionId: "cli-rev", itemId: "item-r", text: "x", offeredAt: 2, steer: true, sentAt: 2 }, 1000);
+  for (const bad of [0, -1, 1.5, "1"]) assert.equal((await f.call("inbox/claim", { itemId: "item-r", rev: bad })).status, 400);
+  assert.equal((await f.call("inbox/claim", { itemId: "item-r", rev: first })).status, 409);
+  const second = (await (await f.call("inbox?session=cli-rev")).json() as { offers: { rev: number }[] }).offers[0]!.rev;
+  assert.ok(second > first);
+  assert.equal((await f.call("inbox/claim", { itemId: "item-r", rev: second })).status, 200);
+  assert.equal(await replaced, "claimed");
+});
+
 
 test("a failed inbox result carries its reason class, and the log has one line per offer, claim and result without the text", async t => {
   const f = await fixture(t);

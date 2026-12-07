@@ -182,7 +182,7 @@ export class LocalControl {
         try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid inbox request" }); return; }
         const result = route.endsWith("/result");
         if (!validInboxAction(raw, result)) { json(res, 400, { error: "invalid inbox request" }); return; }
-        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason) : this.opts.inbox.claim(raw.itemId);
+        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason) : this.opts.inbox.claim(raw.itemId, raw.rev);
         json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "offer unavailable" });
         return;
       }

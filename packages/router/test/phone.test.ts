@@ -93,6 +93,11 @@ test("inbox routes validate, forward only their own requests and preserve host r
   const reasoned = await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
   assert.equal(reasoned.status, 200);
   assert.deepEqual(calls[3], { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
+  // A claim may name the offer's revision (a positive whole number), and goes to the host as sent.
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body: '{"itemId":"one","rev":3}' })).status, 409);
+  assert.deepEqual(calls[4], { url: "http://127.0.0.1:18797/local/inbox/claim", method: "POST", body: '{"itemId":"one","rev":3}' });
+  for (const body of ['{"itemId":"a","rev":0}', '{"itemId":"a","rev":1.5}', '{"itemId":"a","rev":"3"}']) assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body })).status, 400);
+  assert.equal(calls.length, 5);
 });
 
 test("the inbox poll forwards what the mod announced, and nothing else", async t => {
