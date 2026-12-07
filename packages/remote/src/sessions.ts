@@ -2314,6 +2314,17 @@ export class Sessions {
       this.modConnected(desktopId) && !this.stopHolds(desktopId) && this.receipts.status(`send:${id}:${item.id}`) === null;
   }
 
+  /**
+   * A queued text, photo or slash command of a Remote Control app session that waits for its mod (desktop_waiting:
+   * the mod gave it back unrun, `late`) and has no other way in: the bridge drops what the host posts (#177), so
+   * the drain leaves it queued for the mod rather than failing it as offline. A session Ripple started in a Remote
+   * Control environment keeps its bridge send.
+   */
+  private waitsForMod(id: string, desktopId: string, item: QueueItem): boolean {
+    const kind = modItemKind(item.text, item.attachments);
+    return item.wait === "desktop_waiting" && (kind === "prompt" || kind === "command") && this.rcAppSession(id, desktopId) && !this.records.get(id)?.environmentBridgeId;
+  }
+
   /** Text, photos or a slash command for a Remote Control session whose mod answers now. */
   private rcModItem(id: string, desktopId: string, text: string, attachments: readonly { mediaType?: string }[]): boolean {
     const kind = this.modKind(id, desktopId, text, attachments);
@@ -2514,6 +2525,10 @@ export class Sessions {
     }
     // A steer nobody took waits for the turn to end, as any message sent into a busy session did: it never goes another way.
     if (steer) { if (this.sendQueue.wait(id, head.id, "desktop_busy")) this.opts.onSessions(); return; }
+    // A Remote Control session's message the mod gave back (`late`: queued again as desktop_waiting) waits for the
+    // mod, offered again on a later drain, while the mod is away or its offer expired: the bridge's post would fail
+    // it as offline and hold the queue on a failure the mod's return never clears (red team 2026-12-08).
+    if (this.waitsForMod(id, desktopId, head)) return;
     await this.dispatchQueued(id, head, true, token);
   }
 

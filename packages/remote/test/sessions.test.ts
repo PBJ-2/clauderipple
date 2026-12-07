@@ -4637,6 +4637,32 @@ test("the phone's Stop is offered to the mod dated when the host received it", a
   assert.deepEqual(f.posts, []);
 });
 
+test("a Remote Control message the mod gave back too late waits for the mod while it is away, and is never failed as offline", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "late-away", "Go");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "late-away"));
+  assert.equal(f.sessions.modInbox.claim("late-away"), true);
+  assert.equal(f.sessions.modInbox.result("late-away", "failed", "late"), true);
+  // The mod goes away (its CLI restarts) while the queue offers it again: the offer expires unclaimed.
+  now += 7_000;
+  await delay(150);
+  f.sessions.pollQueued(); await delay(100);
+  const row = () => f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row()?.id, "late-away");
+  assert.equal(row()?.error, undefined, "not failed as offline");
+  assert.equal(row()?.wait, "desktop_waiting");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined, "the queue is not held on a failure the mod's return never clears");
+  assert.deepEqual(f.posts, []);
+  // The mod comes back: the queue offers it by itself.
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "late-away", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
 test("Send Now of a failed head the mod answers too late ends the failure hold, so the queue goes on", async t => {
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
