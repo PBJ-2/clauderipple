@@ -2003,7 +2003,8 @@ let stopsPolling = false
  * expired unread after 6 s while a steer waited, and the turn ran on (red team 2026-12-08). The read is marked
  * `stops` (the host's STOPS_ONLY): it keeps the Stop's route alive without telling the host the mod would take a
  * message now; a message offered meanwhile would expire unclaimed, so the host keeps it waiting instead. Everything
- * else stays for the inbox run, which takes one thing at a time, in order.
+ * else stays for the inbox run, which takes one thing at a time, in order. Results the host has not taken are sent
+ * again here too (the inbox run does so only when it is free).
  */
 async function pollPhoneStops($: EngineInterface): Promise<void> {
   if (stopsPolling) return
@@ -2013,6 +2014,9 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
     if (await $.clock.now() < inboxRetryAt) return
     const session = await $.session.id()
     const admin = await adminUrl($)
+    // Results the host did not take go again from here too: a Stop's result lost while the inbox run is blocked behind a
+    // steer would otherwise wait for that run to end, and the host gives the Stop up as unknown though it ran.
+    await sendUnsentResults($, admin)
     // It names what the mod holds too: a steer the engine holds is what keeps the inbox run busy.
     const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops${await modeParam($)}${holdingParam(session)}`)
     if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)

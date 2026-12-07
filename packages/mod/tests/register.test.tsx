@@ -4658,6 +4658,41 @@ test('a result sent without a claim number by a host that gives none carries non
   await b.clock.advance(1500)
   expect(events).toEqual(['claim:{"itemId":"item-n"}', 'result:{"itemId":"item-n","outcome":"submitted"}'])
 })
+// While a steer holds the inbox run, only a stop-only tick runs: it also sends again a result the host did not take, or a
+// Stop whose result was lost would end as unknown on the host though it ran.
+test('a Stop result the host did not take is sent again by the stop-only tick while the inbox run is blocked', async ($, on) => {
+  const events: string[] = []
+  let enter: (() => void) | undefined
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(resolve => { enter = resolve }) })
+  on('turn.abort', () => ({ value: undefined }))
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  let stopResults = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push(`read:${url.searchParams.get('caps')}:holding=${url.searchParams.get('holding')}`); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    if (url.pathname.endsWith('/result') && String(e.init?.body).includes('abort-1') && ++stopResults === 1) throw new Error('router restarting')
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  await b.clock.advance(1500)
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW }]
+  await b.clock.advance(1500)
+  // The Stop ran, and its result did not get through; the inbox run is still blocked behind the steer.
+  expect(stopResults).toBe(1)
+  expect(events.filter(e => e.startsWith('result:'))).toEqual([])
+  events.length = 0
+  for (let tick = 0; tick < 5; tick++) await b.clock.advance(1500)
+  expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}'])
+  expect(stopResults).toBe(2)
+  // Every read from a stop-only tick names the Stop as held until the host has it.
+  expect(events.filter(e => e.startsWith('read:')).map(e => e.includes('abort-1'))).toEqual([true, true, true, false, false].slice(0, events.filter(e => e.startsWith('read:')).length))
+  enter!()
+  await b.clock.settle()
+  await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'aborted', durationMs: 1, isAborted: true })
+})
 test('a result the host never takes is sent again for ten minutes, then let go: the host decides it as unknown', async ($, on) => {
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
   let offered = true
