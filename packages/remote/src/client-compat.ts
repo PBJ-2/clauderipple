@@ -8,6 +8,13 @@ export function clientFeatures(value: unknown): Set<ClientFeature> {
 
 export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFeature>): SessionEvent {
   let next = event;
+  // An app without genericItemsV1 shows a visible record's words as the one notice it draws as plain text, in the
+  // same place (seq and at kept: no gap in its replay); a record with nothing to show goes as it is, a kind its
+  // timeline does not draw.
+  if (event.kind === "generic_item" && !features.has("genericItemsV1")) {
+    if (event.visibility !== "visible" || !event.preview) return event;
+    return { kind: "notice", code: "desktop_settings_failed", text: event.preview, seq: event.seq, at: event.at };
+  }
   if (!features.has("scopedAlways")) {
     if (event.kind === "permission") {
       const { alwaysAllow: _scope, ...card } = event;

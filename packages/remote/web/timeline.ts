@@ -33,6 +33,9 @@ export type Item =
   | { type: "user"; key: string; ver: string; text: string; images?: ImagePart[]; files?: SessionFile[]; at: number; queued?: "pending" | "sending" | "waiting" | "uploading" | "failed"; /** the host refused it, in the host's own words: it will not go out by itself */ error?: string;
       /** a message the phone is still holding: its photos as they are on the phone, its upload's chunks so far, and the phone's id for it */
       clientMsgId?: string; previews?: string[]; progress?: { sent: number; total: number } }
+  /** A record of a kind the host does not know (genericItemsV1): its words as plain text, `detail` to expand; one
+   * that is not `visible` shows only its kind. Keyed by its record, so a later copy of it replaces it. */
+  | { type: "generic"; key: string; ver: string; sourceKind: string; visibility: "visible" | "unknown" | "diagnostic"; preview?: string; detail?: Text; at: number }
   | { type: "control"; key: string; ver: string; command: ControlCommand; state: "running" | "done" | "failed"; at: number }
   | { type: "assistant"; key: string; ver: string; text: Text; images?: ImagePart[]; files?: SessionFile[]; streaming: boolean; tools: ToolView[]; model: string; at: number }
   | { type: "thinking"; key: string; ver: string; text: Text; streaming: boolean; msg: string; at: number }
@@ -153,6 +156,10 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
           }
         }
         put({ type: "user", key: `u${e.clientMsgId}`, ver: `u${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), at: e.at });
+        break;
+      case "generic_item":
+        put({ type: "generic", key: e.sourceId ? `x${e.sourceId}` : `x#${e.seq}`, ver: `x${e.seq}`, sourceKind: e.sourceKind, visibility: e.visibility,
+          ...(e.preview ? { preview: e.preview } : {}), ...(e.detail !== undefined ? { detail: e.detail } : {}), at: e.at });
         break;
       case "turn":
         finishStream();

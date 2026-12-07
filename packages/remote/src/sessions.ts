@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { EventLog } from "./eventlog.ts";
 import { repairRefusedFiles } from "./file-repair.ts";
 import { narrationBody } from "./narration.ts";
+import { genericBlocks } from "./generic-items.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
@@ -5307,6 +5308,9 @@ export class Sessions {
           const streamedIndex = cur.thinkingBlocks[cur.nextThinkingBlock++] ?? index;
           this.append(r.id, narrationBody(block, id, streamedIndex) ?? { kind: "thinking", msg: id, block: streamedIndex, text: block.thinking });
         });
+        // A block of a kind the host does not know shows as itself (genericItemsV1); SDK messages of an unknown type
+        // stay out: they are the SDK's own control and bookkeeping, with nothing to say whether a person sees them.
+        for (const generic of genericBlocks(message.content ?? [], id)) this.append(r.id, generic);
         const converted = messageContent(message.content, data => this.log(r.id).image(data), { cwd: r.cwd, ...(r.sdkSessionId ? { sessionId: r.sdkSessionId } : {}) });
         if (converted.text) cur.text += (cur.text ? "\n\n" : "") + converted.text;
         cur.images = [...(cur.images ?? []), ...converted.images];

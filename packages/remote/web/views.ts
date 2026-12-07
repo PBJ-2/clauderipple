@@ -387,6 +387,13 @@ export function item(it: TimelineItem, ui: UI): string {
       const q = it.queued ? `<div class="q">${icon.clock(13)}${esc(it.queued === "pending" ? t("queue.pending") : it.queued === "waiting" ? t("queue.waiting") : t("queue.sending"))}</div>` : "";
       return `<div class="msg-user${it.queued ? " queued" : ""}">${esc(it.text)}${images(it.images)}${q}</div>`;
     }
+    case "generic": {
+      // A record of a kind this host does not know: its words as plain text, the rest behind a fold; one whose words
+      // cannot be shown is named by its kind only.
+      if (it.visibility !== "visible" || !it.preview) return `<div class="generic quiet"><code>${esc(it.sourceKind)}</code></div>`;
+      if (it.detail === undefined) return `<div class="generic">${esc(it.preview)}</div>`;
+      return `<details class="generic" data-k="x:${esc(it.key)}"${ui.expanded.has(`x:${it.key}`) ? " open" : ""}><summary>${esc(it.preview)}</summary><div class="tool-out">${esc(textOf(it.detail))}</div></details>`;
+    }
     case "thinking":
       // Its own open state lives beside the group's, so a row redrawn while the text streams (or a
       // conversation opened again) does not fold the person's reading shut.

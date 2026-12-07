@@ -17,6 +17,7 @@ import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
+import { genericBlocks, genericDiagnostic, genericRecord } from "./generic-items.ts";
 export { nextPlan } from "./task-plan.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -425,10 +426,27 @@ class LineCopies {
   }
 }
 
-/** Unknown records and malformed block shapes never become events. `seen` asks the log whether a
- * transcript line was emitted already: such a copy is skipped before anything is converted, so it
- * changes no state, emits no events and writes no blobs. */
-export function transcriptEvents(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): { at: number | null; bodies: EventBody[]; src?: string; srcHash?: number } {
+type Converted = { at: number | null; bodies: EventBody[]; src?: string; srcHash?: number };
+
+/** Known private and bookkeeping records never become events; a record of a kind the host does not know becomes a
+ * `generic_item` (generic-items.ts), and a known one whose shape breaks the conversion becomes a diagnostic item
+ * rather than an exception that stops the rest of the transcript. `seen` asks the log whether a transcript line was
+ * emitted already: such a copy is skipped before anything is converted, so it changes no state, emits no events and
+ * writes no blobs. */
+export function transcriptEvents(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): Converted {
+  try { return convertLine(line, cwd, summarize, sink, subs, seen); }
+  catch (error) {
+    const r = record(line);
+    if (!r || (r.isSidechain === true && !subs?.allowSidechain)) return { at: null, bodies: [] };
+    const time = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+    const src = str(r.uuid);
+    const srcHash = src ? lineFingerprint(r) : 0;
+    const diagnostic: EventBody = { ...genericDiagnostic(r, error), ...(src ? { src, srcHash } : {}) };
+    return { at: Number.isFinite(time) ? time : null, bodies: [diagnostic], ...(src ? { src, srcHash } : {}) };
+  }
+}
+
+function convertLine(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): Converted {
   const r = record(line);
   const bodies: EventBody[] = [];
   if (!r) return { at: null, bodies };
@@ -558,6 +576,8 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         bodies.push({ kind: "subagent", toolUseId: b.id, sub: `sub-${b.id}`, description: running.description, model: running.model, ...effortField(info), ...backgroundField(running), status: "running", steps: running.steps });
       }
     }
+    // A block of a kind the host does not know shows as itself, before the message's words and calls.
+    bodies.push(...genericBlocks(message.content, msg, sidechain));
     const body = messageContent(message.content, sink, scope);
     const delivered = tools.flatMap(tool => tool.files ?? []);
     body.images.push(...fileImages(delivered));
@@ -570,6 +590,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
     bodies.push({ kind: "result", ok, ...(!ok ? { error: str(r.result) || str(r.subtype) } : {}), ms: typeof r.duration_ms === "number" ? r.duration_ms : 0, turns: typeof r.num_turns === "number" ? r.num_turns : 0 });
   } else if (r.type === "system" && r.subtype === "turn_duration" && typeof r.durationMs === "number") {
     bodies.push({ kind: "result", ok: true, ms: r.durationMs, turns: 1 });
+  } else {
+    const generic = genericRecord(r);
+    if (generic) bodies.push(generic);
   }
   // Only the last body carries the line it came from, so the log answers `lineSeen` for that uuid
   // once every event of the line is written. A crash between them leaves the line unseen and a

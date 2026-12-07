@@ -273,7 +273,30 @@ export type EventBody = MessageImages & {
   | { kind: "result"; ok: boolean; error?: string; ms: number; turns: number }
   | { kind: "state"; state: SessionState; detail?: string }
   | { kind: "figures"; figures: Figures }
-  | { kind: "notice"; code: NoticeCode; text?: string });
+  | { kind: "notice"; code: NoticeCode; text?: string }
+  | GenericItemBody);
+
+/**
+ * A transcript record of a kind this host does not know (genericItemsV1), so an engine update shows something rather
+ * than nothing. Only allowlisted parts travel: the record's kind and id, and visible text cut to GENERIC_PREVIEW_CHARS
+ * (and GENERIC_DETAIL_CHARS), credentials masked. `visible`: the record says it is shown (its preview is its words);
+ * `unknown`: nothing says whether it is shown, so only its kind travels; `diagnostic`: a known kind whose shape could
+ * not be read (`detail` says why, never the record's content). A client without the feature gets a plain notice for a
+ * visible one (client-compat.ts); an older timeline ignores the kind.
+ */
+export interface GenericItemBody {
+  kind: "generic_item";
+  /** the record's own kind, e.g. `system:new_subtype` or `assistant.block:new_block` ([\w.:-], at most 64 characters) */
+  sourceKind: string;
+  /** the transcript line's uuid, when it has one: the item's identity, so a later copy replaces it */
+  sourceId?: string;
+  scope: "main" | "sidechain";
+  visibility: "visible" | "unknown" | "diagnostic";
+  preview?: string;
+  detail?: Text;
+}
+export const GENERIC_PREVIEW_CHARS = 280;
+export const GENERIC_DETAIL_CHARS = 4000;
 
 export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_unavailable" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_handoff_login" | "desktop_settings_failed" | "desktop_approval";
 
@@ -574,7 +597,7 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
