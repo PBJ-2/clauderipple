@@ -140,17 +140,62 @@ export function redactSecrets(text: string): string {
 // Whole words only: `tokens`, `author`, `passes` are not keys of a secret.
 const CREDENTIAL_KEY = String.raw`(?:[A-Za-z0-9]+[_-])*(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|credentials?|cookie|session[_-]?id)(?:[_-][A-Za-z0-9]+)*`;
 // key: value, "key": "value", 'key' => 'value', key=value, and JSON escaped inside a string (\"key\":\"value\").
-const KEYED_SECRET = new RegExp(String.raw`(?<![A-Za-z0-9_-])(\\?["']?)(${CREDENTIAL_KEY})(\\?["']?)(\s*(?:=>|[:=])\s*)(\\"[^"\\]*(?:\\"|$)|"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;}&"'\\]+)`, "gi");
+// Only the key and the sign after it: the value is read by `credentialValueEnd`, which honors escapes inside quotes.
+const CREDENTIAL_LEAD = new RegExp(String.raw`(?<![A-Za-z0-9_-])\\?["']?${CREDENTIAL_KEY}\\?["']?\s*(?:=>|[:=])\s*`, "gi");
+const BARE_VALUE = /[^\s,;}&"'\\]+/y;
+
+/**
+ * Where the value that starts at `from` ends, and the quote it is written in. A quoted value runs to its closing quote,
+ * stepping over escaped characters (`"ab\"cd"`); one escaped inside a JSON string (`\"ab\\\"cd\"`) is read on the
+ * unescaped characters. An unclosed value runs to the end of the text. Null when no value starts there.
+ */
+function credentialValueEnd(text: string, from: number): { end: number; quote: string } | null {
+  if (text.startsWith('\\"', from)) {
+    // One level of escaping: each `\x` stands for `x`, and the inner string is read on those characters.
+    let i = from + 2;
+    let escaped = false;
+    while (i < text.length) {
+      const char = text[i] === "\\" && i + 1 < text.length ? text[i + 1]! : text[i]!;
+      const start = i;
+      i += text[i] === "\\" && i + 1 < text.length ? 2 : 1;
+      if (escaped) { escaped = false; continue; }
+      if (char === "\\") escaped = true;
+      else if (char === '"' && text[start] === "\\") return { end: i, quote: '\\"' };
+    }
+    return { end: text.length, quote: '\\"' };
+  }
+  const quote = text[from];
+  if (quote === '"' || quote === "'") {
+    let i = from + 1;
+    while (i < text.length) {
+      if (text[i] === "\\") { i += 2; continue; }
+      if (text[i] === quote) return { end: i + 1, quote };
+      i++;
+    }
+    return { end: text.length, quote };
+  }
+  BARE_VALUE.lastIndex = from;
+  return BARE_VALUE.test(text) ? { end: BARE_VALUE.lastIndex, quote: "" } : null;
+}
 
 /**
  * redactSecrets, and also the value of any credential-like key however it is written (`"password":"hunter2"`,
  * `token: abc`, `api_key=…`). For words that go to every list watcher (the live line's caption, a call's summary).
  */
 export function redactCredentials(text: string): string {
-  return redactSecrets(text).replace(KEYED_SECRET, (_all, open: string, key: string, close: string, gap: string, value: string) => {
-    const quote = value.startsWith('\\"') ? '\\"' : value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
-    return `${open}${key}${close}${gap}${quote}${MASK}${quote}`;
-  });
+  const source = redactSecrets(text);
+  let out = "";
+  let from = 0;
+  CREDENTIAL_LEAD.lastIndex = 0;
+  for (let lead = CREDENTIAL_LEAD.exec(source); lead; lead = CREDENTIAL_LEAD.exec(source)) {
+    const valueStart = lead.index + lead[0].length;
+    const value = credentialValueEnd(source, valueStart);
+    if (!value) continue;
+    out += source.slice(from, valueStart) + value.quote + MASK + value.quote;
+    from = value.end;
+    CREDENTIAL_LEAD.lastIndex = Math.max(value.end, CREDENTIAL_LEAD.lastIndex);
+  }
+  return out + source.slice(from);
 }
 
 /** A file as the folder-relative path (the host already made it so); the last segments when it is long or outside the folder. */

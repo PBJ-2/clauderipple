@@ -598,6 +598,17 @@ test("a credential written as a key and its value is hidden however it is quoted
   ];
   for (const text of leaks) assert.doesNotMatch(redactCredentials(text), /hunter2/, text);
   assert.equal(redactCredentials(`{"client_secret":"hunter2","user":"bob"}`), `{"client_secret":"***","user":"bob"}`);
+  // A quote escaped inside the value does not end it, in every quoting.
+  const escaped: Array<[string, string]> = [
+    [`{"password":"ab\\"hunter2"}`, `{"password":"***"}`],
+    [`{"password":"ab\\\\"}, "user":"bob"`, `{"password":"***"}, "user":"bob"`],
+    [`'secret' => 'ab\\'hunter2'`, `'secret' => '***'`],
+    [`curl -d '{\\"token\\":\\"ab\\\\\\"hunter2\\"}' x`, `curl -d '{\\"token\\":\\"***\\"}' x`],
+    [`"{\\"token\\":\\"ab\\\\\\\\\\",\\"user\\":\\"bob\\"}"`, `"{\\"token\\":\\"***\\",\\"user\\":\\"bob\\"}"`],
+    [`{"password":"ab\\"hunter2`, `{"password":"***"`],
+    [`{"token":"a\\"b","api_key":"c\\"hunter2"}`, `{"token":"***","api_key":"***"}`],
+  ];
+  for (const [text, want] of escaped) assert.equal(redactCredentials(text), want, text);
   // Words that only look like a key are left alone.
   for (const text of ["Counting tokens: 500", "author: kim", "OAuth: on", "Reading src/auth/token.ts"]) assert.equal(redactCredentials(text), text);
   const { s } = store();
