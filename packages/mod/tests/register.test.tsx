@@ -7,7 +7,7 @@ import { QUICK_PROMPT } from '../hooks/handoff'
 import { steersTurn, stopsTurn } from '../hooks/inbox'
 import { childIdOf, imagesMayRide } from '../hooks/desktop-create'
 import { CACHE_MEMORY_PREFIX } from '../hooks/cache'
-import { utf8Bytes } from '../hooks/desktop-activity'
+import { ActivityRecorder, utf8Bytes } from '../hooks/desktop-activity'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -5758,6 +5758,33 @@ test('live activity: a host that answers holding fewer running calls than it too
   held = 1
   await b.clock.advance(60_000)
   await call
+})
+
+test('live activity: an answer that lands after its rows were evicted does not keep their keys', async () => {
+  // The recorder alone, at its transport: the push's answer is held until the rows it carried have been evicted.
+  const timers: (() => Promise<void> | void)[] = []
+  let answer: (value: { status: number; running: number }) => void = () => {}
+  const bodies: string[] = []
+  const recorder = new ActivityRecorder({
+    now: async () => NOW, after: (_ms, fn) => { timers.push(fn) }, session: async () => ({ id: 'cli-1', cwd: '/work' }),
+    post: body => { bodies.push(body); return new Promise(resolve => { answer = resolve }) }, generation: () => 0,
+  }, 'p-test')
+  const run = async () => { await recorder.idle(); for (const fn of timers.splice(0)) await fn() }
+  recorder.toolStart('toolu_early', 'Read', { file_path: '/work/a.md' })
+  await recorder.idle()
+  const flushing = run()
+  for (let i = 0; i < 50 && !bodies.length; i++) await Promise.resolve()
+  expect(bodies).toHaveLength(1)
+  // Past the rows kept while the push is in flight: the early row is evicted before its answer lands.
+  for (let i = 0; i < 120; i++) recorder.toolStart(`toolu_${i}`, 'Read', { file_path: `/work/${i}.md` })
+  await recorder.idle()
+  answer({ status: 200, running: 1 })
+  await flushing
+  const internals = recorder as unknown as { rows: Map<string, unknown>; sent: Map<string, number>; sentRunning: Set<string> }
+  expect(internals.rows.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sentRunning.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sent.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sentRunning.size).toBeLessThanOrEqual(internals.rows.size)
 })
 
 test('live activity: a worker\'s calls are scoped by the Agent call that started it, the id the phone\'s worker view knows', async ($, on) => {

@@ -576,6 +576,9 @@ export class ActivityRecorder {
     // was made; an end queued while it was in flight is a later one, and it goes in the next push.
     const taken = () => {
       for (const [key, row] of rows) {
+        // A row evicted (or dropped with its conversation) while the push was in flight is not tracked again: the
+        // late answer would put its key back for good, and the sets would grow past the rows kept.
+        if (!this.rows.has(key)) continue
         this.sent.set(key, row.version)
         if (row.state === 'running') this.sentRunning.add(key); else this.sentRunning.delete(key)
       }
