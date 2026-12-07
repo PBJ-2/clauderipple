@@ -205,6 +205,39 @@ test("a sleep the OS announces takes the watch away at once, and nothing re-arms
   assert.equal(closed.watch.sleeping(), false);
 });
 
+test("a lid opened and used re-arms the watch at once; a dark wake with no input keeps the hold (macOS)", () => {
+  let inputAt = 0;
+  const f = fakeWatch({ userIdle: () => f.now() - inputAt });
+  inputAt = f.now();
+  f.tick();
+  assert.equal(f.sent.at(-1)?.t, "watch", "a long turn has the watch armed");
+  // The lid closes for 20 s; the wake is seen on the next tick, and nobody has touched anything yet.
+  f.sleep(20_000, true);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" });
+  // The relay's socket comes back while the room is still holding an outage from before.
+  const firedAt = f.now() - 60_000;
+  f.watch.hello(firedAt);
+  assert.deepEqual(f.recovered, [], "nothing said before anyone is seen at the computer");
+  // The person types: the next tick trusts the wake, re-arms, and says the outage is over once.
+  f.advance(3_000);
+  inputAt = f.now();
+  f.advance(WATCH_TICK_MS - 3_000);
+  f.tick();
+  assert.equal(f.recovered.length, 1);
+  assert.deepEqual(f.sent.filter((m) => m.t === "cleared"), [{ t: "cleared", firedAt }]);
+  assert.equal(f.sent.at(-1)?.t, "watch", "re-armed long before WATCH_SETTLE_MS, so a Wi-Fi drop now is reported");
+
+  // A dark wake: the lid stays shut, the last input is from before the sleep, so the hold stays.
+  f.sleep(10 * 60_000, true);
+  f.tick();
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" });
+  awake(f, WATCH_SETTLE_MS - WATCH_TICK_MS);
+  assert.deepEqual(f.sent.at(-1), { t: "unwatch" }, "no input since the wake: not re-armed inside the hold");
+  awake(f, WATCH_TICK_MS);
+  assert.equal(f.sent.at(-1)?.t, "watch", "re-armed once settled, as before");
+});
+
 test("the kernel's sleep record is read as sleep/wake times and only its change counts", () => {
   const text = "{ sec = 1796648171, usec = 264623 } Mon Dec  7 21:56:11 2026\n{ sec = 1796648171, usec = 393168 } Mon Dec  7 21:56:11 2026\n";
   assert.equal(parseWakeTime(text), 1796648171393);

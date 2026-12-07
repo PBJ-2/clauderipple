@@ -9,6 +9,7 @@
 // meets active work in each occurrence while this computer holds it. Both use ExpoNotifier's send
 // path and fixed copy from OUTAGE_COPY.
 import { execFileSync } from "node:child_process";
+import { hidIdleMs } from "./away.ts";
 import { readJson, writeFileAtomic } from "./fsutil.ts";
 import { WATCH_RENEW_MS, WATCH_RENEW_SLOW_MS, WATCH_SETTLE_MS, WATCH_SLEEP_SKEW_MS, WATCH_TICK_MS, WATCH_TOKENS_MAX, WATCH_WAKE_GAP_MS, outageMinutes } from "./protocol.ts";
 import type { HostControlMsg } from "./protocol.ts";
@@ -38,6 +39,13 @@ export interface WatchDeps {
   /** The kernel's record of the last sleep/wake (macOS `kern.sleeptime`/`kern.waketime`, macLastWake),
    * or null when unreadable. Only a change matters: every sleep, dark wakes included, writes a new value. */
   lastWake?: () => number | null;
+  /**
+   * Milliseconds since the last keyboard, trackpad or mouse input (macOS `HIDIdleTime`, macUserIdle),
+   * or null when unreadable. Input after a wake was seen means a person opened the computer: a real
+   * wake, trusted with the watch at once. A closed lid's dark wakes have no input, so they keep the
+   * WATCH_SETTLE_MS hold. Left out (Linux, Windows), every wake waits WATCH_SETTLE_MS.
+   */
+  userIdle?: () => number | null;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
   log?: (line: string) => void;
@@ -227,9 +235,22 @@ export class RelayWatch {
     if (wake !== null) this.wakeMark = wake;
   }
 
-  /** The computer has not slept in this process, or has stayed awake WATCH_SETTLE_MS since it woke. */
+  /**
+   * The computer has not slept in this process, has stayed awake WATCH_SETTLE_MS since it woke, or
+   * someone has used its keyboard or pointer since the wake was seen. Without the last test a lid
+   * closed for 20 s during a long turn left the watch off for two minutes after it was opened, and
+   * a network lost then went unreported while work ran. Only input after `wokeAt` counts: both
+   * readings are taken awake, so it holds whether or not the idle counter ran during the sleep.
+   */
   private settled(now: number): boolean {
-    return this.wokeAt === null || now - this.wokeAt >= WATCH_SETTLE_MS;
+    if (this.wokeAt === null || now - this.wokeAt >= WATCH_SETTLE_MS) return true;
+    if (!this.deps.userIdle || now <= this.wokeAt) return false;
+    let idle: number | null = null;
+    try { idle = this.deps.userIdle(); } catch { /* unreadable: wait as before */ }
+    if (idle === null || !Number.isFinite(idle) || idle >= now - this.wokeAt) return false;
+    this.log("watch: someone is using the computer since it woke; it counts as settled");
+    this.wokeAt = null;
+    return true;
   }
 
   private tokensKey(): string {
@@ -292,6 +313,16 @@ export function parseWakeTime(text: string): number | null {
  */
 export function macLastWake(): number | null {
   try { return parseWakeTime(execFileSync("/usr/sbin/sysctl", ["-n", "kern.sleeptime", "kern.waketime"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] })); }
+  catch { return null; }
+}
+
+/**
+ * Milliseconds since the last keyboard, trackpad or mouse input on macOS (`HIDIdleTime`, readable
+ * without privileges), null when unreadable. Asked only while the computer has just woken, at
+ * most once a tick; the narrowed query takes ~20 ms.
+ */
+export function macUserIdle(): number | null {
+  try { return hidIdleMs(execFileSync("/usr/sbin/ioreg", ["-r", "-c", "IOHIDSystem", "-k", "HIDIdleTime", "-d", "1"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] })); }
   catch { return null; }
 }
 
