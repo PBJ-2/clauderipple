@@ -262,6 +262,7 @@ async function runHost(): Promise<void> {
       inbox: live.modInbox,
       settingsJobs: live.settingsJobs,
       mod: live,
+      launches: live,
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),

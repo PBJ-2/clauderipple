@@ -16,7 +16,7 @@ import { HostServer } from "../src/server.ts";
 import { ExpoNotifier } from "../src/expo-push.ts";
 import { posixModes } from "../../../test/capabilities.ts";
 
-async function fixture(t: import("node:test").TestContext, relay?: string, listen = "127.0.0.1", mod?: import("../src/local-control.ts").ModHost) {
+async function fixture(t: import("node:test").TestContext, relay?: string, listen = "127.0.0.1", mod?: import("../src/local-control.ts").ModHost, launches?: import("../src/local-control.ts").LaunchHost) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-local-"));
   const cfg = loadConfig(dir);
   if (relay) cfg.relay = relay;
@@ -29,7 +29,7 @@ async function fixture(t: import("node:test").TestContext, relay?: string, liste
   const inbox = new ModInbox(() => true, (_offer, outcome, reason) => outcomes.push(reason ? `${outcome}:${reason}` : outcome), undefined, undefined, undefined, line => logs.push(line));
   const settingsJobs = new SettingsJobs();
   t.after(() => { inbox.close(); settingsJobs.close(); });
-  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "public-key", inbox, settingsJobs, phones: () => host.phones(), rotate: token => host.rotateToken(token), ...(mod ? { mod } : {}) });
+  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "public-key", inbox, settingsJobs, phones: () => host.phones(), rotate: token => host.rotateToken(token), ...(mod ? { mod } : {}), ...(launches ? { launches } : {}) });
   host = new HostServer({
     listen, port: 0, token: cfg.token, webDir: fileURLToPath(new URL("../web", import.meta.url)),
     sessions: { list: () => [], groups: () => undefined, pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, watchAttached: () => {} } as never,
@@ -432,4 +432,28 @@ test("settings validates before saving, preserves secrets and distinguishes runn
   assert.equal(pending.settings.relay, saved.relay);
   assert.deepEqual(await (await f.call("settings", { relay: "off", bind: "local" })).json(), { restartRequired: false });
   assert.equal(loadConfig(f.dir, false).relay, undefined);
+});
+
+test("launch offers ride only a launch-capable inbox read, never a read for a Stop alone; claims and results are validated on their own", async t => {
+  const { LaunchOffers, LAUNCH_BACKGROUND } = await import("../src/desktop-create.ts");
+  const offers = new LaunchOffers(() => true);
+  const results: unknown[] = [];
+  const launches = { launchOffers: offers, launchClaim: (id: string, rev?: number, decline?: "mode") => decline ? offers.decline(id, decline, rev) : offers.claim(id, rev),
+    launchResult: (body: unknown) => { results.push(body); return true; } };
+  t.after(() => offers.close());
+  const f = await fixture(t, undefined, "127.0.0.1", undefined, launches as never);
+  void offers.offer({ launchId: "launch-1", sessionId: "parent", cwd: "/w", title: "t", prompt: "private words", background: LAUNCH_BACKGROUND, expect: {} }, 5_000);
+  const read = async (caps: string) => await (await f.call(`inbox?session=parent&caps=${caps}`)).json() as { offers: unknown[]; launches?: { launchId: string; rev: number }[] };
+  assert.equal((await read("command,steer")).launches, undefined, "an older mod is offered none");
+  assert.equal((await read("command,steer,launch,stops")).launches, undefined, "a read for a Stop alone is offered none");
+  const [offer] = (await read("command,steer,launch")).launches!;
+  assert.equal(offer!.launchId, "launch-1");
+  assert.equal((await f.call("launch/claim", { launchId: "launch-1", rev: offer!.rev, extra: 1 })).status, 400);
+  assert.equal((await f.call("launch/claim", { itemId: "launch-1" })).status, 400);
+  assert.equal((await f.call("launch/claim", { launchId: "launch-1", rev: offer!.rev })).status, 200);
+  assert.equal((await f.call("launch/claim", { launchId: "launch-1", rev: offer!.rev })).status, 409, "claimed once");
+  assert.equal((await f.call("launch/result", { launchId: "launch-1", outcome: "started" })).status, 400, "a start names its child");
+  assert.equal((await f.call("launch/result", { launchId: "launch-1", outcome: "started", childId: "local_abc", detached: true })).status, 200);
+  assert.deepEqual(results, [{ launchId: "launch-1", outcome: "started", childId: "local_abc", detached: true }]);
+  assert.equal(f.logs.join("\n").includes("private words"), false);
 });

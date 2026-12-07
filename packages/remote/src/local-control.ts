@@ -5,7 +5,8 @@ import type http from "node:http";
 import qrcode from "qrcode-generator";
 import { DEFAULT_RELAY, loadConfig, newToken, normalizeRelay, pairingUrl, relayPairingUrl, resolveBind, saveConfig, tokenMatches } from "./config.ts";
 import type { HostConfig } from "./config.ts";
-import { MOD_HOLDING, MOD_MODE, validInboxAction, type ModInbox } from "./mod-inbox.ts";
+import { MOD_HOLDING, MOD_MODE, STOPS_ONLY, validInboxAction, type ModInbox } from "./mod-inbox.ts";
+import { LAUNCH_CAP, validLaunchClaim, validLaunchResult, type LaunchDecline, type LaunchOffer, type LaunchResultBody } from "./desktop-create.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
 
@@ -26,6 +27,8 @@ export interface LocalControlOptions {
   settingsJobs?: SettingsJobs;
   /** The Claude app sessions' mod: its approvals (classic.PermissionRequest) and its own /clear moves. */
   mod?: ModHost;
+  /** Desktop-first create: the launch offers a parent's mod reads with its inbox, its claims and its results. */
+  launches?: LaunchHost;
   /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
    * True once the `unwatch` has left this process, not when it was only queued. */
   sleeping?(): boolean | Promise<boolean>;
@@ -39,6 +42,13 @@ export interface ModHost {
   /** The hook is done with its ask. An ask the phone answered first comes back with its answer (the hook applies it). */
   modApprovalDone(askId: string): { answer?: ApprovalAnswer };
   reportMoved(itemId: string, from: string, to: string): boolean;
+}
+
+/** What the mod reports about the Claude app sessions it starts for phone creates (Sessions, desktop-create.ts). */
+export interface LaunchHost {
+  launchOffers: { pending(sessionId: string): LaunchOffer[] };
+  launchClaim(launchId: string, rev?: number, decline?: LaunchDecline): boolean;
+  launchResult(body: LaunchResultBody): boolean;
 }
 
 /** A mod's approval request carries the tool's whole input (a Write's content): larger than the settings cap. */
@@ -142,8 +152,12 @@ export class LocalControl {
         // `holding` is what the mod has claimed and not yet answered: a held steer is waited for only while it says so.
         const holding = url.searchParams.getAll("holding");
         if (holding.length > 1 || holding.length === 1 && !MOD_HOLDING.test(holding[0]!)) { json(res, 400, { error: "invalid holding" }); return; }
-        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean), modes[0], holding.length ? holding[0]!.split(",").filter(Boolean) : undefined);
-        json(res, 200, { offers: this.opts.inbox.pending(session) });
+        const caps = (url.searchParams.get("caps") ?? "").split(",").filter(Boolean);
+        this.opts.inbox.listen(session, Date.now(), caps, modes[0], holding.length ? holding[0]!.split(",").filter(Boolean) : undefined);
+        // Launch offers go only to a mod that said it starts sessions, and never in a read for a Stop alone (its inbox
+        // run is busy, and a launch is no stop). An older mod's read carries none: the field is new, and it ignores it.
+        const launches = this.opts.launches && caps.includes(LAUNCH_CAP) && !caps.includes(STOPS_ONLY) ? this.opts.launches.launchOffers.pending(session) : [];
+        json(res, 200, { offers: this.opts.inbox.pending(session), ...(launches.length ? { launches } : {}) });
         return;
       }
       if (route.startsWith("/local/mod/") && this.opts.mod) {
@@ -189,6 +203,15 @@ export class LocalControl {
         // A claim's answer carries its number: the mod echoes it on the result, so a result sent again cannot settle a later claim.
         const claim = ok && !result ? this.opts.inbox.claimToken(raw.itemId) : undefined;
         json(res, ok ? 200 : 409, ok ? { ok: true, ...(claim !== undefined ? { claim } : {}) } : { error: "offer unavailable" });
+        return;
+      }
+      if ((route === "/local/launch/claim" || route === "/local/launch/result") && req.method === "POST" && this.opts.launches) {
+        let raw: unknown;
+        try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid launch request" }); return; }
+        const result = route.endsWith("/result");
+        if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { json(res, 400, { error: "invalid launch request" }); return; }
+        const ok = result ? this.opts.launches.launchResult(raw as LaunchResultBody) : this.opts.launches.launchClaim((raw as { launchId: string }).launchId, (raw as { rev?: number }).rev, (raw as { decline?: LaunchDecline }).decline);
+        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "launch unavailable" });
         return;
       }
       if (route === "/local/status" && req.method === "GET") {

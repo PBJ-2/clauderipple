@@ -401,6 +401,12 @@ export interface SessionSummary {
    * last, for ten minutes. They leave no line in the conversation to match, so a phone drops its bubble for one
    * (the Claude app shows nothing for them either). Absent when none and on older hosts. */
   ran?: string[];
+  /** A session the phone created in the Claude app (desktop-first create): `starting` before the app started it,
+   * `started` once it did (its row not yet following the app's), `ready` once it does, `failed` when the app refused
+   * or the host restarted before it was offered, `unknown` when nobody can tell whether the app started one (look in
+   * the Claude app; it is never started again). `nested`: the app keeps it under the session that started it. Absent
+   * for every other session and on older hosts. A client keeps the composer's input off until `ready`. */
+  desktopCreate?: { phase: "starting" | "started" | "ready" | "failed" | "unknown"; nested?: true };
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;

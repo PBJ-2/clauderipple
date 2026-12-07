@@ -29,7 +29,8 @@ export const MOD_HOLDING = /^(?:[\w-]{1,100}(?:,[\w-]{1,100}){0,19})?$/;
  */
 export const MOD_MODE_RECENT_MS = 30_000;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
-export const MOD_CAPS: readonly string[] = ["command", "steer"];
+/** `launch`: it can start a Claude app session for a phone create (desktop-create.ts); its inbox read then carries `launches`. */
+export const MOD_CAPS: readonly string[] = ["command", "steer", "launch"];
 /**
  * Not a capability: the mod adds it to a read it makes only for a Stop, beside an inbox run that is still busy
  * (a steer waiting for the turn's next step, a slow submit hook). Such a read keeps the Stop's route alive but
@@ -232,6 +233,11 @@ export class ModInbox {
   /** The mod claimed or reported on one of this session's offers: it is still there, whether or not it polled meanwhile. */
   private touch(sessionId: string): void {
     if (this.active.has(sessionId)) this.active.set(sessionId, Math.max(this.active.get(sessionId) ?? 0, this.clock()));
+  }
+
+  /** The sessions whose mod's inbox run read its inbox within MOD_CONNECTED_MS (`listening`), oldest read first. */
+  listeners(now: number): string[] {
+    return [...this.heard].filter(([, at]) => now - at <= MOD_CONNECTED_MS).map(([session]) => session);
   }
 
   /** Whether the session's mod's inbox run has read its inbox within MOD_CONNECTED_MS, healthy or not: it takes a message now. */

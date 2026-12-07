@@ -23,6 +23,19 @@ export class DesktopSettings {
 
   appSessionIdFor(cliSessionId: string): string | undefined { return this.appSettingsFor(cliSessionId)?.appSessionId; }
 
+  /**
+   * The CLI id the app's own record for `appSessionId` names now, or undefined (no record yet, or no CLI id in it). A
+   * child started a moment ago gets its record then: a miss reads the folder again, at most every 250 ms.
+   */
+  cliSessionIdFor(appSessionId: string): string | undefined {
+    const find = (): string | undefined => [...this.current].find(([, settings]) => settings.appSessionId === appSessionId)?.[0];
+    if (this.now() - this.at >= 3000) this.refresh();
+    const found = find();
+    if (found || this.now() - this.at < 250) return found;
+    this.refresh();
+    return find();
+  }
+
   appSettingsFor(cliSessionId: string): AppSettings | undefined {
     if (this.now() - this.at >= 3000) this.refresh();
     const value = this.current.get(cliSessionId);
