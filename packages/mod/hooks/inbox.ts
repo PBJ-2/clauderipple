@@ -11,3 +11,16 @@
 export function steersTurn(offer: { steer?: unknown; sentAt?: unknown }, turn: number | null): boolean {
   return offer.steer === true && typeof offer.sentAt === 'number' && Number.isFinite(offer.sentAt) && turn !== null && turn <= offer.sentAt
 }
+
+/**
+ * Whether the phone's Stop stops the main turn running now. Only a turn that already ran when the host received
+ * the Stop (`sentAt`, on this computer's clock): when that turn ended and another started before the mod claimed
+ * the offer, the Stop was not meant for it, and the mod reports no turn. An undated offer (a host that predates
+ * `sentAt`) stops what runs, as before; a malformed date stops nothing.
+ * `turn`: when the main turn the mod saw start began, or null with none running.
+ */
+export function stopsTurn(offer: { sentAt?: unknown }, turn: number | null): boolean {
+  if (turn === null) return false
+  if (offer.sentAt === undefined) return true
+  return typeof offer.sentAt === 'number' && Number.isFinite(offer.sentAt) && turn <= offer.sentAt
+}

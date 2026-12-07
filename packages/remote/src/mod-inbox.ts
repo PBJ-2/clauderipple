@@ -8,8 +8,10 @@
  */
 export type ModKind = "prompt" | "clear" | "abort" | "command";
 export interface ModOffer { sessionId: string; itemId: string; text: string; offeredAt: number; kind?: ModKind; command?: string; /** A prompt the person sent while a turn ran: it enters that turn (`steer` cap). */ steer?: true; /**
-   * With `steer`: when the person sent it, on this computer's clock. The mod steers it only into a turn that
-   * started no later; a turn started after it (the one the person meant ended first) gets an ordinary submit.
+   * When the host received the person's request, on this computer's clock. With `steer`: the mod steers the
+   * prompt only into a turn that started no later; a turn started after it (the one the person meant ended
+   * first) gets an ordinary submit. With `abort`: the mod stops only a turn that started no later; a turn
+   * started after the Stop was pressed is not the one the person meant, and the mod reports `no-turn`.
    */ sentAt?: number }
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
 export const MOD_CAPS: readonly string[] = ["command", "steer"];

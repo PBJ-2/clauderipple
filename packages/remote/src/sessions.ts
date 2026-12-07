@@ -2008,8 +2008,9 @@ export class Sessions {
 
   /** Queue a message; a session that is not busy takes it at once. An id still being sent answers
    * with that send, so its failure reaches the phone rather than an "it is queued". `steer`: sent (not queued
-   * on purpose) while a turn may run, so the mod may put it into that turn (`steerable`). */
-  enqueue(id0: string, clientMsgId: string, text: string, attachments: Attachment[] = [], front = false, steer = false): Promise<void> | undefined {
+   * on purpose) while a turn may run, so the mod may put it into that turn (`steerable`). `receivedAt`: when the
+   * host received the send (the item's `at`), which dates a steer's offer (`sentAt`). */
+  enqueue(id0: string, clientMsgId: string, text: string, attachments: Attachment[] = [], front = false, steer = false, receivedAt = this.now()): Promise<void> | undefined {
     const id = this.followed(id0);
     if (!this.has(id)) throw new Error("no such session");
     if (!/^[\w-]{1,100}$/.test(clientMsgId)) throw new Error("Invalid message id.");
@@ -2041,7 +2042,7 @@ export class Sessions {
     // The first message after an environment start that failed with no text (createInEnvironment) is refused
     // with that start's reason (refuseEnvironmentFirst), as from send().
     if (!this.sendQueue.items(id).some(item => item.id === clientMsgId)) this.refuseEnvironmentFirst(id, clientMsgId);
-    if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files, ...(steer ? { steer } : {}) }, this.now(), desktopId, front)) return;
+    if (!this.sendQueue.add(id, { id: clientMsgId, text, attachments: files, ...(steer ? { steer } : {}) }, receivedAt, desktopId, front)) return;
     this.watchQueueRegistry();
     this.opts.onSessions();
     const idle = !this.draining.has(id);
@@ -2177,7 +2178,7 @@ export class Sessions {
       if (rcInterrupt && !receipted && !this.modConnected(desktopId)) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
       const busy = (this.modBound(id, desktopId, item) || rcInterrupt) && this.appBusy(desktopId);
       if (busy && options.interrupt && runs && !receipted) {
-        if (!this.modConnected(desktopId) || await this.modAbort(desktopId) === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
+        if (!this.modConnected(desktopId) || await this.modAbort(desktopId, receivedAt) === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE);
         mayGo();
         // The stopped turn ends as `aborted`; the mod submits this text as the turn after it.
         const settled = this.awaitModResult(item.id);
@@ -2360,9 +2361,12 @@ export class Sessions {
    */
   orderedSend(id0: string, clientMsgId: string, text: string, attachments?: Attachment[], behavior?: SendBehavior): Promise<string> {
     const id = this.followed(id0);
+    // Dated now, before the lane: a settings change holding the lane must not let a turn started meanwhile pass for
+    // the one the person sent into (a steer enters only a turn that started no later: steersTurn).
+    const receivedAt = this.now();
     return this.inSessionLane(id, token => {
       token.check();
-      return this.send(id, clientMsgId, text, attachments, behavior, token);
+      return this.send(id, clientMsgId, text, attachments, behavior, token, receivedAt);
     }, false);
   }
 
@@ -2681,12 +2685,14 @@ export class Sessions {
    * leaves no Stop standing in the session (a Stop through Remote Control or the app does, and the engine
    * then drops every mod submit until someone types: experiment 1, 2026-12-07). `stopped` once the mod
    * reports it stopped the turn, `idle` when the mod found no turn running, `failed` when no mod claimed
-   * the offer in time or its abort failed. Never retried on another path.
+   * the offer in time or its abort failed. Never retried on another path. `pressedAt`: when the host received
+   * the person's Stop (or Send Now with interrupt); the mod stops only a turn that started no later, so a turn
+   * started after it (the one meant ended while the offer and claim went round) is not stopped instead.
    */
-  private modAbort(desktopId: string): Promise<"stopped" | "idle" | "failed"> {
+  private modAbort(desktopId: string, pressedAt: number): Promise<"stopped" | "idle" | "failed"> {
     const itemId = `abort-${randomUUID()}`;
     const stopped = new Promise<"stopped" | "idle" | "failed">(resolve => this.abortWaiters.set(itemId, resolve));
-    const offer = this.modInbox.offer({ kind: "abort", sessionId: desktopId, itemId, text: "", offeredAt: this.now() }, this.opts.modOfferMs ?? 6000);
+    const offer = this.modInbox.offer({ kind: "abort", sessionId: desktopId, itemId, text: "", offeredAt: this.now(), sentAt: pressedAt }, this.opts.modOfferMs ?? 6000);
     if (!offer) { this.abortWaiters.delete(itemId); return Promise.resolve("failed"); }
     return offer.then(state => {
       if (state === "claimed") return stopped;
@@ -3330,10 +3336,10 @@ export class Sessions {
    * has accepted it; a resend of a completed id returns without running again, and a resend that
    * finds a pending receipt from before a host restart throws OutcomeUnknownError.
    * During Desktop handoff, ACK means durable queue ownership; its send receipt starts only at dispatch. */
-  send(id: string, clientMsgId: string, text: string, attachments: Attachment[] = [], behavior?: SendBehavior, token?: LaneToken): string | Promise<string> {
+  send(id: string, clientMsgId: string, text: string, attachments: Attachment[] = [], behavior?: SendBehavior, token?: LaneToken, receivedAt = this.now()): string | Promise<string> {
     token?.check();
     const key = `send:${id}:${clientMsgId}`;
-    if (this.receipts.status(key) !== null) return this.deliver(id, clientMsgId, text, attachments, behavior ?? "steer", false, token);
+    if (this.receipts.status(key) !== null) return this.deliver(id, clientMsgId, text, attachments, behavior ?? "steer", false, token, receivedAt);
     const existing = this.sendQueue.items(id).find(item => item.id === clientMsgId);
     if (existing) {
       if (existing.text !== text || existing.attachments.length !== attachments.length) throw new Error(SAME_ID_OTHER_CONTENT);
@@ -3369,12 +3375,12 @@ export class Sessions {
     if (eligible && this.sendQueue.items(id).some(item => item.claimedBy || this.modOwners.get(item.id) === id)) {
       if (this.sendQueue.items(id).some(item => item.id === clientMsgId)) { this.noteQueued(id, clientMsgId); return id; }
       if (behavior === "interrupt" || special && !viaMod) throw new Error(MOD_CLAIMED);
-      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer", receivedAt);
       return id;
     }
     // The phone sends "steer" on every send (composer.tsx); with nothing running here it is a plain send.
     if (eligible && behavior !== "interrupt" && viaMod && !this.appBusy(desktopId)) {
-      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer", receivedAt);
       return id;
     }
     // A Remote Control session whose mod answers takes text, photos and slash commands through the mod,
@@ -3384,7 +3390,7 @@ export class Sessions {
       // that waits for approval goes on and the queued message runs after it.
       // Only once the queue took it: a full queue rejects the message and the prompts stay open.
       const prior = this.bridges.get(id);
-      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer", receivedAt);
       if (prior?.bridgeId === this.desktop?.liveProcess(desktopId)?.bridgeSessionId && prior?.permissions.size) this.supersedeBridge(id, prior);
       return id;
     }
@@ -3400,7 +3406,7 @@ export class Sessions {
         return id;
       };
       if (!this.appBusy(desktopId)) return submit();
-      return this.modAbort(desktopId).then(stopped => {
+      return this.modAbort(desktopId, receivedAt).then(stopped => {
         if (stopped === "failed") throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE_SEND);
         token?.check();
         return submit();
@@ -3414,10 +3420,10 @@ export class Sessions {
     // itself in a Remote Control environment (environmentBridgeId) keeps its bridge send, unchanged.
     const noPost = CLEAR_TEXT.test(text) && !attachments.length || /^\/exit\s*$/.test(text);
     if (this.rcAppSession(id, desktopId) && !this.records.get(id)?.environmentBridgeId && !noPost && !this.seen(id, clientMsgId)) throw new CodedError("desktop_mod_offline", DESKTOP_MOD_OFFLINE_SEND);
-    return this.deliver(id, clientMsgId, text, attachments, behavior ?? "steer", false, token);
+    return this.deliver(id, clientMsgId, text, attachments, behavior ?? "steer", false, token, receivedAt);
   }
 
-  private deliver(id: string, clientMsgId: string, text: string, attachments: Attachment[], behavior: SendBehavior, queued = false, token?: LaneToken): string | Promise<string> {
+  private deliver(id: string, clientMsgId: string, text: string, attachments: Attachment[], behavior: SendBehavior, queued = false, token?: LaneToken, receivedAt = this.now()): string | Promise<string> {
     token?.check();
     if (behavior !== "steer" && behavior !== "interrupt") throw new Error("Invalid send behavior.");
     const key = `send:${id}:${clientMsgId}`;
@@ -3454,7 +3460,7 @@ export class Sessions {
     }
     // The composer's /exit archives the session (phase 2): a flag, not a close — nothing is deleted.
     if (/^\/exit\s*$/.test(text)) { this.setArchived(id, true); return id; }
-    if (behavior === "interrupt") return this.interrupt(id).then(() => this.send(id, clientMsgId, text, attachments, "steer", token));
+    if (behavior === "interrupt") return this.interrupt(id, receivedAt).then(() => this.send(id, clientMsgId, text, attachments, "steer", token, receivedAt));
     // A Desktop handoff may finish before its RC transport exists. Acknowledge durable queue
     // ownership, not an in-memory transfer that would later fail despite the phone's ACK.
     if (!queued && this.records.get(id)?.environmentBridgeId && this.creating.has(this.records.get(id)!.createdBy)) {
@@ -3468,7 +3474,7 @@ export class Sessions {
     // The same for an app-held session while the app runs a turn in it: queue it, send it after.
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     if (!queued && this.appModSession(id, desktopId) && this.appBusy(desktopId)) {
-      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer");
+      this.enqueue(id, clientMsgId, text, attachments, false, behavior === "steer", receivedAt);
       if (!this.sendQueue.items(id).find(item => item.id === clientMsgId)?.steer && this.sendQueue.wait(id, clientMsgId, "desktop_busy")) this.opts.onSessions();
       return id;
     }
@@ -4144,7 +4150,8 @@ export class Sessions {
     this.clearPermissionAttention(id);
   }
 
-  async interrupt(id: string): Promise<void> {
+  /** `pressedAt`: when the host received the Stop (the mod stops only a turn that started no later: modAbort). */
+  async interrupt(id: string, pressedAt = this.now()): Promise<void> {
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     // A Claude app session whose mod answers is stopped by the mod's `$.turn.abort`, with Remote Control on
     // or off. A Stop through the bridge (or the app's own button) leaves a Stop standing in the session, and
@@ -4153,7 +4160,7 @@ export class Sessions {
     // that does not take the stop or fails it is never followed by the bridge's: no second stop on another
     // path (the 30 s hand-off was removed on 2026-11-28 for attaching twice to one conversation).
     if ((this.rcAppSession(id, desktopId) || this.appModSession(id, desktopId)) && this.modInbox.listening(desktopId, this.now())) {
-      const stopped = await this.modAbort(desktopId);
+      const stopped = await this.modAbort(desktopId, pressedAt);
       if (stopped === "failed") throw new Error(APP_STOP);
       // No turn was running: nothing stopped, so no notice says so.
       if (stopped === "stopped" && (this.records.has(id) || this.bridges.has(id))) this.append(id, { kind: "notice", code: "interrupted" });

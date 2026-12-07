@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentSpawnInput, ModelCompleteRequest, ModelUsage, On, SessionMessage, ToolCallInput, TurnStepInput } from 'claude-code'
 import { MOD_SETTINGS_SCHEMA_VERSION, DEFAULTS, normalizeModes, normalizeSettings } from '../hooks/settings'
 import { QUICK_PROMPT } from '../hooks/handoff'
-import { steersTurn } from '../hooks/inbox'
+import { steersTurn, stopsTurn } from '../hooks/inbox'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -4443,6 +4443,39 @@ test('a phone Stop is read and run while a steer waits to enter the running turn
   await b.clock.settle()
   expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}', 'result:{"itemId":"steer-1","outcome":"submitted"}'])
   await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'aborted', durationMs: 1, isAborted: true })
+})
+// The Stop's offer is dated when the host received it. When the turn it was meant for ended and another started
+// before the mod claimed it, that newer turn is not stopped: the mod reports no turn (red team 2026-12-08, round 2).
+test('a phone Stop stops only a turn that already ran when the host received it', () => {
+  expect(stopsTurn({ sentAt: NOW }, NOW - 60_000)).toBe(true)
+  expect(stopsTurn({ sentAt: NOW }, NOW)).toBe(true)
+  expect(stopsTurn({ sentAt: NOW }, NOW + 1)).toBe(false)
+  expect(stopsTurn({ sentAt: NOW }, null)).toBe(false)
+  // A host that predates the date: what runs is stopped, as before. A malformed date stops nothing.
+  expect(stopsTurn({}, NOW + 60_000)).toBe(true)
+  expect(stopsTurn({ sentAt: 'soon' }, NOW - 60_000)).toBe(false)
+})
+for (const pressed of ['before', 'after'] as const) test(`a phone Stop pressed ${pressed} the running turn started ${pressed === 'after' ? 'stops it' : 'leaves it running and reports no turn'}`, async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV })
+  on('turn.abort', ($, e) => { events.push(`abort:${e.turnId}`); return { value: undefined } })
+  let listed: unknown[] = []
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  // The turn the mod sees running started at NOW (the test clock); the Stop was received a second before or after.
+  await $.turn.start({ text: 'the next task', turnId: 'turn-newer' })
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW, sentAt: pressed === 'after' ? NOW + 1_000 : NOW - 1_000 }]
+  await b.clock.advance(1500)
+  expect(events).toEqual(pressed === 'after'
+    ? ['claim:{"itemId":"abort-1"}', 'abort:turn-newer', 'result:{"itemId":"abort-1","outcome":"submitted"}']
+    : ['claim:{"itemId":"abort-1"}', 'result:{"itemId":"abort-1","outcome":"failed","reason":"no-turn"}'])
+  await $.turn.complete({ turnId: 'turn-newer', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
 })
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []

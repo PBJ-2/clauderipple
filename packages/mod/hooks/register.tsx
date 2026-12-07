@@ -19,7 +19,7 @@ import type { ScopedLimit } from './session'
 import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
-import { steersTurn } from './inbox'
+import { steersTurn, stopsTurn } from './inbox'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
 import { besideBand, renderBand, renderFooter } from './ui/band'
@@ -1704,15 +1704,21 @@ let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
 let currentTurn: string | null = null
-/** When `currentTurn` started, on this computer's clock: a steer enters only a turn that ran when the person sent it. */
+/**
+ * When `currentTurn` started, on this computer's clock: a steer enters, and a Stop stops, only a turn that ran
+ * when the person sent it.
+ */
 let currentTurnAt = 0
 /** The session id a /clear in place gave the session (classic.SessionStart, source clear), until the inbox run reads it. */
 let clearedTo: string | null = null
 
-/** Stops the main turn the mod saw start. The host then sends the phone's message as the turn after it. */
-async function stopTurn($: EngineInterface): Promise<boolean> {
+/**
+ * Stops the main turn the mod saw start, if it ran when the host received the Stop (`offer.sentAt`: stopsTurn).
+ * The host then sends the phone's message as the turn after it.
+ */
+async function stopTurn($: EngineInterface, offer: { sentAt?: unknown }): Promise<boolean> {
   const turnId = currentTurn
-  if (!turnId) return false
+  if (!turnId || !stopsTurn(offer, currentTurnAt)) return false
   await $.turn.abort({ turnId })
   return true
 }
@@ -1857,10 +1863,12 @@ async function runPhoneCommand($: EngineInterface, admin: string, itemId: string
 }
 
 /**
- * Claims the phone's stop and runs it: `$.turn.abort` on the main turn the mod saw start. False when the host
- * gave it to no one (409). Throws on any other claim or result answer, as the inbox run does.
+ * Claims the phone's stop and runs it: `$.turn.abort` on the main turn the mod saw start, if that turn ran when the
+ * host received the Stop (`offer.sentAt`); otherwise it reports `no-turn`. False when the host gave it to no one
+ * (409). Throws on any other claim or result answer, as the inbox run does.
  */
-async function takePhoneStop($: EngineInterface, admin: string, session: string, itemId: string): Promise<boolean> {
+async function takePhoneStop($: EngineInterface, admin: string, session: string, offer: { itemId: string; sentAt?: unknown }): Promise<boolean> {
+  const itemId = offer.itemId
   const claimAt = await $.clock.now()
   const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId }) })
   if (claim.status === 409) return false
@@ -1872,7 +1880,7 @@ async function takePhoneStop($: EngineInterface, admin: string, session: string,
     // A claim answered this late is not run: the host may be close to giving up on it.
     if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
       reason = 'threw'
-      if (await stopTurn($)) outcome = 'submitted'; else reason = 'no-turn'
+      if (await stopTurn($, offer)) outcome = 'submitted'; else reason = 'no-turn'
     }
   } catch { /* `reason` stays `threw` (or `late`) */ }
   const status = await postInboxResult($, admin, itemId, outcome, reason)
@@ -1905,7 +1913,7 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
       if (offer.kind !== 'abort') continue
       if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId)) throw new Error('invalid inbox offer')
       if (await $.session.id() !== session) return
-      await takePhoneStop($, admin, session, offer.itemId)
+      await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })
     }
   } catch {
     inboxRetryAt = await $.clock.now() + 15_000
@@ -1946,7 +1954,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
         // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
         if (phoneCommandRunning && kind !== 'abort') continue
-        if (kind === 'abort') { if (await takePhoneStop($, admin, session, offer.itemId)) took = true; continue }
+        if (kind === 'abort') { if (await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })) took = true; continue }
         const claimAt = await $.clock.now()
         const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
         if (claim.status === 409) continue

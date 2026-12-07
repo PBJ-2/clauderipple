@@ -4596,6 +4596,47 @@ test("Send Now's wait for the mod's result counts from when the host received it
   assert.equal(f.sessions.modInbox.result("budget", "submitted"), true);
 });
 
+test("a steer is dated when the host received it, not when it got through the session's lane", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // Something else (a settings change) holds the session's lane while the person sends.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const lanes = f.sessions as unknown as { inSessionLane(id: string, work: () => Promise<void>, answerAtExpiry?: boolean): Promise<void> };
+  const holding = lanes.inSessionLane(APP_ID, () => gate, false);
+  const received = now;
+  const sending = f.sessions.orderedSend(APP_ID, "late-lane", "Also this", [], "steer");
+  now += 4_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  release();
+  await holding;
+  await sending;
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "late-lane"));
+  const offer = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "late-lane")!;
+  assert.equal(offer.steer, true);
+  assert.equal(offer.sentAt, received, "a turn started while the lane was held is newer than the message");
+  assert.equal(f.sessions.modInbox.claim("late-lane"), true);
+  assert.equal(f.sessions.modInbox.result("late-lane", "submitted"), true);
+});
+
+test("the phone's Stop is offered to the mod dated when the host received it", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.registry.get(APP_ID)!.status = "busy";
+  const pressed = now;
+  const stop = f.sessions.interrupt(APP_ID);
+  now += 3_000;
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.kind === "abort"));
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.kind === "abort")?.sentAt, pressed);
+  // The mod found the turn it ran then gone (a newer one started since): nothing stopped, no error.
+  await answerAbort(f, "failed", "no-turn");
+  await stop;
+  assert.deepEqual(f.posts, []);
+});
+
 test("Send Now of a failed head the mod answers too late ends the failure hold, so the queue goes on", async t => {
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
