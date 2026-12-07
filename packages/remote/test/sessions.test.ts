@@ -4416,3 +4416,24 @@ test("a message sent during a turn to a mod that cannot steer waits for the turn
   assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
 });
+
+test("a resend of a message whose delivery is unknown is acked but never offered again; another send does not release it either", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "maybe", "Did this run?");
+  await answerOffer(f, "maybe", "failed", "threw");
+  assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/);
+  // The phone lost the ack and sends the same id again; the socket then resumes after the send.
+  assert.equal(await f.sessions.send(APP_ID, "maybe", "Did this run?"), APP_ID);
+  assert.equal(f.sessions.takeQueued(APP_ID, "maybe"), true, "acked, and said to be kept");
+  f.sessions.resumeAfterSend(APP_ID);
+  await f.sessions.send(APP_ID, "next", "Something else");
+  f.sessions.resumeAfterSend(APP_ID);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "the unknown one is not run a second time");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, true);
+  // The person's own choice still works.
+  f.sessions.resumeQueue(APP_ID);
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "maybe"));
+});
+

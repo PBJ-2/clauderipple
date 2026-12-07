@@ -2307,6 +2307,19 @@ export class Sessions {
     if (this.sendQueue.resume(id)) { this.opts.onSessions(); void this.drainQueue(id); }
   }
 
+  /**
+   * A message the person sends is them carrying on after a Stop, so the queue goes on (`resumeQueue`), but
+   * never past a message the mod may have delivered (MOD_UNKNOWN: its submit threw, or its result never
+   * came). Resuming clears that failure and offers it again, which runs it twice if it had gone in; a resend
+   * of its own id after a lost ack did exactly that (experiment 1, scenario 4). The person decides that one
+   * with Send Now, Remove or the queue's own resume.
+   */
+  resumeAfterSend(id0: string): void {
+    const id = this.followed(id0);
+    if (this.sendQueue.items(id).some(item => item.error === MOD_UNKNOWN)) return;
+    this.resumeQueue(id);
+  }
+
   /** The phone's Stop: what is queued waits for the person instead of going on its own. */
   holdQueue(id0: string): void {
     const id = this.followed(id0);

@@ -602,9 +602,10 @@ export class HostServer {
         try {
           const desktop = s.list().some(session => session.id === msg.session && session.origin === "desktop");
           const id = await s.orderedSend(msg.session, msg.clientMsgId, msg.text, msg.attachments, msg.behavior);
-          // A message the person sends after a Stop is them carrying on: the queue goes on after it.
-          // `id` is the session the message went to (a session the app moved on from answers at its new id).
-          s.resumeQueue(id);
+          // A message the person sends after a Stop is them carrying on: the queue goes on after it, but not past
+          // a message whose delivery is unknown (resumeAfterSend). `id` is the session the message went to (a
+          // session the app moved on from answers at its new id).
+          s.resumeAfterSend(id);
           // The message's own echo may sit in a window; it goes before the ack, so the phone never drops the
           // optimistic bubble before the real one has arrived.
           if (c.batches.has(id)) this.pumpNow(c, id);
