@@ -2640,6 +2640,80 @@ They were not live-tested during the original implementation. Files are under `s
   `PATCH/DELETE /api/google-accounts/:id`, and `POST /api/providers/probe` with
   `{type:"google", auth:"antigravity"}`. CLI: `clauderipple google-login` / `google-logout`.
 
+### 4d-iii. Antigravity CLI delegate (implemented 2026-12-07)
+
+`type: "antigravity-cli"` — Gemini through the official Antigravity CLI (`agy`), for workers
+only, off unless the user adds it (dashboard: Google → "Antigravity CLI (delegate)"). Code:
+`packages/router/src/providers/antigravity-cli/index.ts`, dispatched from `proxy.ts`.
+
+**Why it is not a provider wire.** Google's Antigravity terms permit calling the CLI "as a tool or
+subagent from another harness" and headless `agy -p`; they do not permit another client driving
+Antigravity turn by turn (that is §4d-ii's problem). So this is a delegation: a worker's request
+becomes **one complete `agy -p` task** — Antigravity's own system prompt, agent loop and tools, in
+the worker's working directory — and Claude Code gets back one assistant text message,
+`stop_reason: end_turn`, never a `tool_use`. From Claude Code's side the worker did one turn.
+
+- **Its own provider type, not a `google` auth.** Nothing of the Google adapter applies (no wire, no
+  translation, no account pool), and every `type === "google"` branch would have needed a guard. Like
+  `grok`, a CLI-backed connection is its own type; it still generates workers from `models` like any
+  provider (agents.ts), so ripple:auto's ladder and the dashboard worker slots can pick them.
+- **Models** come from `agy models` (`<id>\t<name>` lines, 1.5.25). One model's effort variants
+  (`gemini-4-hydrogen-{low,medium,high,xhigh}`) are one worker whose `effortLevels` are the variants;
+  a request's effort picks the variant (clamped, ties up), which goes out as `--model`. A model
+  without variants gets `--effort` from agy's ladder (low…max). `claude-*`/`gpt-*` ids are left out:
+  they would sit beside those models' own routes.
+- **Subagents only.** The `x-claude-code-agent-id` header (§4, CLI 2.1.304) is present only on a
+  subagent's request; without it the turn is refused 400 with a clear message, and so is any
+  non-`turn` kind (compaction, web search/fetch, classifier). count_tokens is answered locally.
+- **Task:** the text of the newest user message (first turn: the brief; later: a SendMessage
+  follow-up), with `<system-reminder>` sections, `[[ripple: …]]` marker lines and the mod's
+  `clauderipple-ladder` line removed. Claude Code's system prompt and tool definitions are never
+  passed on. A `thread: continue` is refused (THREAD_UNSUPPORTED) like on the translated providers.
+- **Working directory:** ` - Primary working directory: <path>` (or `Working directory:`) from the
+  environment block of the worker's system prompt. Missing or not an existing directory → 400, nothing
+  runs anywhere else.
+- **argv, no shell:** `--output-format stream-json --mode auto --sandbox --model <m> [--effort <e>]
+  [--conversation <id>] --print-timeout 0 -p <task>`. The prompt is last so it is the prompt whether
+  agy reads it as `-p`'s value or as the first positional argument (a task starting with `-` gets a
+  `Task:` line in front). `--mode auto` because agy's own mode text says `accept-edits` auto-approves
+  edits but *prompts for commands*, while `auto` auto-approves edits and safe commands and prompts only
+  on irreversible actions; a headless run soft-denies what would prompt (changelog). Never
+  `--dangerously-skip-permissions`. `--sandbox` keeps agy's terminal restrictions on.
+- **No total limit, a stall limit.** agy runs with `--print-timeout 0`; the process group is killed
+  (Windows: `taskkill /T /F`) when nothing — no stream-json event, no stderr byte — arrives for 10
+  minutes (529 overloaded, retryable), or when the client disconnects. Concurrent worker turns each run
+  their own `agy`; there is no lock or queue.
+- **stream-json shape (assumed, from agy's changelog and `agy usage --json`; not measured on a real
+  task):** NDJSON with typed `init`, `step_update` and terminal `result` events; the result is taken
+  to be the `--output-format json` object (`conversation_id`, `status: "SUCCESS"`, `response`,
+  `usage{input_tokens, output_tokens, thinking_tokens, cache_read_tokens}`, `finished_reason` only
+  when a turn ended early). Read tolerantly in `runAgy`/`resultOf`: the `result`-typed event, else the
+  last untyped object with a string `response`; the conversation id from any event's
+  `conversation_id`/`session_id`. Failures also print `AGY_ERROR: {…}` on stderr and exit 3.
+- **Keepalive:** for up to 15 s the answer stays unwritten, so a fast failure is a clean HTTP error;
+  after that the SSE stream opens (`message_start`) and pings every 15 s, like the translated adapters.
+  A failure after that is an SSE `error` event.
+- **Errors:** not signed in → 401 ("run `agy` once on the router host to sign in"); quota spent
+  ("exhausted your quota", credits too low) → 429 with a `quota_exhausted` exhaustion
+  (`x-should-retry: false`); other rate limits → 429; agy missing → 502. These three leave the answer
+  unwritten and the proxy offers the turn to the route's fallbacks (a ladder's next rung) once, as the
+  Google adapter does for capacity; a task that ran and failed is not re-run elsewhere (it may have
+  edited the folder). Provider health and the pool hear every outcome, so later turns skip a spent
+  provider. stderr is redacted (`redactTokenLike`, `redactErrorText`) before it reaches a message or log.
+- **Answer:** agy's report, then — when the cwd is a git repo — `git status --short` and
+  `git diff --stat` taken after the run, then a footer naming the agy conversation id, the model
+  variant and the elapsed time. Usage is agy's own numbers (thinking counted as output); with none
+  reported the request log says `usage unreported`.
+- **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
+  `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
+  follow-up runs `--conversation <id>`. Unknown (router restarted) → a fresh task with the follow-up
+  text and a one-line note that the earlier context was lost.
+- **Environment:** an allow-list (PATH, home/user dirs, locale, temp dirs, Windows system dirs, the
+  session bus, proxy/CA variables, `LC_*`, `XDG_*`, `ANTIGRAVITY_*`, `AGY_*`); never the router's keys.
+- **Limits:** no streaming of intermediate steps (one answer when the task ends); edits land
+  directly in the worker's cwd, so workers that change files want worktree isolation; a task's
+  prompt travels as one argv element (Windows caps a command line at 32 K characters).
+
 ### 4e. `grok` providers (implemented 2026-10-08)
 
 Grok on a Grok subscription, through the chat proxy the Grok CLI itself talks to, signed in
