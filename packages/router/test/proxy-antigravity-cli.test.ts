@@ -9,6 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -229,6 +230,7 @@ test("another model's tool loop that lands on the delegate is declined unwritten
     assert.equal(fallbackCalls, 1);
     assert.equal(fs.existsSync(fake.calls), false, "no agy task ran for a tool result");
     // With no rung left, the turn is answered with the reason, and the delegate's health is untouched.
+    // (The ladder walk past an earlier refusal is the next test.)
     const alone = await rig({ agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] } });
     try {
       const refused = await alone.send("agy-gemini-4-hydrogen", "agent-8", loop);
@@ -239,6 +241,50 @@ test("another model's tool loop that lands on the delegate is declined unwritten
     }
   } finally {
     r.stop();
+    upstream.close();
+  }
+});
+
+test("a delegate's decline after an earlier unwritten refusal still walks on to the ladder's next rung", { skip: process.platform === "win32", timeout: 20_000 }, async (t) => {
+  // Google (the local ACP agent, whose quota is spent) → the agy delegate (which cannot take a tool
+  // loop) → a compatible model. The refusal uses the request's one unwritten fallback; the decline
+  // ran nothing, so it must not end the walk.
+  const bin = fs.mkdtempSync(path.join(root, "acp-bin-"));
+  fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), path.join(bin, "agy"));
+  fs.chmodSync(path.join(bin, "agy"), 0o700);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const fake = fakeAgy("walk", SUCCESS);
+  let fallbackCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    fallbackCalls++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as net.AddressInfo).port;
+  const r = await rig(
+    {
+      google: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] },
+      agy: { type: "antigravity-cli", cli: fake.cli, models: [{ id: "agy-gemini-4-hydrogen" }] },
+      compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] },
+    },
+    { gem: { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "agy", model: "agy-gemini-4-hydrogen" }, { provider: "compat", model: "m2" }] } },
+  );
+  try {
+    // The fake ACP agent reads its scenario from the prompt's last text: "quota" is a quota refusal.
+    const loop = [
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/x" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "file text" }, { type: "text", text: "quota" }] },
+    ];
+    const served = await r.send("gem", "agent-9", loop);
+    assert.equal(served.status, 200, served.body);
+    assert.match(served.body, /from fallback/);
+    assert.equal(fallbackCalls, 1);
+    assert.equal(fs.existsSync(fake.calls), false, "no agy task ran for a tool result");
+  } finally {
+    await r.stop();
     upstream.close();
   }
 });

@@ -651,6 +651,8 @@ export type AgyOutcome = {
    * spent, agy missing): the caller may hand the turn to a fallback, or write `body` itself.
    */
   unwritten?: { status: number; body: string; headers: Record<string, string> };
+  /** Unwritten because this delegate cannot take the turn at all (a tool loop, no task text): agy never ran. */
+  declined?: true;
 };
 
 export type AntigravityCliOptions = {
@@ -699,7 +701,7 @@ export class AntigravityCliAdapter {
   /** Nothing ran and nothing is written: the caller may offer the turn to a fallback, or write `body`. */
   private decline(status: number, type: string, message: string, note: string): AgyOutcome {
     const body = errorBody(type, message);
-    return { status, bytes: 0, note, unwritten: { status, body, headers: { "content-type": "application/json" } } };
+    return { status, bytes: 0, note, declined: true, unwritten: { status, body, headers: { "content-type": "application/json" } } };
   }
 
   /** Answer before anything ran: a request this delegate cannot take. Never a fallback. */

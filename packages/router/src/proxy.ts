@@ -1078,6 +1078,10 @@ export class Proxy {
     // one route fallback per request.
     let unwrittenFallbackNote: string | undefined;
     let unwrittenSeen = false;
+    // Every route that came back unwritten in this request, so a walk down the ladder never returns
+    // to one: a delegate's decline is free (see below), and without this it could bounce between rungs.
+    const unwrittenTried = new Set<string>();
+    const triedKey = (r: Pick<Resolved, "provider" | "model">): string => `${r.provider}\0${r.model}`;
     // `failed` counts requests that did not get a proper response (vanished, upstream error,
     // provider error). A note alone is not a failure: adapters attach usage notes on success.
     const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"] }): void => {
@@ -1774,12 +1778,13 @@ export class Proxy {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 const alreadyRetried = unwrittenSeen;
                 unwrittenSeen = true;
+                unwrittenTried.add(triedKey(route));
                 if (res.destroyed || res.writableEnded || res.headersSent) {
                   finish("0", 0, "client closed before quota fallback", true);
                   if (!res.destroyed && !res.writableEnded) res.destroy();
                   return;
                 }
-                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota") : null;
+                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota", unwrittenTried) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -1794,13 +1799,14 @@ export class Proxy {
                 const why = o.kind === "prompt-incompatible" ? "prompt" : "capacity";
                 const alreadyRetried = unwrittenSeen;
                 unwrittenSeen = true;
+                unwrittenTried.add(triedKey(route));
                 if (res.destroyed || res.writableEnded || res.headersSent) {
                   finish("0", 0, `client closed before ${why} fallback`, true);
                   if (!res.destroyed && !res.writableEnded) res.destroy();
                   return;
                 }
                 const fallback = !alreadyRetried && resolved
-                  ? this.unwrittenFallback(resolved, route, cfg, why) : null;
+                  ? this.unwrittenFallback(resolved, route, cfg, why, unwrittenTried) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -1881,10 +1887,13 @@ export class Proxy {
               }
               if (o.unwritten) {
                 // Not signed in, quota spent, agy missing: nothing ran and nothing was written, so the
-                // route's own fallbacks (a worker ladder's next rung) may take the turn, once.
-                const fallback = !unwrittenSeen && resolved && !res.headersSent && !res.destroyed
-                  ? this.unwrittenFallback(resolved, route, cfg, "capacity") : null;
-                unwrittenSeen = true;
+                // route's own fallbacks (a worker ladder's next rung) may take the turn, once. A decline
+                // (a tool loop or no task text: agy never ran) says nothing about any provider and costs
+                // that one fallback nothing, so a ladder walks on past it even after an earlier refusal.
+                unwrittenTried.add(triedKey(route));
+                const fallback = (o.declined || !unwrittenSeen) && resolved && !res.headersSent && !res.destroyed
+                  ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried) : null;
+                if (!o.declined) unwrittenSeen = true;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -2979,9 +2988,10 @@ export class Proxy {
   }
 
   /** Only configured route fallbacks, not another account or an invented provider. */
-  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota"): Resolved | null {
+  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota", tried?: ReadonlySet<string>): Resolved | null {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === attempted.provider && f.model === attempted.model) continue;
+      if (tried?.has(`${f.provider}\0${f.model}`)) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
       return {
         provider: f.provider, model: f.model, effort: f.effort ?? resolved.effort,
