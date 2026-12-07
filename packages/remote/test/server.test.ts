@@ -757,6 +757,41 @@ test("missing image-only rows keep legacy placeholders in tail, history, replay 
   assert.deepEqual((await modern.take("events")).msg.events.find(e => e.seq === event.seq), event);
 });
 
+test("an app without deliveryV1 is sent no delivered message or update: they take no slot, and an all-delivery page is not the end of history", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const log = f.sessions.log(id);
+  const delivery = { kind: "peer" as const, senderAppId: "local_22222222-2222-4222-8222-222222222222", relationship: "peer" as const };
+  const mine = log.append({ kind: "user", text: "Mine", clientMsgId: "m1" });
+  // A whole page and more of delivered messages (each large) between the person's message and the newest ones.
+  for (let n = 0; n < 40; n++) log.append({ kind: "user", text: `${"x".repeat(12_000)}${n}`, clientMsgId: `d${n}`, delivery });
+  log.append({ kind: "delivery_update", clientMsgId: "d3", delivery: { ...delivery, relationship: "nested" } });
+  const last = log.append({ kind: "assistant", msg: "a1", model: "test", text: "Answer", tools: [] });
+  const old = await f.auth();
+  old.send({ t: "attach", session: id });
+  const tail = (await old.take("events")).msg;
+  assert.ok(tail.events.every(e => e.kind !== "delivery_update" && !(e.kind === "user" && e.delivery)));
+  assert.ok(tail.events.some(e => e.seq === last.seq));
+  // The page before the tail holds nothing this app draws; it is asked past, so "Mine" still arrives.
+  old.send({ t: "history", session: id, beforeSeq: tail.events[0]!.seq, reqId: "older" });
+  const older = (await old.take("history")).msg;
+  const seen = [...tail.events, ...older.events];
+  assert.ok(seen.some(e => e.kind === "user" && e.clientMsgId === "m1"), "the person's own message is not hidden behind a page of deliveries");
+  // A live delivery is not sent either (the host's cursor still moves), and the next drawn line arrives.
+  log.append({ kind: "user", text: "Late report", clientMsgId: "d41", delivery });
+  f.server.onEvent(id);
+  const next = log.append({ kind: "assistant", msg: "a2", model: "test", text: "Next", tools: [] });
+  f.server.onEvent(id);
+  const live = (await old.take("events")).msg;
+  assert.deepEqual(live.events.map(e => e.seq), [next.seq]);
+  // An app that announces deliveryV1 gets them all.
+  const modern = await f.connect();
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["deliveryV1"] }));
+  await modern.take("ready"); modern.send({ t: "attach", session: id });
+  const all = (await modern.take("events")).msg.events;
+  assert.ok(all.some(e => e.kind === "delivery_update") && all.some(e => e.kind === "user" && e.delivery));
+});
+
 test("legacy missing-image pages retain every row within the frame cap", async t => {
   const f = await fixture(t);
   const id = await f.create();

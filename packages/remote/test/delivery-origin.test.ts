@@ -9,7 +9,7 @@ import path from "node:path";
 import { DesktopSessions, type DesktopOptions } from "../src/desktop.ts";
 import { summarize } from "../src/sessions.ts";
 import { deliveryRelationship, peerMessage, type SenderRecord } from "../src/delivery-origin.ts";
-import { clientEvent } from "../src/client-compat.ts";
+import { clientEvent, clientEvents } from "../src/client-compat.ts";
 import type { ClientFeature, EventBody, SessionEvent } from "../src/protocol.ts";
 import { bridgeFixture, bridgeId, environmentSession } from "./bridge-fixture.ts";
 import { reduce, timelineItems, type Item } from "../web/timeline.ts";
@@ -216,6 +216,29 @@ test("an app without deliveryV1 gets nothing it draws for a delivered message or
   const current = new Set<ClientFeature>(["deliveryV1"]);
   assert.equal(clientEvent(delivered, current), delivered);
   assert.equal(clientEvent(update, current), update);
+});
+
+test("a frame to an app without deliveryV1 leaves out what it cannot draw, and sends it all to one with it", () => {
+  const own: SessionEvent = { kind: "user", text: "Mine", clientMsgId: "m1", seq: 4, at: 40 };
+  const delivered: SessionEvent = { kind: "user", text: "Build finished", clientMsgId: uuid(121), delivery: { kind: "peer", senderAppId: CHILD, relationship: "peer" }, seq: 5, at: 50 };
+  const update: SessionEvent = { kind: "delivery_update", clientMsgId: uuid(121), delivery: { kind: "peer", senderAppId: CHILD, relationship: "nested" }, seq: 6, at: 60 };
+  const reply: SessionEvent = { kind: "assistant", msg: "a", model: "test", text: "Ok", tools: [], seq: 7, at: 70 };
+  const old = new Set<ClientFeature>(["activityV1", "genericItemsV1"]);
+  assert.deepEqual(clientEvents([own, delivered, update, reply], old).map(e => e.seq), [4, 7], "no slot in its bounded cache");
+  assert.deepEqual(clientEvents([own, delivered, update, reply], new Set<ClientFeature>(["deliveryV1"])), [own, delivered, update, reply]);
+});
+
+test("an imported delivery's correction reaches the log even when the seen-cache holds only newer phone messages", async t => {
+  const f = bridgeFixture(t);
+  f.sessions.log(bridgeId);
+  const inner = f.sessions as unknown as { records: Map<string, unknown>; desktop: { tail: (...args: unknown[]) => number }; tailBridge: (r: unknown) => void; rememberClientMsgId: (id: string, msg: string) => void; seen: (id: string, msg: string) => boolean };
+  // A resend lookup warmed the cache with a newer phone message; the imported delivery is not in it.
+  inner.rememberClientMsgId(bridgeId, "newer-phone-message");
+  assert.equal(inner.seen(bridgeId, uuid(150)), false);
+  inner.desktop.tail = (_id, offset, emit) => { (emit as (body: EventBody) => void)({ kind: "delivery_update", clientMsgId: uuid(150), delivery: { kind: "peer", senderAppId: CHILD, relationship: "nested" } }); return offset as number; };
+  inner.tailBridge(inner.records.get(bridgeId));
+  const update = f.sessions.log(bridgeId).tail().events.at(-1);
+  assert.ok(update?.kind === "delivery_update" && update.clientMsgId === uuid(150) && update.delivery.relationship === "nested");
 });
 
 test("an update patches only a loaded row and is never a new turn", () => {

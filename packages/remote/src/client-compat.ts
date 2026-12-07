@@ -6,16 +6,34 @@ export function clientFeatures(value: unknown): Set<ClientFeature> {
   return new Set(CLIENT_FEATURES.filter(feature => Array.isArray(value) && value.includes(feature)));
 }
 
+/**
+ * A delivered message and its later update (deliveryV1) are lines an older app never had and cannot draw. They are not
+ * sent to it at all (see `clientEvents`), so they do not take a slot in its bounded event cache and push rows it does
+ * draw out to an older page.
+ */
+export function undrawn(event: SessionEvent, features: ReadonlySet<ClientFeature>): boolean {
+  return (event.kind === "user" && !!event.delivery || event.kind === "delivery_update") && !features.has("deliveryV1");
+}
+
+/**
+ * The events of a frame for one client. An app without deliveryV1 gets no line it does not draw: its replay then has
+ * a gap in `seq`, which it already meets (a streamed delta its message later replaced is skipped the same way), and the
+ * host's own cursor for it follows the log, not the frame, so a reconnect resumes from the last line it drew.
+ */
+export function clientEvents(events: readonly SessionEvent[], features: ReadonlySet<ClientFeature>): SessionEvent[] {
+  return events.filter(event => !undrawn(event, features)).map(event => clientEvent(event, features));
+}
+
 export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFeature>): SessionEvent {
   let next = event;
   // An app without genericItemsV1 shows a visible record's words as the one notice it draws as plain text, in the
   // same place (seq and at kept: no gap in its replay); a record with nothing to show goes as it is, a kind its
   // timeline does not draw.
   // An app without deliveryV1 never had these lines (a delivered message was a meta line the host dropped), and would
-  // draw one as the person's own bubble: it gets them as an update its timeline does not draw (the same seq and at, so
-  // no gap in its replay), with nothing of the sender in it.
-  if ((event.kind === "user" && event.delivery || event.kind === "delivery_update") && !features.has("deliveryV1")) {
-    return { kind: "delivery_update", clientMsgId: event.clientMsgId, delivery: { kind: "peer", relationship: "unknown" }, seq: event.seq, at: event.at };
+  // draw one as the person's own bubble. A frame to it leaves them out (`clientEvents`); a single event that reaches
+  // here anyway goes as an update its timeline does not draw (the same seq and at), with nothing of the sender in it.
+  if (undrawn(event, features)) {
+    return { kind: "delivery_update", clientMsgId: (event as { clientMsgId: string }).clientMsgId, delivery: { kind: "peer", relationship: "unknown" }, seq: event.seq, at: event.at };
   }
   if (event.kind === "generic_item" && !features.has("genericItemsV1")) {
     if (event.visibility !== "visible" || !event.preview) return event;

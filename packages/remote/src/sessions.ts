@@ -1375,9 +1375,11 @@ export class Sessions {
         if (bridgeId) this.bridgeRunning.delete(bridgeId);
       }
       // A delivered message's late relationship update (DesktopSessions.recheckDeliveries) patches a row this log
-      // holds, and is nothing without it.
+      // holds. Its ids are the import's own list (handed over to the tail) or this tail's own deliveries, so it is not
+      // asked of the seen-cache: a resend lookup may have warmed that with newer phone messages only, and an
+      // imported delivery it does not list would lose its correction.
       if (body.kind === "delivery_update") {
-        if (this.seen(r.id, body.clientMsgId)) this.append(r.id, body);
+        this.append(r.id, body);
         return;
       }
       // Another session's message is never the phone's own: it matches no launch prompt, Remote Control echo, mod

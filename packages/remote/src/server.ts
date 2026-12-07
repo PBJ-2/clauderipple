@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer } from "ws";
 import { tokenMatches } from "./config.ts";
-import { clientEvent, clientFeatures, clientSessions, settingsResponse } from "./client-compat.ts";
+import { clientEvent, clientEvents, clientFeatures, undrawn, clientSessions, settingsResponse } from "./client-compat.ts";
 import { chunkFrames } from "./chunks.ts";
 import type { Phone } from "./local-control.ts";
 import { browse, macConsent, makeFolder, recentFolders } from "./folders.ts";
@@ -687,7 +687,12 @@ export class HostServer {
 
   private send(c: Client, msg: HostMsg): void {
     if (c.ws.readyState !== c.ws.OPEN) return;
-    if (msg.t === "events" || msg.t === "history") msg = { ...msg, events: msg.events.map(event => clientEvent(event, c.features)) };
+    if (msg.t === "events" || msg.t === "history") {
+      const events = clientEvents(msg.events, c.features);
+      // A live batch of lines this client does not draw is nothing to send (the host's cursor for it moved already).
+      if (msg.t === "events" && msg.events.length && !events.length && !msg.tail) return;
+      msg = { ...msg, events };
+    }
     if (msg.t === "ready" || msg.t === "sessions") msg = { ...msg, sessions: clientSessions(msg.sessions, c.features) };
     const text = JSON.stringify(msg);
     const bytes = Buffer.byteLength(text);
@@ -766,7 +771,9 @@ export class HostServer {
         if (!s.has(msg.session)) return;
         const log = s.log(msg.session);
         const mismatch = msg.epoch !== undefined && msg.epoch !== log.epoch;
-        const page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
+        let page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
+        // A page of lines this client does not draw would read as "nothing older" to it: go on to the next one.
+        for (let more = 0; more < 16 && page.hasOlder && page.events.length && page.events.every(event => undrawn(event, c.features)); more++) page = log.before(page.events[0]!.seq);
         this.send(c, { t: "history", session: msg.session, reqId: msg.reqId, epoch: log.epoch, events: page.events, hasOlder: page.hasOlder });
         // Reading can rebuild a desktop snapshot before its watcher notices, or extend it under its own
         // epoch (a finished background worker's `done`): notify every reader whose cursor is behind it,
