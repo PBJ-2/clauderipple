@@ -173,6 +173,7 @@ export class AcpConversations {
   private readonly directory: string;
   private readonly warn: (message: string) => void;
   private restored: Map<string, SavedSession> | undefined;
+  private closing = false;
   constructor(home: string, provider: string, warn: (message: string) => void) {
     this.warn = warn;
     this.directory = path.join(home, "acp-sessions", digest(provider));
@@ -233,6 +234,10 @@ export class AcpConversations {
     this.all.delete(session);
     this.all.add(session);
     session.checkpoint = key;
+    if (this.closing) {
+      this.retire(session);
+      return;
+    }
     if (session.waiting) {
       // An approval or a long-running client tool can outlive the warm-worker
       // window. Keep its original prompt until the MCP connection actually ends.
@@ -256,6 +261,14 @@ export class AcpConversations {
   async drop(session: AcpConversation) {
     this.all.delete(session);
     await session.dispose();
+  }
+  /**
+   * Retire these workers without cutting a reply (the provider's settings changed): idle ones go
+   * now, a worker serving a request when that request ends. `close` is for shutdown, after the drain.
+   */
+  closeWhenIdle() {
+    this.closing = true;
+    for (const session of [...this.all]) if (session.checkpoint) this.retire(session);
   }
   async close() {
     const all = [...this.all];

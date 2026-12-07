@@ -851,6 +851,31 @@ test("the polled ACP status answers at once while agy stalls on startup, and ref
   assert.equal(peekAcp().ok, true);
 });
 
+test("saving the provider while an ACP reply streams lets that reply finish", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const model = "gemini-acp";
+  const r = await rig({ provider: url => ({ type: "google", auth: "antigravity-acp", url, models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const google = r.config.providers.google as Extract<Config["providers"][string], { type: "google" }>;
+  const edits: (() => void)[] = [
+    // An ACP setting changes: the rebuilt adapter carries the worker on.
+    () => { google.models = [{ id: model }, { id: "gemini-acp-2" }]; },
+    // The provider leaves ACP: the old worker is retired only after its reply.
+    () => { google.auth = "api-key"; google.apiKey = "test-key"; google.models = [{ id: model }]; },
+  ];
+  for (const edit of edits) {
+    const streaming = r.send({ model, stream: true, messages: [{ role: "user", content: "slow" }] });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    edit();
+    // Any request reaching the provider rebuilds its adapter from the saved settings.
+    const other = await r.send({ model, stream: true, messages: [{ role: "user", content: "history other" }] });
+    assert.equal(other.status, 200, other.body);
+    const reply = await streaming;
+    assert.match(reply.body, /"text":"second"/, reply.body);
+    assert.match(reply.body, /event: message_stop/);
+  }
+});
+
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

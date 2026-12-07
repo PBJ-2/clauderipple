@@ -565,8 +565,11 @@ export class Proxy {
     if (cur && cur.key === key) return cur.adapter;
     // A rebuilt adapter keeps what the one it replaces learned from the catalogue: the provider form
     // has just shown those models, and saving the form is what rebuilds the adapter.
-    const adapter = new GoogleAdapter(name, cfg, this.deps.home, this.deps.log, this.pool, undefined, cur?.adapter.learnedLists());
-    void cur?.adapter.close().catch(() => this.deps.log.warn("Could not close the replaced Google adapter"));
+    // An ACP reply streaming while the form is saved must finish: an ACP adapter carries the old
+    // one's workers on, and any other replacement retires them only once their requests end.
+    const acp = cfg.auth === "antigravity-acp" ? cur?.adapter.acpConversations() : undefined;
+    const adapter = new GoogleAdapter(name, cfg, this.deps.home, this.deps.log, this.pool, undefined, cur?.adapter.learnedLists(), acp);
+    if (cur && !acp) cur.adapter.closeWhenIdle();
     this.googleAdapters.set(name, { key, adapter });
     return adapter;
   }

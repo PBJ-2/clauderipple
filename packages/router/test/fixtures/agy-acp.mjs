@@ -72,6 +72,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         } } }));
         break;
       }
+      if (scenario === "slow") {
+        // Keep streaming for ~800 ms, then finish the reply.
+        chunk("first ");
+        let ticks = 0;
+        const timer = setInterval(() => {
+          if (++ticks < 16) return chunk(".");
+          clearInterval(timer);
+          chunk("second");
+          reply(id, { stopReason: "end_turn" });
+        }, 50);
+        break;
+      }
       if (scenario === "env") {
         chunk(JSON.stringify(Object.keys(process.env)));
         reply(id, { stopReason: "end_turn" });

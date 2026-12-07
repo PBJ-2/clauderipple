@@ -344,6 +344,10 @@ type SendResult =
 export class GoogleAdapter {
   private readonly acpSessions: AcpConversations;
   close() { return this.acpSessions.close(); }
+  /** Retire this adapter's ACP workers once their requests end (the adapter was replaced). */
+  closeWhenIdle() { this.acpSessions.closeWhenIdle(); }
+  /** The ACP workers a replacing ACP adapter carries on, so a settings save cuts no reply. */
+  acpConversations(): AcpConversations | undefined { return this.cfg.auth === "antigravity-acp" ? this.acpSessions : undefined; }
   readonly name: string;
   private readonly cfg: GoogleProvider;
   private readonly log: Logger;
@@ -387,11 +391,12 @@ export class GoogleAdapter {
   /**
    * `inherit` is the learned lists of the adapter this one replaces (the same provider, rebuilt
    * because its configuration changed): what that one read is still true, and the stored file is
-   * only a best-effort copy of it.
+   * only a best-effort copy of it. `acpSessions` are the ACP workers of the adapter this one
+   * replaces, when both are ACP: replies in flight on them finish, and warm ones stay warm.
    */
-  constructor(name: string, cfg: GoogleProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike, inherit?: unknown) {
+  constructor(name: string, cfg: GoogleProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike, inherit?: unknown, acpSessions?: AcpConversations) {
     this.name = name;
-    this.acpSessions = new AcpConversations(home, name, message => log.warn(message));
+    this.acpSessions = acpSessions ?? new AcpConversations(home, name, message => log.warn(message));
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
