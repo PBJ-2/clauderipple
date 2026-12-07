@@ -2684,7 +2684,10 @@ replay because only its original worker can receive the result. Disconnects or
 local output truncation discard an unfinished request. A stream that already
 delivered content reports interruption to the client.
 
-This path supports streamed and buffered replies. Token usage comes from agy's
+This path supports streamed and buffered replies. A streamed reply writes nothing
+until agy's first output, for up to 120 s, so a quota refusal in that silence is
+still an unwritten 429 the proxy hands to a configured fallback; past that the
+stream opens with `message_start` and 15 s pings. Token usage comes from agy's
 final prompt response. A tool handoff or local output limit can precede this
 report. The router matches stop sequences across text chunks and returns
 the matched delimiter in `stop_sequence`. ACP v1 exposes no per-turn tokenizer

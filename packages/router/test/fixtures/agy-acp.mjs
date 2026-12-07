@@ -66,6 +66,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         // Never finish: a local stop has to release the session itself.
         break;
       }
+      if (scenario === "slow quota") {
+        // agy says nothing for a while, then reports the quota refusal.
+        setTimeout(() => console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "RESOURCE_EXHAUSTED", data: {
+          reason: "QUOTA_EXHAUSTED", details: [{ retryDelay: "180s" }],
+        } } })), 400);
+        break;
+      }
       if (scenario === "quota" || scenario === "rate") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "RESOURCE_EXHAUSTED", data: {
           reason: scenario === "quota" ? "QUOTA_EXHAUSTED" : "RATE_LIMIT_EXCEEDED", details: [{ retryDelay: "180s" }],

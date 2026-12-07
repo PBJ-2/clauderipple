@@ -786,6 +786,26 @@ test("an ACP quota refusal hands the same turn to the configured fallback before
   assert.equal(r.health().google?.[0]?.state, "cooling");
 });
 
+test("a quota refusal after a silent ACP stream still goes to the fallback; a longer silence opens the stream", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { acpStreamTiming } = await import("../src/providers/google/acp.ts");
+  const timing = { ...acpStreamTiming };
+  t.after(() => Object.assign(acpStreamTiming, timing));
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  // Several keepalive intervals pass before agy answers 429.
+  acpStreamTiming.pingMs = 50;
+  const turn = await r.send({ model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "slow quota" }] });
+  assert.equal(turn.status, 200, turn.body);
+  assert.match(turn.body, /"model":"gemini-backup"/, turn.body);
+  assert.match(turn.body, /"text":"Hi"/);
+  // Past the hold the client hears message_start and pings, and a later refusal arrives in-stream.
+  acpStreamTiming.holdMs = 100;
+  const held = await r.send({ model: "gemini-acp", stream: true, messages: [{ role: "user", content: "slow quota" }] });
+  assert.equal(held.status, 200);
+  assert.match(held.body, /event: message_start[\s\S]*event: ping[\s\S]*"type":"rate_limit_error"/, held.body);
+});
+
 test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {
   installTestAgy(t);
   const model = "gemini-acp";

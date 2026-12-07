@@ -28,6 +28,15 @@ function promptBlocks(request: GeminiRequest): ContentBlock[] {
   return blocks;
 }
 
+/**
+ * A streamed reply is not committed (status and first bytes) until the model says something: a
+ * quota refusal agy reports after a long silence must still reach the proxy as a 429 it can hand to
+ * the configured fallback, as other translated providers' pre-output failures do. Past `holdMs` of
+ * silence the stream opens with message_start and pings keep it alive; the bound stays well under
+ * the 300 s that common HTTP clients wait for response headers by default. Mutable for tests.
+ */
+export const acpStreamTiming = { holdMs: 120_000, pingMs: 15_000 };
+
 class AcpRequestError extends Error {}
 
 function acpFailure(error: unknown) {
@@ -186,7 +195,12 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
   }
   try {
     signal.throwIfAborted();
-    if (json.stream) ping = setInterval(() => { if (mayPing(res)) send([...mapper.start(), { event: "ping", data: { type: "ping" } }]); }, 15_000);
+    if (json.stream) {
+      const holdUntil = Date.now() + acpStreamTiming.holdMs;
+      ping = setInterval(() => {
+        if ((res.headersSent || Date.now() >= holdUntil) && mayPing(res)) send([...mapper.start(), { event: "ping", data: { type: "ping" } }]);
+      }, acpStreamTiming.pingMs);
+    }
     if (session) {
       try { await run(session, false); }
       catch (error) {
