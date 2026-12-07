@@ -30,6 +30,26 @@ export function findAgy(): string | undefined {
   });
 }
 
+// agy gets only what a CLI needs to find itself, its login and the network on macOS, Windows and
+// Linux, never the router's other credentials (an env-backed Anthropic key, provider keys).
+// Matched case-insensitively: Windows spells the same variable `Path` or `PATH`.
+// Mutable only so tests can pass their own switches through to the fake agy.
+export const agyEnvironmentNames = [
+  "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "LOGNAME", "SHELL",
+  "LANG", "LANGUAGE", "TZ", "TERM", "TMPDIR", "TMP", "TEMP",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+];
+const AGY_ENVIRONMENT_PREFIXES = ["LC_", "XDG_", "ANTIGRAVITY_", "AGY_"];
+export function agyEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const names = new Set(agyEnvironmentNames.map(name => name.toUpperCase()));
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) => {
+    const upper = name.toUpperCase();
+    return value !== undefined && (names.has(upper) || AGY_ENVIRONMENT_PREFIXES.some(prefix => upper.startsWith(prefix)));
+  }));
+}
+
 export type Bridge = Awaited<ReturnType<typeof openToolBridge>>;
 export async function createWorkspace(instructions: string, root?: string) {
   const cwd = await fs.promises.mkdtemp(root ? path.join(root, "workspace-") : path.join(os.tmpdir(), "clauderipple-acp-"));
@@ -56,7 +76,7 @@ export async function openSession(cwd: string, signal: AbortSignal, bridge: Brid
   const cli = findAgy();
   if (!cli) throw new MissingAgyError("Install Antigravity CLI (agy) on the router host, then run agy acp --login.");
   const child = spawn(cli, ["acp", "--agent", AGENT, "--sandbox", "--include-default-customizations=false", ...(bridge ? ["--process-per-session"] : [])], {
-    cwd, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+    cwd, env: agyEnvironment(), windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
   });
   const app = new ClientApp()
     .onRequest("session/request_permission", ({ params }) => {

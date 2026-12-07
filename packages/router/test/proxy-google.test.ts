@@ -21,6 +21,7 @@ import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
 import { saveGoogleAccount } from "../src/providers/google/accounts.ts";
 import { PRESETS } from "../src/presets.ts";
+import { agyEnvironmentNames } from "../src/providers/google/acp-session.ts";
 
 function freePort(): Promise<number> {
   return new Promise((resolve) => {
@@ -550,6 +551,10 @@ function installTestAgy(t: import("node:test").TestContext) {
     process.env[key] = value;
     t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
   };
+  // agy receives an allow-listed environment; the fake one also reads the test's own switches.
+  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
+  agyEnvironmentNames.push(...passed);
+  t.after(() => { for (const name of passed) agyEnvironmentNames.splice(agyEnvironmentNames.lastIndexOf(name), 1); });
   if (process.platform === "win32") {
     // Exercise the native executable and the installer's path with a stale PATH.
     const dir = path.join(bin, "agy", "bin");
@@ -798,6 +803,30 @@ test("ACP submits a correction sent with a tool result even when the resumed pro
   assert.match(text, /cut short/);
   assert.match(text, /"prompts":1/, "the correction reached the agent as its own prompt");
   assert.equal(answer.stop_reason, "end_turn");
+});
+
+test("agy is started with an allow-listed environment, not the router's credentials", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const set = (key: string, value: string) => {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  };
+  set("ANTHROPIC_API_KEY", "test-anthropic-key");
+  set("RIPPLE_TEST_UNRELATED_TOKEN", "test-token");
+  set("ANTIGRAVITY_TEST_SETTING", "1");
+  const model = "gemini-acp";
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: model }] }) });
+  t.after(() => r.stop());
+  const { body, status } = await r.send({ model, messages: [{ role: "user", content: "env" }] });
+  assert.equal(status, 200, body);
+  const names: string[] = JSON.parse(JSON.parse(body).content[0].text);
+  const upper = names.map(name => name.toUpperCase());
+  assert.ok(upper.includes("PATH"));
+  assert.ok(upper.includes(process.platform === "win32" ? "USERPROFILE" : "HOME"));
+  assert.ok(names.includes("ANTIGRAVITY_TEST_SETTING"));
+  assert.ok(!names.includes("ANTHROPIC_API_KEY"));
+  assert.ok(!names.includes("RIPPLE_TEST_UNRELATED_TOKEN"));
 });
 
 test("a drain whose ACP cleanup fails still completes, logging the failure", { timeout: 20_000 }, async t => {

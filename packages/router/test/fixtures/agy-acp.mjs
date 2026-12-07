@@ -70,6 +70,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         } } }));
         break;
       }
+      if (scenario === "env") {
+        chunk(JSON.stringify(Object.keys(process.env)));
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
       if (scenario === "login") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } }));
         break;
