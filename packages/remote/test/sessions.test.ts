@@ -2164,7 +2164,7 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
@@ -4261,6 +4261,27 @@ test("Send Now answers only with the mod's own result: a claim alone is not a de
   assert.equal(f.sessions.modInbox.result("now-1", "submitted"), true);
   assert.equal(await sent, APP_ID);
   assert.deepEqual(f.posts, []);
+});
+
+for (const outcome of ["submitted", "failed"] as const) test(`Send Now whose mod result has not come before the phone would give up answers as handed over, and the ${outcome} result reaches the queue`, async t => {
+  // The phone waits 15 s for any answer; the host waits 12 s (here 50 ms) for the mod's result, then answers without it.
+  const f = appNativeModFixture(t, 500, { sendNowResultMs: 50 });
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "slow-1", "Slow hook");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "slow-1");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "slow-1"));
+  assert.equal(f.sessions.modInbox.claim("slow-1"), true);
+  // No failure for a message the mod may still submit: an answer, and the row stays as on its way.
+  assert.equal(await sending, APP_ID);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  assert.equal(f.sessions.modInbox.result("slow-1", outcome, outcome === "failed" ? "threw" : undefined), true);
+  await delay(10);
+  if (outcome === "submitted") assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  else assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/, "the failure shows on the row");
+  assert.equal(f.boundary.queries.length, 0);
 });
 
 /** Offers `itemId` once it is pending, claims it and reports `outcome`. */

@@ -174,6 +174,8 @@ export interface SessionsOptions {
   modResultMs?: number;
   /** How long a claimed slash command may run before the host stops waiting for its result (default 15 minutes). */
   modCommandResultMs?: number;
+  /** How long Send Now waits for the mod's result before it answers that the message is on its way (default 12 s). */
+  sendNowResultMs?: number;
   settingsJobExpiryMs?: number;
   /** Optional file-notification boundary; polling remains authoritative when unavailable. */
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
@@ -304,6 +306,8 @@ const MOD_STOPPED = "Claude 앱에서 작업이 중지된 상태여서 메시지
 /** After a Stop's refusal, the first retry (a definite non-delivery, so safe) waits this long; each later one twice as long, up to STOPPED_PROBE_MAX_MS. */
 const STOPPED_PROBE_MS = 30_000;
 const STOPPED_PROBE_MAX_MS = 5 * 60_000;
+/** Send Now waits this long for the mod's result: under the 15 s the phone waits for any answer (client.ts). */
+const SEND_NOW_RESULT_MS = 12_000;
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -2212,7 +2216,7 @@ export class Sessions {
     });
     // The mod's result is waited for outside the session's lane: a mod that claimed and went quiet must not
     // hold every other send to this session until its result window ends.
-    if (typeof lane !== "string") await lane.delivered;
+    if (typeof lane !== "string") await this.sendNowResult(lane);
     const sent = typeof lane === "string" ? lane : id;
     // The failed head went out by the person's own hand: the hold it caused ends, and the rest go on.
     if (releasesFailure && this.sendQueue.heldBy(id) === "failure" && (this.modOwners.has(itemId) || !this.sendQueue.items(id).some(queued => queued.id === itemId))) {
@@ -2602,6 +2606,21 @@ export class Sessions {
       const failed = this.sendQueue.items(id).find(item => item.id === itemId)?.error;
       throw new CodedError("mod_unknown", failed ?? MOD_UNKNOWN);
     }) };
+  }
+
+  /**
+   * Waits for the mod's result for Send Now, but only SEND_NOW_RESULT_MS: the phone gives up on an answer after
+   * 15 s (its request timeout) and then shows a failure for a message that may still go in (a submit hook can
+   * take minutes; the host waits two). With no result by then, Send Now answers as for a message the mod took
+   * (the phone draws it as handed over, and its row stays `sending` while the mod owns it): the outcome reaches
+   * the phone through the queue list, where a failure shows on the row. Never a failure for what may still run.
+   */
+  private async sendNowResult(lane: ModDelivery): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pending = new Promise<"pending">(resolve => { timer = setTimeout(() => resolve("pending"), this.opts.sendNowResultMs ?? SEND_NOW_RESULT_MS); });
+    try {
+      if (await Promise.race([lane.delivered, pending]) === "pending") lane.delivered.catch(() => {});
+    } finally { clearTimeout(timer); }
   }
 
   /** The text the mod submits for a queued photo message (`base`: the person's words, or a command's arguments), then where each photo is. */
