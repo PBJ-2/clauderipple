@@ -207,6 +207,17 @@ test("inbox routes authenticate, validate and enforce first-wins without logging
   assert.equal(f.logs.join("\n").includes("private inbox text"), false);
 });
 
+test("an inbox read may carry the mode the mod read from its engine, and nothing but a mode's letters", async t => {
+  const f = await fixture(t);
+  const mark = f.inbox.modeMark();
+  assert.equal((await f.call("inbox?session=cli-mode&caps=steer&mode=bypassPermissions")).status, 200);
+  assert.equal(f.inbox.reportsMode("cli-mode"), true);
+  assert.equal(await f.inbox.readMode("cli-mode", mark - 1, "bypassPermissions", 50), "bypassPermissions");
+  for (const bad of ["", "a%20b", "plan%26x%3D1"]) assert.equal((await f.call(`inbox?session=cli-mode&mode=${bad}`)).status, 400);
+  assert.equal((await f.call("inbox?session=cli-mode&mode=plan&mode=default")).status, 400);
+  assert.equal(f.inbox.reportsMode("cli-other"), false);
+});
+
 test("a failed inbox result carries its reason class, and the log has one line per offer, claim and result without the text", async t => {
   const f = await fixture(t);
   const offered = f.inbox.offer({ sessionId: "cli-123456789", itemId: "item-2", text: "secret words", offeredAt: 1 }, 1000);

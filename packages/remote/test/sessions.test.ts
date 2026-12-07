@@ -2164,7 +2164,7 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
@@ -3084,7 +3084,7 @@ test("send-now on a busy Claude app session answers desktop_busy, and interrupts
 
 // Anthropic's server stopped marking our bridge posts as a person's (2026-11-18): the CLI ran none of them.
 // A Remote Control app session whose mod answers therefore takes plain text through the mod.
-function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number) {
+function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number) {
   const posts: string[] = [];
   const history: unknown[] = [];
   const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
@@ -3093,7 +3093,7 @@ function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, c
     return Response.json({ data: history, worker_status: "idle" });
   } });
   bridgeClient.control = async () => {};
-  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}) });
+  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}), ...(modeReadbackMs !== undefined ? { modeReadbackMs } : {}) });
   f.registry.get(f.id)!.bridgeSessionId = "session_rc";
   return { ...f, posts, history };
 }
@@ -4847,4 +4847,32 @@ test("a steer the engine holds until the turn ends is listed as waiting for it, 
   assert.equal(f.sessions.modInbox.result("held-b", "submitted"), true);
   assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
   assert.deepEqual(f.posts, []);
+});
+
+test("a mode change through the bridge answers applied only once the mod reads the new mode back", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
+  const controls: unknown[] = [];
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async (_bridge, _id, request) => { controls.push(request); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  // The mod's next read, after the bridge answered, finds the mode in force.
+  const applied = f.sessions.setMode(APP_ID, "default", "mode-read");
+  await waitFor(() => controls.length === 1);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await applied, { status: "applied", permissionMode: "default" });
+  // The bridge answers, yet the app stays where it was (experiment 1b, s5): not applied, and the answer names the mode in force.
+  const stale = f.sessions.setMode(APP_ID, "plan", "mode-stale");
+  await waitFor(() => controls.length === 2);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await stale, { status: "unknown", permissionMode: "default" });
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "plan").length, 0, "no mode change is published");
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "default").length, 1);
+});
+
+test("a mode change through the bridge keeps the bridge's answer when no mod reports the mode", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+  // A mod that predates the report (it polls without a mode).
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-old-mod"), { status: "applied", permissionMode: "default" });
+  assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
 });

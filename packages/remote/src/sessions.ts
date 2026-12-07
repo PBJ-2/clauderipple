@@ -176,6 +176,8 @@ export interface SessionsOptions {
   modCommandResultMs?: number;
   /** How long Send Now waits for the mod's result before it answers that the message is on its way (default 12 s). */
   sendNowResultMs?: number;
+  /** How long a mode change through the bridge waits for the mod to read the new mode back (default 4 s). */
+  modeReadbackMs?: number;
   settingsJobExpiryMs?: number;
   /** Optional file-notification boundary; polling remains authoritative when unavailable. */
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
@@ -315,6 +317,8 @@ const SEND_NOW_RESULT_MS = 12_000;
  * two tool calls is in within about a second (s2b), and listing it drew a row that vanished a beat later.
  */
 const STEER_LISTED_MS = 2_000;
+/** How long a mode change through the bridge waits for the mod to read the new mode back: two of its 1.5 s polls and some. */
+const MODE_READBACK_MS = 4_000;
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -4361,9 +4365,9 @@ export class Sessions {
   setMode(id: string, mode: PermissionMode, reqId: string = randomUUID()): Promise<SettingsResult> {
     if (!this.has(id)) return Promise.reject(new Error("no such session"));
     return this.settings.run(id, reqId, JSON.stringify(["mode", mode]), "permissionMode", () => this.inSessionLane(id, async turn => {
-      await this.changeMode(id, mode, turn);
+      const unconfirmed = await this.changeMode(id, mode, turn);
       turn.check();
-      return { status: "applied", permissionMode: mode };
+      return unconfirmed ?? { status: "applied", permissionMode: mode };
     }), result => { if (!this.shuttingDown) this.append(id, { kind: "settings", reqId, ...result }); });
   }
 
@@ -4386,14 +4390,33 @@ export class Sessions {
     return null;
   }
 
-  private async changeMode(id: string, mode: PermissionMode, turn: LaneToken): Promise<void> {
+  /**
+   * Changes the session's permission mode. Resolves to nothing once it applied, or to the answer for a change the
+   * Claude app session's mod read back as not in force (see below).
+   */
+  private async changeMode(id: string, mode: PermissionMode, turn: LaneToken): Promise<SettingsResult | undefined> {
     if (!PERMISSION_MODES.includes(mode)) throw new Error("invalid permission mode");
     const bridgeId = this.settingsBridge(id);
     const r = this.records.get(id) ?? this.continueDesktop(id, "");
     if (bridgeId) {
+      const desktopId = r.sdkSessionId ?? id;
       turn.check();
       await this.bridge.control(bridgeId, randomUUID(), { subtype: "set_permission_mode", mode });
+      // Reports numbered past this came after the bridge answered.
+      const mark = this.modInbox.modeMark();
       turn.check();
+      // The bridge's answer is no proof: it answered for a change the app never made (experiment 1b, s5). A Claude app
+      // session's mod reports the mode its engine holds with each inbox read, so the change counts once it reads back.
+      // Not in force by then: nothing is recorded, and the answer names the mode the session is in. No mod, or one
+      // that predates the report: the bridge's answer stands, as before.
+      if (this.modInbox.present(desktopId, this.now()) && this.modInbox.reportsMode(desktopId)) {
+        const seen = await this.modInbox.readMode(desktopId, mark, mode, this.opts.modeReadbackMs ?? MODE_READBACK_MS);
+        turn.check();
+        if (seen !== mode) {
+          (this.opts.log ?? console.error)(`[settings] mode ${mode} not read back for ${desktopId.slice(0, 8)}: ${seen ?? "no report"}`);
+          return { status: "unknown", ...(seen && PERMISSION_MODES.includes(seen as PermissionMode) ? { permissionMode: seen as PermissionMode } : {}) };
+        }
+      }
       this.recordMode(r, mode);
       return;
     }

@@ -22,7 +22,7 @@
 import crypto from "node:crypto";
 import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
-import { validInboxAction } from "../../remote/src/mod-inbox.ts";
+import { MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2459,6 +2459,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         let body: string | undefined;
         let session: string | undefined;
         let caps: string | undefined;
+        let mode: string | undefined;
         if (isList) {
           const query = new URL(url, "http://127.0.0.1").searchParams;
           session = query.get("session") ?? undefined;
@@ -2467,6 +2468,10 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const announced = query.getAll("caps");
           if (announced.length > 1 || announced.length === 1 && !/^[a-z]{1,20}(,[a-z]{1,20}){0,7}$/.test(announced[0]!)) { sendJson(res, 400, { error: "invalid caps" }); return; }
           caps = announced[0];
+          // The session's permission mode as the mod read it from its engine: the host checks a mode change by it.
+          const modes = query.getAll("mode");
+          if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { sendJson(res, 400, { error: "invalid mode" }); return; }
+          mode = modes[0];
         } else {
           try { body = (await readBody(req, 4096, new Error("inbox body too large"))).toString("utf8"); }
           catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
@@ -2476,7 +2481,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           if (!validInboxAction(raw, pathname.endsWith("/result"))) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
         }
         const route = isList ? "inbox" : `inbox/${pathname.endsWith("/claim") ? "claim" : "result"}`;
-        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps);
+        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps, mode);
         sendJson(res, result.status, result.body);
         return;
       }

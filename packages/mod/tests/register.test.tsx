@@ -4493,6 +4493,28 @@ test('the read for a Stop beside a busy inbox run tells the host it is for a Sto
   await b.clock.advance(1500)
   expect(polls).toEqual(['command,steer', 'command,steer,stops'])
 })
+// The host checks a mode change it made through the bridge by the mode the engine holds: every read reports it.
+test('each inbox read reports the session permission mode the engine holds, and none when it serves none', async ($, on) => {
+  const modes: (string | null)[] = []
+  let mode: unknown = 'bypassPermissions'
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(() => {}) })
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { modes.push(url.searchParams.get('mode')); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  mode = 'default'
+  // The inbox run is busy with the steer now: the read for a Stop alone reports it too.
+  await b.clock.advance(1500)
+  mode = undefined
+  await b.clock.advance(1500)
+  expect(modes).toEqual(['bypassPermissions', 'default', null])
+})
 test('a host that predates failure reasons gets the result again without one', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })

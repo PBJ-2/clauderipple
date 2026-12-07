@@ -13,6 +13,8 @@ export interface ModOffer { sessionId: string; itemId: string; text: string; off
    * first) gets an ordinary submit. With `abort`: the mod stops only a turn that started no later; a turn
    * started after the Stop was pressed is not the one the person meant, and the mod reports `no-turn`.
    */ sentAt?: number }
+/** A permission mode as a mod reads it from its engine (`default`, `bypassPermissions`) and reports it with its inbox read. */
+export const MOD_MODE = /^[A-Za-z]{1,30}$/;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
 export const MOD_CAPS: readonly string[] = ["command", "steer"];
 /**
@@ -79,6 +81,13 @@ export class ModInbox {
   private commandResultMs: number;
   private onError: (error: unknown) => void;
   private log: (line: string) => void;
+  /**
+   * Session → the permission mode its mod last read from its engine, numbered in the order reports came (`modeSeq`), so
+   * a check can tell a report that came after a change from one that came before it, whatever the clocks say.
+   */
+  private modes = new Map<string, { mode: string; seq: number }>();
+  private modeSeq = 0;
+  private modeWaiters = new Set<(sessionId: string) => void>();
   /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
   private quiet = new Set<string>();
   /** Two minutes: a slow submit hook reported failed while it still runs would invite a resend (2026-10-27). */
@@ -138,8 +147,12 @@ export class ModInbox {
    * STOPS_ONLY (its inbox run is busy) keeps it reachable for a stop alone: it does not make the mod one that
    * takes a message now, and does not change what it announced.
    */
-  listen(sessionId: string, now: number, caps: readonly string[] = []): void {
+  listen(sessionId: string, now: number, caps: readonly string[] = [], mode?: string): void {
     const before = this.active.get(sessionId);
+    if (mode !== undefined && MOD_MODE.test(mode)) {
+      this.modes.set(sessionId, { mode, seq: ++this.modeSeq });
+      for (const heard of [...this.modeWaiters]) heard(sessionId);
+    }
     // A mod back after a gap in everything it does here (its CLI or the mod restarted) starts with a clean record.
     if (before !== undefined && now - before > MOD_CONNECTED_MS) this.failures.delete(sessionId);
     this.active.set(sessionId, Math.max(before ?? now, now));
@@ -150,7 +163,7 @@ export class ModInbox {
     }
     while (this.active.size > 200) {
       const oldest = this.active.keys().next().value!;
-      this.heard.delete(oldest); this.stopHeard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.active.delete(oldest);
+      this.heard.delete(oldest); this.stopHeard.delete(oldest); this.caps.delete(oldest); this.failures.delete(oldest); this.modes.delete(oldest); this.active.delete(oldest);
     }
   }
 
@@ -177,6 +190,37 @@ export class ModInbox {
    */
   busy(sessionId: string, now: number): boolean {
     return this.present(sessionId, now) && !this.listening(sessionId, now);
+  }
+
+  /** Whether the session's mod reports its engine's permission mode (a mod that predates it reports none). */
+  reportsMode(sessionId: string): boolean {
+    return this.modes.has(sessionId);
+  }
+
+  /** Where mode reports stand now: a report numbered past this one came after this moment. */
+  modeMark(): number {
+    return this.modeSeq;
+  }
+
+  /**
+   * The session's permission mode as its mod reports it after `mark`: `want` as soon as a report says so, otherwise
+   * the last report that came within `ms` (a report in flight as the change landed may still name the old mode), or
+   * undefined when none came.
+   */
+  readMode(sessionId: string, mark: number, want: string, ms: number): Promise<string | undefined> {
+    return new Promise(resolve => {
+      let latest: string | undefined;
+      const done = (mode: string | undefined): void => { clearTimeout(timer); this.modeWaiters.delete(heard); resolve(mode); };
+      const heard = (session: string): void => {
+        const report = this.modes.get(session);
+        if (session !== sessionId || !report || report.seq <= mark) return;
+        latest = report.mode;
+        if (latest === want) done(latest);
+      };
+      const timer = setTimeout(() => done(latest), ms);
+      this.modeWaiters.add(heard);
+      heard(sessionId);
+    });
   }
 
   /** The session's mod failed MOD_UNHEALTHY_AFTER messages in a row: nothing more is handed to it on its own. */

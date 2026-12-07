@@ -1816,6 +1816,19 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
  * marks `steer` goes into the running turn (`wait: false`), not after it.
  */
 const INBOX_CAPS = 'command,steer'
+/** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
+const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
+/**
+ * `&mode=<mode>` for an inbox read: the session's permission mode as the engine holds it now. The host changes a
+ * mode through the Remote Control bridge, whose answer is no proof the app made the change, and counts it applied
+ * only once a read reports it. Nothing when the engine serves no mode, or one that is not a mode's letters.
+ */
+async function modeParam($: EngineInterface): Promise<string> {
+  try {
+    const { value } = await $.state.get(ENGINE_MODE)
+    return typeof value === 'string' && /^[A-Za-z]{1,30}$/.test(value) ? `&mode=${value}` : ''
+  } catch { return '' }
+}
 /**
  * Why a phone offer failed, as a class the host acts on (never the engine's words, which may quote the message).
  * `drop:stopped` is the engine's refusal while a Stop stands and nobody has typed since: nothing entered.
@@ -1906,7 +1919,7 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
     if (await $.clock.now() < inboxRetryAt) return
     const session = await $.session.id()
     const admin = await adminUrl($)
-    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops`)
+    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops${await modeParam($)}`)
     if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
     const offers = object(JSON.parse(list.text)).offers
     if (!Array.isArray(offers)) throw new Error('invalid inbox response')
@@ -1940,7 +1953,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     // and waiting a whole tick for it left the phone between the stopped turn and the next (2026-12-01). Three rounds at most.
     for (let round = 0, took = true; took && round < 3; round++) {
       took = false
-      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
+      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}${await modeParam($)}`)
       if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
       const offers = object(JSON.parse(list.text)).offers
       if (!Array.isArray(offers)) throw new Error('invalid inbox response')

@@ -5,7 +5,7 @@ import type http from "node:http";
 import qrcode from "qrcode-generator";
 import { DEFAULT_RELAY, loadConfig, newToken, normalizeRelay, pairingUrl, relayPairingUrl, resolveBind, saveConfig, tokenMatches } from "./config.ts";
 import type { HostConfig } from "./config.ts";
-import { validInboxAction, type ModInbox } from "./mod-inbox.ts";
+import { MOD_MODE, validInboxAction, type ModInbox } from "./mod-inbox.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
 
@@ -136,7 +136,10 @@ export class LocalControl {
         // Every poll is the mod's heartbeat: the host offers clear-in-place and abort only to a mod that reads.
         // `caps` is what the mod says it can run beyond a prompt (an older mod, or a router that predates it, sends none);
         // `stops` among them marks a read for a Stop alone, beside a busy inbox run (ModInbox.listen, STOPS_ONLY).
-        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean));
+        // `mode` is the session's permission mode as the mod read it from its engine: a mode change is checked by it.
+        const modes = url.searchParams.getAll("mode");
+        if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { json(res, 400, { error: "invalid mode" }); return; }
+        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean), modes[0]);
         json(res, 200, { offers: this.opts.inbox.pending(session) });
         return;
       }
