@@ -1116,7 +1116,9 @@ export class Sessions {
       const unjoinedRow = unjoined.get(s.id);
       const { archived: _archived, ...joined } = s;
       const shown = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
-      const view = follow(shown.unread && readAt >= shown.updatedAt ? { ...shown, unread: false } : shown);
+      // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
+      // activity after the read must show.
+      const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
       return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const, stateObservedAt: app.observedAt } };
     });
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.

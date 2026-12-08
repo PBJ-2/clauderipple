@@ -206,6 +206,21 @@ test("the phone's own mark unread stands on a fresh idle row until the phone rea
   assert.equal(sessionGroup(f.row()), "done");
 });
 
+test("the phone's read is weighed against the row's own activity, not the files' older date", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  r.send([appRow({ state: "unread", activityAt: r.clock.now - 1_000 })]);
+  assert.equal(sessionGroup(f.row()), "review");
+  f.sessions.markSeen(CLI);
+  assert.equal(sessionGroup(f.row()), "done", "read after its last activity");
+  // New activity in the app after the read; the app's files still carry the date from before it.
+  r.clock.now += 10_000;
+  r.send([appRow({ state: "unread", activityAt: r.clock.now - 1_000 })]);
+  assert.equal(sessionGroup(f.row()), "review", "the dot for activity after the read shows");
+  f.sessions.markSeen(CLI);
+  assert.equal(sessionGroup(f.row()), "done");
+});
+
 test("the phone's mark unread is a plain one whatever the row says, and only today's paths clear it", async t => {
   const r = reporter();
   const f = appSession(t, r.directory);
