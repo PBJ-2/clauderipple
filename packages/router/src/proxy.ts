@@ -1912,6 +1912,7 @@ export class Proxy {
             const routeEffort = effortOf(json);
             if (routeEffort) record.effort = routeEffort;
             tag = `${refusal ? "AGY-REFUSE" : "AGY"} ${route.tag} effort=${routeEffort ?? "-"}`;
+            const agyProvider = route.provider;
             try {
               const declined = (message: string): AgyOutcome => {
                 const body = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
@@ -1950,6 +1951,18 @@ export class Proxy {
                   route = fallback;
                   continue;
                 }
+                // A side request the agent declined, for a Claude model a link (Model Links) sent here:
+                // its title, summary or classifier goes where that Claude model goes without the link
+                // (the Claude pool, or the app's own login) rather than failing with this 400.
+                const claudeOwn = refusal && !override && json && !res.headersSent && !res.destroyed
+                  ? this.claudeWithoutLink(model, pristine ?? json, cfg, kind, poolUnlisted) : undefined;
+                if (claudeOwn) {
+                  unwrittenFallbackNote = `${o.note}; ${String(model)} answered as Claude without its link (${claudeOwn.route ? `${claudeOwn.route.provider}/${claudeOwn.route.model}` : "passthrough"})`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  route = claudeOwn.route;
+                  if (!route) record = { ...record, target: String(model), provider: "anthropic" };
+                  continue;
+                }
                 if (!res.headersSent && !res.destroyed) {
                   res.writeHead(o.unwritten.status, { ...o.unwritten.headers, "content-length": String(Buffer.byteLength(o.unwritten.body)) }).end(o.unwritten.body);
                 }
@@ -1958,7 +1971,7 @@ export class Proxy {
               }
               finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}) });
             } catch (e) {
-              this.recordOutcome(route.provider, 0);
+              this.recordOutcome(agyProvider, 0);
               finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
@@ -3062,6 +3075,24 @@ export class Proxy {
       if (this.targetUsable({ provider, model: CLAUDE_SMALL_MODEL }, cfg)) return { provider, model: CLAUDE_SMALL_MODEL };
     }
     return null;
+  }
+
+  /**
+   * Where a request for a Claude model goes when the route its id has (a Model Link, a route) is set
+   * aside: the routing a bare Claude id gets — the Claude pool, or `route: null` for the app's own
+   * login. Undefined when `model` is no Claude id, or when that routing would not reach Claude itself.
+   */
+  private claudeWithoutLink(model: unknown, json: Record<string, unknown>, cfg: Config, kind: RequestKind, claudePool: boolean): { route: Resolved | null } | undefined {
+    if (typeof model !== "string") return undefined;
+    const base = model.split("@")[0]!;
+    if (!base.startsWith("claude-")) return undefined;
+    const routes = { ...cfg.routes };
+    delete routes[base];
+    delete routes[base.replace(/-\d{8}$/, "")];
+    const decision = decide(model, json, { ...cfg, routes }, kind, claudePool);
+    if (decision.refusal) return undefined;
+    if (decision.route && cfg.providers[decision.route.provider]?.type !== "anthropic") return undefined;
+    return { route: decision.route };
   }
 
   private targetUsable(target: Pick<Resolved, "provider" | "model"> & { effort?: string | undefined }, cfg: Config): boolean {

@@ -272,3 +272,26 @@ test("a smallFast request on the retired Google ACP route is answered by Claude,
     assert.match(title.record?.note ?? "", /fallback to Claude \(acp unusable\)/);
   } finally { await r.stop(); }
 });
+
+test("a Claude model linked to the Antigravity agent sends its side requests to Claude, not to a 400", async () => {
+  const agy = { type: "antigravity-cli" as const, cli: path.join(os.tmpdir(), "no-such-agy-for-this-test"), models: [{ id: "agy-gemini-4-neon" }] };
+  const link = { "claude-sonnet-5-5": { provider: "agy", model: "agy-gemini-4-neon" } };
+  for (const claude of [true, false]) {
+    const r = await rig({ claude, providers: { agy }, routes: link });
+    try {
+      const title = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "auxiliary" });
+      assert.equal(title.status, 200, title.text);
+      assert.match(title.text, /Claude answered/);
+      assert.equal(r.claudeSeen.length, 1);
+      assert.equal(r.claudeSeen[0]!.body.model, "claude-sonnet-5-5", "the Claude model itself, not the small one");
+      // The pool's stored account when there is one; the app's own login when the pool has none.
+      assert.equal(r.claudeSeen[0]!.authorization, claude ? "Bearer stored-token" : "Bearer app-login");
+      assert.equal(title.record?.provider, "anthropic");
+      assert.match(title.record?.note ?? "", /answered as Claude without its link/);
+      // The link still holds for the model's own turns: a main-session turn is not a side request.
+      const turn = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5", tools: [{ name: "Read", input_schema: { type: "object" } }] }, { "x-claude-code-request-class": "main" });
+      assert.notEqual(turn.status, 200, "agy (missing here) was asked, not Claude");
+      assert.equal(r.claudeSeen.length, 1);
+    } finally { await r.stop(); }
+  }
+});
