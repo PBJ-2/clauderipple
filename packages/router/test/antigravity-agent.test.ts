@@ -645,6 +645,23 @@ test("the dashboard probe bounds a stalled session/new", async () => {
   }
 });
 
+test("a probe whose model switch stalls lists what it read but is not a success", async () => {
+  fs.writeFileSync(path.join(state, "stall-switch"), "");
+  const saved = { ...agentProbeTiming };
+  // Long enough for a cold `initialize`; the stalled switch takes this long too.
+  agentProbeTiming.setupMs = 1_000;
+  agentProbeTiming.settleMs = 20;
+  try {
+    const probe = await probeAntigravityCli({ cli });
+    assert.equal(probe.ok, false);
+    assert.equal(probe.auth, "ok", "signed in: not the sign-in message");
+    assert.deepEqual(probe.models.map((m) => m.id), ["agy-gemini-4-neon"], "the partial list is kept");
+    assert.match(probe.error ?? "", /did not switch to gemini-4-hydrogen, so only 1 of its 3 models are listed: .*did not answer session\/set_config_option/);
+  } finally {
+    Object.assign(agentProbeTiming, saved);
+  }
+});
+
 test("a turn on which agy says nothing for the watchdog window is cancelled and fails", async () => {
   const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();

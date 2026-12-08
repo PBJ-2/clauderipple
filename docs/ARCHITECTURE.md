@@ -2804,6 +2804,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 - **Dashboard probe.** Plain `agy acp` in a throwaway folder: `session/new`, the model selector, and each
   model selected once to read agy's `usage_update.size` (its context window; a model with no new report
   keeps the last one) and the `thought_level` values it takes; no prompt is sent; the folder is deleted.
+  A switch agy refuses or never answers ends the walk: the models read so far are returned with
+  `ok: false` and the reason, so the form lists them under the probe-failed message, never as a success.
   Models are saved as `agy-<id>` with `contextWindow` and `effortLevels`. Its models are offered wherever
   a session or worker model is chosen (picker, Model Links, main and worker slots, ladders, compaction),
   never where a side request's model is (smallFast, classifier, web search backend).

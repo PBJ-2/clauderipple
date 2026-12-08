@@ -291,6 +291,8 @@ async function plainAgent() {
         break;
       }
       case "session/set_config_option": {
+        // A CLI that hangs on a model switch: never answers while the marker file exists.
+        if (params.configId === "model" && fs.existsSync(path.join(state, "stall-switch"))) break;
         if (params.configId === "model") {
           current.model = params.value;
           if (!levels(current.model).includes(current.effort)) current.effort = "high";

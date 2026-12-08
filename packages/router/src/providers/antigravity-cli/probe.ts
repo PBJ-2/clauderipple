@@ -56,7 +56,14 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
     for (const value of model.values) {
       if (value.value === first.value) continue;
       let options: SessionConfigOption[];
-      try { options = await session.setOption(model.id, value.value, signal); } catch { break; }
+      try {
+        options = await session.setOption(model.id, value.value, signal);
+      } catch (error) {
+        // A switch agy did not take (or never answered) leaves the list incomplete: what was read is
+        // returned, but the check is not a success.
+        const reason = redactErrorText(redactTokenLike(error instanceof Error ? error.message : String(error)), [], 300);
+        return { ok: false, auth: "ok", models, error: `Antigravity did not switch to ${value.name || value.value}, so only ${models.length} of its ${model.values.length} models are listed: ${reason}` };
+      }
       await settle();
       models.push(entry(value.value, value.name, levelsOf(options)));
     }
