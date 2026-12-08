@@ -583,6 +583,11 @@ export const ANTIGRAVITY_BASE_MODELS = [
   "gpt-oss-120b-medium",
 ] as const;
 
+/** The known context window of a model id, for listings that carry none (the ACP model selector). */
+export function knownContextWindow(id: string): number | undefined {
+  return own(CONTEXT_WINDOWS, id);
+}
+
 /** The static fallback list, used when `:fetchAvailableModels` cannot be read. */
 export function staticAntigravityModels(): ProviderModel[] {
   return ANTIGRAVITY_BASE_MODELS.map((id) => ({

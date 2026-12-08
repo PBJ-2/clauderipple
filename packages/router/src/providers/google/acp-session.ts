@@ -8,6 +8,7 @@ import { VERSION } from "../../version.ts";
 import type { ProviderModel } from "../../config.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import type { openToolBridge } from "./acp-tools.ts";
+import { knownContextWindow } from "./antigravity.ts";
 
 const AGENT = "clauderipple";
 const AGENT_FILE = `---
@@ -171,16 +172,50 @@ export function errorDetail(error: unknown) {
   return error instanceof Error ? redactErrorText(redactTokenLike(error.message)) : "Antigravity ACP request failed";
 }
 
+/** How long the probe waits after a model switch for agy's context-window report. Mutable for tests. */
+export const acpProbeTiming = { settleMs: 200 };
+
+/**
+ * The model selector lists no context window. agy reports the selected model's as a
+ * `usage_update` (`size`) after opening a session and again after a switch that changes it (never
+ * for an unchanged one; measured with agy 1.5.26). So the probe walks the selector and reads each
+ * model's window from what agy says; a model it does not report for keeps the previous size only
+ * once one is known, otherwise it is left to the known-model table.
+ */
+async function readWindows(conn: Awaited<ReturnType<typeof openSession>>, model: NonNullable<ReturnType<typeof selector>>, reported: { size?: number }) {
+  const settle = () => new Promise<void>(resolve => setTimeout(resolve, acpProbeTiming.settleMs));
+  const windows = new Map<string, number>();
+  await settle();
+  if (reported.size) windows.set(String(model.current), reported.size);
+  for (const value of model.values) {
+    if (value.value === model.current) continue;
+    try {
+      await conn.agent.request("session/set_config_option", { sessionId: conn.session.sessionId, configId: model.id, value: value.value });
+    } catch { break; }
+    await settle();
+    if (reported.size) windows.set(value.value, reported.size);
+  }
+  return windows;
+}
+
 async function readAcpModels() {
   try {
     const cwd = await createWorkspace("");
     try {
-      const conn = await openSession(cwd, AbortSignal.timeout(30_000), undefined, () => {});
+      const reported: { size?: number } = {};
+      const conn = await openSession(cwd, AbortSignal.timeout(30_000), undefined, event => {
+        const update = event.update;
+        if (update.sessionUpdate === "usage_update" && Number.isFinite(update.size) && update.size > 0) reported.size = Math.floor(update.size);
+      });
       try {
         const model = selector(conn.session.configOptions, "model");
         if (!model?.values.length) throw new Error("Antigravity ACP did not advertise a model selector. Check your agy version and login.");
         const effort = selector(conn.session.configOptions, "thought_level");
-        const models = model.values.map((v): ProviderModel => ({ id: v.value, name: v.name, ...(v.value === model.current ? { effortLevels: effort?.values.map(e => e.value) ?? [] } : {}) }));
+        const windows = await readWindows(conn, model, reported).catch(() => new Map<string, number>());
+        const models = model.values.map((v): ProviderModel => {
+          const contextWindow = windows.get(v.value) ?? knownContextWindow(v.value);
+          return { id: v.value, name: v.name, ...(contextWindow ? { contextWindow } : {}), ...(v.value === model.current ? { effortLevels: effort?.values.map(e => e.value) ?? [] } : {}) };
+        });
         return { ok: true, auth: "ok", models };
       } finally { await conn.close(); }
     } finally { await removeWorkspace(cwd); }

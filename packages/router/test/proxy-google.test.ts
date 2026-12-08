@@ -552,7 +552,7 @@ function installTestAgy(t: import("node:test").TestContext) {
     t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
   };
   // agy receives an allow-listed environment; the fake one also reads the test's own switches.
-  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", "RIPPLE_TEST_AGY_STALL", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
+  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", "RIPPLE_TEST_AGY_STALL", "RIPPLE_TEST_AGY_WINDOWS", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
   agyEnvironmentNames.push(...passed);
   t.after(() => { for (const name of passed) agyEnvironmentNames.splice(agyEnvironmentNames.lastIndexOf(name), 1); });
   if (process.platform === "win32") {
@@ -570,6 +570,27 @@ function installTestAgy(t: import("node:test").TestContext) {
     env("PATH", bin + path.delimiter + process.env.PATH);
   }
 }
+
+test("Antigravity ACP probe gives each model the context window agy reports, and the known table where agy reports none", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const old = process.env.RIPPLE_TEST_AGY_WINDOWS;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_WINDOWS; else process.env.RIPPLE_TEST_AGY_WINDOWS = old; });
+  const windows = async (mode: string) => {
+    process.env.RIPPLE_TEST_AGY_WINDOWS = mode;
+    const probe = await probeAcp();
+    assert.equal(probe.ok, true, probe.error);
+    return Object.fromEntries(probe.models.map(m => [m.id, m.contextWindow]));
+  };
+  // A size agy reports applies from that model on; an unchanged size is not reported again.
+  assert.deepEqual(await windows("report"), {
+    "gemini-4-neon": 1_048_576, "gemini-4-hydrogen": 1_048_576, "claude-opus-5-5": 1_000_000, "claude-sonnet-5-5": 1_000_000, mystery: 777_000,
+  });
+  // An agy that reports nothing: only ids the known-model table has get a window, none is invented.
+  assert.deepEqual(await windows("silent"), {
+    "gemini-4-neon": undefined, "gemini-4-hydrogen": 1_048_576, "claude-opus-5-5": undefined, "claude-sonnet-5-5": undefined, mystery: undefined,
+  });
+});
 
 test("Antigravity ACP discovers models, hands a client tool back, and streams the next turn through the proxy", { timeout: 20_000 }, async t => {
   installTestAgy(t);

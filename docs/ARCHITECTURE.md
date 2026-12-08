@@ -2779,6 +2779,14 @@ the worker's working directory — and Claude Code gets back one assistant text 
 
 The router runs the installed `agy acp` over stdio. The CLI owns its login.
 The dashboard probe initializes an ACP v1 session and reads its model selector.
+The selector carries no context window, so the probe also switches through the
+models and reads agy's `usage_update` `size` (sent after `session/new` and after a
+switch that changes it; measured agy 1.5.26: 1,048,576 for the Gemini 4 models,
+1,000,000 for Claude). A model with no report falls back to the `antigravity`
+auth's known-model table, and an unknown id stays blank. agy exposes no account:
+`initialize`, `session/new` and `agy usage` carry no email (`_meta.antigravity.tier`
+names the plan only), and its state files hold none; the address appears only in
+agy's internal debug log, which is not a contract.
 At request time the router selects the routed model, then applies a supported
 thinking level from that model's updated session options. [Google ACP guide](https://antigravity.google/docs/ide/extensions/acp)
 

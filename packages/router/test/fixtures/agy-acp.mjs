@@ -11,7 +11,20 @@ function chunk(text) {
   console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }));
 }
 let mcp, pending, parallel;
-const configOptions = [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "initial", options: [{ value: "gemini-acp", name: "Test Gemini" }] }];
+// RIPPLE_TEST_AGY_WINDOWS="report": a selector like agy's, which reports the selected model's context
+// window as a usage_update after session/new and after a switch that changes it (never for an
+// unchanged size). "silent": the same selector with no report at all (an older agy).
+const windows = process.env.RIPPLE_TEST_AGY_WINDOWS;
+const sizes = { "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "claude-opus-5-5": 1000000, "claude-sonnet-5-5": 1000000, mystery: 777000 };
+const configOptions = windows
+  ? [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: Object.keys(sizes).map(value => ({ value, name: value })) }]
+  : [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "initial", options: [{ value: "gemini-acp", name: "Test Gemini" }] }];
+let reportedSize;
+function reportWindow(model) {
+  if (windows !== "report" || sizes[model] === reportedSize) return;
+  reportedSize = sizes[model];
+  console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", used: 0, size: reportedSize } } }));
+}
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params, result } = JSON.parse(line);
   switch (method) {
@@ -31,6 +44,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       opened = "new";
       mcp = params.mcpServers[0];
       reply(id, { sessionId, configOptions });
+      reportWindow("gemini-4-neon");
       break;
     case "session/load":
     case "session/resume":
@@ -47,8 +61,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       break;
     case "session/set_config_option":
-      assert.equal(params.value, "gemini-acp");
+      assert.ok(windows ? params.value in sizes : params.value === "gemini-acp");
       reply(id, { configOptions: [] });
+      reportWindow(params.value);
       break;
     case "session/prompt":
       const scenario = params.prompt.at(-1)?.text;
