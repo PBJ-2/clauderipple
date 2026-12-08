@@ -1,0 +1,168 @@
+// The live agy processes of one Antigravity agent provider, one per conversation, and the per-
+// conversation lock (ARCHITECTURE §4d-iii). A conversation's process stays warm between turns for
+// ten minutes, at most eight idle at once; past that its session is closed (still resumable) and the
+// next turn reopens it from the binding.
+
+import type { AgySession } from "./session.ts";
+import type { BindingStore } from "./bindings.ts";
+
+export type PoolTimings = { idleMs: number; maxIdle: number };
+
+export type Lock = { forced: boolean; release(): void };
+
+export class AgyPool {
+  readonly store: BindingStore;
+  private readonly timings: PoolTimings;
+  private readonly warn: (message: string) => void;
+  /** Conversation key → its live session, idle or serving a turn. */
+  private readonly lives = new Map<string, AgySession>();
+  /** Idle sessions' expiry timers, in the order they went idle (the eviction order). */
+  private readonly idle = new Map<string, NodeJS.Timeout>();
+  /** Sessions serving a turn: never closed from under it. */
+  private readonly busy = new Set<AgySession>();
+  /** Sessions of no conversation (a compaction, a turn without identity): closed with the pool. */
+  private readonly loose = new Set<AgySession>();
+  private readonly locks = new Map<string, Promise<void>>();
+  private closed = false;
+
+  constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
+    this.store = store;
+    this.timings = timings;
+    this.warn = warn;
+  }
+
+  /**
+   * One turn at a time per conversation. A second request waits for the first (a client's retry
+   * after a disconnect, while the first settles); after `waitMs` it goes ahead `forced`, and takes
+   * a fresh session of its own rather than the busy one.
+   */
+  async lock(key: string, signal: AbortSignal, waitMs: number): Promise<Lock> {
+    const started = Date.now();
+    let forced = false;
+    for (;;) {
+      const held = this.locks.get(key);
+      if (!held) break;
+      const remaining = waitMs - (Date.now() - started);
+      if (remaining <= 0) {
+        forced = true;
+        break;
+      }
+      let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          held,
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }),
+          new Promise<void>((_, reject) => {
+            onAbort = () => reject(signal.reason ?? new Error("aborted"));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.locks.set(key, promise);
+    let released = false;
+    return {
+      forced,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (this.locks.get(key) === promise) this.locks.delete(key);
+        resolve();
+      },
+    };
+  }
+
+  /** The conversation's live session for a turn, when it has one that is still running. */
+  take(key: string): AgySession | undefined {
+    const session = this.lives.get(key);
+    if (!session) return undefined;
+    clearTimeout(this.idle.get(key));
+    this.idle.delete(key);
+    if (!session.alive) {
+      this.lives.delete(key);
+      return undefined;
+    }
+    this.busy.add(session);
+    return session;
+  }
+
+  /** `session` now holds the conversation; the one it replaces is closed unless it is serving a turn. */
+  adopt(key: string, session: AgySession): void {
+    const old = this.lives.get(key);
+    this.lives.set(key, session);
+    this.busy.add(session);
+    if (old && old !== session) {
+      clearTimeout(this.idle.get(key));
+      this.idle.delete(key);
+      if (!this.busy.has(old)) this.release(old);
+    }
+  }
+
+  /** A session not kept for any conversation; it is closed when the turn ends (`done`). */
+  hold(session: AgySession): void {
+    this.loose.add(session);
+    this.busy.add(session);
+  }
+
+  /** The turn on `session` ended: keep it warm for its conversation, or close it if nothing holds it. */
+  done(key: string | undefined, session: AgySession): void {
+    this.busy.delete(session);
+    if (this.loose.delete(session) || !key || this.lives.get(key) !== session || !session.alive || this.closed) {
+      if (key && this.lives.get(key) === session) this.lives.delete(key);
+      this.release(session);
+      return;
+    }
+    clearTimeout(this.idle.get(key));
+    this.idle.delete(key);
+    this.idle.set(key, setTimeout(() => this.expire(key, session), this.timings.idleMs).unref());
+    while (this.idle.size > this.timings.maxIdle) this.expire(this.idle.keys().next().value!);
+  }
+
+  /** Stop `session` now (a stuck turn): the conversation keeps its binding, not its process. */
+  kill(key: string | undefined, session: AgySession): void {
+    this.busy.delete(session);
+    this.loose.delete(session);
+    if (key && this.lives.get(key) === session) {
+      this.lives.delete(key);
+      clearTimeout(this.idle.get(key));
+      this.idle.delete(key);
+    }
+    session.kill();
+  }
+
+  private expire(key: string, expected?: AgySession): void {
+    const session = this.lives.get(key);
+    clearTimeout(this.idle.get(key));
+    this.idle.delete(key);
+    if (!session || (expected && session !== expected) || this.busy.has(session)) return;
+    this.lives.delete(key);
+    this.release(session);
+  }
+
+  private release(session: AgySession): void {
+    void session.close().catch((error: Error) => this.warn(`Antigravity agent: closing a session failed: ${error.message}`));
+  }
+
+  /** Idle sessions, for tests and the log. */
+  idleCount(): number {
+    return this.idle.size;
+  }
+
+  /** At shutdown: every process goes, a running turn's included. */
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const timer of this.idle.values()) clearTimeout(timer);
+    this.idle.clear();
+    const all = new Set([...this.lives.values(), ...this.loose, ...this.busy]);
+    this.lives.clear();
+    this.loose.clear();
+    this.busy.clear();
+    await Promise.allSettled([...all].map((session) => session.close()));
+  }
+}

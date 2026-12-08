@@ -466,7 +466,7 @@ export class OpenAiIngress {
       // alone. One subscription is one provider, so the model decides.
       const provider = providerFor(configured, route.model);
       if (provider.type === "chatgpt" || provider.type === "openai-compatible" || provider.type === "google" || provider.type === "grok" || provider.type === "command-code" || provider.type === "antigravity-cli") {
-        const label = provider.type === "chatgpt" ? "ChatGPT" : provider.type === "google" ? "Google" : provider.type === "grok" ? "Grok" : provider.type === "command-code" ? "Command Code" : provider.type === "antigravity-cli" ? "Antigravity CLI" : "OpenAI-compatible";
+        const label = provider.type === "chatgpt" ? "ChatGPT" : provider.type === "google" ? "Google" : provider.type === "grok" ? "Grok" : provider.type === "command-code" ? "Command Code" : provider.type === "antigravity-cli" ? "Antigravity agent" : "OpenAI-compatible";
         const bytes = sendJson(res, 400, openAiError(`${label} provider is not available through OpenAI ingress`, "invalid_request_error", "unsupported_provider"));
         finish(400, bytes, { note: `model ${requested} -> ${provider.type} provider unsupported` });
         return;

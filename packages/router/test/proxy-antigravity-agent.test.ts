@@ -1,0 +1,297 @@
+// The Antigravity agent through the real proxy, the way Claude Code reaches it: the main session's and
+// a subagent's turns both run on agy's own agent; Claude Code's side requests are declined so the
+// slot's fallback takes them; a provider that cannot take the turn (quota spent) hands it to the
+// route's fallback before anything is written, but never once agy has acted. The retired Google
+// `antigravity-acp` route sends nothing to agy.
+import { test, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import tls from "node:tls";
+import { fileURLToPath } from "node:url";
+
+import { CertStore } from "../src/certs.ts";
+import { DEFAULTS, type Config } from "../src/config.ts";
+import { UpstreamHealth } from "../src/health.ts";
+import { Logger } from "../src/log.ts";
+import { Proxy } from "../src/proxy.ts";
+import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
+import { createCa } from "../src/x509.ts";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-proxy-"));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+// The scripted ACP agent (plain mode), as an executable `agy`.
+const bin = path.join(root, "bin");
+fs.mkdirSync(bin);
+const cli = path.join(bin, "agy");
+fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+fs.chmodSync(cli, 0o700);
+let state = "";
+let counter = 0;
+beforeEach(() => {
+  state = fs.mkdtempSync(path.join(root, `state-${++counter}-`));
+  process.env.RIPPLE_TEST_AGY_STATE = state;
+});
+const prompts = (): string[] => fs.existsSync(path.join(state, "log.jsonl"))
+  ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string }).filter((e) => e.prompt !== undefined).map((e) => e.prompt!)
+  : [];
+
+function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as net.AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+type Sent = { status: number; body: string; head: string };
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean };
+type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; stop: () => Promise<void> };
+
+async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"]): Promise<Rig> {
+  const home = fs.mkdtempSync(path.join(root, "home-"));
+  const work = fs.mkdtempSync(path.join(root, "work-"));
+  const ca = createCa({ cn: "clauderipple test" });
+  fs.writeFileSync(path.join(home, "ca.pem"), ca.certPem);
+  fs.writeFileSync(path.join(home, "ca.key"), ca.keyPem);
+  const proxyPort = await freePort();
+  const cfg: Config = { ...DEFAULTS, listen: { host: "127.0.0.1", port: proxyPort }, providers, routes, direct: [], aliases: {}, ...(cliModels ? { cli: { ...DEFAULTS.cli, models: cliModels } } : {}) };
+  const requests = new RequestLog(path.join(home, "requests.jsonl"));
+  const proxy = new Proxy({
+    config: () => cfg,
+    log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
+    certs: new CertStore(home),
+    health: new UpstreamHealth(() => 100, () => {}),
+    home,
+    requests,
+    agentDir: path.join(home, "agents"),
+    antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000 },
+  });
+  await proxy.listen();
+  const send = async (model: string, opts: SendOptions = {}): Promise<Sent> => {
+    const sock = net.connect(proxyPort, "127.0.0.1");
+    await new Promise<void>((r) => sock.once("connect", () => r()));
+    sock.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n");
+    await new Promise<void>((r) => sock.once("data", () => r()));
+    const secure = tls.connect({ socket: sock, servername: "api.anthropic.com", ca: ca.certPem });
+    await new Promise<void>((r) => secure.once("secureConnect", () => r()));
+    const body = JSON.stringify({
+      model, max_tokens: 100,
+      system: [{ type: "text", text: `You are Claude Code.\n# Environment\n - Primary working directory: ${work}` }],
+      ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }] }),
+      messages: opts.messages ?? [{ role: "user", content: `[[ripple: ${model}]]\n${opts.task ?? "Do the task."}` }],
+    });
+    const headers = [
+      "x-claude-code-session-id: s1",
+      ...(opts.agentId ? [`x-claude-code-agent-id: ${opts.agentId}`] : []),
+      ...(opts.requestClass ? [`x-claude-code-request-class: ${opts.requestClass}`] : []),
+    ].join("\r\n");
+    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\ncontent-type: application/json\r\nconnection: close\r\n${headers}\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    const chunks: Buffer[] = [];
+    secure.on("data", (d: Buffer) => chunks.push(d));
+    await new Promise<void>((r) => { secure.once("end", () => r()); secure.once("close", () => r()); });
+    const text = Buffer.concat(chunks).toString("utf8");
+    const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0);
+    const split = text.indexOf("\r\n\r\n");
+    return { status, body: split >= 0 ? text.slice(split + 4) : "", head: split >= 0 ? text.slice(0, split) : text };
+  };
+  return { send, records: () => requests.list(20), work, stop: () => proxy.close() };
+}
+
+async function fallbackServer(): Promise<{ port: number; calls: () => number; close: () => void }> {
+  let calls = 0;
+  const upstream = http.createServer((req, res) => {
+    calls++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  return { port: (upstream.address() as net.AddressInfo).port, calls: () => calls, close: () => upstream.close() };
+}
+
+const agy = (models = [{ id: "agy-gemini-4-neon" }]) => ({ type: "antigravity-cli" as const, cli, models });
+/** The scripted agent's description of the session that answered (a buffered reply's one text block). */
+const info = (body: string): { opened: string; model: string } => JSON.parse((JSON.parse(body) as { content: { text: string }[] }).content[0]!.text) as { opened: string; model: string };
+
+test("the main session's turn and a subagent's turn both run on the Antigravity agent", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    const main = await r.send("agy-gemini-4-neon");
+    assert.equal(main.status, 200, main.body);
+    assert.equal(info(main.body).opened, "new");
+    assert.match(main.body, /"stop_reason":"end_turn"/);
+    const worker = await r.send("agy-gemini-4-neon", { agentId: "agent-1" });
+    assert.equal(worker.status, 200);
+    assert.deepEqual(prompts(), ["Do the task.", "Do the task."], "agy is handed the task alone, without the marker");
+    const rows = r.records().filter((row) => row.kind === "messages");
+    assert.ok(rows.some((row) => row.provider === "agy" && row.ok && row.subagent));
+    assert.ok(rows.some((row) => row.provider === "agy" && row.ok && !row.subagent));
+  } finally {
+    await r.stop();
+  }
+});
+
+test("Claude Code's side requests are declined unwritten: the slot's fallback answers, and agy never runs", async () => {
+  const up = await fallbackServer();
+  const r = await rig(
+    { agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    { fast: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const title = await r.send("fast", { requestClass: "auxiliary", tools: false });
+    assert.equal(title.status, 200);
+    assert.match(title.body, /from fallback/);
+    assert.equal(up.calls(), 1);
+    assert.deepEqual(prompts(), []);
+    const alone = await rig({ agy: agy() });
+    try {
+      const refused = await alone.send("agy-gemini-4-neon", { requestClass: "side_reply" });
+      assert.equal(refused.status, 400);
+      assert.match(refused.body, /not a completion model/);
+      assert.equal(alone.records().find((row) => row.kind === "messages")?.refusal, "unroutable");
+    } finally {
+      await alone.stop();
+    }
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
+test("quota spent before agy acted: the turn goes to the route's fallback before anything is written", async () => {
+  const up = await fallbackServer();
+  const r = await rig(
+    { agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const served = await r.send("gem", { agentId: "agent-2", task: "quota" });
+    assert.equal(served.status, 200);
+    assert.match(served.body, /from fallback/);
+    const row = r.records().find((x) => x.kind === "messages")!;
+    assert.equal(row.provider, "compat");
+    assert.match(row.note ?? "", /agy quota exhausted; fallback agy\/agy-gemini-4-neon → compat\/m2/);
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
+test("a turn on which agy had started a tool is never handed to the fallback, and Claude Code is told not to retry it", async () => {
+  const up = await fallbackServer();
+  const r = await rig(
+    { agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const served = await r.send("gem", { agentId: "agent-3", task: "tool then quota" });
+    assert.equal(served.status, 429);
+    assert.match(served.head, /^x-should-retry: false$/im);
+    assert.match(served.body, /may have partly run/);
+    assert.equal(up.calls(), 0, "the same instruction did not run on the next rung");
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
+test("one model's spent quota rests that model only; the connection's other models keep answering", async () => {
+  const up = await fallbackServer();
+  const r = await rig(
+    { agy: agy([{ id: "agy-claude-opus-5-5" }, { id: "agy-gemini-4-neon" }]), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    {
+      opus: { provider: "agy", model: "agy-claude-opus-5-5", fallbacks: [{ provider: "compat", model: "m2" }] },
+      gem: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "compat", model: "m2" }] },
+    },
+  );
+  try {
+    const first = await r.send("opus", { agentId: "agent-4", task: "model quota" });
+    assert.match(first.body, /from fallback/);
+    const before = prompts().length;
+    const again = await r.send("opus", { agentId: "agent-5", task: "model quota" });
+    assert.match(again.body, /from fallback/);
+    assert.equal(prompts().length, before, "the rested model was not asked again");
+    const other = await r.send("gem", { agentId: "agent-6" });
+    assert.equal(other.status, 200);
+    assert.equal(info(other.body).model, "gemini-4-neon");
+    assert.equal(up.calls(), 2);
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
+test("agy's give-up notice rests nothing: a sibling model of the same connection on the ladder answers", async () => {
+  const r = await rig(
+    { agy: agy([{ id: "agy-gemini-4-neon" }, { id: "agy-gemini-4-hydrogen" }]) },
+    { gem: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "agy", model: "agy-gemini-4-hydrogen" }] } },
+  );
+  try {
+    const served = await r.send("gem", { agentId: "agent-7", task: "neon gives up" });
+    assert.equal(served.status, 200, served.body);
+    assert.equal(info(served.body).model, "gemini-4-hydrogen");
+    assert.match(r.records().find((x) => x.kind === "messages")!.note ?? "", /gave up.*fallback agy\/agy-gemini-4-neon → agy\/agy-gemini-4-hydrogen/);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("another model's tool loop that lands on the agent is declined unwritten, so the ladder's next rung takes it", async () => {
+  const up = await fallbackServer();
+  const r = await rig(
+    { agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "agy", model: "agy-gemini-4-neon", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const loop = [
+      { role: "user", content: "[[ripple: gem]]\nRead /x." },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/x" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "file text" }] },
+    ];
+    const served = await r.send("gem", { agentId: "agent-8", messages: loop });
+    assert.equal(served.status, 200);
+    assert.match(served.body, /from fallback/);
+    assert.deepEqual(prompts(), [], "agy never ran for a tool result");
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
+test("the retired Google ACP route sends nothing to agy: declined unwritten for the fallback, else refused (R7)", async () => {
+  // The legacy fixture on PATH would answer the old route; it must never be started.
+  const legacy = fs.mkdtempSync(path.join(root, "legacy-bin-"));
+  const marker = path.join(legacy, "started");
+  fs.writeFileSync(path.join(legacy, "agy"), `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`, { mode: 0o700 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${legacy}${path.delimiter}${savedPath}`;
+  const up = await fallbackServer();
+  const r = await rig(
+    { google: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }, compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } },
+    { gem: { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "compat", model: "m2" }] } },
+  );
+  try {
+    const served = await r.send("gem", { agentId: "agent-9" });
+    assert.equal(served.status, 200);
+    assert.match(served.body, /from fallback/);
+    const alone = await rig({ google: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] } });
+    try {
+      const refused = await alone.send("gemini-acp");
+      assert.equal(refused.status, 400);
+      assert.match(refused.body, /Antigravity CLI \(ACP\) is retired: Google refuses Claude Code's prompt there\. Use the Antigravity agent connection\./);
+    } finally {
+      await alone.stop();
+    }
+    assert.equal(fs.existsSync(marker), false, "agy was never started for the old route");
+  } finally {
+    process.env.PATH = savedPath;
+    await r.stop();
+    up.close();
+  }
+});

@@ -1,0 +1,100 @@
+// Which agy session holds which Claude Code conversation, kept on disk so a router restart resumes
+// it (ARCHITECTURE §4d-iii). One small JSON file, owner-only (0600 in a 0700 directory), written
+// whole and renamed into place.
+//
+// `historyDigest` is the digest of the conversation as Claude Code will send it back after the last
+// turn the router finished on that session. It is cleared (`null`) before any prompt is sent and set
+// again only after the turn succeeded, so a crash, a cancel or a failure mid-turn leaves a record
+// that never matches: the next turn replays instead of continuing past an unacknowledged reply.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export type Binding = {
+  agySessionId: string;
+  cwd: string;
+  model: string;
+  historyDigest: string | null;
+  /** agy's last reported context use (`usage_update.used`), for the next turn's opening estimate. */
+  used?: number;
+  lastUsed: number;
+};
+
+/** A binding nobody used for this long is forgotten; its conversation replays into a fresh session. */
+export const BINDING_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+
+/** One file for every Antigravity agent provider of this router: each key already names its provider. */
+export function bindingsFile(home: string): string {
+  return path.join(home, "antigravity-agent", "bindings.json");
+}
+
+/** A conversation's key: the provider, the model and Claude Code's own identity of the conversation. */
+export function bindingKey(provider: string, model: string, conversation: string): string {
+  return crypto.createHash("sha256").update(JSON.stringify([provider, model, conversation])).digest("hex").slice(0, 40);
+}
+
+export class BindingStore {
+  private readonly file: string;
+  private entries: Map<string, Binding> | undefined;
+  private readonly warn: (message: string) => void;
+
+  constructor(file: string, warn: (message: string) => void = () => {}) {
+    this.file = file;
+    this.warn = warn;
+  }
+
+  private load(): Map<string, Binding> {
+    if (this.entries) return this.entries;
+    const entries = new Map<string, Binding>();
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as Record<string, Binding>;
+      const now = Date.now();
+      for (const [key, value] of Object.entries(raw ?? {})) {
+        if (!value || typeof value.agySessionId !== "string" || typeof value.cwd !== "string" || typeof value.model !== "string") continue;
+        if (typeof value.lastUsed !== "number" || value.lastUsed < now - BINDING_MAX_AGE_MS) continue;
+        entries.set(key, { ...value, historyDigest: typeof value.historyDigest === "string" ? value.historyDigest : null });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.warn(`Antigravity agent bindings unreadable; starting empty (${(error as Error).message})`);
+    }
+    this.entries = entries;
+    return entries;
+  }
+
+  get(key: string): Binding | undefined {
+    return this.load().get(key);
+  }
+
+  /** Write `binding` for `key`, synchronously: a claim must be on disk before the prompt goes out. */
+  set(key: string, binding: Binding): void {
+    const entries = this.load();
+    entries.set(key, binding);
+    this.persist();
+  }
+
+  /** Change an existing record only while it still names `agySessionId` (a newer session may have taken the key). */
+  update(key: string, agySessionId: string, change: Partial<Binding>): boolean {
+    const entries = this.load();
+    const current = entries.get(key);
+    if (!current || current.agySessionId !== agySessionId) return false;
+    entries.set(key, { ...current, ...change, lastUsed: Date.now() });
+    this.persist();
+    return true;
+  }
+
+  private persist(): void {
+    const entries = this.load();
+    const now = Date.now();
+    for (const [key, value] of entries) if (value.lastUsed < now - BINDING_MAX_AGE_MS) entries.delete(key);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
+    } catch (error) {
+      // A read-only home still serves turns; a restart then replays instead of resuming.
+      this.warn(`Antigravity agent bindings not saved: ${(error as Error).message}`);
+    }
+  }
+}

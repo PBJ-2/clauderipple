@@ -1,8 +1,19 @@
 #!/usr/bin/env node
-// Scripted ACP agent for proxy-google.test.ts. Runs from the same isolated cwd as agy.
+// Scripted ACP agent. Two modes:
+// - with `--agent` (the retired Google `antigravity-acp` route, proxy-google.test.ts): runs from the
+//   route's isolated workspace with its custom agent file;
+// - plain `agy acp` (the Antigravity agent, proxy-antigravity-agent.test.ts): runs in the session's
+//   own folder, keeps its sessions in $RIPPLE_TEST_AGY_STATE so another process can resume them, and
+//   logs every call there (`log.jsonl`). The prompt's last line picks a scenario (see `plainAgent`).
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+
+if (!process.argv.includes("--agent")) {
+  await plainAgent();
+  process.exit(0);
+}
 
 const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 const sessionId = process.cwd().split(/[\\/]/).at(-1);
@@ -188,5 +199,214 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       assert.equal(response.result.content[0].text, "from-client");
       chunk("done in original prompt");
       reply(pending, { stopReason: "end_turn", usage: { inputTokens: 12, outputTokens: 2 } });
+  }
+}
+
+// ---- Plain `agy acp`: the Antigravity agent ------------------------------------------------------
+//
+// Shapes as agy 1.5.26 sends them: `session/new` → `{sessionId, configOptions:[model, thought_level,
+// mode], modes}` then `usage_update {used, size}`; a restore resets model, thought level and mode to
+// the defaults; `tool_call` / `tool_call_update` / `session/request_permission` / `usage_update` during
+// a prompt; `session/cancel` is a notification the running prompt answers with `cancelled`.
+// Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
+// "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
+// "plan steps", "usage"; anything else answers one JSON line describing the session (`info`).
+async function plainAgent() {
+  const state = process.env.RIPPLE_TEST_AGY_STATE;
+  if (!state) throw new Error("RIPPLE_TEST_AGY_STATE is not set");
+  fs.mkdirSync(path.join(state, "sessions"), { recursive: true });
+  const log = (entry) => fs.appendFileSync(path.join(state, "log.jsonl"), JSON.stringify({ pid: process.pid, ...entry }) + "\n");
+  const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  const answer = (id, result) => send({ id, result });
+  const fail = (id, error) => send({ id, error });
+  const sizes = { "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "claude-opus-5-5": 1000000 };
+  const levels = (model) => (model.startsWith("claude") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
+  const file = (id) => path.join(state, "sessions", `${id}.json`);
+  log({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() });
+  if (process.argv.slice(2).some((arg) => arg !== "acp")) log({ violation: `flags ${process.argv.slice(2).join(" ")}` });
+
+  let current; // { id, cwd, model, effort, mode, prompts, opened }
+  const save = () => fs.writeFileSync(file(current.id), JSON.stringify({ cwd: current.cwd, prompts: current.prompts }));
+  const options = () => [
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: current.model, options: Object.keys(sizes).map((value) => ({ value, name: value })) },
+    { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: current.effort, options: levels(current.model).map((value) => ({ value, name: value })) },
+    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: current.mode, options: ["default", "accept-edits", "auto", "plan"].map((value) => ({ value, name: value })) },
+  ];
+  const modes = () => ({ currentModeId: current.mode, availableModes: ["default", "accept-edits", "auto", "plan"].map((id) => ({ id, name: id })) });
+  const update = (body) => send({ method: "session/update", params: { sessionId: current.id, update: body } });
+  const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const fresh = (id, cwd, opened, prompts = []) => {
+    current = { id, cwd, model: "gemini-4-neon", effort: "high", mode: "default", prompts, opened };
+  };
+  let running; // { id, scenario, cancelled }
+  const permissions = new Map();
+  let nextRequest = 900;
+
+  for await (const line of readline.createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    const { id, method, params } = message;
+    if (method === undefined && permissions.has(id)) {
+      const resolve = permissions.get(id);
+      permissions.delete(id);
+      resolve(message.result);
+      continue;
+    }
+    if (method !== "session/update") log({ method, ...(params?.sessionId ? { sessionId: params.sessionId } : {}), ...(params?.cwd ? { cwd: params.cwd } : {}), ...(params && "mcpServers" in params ? { mcpServers: params.mcpServers } : {}), ...(params?.value !== undefined ? { value: params.value } : {}), ...(params?.modeId ? { modeId: params.modeId } : {}) });
+    if (params?._meta !== undefined || params?.systemPrompt !== undefined) log({ violation: `${method} carried _meta or a system prompt` });
+    switch (method) {
+      case "initialize":
+        answer(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {}, load: {} } } });
+        break;
+      case "session/new":
+        if (process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN === "1") {
+          fail(id, { code: -32000, message: "Authentication required" });
+          break;
+        }
+        fresh(`s-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, params.cwd, "new");
+        save();
+        answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });
+        update({ sessionUpdate: "usage_update", used: 0, size: sizes[current.model] });
+        break;
+      case "session/resume":
+      case "session/load": {
+        const saved = fs.existsSync(file(params.sessionId)) ? JSON.parse(fs.readFileSync(file(params.sessionId), "utf8")) : undefined;
+        if (!saved || fs.existsSync(path.join(state, `lose-${params.sessionId}`))) {
+          fail(id, { code: -32002, message: "Session not found" });
+          break;
+        }
+        if (typeof params.cwd !== "string" || (method === "session/load" && !Array.isArray(params.mcpServers))) {
+          log({ violation: `${method} without its contract fields` });
+        }
+        if (method === "session/resume" && fs.existsSync(path.join(state, "resume-unavailable"))) {
+          fail(id, { code: -32601, message: "Method not found" });
+          break;
+        }
+        fresh(params.sessionId, params.cwd, method === "session/resume" ? "resumed" : "loaded", saved.prompts);
+        if (method === "session/load") for (const old of saved.prompts) chunk(`replayed: ${old}`);
+        answer(id, { configOptions: options(), modes: modes() });
+        break;
+      }
+      case "session/set_config_option": {
+        if (params.configId === "model") {
+          current.model = params.value;
+          if (!levels(current.model).includes(current.effort)) current.effort = "high";
+        } else if (params.configId === "thought_level") current.effort = params.value;
+        else if (params.configId === "mode") current.mode = params.value;
+        answer(id, { configOptions: options() });
+        update({ sessionUpdate: "config_option_update", configOptions: options() });
+        if (params.configId === "model") update({ sessionUpdate: "usage_update", used: 0, size: sizes[current.model] });
+        break;
+      }
+      case "session/set_mode":
+        current.mode = params.modeId;
+        answer(id, {});
+        update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });
+        break;
+      case "session/close":
+        answer(id, {});
+        break;
+      case "session/cancel":
+        if (running && running.scenario !== "stuck") {
+          running.cancelled = true;
+          answer(running.id, { stopReason: "cancelled" });
+          running = undefined;
+        }
+        break;
+      case "session/prompt": {
+        const texts = params.prompt.filter((block) => block.type === "text").map((block) => block.text);
+        const images = params.prompt.filter((block) => block.type === "image").length;
+        const text = texts.join("\n");
+        current.prompts.push(text);
+        save();
+        log({ prompt: text, images, model: current.model, effort: current.effort, mode: current.mode, sessionId: current.id });
+        const scenario = text.trim().split("\n").at(-1).trim();
+        running = { id, scenario };
+        const done = (usage) => {
+          if (!running || running.id !== id) return;
+          running = undefined;
+          answer(id, { stopReason: "end_turn", ...(usage ? { usage } : {}) });
+        };
+        const info = () => JSON.stringify({
+          sessionId: current.id, opened: current.opened, pid: process.pid, turns: current.prompts.length, model: current.model, effort: current.effort,
+          mode: current.mode, replay: text.startsWith("Earlier in this conversation"), compaction: text.startsWith("Conversation to summarize:"), images,
+        });
+        switch (scenario) {
+          case "tool":
+            update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Edit notes.txt", kind: "edit", status: "pending" });
+            fs.writeFileSync(path.join(current.cwd, "notes.txt"), "edited by agy\n");
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", content: [{ type: "content", content: { type: "text", text: "a long output nobody should see" } }] });
+            chunk("Edited notes.txt.");
+            update({ sessionUpdate: "usage_update", used: 140, size: sizes[current.model] });
+            done({ inputTokens: 100, cachedReadTokens: 40, outputTokens: 7, totalTokens: 147 });
+            break;
+          case "tool fail":
+            update({ sessionUpdate: "tool_call", toolCallId: "t2", title: "Run npm test", kind: "execute", status: "in_progress" });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed", content: [{ type: "content", content: { type: "text", text: "exit 1: boom\nat stack line" } }] });
+            chunk("Tests failed.");
+            done();
+            break;
+          case "permission": {
+            update({ sessionUpdate: "tool_call", toolCallId: "t3", title: "Write secret.txt", kind: "edit", status: "pending" });
+            const request = nextRequest++;
+            permissions.set(request, (result) => {
+              const outcome = result?.outcome?.outcome === "selected" ? result.outcome.optionId : "cancelled";
+              log({ permission: outcome });
+              chunk(`permission: ${outcome}`);
+              done();
+            });
+            send({ id: request, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "t3", title: "Write secret.txt" },
+              options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "always", kind: "allow_always", name: "Always" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
+            break;
+          }
+          case "tool then quota":
+            update({ sessionUpdate: "tool_call", toolCallId: "t4", title: "Run build", kind: "execute", status: "in_progress" });
+            running = undefined;
+            fail(id, { code: -32603, message: "RESOURCE_EXHAUSTED", data: { reason: "RATE_LIMIT_EXCEEDED" } });
+            break;
+          case "quota":
+          case "model quota":
+          case "rate":
+            running = undefined;
+            fail(id, { code: -32603, message: scenario === "model quota" ? "RESOURCE_EXHAUSTED: You have exhausted your quota on this model." : "RESOURCE_EXHAUSTED",
+              data: { reason: scenario === "rate" ? "RATE_LIMIT_EXCEEDED" : "QUOTA_EXHAUSTED", details: [{ retryDelay: "180s" }] } });
+            break;
+          case "gave up":
+            chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+            done();
+            break;
+          case "neon gives up":
+            // Only Gemini 4 Neon gets agy's give-up notice; another model of the same connection answers.
+            chunk(current.model === "gemini-4-neon" ? "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)" : info());
+            done();
+            break;
+          case "slow":
+          case "stuck":
+            chunk("working");
+            break;
+          case "silent":
+            break;
+          case "crash":
+            chunk("partial");
+            process.stdout.write("", () => process.exit(1));
+            break;
+          case "plan steps":
+            update({ sessionUpdate: "plan", entries: [{ content: "Read the files", status: "completed", priority: "high" }, { content: "Write the fix", status: "pending", priority: "high" }] });
+            chunk("planned");
+            done();
+            break;
+          case "usage":
+            update({ sessionUpdate: "usage_update", used: 5000, size: sizes[current.model] });
+            chunk(info());
+            done({ inputTokens: 4000, cachedReadTokens: 900, outputTokens: 30 });
+            break;
+          default:
+            chunk(info());
+            done({ inputTokens: 12, outputTokens: 2 });
+        }
+        break;
+      }
+      default:
+        if (id !== undefined) fail(id, { code: -32601, message: `Method not found: ${method}` });
+    }
   }
 }

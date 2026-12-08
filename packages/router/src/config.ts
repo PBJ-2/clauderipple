@@ -263,17 +263,17 @@ export type GrokProvider = ProviderLabel & {
 
 export type AntigravityCliProvider = ProviderLabel & {
   /**
-   * Gemini through the official Antigravity CLI, as a delegate for workers only (ARCHITECTURE §4d-iii).
-   * Not a model wire: a subagent's request runs one whole `agy -p` task — Antigravity's own prompt,
-   * agent loop and tools, in the worker's working directory — and the answer is its final report as
-   * a single assistant message. The CLI keeps its own sign-in; nothing here holds a credential.
+   * The Antigravity agent (ARCHITECTURE §4d-iii): the main session's and subagents' turns are user
+   * messages to the unmodified Antigravity agent over `agy acp` — its own prompt, agent loop and tools,
+   * in the session's working directory — answered as streamed text. Not a model wire. The CLI keeps
+   * its own sign-in; nothing here holds a credential.
    */
   type: "antigravity-cli";
   /** The `agy` binary. Default: PATH, then ~/.local/bin, ~/.gemini/bin (and %LOCALAPPDATA%\agy\bin on Windows). */
   cli?: string;
   /**
-   * Models offered as workers: the probe fills this from `agy models`, one entry per model with its
-   * effort variants as levels, each as `agy-<agy's id>` so it never shares an id with another route.
+   * The probe fills this from the agent's model selector, each as `agy-<agy's id>` so it never shares
+   * an id with another route, with agy's context window and thought levels.
    */
   models?: ProviderModel[];
 };

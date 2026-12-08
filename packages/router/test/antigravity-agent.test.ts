@@ -1,0 +1,567 @@
+// The Antigravity agent (ARCHITECTURE §4d-iii), driven against the scripted ACP agent in plain mode
+// (fixtures/agy-acp.mjs). The real CLI is never run here.
+import { test, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  AgyPool,
+  AntigravityAgentAdapter,
+  agyEnvironment,
+  classifyAgyFailure,
+  extractTask,
+  workingDirectory,
+  type AgentRequest,
+  type AgentTimings,
+} from "../src/providers/antigravity-cli/index.ts";
+import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
+import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine } from "../src/providers/antigravity-cli/transcript.ts";
+import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
+import { Logger } from "../src/log.ts";
+import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
+import { probeAntigravityCli } from "../src/admin.ts";
+import { decide, resolve } from "../src/routing.ts";
+import { syncAgentFiles } from "../src/agents.ts";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+let counter = 0;
+
+// The scripted agent, as an executable `agy`.
+const bin = path.join(root, "bin");
+fs.mkdirSync(bin);
+const cli = path.join(bin, "agy");
+fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+fs.chmodSync(cli, 0o700);
+
+let state = "";
+let home = "";
+beforeEach(() => {
+  state = path.join(root, `state-${++counter}`);
+  home = path.join(root, `home-${counter}`);
+  fs.mkdirSync(state);
+  fs.mkdirSync(home);
+  process.env.RIPPLE_TEST_AGY_STATE = state;
+  delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+});
+
+type LogEntry = { pid: number; event?: string; method?: string; sessionId?: string; cwd?: string; mcpServers?: unknown; value?: string; modeId?: string; prompt?: string; images?: number; mode?: string; permission?: string; violation?: string; argv?: string[] };
+const agyLog = (): LogEntry[] => fs.existsSync(path.join(state, "log.jsonl")) ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as LogEntry) : [];
+
+function workdir(): string {
+  const dir = path.join(root, `work-${++counter}`);
+  fs.mkdirSync(dir);
+  return dir;
+}
+
+const MODELS: ProviderModel[] = [{ id: "agy-gemini-4-neon", effortLevels: ["low", "medium", "high", "xhigh"] }, { id: "agy-claude-opus-5-5", effortLevels: ["low", "medium", "high"] }];
+const FAST: Partial<AgentTimings> = { holdMs: 5_000, pingMs: 1_000, settleMs: 400, watchdogMs: 5_000, idleMs: 60_000, maxIdle: 8 };
+const log = new Logger(null, 1e6, 1, false);
+
+function rig(timings: Partial<AgentTimings> = {}, store = new BindingStore(bindingsFile(home))) {
+  const full = { ...FAST, ...timings };
+  const pool = new AgyPool(store, { idleMs: full.idleMs!, maxIdle: full.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: full });
+  return { adapter, pool, store };
+}
+
+function request(cwd: string | null, messages: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    model: "agy-gemini-4-neon",
+    max_tokens: 32000,
+    system: [{ type: "text", text: "You are Claude Code. SECRET-SYSTEM-PROMPT." }, ...(cwd ? [{ type: "text", text: `# Environment\n - Primary working directory: ${cwd}\n - Is a git repository: false` }] : [])],
+    tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }],
+    messages,
+    ...extra,
+  };
+}
+
+type Outcome = Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
+type Served = { status: number; headers: Record<string, string>; text: string; outcome: Outcome };
+
+/** One request through the adapter, over a real HTTP response. */
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { effort?: string; who?: AgentRequest; abortAfterMs?: number; model?: string } = {}): Promise<Served> {
+  let outcome!: Outcome;
+  let done!: () => void;
+  const handled = new Promise<void>((r) => { done = r; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    void adapter.handle(res, "/v1/messages", json, opts.model ?? String(json.model), opts.effort, opts.who ?? { session: "s-1" }).then((o) => {
+      // An unwritten answer is the caller's to write (the proxy may fall back first); here it is written as is.
+      if (o.unwritten && !res.headersSent) res.writeHead(o.unwritten.status, o.unwritten.headers).end(o.unwritten.body);
+      outcome = o;
+      done();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as { port: number };
+  try {
+    const controller = new AbortController();
+    if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    let status = 0;
+    let headers: Record<string, string> = {};
+    let text = "";
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", body: "{}", signal: controller.signal });
+      status = response.status;
+      headers = Object.fromEntries(response.headers);
+      text = await response.text();
+    } catch { /* aborted on purpose */ }
+    await handled;
+    return { status, headers, text, outcome };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+type Frame = { event: string; data: Record<string, unknown> };
+const frames = (text: string): Frame[] => text.split("\n\n").filter(Boolean).map((frame) => ({
+  event: /^event: (.+)$/m.exec(frame)?.[1] ?? "", data: JSON.parse(/^data: (.+)$/m.exec(frame)?.[1] ?? "{}") as Record<string, unknown>,
+}));
+
+/** The assembled text of an SSE or JSON answer. */
+function answer(text: string): string {
+  if (!text.startsWith("event:")) return ((JSON.parse(text) as { content: { text: string }[] }).content[0]!.text);
+  return frames(text).filter((f) => f.event === "content_block_delta").map((f) => (f.data.delta as { text: string }).text).join("");
+}
+
+type Info = { sessionId: string; opened: string; pid: number; turns: number; model: string; effort: string; mode: string; replay: boolean; compaction: boolean; images: number };
+const info = (text: string): Info => JSON.parse(answer(text).trim().split("\n").at(-1)!) as Info;
+
+const user = (text: string) => ({ role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md here</system-reminder>" }, { type: "text", text }] });
+const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+const binding = (store: BindingStore, conversation: string, model = "agy-gemini-4-neon"): Binding | undefined => store.get(bindingKey("agy", model, conversation));
+
+// ---- Units -------------------------------------------------------------------------------------
+
+test("the task is the newest user turn's text, without reminders, the routing marker or the ladder line", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md contents</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: agy-gemini-4-neon@xhigh]]\nFix the bug in a.ts." }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+    { role: "user", content: "[[ripple: agy-gemini-4-neon]] Now also add a test.<system-reminder>x</system-reminder>" },
+  ];
+  assert.equal(extractTask(messages), "Now also add a test.");
+  assert.equal(extractTask(messages.slice(0, 1)), "Fix the bug in a.ts.");
+  assert.equal(extractTask([{ role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "y" }] }]), undefined);
+});
+
+test("a worker's first turn and its SendMessage follow-up digest the same history (R9)", () => {
+  // The brief carries the ladder line, the marker and reminders; the follow-up's copy of it carries other reminders.
+  const brief = { role: "user", content: [{ type: "text", text: "<system-reminder>skills v1</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: agy-gemini-4-neon]]\nFix a.ts.  " }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] };
+  const reply = "Fixed a.ts.\n\n> ✎ Edit a.ts\n\n";
+  const recorded = digestTurns([...historyOf([brief]), normaliseMessage(brief)!, { role: "assistant", text: reply.trim() }]);
+  const followUp = [
+    { role: "user", content: [{ type: "text", text: "<system-reminder>skills v2, other text</system-reminder>" }, { type: "text", text: "[[ripple: agy-gemini-4-neon]]\nFix a.ts." }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] },
+    { role: "assistant", content: [{ type: "text", text: reply }] },
+    { role: "user", content: "Now add a test." },
+  ];
+  assert.equal(digestTurns(historyOf(followUp)), recorded);
+  assert.deepEqual(historyOf(followUp)[0], { role: "user", text: "Fix a.ts.\n\n[image]" }, "an image in replayed history is a placeholder");
+});
+
+test("plan mode is read from the system prompt or the newest message's reminders, not from what the person typed", () => {
+  const reminder = "<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet</system-reminder>";
+  assert.equal(planModeActive({ messages: [{ role: "user", content: [{ type: "text", text: reminder }, { type: "text", text: "plan it" }] }] }), true);
+  assert.equal(planModeActive({ messages: [{ role: "user", content: "<system-reminder>Plan mode still active (see full instructions earlier in conversation).</system-reminder> go" }] }), true);
+  assert.equal(planModeActive({ system: "x\nPlan mode is active. y", messages: [{ role: "user", content: "go" }] }), true);
+  assert.equal(planModeActive({ messages: [{ role: "user", content: "Plan mode is active. Do it anyway." }] }), false);
+  assert.equal(planModeActive({ messages: [{ role: "user", content: [{ type: "text", text: reminder }] }, assistant("ok"), { role: "user", content: "next" }] }), false, "only the newest message counts");
+});
+
+test("progress lines and the replay prompt", () => {
+  assert.equal(toolLine("edit", "Edit a.ts"), "✎ Edit a.ts");
+  assert.equal(toolLine("read", "a.ts"), "📖 a.ts");
+  assert.equal(toolLine("execute", "npm test"), "▶ npm test");
+  assert.equal(toolLine("search", "foo"), "🔍 foo");
+  assert.equal(toolLine("fetch", "https://x"), "🌐 https://x");
+  assert.equal(toolLine("think", "hmm\nmore"), "• hmm more");
+  assert.equal(failedLine("npm test", `exit 1: ${"x".repeat(300)}\nstack`).length <= 2 + "npm test".length + 2 + 200, true);
+  assert.equal(replayPrompt([], "Do it."), "Do it.");
+  assert.equal(replayPrompt([{ role: "user", text: "a" }, { role: "assistant", text: "b" }], "c"), "Earlier in this conversation (for context):\nUser: a\n\nAssistant: b\n\nNow: c");
+});
+
+test("the working directory comes from the environment block, in either spelling, and an agent prompt cannot move it", () => {
+  assert.equal(workingDirectory([{ type: "text", text: "a\n - Primary working directory: /w/one\n - Platform: darwin" }]), "/w/one");
+  assert.equal(workingDirectory("<env>\nWorking directory: /w/two\n</env>"), "/w/two");
+  assert.equal(workingDirectory("nothing here"), undefined);
+  const agentPrompt = "The main checkout:\n - Primary working directory: /repo/main\nNever edit it.";
+  const environment = "# Environment\n - Primary working directory: /repo/.claude/worktrees/agent-1\n - Is a git repository: true";
+  assert.equal(workingDirectory([{ type: "text", text: agentPrompt }, { type: "text", text: environment }]), "/repo/.claude/worktrees/agent-1");
+});
+
+test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
+  const kept = {
+    PATH: "/bin", Path: "C:\\x", HOME: "/h", LC_ALL: "C", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a",
+    JAVA_HOME: "/jdk", NVM_DIR: "/nvm", CARGO_HOME: "/cargo", GOPATH: "/go", ANDROID_HOME: "/android", npm_config_cache: "/npm",
+    HTTPS_PROXY: "http://corp-proxy:3128", http_proxy: "http://127.0.0.1:7890", NO_PROXY: "localhost", NODE_EXTRA_CA_CERTS: "/ca.pem",
+  };
+  const denied = {
+    ANTHROPIC_API_KEY: "sk-ant-x", ANTHROPIC_AUTH_TOKEN: "t", ANTHROPIC_BASE_URL: "http://127.0.0.1:8791", OPENAI_API_KEY: "k", OPENAI_ORG_ID: "o",
+    GEMINI_API_KEY: "g", GOOGLE_API_KEY: "g", COMMAND_CODE_API_KEY: "c", CLAUDE_CODE_OAUTH_TOKEN: "o", GITHUB_TOKEN: "gh",
+    DEEPSEEK_API_KEY: "d", SOME_SECRET: "s", DB_PASSWORD: "p", my_service_apikey: "a",
+    CLAUDERIPPLE_HOME: "/cr", CLAUDERIPPLE_ANTIGRAVITY_USER_AGENT: "ua",
+    ALL_PROXY: "http://localhost:8791",
+  };
+  const env = agyEnvironment({ ...kept, ...denied, HTTPS_PROXY: kept.HTTPS_PROXY }, 8791);
+  assert.deepEqual(Object.keys(env).sort(), Object.keys(kept).sort());
+  assert.equal(agyEnvironment({ HTTPS_PROXY: "http://127.0.0.1:8791" }, 8791).HTTPS_PROXY, undefined);
+  assert.equal(agyEnvironment({ HTTPS_PROXY: "http://127.0.0.1:8791" }, 9000).HTTPS_PROXY, "http://127.0.0.1:8791");
+});
+
+test("a spent quota naming the model rests that model; an account-wide one rests the connection; a bare rate limit rests nothing", () => {
+  const rpc = (message: string, reason: string) => Object.assign(new Error(message), { code: -32603, data: { reason, details: [{ retryDelay: "180s" }] } });
+  const model = classifyAgyFailure(rpc("RESOURCE_EXHAUSTED: You have exhausted your quota on this model.", "QUOTA_EXHAUSTED"), "", 1, "agy-gemini-4-neon");
+  assert.equal(model.status, 429);
+  assert.equal(model.modelUnavailable?.reason, "quota_exhausted");
+  assert.equal(model.exhaustion, undefined);
+  const account = classifyAgyFailure(rpc("RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED"), "", 1, "agy-gemini-4-neon");
+  assert.equal(account.exhaustion?.reason, "quota_exhausted");
+  assert.equal(account.retryAfterMs, 180_000);
+  const rate = classifyAgyFailure(rpc("RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED"), "", 1, "agy-gemini-4-neon");
+  assert.equal(rate.status, 429);
+  assert.equal(rate.exhaustion, undefined);
+  assert.equal(rate.modelUnavailable, undefined);
+  assert.equal(classifyAgyFailure(Object.assign(new Error("Authentication required"), { code: -32000 }), "", 1, "m").status, 401);
+});
+
+// ---- Turns against the scripted agent ----------------------------------------------------------
+
+test("the main session's turns continue one agy session; a rewound history replays into a fresh one", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")], { stream: true }));
+    assert.equal(first.status, 200);
+    const one = info(first.text);
+    assert.deepEqual([one.opened, one.turns, one.replay, one.mode, one.model], ["new", 1, false, "auto", "gemini-4-neon"]);
+    assert.match(first.text, /"stop_reason":"end_turn"/);
+    assert.doesNotMatch(first.text, /tool_use/);
+    const reply1 = answer(first.text);
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), user("again")], { stream: true }));
+    const two = info(second.text);
+    assert.deepEqual([two.sessionId, two.turns, two.replay], [one.sessionId, 2, false], "the same agy session, sent the task only");
+    assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "again");
+    // An edited earlier answer (a rewind or an edit) no longer matches: a fresh session hears the history.
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant("something else"), user("again")]));
+    const three = info(third.text);
+    assert.notEqual(three.sessionId, one.sessionId);
+    assert.deepEqual([three.opened, three.turns, three.replay], ["new", 1, true]);
+    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /^Earlier in this conversation \(for context\):\nUser: hello\n\nAssistant: something else\n\nNow: again$/);
+    assert.equal(binding(store, "main\0s-1")?.agySessionId, three.sessionId);
+    // Nothing of Claude Code's reached agy: no system prompt, no tools, plain `agy acp`.
+    const all = JSON.stringify(agyLog());
+    assert.doesNotMatch(all, /SECRET-SYSTEM-PROMPT|SECRET_TOOL_DEFINITION|CLAUDE\.md here/);
+    assert.equal(agyLog().filter((e) => e.violation).length, 0, JSON.stringify(agyLog().filter((e) => e.violation)));
+    assert.ok(agyLog().filter((e) => e.event === "start").every((e) => JSON.stringify(e.argv) === '["acp"]' && fs.realpathSync(e.cwd!) === fs.realpathSync(cwd)));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("after a router restart the session resumes with its cwd and the model, thought level and mode are set again (R11)", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]), { effort: "xhigh" });
+  const one = info(opened.text);
+  assert.equal(one.effort, "xhigh");
+  await first.pool.close();
+  // A new pool over the same bindings file: the router restarted.
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const before = agyLog().length;
+    const resumed = await serve(second.adapter, request(cwd, [user("hello"), assistant(answer(opened.text)), user("next")]), { effort: "xhigh" });
+    const two = info(resumed.text);
+    assert.deepEqual([two.sessionId, two.opened, two.turns, two.replay, two.effort, two.mode], [one.sessionId, "resumed", 2, false, "xhigh", "auto"]);
+    const calls = agyLog().slice(before);
+    const resume = calls.find((e) => e.method === "session/resume")!;
+    assert.equal(fs.realpathSync(resume.cwd!), fs.realpathSync(cwd));
+    assert.deepEqual(calls.filter((e) => e.method === "session/set_config_option").map((e) => e.value), ["xhigh"], "the model is the default; the thought level is set again");
+    assert.deepEqual(calls.filter((e) => e.method === "session/set_mode").map((e) => e.modeId), ["auto"]);
+    // A CLI without resume is loaded instead, with mcpServers; its replayed history never reaches the answer.
+    await second.pool.close();
+    fs.writeFileSync(path.join(state, "resume-unavailable"), "");
+    const third = rig({}, new BindingStore(bindingsFile(home)));
+    try {
+      const loaded = await serve(third.adapter, request(cwd, [user("hello"), assistant(answer(opened.text)), user("next"), assistant(answer(resumed.text)), user("more")]));
+      const three = info(loaded.text);
+      assert.deepEqual([three.sessionId, three.opened, three.replay], [one.sessionId, "loaded", false]);
+      assert.doesNotMatch(answer(loaded.text), /replayed:/);
+      assert.deepEqual(agyLog().find((e) => e.method === "session/load")?.mcpServers, []);
+    } finally {
+      await third.pool.close();
+    }
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("a worker's SendMessage follow-up continues its agy session (R9)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const who = { session: "s-1", agentId: "agent-1", conversation: "conv-agent-1" };
+  try {
+    const brief = { role: "user", content: [{ type: "text", text: "<system-reminder>a</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: agy-gemini-4-neon]]\ntool" }] };
+    const first = await serve(adapter, request(cwd, [brief], { stream: true }), { who });
+    assert.match(answer(first.text), /^> ✎ Edit notes\.txt\n\nEdited notes\.txt\.$/);
+    assert.equal(fs.readFileSync(path.join(cwd, "notes.txt"), "utf8"), "edited by agy\n", "agy edited the session's own folder");
+    const followUp = [{ ...brief, content: [{ type: "text", text: "<system-reminder>b, changed</system-reminder>" }, { type: "text", text: "[[ripple: agy-gemini-4-neon]]\ntool" }] }, assistant(answer(first.text)), user("status")];
+    const next = await serve(adapter, request(cwd, followUp), { who });
+    const two = info(next.text);
+    assert.deepEqual([two.turns, two.replay], [2, false]);
+    // The main session of the same Claude Code session is a different conversation.
+    const main = await serve(adapter, request(cwd, [user("status")]), { who: { session: "s-1" } });
+    assert.notEqual(info(main.text).sessionId, two.sessionId);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a compaction runs in a throwaway session; the conversation's next turn replays into a fresh one (R4)", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const history = [user("hello"), assistant(answer(first.text))];
+    const compact = await serve(adapter, request(cwd, [...history, user("Your task is to create a detailed summary of the conversation so far")]), { who: { session: "s-1", compaction: true } });
+    const summary = info(compact.text);
+    assert.equal(summary.compaction, true);
+    assert.notEqual(summary.sessionId, one.sessionId, "never the conversation's own session");
+    assert.equal(summary.mode, "default");
+    const prompt = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(prompt, /^Conversation to summarize:\nUser: hello\n\nAssistant: \{.*\}\n\nYour task is to create a detailed summary of the conversation so far$/s);
+    assert.equal(binding(store, "main\0s-1")?.agySessionId, one.sessionId, "the binding is untouched");
+    // The compacted conversation starts with the summary: it no longer matches, and replays.
+    const after = await serve(adapter, request(cwd, [user(`Summary: ${answer(compact.text)}`), assistant("ok"), user("continue")]));
+    const next = info(after.text);
+    assert.notEqual(next.sessionId, one.sessionId);
+    assert.equal(next.replay, true);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("the binding is claimed before the prompt and a crash mid-turn replays the next turn (R6)", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const history = [user("hello"), assistant(answer(first.text))];
+    assert.equal(typeof binding(store, "main\0s-1")?.historyDigest, "string");
+    const crashed = await serve(adapter, request(cwd, [...history, user("crash")]));
+    assert.equal(crashed.status, 502);
+    // On disk too: a router that died here would replay as well.
+    assert.equal(new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, null);
+    // Claude Code kept nothing of the failed turn; the same history no longer matches the claimed record.
+    const again = await serve(adapter, request(cwd, [...history, user("retry")]));
+    const two = info(again.text);
+    assert.notEqual(two.sessionId, one.sessionId);
+    assert.equal(two.replay, true);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a second request for the same conversation waits; a client that leaves cancels its turn (R3)", async () => {
+  const { adapter, store, pool } = rig({ settleMs: 400 });
+  const cwd = workdir();
+  try {
+    const slow = serve(adapter, request(cwd, [user("slow")], { stream: true }), { abortAfterMs: 300 });
+    await new Promise((r) => setTimeout(r, 100));
+    // The claim is on disk while the turn runs.
+    assert.equal(binding(store, "main\0s-1")?.historyDigest, null);
+    const retry = await serve(adapter, request(cwd, [user("again")]));
+    const gone = await slow;
+    assert.equal(gone.outcome.status, 0);
+    const calls = agyLog();
+    const cancel = calls.findIndex((e) => e.method === "session/cancel");
+    const second = calls.findIndex((e) => e.prompt === "again" || e.prompt?.endsWith("\nNow: again") === true);
+    assert.ok(cancel >= 0 && second > cancel, "the second turn waited for the first to be cancelled");
+    assert.equal(retry.status, 200);
+    // The cancelled turn settled, so its process stayed and the retry continued nothing: the claim forced a fresh look.
+    assert.equal(info(retry.text).turns >= 1, true);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a turn that does not settle within the bound after a cancel has its agy killed", async () => {
+  const { adapter, pool } = rig({ settleMs: 300 });
+  const cwd = workdir();
+  try {
+    const stuck = await serve(adapter, request(cwd, [user("stuck")], { stream: true }), { abortAfterMs: 300 });
+    assert.equal(stuck.outcome.status, 0);
+    const pid = agyLog().find((e) => e.event === "start")!.pid;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.throws(() => process.kill(pid, 0), "the stuck agy is gone");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a turn on which agy says nothing for the watchdog window is cancelled and fails", async () => {
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200 });
+  const cwd = workdir();
+  try {
+    const silent = await serve(adapter, request(cwd, [user("silent")]));
+    assert.equal(silent.status, 529);
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a failure after agy started a tool is final, buffered or streamed; before that it is unwritten for the ladder (R2)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const buffered = await serve(adapter, request(cwd, [user("tool then quota")]));
+    assert.equal(buffered.outcome.unwritten, undefined, "not offered to a fallback");
+    assert.equal(buffered.status, 429);
+    assert.equal(buffered.headers["x-should-retry"], "false");
+    assert.match(buffered.text, /may have partly run/);
+    const streamed = await serve(adapter, request(cwd, [user("tool then quota")], { stream: true }), { who: { session: "s-2" } });
+    assert.equal(streamed.status, 200);
+    assert.match(answer(streamed.text), /> ▶ Run build/);
+    assert.ok(frames(streamed.text).some((f) => f.event === "error" && /may have partly run/.test(JSON.stringify(f.data))));
+    const before = await serve(adapter, request(cwd, [user("rate")], { stream: true }), { who: { session: "s-3" } });
+    assert.ok(before.outcome.unwritten, "nothing written, agy had not acted");
+    assert.equal(before.outcome.unwritten!.status, 429);
+    const notice = await serve(adapter, request(cwd, [user("gave up")], { stream: true }), { who: { session: "s-4" } });
+    assert.ok(notice.outcome.unwritten);
+    assert.equal(notice.outcome.requestSpecific, true, "agy's give-up notice rests nothing");
+    assert.equal(notice.outcome.unwritten!.headers["x-should-retry"], "false");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("plan mode runs agy in plan mode and denies its permission requests; otherwise auto, allowed and shown (R8)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const planReminder = "<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet</system-reminder>";
+    const planned = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: planReminder }, { type: "text", text: "hi" }] }]));
+    assert.equal(info(planned.text).mode, "plan");
+    const denied = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: planReminder }, { type: "text", text: "permission" }] }]), { who: { session: "s-2" } });
+    assert.equal(agyLog().filter((e) => e.permission).at(-1)!.permission, "no");
+    assert.match(answer(denied.text), /> ✗ denied: Write secret\.txt/);
+    const allowed = await serve(adapter, request(cwd, [user("permission")]), { who: { session: "s-3" } });
+    assert.equal(agyLog().filter((e) => e.permission).at(-1)!.permission, "yes", "allow once, never always");
+    assert.match(answer(allowed.text), /> ✓ allowed: Write secret\.txt/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("what agy does is shown as progress lines between its text, never as output dumps", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const failed = await serve(adapter, request(cwd, [user("tool fail")], { stream: true }));
+    assert.equal(answer(failed.text), "> ▶ Run npm test\n\n> ✗ Run npm test: exit 1: boom\n\nTests failed.");
+    const tool = await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-2" } });
+    assert.doesNotMatch(answer(tool.text), /long output/);
+    const plan = await serve(adapter, request(cwd, [user("plan steps")]), { who: { session: "s-3" } });
+    assert.equal(answer(plan.text), "> Plan:\n> ☑ Read the files\n> ☐ Write the fix\n\nplanned");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("usage is agy's own; message_start carries the session's last known context use (R10b)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("usage")], { stream: true }));
+    const start1 = frames(first.text).find((f) => f.event === "message_start")!.data.message as { usage: { input_tokens: number } };
+    assert.equal(start1.usage.input_tokens, 0, "a fresh session starts small");
+    const delta = frames(first.text).find((f) => f.event === "message_delta")!.data.usage;
+    assert.deepEqual(delta, { input_tokens: 4000, output_tokens: 30, cache_read_input_tokens: 900, cache_creation_input_tokens: 0 });
+    assert.deepEqual(first.outcome.usage, { input: 4000, cached: 900, output: 30 });
+    const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
+    const start2 = frames(second.text).find((f) => f.event === "message_start")!.data.message as { usage: { input_tokens: number } };
+    assert.equal(start2.usage.input_tokens, 5000);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a session folder that is not on the router host is refused; a tool loop or an empty turn is declined unwritten", async () => {
+  const { adapter, pool } = rig();
+  try {
+    const remote = await serve(adapter, request("/no/such/remote/folder", [user("hi")]));
+    assert.equal(remote.status, 400);
+    assert.match(remote.text, /runs on the router host/);
+    const loop = await serve(adapter, request(workdir(), [user("x"), { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "y" }] }]));
+    assert.equal(loop.outcome.declined, true);
+    assert.equal(agyLog().length, 0, "agy never started");
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Connection: probe and config --------------------------------------------------------------
+
+test("the dashboard probe reads the agent's models with their windows and thought levels, and says how to sign in", async () => {
+  agentProbeTiming.settleMs = 50;
+  const probe = await probeAntigravityCli({ cli });
+  assert.equal(probe.ok, true, probe.error);
+  assert.deepEqual(probe.models, [
+    { id: "agy-gemini-4-neon", name: "gemini-4-neon", contextWindow: 1048576, effortLevels: ["low", "medium", "high", "xhigh"] },
+    { id: "agy-gemini-4-hydrogen", name: "gemini-4-hydrogen", contextWindow: 1048576, effortLevels: ["low", "medium", "high", "xhigh"] },
+    { id: "agy-claude-opus-5-5", name: "claude-opus-5-5", contextWindow: 1000000, effortLevels: ["low", "medium", "high"] },
+  ]);
+  assert.equal(agyLog().filter((e) => e.prompt !== undefined).length, 0, "no prompt was sent");
+  process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = "1";
+  const signedOut = await probeAntigravityCli({ cli });
+  assert.deepEqual([signedOut.ok, signedOut.auth], [false, "missing"]);
+  assert.match(signedOut.error ?? "", /run `agy` on the router host and sign in/);
+  assert.equal((await probeAntigravityCli({ cli: path.join(root, "no-such-agy") })).auth, "missing-cli");
+});
+
+test("agy's models never collide with the Google provider's or the Claude pool's ids; their workers and markers route to agy", () => {
+  const cfg = {
+    ...DEFAULTS, routes: {}, direct: [], aliases: {},
+    providers: {
+      gemini: { type: "google" as const, auth: "api-key" as const, apiKey: "k", models: [{ id: "gemini-4-hydrogen", effortLevels: ["low", "high"] }] },
+      claude: { type: "anthropic" as const, auth: "claude-code" as const, accountPool: true, models: [{ id: "claude-opus-5-5" }] },
+      agy: { type: "antigravity-cli" as const, models: [{ id: "agy-gemini-4-hydrogen", effortLevels: ["low", "high", "xhigh"] }, { id: "agy-claude-opus-5-5", effortLevels: ["low", "medium", "high"] }] },
+    },
+  };
+  assert.deepEqual(validate(cfg), []);
+  const marker = (text: string) => ({ messages: [{ role: "user", content: `${text}\nDo it.` }] });
+  assert.equal(resolve("gemini-4-hydrogen", {}, cfg)?.provider, "gemini");
+  assert.equal(decide("claude-opus-5-5", marker("plain"), cfg, "turn", true).route?.provider, "claude");
+  for (const [asked, effort] of [["agy-gemini-4-hydrogen", "xhigh"], ["agy-claude-opus-5-5", "high"]] as const) {
+    const byMarker = decide("claude-opus-5-5", marker(`[[ripple: ${asked}@${effort}]]`), cfg, "turn");
+    assert.equal(byMarker.refusal, null, asked);
+    assert.deepEqual([byMarker.route?.provider, byMarker.route?.model, byMarker.route?.effort], ["agy", asked, effort]);
+  }
+  const dir = fs.mkdtempSync(path.join(root, "agents-"));
+  syncAgentFiles(cfg, dir, undefined, { manifestPath: path.join(dir, "manifest.json") });
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith(".md")).sort();
+  assert.ok(files.includes("agy-gemini-4-hydrogen.md") && files.includes("agy-claude-opus-5-5.md") && files.includes("gemini-4-hydrogen.md"), files.join(" "));
+});
+
+test("config accepts an antigravity-cli connection and refuses a model wire on it", () => {
+  const base = { ...DEFAULTS, routes: {}, direct: [], aliases: {} };
+  assert.deepEqual(validate({ ...base, providers: { agy: { type: "antigravity-cli", models: [{ id: "agy-gemini-4-neon", effortLevels: ["low"] }] } } }), []);
+  assert.match(validate({ ...base, providers: { agy: { type: "antigravity-cli", models: [{ id: "m", wire: "chat" }] } } }).join(" "), /cannot set wire/);
+});
+
+test("the bindings file is owner-only", { skip: process.platform === "win32" && "POSIX modes" }, () => {
+  const store = new BindingStore(bindingsFile(home));
+  store.set("k", { agySessionId: "s", cwd: "/w", model: "m", historyDigest: null, lastUsed: Date.now() });
+  assert.equal(fs.statSync(bindingsFile(home)).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.dirname(bindingsFile(home))).mode & 0o777, 0o700);
+  // A week unused, a binding is forgotten.
+  store.set("old", { agySessionId: "s2", cwd: "/w", model: "m", historyDigest: "d", lastUsed: Date.now() - 8 * 24 * 60 * 60_000 });
+  assert.equal(new BindingStore(bindingsFile(home)).get("old"), undefined);
+  assert.equal(new BindingStore(bindingsFile(home)).get("k")?.agySessionId, "s");
+});

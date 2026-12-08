@@ -1,0 +1,295 @@
+// One `agy acp` process holding one Antigravity agent session (ARCHITECTURE §4d-iii).
+//
+// The agent runs unmodified: plain `agy acp`, no custom agent file, no `--agent`, no `--sandbox`, and
+// nothing ever set in a system position (`_meta…systemPrompt`). Only user-position prompts go in.
+// The process runs in the Claude Code session's own working directory with the router's environment
+// less its credentials (`agyEnvironment`), in its own process group so a kill takes the tools it
+// started with it.
+
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
+import { VERSION } from "../../version.ts";
+import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
+
+/** The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode, `default` for a compaction. */
+export type AgyMode = "auto" | "plan" | "default";
+
+export class AgyRestoreFailed extends Error {}
+export class AgyModelMissing extends Error {}
+
+const MAX_STDERR = 64 * 1024;
+const RESTORE_TIMEOUT_MS = 15_000;
+const CLOSE_TIMEOUT_MS = 1_500;
+
+type Connection = {
+  agent: {
+    request<Response = unknown, Params = unknown>(method: string, params?: Params, options?: { cancellationSignal?: AbortSignal; stopWaitingOnCancel?: boolean }): Promise<Response>;
+    notify<Params = unknown>(method: string, params?: Params): Promise<void>;
+  };
+  signal: AbortSignal;
+  close(reason?: unknown): void;
+};
+
+export type PermissionDecision = "allow" | "deny";
+
+/** Hooks a running turn sets: what agy reports, and how its permission requests are answered. */
+export type TurnHooks = {
+  update(update: SessionNotification["update"]): void;
+  permission(request: RequestPermissionRequest): PermissionDecision;
+};
+
+/** What `nearestLevel` clamps against: agy's thought levels in order. */
+const LEVEL_ORDER = ["low", "medium", "high", "xhigh", "max"];
+
+/** The nearest level `levels` holds, ties going up (the router clamps efforts the same way). */
+export function nearestLevel(wanted: string, levels: readonly string[]): string | undefined {
+  if (levels.includes(wanted)) return wanted;
+  const at = LEVEL_ORDER.indexOf(wanted);
+  if (at < 0) return undefined;
+  let best: string | undefined;
+  let distance = Infinity;
+  for (const level of levels) {
+    const index = LEVEL_ORDER.indexOf(level);
+    if (index < 0) continue;
+    const d = Math.abs(index - at);
+    if (d < distance || (d === distance && index > at)) {
+      best = level;
+      distance = d;
+    }
+  }
+  return best;
+}
+
+export class AgySession {
+  readonly cwd: string;
+  readonly child: ChildProcess;
+  private readonly conn: Connection;
+  /** The id of the session this process holds, once opened. */
+  sessionId: string | undefined;
+  /** How the session was opened. */
+  opened: "new" | "resumed" | "loaded" | undefined;
+  /** agy's config options as last reported (model, thought_level, mode). */
+  private options: SessionConfigOption[] = [];
+  private modes: string[] = [];
+  private mode: string | undefined;
+  private model: string | undefined;
+  private thought: string | undefined;
+  /** The running turn's hooks; between turns agy's notifications (a load's replay) go nowhere. */
+  hooks: TurnHooks | undefined;
+  /** The context use agy last reported. */
+  used: number | undefined;
+  stderr = "";
+  exited = false;
+  readonly exit: Promise<void>;
+
+  private constructor(cwd: string, child: ChildProcess, conn: Connection) {
+    this.cwd = cwd;
+    this.child = child;
+    this.conn = conn;
+    this.exit = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    }).then(() => { this.exited = true; });
+  }
+
+  /** Start `agy acp` in `cwd` and initialize it. */
+  static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<AgySession> {
+    const { ClientApp, ndJsonStream, PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk");
+    signal.throwIfAborted();
+    const child = spawn(cli, ["acp"], {
+      cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      // Its own process group (POSIX), so a kill stops the tools it started too.
+      detached: process.platform !== "win32",
+    });
+    let session: AgySession | undefined;
+    const app = new ClientApp()
+      .onRequest("session/request_permission", ({ params }) => {
+        const option = (kinds: string[]) => params.options.find((o) => kinds.includes(o.kind));
+        const decision = session?.hooks && params.sessionId === session.sessionId ? session.hooks.permission(params) : "deny";
+        const chosen = decision === "allow" ? option(["allow_once", "allow_always"]) : option(["reject_once", "reject_always"]);
+        return { outcome: chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" } };
+      })
+      .onNotification("session/update", ({ params }) => session?.notified(params));
+    const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
+    session = new AgySession(cwd, child, conn);
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
+    child.once("error", (error) => conn.close(error));
+    child.stdin!.on("error", (error) => conn.close(error));
+    child.once("exit", () => conn.close(new Error("agy exited")));
+    const abort = (): void => conn.close(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const init = await conn.agent.request<{ protocolVersion?: number }>("initialize", {
+        protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "clauderipple", version: VERSION },
+      });
+      if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error("Unsupported Antigravity ACP protocol version.");
+      return session;
+    } catch (error) {
+      session.kill();
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  private notified(params: SessionNotification): void {
+    if (params.sessionId !== this.sessionId) return;
+    const update = params.update;
+    if (update.sessionUpdate === "usage_update" && Number.isFinite(update.used)) this.used = Math.max(0, Math.floor(update.used));
+    if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.remember(update.configOptions);
+    if (update.sessionUpdate === "current_mode_update") this.mode = update.currentModeId;
+    this.hooks?.update(update);
+  }
+
+  private remember(options: SessionConfigOption[] | null | undefined): void {
+    if (!options?.length) return;
+    this.options = options;
+    const model = selector(options, "model");
+    const thought = selector(options, "thought_level");
+    const mode = selector(options, "mode");
+    if (model) this.model = String(model.current);
+    if (thought) this.thought = String(thought.current);
+    if (mode) this.mode = String(mode.current);
+  }
+
+  private opening(response: { sessionId?: string; configOptions?: SessionConfigOption[] | null; modes?: { currentModeId?: string; availableModes?: { id: string }[] } | null }): void {
+    this.remember(response.configOptions);
+    if (response.modes?.availableModes) this.modes = response.modes.availableModes.map((mode) => mode.id);
+    if (response.modes?.currentModeId) this.mode = response.modes.currentModeId;
+  }
+
+  /** `session/new` in this process's working directory, with no MCP servers. */
+  async create(): Promise<void> {
+    const response = await this.conn.agent.request<{ sessionId: string; configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } }>(
+      "session/new", { cwd: this.cwd, mcpServers: [] });
+    this.sessionId = response.sessionId;
+    this.opened = "new";
+    this.used = 0;
+    this.opening(response);
+  }
+
+  /**
+   * Reopen a saved session: `session/resume` (agy 1.5.26: about 2 s, memory and cache kept), else
+   * `session/load`. Both carry the contract's fields (cwd; load also `mcpServers`). A sign-in or rate
+   * limit refusal is thrown as it is; anything else is `AgyRestoreFailed`, and the caller starts fresh.
+   */
+  async restore(id: string): Promise<void> {
+    this.sessionId = id;
+    const attempts: [string, Record<string, unknown>, "resumed" | "loaded"][] = [
+      ["session/resume", { sessionId: id, cwd: this.cwd }, "resumed"],
+      ["session/load", { sessionId: id, cwd: this.cwd, mcpServers: [] }, "loaded"],
+    ];
+    for (const [method, params, opened] of attempts) {
+      try {
+        const response = await this.conn.agent.request<{ configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } } | null>(
+          method, params, { cancellationSignal: AbortSignal.timeout(RESTORE_TIMEOUT_MS), stopWaitingOnCancel: true });
+        this.opened = opened;
+        this.used = undefined;
+        this.opening(response ?? {});
+        return;
+      } catch (error) {
+        if (isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
+        if (this.conn.signal.aborted) break;
+      }
+    }
+    this.sessionId = undefined;
+    throw new AgyRestoreFailed("Could not reopen the Antigravity session");
+  }
+
+  /**
+   * Put the session in `model`, `effort` and `mode`. A session just opened has agy's defaults (a
+   * restore resets all three, measured), so each is compared with what agy last reported and set
+   * when it differs. The thought levels are the selected model's (Claude: low…high; Gemini: low…xhigh).
+   */
+  async configure(model: string, effort: string | undefined, mode: AgyMode): Promise<void> {
+    const id = this.sessionId!;
+    const models = selector(this.options, "model");
+    if (models && !models.values.some((value) => value.value === model)) throw new AgyModelMissing(`Antigravity does not offer model ${model}. Check the connection's model list.`);
+    if (models && this.model !== model) {
+      const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: models.id, value: model });
+      this.remember(changed.configOptions);
+      this.model = model;
+    }
+    const levels = selector(this.options, "thought_level");
+    if (effort && effort !== "none" && levels?.values.length) {
+      const value = nearestLevel(effort, levels.values.map((entry) => entry.value));
+      if (value && value !== this.thought) {
+        const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: levels.id, value });
+        this.remember(changed.configOptions);
+        this.thought = value;
+      }
+    }
+    if (this.mode !== mode) {
+      const option = selector(this.options, "mode");
+      if (this.modes.includes(mode) || !option) {
+        await this.conn.agent.request("session/set_mode", { sessionId: id, modeId: mode });
+      } else {
+        const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: option.id, value: mode });
+        this.remember(changed.configOptions);
+      }
+      this.mode = mode;
+    }
+  }
+
+  /** The current mode, as last set or reported. */
+  get currentMode(): string | undefined { return this.mode; }
+
+  /** agy's config options as last reported. */
+  get configOptions(): SessionConfigOption[] { return this.options; }
+
+  /** Set one config option (the probe walks the model selector); returns the options agy reports after. */
+  async setOption(configId: string, value: string): Promise<SessionConfigOption[]> {
+    const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId!, configId, value });
+    this.remember(changed.configOptions);
+    return this.options;
+  }
+
+  prompt(blocks: ContentBlock[]): Promise<PromptResponse> {
+    return this.conn.agent.request<PromptResponse>("session/prompt", { sessionId: this.sessionId!, prompt: blocks });
+  }
+
+  /** `session/cancel`: a notification; the running prompt then answers `cancelled` (or ends normally). */
+  cancel(): void {
+    if (!this.sessionId || this.conn.signal.aborted) return;
+    void this.conn.agent.notify("session/cancel", { sessionId: this.sessionId }).catch(() => {});
+  }
+
+  get alive(): boolean {
+    return !this.exited && !this.conn.signal.aborted;
+  }
+
+  /** Let the session go: `session/close` (it stays resumable), then the process and its group. */
+  async close(): Promise<void> {
+    if (this.alive && this.sessionId) {
+      try {
+        await this.conn.agent.request("session/close", { sessionId: this.sessionId }, { cancellationSignal: AbortSignal.timeout(CLOSE_TIMEOUT_MS), stopWaitingOnCancel: true });
+      } catch { /* the process goes either way */ }
+    }
+    this.conn.close();
+    try { this.child.stdin?.end(); } catch { /* gone */ }
+    this.signal("SIGTERM");
+    const force = setTimeout(() => this.signal("SIGKILL"), CLOSE_TIMEOUT_MS);
+    force.unref();
+    await this.exit;
+    clearTimeout(force);
+  }
+
+  /** Stop the process and everything it started, now. */
+  kill(): void {
+    this.conn.close();
+    this.signal("SIGKILL");
+  }
+
+  private signal(signal: NodeJS.Signals): void {
+    const pid = this.child.pid;
+    if (pid === undefined) return;
+    if (process.platform === "win32") {
+      // Windows may reuse an exited pid at once: its tree is named only while agy runs.
+      if (!this.exited) execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+      return;
+    }
+    try { process.kill(-pid, signal); } catch { try { this.child.kill(signal); } catch { /* gone */ } }
+  }
+}

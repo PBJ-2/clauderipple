@@ -97,7 +97,8 @@ import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/lo
 import { GROK_AUTH_HINT, grokAuthPath, grokHome, readGrokToken, sharedGrokAuth } from "./providers/grok/auth.ts";
 import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from "./providers/grok/catalog.ts";
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
-import { AGY_SIGN_IN_HINT, findAgy, listAgyModels } from "./providers/antigravity-cli/index.ts";
+import { findAgy } from "./providers/antigravity-cli/index.ts";
+import { probeAgyAgent } from "./providers/antigravity-cli/probe.ts";
 import type { TunnelStatus } from "./remote-tunnel.ts";
 import { parsePowerChange, persistPowerChange, type PowerApi } from "./power.ts";
 import { processPriorityState, type ProcessPriorityState } from "./process-priority.ts";
@@ -1639,22 +1640,12 @@ type GrokProbeResult = { ok: boolean; auth: ProbeAuth; models: ModelEntry[]; mod
  * test that presents another auth set certifies a path nobody uses (§5).
  */
 /**
- * `{type:"antigravity-cli"}`: whether `agy` is installed on this host, and the models `agy models`
- * lists (one entry per model, its effort variants as `effortLevels`). Listing runs no task; a CLI
- * that is not signed in fails it, and says so.
+ * `{type:"antigravity-cli"}` (the Antigravity agent): whether `agy` is installed on this host and
+ * signed in, and the models its agent offers, each with the context window and thought levels agy
+ * reports. A plain `agy acp` session in a throwaway folder; no prompt is sent.
  */
-export async function probeAntigravityCli(body: { cli?: unknown }, routerPort?: number): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
-  const explicit = typeof body.cli === "string" && body.cli ? body.cli : undefined;
-  const cli = findAgy(explicit);
-  if (!cli) return { ok: false, auth: "missing-cli", models: [], error: explicit ? `${explicit} is not an executable file` : "Antigravity CLI (agy) is not installed on the router host" };
-  try {
-    const models = await listAgyModels(cli, undefined, routerPort);
-    return models.length ? { ok: true, auth: "ok", models } : { ok: false, auth: "unknown", models: [], error: "agy models listed no models" };
-  } catch (error) {
-    const text = errorText(error);
-    const signIn = /not signed in|sign in|authentication|login/i.test(text);
-    return { ok: false, auth: signIn ? "missing" : "unknown", models: [], error: signIn ? `${text} (${AGY_SIGN_IN_HINT})` : text };
-  }
+export function probeAntigravityCli(body: { cli?: unknown }, routerPort?: number): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
+  return probeAgyAgent(body, routerPort);
 }
 
 async function probeGrok(
