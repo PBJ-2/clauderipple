@@ -139,6 +139,8 @@ interface Live {
   interrupted: boolean;
   /** Inputs still owed a result, including ones the SDK already read into its own queue. */
   pendingMessages: SdkUserMessage[];
+  /** The SDK query exists (start() makes it after the router's status): until then nothing writes the conversation. */
+  started: boolean;
 }
 
 export interface SessionsOptions {
@@ -1892,11 +1894,12 @@ export class Sessions {
    * conversation; while no turn has, the row names no CLI id at all), and the record has not followed yet
    * (followAppMoves). Nothing is delivered to that conversation:
    * an SDK resume of it would write a conversation the app has cleared (red team 2026-12-08). What is sent waits
-   * (desktop_waiting) and goes to the new one once the record follows there.
+   * (desktop_waiting) and goes to the new one once the record follows there. A writer the host has not started yet (its
+   * start() waits for the router) is no writer: nothing has written the conversation, and its start checks again.
    */
   private appMovedOn(r: SessionRecord, fresh = false): boolean {
     const cli = r.sdkSessionId;
-    if (!cli || !this.sidebar || !this.followsApp(r) || this.live.has(r.id)) return false;
+    if (!cli || !this.sidebar || !this.followsApp(r) || this.live.get(r.id)?.started) return false;
     const rows = this.sidebar.read(fresh ? 0 : undefined);
     return rows.superseded.has(cli) && !rows.sessions.has(cli);
   }
@@ -5566,17 +5569,56 @@ export class Sessions {
       ...(r.sdkSessionId ? { resume: r.sdkSessionId } : {}),
       ...(this.opts.claudePath ? { pathToClaudeCodeExecutable: this.opts.claudePath } : {}),
     };
-    const live: Live = { query: null as unknown as SdkQuery, ready: Promise.resolve(), input, abort, buffer: null, flushTimer: null, current: null, subs: new Map(), ended: new Map(), turnStart: this.now(), restartAfterTurn: false, retried: false, interrupted: false, pendingMessages: [] };
+    const live: Live = { query: null as unknown as SdkQuery, ready: Promise.resolve(), input, abort, buffer: null, flushTimer: null, current: null, subs: new Map(), ended: new Map(), turnStart: this.now(), restartAfterTurn: false, retried: false, interrupted: false, pendingMessages: [], started: false };
     this.live.set(r.id, live);
+    const resume = r.sdkSessionId;
     live.ready = this.opts.router.status().then((s) => {
       // The router's own word on where its proxy and CA are wins over whatever this process inherited.
       Object.assign(env, s.proxyEnv);
     }).finally(() => {
       if (this.live.get(r.id) !== live) return;
+      // The check above was made before the router's status: a /clear typed in the Code tab meanwhile moved the app
+      // session on, and `resume` names the conversation it cleared (red team 2026-12-08, round 3). Read afresh now,
+      // right before the SDK writes anything.
+      if (r.sdkSessionId !== resume || this.appMovedOn(r, true)) { this.abandonStart(r, live); return; }
+      live.started = true;
       live.query = this.opts.queryFn({ prompt: input, options });
       void this.consume(r, live);
     });
     return live;
+  }
+
+  /**
+   * A start() whose app session moved on while it waited for the router: no SDK query is made. What it accepted goes
+   * back to the send queue (requeueTransferred, as after a handoff), where it waits for the record to follow the app
+   * session (desktop_waiting) and then goes to the new conversation. Never throws: it runs in a promise callback.
+   */
+  private abandonStart(r: SessionRecord, live: Live): void {
+    try {
+      this.live.delete(r.id);
+      this.invalidateActivity(r.id);
+      live.input.close();
+      const failures: string[] = [];
+      for (const message of live.pendingMessages) {
+        try { this.requeueTransferred(r, message); }
+        catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          (this.opts.log ?? console.error)(`[session ${r.id.slice(0, 8)}] input queued for a cleared conversation refused: ${text}`);
+          this.append(r.id, { kind: "result", ok: false, error: text, ms: 0, turns: 0 });
+          failures.push(text);
+        }
+      }
+      if (r.state === "running" || r.state === "waiting") {
+        if (failures.length && failures.length === live.pendingMessages.length) this.setState(r, "error", failures.at(-1));
+        else this.setState(r, "idle");
+      }
+      // The record follows the app session now, not at the next poll: the queue waits on that move.
+      this.followAppMovesSafely();
+      this.opts.onSessions();
+    } catch (error) {
+      (this.opts.log ?? console.error)(`[session ${r.id.slice(0, 8)}] start for a cleared conversation not undone: ${String(error)}`);
+    }
+    if (!this.shuttingDown) void this.drainQueue(r.id);
   }
 
   private async consume(r: SessionRecord, live: Live): Promise<void> {

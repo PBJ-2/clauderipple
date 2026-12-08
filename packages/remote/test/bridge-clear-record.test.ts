@@ -54,13 +54,13 @@ function recordFixture(t: TestContext, record = true) {
   let now = 5_000_000;
   const lists: SessionSummary[][] = [];
   const conversations: [string, string][] = [];
-  const hooks: { retired?: (from: string) => void } = {};
+  const hooks: { retired?: (from: string) => void; status?: () => Promise<{ ok: boolean; proxyEnv: Record<string, string> }> } = {};
   const logs: string[] = [];
   /** SDK queries the host started: none of these tests may start one (an app session is the app's to run). */
   const queries: unknown[] = [];
   const open = (): Sessions => {
     const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
-      router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
+      router: { status: async () => hooks.status ? hooks.status() : { ok: true, proxyEnv: {} }, figures: async () => { throw new Error("unused"); } },
       queryFn: (args: unknown) => { queries.push(args); throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
       desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log: (line: string) => { logs.push(line); },
       onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); },
@@ -540,6 +540,56 @@ test("a /clear queued in the gap waits for the next conversation's mod, never a 
   f.sessions.modInbox.listen(N1, f.clock.now());
   f.sessions.pollQueued();
   await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "clear-gap" && offer.kind === "clear"));
+});
+
+// Red team 2026-12-08, round 3.
+
+/** The record as a session the host handed to the app (no Remote Control), its CLI stopped: the host may resume it while the app is idle. */
+async function handedOff(f: ReturnType<typeof recordFixture>): Promise<void> {
+  f.sessions.shutdown();
+  await nextTick();
+  const file = path.join(f.root, "host", "sessions.json");
+  const records = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>[];
+  for (const record of records) { record.desktopBridge = false; record.desktopHandoff = "attempted"; }
+  fs.writeFileSync(file, JSON.stringify(records));
+  f.registry.delete(APP);
+  f.sessions = f.open();
+  f.sessions.recover();
+}
+
+for (const next of [false, true]) test(`a send to a handed-off session whose app session is cleared while its start waits for the router is never resumed into the cleared conversation${next ? " (the next conversation already started)" : ""}`, async t => {
+  const f = recordFixture(t);
+  await handedOff(f);
+  const status = Promise.withResolvers<{ ok: boolean; proxyEnv: Record<string, string> }>();
+  let asked = 0;
+  f.hooks.status = () => { asked++; return status.promise; };
+  oneRow(f, "the sidebar is read now, naming the conversation");
+  assert.equal(await f.sessions.send(APP, "during-start", "For whichever conversation is current"), APP);
+  assert.equal(asked, 1, "the host's own writer is starting, waiting for the router");
+  // The person types /clear in the Code tab meanwhile.
+  clearInsideCache(f);
+  /** The app's next turn starts the new conversation (no Remote Control: the app was handed the session), and its mod reads. */
+  const started = (): void => {
+    nextTurn(f, N1, [APP]);
+    f.registry.set(N1, { sessionId: N1, pid: 43, status: "idle" });
+    f.sessions.modInbox.listen(N1, f.clock.now());
+  };
+  if (next) started();
+  status.resolve({ ok: true, proxyEnv: {} });
+  for (let i = 0; i < 5; i++) await nextTick();
+  assert.equal(f.queries.length, 0, "no SDK resume of the cleared conversation");
+  assert.notEqual(f.sessions.summaryOf(APP)?.state, "running", "no turn runs");
+  if (!next) {
+    assert.deepEqual(f.sessions.summaryOf(APP)?.queue?.map(item => [item.id, item.wait, item.error]), [["during-start", "desktop_waiting", undefined]],
+      "the message is queued again and waits for the next conversation");
+    started();
+    f.clock.advance(3_001);
+    f.sessions.pollQueued();
+  }
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "during-start"));
+  assert.equal(f.sessions.activityTarget(N1), APP, "the record followed the app session");
+  assert.equal(f.queries.length, 0);
+  oneRow(f, "one row, on the new conversation");
 });
 
 const PHOTO = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
