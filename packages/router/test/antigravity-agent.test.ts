@@ -592,6 +592,37 @@ test("a failure after agy started a tool is final, buffered or streamed; before 
   }
 });
 
+test("agy's give-up notice as the last words after it acted is a final failure, not a reply; the text so far stays", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const streamed = await serve(adapter, request(cwd, [user("tool then gave up")], { stream: true }));
+    assert.equal(streamed.status, 200);
+    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.", "the text so far, without the notice");
+    const error = frames(streamed.text).find((f) => f.event === "error");
+    assert.ok(error, "an in-stream error");
+    assert.match(JSON.stringify(error.data), /gave up after retrying.*may have partly run/);
+    assert.equal(frames(streamed.text).some((f) => f.event === "message_stop"), false, "not a finished reply");
+    assert.equal(streamed.outcome.unwritten, undefined);
+    assert.equal(binding(store, "main\0s-1")?.historyDigest, null, "the digest stays cleared");
+    for (const [session, task] of [["s-2", "tool then gave up"], ["s-3", "tool then split notice"]] as const) {
+      const buffered = await serve(adapter, request(cwd, [user(task)]), { who: { session } });
+      assert.equal(buffered.status, 429, task);
+      assert.equal(buffered.headers["x-should-retry"], "false");
+      assert.equal(buffered.outcome.unwritten, undefined, "final: not offered to a fallback");
+      assert.equal(buffered.outcome.requestSpecific, true);
+      assert.match(buffered.text, /gave up after retrying.*may have partly run/);
+      assert.equal(binding(store, `main\0${session}`)?.historyDigest, null);
+    }
+    // A warning line that is not agy's notice is part of the reply.
+    const warned = await serve(adapter, request(cwd, [user("tool then warning")]), { who: { session: "s-4" } });
+    assert.equal(warned.status, 200);
+    assert.equal(answer(warned.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("plan mode runs agy in plan mode and denies its permission requests; otherwise auto, allowed and shown (R8)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

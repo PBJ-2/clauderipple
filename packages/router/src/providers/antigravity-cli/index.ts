@@ -690,13 +690,22 @@ export class AntigravityAgentAdapter {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
-    // agy's give-up notice, held until the turn shows it was the whole output (AGY_NOTICE).
+    // agy's give-up notice (AGY_NOTICE), held while it may be the turn's last words: as its whole
+    // output (nothing ran, so the ladder may take the turn), or after agy acted (the turn is a final
+    // failure: agy may have changed files and then given up). It may come in more than one chunk, so
+    // text that could still become one is held too; anything after it shows it was not the end.
     let notice: string | undefined;
+    let acted = false;
+    const act = (): void => {
+      acted = true;
+      onAct();
+    };
     const flush = (): void => {
       if (notice === undefined) return;
       reply.push(notice);
       notice = undefined;
     };
+    const mayBeNotice = (text: string): boolean => AGY_NOTICE.test(text) || /^\s*(?:⚠[^\r\n]*)?$/.test(text);
     session.hooks = {
       update: (update) => events.push({ update }),
       permission: (request) => {
@@ -711,7 +720,7 @@ export class AntigravityAgentAdapter {
         return;
       }
       seen.set(id, typeof title === "string" && title ? title : "tool");
-      onAct();
+      act();
       flush();
       reply.line(toolLine(kind, title));
     };
@@ -741,7 +750,7 @@ export class AntigravityAgentAdapter {
         if ("error" in event) return { kind: "failed", error: event.error };
         if ("answer" in event) {
           const stop = event.answer.stopReason;
-          if (notice !== undefined && !reply.text) return { kind: "failed", error: new AgyGaveUp(notice) };
+          if (notice !== undefined && AGY_NOTICE.test(notice) && (!reply.text || acted)) return { kind: "failed", error: new AgyGaveUp(notice) };
           flush();
           if (stop === "refusal") return { kind: "failed", error: new AgyStopped("Antigravity declined this prompt.") };
           if (stop === "cancelled") return { kind: "failed", error: new AgyStopped("Antigravity cancelled the turn.") };
@@ -751,7 +760,7 @@ export class AntigravityAgentAdapter {
           const title = event.permission.toolCall?.title ?? seen.get(event.permission.toolCall?.toolCallId ?? "") ?? "an action";
           flush();
           if (event.decision === "allow") {
-            onAct();
+            act();
             this.log.info(`agy ${this.name}: allowed ${title}`);
             reply.line(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`);
           } else {
@@ -765,12 +774,16 @@ export class AntigravityAgentAdapter {
           case "agent_message_chunk": {
             if (update.content.type !== "text") break;
             const text = update.content.text;
-            if (!reply.text && notice === undefined && AGY_NOTICE.test(text)) {
-              notice = text;
+            if (notice !== undefined) {
+              if (mayBeNotice(notice + text)) notice += text;
+              else {
+                flush();
+                reply.push(text);
+              }
               break;
             }
-            flush();
-            reply.push(text);
+            if ((!reply.text || acted) && text && mayBeNotice(text)) notice = text;
+            else reply.push(text);
             break;
           }
           case "tool_call":

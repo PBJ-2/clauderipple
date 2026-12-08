@@ -2781,8 +2781,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   fallback only while nothing was written **and agy has not acted**. **Once agy has emitted any
   `tool_call` (or a permission was allowed), every failure is final** — buffered and streamed alike, never
   handed to a fallback, `x-should-retry: false`, its message saying the turn may have partly run (an SSE
-  `error` event after the text so far when the stream is open). A turn that never reached the prompt
-  (spawn, sign-in, model not offered) costs nothing to retry elsewhere.
+  `error` event after the text so far when the stream is open). That includes agy's give-up notice
+  arriving as the turn's last text chunk(s) after a tool call: held while it may be the end (also when
+  split across chunks), it makes the turn a final failure — the text before it kept, the notice not
+  forwarded as prose, the digest left cleared — rather than a reply saved as success. A turn that never
+  reached the prompt (spawn, sign-in, model not offered) costs nothing to retry elsewhere.
 - **Dashboard probe.** Plain `agy acp` in a throwaway folder: `session/new`, the model selector, and each
   model selected once to read agy's `usage_update.size` (its context window; a model with no new report
   keeps the last one) and the `thought_level` values it takes; no prompt is sent; the folder is deleted.

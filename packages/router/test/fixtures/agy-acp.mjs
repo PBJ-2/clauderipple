@@ -376,6 +376,20 @@ async function plainAgent() {
             chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
             done();
             break;
+          case "tool then gave up":
+          case "tool then split notice":
+          case "tool then warning":
+            // agy acted, wrote a little, then gave up after its own retries (or, last, only warned).
+            update({ sessionUpdate: "tool_call", toolCallId: "t5", title: "Edit a.ts", kind: "edit", status: "completed" });
+            chunk("Editing a.ts.");
+            if (scenario === "tool then gave up") chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+            else if (scenario === "tool then split notice") {
+              chunk("\n");
+              chunk("⚠ RESOURCE_EXHAUSTED (code 429): ");
+              chunk("Resource has been exhausted (e.g. check quota)");
+            } else chunk("\n⚠ Note: the build is slow");
+            done();
+            break;
           case "neon gives up":
             // Only Gemini 4 Neon gets agy's give-up notice; another model of the same connection answers.
             chunk(current.model === "gemini-4-neon" ? "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)" : info());
