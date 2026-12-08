@@ -1101,12 +1101,14 @@ export class Sessions {
   /**
    * What the host's own records tie to each Claude app session (phase 3, the app directory's one-time import): the CLI
    * ids the app's sidebar row names now and left before, the host records holding those ids, and the ids converge folded
-   * into those records (which lead to them). Read from the files as the list is; empty without the app's sidebar.
+   * into those records (which lead to them). Read from the files as the list is; empty without the app's sidebar. Null
+   * when the app's rows could not be read now (a failed read, or no row of the app's at all yet): the import waits.
    */
-  appAliases(): { app: string; cli: string[]; host: string[] }[] {
-    // Read afresh: this runs once, and a cached read may be up to 3 s behind the app's files.
-    const rows = this.sidebar?.read(0);
-    if (!rows) return [];
+  appAliases(): { app: string; cli: string[]; host: string[] }[] | null {
+    if (!this.sidebar) return [];
+    // Read afresh: this runs once, and a cached read may be up to 3 s behind the app's files (or be the empty start).
+    const rows = this.sidebar.readFresh();
+    if (!rows || (!rows.sessions.size && !rows.cleared.size)) return null;
     const entries = new Map<string, { cli: Set<string>; host: Set<string> }>();
     for (const row of new Set([...rows.sessions.values(), ...rows.cleared.values()])) {
       if (!row.sessionId.startsWith("local_")) continue;

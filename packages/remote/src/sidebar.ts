@@ -94,6 +94,21 @@ export class DesktopSidebar {
       return this.current;
     }
   }
+  /**
+   * A snapshot read from the files now, or null when the read failed (said through onError as `read` says it): never the
+   * snapshot kept from before, and never the empty one this starts with. For a caller that must not take a stale read
+   * for the app's rows.
+   */
+  readFresh(): SidebarSnapshot | null {
+    const now = (this.opts.now ?? Date.now)();
+    try { return this.refresh(now); }
+    catch (error) {
+      this.at = now;
+      if (!this.opts.onError) throw error;
+      this.opts.onError(error);
+      return null;
+    }
+  }
   private refresh(now: number): SidebarSnapshot {
     // Publish atomically; a racing/invalid external file never replaces a good snapshot.
     const prefs = object(object(this.json(path.join(this.root, "claude_desktop_config.json")))?.preferences);

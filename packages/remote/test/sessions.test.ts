@@ -2227,6 +2227,17 @@ test("the app directory's shadow sees each list as it goes out and cannot change
   assert.deepEqual(broken.sessions.list().map(s => s.id), [broken.id], "a failing observer leaves the list as it was");
 });
 
+test("the alias import reads nothing from a failed sidebar read or one that holds no app row: it waits, never takes the kept snapshot", async t => {
+  const f = appNativeModFixture(t);
+  assert.equal(f.sessions.appAliases()?.length, 1);
+  // The app's preferences are mid-write: the read fails. The snapshot read before must not stand in for it.
+  fs.writeFileSync(path.join(f.app.root, "claude_desktop_config.json"), "{ half");
+  assert.equal(f.sessions.appAliases(), null);
+  // No app session row at all yet (the app's session files not written): nothing to import from, not an empty import.
+  fs.writeFileSync(path.join(f.app.root, "claude_desktop_config.json"), JSON.stringify({ preferences: {} }));
+  assert.equal(f.sessions.appAliases(), null);
+});
+
 for (const order of ["report-first", "transcript-first"] as const) test(`an app-created session delivers through the mod exactly once with ${order}`, async t => {
   const f = appNativeModFixture(t);
   f.sessions.watchAttached(new Set([f.id]));

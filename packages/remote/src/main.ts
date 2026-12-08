@@ -299,9 +299,17 @@ async function runHost(): Promise<void> {
   // must fail to bind before it can append to the running host's session logs.
   try { permissions.open(); live.recover(); }
   catch (error) { await host.close(); throw error; }
-  // Once ever (the flag is kept with the directory's cache): the aliases the host's own records already hold.
-  try { appDirectory.importAliases(live.appAliases()); }
-  catch (error) { log(`[app state] alias import put off: ${error instanceof Error ? error.name : "error"}`); }
+  // Once ever (the flag is kept with the directory's cache): the aliases the host's own records already hold. A read of
+  // the app's rows that failed or found none yet imports nothing; it is tried again each minute until one succeeds.
+  const importAliases = (): void => {
+    if (!appDirectory.aliasesPending) { clearInterval(aliasRetry); return; }
+    try { appDirectory.importAliases(live.appAliases()); }
+    catch (error) { log(`[app state] alias import put off: ${error instanceof Error ? error.name : "error"}`); }
+    if (!appDirectory.aliasesPending) clearInterval(aliasRetry);
+  };
+  const aliasRetry = setInterval(importAliases, 60_000);
+  aliasRetry.unref();
+  importAliases();
   power.update(live.busy());
   // Advisory: says whether the engine's plugin API still matches what the mod was reviewed against.
   // Whatever goes wrong in it, the host keeps serving.
@@ -333,6 +341,7 @@ async function runHost(): Promise<void> {
   const stop = (code = 0): void => {
     engineContract?.stop();
     clearInterval(activitySweep);
+    clearInterval(aliasRetry);
     appDirectory.flush();
     power.release();
     watch.stop();

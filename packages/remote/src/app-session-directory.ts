@@ -204,10 +204,11 @@ export class AppSessionDirectory implements AppStateHost {
    * Takes the host's own app-session aliases once (Sessions.appAliases: the sidebar rows' CLI ids, the records that hold
    * them, the ids converge folded into those). Idempotent: merged, never replacing; the flag is written with the cache, so
    * a crash before the write imports again (to the same result). An id two app sessions claim stays with both (counted).
-   * Returns how many app sessions it touched; 0 once imported.
+   * `null`: the host could not read the app's rows this time (a failed read, or nothing read yet): not imported, and
+   * asked again later (`aliasesPending`). Returns how many app sessions it touched; 0 once imported.
    */
-  importAliases(entries: readonly AliasEntry[]): number {
-    if (this.aliasesImported) return 0;
+  importAliases(entries: readonly AliasEntry[] | null): number {
+    if (this.aliasesImported || !entries) return 0;
     const owners = new Map<string, Set<string>>();
     for (const entry of entries) for (const id of [...entry.cli, ...entry.host]) owners.set(id, (owners.get(id) ?? new Set()).add(entry.app));
     this.disputed += [...owners.values()].filter(apps => apps.size > 1).length;
@@ -225,6 +226,9 @@ export class AppSessionDirectory implements AppStateHost {
     if (touched) this.opts.log?.(`[app state] imported the host's aliases for ${touched} app sessions${this.disputed ? ` (${this.disputed} ids claimed by two, both kept)` : ""}`);
     return touched;
   }
+
+  /** Whether the one-time alias import is still to run (the host retries it until it has read the app's rows). */
+  get aliasesPending(): boolean { return !this.aliasesImported; }
 
   private now(): number { return (this.opts.now ?? Date.now)(); }
 

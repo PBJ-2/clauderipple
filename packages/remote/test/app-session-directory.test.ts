@@ -296,6 +296,17 @@ test("exactly one record for an app session through two clears, a leader change 
   assert.deepEqual([dir.record("local_a")!.cliAliases, dir.record("local_a")!.binding!.cli, dir.record("local_a")!.row!.title], [["cli-1", "cli-2", "cli-3"], "cli-4", "after the leader moved"]);
 });
 
+test("the alias import waits for a read of the app's rows; a failed or empty read leaves it to run again", t => {
+  const file = tempFile(t);
+  const { dir } = directory(clock(), { file });
+  assert.equal(dir.aliasesPending, true);
+  assert.equal(dir.importAliases(null), 0);
+  assert.equal(dir.aliasesPending, true, "nothing read: not marked done");
+  assert.deepEqual((directory(clock(), { file }).dir.status() as { aliases: unknown }).aliases, { imported: false, disputed: 0 });
+  assert.equal(dir.importAliases([{ app: "local_a", cli: ["cli-old"], host: [] }]), 1);
+  assert.equal(dir.aliasesPending, false);
+});
+
 // ---- old phones --------------------------------------------------------------------------------
 
 test("appStateV1 is a feature a client can announce, and announcing it changes nothing it is sent yet", () => {
