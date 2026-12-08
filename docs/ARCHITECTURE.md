@@ -2846,6 +2846,25 @@ only repeats agy's minutes of retries. The same words followed by more output st
 the model's text. Nothing earlier is observable over ACP; agy's debug log shows
 each attempt but is not a contract.
 
+**Google refuses Claude Code's system prompt as agy's system instructions**
+(measured 2026-12-08, agy 1.5.26, consumer login, `daily-cloudcode-pa`, the same
+host `agy -p` uses). Every `streamGenerateContent` for the turn answers HTTP 429
+`RESOURCE_EXHAUSTED` while the account has quota left; agy's own title call in the
+same session succeeds, and so do `agy -p` and the same ACP session with plain
+instructions. Bisected with single-factor probes against `agy acp`: the flags
+(`--agent`, `--sandbox`, `--include-default-customizations=false`,
+`--process-per-session`), the MCP tool bridge (none, 1 or 30 tools) and size
+(250,000 characters of neutral text) do not matter, and passing and failing probes
+ran on the same model and thought level (Gemini 4 Neon, high). The agent file's
+body does: Claude Code 2.1.339's system prompt, its first half, each of two parts
+of that half, the single line "You are a Claude agent, built on Anthropic's Claude
+Agent SDK.", the security paragraph or the `# Harness` list alone each draw the
+429. Its second half (memory, environment and context sections, which name Claude
+models too) does not, nor does a paraphrase of that line, nor the same line sent
+as the user prompt. So it is a content-based refusal on Google's side of Claude
+Code's own prompt in the system position, reported as a quota error. The router
+does not rewrite or move the client's system prompt to get past it.
+
 Token usage comes from agy's
 final prompt response. A tool handoff or local output limit can precede this
 report. The router matches stop sequences across text chunks and returns
