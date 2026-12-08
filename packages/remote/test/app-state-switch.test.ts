@@ -53,6 +53,7 @@ function reporter(file?: string) {
   const beat = (): void => { directory.hello({ v: 1, kind: "hello", producer, app: `local_reporter_${producer}`, cli: `cli-${producer}`, generation: 0, lease }); };
   return { directory, clock, take, send, beat };
 }
+const minute = (at: number): number => Math.floor(at / 60_000) * 60_000;
 const appRow = (extra: Partial<AppDirectoryRow> = {}): AppDirectoryRow => ({ id: APP, title: "PC title", archived: false, pinned: false, group: null, state: "idle", ...extra });
 
 /** A Claude app session the host only lists (no record): its transcript, its sidebar row, its registry entry. */
@@ -97,7 +98,7 @@ test("a fresh app row gives the title, the mark, the archive flag, the pin and t
   const f = appSession(t, r.directory);
   r.send([appRow({ state: "working", pinned: true })]);
   let s = f.row();
-  assert.deepEqual([s.title, s.state, s.group, s.stateSource, s.stateObservedAt, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", "app", r.clock.now, "working"]);
+  assert.deepEqual([s.title, s.state, s.group, s.stateSource, s.stateObservedAt, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", "app", minute(r.clock.now), "working"]);
   const cases: [Partial<AppDirectoryRow>, string, Partial<SessionSummary>][] = [
     [{ state: "needs_input" }, "input", { state: "waiting", unread: false }],
     [{ state: "failed" }, "failed", { state: "error" }],
@@ -119,15 +120,17 @@ test("a fresh app row gives the title, the mark, the archive flag, the pin and t
 test("without a fresh row the files' projection stands whole: stale, absent, capped out, unknown, ungrouped-unknown", t => {
   const r = reporter();
   const f = appSession(t, r.directory);
+  let confirmed: number | undefined;
   const files = (why: string): void => {
     const s = f.row();
     assert.deepEqual([s.title, s.unread, s.group, s.stateSource], ["앱 세션", true, "sidebar:ungrouped", "files"], why);
     assert.equal(sessionGroup(s), "review", why);
-    // The files' state is dated by the host's last read of them, never by the directory's report.
-    assert.ok(typeof s.stateObservedAt === "number" && s.stateObservedAt <= Date.now(), why);
+    // Dated by the app's last word on it (none yet: no date), never by the host's reads of the files.
+    assert.equal(s.stateObservedAt, confirmed === undefined ? undefined : minute(confirmed), why);
   };
   files("no report yet");
   r.send([appRow({ title: "PC title" })]);
+  confirmed = r.clock.now;
   assert.equal(f.row().title, "PC title");
   // A report under a lease that was let lapse: the reporter went quiet.
   r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
@@ -137,6 +140,7 @@ test("without a fresh row the files' projection stands whole: stale, absent, cap
   r.send([appRow({ id: "local_other" })], { capped: true, complete: { rows: false, sections: true } });
   files("a row of the lease before, beyond the new holder's capped list");
   r.send([appRow()]);
+  confirmed = r.clock.now;
   assert.equal(f.row().stateSource, "app");
   r.send([], { mode: "delta", absent: [APP] });
   files("a delta named it absent");
@@ -149,6 +153,7 @@ test("without a fresh row the files' projection stands whole: stale, absent, cap
   r.send([noGroup]);
   files("groups not reported yet");
   r.send([appRow()]);
+  confirmed = r.clock.now;
   assert.equal(f.row().stateSource, "app");
   // The holder renews its lease every beat but sends no report.
   for (let quiet = 0; quiet <= REPORT_FRESH_MS; quiet += APPSTATE_BEAT_MS) { r.clock.now += APPSTATE_BEAT_MS; r.beat(); }
@@ -161,11 +166,13 @@ test("a row cached before a restart, and one under a previous lease, never reach
   const file = path.join(dir, "app-directory.json");
   const before = reporter(file);
   before.send([appRow({ title: "cached title", state: "working" })]);
+  const confirmed = before.clock.now;
   before.directory.flush();
   const after = reporter(file);
-  // The new host's own lease, before its first full: the cached row is restored, never fresh.
+  // The new host's own lease, before its first full: the cached row is restored, never fresh. When the app last
+  // confirmed the session's state is kept across the restart.
   const f = appSession(t, after.directory);
-  assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
+  assert.deepEqual([f.row().title, f.row().stateSource, f.row().stateObservedAt], ["앱 세션", "files", minute(confirmed)]);
   assert.equal(after.directory.record(APP)?.restored, true);
   after.send([appRow({ id: "local_other" })]);
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"], "a full of the new lease that does not carry it leaves it restored");
@@ -178,6 +185,24 @@ test("a row cached before a restart, and one under a previous lease, never reach
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
   after.send([appRow({ id: "local_other" })]);
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
+});
+
+test("an unchanged list does not go out again as time passes: the state's date moves only when the app reports", async t => {
+  const r = reporter();
+  let frames = 0;
+  const f = appSession(t, r.directory, () => r.clock.now, { onSessions: () => { frames++; } });
+  r.send([appRow({ title: "앱 세션", state: "unread" })]);
+  const reportedAt = r.clock.now;
+  await f.sessions.pollDesktop();
+  // The reporter goes quiet: the row turns stale, and the session is the files' again, dated by the app's last word.
+  r.clock.now += REPORT_FRESH_MS + 1;
+  await f.sessions.pollDesktop();
+  assert.deepEqual([f.row().stateSource, f.row().stateObservedAt], ["files", minute(reportedAt)]);
+  // An idle host: three minutes of desktop polls, every 3 s, and nothing changed.
+  frames = 0;
+  for (let polls = 0; polls < 60; polls++) { r.clock.now += 3_000; await f.sessions.pollDesktop(); }
+  assert.equal(frames, 0);
+  assert.equal(f.row().stateObservedAt, minute(reportedAt));
 });
 
 test("a session a CLI outside the app holds keeps the files' projection, fresh row or not", async t => {

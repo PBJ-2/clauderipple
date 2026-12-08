@@ -474,8 +474,10 @@ export interface SessionSummary {
    * app's files as the host read them, because no fresh row stands for this session (the app closed, no mod or an
    * older one, a row beyond the app's capped list, a reporter gone quiet). Absent for every other session. */
   stateSource?: "app" | "files";
-  /** When that state was observed (host clock, ms): the latest report the app row stands in, or the host's last read of
-   * the app's files. A client shows the age of `files` state from it ("last checked N min ago"). */
+  /** When the Claude app last confirmed this session's state (host clock, ms, rounded down to the minute): for `app` the
+   * latest report its row stands in; for `files` the last time it had a fresh row (kept across host restarts), absent if
+   * it never had one. It moves only when the app reports, never by itself. A client shows the age of `files` state from
+   * it ("the Claude app last confirmed this N min ago"). */
   stateObservedAt?: number;
   /** Host-internal, never sent: what an `appStateV1` client gets in place of this summary (APP_VIEW). */
   [APP_VIEW]?: SessionSummary;

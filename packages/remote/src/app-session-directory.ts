@@ -99,6 +99,11 @@ export interface DirectoryRecord {
   restored?: true;
   /** a delta said the list no longer holds it (beyond a capped list, or gone): kept, but no current observation */
   absent?: true;
+  /**
+   * When the app last confirmed this session's state: the latest report (host clock) its row stood in while `authority`
+   * gave it. Kept through staleness and, with the cache, a restart: a phone shows the age of files-based state from it.
+   */
+  confirmedAt?: number;
 }
 
 interface Lease { id: string; producer: string; scope: string; grantedAt: number; renewedAt: number; seq: number; baseline: number }
@@ -178,6 +183,7 @@ export class AppSessionDirectory implements AppStateHost {
           scope: name, app: record.app, restored: true,
           ...(validAppRow(record.row) && record.row.id === record.app ? { row: record.row } : {}),
           ...(typeof record.rowAt === "number" ? { rowAt: record.rowAt } : {}),
+          ...(typeof record.confirmedAt === "number" && Number.isFinite(record.confirmedAt) ? { confirmedAt: record.confirmedAt } : {}),
           // The last binding comes back as it was, marked restored: no mod named it in this run, so it is never current
           // (held() refuses it, however recent its date), and the same CLI naming it again moves nothing.
           ...(binding && typeof binding.cli === "string" && typeof binding.generation === "number" && typeof binding.at === "number"
@@ -205,7 +211,7 @@ export class AppSessionDirectory implements AppStateHost {
     for (const [name, state] of this.scopes) {
       scopes[name] = {
         records: [...state.records.values()].map(record => ({
-          app: record.app, ...(record.row ? { row: record.row, rowAt: record.rowAt } : {}), bindingGeneration: record.bindingGeneration,
+          app: record.app, ...(record.row ? { row: record.row, rowAt: record.rowAt } : {}), ...(record.confirmedAt !== undefined ? { confirmedAt: record.confirmedAt } : {}), bindingGeneration: record.bindingGeneration,
           cliAliases: record.cliAliases, hostAliases: record.hostAliases, ...(record.binding ? { binding: { cli: record.binding.cli, generation: record.binding.generation, at: record.binding.at } } : {}),
         })),
         ...(state.sections ? { sections: state.sections } : {}),
@@ -383,6 +389,8 @@ export class AppSessionDirectory implements AppStateHost {
     // Completeness is the latest report's own: a capped or cut delta after a whole full is not whole.
     state.capped = body.capped;
     state.complete = body.complete.rows && !body.capped;
+    // Every row this report leaves standing as the app's word (a delta's unchanged rows too) is confirmed by it.
+    for (const record of state.records.values()) if (this.authority(record.app, now)) record.confirmedAt = now;
     if (body.rows.length || body.sections) this.scheduleSave();
     return { status: 200, body: { ok: true } };
   }
@@ -416,6 +424,11 @@ export class AppSessionDirectory implements AppStateHost {
     const state = this.scopes.get(record.scope)!;
     // The row stands through every report since the one that carried it (a delta that leaves it out leaves it unchanged).
     return { row, mark: row.state, observedAt: state.reportAt!, sections: state.sections ?? [] };
+  }
+
+  /** When the app last confirmed this session's state (DirectoryRecord.confirmedAt), or undefined if it never has. */
+  confirmedAt(app: string): number | undefined {
+    return this.scopes.get(DEFAULT_SCOPE)?.records.get(app)?.confirmedAt;
   }
 
   /** Whether the scope's reports are current: its lease stands, has sent its own baseline, and reported recently. */

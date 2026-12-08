@@ -114,8 +114,6 @@ export class DesktopSidebar {
   private cache = new Map<string, { stamp: string; value: unknown }>();
   private at = -Infinity;
   private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
-  /** When the snapshot in use was read from the files; null before the first read that worked. */
-  private readTime: number | null = null;
   private opts: SidebarOptions;
   constructor(opts: SidebarOptions = {}) {
     this.opts = opts;
@@ -178,10 +176,8 @@ export class DesktopSidebar {
     const unread = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
     const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
     for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result);
-    this.current = result; this.at = now; this.readTime = now; return result;
+    this.current = result; this.at = now; return result;
   }
-  /** When the snapshot in use was read from the app's files (host clock), or null before one was. */
-  snapshotAt(): number | null { return this.readTime; }
   private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, unread: Set<string>, result: SidebarSnapshot): void {
     const dir = path.join(this.root, "claude-code-sessions", scope);
     let names: string[];

@@ -208,7 +208,7 @@ export interface SessionsOptions {
   /** The Claude app's own directory as its sessions' mods report it (phase 3, package 3): a fresh row gives its session's
    * list state to an appStateV1 client (appAuthority, APP_VIEW), never to an older one, a push or a send guard. None:
    * today's file-based paths alone. */
-  appDirectory?: Pick<AppSessionDirectory, "authority">;
+  appDirectory?: Pick<AppSessionDirectory, "authority" | "confirmedAt">;
 }
 
 /** An async iterable the SDK reads user messages from; a session's query lives as long as it. */
@@ -1095,7 +1095,9 @@ export class Sessions {
     // carries the summary an appStateV1 client gets in its place (APP_VIEW): with a fresh row in the app's directory
     // (appAuthority), what the row says over the session as it was before the files were joined in, whole; otherwise the
     // files' summary. An approval the host holds stands over either (waiting). Both come from this one pass.
-    const filesAt = this.sidebar?.snapshotAt() ?? this.now();
+    // When the app last confirmed a session's state, to the minute (the age a phone shows is in minutes): it moves only
+    // when the app reports, never by itself, so an unchanged list never goes out again because time passed.
+    const minute = (at: number): number => Math.floor(at / 60_000) * 60_000;
     const result = listed.map(s => {
       const readAt = this.readAt.get(s.id) ?? 0;
       const taken = takenOver.get(s.id);
@@ -1111,7 +1113,10 @@ export class Sessions {
       const files = follow(s.unread && readAt >= s.updatedAt ? { ...s, unread: false } : s);
       if (!files.appSessionId) return files;
       const app = this.appAuthority(s);
-      if (!app) return { ...files, [APP_VIEW]: { ...files, stateSource: "files" as const, stateObservedAt: filesAt } };
+      if (!app) {
+        const confirmed = this.opts.appDirectory?.confirmedAt(files.appSessionId);
+        return { ...files, [APP_VIEW]: { ...files, stateSource: "files" as const, ...(confirmed !== undefined ? { stateObservedAt: minute(confirmed) } : {}) } };
+      }
       // The row gives the title and the archive flag; the host's own archive flag (the phone's archive) stays beside it.
       const unjoinedRow = unjoined.get(s.id);
       const { archived: _archived, ...joined } = s;
@@ -1119,7 +1124,7 @@ export class Sessions {
       // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
       // activity after the read must show.
       const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
-      return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const, stateObservedAt: app.observedAt } };
+      return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const, stateObservedAt: minute(app.observedAt) } };
     });
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
     try { this.opts.onListed?.(result); } catch { /* shadow only */ }
@@ -1291,11 +1296,8 @@ export class Sessions {
     const sessions = this.list();
     this.pollMacAlerts(sessions);
     if (this.sidebar) {
-      // The appStateV1 views too (JSON leaves the symbol key out). When an app session's state was observed moves with every
-      // report and every read of the files: the list goes out again for that at most once a minute (the age a phone shows
-      // is in minutes), never on every poll.
-      const views = sessions.map(s => { const view = s[APP_VIEW]; return view?.stateObservedAt === undefined ? view ?? null : { ...view, stateObservedAt: Math.floor(view.stateObservedAt / 60_000) }; });
-      const fingerprint = JSON.stringify([this.groups(), sessions, views]);
+      // The appStateV1 views too (JSON leaves the symbol key out).
+      const fingerprint = JSON.stringify([this.groups(), sessions, sessions.map(s => s[APP_VIEW] ?? null)]);
       if (fingerprint !== this.sidebarFingerprint) { this.sidebarFingerprint = fingerprint; this.opts.onSessions(); }
     }
     const ids = new Set(sessions.flatMap(s => {
