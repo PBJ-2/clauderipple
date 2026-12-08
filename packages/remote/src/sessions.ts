@@ -1060,6 +1060,12 @@ export class Sessions {
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
     for (const id of [...this.readAt.keys()]) if (!present.has(id)) { this.readAt.delete(id); pruned = true; }
+    // A finished turn the Claude app counts read (sidebar.ts appAttention) is read: the mark goes for good, so it cannot
+    // come back should the app stop listing the session, and the phone that opens it later has nothing left to clear.
+    for (const s of listed) {
+      const held = this.attention.get(s.id);
+      if (held?.reason === "finished" && !held.marked && s.attention === null) { this.attention.delete(s.id); pruned = true; }
+    }
     if (pruned) this.saveListState();
     // Reading on the phone clears the Mac app's unread dot: a look after the last activity outranks
     // the app's late-written unread set (sidebar.ts:98). Newer activity outruns the record again.
@@ -1740,7 +1746,7 @@ export class Sessions {
     const s = this.list().find(x => x.id === id);
     if (!s) throw new Error("no such session");
     const reason: AttentionReason = s.pending > 0 || s.state === "waiting" ? "permission" : s.state === "error" ? "failed" : "finished";
-    const attention: Attention = { reason, at: this.now() };
+    const attention: Attention = { reason, at: this.now(), marked: true };
     if (this.readAt.delete(id)) this.saveListState();
     this.setAttention(id, attention);
     this.opts.onSessions();

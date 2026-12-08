@@ -17,8 +17,8 @@ function unreadWal(ids: string[]): Buffer {
   return Buffer.concat([record, batch]);
 }
 
-/** A Claude app data root for one Mac session. `row(at)` rewrites its last activity. */
-export function claudeAppData(t: TestContext, cliSessionId: string, activity = 2_000_000): { root: string; row: (activity: number, cli?: string, prior?: string[]) => void } {
+/** A Claude app data root for one Mac session. `row(at)` rewrites its last activity; `unread(ids)` the app's unread set. */
+export function claudeAppData(t: TestContext, cliSessionId: string, activity = 2_000_000): { root: string; row: (activity: number, cli?: string, prior?: string[]) => void; unread: (ids: string[]) => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-app-data-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const scope = `${account}/${org}`, dir = path.join(root, "claude-code-sessions", scope), storage = path.join(root, "Local Storage", "leveldb");
@@ -33,6 +33,7 @@ export function claudeAppData(t: TestContext, cliSessionId: string, activity = 2
   const row = (at: number, cli = cliSessionId, prior?: string[]) => write(`claude-code-sessions/${scope}/local_${cliSessionId}.json`,
     { sessionId: `local_${cliSessionId}`, cliSessionId: cli, title: "앱 세션", lastActivityAt: at, lastFocusedAt: 1, ...(prior ? { priorCliSessionIds: prior } : {}) });
   row(activity);
-  fs.writeFileSync(path.join(storage, "000001.log"), unreadWal([`local_${cliSessionId}`]));
-  return { root, row };
+  const unread = (ids: string[]) => fs.writeFileSync(path.join(storage, "000001.log"), unreadWal(ids));
+  unread([`local_${cliSessionId}`]);
+  return { root, row, unread };
 }

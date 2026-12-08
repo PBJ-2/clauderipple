@@ -220,7 +220,10 @@ export type Isolation = "local" | "worktree";
  * a client that does not know it must read it as an attention it can clear, never fail on it.
  */
 export type AttentionReason = "permission" | "failed" | "finished" | "question";
-export interface Attention { reason: AttentionReason; at: number }
+export interface Attention { reason: AttentionReason; at: number;
+  /** The person's own "mark unread", not a turn ending: on a Claude app session it stands until they open the
+   * session, whatever the app's unread dot says. Absent on older hosts. */
+  marked?: true }
 
 /** A string moved out of an event (INLINE_CAP); the client fetches `/api/blob/<session>/<id>`. */
 export interface BlobRef { blob: string; bytes: number; preview: string }

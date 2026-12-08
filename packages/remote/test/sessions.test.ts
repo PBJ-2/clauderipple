@@ -21,6 +21,7 @@ import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLI
 import { transcriptEvents, type DesktopProcess, type SubagentState } from "../src/desktop.ts";
 import type { CanUseTool, PermissionAnswer, QueryFn, SdkUserMessage, SessionsOptions } from "../src/sessions.ts";
 import { posixModes, posixPaths } from "../../../test/capabilities.ts";
+import { APP_UNREAD_GRACE_MS } from "../src/sidebar.ts";
 import { claudeAppData } from "./app-data.ts";
 import { signatureOf } from "./narration-signature.ts";
 
@@ -1647,6 +1648,34 @@ test("a session read on the phone loses the app's unread dot until newer activit
   f.sessions.markUnread(id);
   assert.equal(listed()?.unread, true);
   assert.equal(Object.hasOwn(listState().readAt, id), false);
+});
+
+test("a Claude app session read on the PC leaves review on the phone once the app's dot is the word, and the mark goes for good", async t => {
+  let now = 3_000_000;
+  const cliId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const app = claudeAppData(t, cliId);
+  app.unread([]);
+  const f = fixture(t, {}, { queryFn: scriptedQuery({}, cliId).queryFn, now: () => now, desktopSidebar: { root: app.root } });
+  const id = await f.create();
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const group = () => sessionGroup(f.sessions.list().find(s => s.id === id)!);
+  const held = () => (JSON.parse(fs.readFileSync(path.join(f.dir, "list-state.json"), "utf8")) as { attention: Record<string, unknown> }).attention[id];
+  // Just finished: the app may not have written its unread set yet.
+  assert.equal(group(), "review");
+  now += APP_UNREAD_GRACE_MS + 1;
+  assert.equal(group(), "done", "the app counts it read");
+  assert.equal(held(), undefined, "the host's mark is gone, not just hidden");
+  // The app marks it unread: review again, by the app's dot.
+  app.unread([`local_${cliId}`]); now += 3001;
+  assert.equal(group(), "review");
+  // The person marks it unread on the phone while the app counts it read: that stands.
+  app.unread([]); now += 3001;
+  assert.equal(group(), "done");
+  f.sessions.markUnread(id);
+  now += 60_000;
+  assert.equal(group(), "review");
+  f.sessions.markSeen(id);
+  assert.equal(group(), "done");
 });
 
 test("nextAttention maps a state change to the right reason", () => {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { object } from "./bridge-client.ts";
 import { SidebarStorage } from "./sidebar-storage.ts";
 import { windowsDesktopRoot } from "./desktop-paths.ts";
-import type { SessionSummary } from "./protocol.ts";
+import type { Attention, SessionSummary } from "./protocol.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const number = (v: unknown): number => typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -20,6 +20,26 @@ export interface SidebarSession { cliSessionId: string; sessionId: string; title
   cleared?: true }
 /** How many earlier CLI ids a row names to the phone: the phone only needs the id it has open, and that is the newest or near it. */
 const PRIOR_CAP = 8;
+/**
+ * How long the host's own "a turn finished" mark stands on a session the Claude app lists but does not (yet) count
+ * unread. The app writes its unread set to Local Storage late (a few seconds), and a just-finished turn should not
+ * flicker to done and back meanwhile; after this the app's dot alone says whether it waits for review.
+ */
+export const APP_UNREAD_GRACE_MS = 15_000;
+
+/**
+ * The attention a session the Claude app lists carries to the phone. Whether a finished turn still waits for review
+ * is the app's call (its unread dot), not the host's: a session read on the PC was left "review" on the phone until
+ * the phone opened it, some for 28 days (2026-12-08; the owner's rule of 2026-10-25: the phone and the PC sort by
+ * one standard). A finished mark stands only while the app counts the session unread, while it is fresh enough
+ * that the app may not have written its dot yet, or when the person marked it unread on the phone themselves.
+ * Every other reason (an approval, a failure, a question) is the host's to say.
+ */
+export function appAttention(attention: Attention | null | undefined, row: Pick<SidebarSession, "unread">, now: number): Attention | null {
+  if (!attention) return null;
+  if (attention.reason !== "finished" || attention.marked || row.unread) return attention;
+  return now - attention.at < APP_UNREAD_GRACE_MS ? attention : null;
+}
 /**
  * `superseded`: CLI session ids an app session has moved on from (resume, compact, handoff); its row is the one that lists.
  * `cleared`: the rows of app sessions that name no CLI id right now (a /clear in the Code tab, before the next turn starts
@@ -166,7 +186,7 @@ export class DesktopSidebar {
   /** `standsFor`: whether this session is the host's record of an app session, which stands for its row while the row is cleared. */
   join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set(),
     standsFor: (id: string) => boolean = () => false): SessionSummary[] {
-    const sidebar = this.read();
+    const sidebar = this.read(), now = (this.opts.now ?? Date.now)();
     if (!sidebar.groups.length) return sessions;
     return sessions.flatMap(s => {
       // After a /clear in the Code tab and before the next turn, the app's row names no CLI id: the record that follows
@@ -185,7 +205,8 @@ export class DesktopSidebar {
       const supersedes = [...new Set([...(s.supersedes ?? []), ...row.prior])];
       // A record's row is the app session's too: a `#local_…` link in a conversation finds it by the app's id.
       const appSessionId = s.appSessionId ?? (row.sessionId.startsWith("local_") ? row.sessionId : undefined);
-      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
+      const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, row, now) };
+      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });
   }
 }

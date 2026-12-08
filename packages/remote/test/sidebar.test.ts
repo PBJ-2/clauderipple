@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DesktopSidebar, PHONE_GROUP, UNGROUPED, windowsSidebarRoot } from "../src/sidebar.ts";
+import { APP_UNREAD_GRACE_MS, DesktopSidebar, PHONE_GROUP, UNGROUPED, windowsSidebarRoot } from "../src/sidebar.ts";
 import { SidebarStorage } from "../src/sidebar-storage.ts";
-import { sidebarSections, sidebarState } from "../web/sidebar.ts";
-import type { SessionSummary } from "../src/protocol.ts";
+import { sessionGroup, sidebarSections, sidebarState } from "../web/sidebar.ts";
+import type { Attention, SessionSummary } from "../src/protocol.ts";
 
 const account = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", org = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const id = "cccccccc-cccc-cccc-cccc-cccccccccccc", other = "dddddddd-dddd-dddd-dddd-dddddddddddd";
@@ -38,7 +38,7 @@ function fixture(t: import("node:test").TestContext) {
   session(id, 100); session(other, 200);
   fs.writeFileSync(path.join(storage, "000001.log"), wal({ state: { unreadIds: [`local_${id}`] } }));
   let now = 0;
-  return { root, dir, storage, config, write, session, sidebar: new DesktopSidebar({ root, now: () => now }), advance: () => { now += 3001; } };
+  return { root, dir, storage, config, write, session, sidebar: new DesktopSidebar({ root, now: () => now }), advance: () => { now += 3001; }, time: () => now };
 }
 test("a session the app re-keyed by a /clear names the ids it left, malformed ones and its own id left out", t => {
   const f = fixture(t);
@@ -199,6 +199,33 @@ test("desktop CLI id rotation keeps the app title, and blank app metadata falls 
     f.session(id, 400, { cliSessionId: next, title }); f.advance();
     assert.equal(f.sidebar.join([summary(next)], s => s)[0]?.title, "transcript title");
   }
+});
+
+test("a finished turn waits for review on the phone only while the Claude app counts it unread (one standard with the PC)", t => {
+  const f = fixture(t);
+  const days = -28 * 24 * 60 * 60_000;
+  const finished = (sessionId: string, at: number, extra: Partial<Attention> = {}, origin: "host" | "desktop" = "desktop"): SessionSummary =>
+    ({ ...summary(sessionId, origin), attention: { reason: "finished", at, ...extra } });
+  const group = (s: SessionSummary) => sessionGroup(f.sidebar.join([s], v => v)[0]!);
+  // `other` is read in the app (only `id` is in its unread set): read on the PC, so done, however old the host's mark.
+  assert.equal(group(finished(other, days)), "done");
+  assert.equal(f.sidebar.join([finished(other, days)], v => v)[0]?.attention, null, "the host summary itself drops the mark");
+  // Unread in the app: review.
+  assert.equal(group(finished(id, days)), "review");
+  assert.equal(group(summary(id)), "review", "the app's dot alone is review");
+  // Just finished, the app has not written its dot yet: review within the grace, then the app's word.
+  const at = f.time();
+  assert.equal(group(finished(other, at)), "review");
+  while (f.time() - at < APP_UNREAD_GRACE_MS) f.advance();
+  assert.equal(group(finished(other, at)), "done");
+  // The person's own "mark unread" on the phone stands; so do an approval, a failure and a question.
+  assert.equal(group(finished(other, days, { marked: true })), "review");
+  assert.equal(f.sidebar.join([{ ...summary(other), attention: { reason: "question", at: days } }], v => v)[0]?.attention?.reason, "question");
+  assert.equal(f.sidebar.join([{ ...summary(other), attention: { reason: "permission", at: days } }], v => v)[0]?.attention?.reason, "permission");
+  // A session the app does not list (SDK or terminal only) keeps the host's mark.
+  assert.equal(group(finished("phone", days, {}, "host")), "review");
+  // A summary from a host that sends no attention stays without one.
+  assert.equal("attention" in f.sidebar.join([summary(other)], v => v)[0]!, false);
 });
 
 test("a /clear names no prior id: an app session's record that no app session holds is not listed", t => {
