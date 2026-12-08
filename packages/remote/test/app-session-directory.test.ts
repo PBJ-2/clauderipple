@@ -155,7 +155,8 @@ test("a restarted host reads its last-known cache as stale, never fresh, until a
   first.dir.flush();
   const saved = fs.readFileSync(file, "utf8");
   assert.ok(!saved.includes("p-a") && !saved.includes(lease), "no producer or lease in the cache");
-  assert.equal((fs.statSync(file).mode & 0o777).toString(8), "600");
+  // Windows has no POSIX mode bits to check.
+  if (process.platform !== "win32") assert.equal((fs.statSync(file).mode & 0o777).toString(8), "600");
   at.now += 60_000;
   const second = directory(at, { file });
   const restored = second.dir.record("local_a")!;
@@ -305,6 +306,33 @@ test("the alias import waits for a read of the app's rows; a failed or empty rea
   assert.deepEqual((directory(clock(), { file }).dir.status() as { aliases: unknown }).aliases, { imported: false, disputed: 0 });
   assert.equal(dir.importAliases([{ app: "local_a", cli: ["cli-old"], host: [] }]), 1);
   assert.equal(dir.aliasesPending, false);
+});
+
+test("unread is compared only where the mark says it: working, failed or needs_input may hide a latent unread", () => {
+  const { dir } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report(report(dir, lease, 1, [row("local_w", { state: "working" }), row("local_f", { state: "failed" }), row("local_i", { state: "idle" })]));
+  dir.observeList([
+    listed("s-w", "local_w", { unread: true, state: "running" }),
+    listed("s-f", "local_f", { unread: true, state: "error" }),
+    listed("s-i", "local_i", { unread: true }),
+  ]);
+  assert.deepEqual((dir.status() as { shadow: { mismatches: object } }).shadow.mismatches, { unread: { "<10s": 1 } }, "the idle row's only");
+});
+
+test("at the record cap a new record evicts the oldest, never itself", () => {
+  const { dir, at } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  for (let seq = 1; seq <= 8; seq++) {
+    at.now += 1;
+    dir.report(report(dir, lease, seq, Array.from({ length: 250 }, (_, i) => row(`local_${seq}_${i}`)), { mode: seq === 1 ? "full" : "delta" }));
+  }
+  assert.equal(dir.records().length, 2_000);
+  at.now += 1;
+  dir.hello(hello("p-new", "local_new", "cli-new"));
+  assert.equal(dir.record("local_new")?.binding?.cli, "cli-new", "the record just added stays");
+  assert.equal(dir.records().length, 2_000);
+  assert.equal(dir.record("local_a"), undefined, "the oldest went: local_a's binding is older than every row");
 });
 
 // ---- old phones --------------------------------------------------------------------------------

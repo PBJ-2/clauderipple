@@ -33,9 +33,12 @@ export const REPORT_FRESH_MS = 90_000;
 /**
  * One scope until the host can tell desktop profiles apart (design §3.1 wants paired host + desktop account + adapter
  * version; the mod cannot name the account without guessing from optional identity fields, so it does not).
+ * Known gap, to close before any phone reads the directory: a switch of the desktop account keeps reporting into this
+ * one scope, so the last-known cache and the records can mix two accounts' sessions (design §3.3: wipe or switch the
+ * scope before serving another account). Shadow only until then.
  */
 export const DEFAULT_SCOPE = "desktop";
-/** Records kept per scope; past it the one observed longest ago goes. */
+/** Records kept per scope; past it the one observed longest ago goes (never the one being added). */
 const RECORDS_MAX = 2_000;
 /** Earlier CLI ids (and host record ids) kept per app session. */
 const ALIASES_MAX = 16;
@@ -244,15 +247,17 @@ export class AppSessionDirectory implements AppStateHost {
     if (!record) {
       record = { scope, app, bindingGeneration: 0, cliAliases: [], hostAliases: [] };
       records.set(app, record);
-      this.evict(records);
+      // The record being added has no date yet: it would be the oldest, so it is never the one to go.
+      this.evict(records, app);
     }
     return record;
   }
 
-  private evict(records: Map<string, DirectoryRecord>): void {
+  private evict(records: Map<string, DirectoryRecord>, keep: string): void {
+    const at = (record: DirectoryRecord): number => record.rowAt ?? record.binding?.at ?? 0;
     while (records.size > RECORDS_MAX) {
       let oldest: DirectoryRecord | undefined;
-      for (const record of records.values()) if (!oldest || (record.rowAt ?? record.binding?.at ?? 0) < (oldest.rowAt ?? oldest.binding?.at ?? 0)) oldest = record;
+      for (const record of records.values()) if (record.app !== keep && (!oldest || at(record) < at(oldest))) oldest = record;
       records.delete(oldest!.app);
     }
   }
@@ -392,7 +397,9 @@ export class AppSessionDirectory implements AppStateHost {
       if (dir.archived !== !!row.archived) mark(app, "archived");
       if (dir.pinned !== (row.group === "sidebar:pinned")) mark(app, "pinned");
       if (dir.state !== undefined && dir.state !== "unknown") {
-        if ((dir.state === "unread") !== !!row.unread) mark(app, "unread");
+        // The mark is one of five: working, failed or needs_input can stand over a latent unread the app does not show,
+        // so unread is compared only where the mark says it either way.
+        if ((dir.state === "idle" || dir.state === "unread") && (dir.state === "unread") !== !!row.unread) mark(app, "unread");
         const bucket: Bucket = dir.state === "unread" ? "idle" : dir.state;
         if (bucket !== AppSessionDirectory.legacyBucket(row)) mark(app, "state");
       }
