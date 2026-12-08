@@ -3055,6 +3055,23 @@ test("without a mod, a /clear to a Claude app session stays blocked as before", 
   assert.throws(() => f.sessions.send(APP_ID, "clear-no-mod", "/clear"), DesktopBlockedError);
 });
 
+// Red team 2026-12-08, round 3: a terminal's transcript is listed like the app's, but no mod will ever run a /clear in it.
+test("a queued /clear of a stopped terminal session on a host without the Claude app starts a fresh session, as before, and never waits for a mod", async t => {
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-clear-"));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  const term = "f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f0f0";
+  const boundary = controlledQueries();
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", log() {} });
+  fs.mkdirSync(path.join(projects, "project"));
+  fs.writeFileSync(path.join(projects, "project", `${term}.jsonl`), transcriptLine({ type: "user", uuid: "first", cwd: f.cwd, message: { content: "From a terminal" } }));
+  assert.equal(f.sessions.summaryOf(term)?.origin, "desktop");
+  f.sessions.enqueue(term, "clear-term", "/clear");
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.list().some(s => s.origin === "host"));
+  await waitFor(() => f.sessions.summaryOf(term)?.queue === undefined);
+  assert.equal(boundary.queries.length, 0, "the fresh session waits for its first message; nothing resumes the terminal's conversation");
+});
+
 test("a mode change for a Claude app session with Remote Control off is refused as settings_blocked, still a blocked app session", async t => {
   const f = appNativeModFixture(t);
   await assert.rejects(f.sessions.setMode(APP_ID, "default", "mode-off"), (error: unknown) =>

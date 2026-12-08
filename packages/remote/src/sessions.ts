@@ -2714,12 +2714,19 @@ export class Sessions {
    * Whether a /clear for this session is the Claude app's to run, in place through its mod: a Remote Control record,
    * the app's own session without a record, or one the app holds now. A queued one waits for the mod (desktop_waiting)
    * and never forks a fresh host session beside the app's. A session the host handed to the app keeps its fallback,
-   * as does one Ripple started in a Remote Control environment.
+   * as does one Ripple started in a Remote Control environment. A session without a record is the app's only when the
+   * app's own records name it (its session record or its sidebar row): a terminal's transcript is listed the same way,
+   * and a /clear for a stopped one would wait for a mod that never comes (red team 2026-12-08, round 3).
    */
   private clearsInApp(id: string, desktopId: string): boolean {
     const r = this.records.get(id);
     if (r?.environmentBridgeId || this.handedOff(id)) return false;
-    return !!r?.desktopBridge || this.appModSession(id, desktopId) || this.rcAppSession(id, desktopId) || !r && !!this.desktop?.has(id);
+    return !!r?.desktopBridge || this.appModSession(id, desktopId) || this.rcAppSession(id, desktopId) || !r && this.appNames(desktopId);
+  }
+
+  /** Whether the Claude app's own records name this CLI session: its session record, or a row of its sidebar. */
+  private appNames(cliId: string): boolean {
+    return !!this.desktopSettings?.appSessionIdFor(cliId) || !!this.sidebar?.read().sessions.has(cliId);
   }
 
   /** Text, photos or a slash command for a Remote Control session whose mod answers now. */
