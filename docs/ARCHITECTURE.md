@@ -2697,11 +2697,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   repository. …`; a fork's directive says "… You are operating in an isolated git worktree at
   <path> — same relative file structure, separate working copy. …"; a Workflow agent's prompt says
   "(a separate working copy of the worktree at \`<path>\`). Changes you make here do NOT affect the main
-  working directory (…)". The two notices are read from a subagent's own user messages (newest first,
-  reminders left out; never a main session's). A worktree path read from any of these is the turn's
-  folder, and a block that says worktree wins over one that does not (a fork inherits its parent's).
-  **A worktree marker whose path cannot be read refuses the turn** (400, nothing run): falling back
-  would edit the parent checkout. Only a request with no worktree marker and no folder of its own runs
+  working directory (…)". A block that says worktree wins over everything (a fork inherits its
+  parent's plain block). The two notices are read only from a subagent's own user messages (never a
+  main session's, reminders left out) and **only where Claude Code puts them**: a text block that
+  starts with the fork's notice ("You've inherited the conversation context above …", separator " —"
+  or ","), or whose first line carries the Workflow notice with no quotation before it (the binary
+  keeps only the notice's own words, from "\` (a separate working copy" on, so its opening words are
+  not known) — and only when the path is absolute, exists and is a git worktree (its `.git` is a
+  file). A brief quotes whatever it likes, so the notices' words anywhere else (a pasted log, a quoted
+  prompt), a path that is no worktree, or two notices naming different worktrees **refuse the turn**
+  (400 "can't tell which worktree this worker runs in", nothing run) unless the block itself says
+  worktree. **A worktree marker whose path cannot be read refuses the turn** too (400, nothing run):
+  falling back would edit the parent checkout. Only a request with no worktree marker and no folder of its own runs
   in the folder the session's main request named (kept once per `X-Claude-Code-Session-Id`, in memory,
   only while an Antigravity agent provider is configured), for a client that sends a subagent no block.
   It must be an absolute path that exists on the router host, else 400 "The Antigravity agent runs on

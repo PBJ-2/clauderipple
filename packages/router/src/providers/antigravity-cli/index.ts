@@ -482,11 +482,17 @@ export class AntigravityAgentAdapter {
     const task = extractTask(json.messages);
     const images = taskImages(json.messages);
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
-    // The request's own word first: a worktree notice or the environment block (a worktree-isolated
-    // worker is told its worktree there). A request that says it runs in a worktree whose path cannot
-    // be read is refused: falling back to the session's folder would edit the parent checkout. Only a
-    // request with no word of a worktree may run in the folder its session's main requests named.
+    // The request's own word first: the environment block (a worktree-isolated worker is told its
+    // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in
+    // a worktree whose path cannot be read, or whose worktree cannot be told, is refused: falling back
+    // to the session's folder would edit the parent checkout. Only a request with no word of a
+    // worktree may run in the folder its session's main requests named.
     const folder = sessionFolder(json.system, json.messages, !!who.agentId);
+    if (folder.unsure) {
+      return this.refuse(res, 400, "invalid_request_error",
+        "Antigravity agent: can't tell which worktree this worker runs in. Its messages mention an isolated worktree, but not as Claude Code states it or not naming a git worktree on the router host, and its environment block names none. Nothing was run.",
+        "worktree unclear");
+    }
     if (folder.worktree && !folder.dir) {
       return this.refuse(res, 400, "invalid_request_error",
         "Antigravity agent: Claude Code says this agent works in an isolated worktree, but its path could not be read, so it is not run in the session's own checkout. Nothing was run.",

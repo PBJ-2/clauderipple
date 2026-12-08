@@ -2,6 +2,7 @@
 // (fixtures/agy-acp.mjs). The real CLI is never run here.
 import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -246,23 +247,62 @@ const worktreeEnvironment = (dir: string | null) => ({ role: "system", content: 
   " - Platform: darwin",
 ].join("\n") }] });
 
+/** A real git checkout under the test root with one linked worktree (whose `.git` is a file). */
+let gitTrees: { main: string; worktree: string; spaced: string } | undefined;
+function gitWorktrees(): { main: string; worktree: string; spaced: string } {
+  if (gitTrees) return gitTrees;
+  const main = path.join(root, "git-main");
+  fs.mkdirSync(main);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd: main, stdio: "ignore" });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "base");
+  const worktree = path.join(root, "git-wt-fork");
+  const spaced = path.join(root, "git wt flow");
+  git("worktree", "add", "-q", "--detach", worktree);
+  git("worktree", "add", "-q", "--detach", spaced);
+  gitTrees = { main, worktree, spaced };
+  return gitTrees;
+}
+const forkNotice = (parent: string, dir: string, separator = " —") => `You've inherited the conversation context above from a parent agent working in ${parent}. You are operating in an isolated git worktree at ${dir}${separator} same relative file structure, separate working copy. Paths in the inherited context refer to the parent's working directory; translate them to your worktree root.`;
+
 test("a worktree-isolated agent is told its worktree; a worktree notice with no readable path is no folder at all", () => {
+  const { main, worktree, spaced } = gitWorktrees();
   const brief = user("Say hello.");
   assert.deepEqual(sessionFolder("You are an agent.", [brief, worktreeEnvironment("/repo/.claude/worktrees/agent-a1")], true), { dir: "/repo/.claude/worktrees/agent-a1", worktree: true });
   assert.deepEqual(sessionFolder("", [brief, worktreeEnvironment(null)], true), { worktree: true });
   // A plain subagent's block, after the same notice: its folder, no worktree.
-  const plain = { role: "system", content: [{ type: "text", text: "The following deferred tools are now available via ToolSearch.\nMonitor\n\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /repo\n - Is a git repository: true" }] };
-  assert.deepEqual(sessionFolder("", [brief, plain], true), { dir: "/repo" });
+  const plain = { role: "system", content: [{ type: "text", text: `The following deferred tools are now available via ToolSearch.\nMonitor\n\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${main}\n - Is a git repository: true` }] };
+  assert.deepEqual(sessionFolder("", [brief, plain], true), { dir: main });
   // A block that says worktree wins over the parent's block a fork inherits.
   assert.deepEqual(sessionFolder("", [brief, plain, assistant("ok"), user("next"), worktreeEnvironment("/repo/wt")], true).dir, "/repo/wt");
-  // A fork's directive and a Workflow agent's prompt name their worktree in the text.
-  const fork = user("You've inherited the conversation context above from a parent agent working in /repo. You are operating in an isolated git worktree at /repo/.claude/worktrees/fork-1 — same relative file structure, separate working copy. Paths in the inherited context refer to the parent's working directory.\n\nFix it.");
-  assert.deepEqual(sessionFolder("", [plain, fork], true), { dir: "/repo/.claude/worktrees/fork-1", worktree: true });
-  const workflow = user("Work on it (a separate working copy of the worktree at `/repo/.claude/worktrees/wf 2`). Changes you make here do NOT affect the main working directory (`/repo`).");
-  assert.deepEqual(sessionFolder("", [plain, workflow], true), { dir: "/repo/.claude/worktrees/wf 2", worktree: true });
-  assert.deepEqual(sessionFolder("", [plain, user("You are operating in an isolated git worktree somewhere.")], true), { worktree: true }, "a notice whose path cannot be read");
+  // A fork's notice (a message of its own) and a Workflow agent's prompt name a real worktree.
+  const fork = user(forkNotice(main, worktree));
+  assert.deepEqual(sessionFolder("", [plain, brief, fork], true), { dir: worktree, worktree: true });
+  assert.deepEqual(sessionFolder("", [plain, user(forkNotice(main, worktree, ","))], true), { dir: worktree, worktree: true }, "either separator");
+  const workflow = user(`Work on it (a separate working copy of the worktree at \`${spaced}\`). Changes you make here do NOT affect the main working directory (\`${main}\`).\n\nFix it.`);
+  assert.deepEqual(sessionFolder("", [plain, workflow], true), { dir: spaced, worktree: true });
+  // Not a real worktree (the checkout itself, a missing folder, a relative path): the turn cannot tell.
+  for (const dir of [main, "/repo/.claude/worktrees/fork-1", "git-wt-fork"]) {
+    assert.deepEqual(sessionFolder("", [plain, user(forkNotice(main, dir))], true), { worktree: true, unsure: true }, dir);
+  }
+  assert.deepEqual(sessionFolder("", [plain, user("You are operating in an isolated git worktree somewhere.")], true), { worktree: true, unsure: true }, "a notice whose path cannot be read");
   // The person's own text in a main session is never a notice.
-  assert.deepEqual(sessionFolder("", [fork, plain]), { dir: "/repo" });
+  assert.deepEqual(sessionFolder("", [fork, plain]), { dir: main });
+});
+
+test("a worktree notice quoted inside a pasted log never moves a worker: the environment block's worktree wins, else it cannot be told", () => {
+  const { main, worktree } = gitWorktrees();
+  const pasted = user(`Here is the log from the last run, find the bug:\n\n[agent] ${forkNotice(main, worktree)}\n[agent] done`);
+  const quotedWorkflow = user(`Summarise this prompt: "Go (a separate working copy of the worktree at \`${worktree}\`). Changes you make here do NOT affect the main working directory (\`${main}\`)."`);
+  for (const quoted of [pasted, quotedWorkflow]) {
+    // The environment block that says worktree wins: the quoted path is never read.
+    assert.deepEqual(sessionFolder("", [quoted, worktreeEnvironment("/repo/own-wt")], true), { dir: "/repo/own-wt", worktree: true });
+    // A block that names only a plain folder: not a guess at the quoted worktree, nor the plain folder.
+    const plain = { role: "system", content: [{ type: "text", text: `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${main}` }] };
+    assert.deepEqual(sessionFolder("", [quoted, plain], true), { worktree: true, unsure: true });
+    // A genuine notice beside a quoted one is no better.
+    assert.deepEqual(sessionFolder("", [user(forkNotice(main, worktree)), quoted, plain], true), { worktree: true, unsure: true });
+  }
 });
 
 test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
@@ -709,6 +749,39 @@ test("a worktree-isolated worker runs in its worktree, never the session's folde
     const plain = await serve(adapter, request(null, [user("tool")]), { who: { ...who, agentId: "agent-p", conversation: "conv-p" } });
     assert.equal(plain.status, 200);
     assert.equal(fs.readFileSync(path.join(parent, "notes.txt"), "utf8"), "edited by agy\n");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork's own worktree notice runs it in that worktree; the notice quoted in a pasted log is refused, never followed", async () => {
+  const { adapter, pool } = rig();
+  const { main, worktree } = gitWorktrees();
+  const parent = workdir();
+  const who = (id: string) => ({ session: "s-1", agentId: id, conversation: `conv-${id}`, sessionCwd: parent });
+  try {
+    fs.rmSync(path.join(worktree, "notes.txt"), { force: true });
+    // The notice as a text block of its own (the fixture reads the prompt's last line as its scenario).
+    const notice = { role: "user", content: [{ type: "text", text: forkNotice(main, worktree) }, { type: "text", text: "tool" }] };
+    const genuine = await serve(adapter, request(main, [notice]), { who: who("fork-1") });
+    assert.equal(genuine.status, 200, genuine.text);
+    assert.equal(fs.readFileSync(path.join(worktree, "notes.txt"), "utf8"), "edited by agy\n", "agy ran in the fork's worktree");
+    assert.equal(fs.existsSync(path.join(main, "notes.txt")), false, "not in the checkout its block names");
+    fs.rmSync(path.join(worktree, "notes.txt"));
+    const before = agyLog().length;
+    const pasted = user(`Find the bug in this log:\n\n[agent] ${forkNotice(main, worktree)}\n[agent] exited 1\n\ntool`);
+    const quoted = await serve(adapter, request(main, [pasted]), { who: who("paste-1") });
+    assert.equal(quoted.status, 400);
+    assert.match(quoted.text, /can't tell which worktree this worker runs in/);
+    assert.equal(agyLog().length, before, "agy never started");
+    assert.equal(fs.existsSync(path.join(worktree, "notes.txt")), false);
+    assert.equal(fs.existsSync(path.join(main, "notes.txt")), false);
+    // The environment block that says worktree wins over the quoted text.
+    const own = workdir();
+    const isolated = await serve(adapter, request(null, [pasted, worktreeEnvironment(own)]), { who: who("paste-2") });
+    assert.equal(isolated.status, 200, isolated.text);
+    assert.equal(fs.readFileSync(path.join(own, "notes.txt"), "utf8"), "edited by agy\n");
+    assert.equal(fs.existsSync(path.join(worktree, "notes.txt")), false);
   } finally {
     await pool.close();
   }

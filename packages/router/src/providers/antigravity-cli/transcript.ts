@@ -7,6 +7,8 @@
 // turn it answered; otherwise the history is replayed, as text, into a fresh session.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -211,16 +213,21 @@ function lastMatch(pattern: RegExp, text: string): string | undefined {
 // - `isolation: "worktree"` (and a session started in a worktree): its environment block says so in a
 //   line of its own, " - This is a git worktree — an isolated copy of the repository. …", and its
 //   ` - Primary working directory:` is the worktree;
-// - a fork with worktree isolation: its directive (a user message) says "You've inherited the
+// - a fork with worktree isolation: a user message of its own that starts "You've inherited the
 //   conversation context above from a parent agent working in <parent>. You are operating in an
-//   isolated git worktree at <worktree> — same relative file structure, separate working copy. …";
-// - a Workflow agent: its prompt says "… (a separate working copy of the worktree at `<worktree>`).
-//   Changes you make here do NOT affect the main working directory (`<main>`)."
+//   isolated git worktree at <worktree> — same relative file structure, separate working copy. …"
+//   (the binary's pieces also spell the separator ", same relative file structure"; both are read);
+// - a Workflow agent: its prompt's first line says "… (a separate working copy of the worktree at
+//   `<worktree>`). Changes you make here do NOT affect the main working directory (`<main>`)."
+// A user message is also where a brief quotes whatever it likes (a pasted log, an earlier agent's
+// prompt), so a notice counts only in the place Claude Code puts it and only for a real worktree.
 const WORKTREE_LINE = /^[ \t]*(?:-[ \t]*)?This is a git worktree\b/m;
 const FORK_MARKER = /\bYou are operating in an isolated git worktree\b/;
-const FORK_NOTICE = /\bYou are operating in an isolated git worktree at (.+?) — same relative file structure/;
+const FORK_NOTICE = /^You've inherited the conversation context above from a parent agent working in [^\r\n]*?\. You are operating in an isolated git worktree at ([^\r\n]+?)(?: —|,) same relative file structure/;
 const WORKFLOW_MARKER = /\ba separate working copy of the worktree\b/;
-const WORKFLOW_NOTICE = /\ba separate working copy of the worktree at `([^`\r\n]+)`/;
+// Only the opening words of a Workflow agent's line are not known (the binary holds the notice from
+// "` (a separate working copy" on): it must be on the block's first line, with no quotation before it.
+const WORKFLOW_NOTICE = /^[^\r\n"“”]*?\(a separate working copy of the worktree at `([^`\r\n]+)`\)\. Changes you make here do NOT affect the main working directory \(`[^`\r\n]+`\)/;
 
 function firstMatch(pattern: RegExp, text: string): string | undefined {
   return text.matchAll(pattern).next().value?.[1];
@@ -229,9 +236,12 @@ function firstMatch(pattern: RegExp, text: string): string | undefined {
 /**
  * Where a session's turns run: `dir`, and `worktree` when Claude Code said the agent works in an
  * isolated worktree. `worktree` without `dir` means it said so but its path could not be read: the
- * turn must not run anywhere else (the parent checkout least of all).
+ * turn must not run anywhere else (the parent checkout least of all). `unsure` means a worktree
+ * notice's words appear in the agent's messages but not as Claude Code writes one (quoted text, say),
+ * or name no real worktree, and the environment block names none either: which worktree the agent
+ * runs in cannot be told, so it is run in none.
  */
-export type SessionFolder = { dir?: string; worktree?: true };
+export type SessionFolder = { dir?: string; worktree?: true; unsure?: true };
 
 /** What an environment block says, read under its last heading as `sessionFolder` describes. */
 function environmentIn(text: string): SessionFolder | undefined {
@@ -247,22 +257,50 @@ function environmentIn(text: string): SessionFolder | undefined {
   return dir ? { dir } : undefined;
 }
 
-/** A fork's or a Workflow agent's worktree notice in its own prompt text, when there is one. */
-function worktreeNoticeIn(text: string): SessionFolder | undefined {
-  const marker = FORK_MARKER.test(text) ? FORK_NOTICE : WORKFLOW_MARKER.test(text) ? WORKFLOW_NOTICE : undefined;
-  if (!marker) return undefined;
-  const dir = marker.exec(text)?.[1]?.trim().replace(/^`(.*)`$/, "$1");
-  return { ...(dir ? { dir } : {}), worktree: true };
+/** Whether `dir` is an absolute path to a git worktree: a folder whose `.git` is a file, not a folder. */
+function isGitWorktree(dir: string): boolean {
+  try {
+    return path.isAbsolute(dir) && fs.statSync(dir).isDirectory() && fs.statSync(path.join(dir, ".git")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The worktree notices in a subagent's own messages: `genuine` holds each worktree a notice names
+ * where Claude Code puts one (a text block that starts with a fork's notice, or whose first line
+ * carries a Workflow agent's) and that is a real git worktree; `stray` says the notices' words appear
+ * anywhere else, or name no real worktree.
+ */
+function worktreeNotices(messages: unknown[]): { genuine: Set<string>; stray: boolean } {
+  const genuine = new Set<string>();
+  let stray = false;
+  for (const message of messages) {
+    const m = message as Message | null;
+    if (m?.role !== "user") continue;
+    for (const block of blocksOf(m.content)) {
+      if (block.type !== "text" || typeof block.text !== "string") continue;
+      const text = block.text.replace(REMINDER, "").trim();
+      if (!FORK_MARKER.test(text) && !WORKFLOW_MARKER.test(text)) continue;
+      const dir = (FORK_NOTICE.exec(text) ?? WORKFLOW_NOTICE.exec(text))?.[1]?.trim().replace(/^`(.*)`$/, "$1");
+      if (dir && isGitWorktree(dir)) genuine.add(dir);
+      else stray = true;
+    }
+  }
+  return { genuine, stray };
 }
 
 /**
  * Where the session's turn runs, from what Claude Code itself wrote:
- * - for a subagent, a worktree notice in its own prompt (a fork's or a Workflow agent's, newest user
- *   message first, `<system-reminder>` sections left out);
  * - the environment block Claude Code writes (`# Environment` … ` - Primary working directory: /path`,
  *   or `<env>` … `Working directory: /path` in older CLIs), in the system prompt or in a `system`-role
  *   message (`isContextMessage`; Claude Code 2.1.339 sends it so, main session and subagents alike), the
- *   newest first. A block that says it is a worktree wins over one that does not.
+ *   newest first. A block that says it is a worktree wins over everything else;
+ * - else, for a subagent, a fork's or a Workflow agent's worktree notice in its own messages, only
+ *   where Claude Code puts one and only for a real git worktree (`worktreeNotices`). The notice's words
+ *   anywhere else (a pasted log, a quoted prompt), or naming no real worktree, are no folder: the turn
+ *   is `unsure` and runs nowhere rather than in a guessed checkout. Two notices naming two worktrees
+ *   are the same.
  *
  * Claude Code appends that block after an agent's own prompt, so it is read under the last
  * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
@@ -271,21 +309,19 @@ function worktreeNoticeIn(text: string): SessionFolder | undefined {
  */
 export function sessionFolder(system: unknown, messages?: unknown, subagent = false): SessionFolder {
   const list = Array.isArray(messages) ? messages as unknown[] : [];
-  if (subagent) {
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i] as Message | null;
-      if (m?.role !== "user") continue;
-      const text = blocksOf(m.content).filter((block) => block.type === "text" && typeof block.text === "string").map((block) => (block.text as string).replace(REMINDER, "")).join("\n");
-      const notice = worktreeNoticeIn(text);
-      if (notice) return notice;
-    }
-  }
   const blocks = [textOfSystem(system)];
   for (let i = list.length - 1; i >= 0; i--) {
     if (isContextMessage(list[i])) blocks.push(blocksOf((list[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
   }
   const found = blocks.map(environmentIn).filter((env): env is SessionFolder => !!env);
-  return found.find((env) => env.worktree) ?? found[0] ?? {};
+  const worktree = found.find((env) => env.worktree);
+  if (worktree) return worktree;
+  if (subagent) {
+    const notices = worktreeNotices(list);
+    if (notices.genuine.size === 1 && !notices.stray) return { dir: [...notices.genuine][0]!, worktree: true };
+    if (notices.genuine.size || notices.stray) return { worktree: true, unsure: true };
+  }
+  return found[0] ?? {};
 }
 
 /** The folder `sessionFolder` reads for a main session: undefined when there is none, or none readable. */
