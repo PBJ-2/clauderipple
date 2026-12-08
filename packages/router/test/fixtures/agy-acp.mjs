@@ -262,6 +262,8 @@ async function plainAgent() {
           fail(id, { code: -32000, message: "Authentication required" });
           break;
         }
+        // A CLI that hangs while opening a session: never answers while the marker file exists.
+        if (fs.existsSync(path.join(state, "stall-new"))) break;
         fresh(`s-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, params.cwd, "new");
         save();
         answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });

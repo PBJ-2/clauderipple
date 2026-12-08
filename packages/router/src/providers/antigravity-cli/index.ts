@@ -27,7 +27,7 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { bindingKey } from "./bindings.ts";
 import { AgyPool } from "./pool.ts";
-import { AgyModelMissing, AgyRestoreFailed, AgySession, type AgyMode, type PermissionDecision } from "./session.ts";
+import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactionPrompt, digestTurns, extractTask, failedLine, failureText, historyOf, newestUserIndex,
   normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, taskImages, toolLine, type Turn,
@@ -166,6 +166,10 @@ export function classifyAgyFailure(error: unknown, stderr: string, watchdogMs: n
       message: `Antigravity reported nothing for ${Math.round(watchdogMs / 60_000)} minutes, so the turn was stopped.` };
   }
   if (error instanceof AgyModelMissing) return { status: 400, type: "invalid_request_error", unavailable: true, note: "model not offered", message: error.message };
+  if (error instanceof AgySetupStalled) {
+    // Nothing was prompted: the turn may still go elsewhere.
+    return { status: 504, type: "api_error", unavailable: true, note: "agy setup stalled; stopped", message: `${error.message} The Antigravity agent was stopped before the task was sent; nothing was run.` };
+  }
   if (isAcpAuthError(error)) {
     return { status: 401, type: "authentication_error", unavailable: true, note: "agy not signed in",
       message: `The Antigravity agent is not signed in: ${AGY_SIGN_IN_HINT}.` };
@@ -358,11 +362,13 @@ export type AgentTimings = {
   settleMs: number;
   /** A turn on which agy reports nothing for this long is cancelled and failed; a waiting request goes ahead after it. */
   watchdogMs: number;
+  /** How long one setup request (`initialize`, `session/new`, a config or mode change) may take before agy is stopped. */
+  setupMs: number;
   idleMs: number;
   maxIdle: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, idleMs: 10 * 60_000, maxIdle: 8 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -539,6 +545,8 @@ export class AntigravityAgentAdapter {
     let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
     let session: AgySession | undefined;
     let acted = false;
+    /** The prompt went out; before that, every request was a bounded setup request (`AgySetupStalled`). */
+    let prompting = false;
     let label = compaction ? "compaction" : "new session";
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
@@ -558,36 +566,37 @@ export class AntigravityAgentAdapter {
             label = "continuing warm session";
           } else {
             if (session) this.pool.kill(key, session);
-            session = await AgySession.start(cli, cwd, env, signal);
+            session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
             this.pool.adopt(key!, session);
             try {
-              await session.restore(binding.agySessionId);
+              await session.restore(binding.agySessionId, signal);
               replay = false;
               label = `continuing ${session.opened} session`;
             } catch (error) {
               if (!(error instanceof AgyRestoreFailed)) throw error;
-              await session.create();
+              await session.create(signal);
               label = "session lost; replaying";
             }
           }
         } else {
-          session = await AgySession.start(cli, cwd, env, signal);
-          await session.create();
+          session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+          await session.create(signal);
           if (key) this.pool.adopt(key, session);
           if (binding) label = lock?.forced ? "previous turn still running; replaying" : "history changed; replaying";
         }
       } else {
-        session = await AgySession.start(cli, cwd, env, signal);
-        await session.create();
+        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+        await session.create(signal);
       }
       if (!key) this.pool.hold(session);
-      await session.configure(agyModel, effort, mode);
+      await session.configure(agyModel, effort, mode, signal);
       // Claimed before the prompt goes out: a crash from here on leaves a record that never matches.
       if (key) store.set(key, { agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() });
       const text = compaction ? work.compaction : replay ? replayPrompt(work.history, work.task) : work.task;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);
 
+      prompting = true;
       const end = await this.prompt(session, blocks, reply, signal, decision, () => { acted = true; });
       if (end.kind === "cancelled") {
         if (end.settled && session.alive) this.pool.done(key, session);
@@ -614,7 +623,11 @@ export class AntigravityAgentAdapter {
       };
     } catch (error) {
       if (session) {
-        if (session.alive) this.pool.done(key, session);
+        // A setup request agy never answered (stalled, or the client left while it waited) leaves the
+        // process in a state nobody knows: it is stopped and the conversation loses its live session
+        // (the record stays, and the next turn reopens or replays).
+        const abandoned = !prompting && (error instanceof AgySetupStalled || signal.aborted);
+        if (session.alive && !abandoned) this.pool.done(key, session);
         else this.pool.kill(key, session);
       }
       if (signal.aborted || res.destroyed) {

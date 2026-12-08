@@ -17,10 +17,14 @@ export type AgyMode = "auto" | "plan" | "default";
 
 export class AgyRestoreFailed extends Error {}
 export class AgyModelMissing extends Error {}
+/** A setup request (`initialize`, `session/new`, a config or mode change) agy did not answer in time. */
+export class AgySetupStalled extends Error {}
 
 const MAX_STDERR = 64 * 1024;
 const RESTORE_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 1_500;
+/** How long any one setup request may take before the process is given up on. */
+export const SETUP_TIMEOUT_MS = 30_000;
 
 type Connection = {
   agent: {
@@ -82,19 +86,25 @@ export class AgySession {
   stderr = "";
   exited = false;
   readonly exit: Promise<void>;
+  private readonly setupMs: number;
 
-  private constructor(cwd: string, child: ChildProcess, conn: Connection) {
+  private constructor(cwd: string, child: ChildProcess, conn: Connection, setupMs: number) {
     this.cwd = cwd;
     this.child = child;
     this.conn = conn;
+    this.setupMs = setupMs;
     this.exit = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) resolve();
       else child.once("exit", () => resolve());
     }).then(() => { this.exited = true; });
   }
 
-  /** Start `agy acp` in `cwd` and initialize it. */
-  static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<AgySession> {
+  /**
+   * Start `agy acp` in `cwd` and initialize it. `signal` stops the start; every setup request after it
+   * takes its own signal (`create`, `restore`, `configure`, `setOption`). Each setup request, this
+   * `initialize` included, is bounded by `setupMs`: past that it fails with `AgySetupStalled`.
+   */
+  static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, setupMs = SETUP_TIMEOUT_MS): Promise<AgySession> {
     const { ClientApp, ndJsonStream, PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk");
     signal.throwIfAborted();
     const child = spawn(cli, ["acp"], {
@@ -112,7 +122,7 @@ export class AgySession {
       })
       .onNotification("session/update", ({ params }) => session?.notified(params));
     const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
-    session = new AgySession(cwd, child, conn);
+    session = new AgySession(cwd, child, conn, setupMs);
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
     child.once("error", (error) => conn.close(error));
@@ -121,9 +131,9 @@ export class AgySession {
     const abort = (): void => conn.close(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     try {
-      const init = await conn.agent.request<{ protocolVersion?: number }>("initialize", {
+      const init = await session.setup<{ protocolVersion?: number }>("initialize", {
         protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "clauderipple", version: VERSION },
-      });
+      }, signal);
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error("Unsupported Antigravity ACP protocol version.");
       return session;
     } catch (error) {
@@ -131,6 +141,23 @@ export class AgySession {
       throw error;
     } finally {
       signal.removeEventListener("abort", abort);
+    }
+  }
+
+  /**
+   * One setup request, bounded: it ends when agy answers, when `signal` aborts (thrown as the signal's
+   * reason), or after `ms` (`AgySetupStalled`). The caller then stops the process: what agy does with a
+   * request it never answered is unknown.
+   */
+  private async setup<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal, ms = this.setupMs): Promise<T> {
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(ms);
+    try {
+      return await this.conn.agent.request<T>(method, params, { cancellationSignal: signal ? AbortSignal.any([signal, timeout]) : timeout, stopWaitingOnCancel: true });
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      if (timeout.aborted) throw new AgySetupStalled(`Antigravity did not answer ${method} within ${ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`}.`);
+      throw error;
     }
   }
 
@@ -161,9 +188,9 @@ export class AgySession {
   }
 
   /** `session/new` in this process's working directory, with no MCP servers. */
-  async create(): Promise<void> {
-    const response = await this.conn.agent.request<{ sessionId: string; configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } }>(
-      "session/new", { cwd: this.cwd, mcpServers: [] });
+  async create(signal?: AbortSignal): Promise<void> {
+    const response = await this.setup<{ sessionId: string; configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } }>(
+      "session/new", { cwd: this.cwd, mcpServers: [] }, signal);
     this.sessionId = response.sessionId;
     this.opened = "new";
     this.used = 0;
@@ -175,7 +202,7 @@ export class AgySession {
    * `session/load`. Both carry the contract's fields (cwd; load also `mcpServers`). A sign-in or rate
    * limit refusal is thrown as it is; anything else is `AgyRestoreFailed`, and the caller starts fresh.
    */
-  async restore(id: string): Promise<void> {
+  async restore(id: string, signal?: AbortSignal): Promise<void> {
     this.sessionId = id;
     const attempts: [string, Record<string, unknown>, "resumed" | "loaded"][] = [
       ["session/resume", { sessionId: id, cwd: this.cwd }, "resumed"],
@@ -183,14 +210,14 @@ export class AgySession {
     ];
     for (const [method, params, opened] of attempts) {
       try {
-        const response = await this.conn.agent.request<{ configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } } | null>(
-          method, params, { cancellationSignal: AbortSignal.timeout(RESTORE_TIMEOUT_MS), stopWaitingOnCancel: true });
+        const response = await this.setup<{ configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } } | null>(
+          method, params, signal, Math.min(RESTORE_TIMEOUT_MS, this.setupMs));
         this.opened = opened;
         this.used = undefined;
         this.opening(response ?? {});
         return;
       } catch (error) {
-        if (isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
+        if (signal?.aborted || isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
         if (this.conn.signal.aborted) break;
       }
     }
@@ -203,12 +230,12 @@ export class AgySession {
    * restore resets all three, measured), so each is compared with what agy last reported and set
    * when it differs. The thought levels are the selected model's (Claude: low…high; Gemini: low…xhigh).
    */
-  async configure(model: string, effort: string | undefined, mode: AgyMode): Promise<void> {
+  async configure(model: string, effort: string | undefined, mode: AgyMode, signal?: AbortSignal): Promise<void> {
     const id = this.sessionId!;
     const models = selector(this.options, "model");
     if (models && !models.values.some((value) => value.value === model)) throw new AgyModelMissing(`Antigravity does not offer model ${model}. Check the connection's model list.`);
     if (models && this.model !== model) {
-      const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: models.id, value: model });
+      const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: models.id, value: model }, signal);
       this.remember(changed.configOptions);
       this.model = model;
     }
@@ -216,7 +243,7 @@ export class AgySession {
     if (effort && effort !== "none" && levels?.values.length) {
       const value = nearestLevel(effort, levels.values.map((entry) => entry.value));
       if (value && value !== this.thought) {
-        const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: levels.id, value });
+        const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: levels.id, value }, signal);
         this.remember(changed.configOptions);
         this.thought = value;
       }
@@ -224,9 +251,9 @@ export class AgySession {
     if (this.mode !== mode) {
       const option = selector(this.options, "mode");
       if (this.modes.includes(mode) || !option) {
-        await this.conn.agent.request("session/set_mode", { sessionId: id, modeId: mode });
+        await this.setup("session/set_mode", { sessionId: id, modeId: mode }, signal);
       } else {
-        const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: option.id, value: mode });
+        const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: option.id, value: mode }, signal);
         this.remember(changed.configOptions);
       }
       this.mode = mode;
@@ -240,8 +267,8 @@ export class AgySession {
   get configOptions(): SessionConfigOption[] { return this.options; }
 
   /** Set one config option (the probe walks the model selector); returns the options agy reports after. */
-  async setOption(configId: string, value: string): Promise<SessionConfigOption[]> {
-    const changed = await this.conn.agent.request<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId!, configId, value });
+  async setOption(configId: string, value: string, signal?: AbortSignal): Promise<SessionConfigOption[]> {
+    const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId!, configId, value }, signal);
     this.remember(changed.configOptions);
     return this.options;
   }

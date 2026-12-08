@@ -11,10 +11,13 @@ import type { ProviderModel } from "../../config.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, selector } from "../google/acp-session.ts";
 import { AGY_MODEL_PREFIX, AGY_SIGN_IN_HINT, agyEnvironment, findAgy } from "./index.ts";
-import { AgySession } from "./session.ts";
+import { AgySession, SETUP_TIMEOUT_MS } from "./session.ts";
 
-/** How long the probe waits after a model switch for agy's context-window report. Mutable for tests. */
-export const agentProbeTiming = { settleMs: 200, timeoutMs: 30_000 };
+/**
+ * How long the probe waits after a model switch for agy's context-window report, how long the whole
+ * check may take, and how long one setup request may (as for a turn). Mutable for tests.
+ */
+export const agentProbeTiming = { settleMs: 200, timeoutMs: 30_000, setupMs: SETUP_TIMEOUT_MS };
 
 export type AgentProbe = { ok: boolean; auth: string; models: ProviderModel[]; error?: string };
 
@@ -24,8 +27,10 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
   if (!cli) return { ok: false, auth: "missing-cli", models: [], error: explicit ? `${explicit} is not an executable file` : "Antigravity CLI (agy) is not installed on the router host" };
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "clauderipple-agy-probe-"));
   let session: AgySession | undefined;
+  // One bound for the whole check, and each setup request bounded on its own (`setupMs`).
+  const signal = AbortSignal.timeout(agentProbeTiming.timeoutMs);
   try {
-    session = await AgySession.start(cli, dir, agyEnvironment(process.env, routerPort), AbortSignal.timeout(agentProbeTiming.timeoutMs));
+    session = await AgySession.start(cli, dir, agyEnvironment(process.env, routerPort), signal, agentProbeTiming.setupMs);
     // agy reports the selected model's window after opening a session and after a switch that
     // changes it (never for an unchanged one): a model it does not report for keeps the last size.
     let size: number | undefined;
@@ -35,7 +40,7 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
       },
       permission: () => "deny",
     };
-    await session.create();
+    await session.create(signal);
     const model = selector(session.configOptions, "model");
     if (!model?.values.length) return { ok: false, auth: "unknown", models: [], error: "Antigravity did not offer a model selector. Check your agy version and sign-in." };
     const settle = () => new Promise<void>((resolve) => setTimeout(resolve, agentProbeTiming.settleMs));
@@ -51,7 +56,7 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
     for (const value of model.values) {
       if (value.value === first.value) continue;
       let options: SessionConfigOption[];
-      try { options = await session.setOption(model.id, value.value); } catch { break; }
+      try { options = await session.setOption(model.id, value.value, signal); } catch { break; }
       await settle();
       models.push(entry(value.value, value.name, levelsOf(options)));
     }

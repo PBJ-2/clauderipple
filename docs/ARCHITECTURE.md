@@ -2737,7 +2737,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live
   binding dropped (the record stays, with its digest cleared). A turn on which agy reports nothing at all
   for 10 minutes is cancelled the same way and failed (529). A waiting request goes ahead after those
-  same 10 minutes, in a fresh session with replay, and never takes the busy session.
+  same 10 minutes, in a fresh session with replay, and never takes the busy session. **Every setup
+  request** (`initialize`, `session/new`, `resume`/`load`, a model, thought-level or mode change) is
+  bounded at 30 s and follows the client's disconnect until the prompt goes out: a stalled one, or a
+  client that leaves while it waits, stops that agy process and drops the live binding (the record
+  stays); a stall fails the request unwritten (504, nothing was sent, so a fallback may take it). The
+  dashboard probe uses the same bound.
 - **Permissions (plan-mode-only mapping).** In agy's `auto` mode safe commands run unasked; agy still
   sends `session/request_permission` for some actions, which the router answers `allow_once` (never
   "always"), logs, and shows as a `✓ allowed:` line — nobody can answer inside Claude Code, Paseo's

@@ -478,6 +478,55 @@ test("a turn that does not settle within the bound after a cancel has its agy ki
   }
 });
 
+test("a stalled session/new is bounded: agy is stopped and the turn fails unwritten; a client that leaves meanwhile is let go", async () => {
+  const { adapter, pool } = rig({ setupMs: 300 });
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "stall-new"), "");
+  try {
+    const t0 = Date.now();
+    const stalled = await serve(adapter, request(cwd, [user("hello")], { stream: true }));
+    assert.ok(Date.now() - t0 < 3_000, "bounded, not left to the watchdog");
+    assert.equal(stalled.status, 504);
+    assert.equal(stalled.outcome.unwritten?.status, 504, "nothing was sent, so a fallback may take it");
+    assert.match(stalled.text, /did not answer session\/new/);
+    const first = agyLog().find((e) => e.event === "start")!.pid;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.throws(() => process.kill(first, 0), "the stalled agy was stopped");
+    // The client leaves while session/new hangs (setup bound far away): the request ends at once.
+    const slow = rig({ setupMs: 60_000 });
+    try {
+      const left = await serve(slow.adapter, request(cwd, [user("hello")]), { who: { session: "s-2" }, abortAfterMs: 200 });
+      assert.equal(left.outcome.status, 0);
+      const second = agyLog().filter((e) => e.event === "start").at(-1)!.pid;
+      await new Promise((r) => setTimeout(r, 100));
+      assert.throws(() => process.kill(second, 0), "agy is stopped when the client leaves during setup");
+    } finally {
+      await slow.pool.close();
+    }
+    // Once agy answers again, the same conversation opens a session as usual.
+    fs.rmSync(path.join(state, "stall-new"));
+    const after = await serve(adapter, request(cwd, [user("hello")]));
+    assert.equal(after.status, 200, after.text);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("the dashboard probe bounds a stalled session/new", async () => {
+  fs.writeFileSync(path.join(state, "stall-new"), "");
+  const saved = agentProbeTiming.setupMs;
+  agentProbeTiming.setupMs = 300;
+  try {
+    const t0 = Date.now();
+    const probe = await probeAntigravityCli({ cli });
+    assert.equal(probe.ok, false);
+    assert.match(probe.error ?? "", /did not answer session\/new/);
+    assert.ok(Date.now() - t0 < 5_000);
+  } finally {
+    agentProbeTiming.setupMs = saved;
+  }
+});
+
 test("a turn on which agy says nothing for the watchdog window is cancelled and fails", async () => {
   const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();
