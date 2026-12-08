@@ -713,6 +713,25 @@ test("agy's give-up notice as the last words after it acted is a final failure, 
   }
 });
 
+test("a held warning line followed by agy's give-up notice shows the warning and still fails the turn", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const streamed = await serve(adapter, request(cwd, [user("tool then warning then gave up")], { stream: true }));
+    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow", "the warning, not the notice");
+    const error = frames(streamed.text).find((f) => f.event === "error");
+    assert.ok(error, "an in-stream error, not a finished reply");
+    assert.match(JSON.stringify(error.data), /gave up after retrying.*may have partly run/);
+    assert.equal(frames(streamed.text).some((f) => f.event === "message_stop"), false);
+    const buffered = await serve(adapter, request(cwd, [user("tool then warning then gave up")]), { who: { session: "s-2" } });
+    assert.equal(buffered.status, 429);
+    assert.equal(buffered.outcome.requestSpecific, true);
+    assert.equal(buffered.outcome.unwritten, undefined, "agy acted: final");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("plan mode runs agy in plan mode and denies its permission requests; otherwise auto, allowed and shown (R8)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

@@ -392,6 +392,14 @@ async function plainAgent() {
             } else chunk("\n⚠ Note: the build is slow");
             done();
             break;
+          case "tool then warning then gave up":
+            // A real warning line, then agy's give-up notice in a chunk of its own.
+            update({ sessionUpdate: "tool_call", toolCallId: "t6", title: "Edit a.ts", kind: "edit", status: "completed" });
+            chunk("Editing a.ts.");
+            chunk("\n⚠ Note: the build is slow");
+            chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+            done();
+            break;
           case "neon gives up":
             // Only Gemini 4 Neon gets agy's give-up notice; another model of the same connection answers.
             chunk(current.model === "gemini-4-neon" ? "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)" : info());

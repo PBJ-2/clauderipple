@@ -780,14 +780,13 @@ export class AntigravityAgentAdapter {
           case "agent_message_chunk": {
             if (update.content.type !== "text") break;
             const text = update.content.text;
-            if (notice !== undefined) {
-              if (mayBeNotice(notice + text)) notice += text;
-              else {
-                flush();
-                reply.push(text);
-              }
+            if (notice !== undefined && mayBeNotice(notice + text)) {
+              notice += text;
               break;
             }
+            // What was held is not the notice: it is part of the reply. The new chunk is judged on its
+            // own, since it may be the notice itself (a warning line, then agy giving up).
+            flush();
             if ((!reply.text || acted) && text && mayBeNotice(text)) notice = text;
             else reply.push(text);
             break;
