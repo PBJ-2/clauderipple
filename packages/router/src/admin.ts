@@ -1037,9 +1037,8 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota, now, true, a.usageCap))
         : chatgpt.signedIn[name] === true && !exhaustedForMs(chatgpt.quota[name]);
     } else if (p.type === "google") {
-      // While its probe runs, an ACP provider with no known failure stays eligible: a request that
-      // then fails falls back as any other does.
-      usable = p.auth === "antigravity-acp" ? (probe => probe.ok || probe.auth === "checking")(peekAcp())
+      // The retired ACP route (§4d-iv) answers nothing: never a ladder's pick.
+      usable = p.auth === "antigravity-acp" ? false
         : p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
         : !!(p.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
     } else if (p.type === "anthropic") {
@@ -1213,7 +1212,8 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
         url,
         type: p.type,
         reachable,
-        usable: reachable && !health[name] && (!acp || !deps.credentials?.()[name]?.some(c => c.state !== "ready")),
+        // The retired ACP route (§4d-iv) is reachable (agy is there) but answers nothing.
+        usable: reachable && !health[name] && !acp,
         ...(probe?.checking ? { checking: true } : {}),
         ...(health[name] ? { exhaustion: health[name] } : {}),
         ...(deps.modelHealth ? { models: Object.fromEntries(Object.entries(deps.modelHealth()[name] ?? {}).map(([model, state]) => [model, { usable: false, ...state }])) } : {}),

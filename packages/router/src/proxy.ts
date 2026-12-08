@@ -3083,6 +3083,9 @@ export class Proxy {
     }
     if (provider.type === "chatgpt") return this.chatgpt(target.provider, provider).hasUsable();
     if (provider.type === "google" && provider.auth === "antigravity") return this.google(target.provider, provider).hasUsable(target.model, target.effort);
+    // Retired (§4d-iv): it answers nothing, so a slot, a ladder and the side-request Claude last
+    // resort pick past it before anything is sent.
+    if (provider.type === "google" && provider.auth === "antigravity-acp") return false;
     return this.pool.hasUsable(target.provider, this.credentialsOf(target.provider, provider));
   }
 

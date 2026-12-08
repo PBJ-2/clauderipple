@@ -54,7 +54,10 @@ type Options = {
   /** A Claude subscription account is stored, so the native pool can answer. */
   claude?: boolean;
   webSearch?: boolean;
-  smallFast?: boolean;
+  smallFast?: boolean | string;
+  /** More providers beside ChatGPT and the Claude pool. */
+  providers?: Config["providers"];
+  routes?: Config["routes"];
 };
 
 async function rig(options: Options) {
@@ -104,12 +107,13 @@ async function rig(options: Options) {
     providers: {
       chatgpt: { type: "chatgpt", auth: "own", url: `http://127.0.0.1:${(chatgpt.address() as net.AddressInfo).port}`, models: [{ id: "gpt-6-luna" }] },
       anthropic: { type: "anthropic", auth: "claude-code", accountPool: true },
+      ...options.providers,
     },
-    routes: {},
+    routes: options.routes ?? {},
     direct: [],
     aliases: {},
     ...(options.webSearch ? { webSearch: { provider: "chatgpt", model: "gpt-6-luna" } } : {}),
-    cli: { ...DEFAULTS.cli, ...(options.smallFast ? { models: { smallFast: "gpt-6-luna" } } : {}) },
+    cli: { ...DEFAULTS.cli, ...(options.smallFast ? { models: { smallFast: typeof options.smallFast === "string" ? options.smallFast : "gpt-6-luna" } } : {}) },
   };
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const agent = new https.Agent({ ca: ca.certPem, lookup: (_host, _options, callback) => callback(null, [{ address: "127.0.0.1", family: 4 }]) });
@@ -253,5 +257,18 @@ test("a page read whose configured provider is unusable goes to Claude instead o
     assert.equal((r.claudeSeen[0]!.body.output_config as { effort?: string } | undefined)?.effort, undefined);
     assert.equal(record?.purpose, "web-fetch");
     assert.match(record?.note ?? "", /fallback to Claude \(chatgpt unusable\)/);
+  } finally { await r.stop(); }
+});
+
+test("a smallFast request on the retired Google ACP route is answered by Claude, never sent to agy", async () => {
+  const r = await rig({ claude: true, smallFast: "gemini-acp", providers: { acp: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] } } });
+  try {
+    const title = await r.send({ ...TITLE_BODY, model: "gemini-acp" }, { "x-claude-code-request-class": "auxiliary" });
+    assert.equal(title.status, 200, title.text);
+    assert.match(title.text, /Claude answered/);
+    assert.equal(r.claudeSeen.length, 1);
+    assert.equal(r.claudeSeen[0]!.body.model, CLAUDE_SMALL_MODEL);
+    assert.equal(title.record?.provider, "anthropic");
+    assert.match(title.record?.note ?? "", /fallback to Claude \(acp unusable\)/);
   } finally { await r.stop(); }
 });

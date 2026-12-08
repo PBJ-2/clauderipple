@@ -2813,7 +2813,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 **Retired.** This route sends nothing to agy any more: every messages request on it is declined
 unwritten (400, "Antigravity CLI (ACP) is retired: Google refuses Claude Code's prompt there. Use the
 Antigravity agent connection."), at no cost to the request's one fallback, so a slot's fallback or a
-ladder's next rung takes the turn; with none, the 400 is written. count_tokens is still answered
+ladder's next rung takes the turn; with none, the 400 is written. It also counts as **unusable
+wherever usability is decided** — the proxy's preflight (`targetUsable`, so a slot, a ladder and the
+side-request Claude last resort pick past it before anything is sent), the worker picker's
+`/api/mod-options` and the status `usable` flag — whatever its probe says. count_tokens is still answered
 locally. Its dashboard probe, status and on-disk housekeeping (checkpoint expiry, workspace removal)
 still run, and an existing config keeps loading. The dashboard's Google form lists the option only for
 a provider that still has it saved, labelled retired. The code below is kept (not deleted in this

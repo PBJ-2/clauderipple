@@ -243,7 +243,7 @@ test("mod-options: a ChatGPT account over its usage cap is out only while the re
   }, { chatgpt: () => ({ quota: {}, auth: {}, accounts: () => ({ codex: [account()] }) }), modelScoresFetch: async () => new Response("{}") });
 });
 
-test("an ACP provider whose first probe is still running stays eligible and reads as checking", { skip: process.platform === "win32" && "POSIX shell fake agy" }, async (t) => {
+test("the retired ACP provider is never eligible, its probe still reads as checking while it runs", { skip: process.platform === "win32" && "POSIX shell fake agy" }, async (t) => {
   // A fake agy that says nothing while the marker exists: the first probe after a start is pending.
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cr-admin-agy-"));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
@@ -256,18 +256,20 @@ test("an ACP provider whose first probe is still running stays eligible and read
   const cfg = makeCfg({ providers: { gem: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] } }, routes: {}, direct: [], aliases: {} });
   await withAdmin(cfg, async ({ port }) => {
     const options = await (await fetch(`${base()}:${port}/api/mod-options`)).json() as ModOptions;
-    assert.equal(options.providers.find((p) => p.name === "gem")?.usable, true, "the worker picker keeps it while the probe runs");
-    const status = await (await fetch(`${base()}:${port}/api/status`)).json() as { providers: Record<string, { checking?: boolean; reachable: boolean }> };
+    assert.equal(options.providers.find((p) => p.name === "gem")?.usable, false, "the worker picker never takes the retired route (§4d-iv)");
+    const status = await (await fetch(`${base()}:${port}/api/status`)).json() as { providers: Record<string, { checking?: boolean; reachable: boolean; usable?: boolean }> };
     assert.equal(status.providers.gem?.checking, true);
     assert.equal(status.providers.gem?.reachable, false);
-    // The probe ends (here as a failure): its result replaces "checking".
+    assert.equal(status.providers.gem?.usable, false);
+    // The probe ends (here as a failure): its result replaces "checking"; the route stays unusable.
     fs.rmSync(marker);
-    let after = options.providers.find((p) => p.name === "gem")?.usable;
-    for (let i = 0; i < 80 && after !== false; i++) {
+    let checking: boolean | undefined = true;
+    for (let i = 0; i < 80 && checking; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      after = ((await (await fetch(`${base()}:${port}/api/mod-options`)).json()) as ModOptions).providers.find((p) => p.name === "gem")?.usable;
+      checking = ((await (await fetch(`${base()}:${port}/api/status`)).json()) as typeof status).providers.gem?.checking;
     }
-    assert.equal(after, false);
+    assert.equal(checking, undefined);
+    assert.equal(((await (await fetch(`${base()}:${port}/api/mod-options`)).json()) as ModOptions).providers.find((p) => p.name === "gem")?.usable, false);
   }, { modelScoresFetch: async () => new Response("{}") });
 });
 
