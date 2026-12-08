@@ -2670,9 +2670,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   whose class is `auxiliary` or `side_reply`, or that `isSmallFastSideRequest` names: agy is an agent,
   not a completion model, so the slot's fallback or the ladder's next rung takes those. A decline costs
   the request's one unwritten fallback nothing. With no fallback left, such a side request whose model
-  is a Claude id (a Claude model linked here by Model Links: its titles and summaries carry that id)
-  goes where that Claude id goes without the link — the Claude pool, or the app's own login — instead
-  of the 400. count_tokens is answered locally (`estimateTokens`).
+  is a Claude id linked by Model Links straight to an Antigravity agent model (its titles and summaries
+  carry that id) goes where that Claude id goes without the link — the Claude pool, or the app's own
+  login — instead of the 400. A Claude id linked to another provider that reached the agent only as a
+  fallback keeps the 400: the user sent it away from Claude. count_tokens is answered locally (`estimateTokens`).
   `thread: continue` is refused (THREAD_UNSUPPORTED) as on the translated providers. A newest user
   message carrying `tool_result`s is another model's loop on a ladder and is declined unwritten.
 - **Task.** The newest user message's text with `<system-reminder>` sections, the `[[ripple: …]]`

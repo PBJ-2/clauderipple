@@ -3078,14 +3078,18 @@ export class Proxy {
   }
 
   /**
-   * Where a request for a Claude model goes when the route its id has (a Model Link, a route) is set
+   * Where a request for a Claude model goes when its Model Link to the Antigravity agent is set
    * aside: the routing a bare Claude id gets — the Claude pool, or `route: null` for the app's own
-   * login. Undefined when `model` is no Claude id, or when that routing would not reach Claude itself.
+   * login. Undefined when `model` is no Claude id, when its link does not point straight at an
+   * Antigravity agent model (a link to another provider whose fallback was the agent keeps its own
+   * refusal), or when that routing would not reach Claude itself.
    */
   private claudeWithoutLink(model: unknown, json: Record<string, unknown>, cfg: Config, kind: RequestKind, claudePool: boolean): { route: Resolved | null } | undefined {
     if (typeof model !== "string") return undefined;
     const base = model.split("@")[0]!;
     if (!base.startsWith("claude-")) return undefined;
+    const link = cfg.routes[base] ?? cfg.routes[base.replace(/-\d{8}$/, "")];
+    if (!link || cfg.providers[link.provider]?.type !== "antigravity-cli") return undefined;
     const routes = { ...cfg.routes };
     delete routes[base];
     delete routes[base.replace(/-\d{8}$/, "")];

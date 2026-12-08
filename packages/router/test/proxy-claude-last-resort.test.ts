@@ -295,3 +295,18 @@ test("a Claude model linked to the Antigravity agent sends its side requests to 
     } finally { await r.stop(); }
   }
 });
+
+test("a Claude model linked elsewhere, reaching the Antigravity agent only as a fallback, keeps the agent's refusal", async () => {
+  const agy = { type: "antigravity-cli" as const, cli: path.join(os.tmpdir(), "no-such-agy-for-this-test"), models: [{ id: "agy-gemini-4-neon" }] };
+  const acp = { type: "google" as const, auth: "antigravity-acp" as const, models: [{ id: "gemini-acp" }] };
+  // Sonnet is linked to a Gemini route (unusable here: the retired ACP) whose fallback is the agent.
+  const link = { "claude-sonnet-5-5": { provider: "acp", model: "gemini-acp", fallbacks: [{ provider: "agy", model: "agy-gemini-4-neon" }] } };
+  const r = await rig({ claude: true, providers: { agy, acp }, routes: link });
+  try {
+    const title = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "auxiliary" });
+    assert.equal(title.status, 400, title.text);
+    assert.match(title.text, /Antigravity agent\) is an agent, not a completion model/);
+    assert.equal(r.claudeSeen.length, 0, "not sent to Claude past the user's own link");
+    assert.doesNotMatch(title.record?.note ?? "", /without its link/);
+  } finally { await r.stop(); }
+});
