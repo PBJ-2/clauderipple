@@ -286,7 +286,8 @@ export class AcpConversations {
     void this.dispose(session, keep).catch(() => this.warn("ACP worker cleanup failed"));
   }
   drop(session: AcpConversation) {
-    return this.dispose(session, false);
+    // This runs from the response's finally block: cleanup must not replace its outcome.
+    return this.dispose(session, false).catch(() => this.warn("ACP workspace cleanup failed; response preserved"));
   }
   private dispose(session: AcpConversation, preserveWorkspace: boolean) {
     this.all.delete(session);

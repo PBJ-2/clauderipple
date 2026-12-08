@@ -67,7 +67,8 @@ export async function createWorkspace(instructions: string, root?: string) {
 }
 
 export function removeWorkspace(cwd: string) {
-  return fs.promises.rm(cwd, { recursive: true, force: true });
+  // Windows can keep a terminated ACP worker's cwd locked briefly after its parent exits.
+  return fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 export class SessionUnavailable extends Error {}
