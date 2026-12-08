@@ -51,7 +51,7 @@ function freePort(): Promise<number> {
 }
 
 type Sent = { status: number; body: string; head: string };
-/** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339's main session), or nowhere (its subagents). */
+/** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
 type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none" };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; stop: () => Promise<void> };
 
@@ -142,7 +142,7 @@ test("the main session's turn and a subagent's turn both run on the Antigravity 
 });
 
 test("a subagent whose request names no folder runs in the folder its session's main requests named", async () => {
-  // Claude Code 2.1.339: the main session's environment block is a `system` message; its subagents' requests carry none.
+  // A client whose subagents' requests carry no environment block (Claude Code 2.1.339 sends one; this is the fallback).
   const r = await rig({ agy: agy() });
   try {
     const orphan = await r.send("agy-gemini-4-neon", { agentId: "agent-0", environment: "none" });
@@ -153,6 +153,31 @@ test("a subagent whose request names no folder runs in the folder its session's 
     const worker = await r.send("agy-gemini-4-neon", { agentId: "agent-1", environment: "none", task: "tool" });
     assert.equal(worker.status, 200, worker.body);
     assert.equal(fs.readFileSync(path.join(r.work, "notes.txt"), "utf8"), "edited by agy\n", "the worker's agy ran in the session's folder");
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a worktree-isolated subagent runs in its worktree, not the session's folder; an unreadable worktree path is refused", async () => {
+  // Claude Code 2.1.339 (recorded 2026-12-09): the subagent's block is a `system` message after the
+  // deferred-tools notice, with the worktree as its folder and a line saying it is a worktree.
+  const r = await rig({ agy: agy() });
+  const worktree = fs.mkdtempSync(path.join(root, "worktree-"));
+  const isolated = (dir: string | null) => [
+    { role: "user", content: "[[ripple: agy-gemini-4-neon]]\ntool" },
+    { role: "system", content: [{ type: "text", text: `The following deferred tools are now available via ToolSearch.\nEnterWorktree\n\n# Environment\nYou have been invoked in the following environment: \n${dir ? ` - Primary working directory: ${dir}\n` : ""} - This is a git worktree — an isolated copy of the repository. Run all commands from this directory.\n - Is a git repository: true` }] },
+  ];
+  try {
+    const main = await r.send("agy-gemini-4-neon", { environment: "message" });
+    assert.equal(main.status, 200, main.body);
+    const worker = await r.send("agy-gemini-4-neon", { agentId: "agent-wt", environment: "none", messages: isolated(worktree) });
+    assert.equal(worker.status, 200, worker.body);
+    assert.equal(fs.readFileSync(path.join(worktree, "notes.txt"), "utf8"), "edited by agy\n");
+    assert.equal(fs.existsSync(path.join(r.work, "notes.txt")), false, "the session's own checkout is untouched");
+    const lost = await r.send("agy-gemini-4-neon", { agentId: "agent-wt2", environment: "none", messages: isolated(null) });
+    assert.equal(lost.status, 400);
+    assert.match(lost.body, /isolated worktree, but its path could not be read/);
+    assert.equal(fs.existsSync(path.join(r.work, "notes.txt")), false);
   } finally {
     await r.stop();
   }

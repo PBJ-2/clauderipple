@@ -13,6 +13,7 @@ import {
   agyEnvironment,
   classifyAgyFailure,
   extractTask,
+  sessionFolder,
   workingDirectory,
   type AgentRequest,
   type AgentTimings,
@@ -216,6 +217,37 @@ test("Claude Code's environment block sent as its own message is the working dir
   // Plan mode is read from the person's message, not the block after it.
   const plan = { role: "user", content: [{ type: "text", text: "<system-reminder>Plan mode is active.</system-reminder>" }, { type: "text", text: "plan" }] };
   assert.equal(planModeActive({ messages: [plan, env("/w/main")] }), true);
+});
+
+// The shape Claude Code 2.1.339 sends an `isolation: "worktree"` subagent (recorded 2026-12-09): the
+// block in a `system` message after the deferred-tools notice, with a worktree line under its folder.
+const worktreeEnvironment = (dir: string | null) => ({ role: "system", content: [{ type: "text", text: [
+  "The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError.\nEnterWorktree\nExitWorktree\n",
+  "# Environment\nYou have been invoked in the following environment: ",
+  ...(dir ? [` - Primary working directory: ${dir}`] : []),
+  " - This is a git worktree — an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root.",
+  " - Is a git repository: true",
+  ...(dir ? [" - Additional working directories:", `  - ${dir}`] : []),
+  " - Platform: darwin",
+].join("\n") }] });
+
+test("a worktree-isolated agent is told its worktree; a worktree notice with no readable path is no folder at all", () => {
+  const brief = user("Say hello.");
+  assert.deepEqual(sessionFolder("You are an agent.", [brief, worktreeEnvironment("/repo/.claude/worktrees/agent-a1")], true), { dir: "/repo/.claude/worktrees/agent-a1", worktree: true });
+  assert.deepEqual(sessionFolder("", [brief, worktreeEnvironment(null)], true), { worktree: true });
+  // A plain subagent's block, after the same notice: its folder, no worktree.
+  const plain = { role: "system", content: [{ type: "text", text: "The following deferred tools are now available via ToolSearch.\nMonitor\n\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /repo\n - Is a git repository: true" }] };
+  assert.deepEqual(sessionFolder("", [brief, plain], true), { dir: "/repo" });
+  // A block that says worktree wins over the parent's block a fork inherits.
+  assert.deepEqual(sessionFolder("", [brief, plain, assistant("ok"), user("next"), worktreeEnvironment("/repo/wt")], true).dir, "/repo/wt");
+  // A fork's directive and a Workflow agent's prompt name their worktree in the text.
+  const fork = user("You've inherited the conversation context above from a parent agent working in /repo. You are operating in an isolated git worktree at /repo/.claude/worktrees/fork-1 — same relative file structure, separate working copy. Paths in the inherited context refer to the parent's working directory.\n\nFix it.");
+  assert.deepEqual(sessionFolder("", [plain, fork], true), { dir: "/repo/.claude/worktrees/fork-1", worktree: true });
+  const workflow = user("Work on it (a separate working copy of the worktree at `/repo/.claude/worktrees/wf 2`). Changes you make here do NOT affect the main working directory (`/repo`).");
+  assert.deepEqual(sessionFolder("", [plain, workflow], true), { dir: "/repo/.claude/worktrees/wf 2", worktree: true });
+  assert.deepEqual(sessionFolder("", [plain, user("You are operating in an isolated git worktree somewhere.")], true), { worktree: true }, "a notice whose path cannot be read");
+  // The person's own text in a main session is never a notice.
+  assert.deepEqual(sessionFolder("", [fork, plain]), { dir: "/repo" });
 });
 
 test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
@@ -529,6 +561,31 @@ test("usage is agy's own; message_start carries the session's last known context
     const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
     const start2 = frames(second.text).find((f) => f.event === "message_start")!.data.message as { usage: { input_tokens: number } };
     assert.equal(start2.usage.input_tokens, 5000);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a worktree-isolated worker runs in its worktree, never the session's folder; one whose worktree path is unreadable is refused", async () => {
+  const { adapter, pool } = rig();
+  const parent = workdir();
+  const worktree = workdir();
+  const who = { session: "s-1", agentId: "agent-wt", conversation: "conv-wt", sessionCwd: parent };
+  try {
+    const isolated = await serve(adapter, request(null, [user("tool"), worktreeEnvironment(worktree)]), { who });
+    assert.equal(isolated.status, 200, isolated.text);
+    assert.equal(fs.readFileSync(path.join(worktree, "notes.txt"), "utf8"), "edited by agy\n");
+    assert.equal(fs.existsSync(path.join(parent, "notes.txt")), false, "the parent checkout is untouched");
+    const before = agyLog().length;
+    const unreadable = await serve(adapter, request(null, [user("tool"), worktreeEnvironment(null)]), { who: { ...who, agentId: "agent-wt2", conversation: "conv-wt2" } });
+    assert.equal(unreadable.status, 400);
+    assert.match(unreadable.text, /isolated worktree, but its path could not be read/);
+    assert.equal(agyLog().length, before, "agy never started");
+    assert.equal(fs.existsSync(path.join(parent, "notes.txt")), false);
+    // No word of a worktree and no folder of its own: the session's folder.
+    const plain = await serve(adapter, request(null, [user("tool")]), { who: { ...who, agentId: "agent-p", conversation: "conv-p" } });
+    assert.equal(plain.status, 200);
+    assert.equal(fs.readFileSync(path.join(parent, "notes.txt"), "utf8"), "edited by agy\n");
   } finally {
     await pool.close();
   }

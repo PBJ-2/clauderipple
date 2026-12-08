@@ -61,11 +61,14 @@ export function normaliseMessage(message: unknown): Turn | undefined {
 // Claude Code 2.1.339 sends its environment block (working directory, platform, skills, date) as a
 // message of its own after the person's message, with role `system` (measured 2026-12-09 on a main
 // session's request: `[user: reminders + prompt, system: "# Environment\nYou have been invoked in the
-// following environment: …"]`). It is context, not the task: it is never the task, never history, and
-// only the place the working directory is read from when the system prompt has none. Only a `system`
+// following environment: …"]`). A subagent's request carries it the same way, after the deferred-tools
+// notice in the same message ("The following deferred tools are now available via ToolSearch. …\n\n#
+// Environment\n…", measured 2026-12-09 with a recording endpoint), so the heading is looked for
+// anywhere in the message. It is context, not the task: it is never the task, never history, and only
+// the place the working directory is read from when the system prompt has none. Only a `system`
 // message is taken for it: a `user` message is always the person's, so text pasted there that happens
 // to start with the same heading is the task, never the block.
-const ENVIRONMENT_MESSAGE = /^\s*# Environment\s*\r?\n\s*You have been invoked in the following environment/;
+const ENVIRONMENT_MESSAGE = /(?:^|\n)[ \t]*# Environment[ \t]*\r?\n\s*You have been invoked in the following environment/;
 
 /** Whether `message` is Claude Code's environment block sent as a `system`-role message. */
 export function isContextMessage(message: unknown): boolean {
@@ -191,37 +194,91 @@ function lastMatch(pattern: RegExp, text: string): string | undefined {
   return found;
 }
 
-/** The working directory an environment block names, read under its last heading as below. */
-function directoryIn(text: string): string | undefined {
-  const block = Math.max(text.lastIndexOf("# Environment"), text.lastIndexOf("<env>"));
-  if (block >= 0) {
-    const section = text.slice(block);
-    const found = section.matchAll(PRIMARY_CWD).next().value?.[1] ?? section.matchAll(OLDER_CWD).next().value?.[1];
-    if (found) return found;
-  }
-  return lastMatch(PRIMARY_CWD, text) ?? lastMatch(OLDER_CWD, text);
+// How Claude Code 2.1.339 tells an agent it runs in a worktree of its own (read from its binary and a
+// recorded request, 2026-12-09):
+// - `isolation: "worktree"` (and a session started in a worktree): its environment block says so in a
+//   line of its own, " - This is a git worktree — an isolated copy of the repository. …", and its
+//   ` - Primary working directory:` is the worktree;
+// - a fork with worktree isolation: its directive (a user message) says "You've inherited the
+//   conversation context above from a parent agent working in <parent>. You are operating in an
+//   isolated git worktree at <worktree> — same relative file structure, separate working copy. …";
+// - a Workflow agent: its prompt says "… (a separate working copy of the worktree at `<worktree>`).
+//   Changes you make here do NOT affect the main working directory (`<main>`)."
+const WORKTREE_LINE = /^[ \t]*(?:-[ \t]*)?This is a git worktree\b/m;
+const FORK_MARKER = /\bYou are operating in an isolated git worktree\b/;
+const FORK_NOTICE = /\bYou are operating in an isolated git worktree at (.+?) — same relative file structure/;
+const WORKFLOW_MARKER = /\ba separate working copy of the worktree\b/;
+const WORKFLOW_NOTICE = /\ba separate working copy of the worktree at `([^`\r\n]+)`/;
+
+function firstMatch(pattern: RegExp, text: string): string | undefined {
+  return text.matchAll(pattern).next().value?.[1];
 }
 
 /**
- * The session's working directory, from the environment block Claude Code writes (`# Environment` …
- * ` - Primary working directory: /path`, or `<env>` … `Working directory: /path` in older CLIs): in the
- * system prompt, or — Claude Code 2.1.339's main session — in its own user message (`isContextMessage`),
- * the newest one. A worktree-isolated worker is told its worktree there.
+ * Where a session's turns run: `dir`, and `worktree` when Claude Code said the agent works in an
+ * isolated worktree. `worktree` without `dir` means it said so but its path could not be read: the
+ * turn must not run anywhere else (the parent checkout least of all).
+ */
+export type SessionFolder = { dir?: string; worktree?: true };
+
+/** What an environment block says, read under its last heading as `sessionFolder` describes. */
+function environmentIn(text: string): SessionFolder | undefined {
+  const block = Math.max(text.lastIndexOf("# Environment"), text.lastIndexOf("<env>"));
+  const section = block >= 0 ? text.slice(block) : text;
+  const inSection = block >= 0 ? firstMatch(PRIMARY_CWD, section) ?? firstMatch(OLDER_CWD, section) : undefined;
+  if (WORKTREE_LINE.test(section)) {
+    // The worktree is the block's own folder line; another line elsewhere may name the parent checkout.
+    const dir = inSection ?? (block < 0 ? lastMatch(PRIMARY_CWD, text) ?? lastMatch(OLDER_CWD, text) : undefined);
+    return { ...(dir ? { dir } : {}), worktree: true };
+  }
+  const dir = inSection ?? lastMatch(PRIMARY_CWD, text) ?? lastMatch(OLDER_CWD, text);
+  return dir ? { dir } : undefined;
+}
+
+/** A fork's or a Workflow agent's worktree notice in its own prompt text, when there is one. */
+function worktreeNoticeIn(text: string): SessionFolder | undefined {
+  const marker = FORK_MARKER.test(text) ? FORK_NOTICE : WORKFLOW_MARKER.test(text) ? WORKFLOW_NOTICE : undefined;
+  if (!marker) return undefined;
+  const dir = marker.exec(text)?.[1]?.trim().replace(/^`(.*)`$/, "$1");
+  return { ...(dir ? { dir } : {}), worktree: true };
+}
+
+/**
+ * Where the session's turn runs, from what Claude Code itself wrote:
+ * - for a subagent, a worktree notice in its own prompt (a fork's or a Workflow agent's, newest user
+ *   message first, `<system-reminder>` sections left out);
+ * - the environment block Claude Code writes (`# Environment` … ` - Primary working directory: /path`,
+ *   or `<env>` … `Working directory: /path` in older CLIs), in the system prompt or in a `system`-role
+ *   message (`isContextMessage`; Claude Code 2.1.339 sends it so, main session and subagents alike), the
+ *   newest first. A block that says it is a worktree wins over one that does not.
  *
  * Claude Code appends that block after an agent's own prompt, so it is read under the last
  * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
  * that mentions the main checkout comes earlier and must not send agy to the wrong checkout. Text in
- * the person's own messages is never read for it.
+ * the person's own messages is never read for the block, and a main session's never for a notice.
  */
-export function workingDirectory(system: unknown, messages?: unknown): string | undefined {
-  const fromSystem = directoryIn(textOfSystem(system));
-  if (fromSystem || !Array.isArray(messages)) return fromSystem;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (!isContextMessage(messages[i])) continue;
-    const found = directoryIn(blocksOf((messages[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
-    if (found) return found;
+export function sessionFolder(system: unknown, messages?: unknown, subagent = false): SessionFolder {
+  const list = Array.isArray(messages) ? messages as unknown[] : [];
+  if (subagent) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i] as Message | null;
+      if (m?.role !== "user") continue;
+      const text = blocksOf(m.content).filter((block) => block.type === "text" && typeof block.text === "string").map((block) => (block.text as string).replace(REMINDER, "")).join("\n");
+      const notice = worktreeNoticeIn(text);
+      if (notice) return notice;
+    }
   }
-  return undefined;
+  const blocks = [textOfSystem(system)];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (isContextMessage(list[i])) blocks.push(blocksOf((list[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
+  }
+  const found = blocks.map(environmentIn).filter((env): env is SessionFolder => !!env);
+  return found.find((env) => env.worktree) ?? found[0] ?? {};
+}
+
+/** The folder `sessionFolder` reads for a main session: undefined when there is none, or none readable. */
+export function workingDirectory(system: unknown, messages?: unknown): string | undefined {
+  return sessionFolder(system, messages).dir;
 }
 
 // ---- Rendering agy's steps -----------------------------------------------------------------------

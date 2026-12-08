@@ -2678,18 +2678,33 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 - **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
   block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
   line (an agent prompt naming another checkout cannot move it). The block is read from the system
-  prompt, else from Claude Code's own environment message: **Claude Code 2.1.339 sends a main
-  session's block as a `system`-role message after the person's message** (`# Environment\nYou have
-  been invoked in the following environment: …`, measured live 2026-12-09), which is context — never the
-  task, never history. **Its subagents' requests carry no block at all** (measured with a built-in
-  general-purpose agent and a `--agents` custom agent), so the proxy keeps the folder each session's
-  main request names (once per `X-Claude-Code-Session-Id`, in memory, only while an Antigravity agent
-  provider is configured) and a subagent with no block of its own runs in its session's folder — a
-  worktree-isolated worker included, should Claude Code tell it its worktree nowhere. The person's own
-  text is never read for it. It must be an absolute path that exists on the router host, else 400 "The
-  Antigravity agent runs on the router host; this session's folder is not on it". **SSH sessions are not
-  supported:** the router cannot tell an SSH host's request from a local one (§1a has no marker), and
-  agy can only run on the router host.
+  prompt, else from Claude Code's own environment message: **Claude Code 2.1.339 sends the block as a
+  `system`-role message after the person's message** (`# Environment\nYou have been invoked in the
+  following environment: …`, measured live 2026-12-09), which is context — never the task, never
+  history. Only a `system` message is taken for it: a `user` message starting with the same heading is
+  text the person pasted, and is the task. **A subagent's request carries the block too, after the
+  deferred-tools notice in the same `system` message** ("The following deferred tools are now
+  available via ToolSearch. …" then `# Environment`; recorded 2026-12-09 with a local recording
+  endpoint and an isolated `claude -p` 2.1.339, a plain general-purpose agent and an
+  `isolation: "worktree"` one alike), so the heading is matched anywhere in the message — an earlier
+  reading that took only a message *starting* with the heading found none for subagents.
+  **Worktree isolation.** Claude Code 2.1.339 tells a worktree-isolated agent its worktree (read from
+  its binary and the recorded request): the `isolation: "worktree"` agent's block has the worktree as
+  its ` - Primary working directory:` plus a line ` - This is a git worktree — an isolated copy of the
+  repository. …`; a fork's directive says "… You are operating in an isolated git worktree at
+  <path> — same relative file structure, separate working copy. …"; a Workflow agent's prompt says
+  "(a separate working copy of the worktree at \`<path>\`). Changes you make here do NOT affect the main
+  working directory (…)". The two notices are read from a subagent's own user messages (newest first,
+  reminders left out; never a main session's). A worktree path read from any of these is the turn's
+  folder, and a block that says worktree wins over one that does not (a fork inherits its parent's).
+  **A worktree marker whose path cannot be read refuses the turn** (400, nothing run): falling back
+  would edit the parent checkout. Only a request with no worktree marker and no folder of its own runs
+  in the folder the session's main request named (kept once per `X-Claude-Code-Session-Id`, in memory,
+  only while an Antigravity agent provider is configured), for a client that sends a subagent no block.
+  It must be an absolute path that exists on the router host, else 400 "The Antigravity agent runs on
+  the router host; this session's folder is not on it". **SSH sessions are not supported:** the router
+  cannot tell an SSH host's request from a local one (§1a has no marker), and agy can only run on the
+  router host.
 - **Conversation binding.** Key: a subagent's `requestConversationKey` (session + agent id, stable
   across SendMessage follow-ups); the main session's `("main", X-Claude-Code-Session-Id)`, which
   survives compaction (the first user message does not); without a session id, `requestConversationKey`;

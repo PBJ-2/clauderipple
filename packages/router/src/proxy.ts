@@ -1240,8 +1240,8 @@ export class Proxy {
       if (pathname === "/v1/messages") {
         const conversation = requestConversationKey(json, record.session, typeof agentId === "string" ? agentId : undefined);
         if (conversation) record.conversation = conversation;
-        // The Antigravity agent runs in the session's folder, and Claude Code 2.1.339 names it only on
-        // the main session's requests; its subagents' requests carry no environment block. So the
+        // The Antigravity agent runs in the session's folder. A request names its own (Claude Code
+        // 2.1.339's subagents included); for one that names none and says nothing of a worktree, the
         // folder a session's main request names is kept, once per session, whatever model answers it.
         if (!subagent && record.session && !this.sessionDirs.has(record.session) && Object.values(cfg.providers).some((p) => p.type === "antigravity-cli")) {
           const dir = workingDirectory(json.system, json.messages);

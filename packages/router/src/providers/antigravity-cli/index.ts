@@ -30,12 +30,12 @@ import { AgyPool } from "./pool.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactionPrompt, digestTurns, extractTask, failedLine, failureText, historyOf, newestUserIndex,
-  normaliseMessage, planLines, planModeActive, replayPrompt, taskImages, toolLine, workingDirectory, type Turn,
+  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, taskImages, toolLine, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
 
-export { answersToolCalls, extractTask, workingDirectory } from "./transcript.ts";
+export { answersToolCalls, extractTask, sessionFolder, workingDirectory } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 
@@ -374,9 +374,10 @@ export type AgentRequest = {
   conversation?: string;
   compaction?: boolean;
   /**
-   * The working directory the session's own main-session requests named. Claude Code 2.1.339 sends a
-   * subagent's request with no environment block at all (measured 2026-12-09, built-in and custom
-   * agents alike), so a worker runs in its session's folder.
+   * The working directory the session's own main-session requests named: where a request that names
+   * none and says nothing of a worktree runs. Claude Code 2.1.339 names one on a subagent's request
+   * too (its environment block, in a `system` message after the deferred-tools notice), so this is
+   * the fallback for a client that does not.
    */
   sessionCwd?: string;
 };
@@ -475,9 +476,17 @@ export class AntigravityAgentAdapter {
     const task = extractTask(json.messages);
     const images = taskImages(json.messages);
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
-    // The request's own environment block first (a worktree-isolated worker is told its worktree
-    // there, when Claude Code sends one); without any, the folder its session's main requests named.
-    const cwd = workingDirectory(json.system, json.messages) ?? who.sessionCwd;
+    // The request's own word first: a worktree notice or the environment block (a worktree-isolated
+    // worker is told its worktree there). A request that says it runs in a worktree whose path cannot
+    // be read is refused: falling back to the session's folder would edit the parent checkout. Only a
+    // request with no word of a worktree may run in the folder its session's main requests named.
+    const folder = sessionFolder(json.system, json.messages, !!who.agentId);
+    if (folder.worktree && !folder.dir) {
+      return this.refuse(res, 400, "invalid_request_error",
+        "Antigravity agent: Claude Code says this agent works in an isolated worktree, but its path could not be read, so it is not run in the session's own checkout. Nothing was run.",
+        "worktree path unreadable");
+    }
+    const cwd = folder.dir ?? who.sessionCwd;
     let cwdOk = false;
     try { cwdOk = !!cwd && path.isAbsolute(cwd) && fs.statSync(cwd).isDirectory(); } catch { cwdOk = false; }
     if (!cwd || !cwdOk) {
