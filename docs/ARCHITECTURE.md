@@ -2721,7 +2721,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
   only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
   a crash, cancel or failure mid-turn replays the next turn and never resumes past an unacknowledged
-  reply (a worker's first turn and its follow-up digest equal, measured in tests).
+  reply (a worker's first turn and its follow-up digest equal, measured in tests). The bound session is
+  claimed before it is touched; **a claim that cannot be written** (a read-only home) leaves the old
+  digest on disk, so that turn replays into a fresh session instead, the key is marked unusable in
+  memory (never continued again by this process) and the router logs it.
 - **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
   process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
   `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy

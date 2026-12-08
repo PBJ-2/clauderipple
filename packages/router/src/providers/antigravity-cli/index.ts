@@ -25,7 +25,7 @@ import { AGY_NOTICE } from "../google/acp.ts";
 import { isAcpAuthError, rateLimitEvidence } from "../google/acp-session.ts";
 import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
-import { bindingKey } from "./bindings.ts";
+import { bindingKey, type Binding } from "./bindings.ts";
 import { AgyPool } from "./pool.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
@@ -535,6 +535,12 @@ export class AntigravityAgentAdapter {
     const conversation = compaction ? undefined : this.conversationOf(work.who);
     const key = conversation ? bindingKey(this.name, model, conversation) : undefined;
     const store = this.pool.store;
+    /** Claim the conversation (`historyDigest: null`) on disk; one that cannot be saved is never continued again. */
+    const claim = (record: Binding): boolean => {
+      if (store.set(key!, { ...record, historyDigest: null, lastUsed: Date.now() })) return true;
+      if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
+      return false;
+    };
 
     const disconnected = new AbortController();
     const onClose = (): void => { if (!res.writableEnded) disconnected.abort(new Error("client disconnected")); };
@@ -557,8 +563,15 @@ export class AntigravityAgentAdapter {
       if (!compaction) {
         digest = digestTurns(work.history);
         const binding = key ? store.get(key) : undefined;
-        const continuing = !!binding && !lock?.forced && binding.cwd === cwd && binding.model === model && binding.historyDigest === digest;
-        if (continuing) {
+        let continuing = !!binding && !lock?.forced && binding.cwd === cwd && binding.model === model && binding.historyDigest === digest;
+        // The bound session is claimed on disk before it is touched. A claim that cannot be written
+        // leaves the old digest there, which would let a crash mid-turn resume past this turn: the
+        // conversation is never continued again in this process and this turn replays instead.
+        if (continuing && !claim(binding!)) {
+          continuing = false;
+          label = "binding not saved; replaying";
+        }
+        if (continuing && binding) {
           reply.startInput = binding.used ?? 0;
           session = this.pool.take(key!);
           if (session && session.sessionId === binding.agySessionId && session.cwd === cwd) {
@@ -582,7 +595,7 @@ export class AntigravityAgentAdapter {
           session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
           await session.create(signal);
           if (key) this.pool.adopt(key, session);
-          if (binding) label = lock?.forced ? "previous turn still running; replaying" : "history changed; replaying";
+          if (binding && label === "new session") label = lock?.forced ? "previous turn still running; replaying" : "history changed; replaying";
         }
       } else {
         session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
@@ -591,7 +604,9 @@ export class AntigravityAgentAdapter {
       if (!key) this.pool.hold(session);
       await session.configure(agyModel, effort, mode, signal);
       // Claimed before the prompt goes out: a crash from here on leaves a record that never matches.
-      if (key) store.set(key, { agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() });
+      // Unsaved, this session is not continued later (`claim`); it is a fresh one with replay, or the
+      // one claimed above.
+      if (key) claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() });
       const text = compaction ? work.compaction : replay ? replayPrompt(work.history, work.task) : work.task;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);

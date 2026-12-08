@@ -441,6 +441,34 @@ test("the binding is claimed before the prompt and a crash mid-turn replays the 
   }
 });
 
+test("a claim that cannot be saved never continues the bound session: the turn replays into a fresh one, and so do later ones", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "POSIX permissions" }, async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  const dir = path.dirname(bindingsFile(home));
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const saved = binding(store, "main\0s-1")!.historyDigest;
+    assert.equal(typeof saved, "string");
+    fs.chmodSync(dir, 0o500);
+    const history = [user("hello"), assistant(answer(first.text))];
+    const second = await serve(adapter, request(cwd, [...history, user("next")]));
+    assert.equal(second.status, 200, second.text);
+    const two = info(second.text);
+    assert.notEqual(two.sessionId, one.sessionId, "not the bound session");
+    assert.equal(two.replay, true);
+    // The file still holds the old digest; the conversation is not continued from it in this process.
+    assert.equal(new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, saved);
+    const third = await serve(adapter, request(cwd, [...history, user("next"), assistant(answer(second.text)), user("more")]));
+    const three = info(third.text);
+    assert.equal(three.replay, true, "never continued again");
+    assert.notEqual(three.sessionId, two.sessionId);
+  } finally {
+    fs.chmodSync(dir, 0o700);
+    await pool.close();
+  }
+});
+
 test("a second request for the same conversation waits; a client that leaves cancels its turn (R3)", async () => {
   const { adapter, store, pool } = rig({ settleMs: 400 });
   const cwd = workdir();

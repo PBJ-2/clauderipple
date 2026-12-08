@@ -38,6 +38,8 @@ export class BindingStore {
   private readonly file: string;
   private entries: Map<string, Binding> | undefined;
   private readonly warn: (message: string) => void;
+  /** Keys whose claim could not be written: never continued again in this process. */
+  private readonly unusable = new Set<string>();
 
   constructor(file: string, warn: (message: string) => void = () => {}) {
     this.file = file;
@@ -62,19 +64,25 @@ export class BindingStore {
     return entries;
   }
 
+  /** The record for `key`; none for one marked unusable (`markUnusable`). */
   get(key: string): Binding | undefined {
+    if (this.unusable.has(key)) return undefined;
     return this.load().get(key);
   }
 
-  /** Write `binding` for `key`, synchronously: a claim must be on disk before the prompt goes out. */
-  set(key: string, binding: Binding): void {
+  /**
+   * Write `binding` for `key`, synchronously: a claim must be on disk before the prompt goes out.
+   * False when the file could not be written (the record is kept in memory only).
+   */
+  set(key: string, binding: Binding): boolean {
     const entries = this.load();
     entries.set(key, binding);
-    this.persist();
+    return this.persist();
   }
 
   /** Change an existing record only while it still names `agySessionId` (a newer session may have taken the key). */
   update(key: string, agySessionId: string, change: Partial<Binding>): boolean {
+    if (this.unusable.has(key)) return false;
     const entries = this.load();
     const current = entries.get(key);
     if (!current || current.agySessionId !== agySessionId) return false;
@@ -83,7 +91,18 @@ export class BindingStore {
     return true;
   }
 
-  private persist(): void {
+  /**
+   * Never continue `key`'s session again in this process: its claim could not be written, so the file
+   * may still hold a digest that matches a turn the session went on past. Kept in memory only; the
+   * conversation replays into fresh sessions from then on. False when it already was.
+   */
+  markUnusable(key: string): boolean {
+    if (this.unusable.has(key)) return false;
+    this.unusable.add(key);
+    return true;
+  }
+
+  private persist(): boolean {
     const entries = this.load();
     const now = Date.now();
     for (const [key, value] of entries) if (value.lastUsed < now - BINDING_MAX_AGE_MS) entries.delete(key);
@@ -92,9 +111,11 @@ export class BindingStore {
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 });
       fs.renameSync(tmp, this.file);
+      return true;
     } catch (error) {
-      // A read-only home still serves turns; a restart then replays instead of resuming.
+      // A read-only home still serves turns, each replayed into a fresh session (see `markUnusable`).
       this.warn(`Antigravity agent bindings not saved: ${(error as Error).message}`);
+      return false;
     }
   }
 }
