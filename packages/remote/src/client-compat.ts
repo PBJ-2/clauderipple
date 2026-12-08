@@ -1,6 +1,6 @@
 // Downgrade at the connection boundary only: logs and other clients retain the full truth.
 import { handoffUnavailableText } from "./handoff.ts";
-import { CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SessionSummary, type SettingsResult } from "./protocol.ts";
+import { APP_VIEW, CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SessionSummary, type SettingsResult } from "./protocol.ts";
 
 export function clientFeatures(value: unknown): Set<ClientFeature> {
   return new Set(CLIENT_FEATURES.filter(feature => Array.isArray(value) && value.includes(feature)));
@@ -65,15 +65,16 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
  * A client that does not announce `activityV1` never gets the `activity` field (nor an `activity` frame: server.ts sends
  * those only to clients that asked). An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
  * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
- * it sees the queue as it was before such items were listed. One that does not announce `appStateV1` never gets a Claude
- * app session's `stateSource` or `stateObservedAt`: the rest of its summary is the same bytes, in the same order.
+ * it sees the queue as it was before such items were listed. One that announces `appStateV1` gets each Claude app
+ * session's APP_VIEW (as the app's fresh row says it, with `stateSource` and `stateObservedAt`); one that does not gets
+ * the file-based summary, the same bytes as before the app's directory was read at all.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
-  // Where an app session's list state came from, and its age (appStateV1), is new: an older client gets none of it.
-  const sourced = features.has("appStateV1") ? sessions : sessions.map(session => {
-    if (session.stateSource === undefined && session.stateObservedAt === undefined) return session;
-    const { stateSource: _source, stateObservedAt: _at, ...rest } = session;
-    return rest;
+  // The view is the session's whole summary but for the status line the server adds after listing (server.ts listed).
+  const sourced = !features.has("appStateV1") ? sessions : sessions.map(session => {
+    const view = session[APP_VIEW];
+    if (!view) return session;
+    return session.activity ? { ...view, activity: session.activity } : view;
   });
   // The live status line (activityV1) is new: a client that did not ask gets the summary it always had.
   const listed = features.has("activityV1") ? sourced : sourced.map(session => {

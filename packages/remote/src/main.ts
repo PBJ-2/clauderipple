@@ -230,9 +230,9 @@ async function runHost(): Promise<void> {
   const activitySweep = setInterval(() => activity.sweep(), 5_000);
   activitySweep.unref();
   // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): a fresh row gives its session's
-  // list state (never a send guard's); without one the files' projection stands. The reporter reads every
-  // ~2 s while a phone is connected. Its last-known cache is never fresh after a restart; the host's list is compared with
-  // it as it goes out (counts in /local/status `appState.shadow`).
+  // list state to an appStateV1 phone (never to an older one, a push or a send guard); without one the files' projection
+  // stands. The reporter reads every ~2 s while a phone is connected. Its last-known cache is never fresh after a restart;
+  // the host's file-based list is compared with it as it goes out (counts in /local/status `appState.shadow`).
   const appDirectory = new AppSessionDirectory({ file: path.join(dir, "app-directory.json"), log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
   sessions = new Sessions({
     dir, router, permissions,

@@ -383,6 +383,13 @@ export interface RippleStatus {
   at: number;
 }
 
+/**
+ * A listed summary's `appStateV1` projection, kept beside it by the host (Sessions.list) and swapped in for a client that
+ * announces the feature (client-compat.ts clientSessions). A symbol key: JSON leaves it out, so it never goes on the wire
+ * by itself, and a client that does not announce the feature gets the summary as it always did.
+ */
+export const APP_VIEW: unique symbol = Symbol("appStateV1 view");
+
 export interface SessionSummary {
   id: string;
   origin?: "host" | "desktop";
@@ -470,6 +477,8 @@ export interface SessionSummary {
   /** When that state was observed (host clock, ms): the latest report the app row stands in, or the host's last read of
    * the app's files. A client shows the age of `files` state from it ("last checked N min ago"). */
   stateObservedAt?: number;
+  /** Host-internal, never sent: what an `appStateV1` client gets in place of this summary (APP_VIEW). */
+  [APP_VIEW]?: SessionSummary;
   createdAt: number;
   updatedAt: number;
   lastSeq: number;
@@ -539,8 +548,9 @@ export interface ActivityFrame { t: "activity"; session: string; activity: Sessi
  *     carries changed rows only (a row it leaves out is unchanged). A session missing from a full that is `capped` or
  *     not `complete` is unknown, never gone.
  * Only these fields travel: never the MCP text, a command, a credential, a transcript, a pid, a link or a mode.
- * A fresh row is the authority for its session's title, list status, archive flag, pin and group (sessions.ts
- * `appAuthority`); without one the host's file-based projection stands. The host also compares the two (shadow).
+ * For a client that announces `appStateV1`, a fresh row is the authority for its session's title, list status, archive
+ * flag, pin and group (sessions.ts `appAuthority`); without one the host's file-based projection stands. Every other
+ * client, the pushes and the send guards keep the file-based projection. The host also compares the two (shadow).
  */
 export type AppMark = "needs_input" | "failed" | "working" | "unread" | "idle" | "unknown";
 export interface AppDirectoryRow {
@@ -703,8 +713,8 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 
 /**
  * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
- * app's own directory as the mods report it): a client that announces it gets each Claude app session's `stateSource`
- * and `stateObservedAt`; one that does not gets the summaries it always had, without them.
+ * app's own directory as the mods report it): a client that announces it gets each Claude app session as the app's fresh
+ * row says it, with `stateSource` and `stateObservedAt`; one that does not gets the file-based summaries it always had.
  */
 export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];

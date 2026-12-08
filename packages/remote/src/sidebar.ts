@@ -256,14 +256,8 @@ export class DesktopSidebar {
 
   /** `superseded`: CLI ids the host knows an app session moved on from (a /clear in place it ran), on top of the app's own. */
   /** `standsFor`: whether this session is the host's record of an app session, which stands for its row while the row is cleared. */
-  /**
-   * `fromApp`: the fresh directory row that gives this app session's title, list status, archive flag, pin and group
-   * (sessions.ts appAuthority, which applies it to the whole summary after). For such a row this snapshot's row is used for
-   * what it is (the row's membership, its order, its ids and dates), never for those fields: neither its unread dot, title,
-   * archive flag nor group is taken. The keys stand where they always do.
-   */
   join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set(),
-    standsFor: (id: string) => boolean = () => false, fromApp: (s: SessionSummary, appSessionId: string) => AppAuthority | undefined = () => undefined): SessionSummary[] {
+    standsFor: (id: string) => boolean = () => false): SessionSummary[] {
     const sidebar = this.read(), now = (this.opts.now ?? Date.now)();
     if (!sidebar.groups.length) return sessions;
     return sessions.flatMap(s => {
@@ -283,11 +277,6 @@ export class DesktopSidebar {
       const supersedes = [...new Set([...(s.supersedes ?? []), ...row.prior])];
       // A record's row is the app session's too: a `#local_…` link in a conversation finds it by the app's id.
       const appSessionId = s.appSessionId ?? (row.sessionId.startsWith("local_") ? row.sessionId : undefined);
-      const app = appSessionId ? fromApp(s, appSessionId) : undefined;
-      if (app) {
-        return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(app.row.archived ? { archived: true } : {}),
-          title: s.title, unread: app.mark === "unread", group: appGroup(app.row, app.sections), order: row.order, updatedAt: row.activity }];
-      }
       const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, row, now) };
       return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });

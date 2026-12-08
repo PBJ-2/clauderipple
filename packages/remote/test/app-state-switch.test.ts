@@ -13,6 +13,7 @@ import type { DesktopProcess } from "../src/desktop.ts";
 import { PermissionQueue } from "../src/permissions.ts";
 import type { AppDirectoryRow, AppSection, AppStateReport, SessionSummary } from "../src/protocol.ts";
 import { Sessions, type SessionsOptions } from "../src/sessions.ts";
+import { SidebarStorage } from "../src/sidebar-storage.ts";
 import { sessionGroup } from "../web/sidebar.ts";
 import { claudeAppData } from "./app-data.ts";
 
@@ -55,7 +56,7 @@ function reporter(file?: string) {
 const appRow = (extra: Partial<AppDirectoryRow> = {}): AppDirectoryRow => ({ id: APP, title: "PC title", archived: false, pinned: false, group: null, state: "idle", ...extra });
 
 /** A Claude app session the host only lists (no record): its transcript, its sidebar row, its registry entry. */
-function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number) {
+function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number, extra: Partial<SessionsOptions> = {}) {
   const app = claudeAppData(t, CLI);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-state-switch-"));
   const projects = path.join(dir, "projects");
@@ -73,7 +74,7 @@ function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () =>
     dir, router, permissions: PermissionQueue.open(path.join(dir, "permissions.json")), coalesceMs: 5, log() {},
     queryFn: () => { throw new Error("no SDK session in these tests"); },
     desktopProjects: projects, desktopRegistry: () => registry, desktopExternalRegistry: () => external, desktopProcesses: () => "", desktopSidebar: { root: app.root },
-    modOfferMs: 500, modResultMs: 500, onEvent() {}, onSessions() {}, ...(directory ? { appDirectory: directory } : {}), ...(now ? { now } : {}),
+    modOfferMs: 500, modResultMs: 500, onEvent() {}, onSessions() {}, ...(directory ? { appDirectory: directory } : {}), ...(now ? { now } : {}), ...extra,
   });
   t.after(async () => {
     for (const session of sessions.list()) sessions.stop(session.id);
@@ -81,9 +82,13 @@ function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () =>
     sessions.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const row = (): SessionSummary => sessions.list().find(s => s.id === CLI)!;
-  return { sessions, registry, external, app, row };
+  /** The session as a phone that announces appStateV1 gets it, and as one that does not. */
+  const row = (): SessionSummary => clientSessions(sessions.list(), APP_STATE).find(s => s.id === CLI)!;
+  const old = (): SessionSummary => clientSessions(sessions.list(), OLD).find(s => s.id === CLI)!;
+  return { sessions, registry, external, app, row, old };
 }
+const OLD = clientFeatures(["activityV1", "queueSending", "deliveryV1"]);
+const APP_STATE = clientFeatures(["activityV1", "queueSending", "deliveryV1", "appStateV1"]);
 
 // ---- package 3: list and attention ------------------------------------------------------------------------------
 
@@ -188,7 +193,7 @@ test("a session a CLI outside the app holds keeps the files' projection, fresh r
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
 });
 
-test("the phone's own mark unread stands on a fresh idle row, and the phone's look reads a fresh unread one", t => {
+test("the phone's own mark unread stands on a fresh idle row until the phone reads it", t => {
   const r = reporter();
   const f = appSession(t, r.directory);
   r.send([appRow({ state: "idle" })]);
@@ -199,41 +204,76 @@ test("the phone's own mark unread stands on a fresh idle row, and the phone's lo
   assert.equal(sessionGroup(f.row()), "review", "a new report does not take the person's mark");
   f.sessions.markSeen(CLI);
   assert.equal(sessionGroup(f.row()), "done");
-  // The app's dot: review until the phone reads it, as with the files (a read on the phone outranks the dot).
-  r.send([appRow({ state: "unread", activityAt: Date.now() - 1_000 })]);
-  assert.equal(sessionGroup(f.row()), "review");
-  f.sessions.markSeen(CLI);
-  assert.equal(sessionGroup(f.row()), "done");
 });
 
-test("an old client gets byte-identical summaries: no new field, and the same bytes where the row agrees with the files", t => {
+test("the phone's mark unread is a plain one whatever the row says, and only today's paths clear it", async t => {
   const r = reporter();
   const f = appSession(t, r.directory);
-  const old = clientFeatures(["activityV1", "queueSending", "deliveryV1"]);
-  const withApp = clientFeatures(["activityV1", "queueSending", "deliveryV1", "appStateV1"]);
+  r.send([appRow({ state: "needs_input" })]);
+  const mark = f.sessions.markUnread(CLI);
+  assert.deepEqual([mark.reason, mark.marked], ["finished", true], "the files say idle: not a permission mark");
+  await f.sessions.pollDesktop();
+  // The row alone moves (background agents, the app's own ask, back to idle); the files and the registry say idle.
+  for (const state of ["working", "needs_input", "idle"] as const) {
+    r.send([appRow({ state })]);
+    await f.sessions.pollDesktop();
+    assert.equal(f.row().attention?.marked, true, state);
+    assert.equal(f.old().attention?.marked, true, state);
+  }
+  // The phone's read clears it, as on main.
+  f.sessions.markSeen(CLI);
+  assert.equal(f.row().attention, null);
+});
+
+test("an away-from-PC push follows the files and the registry, never the row", async t => {
+  const r = reporter();
+  const alerts: string[] = [];
+  const f = appSession(t, r.directory, undefined, { away: async () => true, onAlert: (_id, body) => { alerts.push(body.kind); } });
+  r.send([appRow({ state: "idle" })]);
+  await f.sessions.pollDesktop();
+  for (const state of ["working", "needs_input", "working", "idle"] as const) {
+    r.send([appRow({ state })]);
+    await f.sessions.pollDesktop();
+  }
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(alerts, [], "a row's working (background agents) or ask pushes nothing the files do not say");
+});
+
+test("a client without appStateV1 gets the files' summaries byte for byte, fresh row or not; one with it gets the row's", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory);
   // A host without the directory at all: what every phone got before appStateV1.
   const before = appSession(t);
-  const beforeList = before.sessions.list();
-  assert.ok(beforeList.every(s => s.stateSource === "files" || s.stateSource === undefined));
-  const filesList = f.sessions.list();
-  assert.equal(filesList.find(s => s.id === CLI)!.stateSource, "files");
-  // The same session, the same files: the old client's bytes differ only in the fixture's own folder and start time.
-  const normal = (list: SessionSummary[]): string => JSON.stringify(clientSessions(list, old)).replaceAll(/"cwd":"[^"]*"|"createdAt":[\d.]+/g, "");
-  assert.equal(normal(filesList), normal(beforeList));
-  // The row says what the files say: the title, unread, ungrouped, not pinned or archived.
-  r.send([appRow({ title: "앱 세션", state: "unread" })]);
-  const freshList = f.sessions.list();
-  assert.equal(freshList.find(s => s.id === CLI)!.stateSource, "app");
-  assert.equal(JSON.stringify(clientSessions(freshList, old)), JSON.stringify(clientSessions(filesList, old)));
-  for (const list of [filesList, freshList]) {
-    const sent = clientSessions(list, old);
-    assert.ok(sent.every(s => !("stateSource" in s) && !("stateObservedAt" in s)));
-    // With appStateV1 the same summary, the two fields added at its end.
-    const told = clientSessions(list, withApp).find(s => s.id === CLI)!;
-    const { stateSource, stateObservedAt, ...rest } = told;
-    assert.ok(stateSource && typeof stateObservedAt === "number");
-    assert.equal(JSON.stringify(rest), JSON.stringify(sent.find(s => s.id === CLI)));
-  }
+  // The same session, the same files: the bytes differ only in the fixture's own folder and start time.
+  const normal = (list: SessionSummary[]): string => JSON.stringify(clientSessions(list, OLD)).replaceAll(/"cwd":"[^"]*"|"createdAt":[\d.]+/g, "");
+  const beforeBytes = normal(before.sessions.list());
+  assert.equal(normal(f.sessions.list()), beforeBytes, "no report yet");
+  // The files say idle, unpinned, ungrouped, "앱 세션"; the app's row says working, pinned, "PC title".
+  r.send([appRow({ state: "working", pinned: true })]);
+  assert.equal(normal(f.sessions.list()), beforeBytes, "an old client still gets the files' summary");
+  assert.ok(clientSessions(f.sessions.list(), OLD).every(s => !("stateSource" in s) && !("stateObservedAt" in s)));
+  const s = f.row();
+  assert.deepEqual([s.title, s.state, s.group, s.unread, s.stateSource, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", false, "app", "working"]);
+  assert.deepEqual([f.old().title, f.old().state, f.old().group, f.old().unread], ["앱 세션", "idle", "sidebar:ungrouped", true]);
+  // The live status line the server adds after listing reaches an appStateV1 client on the row's view too.
+  const activity = { phase: "thinking", at: 1 } as unknown as NonNullable<SessionSummary["activity"]>;
+  const withActivity = f.sessions.list().map(summary => summary.id === CLI ? { ...summary, activity } : summary);
+  assert.deepEqual(clientSessions(withActivity, APP_STATE).find(summary => summary.id === CLI)?.activity, activity);
+  assert.equal(clientSessions(withActivity, APP_STATE).find(summary => summary.id === CLI)?.title, "PC title");
+});
+
+test("both projections come from one list pass: the app's unread set is read once per snapshot", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  r.send([appRow({ state: "working", pinned: true })]);
+  let reads = 0;
+  const read = SidebarStorage.prototype.read;
+  t.after(() => { SidebarStorage.prototype.read = read; });
+  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { reads++; return read.apply(this, args); };
+  r.clock.now += 3_001;
+  const list = f.sessions.list();
+  assert.equal(reads, 1);
+  assert.deepEqual([clientSessions(list, OLD)[0]!.unread, clientSessions(list, APP_STATE)[0]!.unread], [true, false]);
 });
 
 // ---- the send guards: the registry's, never the row's ----------------------------------------------------------

@@ -138,7 +138,7 @@ export class AppSessionDirectory implements AppStateHost {
   private shadowLine = "";
   /** when each mismatch (app id + category) was first seen; dropped once it agrees again */
   private readonly mismatchSince = new Map<string, number>();
-  private shadowResult: { comparedAgoAt: number; rows: number; compared: number; skippedStale: number; fromApp: number; mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> } | null = null;
+  private shadowResult: { comparedAgoAt: number; rows: number; compared: number; skippedStale: number; mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> } | null = null;
 
   constructor(opts: DirectoryOptions = {}) {
     this.opts = opts;
@@ -454,7 +454,7 @@ export class AppSessionDirectory implements AppStateHost {
     const state = this.scopes.get(scope);
     const seen = new Set<string>();
     const mismatched = new Set<string>();
-    let compared = 0, skippedStale = 0, fromApp = 0;
+    let compared = 0, skippedStale = 0;
     const mark = (app: string, category: ShadowCategory): void => { mismatched.add(`${app}\u0000${category}`); };
     for (const row of rows) {
       const app = row.appSessionId;
@@ -462,8 +462,6 @@ export class AppSessionDirectory implements AppStateHost {
       // One app session, one row (design §4 package 2): a second row naming it is a mismatch of its own.
       if (seen.has(app)) { mark(app, "duplicateInList"); continue; }
       seen.add(app);
-      // A row the list took from the directory itself (stateSource "app") says nothing of the files: not compared.
-      if (row.stateSource === "app") { fromApp++; continue; }
       const record = state?.records.get(app);
       if (!record?.row || !this.fresh(record, now)) {
         // Missing only counts against the current holder's latest report, when that one said it was whole; otherwise it
@@ -501,7 +499,7 @@ export class AppSessionDirectory implements AppStateHost {
       const byAge = mismatches[category] ??= {};
       byAge[age] = (byAge[age] ?? 0) + 1;
     }
-    this.shadowResult = { comparedAgoAt: now, rows: rows.length, compared, skippedStale, fromApp, mismatches };
+    this.shadowResult = { comparedAgoAt: now, rows: rows.length, compared, skippedStale, mismatches };
     // One line when the counts move, at most once a minute: categories and ages only.
     const line = CATEGORIES.filter(category => mismatches[category])
       .map(category => `${category} ${AGES_SHOWN.filter(age => mismatches[category]![age]).map(age => `${age}:${mismatches[category]![age]}`).join(",")}`).join("; ");
@@ -536,7 +534,7 @@ export class AppSessionDirectory implements AppStateHost {
     const shadow = this.shadowResult;
     return {
       epoch: this.epoch.slice(0, 6), scopes, refused: { ...this.counts }, aliases: { imported: this.aliasesImported, disputed: this.disputed },
-      shadow: shadow ? { comparedAgoMs: now - shadow.comparedAgoAt, rows: shadow.rows, compared: shadow.compared, notCurrent: shadow.skippedStale, fromApp: shadow.fromApp, mismatches: shadow.mismatches } : null,
+      shadow: shadow ? { comparedAgoMs: now - shadow.comparedAgoAt, rows: shadow.rows, compared: shadow.compared, notCurrent: shadow.skippedStale, mismatches: shadow.mismatches } : null,
     };
   }
 }

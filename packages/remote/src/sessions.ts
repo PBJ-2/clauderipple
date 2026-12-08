@@ -18,7 +18,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { APP_VIEW, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -205,8 +205,9 @@ export interface SessionsOptions {
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
   /** Each list as it was projected, for the app directory's shadow comparison (phase 3): it reads, never changes, the list. */
   onListed?: (rows: readonly SessionSummary[]) => void;
-  /** The Claude app's own directory as its sessions' mods report it (phase 3, packages 3–5): a fresh row gives its
-   * session's list state (appAuthority), never a send guard's. None: today's file-based paths alone. */
+  /** The Claude app's own directory as its sessions' mods report it (phase 3, package 3): a fresh row gives its session's
+   * list state to an appStateV1 client (appAuthority, APP_VIEW), never to an older one, a push or a send guard. None:
+   * today's file-based paths alone. */
   appDirectory?: Pick<AppSessionDirectory, "authority">;
 }
 
@@ -1060,15 +1061,11 @@ export class Sessions {
       return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
     const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
-    // Each session's source is settled once per pass (a row can turn stale between two looks): the fresh row whole, or
-    // the files whole, never part of each.
-    const authorities = new Map<string, AppAuthority | undefined>();
-    const authority = (s: SessionSummary, app = s.appSessionId): AppAuthority | undefined => {
-      if (!authorities.has(s.id)) authorities.set(s.id, this.appAuthority(s, app));
-      return authorities.get(s.id);
-    };
+    // Each session as it was before the app's files were joined in: an app view takes its title and the host's own
+    // archive flag from here, not from the files (APP_VIEW below).
+    const unjoined = new Map(sessions.map(s => [s.id, s]));
     const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId || !!this.records.get(id)?.desktopLaunch, new Set(this.moved.keys()),
-      id => { const r = this.records.get(id); return !!r && this.followsApp(r); }, authority) ?? sessions;
+      id => { const r = this.records.get(id); return !!r && this.followsApp(r); }) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
@@ -1093,25 +1090,34 @@ export class Sessions {
     // A record's current CLI id is that row's too (it is never listed apart from it): a phone or link that names the
     // conversation by its CLI id finds the row.
     for (const r of this.records.values()) if (r.sdkSessionId && r.sdkSessionId !== r.id) takenOver.set(r.id, [...(takenOver.get(r.id) ?? []), r.sdkSessionId]);
-    // A Claude app session with a fresh row in the app's directory shows what the row says (appAuthority); every other one
-    // the files' projection above, whole. An approval the host holds stands over either (waiting).
+    // Every session as the app's files say it, as before the app's directory was read: what a client without appStateV1
+    // gets, and what the pushes and the phone's mark unread read (pollMacAlerts, markUnread). A Claude app session also
+    // carries the summary an appStateV1 client gets in its place (APP_VIEW): with a fresh row in the app's directory
+    // (appAuthority), what the row says over the session as it was before the files were joined in, whole; otherwise the
+    // files' summary. An approval the host holds stands over either (waiting). Both come from this one pass.
     const filesAt = this.sidebar?.snapshotAt() ?? this.now();
-    const result = listed.map(listedRow => {
-      const app = authority(listedRow);
-      const s = app ? waiting(appRowSummary(listedRow, app)) : listedRow;
-      const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
+    const result = listed.map(s => {
+      const readAt = this.readAt.get(s.id) ?? 0;
       const taken = takenOver.get(s.id);
       // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
       // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
       // Nor is any other listed row one it took over: two rows naming each other leave a phone no way to tell which is current.
-      const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id && !present.has(id));
-      const followed = !taken && supersedes.length === (read.supersedes?.length ?? 0) ? read : (() => {
+      const follow = (read: SessionSummary): SessionSummary => {
+        const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id && !present.has(id));
+        if (!taken && supersedes.length === (read.supersedes?.length ?? 0)) return read;
         const { supersedes: _, ...rest } = read;
         return supersedes.length ? { ...rest, supersedes } : rest;
-      })();
-      // Where an app session's list state came from, and when it was observed (appStateV1 clients only: client-compat.ts).
-      if (!followed.appSessionId) return followed;
-      return { ...followed, stateSource: app ? "app" as const : "files" as const, stateObservedAt: app ? app.observedAt : filesAt };
+      };
+      const files = follow(s.unread && readAt >= s.updatedAt ? { ...s, unread: false } : s);
+      if (!files.appSessionId) return files;
+      const app = this.appAuthority(s);
+      if (!app) return { ...files, [APP_VIEW]: { ...files, stateSource: "files" as const, stateObservedAt: filesAt } };
+      // The row gives the title and the archive flag; the host's own archive flag (the phone's archive) stays beside it.
+      const unjoinedRow = unjoined.get(s.id);
+      const { archived: _archived, ...joined } = s;
+      const shown = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
+      const view = follow(shown.unread && readAt >= shown.updatedAt ? { ...shown, unread: false } : shown);
+      return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const, stateObservedAt: app.observedAt } };
     });
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
     try { this.opts.onListed?.(result); } catch { /* shadow only */ }
@@ -1283,9 +1289,11 @@ export class Sessions {
     const sessions = this.list();
     this.pollMacAlerts(sessions);
     if (this.sidebar) {
-      // When an app session's state was observed moves with every report and every read of the files: the list goes out
-      // again for that at most once a minute (the age a phone shows is in minutes), never on every poll.
-      const fingerprint = JSON.stringify([this.groups(), sessions.map(s => s.stateObservedAt === undefined ? s : { ...s, stateObservedAt: Math.floor(s.stateObservedAt / 60_000) })]);
+      // The appStateV1 views too (JSON leaves the symbol key out). When an app session's state was observed moves with every
+      // report and every read of the files: the list goes out again for that at most once a minute (the age a phone shows
+      // is in minutes), never on every poll.
+      const views = sessions.map(s => { const view = s[APP_VIEW]; return view?.stateObservedAt === undefined ? view ?? null : { ...view, stateObservedAt: Math.floor(view.stateObservedAt / 60_000) }; });
+      const fingerprint = JSON.stringify([this.groups(), sessions, views]);
       if (fingerprint !== this.sidebarFingerprint) { this.sidebarFingerprint = fingerprint; this.opts.onSessions(); }
     }
     const ids = new Set(sessions.flatMap(s => {
@@ -1784,9 +1792,12 @@ export class Sessions {
     if (current && current.reason !== "permission") { this.attention.delete(id); changed = true; }
     // Only a row the list still shows as unread needs a record: once read up to its activity, the
     // earlier timestamp stands, so a presence ping that changes nothing never rewrites list-state.json.
-    // A fresh row of the app's directory says it (the app's dot and its last activity); otherwise the app's files.
+    // The app's files say it for every client, and a fresh row of the app's directory (the app's dot and its last
+    // activity) for an appStateV1 one: the look reads both, so neither list shows the dot after it.
+    const files = this.sidebar?.unreadActivity(this.records.get(id)?.sdkSessionId ?? id);
     const app = this.appAuthorityOf(id);
-    const activity = app ? (app.mark === "unread" ? app.row.activityAt ?? app.observedAt : undefined) : this.sidebar?.unreadActivity(this.records.get(id)?.sdkSessionId ?? id);
+    const row = app?.mark === "unread" ? app.row.activityAt ?? app.observedAt : undefined;
+    const activity = files === undefined ? row : row === undefined ? files : Math.max(files, row);
     if (activity !== undefined && activity > (this.readAt.get(id) ?? 0)) {
       this.readAt.set(id, Math.max(this.now(), activity)); changed = true;
     }
@@ -2087,13 +2098,7 @@ export class Sessions {
 
   summaryOf(id: string): SessionSummary | undefined {
     const r = this.records.get(id);
-    // A record of a Claude app session reads as the list shows it: a fresh row of the app's directory gives its state
-    // (never for a conversation the host runs itself: appAuthorityOf).
-    if (r) {
-      const s = this.summary(r);
-      const app = this.appAuthorityOf(id);
-      return app ? appRowSummary(s, app) : s;
-    }
+    if (r) return this.summary(r);
     // A Mac session the host is not tailing has no record: its push (onAlert) still needs a title.
     return this.desktop?.has(id) ? this.list().find(s => s.id === id) : undefined;
   }
@@ -5952,12 +5957,13 @@ export class Sessions {
 
   /**
    * The fresh row in the Claude app's own directory that gives this listed session's title, list status, archive flag,
-   * pin and group (phase 3, packages 3–5), or undefined, and the files' projection stands whole: no directory, no fresh
-   * row (the app closed, no mod or an older one, a row beyond the app's capped list, a reporter gone quiet, the cache read
-   * at start: AppSessionDirectory.authority), no app session id, or a conversation the app does not hold now (the host
-   * runs it through the SDK or is handing it over, a CLI outside the app holds it).
+   * pin and group to an appStateV1 client (phase 3, package 3; APP_VIEW), or undefined, and the files' projection stands
+   * whole: no directory, no fresh row (the app closed, no mod or an older one, a row beyond the app's capped list, a
+   * reporter gone quiet, the cache read at start: AppSessionDirectory.authority), no app session id, or a conversation the
+   * app does not hold now (the host runs it through the SDK or is handing it over, a CLI outside the app holds it).
    */
-  private appAuthority(s: SessionSummary, appSessionId = s.appSessionId): AppAuthority | undefined {
+  private appAuthority(s: SessionSummary): AppAuthority | undefined {
+    const appSessionId = s.appSessionId;
     if (!appSessionId || !this.opts.appDirectory || s.ownedExternally || this.live.has(s.id) || this.handingOff.has(s.id) || this.hostRuns(this.records.get(s.id))) return undefined;
     return this.opts.appDirectory.authority(appSessionId);
   }
@@ -5968,8 +5974,8 @@ export class Sessions {
   }
 
   /**
-   * appAuthority for a session id or CLI id outside a list pass (the guards name the conversation by its CLI id): its app
-   * session named by the app's own record or row, and the same exclusions for the host record that holds it.
+   * appAuthority for a session id or CLI id outside a list pass (a phone's read, markSeen): its app session named by the
+   * app's own record or row, and the same exclusions for the host record that holds it.
    */
   private appAuthorityOf(id: string): AppAuthority | undefined {
     if (!this.opts.appDirectory) return undefined;
