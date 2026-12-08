@@ -1124,7 +1124,9 @@ export class Sessions {
       // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
       // activity after the read must show.
       const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
-      return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const, stateObservedAt: minute(app.observedAt) } };
+      // A fresh row is current by definition: no time goes with it, so a reporter's every report does not send the list
+      // out again each minute. The phone shows an age only for the files' state.
+      return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const } };
     });
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
     try { this.opts.onListed?.(result); } catch { /* shadow only */ }

@@ -98,7 +98,7 @@ test("a fresh app row gives the title, the mark, the archive flag, the pin and t
   const f = appSession(t, r.directory);
   r.send([appRow({ state: "working", pinned: true })]);
   let s = f.row();
-  assert.deepEqual([s.title, s.state, s.group, s.stateSource, s.stateObservedAt, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", "app", minute(r.clock.now), "working"]);
+  assert.deepEqual([s.title, s.state, s.group, s.stateSource, s.stateObservedAt, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", "app", undefined, "working"]);
   const cases: [Partial<AppDirectoryRow>, string, Partial<SessionSummary>][] = [
     [{ state: "needs_input" }, "input", { state: "waiting", unread: false }],
     [{ state: "failed" }, "failed", { state: "error" }],
