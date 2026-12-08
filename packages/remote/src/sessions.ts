@@ -1126,7 +1126,10 @@ export class Sessions {
       // The row gives the title and the archive flag; the host's own archive flag (the phone's archive) stays beside it.
       const unjoinedRow = unjoined.get(s.id);
       const { archived: _archived, ...joined } = s;
-      const shown = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
+      const fromRow = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
+      // A routine's run has no group in list_sessions (null, measured live 2026-12-08: 48 sessions the app shows under
+      // Routines), so the files' Routines placement stands where the row says ungrouped.
+      const shown = s.group === "sidebar:routines" && fromRow.group === "sidebar:ungrouped" ? { ...fromRow, group: s.group } : fromRow;
       // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
       // activity after the read must show.
       const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
