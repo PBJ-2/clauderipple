@@ -19,6 +19,14 @@
 //
 // The compiler is loaded on demand. It is a development dependency, so an installed host without it
 // still hashes the file but answers "not checked: compiler-unavailable" rather than guessing.
+//
+// The MCP tools the mod reads (phase-3 design §4 package 0) are pinned beside it: the engine writes a sibling file,
+// types/claude-code-mcp/index.d.ts, with the inputs of every tool the session had connected when the mod was last saved
+// and each server's own descriptions. Only inputs are declared there: what list_sessions, get_session and list_sections
+// answer is a JSON text block whose shape only those descriptions state. So an MCP tool's contract is its input members
+// and the words of its descriptions (`mcp` in the snapshot); the answer's shape itself is checked where it arrives, at
+// run time (packages/mod/hooks/desktop-state.ts). That file lists whatever servers were connected, so its own hash
+// means nothing: the consumed tools are always compared one by one.
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -69,8 +77,17 @@ export interface ContractSnapshot {
   consumes: ConsumedApi;
   /** root symbols (`$.turn.abort`, `on:turn.step`, …) and every named type reachable from them */
   symbols: Record<string, SymbolEntry>;
+  /** the MCP tools whose answers the mod reads (`$.mcp.call` with literal names), and their declarations; absent in a
+   * snapshot written before they were pinned */
+  mcp?: McpContract;
 }
 export type Surface = Record<string, SymbolEntry>;
+export interface McpContract {
+  /** full tool names, `mcp__<server>__<tool>` */
+  consumes: string[];
+  /** per tool: each input member, `doc` (the tool's description) and `doc:<member>` (each input's description) */
+  symbols: Surface;
+}
 
 export interface SymbolChange {
   symbol: string;
@@ -87,6 +104,22 @@ export interface ContractReport extends EngineCompatibility {
   changes: SymbolChange[];
   /** more changed symbols or members than the report lists */
   truncated?: true;
+  /** the MCP tools' own check (checkMcpContract), when the monitor was given their file; never shown to a phone */
+  mcp?: McpContractReport;
+}
+/**
+ * The consumed MCP tools against the snapshot's `mcp`. `server-absent`: none of their servers was connected when the
+ * engine last wrote the file, so it declares none of them (that is no removal); `absent` lists such tools when others
+ * could be checked.
+ */
+export interface McpContractReport {
+  status: "matches" | "changed" | "not-checked";
+  checkedAt: number;
+  severity?: EngineCompatibilitySeverity;
+  reason?: NotCheckedReason | "server-absent";
+  absent?: string[];
+  changes: SymbolChange[];
+  action: string;
 }
 
 // ---- reading the installed file --------------------------------------------------------------
@@ -94,6 +127,11 @@ export interface ContractReport extends EngineCompatibility {
 /** `<home>/mod/.claude-plugin/types/claude-code/index.d.ts`, where `home` is the host's CLAUDERIPPLE_HOME logic. */
 export function engineTypesPath(home: string): string {
   return path.join(home, "mod", ".claude-plugin", "types", "claude-code", "index.d.ts");
+}
+
+/** `<home>/mod/.claude-plugin/types/claude-code-mcp/index.d.ts`: the connected MCP tools' inputs, written beside the API's. */
+export function engineMcpTypesPath(home: string): string {
+  return path.join(home, "mod", ".claude-plugin", "types", "claude-code-mcp", "index.d.ts");
 }
 
 export function sha256(data: string | Uint8Array): string {
@@ -385,6 +423,147 @@ export function extractSurface(ts: Ts, text: string, consumes: ConsumedApi): Sur
   return surface;
 }
 
+// ---- the MCP tools the mod reads ---------------------------------------------------------------
+
+const MCP_VIRTUAL_FILE = "/engine/claude-code-mcp/index.d.ts";
+/** A consumed tool the file does not declare though its server's other tools are there: it was removed or renamed. */
+const ABSENT = "<absent>";
+/** A consumed tool whose server declares nothing in the file: not connected when the engine wrote it, so not checked. */
+const SERVER_ABSENT = "<server-absent>";
+
+/** `mcp__ccd_session_mgmt__list_sessions` → `mcp__ccd_session_mgmt__`. */
+const serverPrefix = (tool: string): string => tool.slice(0, tool.lastIndexOf("__") + 2);
+
+/** `$.mcp.call('server', 'tool', …)` as the tool name the declarations use (a server named with spaces is spelt with `_`). */
+export function mcpToolName(server: string, tool: string): string {
+  return `mcp__${server.replace(/[^\w-]/g, "_")}__${tool}`;
+}
+
+/**
+ * The consumed MCP tools' declarations, flattened: per tool its input members (`limit` → `?: number`), `doc` (the tool's
+ * description, whitespace folded, cut as any description is) and `doc:<member>` (an input's description; list_sessions
+ * states its rows' fields in its `limit` description). Types are written from the syntax, members sorted, so the file's
+ * formatting and order do not count. Throws NotParsable for a half-written file or one with no `claude-code` module.
+ */
+export function extractMcpSurface(ts: Ts, text: string, tools: readonly string[]): Surface {
+  const options: import("typescript").CompilerOptions = { target: ts.ScriptTarget.ES2023, noResolve: true, noLib: true, types: [], noEmit: true };
+  const host = ts.createCompilerHost(options, true);
+  const getSourceFile = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, languageVersion, ...rest) =>
+    name === MCP_VIRTUAL_FILE ? ts.createSourceFile(name, text, languageVersion, true) : getSourceFile(name, languageVersion, ...rest);
+  const program = ts.createProgram({ rootNames: [MCP_VIRTUAL_FILE], options, host });
+  const sf = program.getSourceFile(MCP_VIRTUAL_FILE);
+  if (!sf) throw new NotParsable("no source file");
+  if (program.getSyntacticDiagnostics(sf).length) throw new NotParsable("syntax errors");
+  const declared = new Map<string, import("typescript").PropertySignature>();
+  let modules = 0;
+  for (const statement of sf.statements) {
+    if (!ts.isModuleDeclaration(statement) || !ts.isStringLiteral(statement.name) || statement.name.text !== MODULE_NAME || !statement.body || !ts.isModuleBlock(statement.body)) continue;
+    modules++;
+    for (const inner of statement.body.statements) {
+      if (!ts.isInterfaceDeclaration(inner) || inner.name.text !== "McpToolInputs") continue;
+      for (const member of inner.members) {
+        if (!ts.isPropertySignature(member) || !member.name) continue;
+        const name = ts.isStringLiteral(member.name) || ts.isIdentifier(member.name) ? member.name.text : null;
+        if (name) declared.set(name, member);
+      }
+    }
+  }
+  if (!modules) throw new NotParsable(`no declare module '${MODULE_NAME}'`);
+
+  const docOf = (node: import("typescript").Node): string => ts.getJSDocCommentsAndTags(node)
+    .flatMap(doc => ts.isJSDoc(doc) ? [ts.getTextOfJSDocComment(doc.comment) ?? ""] : []).join(" ").replace(/\s+/g, " ").trim();
+  const describe = (node: import("typescript").TypeNode | undefined): string => {
+    if (!node) return "any";
+    if (ts.isParenthesizedTypeNode(node)) return describe(node.type);
+    if (ts.isUnionTypeNode(node)) return [...new Set(node.types.map(describe))].sort().join(" | ");
+    if (ts.isArrayTypeNode(node)) return `${describe(node.elementType)}[]`;
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && node.typeName.text === "Array" && node.typeArguments?.length === 1) return `${describe(node.typeArguments[0])}[]`;
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return JSON.stringify(node.literal.text);
+    if (ts.isTypeLiteralNode(node)) {
+      const parts = node.members.flatMap(member => ts.isPropertySignature(member) && member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
+        ? [`${member.name.text}${member.questionToken ? "?" : ""}: ${describe(member.type)}`] : [member.getText(sf).replace(/\s+/g, " ")]);
+      return `{ ${parts.sort().join("; ")} }`;
+    }
+    return node.getText(sf).replace(/\s+/g, " ");
+  };
+
+  const present = new Set([...declared.keys()].map(serverPrefix));
+  const surface: Surface = {};
+  for (const tool of [...tools].sort()) {
+    const member = declared.get(tool);
+    if (!member) { surface[tool] = { role: "out", members: { [present.has(serverPrefix(tool)) ? ABSENT : SERVER_ABSENT]: "" } }; continue; }
+    const members: Record<string, string> = {};
+    const doc = docOf(member);
+    if (doc) members["doc"] = bounded(doc);
+    const type = member.type;
+    if (type && ts.isTypeLiteralNode(type)) {
+      for (const input of type.members) {
+        if (!ts.isPropertySignature(input) || !input.name || !(ts.isIdentifier(input.name) || ts.isStringLiteral(input.name))) continue;
+        members[input.name.text] = `${input.questionToken ? "?" : ""}: ${describe(input.type)}`;
+        const inputDoc = docOf(input);
+        if (inputDoc) members[`doc:${input.name.text}`] = bounded(inputDoc);
+      }
+    } else members["="] = describe(type);
+    // The mod builds every input it passes: a new required one is breaking (`out`), as for a core type it builds.
+    surface[tool] = { role: "out", members };
+  }
+  return surface;
+}
+
+/** What one MCP tool's member moving counts as. A description is no type: its change asks for a review, not a fix. */
+export function compareMcpSurfaces(before: Surface, after: Surface): SymbolChange[] {
+  const changes: SymbolChange[] = [];
+  for (const symbol of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
+    const was = before[symbol]?.members;
+    const now = after[symbol]?.members;
+    if (now && SERVER_ABSENT in now) continue;
+    if (!was) { if (now && !(ABSENT in now)) changes.push({ symbol, root: true, severity: "additive", added: ["(symbol)"], removed: [], changed: [] }); continue; }
+    if (!now || ABSENT in now) { changes.push({ symbol, root: true, severity: "breaking", added: [], removed: ["(symbol)"], changed: [] }); continue; }
+    const change: SymbolChange = { symbol, root: true, severity: "cosmetic", added: [], removed: [], changed: [] };
+    const isDoc = (member: string): boolean => member === "doc" || member.startsWith("doc:");
+    for (const member of Object.keys(was).sort()) {
+      const previous = was[member]!;
+      const current = now[member];
+      if (current === undefined) { change.removed.push(member); change.severity = worse(change.severity, isDoc(member) ? "additive" : "breaking"); }
+      else if (current !== previous) {
+        change.changed.push({ member, before: previous, after: current });
+        change.severity = worse(change.severity, isDoc(member) ? "additive" : changedSeverity(previous, current));
+      }
+    }
+    for (const member of Object.keys(now).sort()) {
+      if (was[member] !== undefined) continue;
+      change.added.push(member);
+      change.severity = worse(change.severity, isDoc(member) ? "additive" : addedSeverity(member, now[member]!, "out"));
+    }
+    if (change.added.length || change.removed.length || change.changed.length) changes.push(change);
+  }
+  return changes;
+}
+
+/** Every `$.mcp.call('server', 'tool', …)` whose names are literals, as tool names; a computed name is not a read the mod relies on. */
+export function scanConsumedMcp(ts: Ts, files: { name: string; text: string }[]): string[] {
+  const tools = new Set<string>();
+  const literal = (node: import("typescript").Expression | undefined): string | null =>
+    node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : null;
+  for (const file of files) {
+    const sf = ts.createSourceFile(file.name, file.text, ts.ScriptTarget.ES2023, true, file.name.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const visit = (node: import("typescript").Node): void => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "call") {
+        const target = node.expression.expression;
+        if (ts.isPropertyAccessExpression(target) && target.name.text === "mcp" && ts.isIdentifier(target.expression) && target.expression.text === "$") {
+          const server = literal(node.arguments[0]);
+          const tool = literal(node.arguments[1]);
+          if (server && tool) tools.add(mcpToolName(server, tool));
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return [...tools].sort();
+}
+
 /** The same surface as a snapshot's `symbols`, keys sorted so a regenerated file diffs line by line. */
 export function sortedSurface(surface: Surface): Surface {
   const out: Surface = {};
@@ -471,6 +650,12 @@ export function parseSnapshot(raw: string): ContractSnapshot | null {
     if (!value || value.schema !== CONTRACT_SCHEMA || typeof value.fullHash !== "string" || !value.symbols || !value.consumes) return null;
     const { consumes } = value;
     if (![consumes.calls, consumes.events, consumes.types].every(list => Array.isArray(list))) return null;
+    // A malformed `mcp` section is no reviewed MCP contract: the core one still stands, the tools go unchecked.
+    const mcp = value.mcp as Partial<McpContract> | undefined;
+    if (mcp !== undefined && !(mcp && Array.isArray(mcp.consumes) && mcp.symbols && typeof mcp.symbols === "object")) {
+      const { mcp: _dropped, ...core } = value;
+      return core as ContractSnapshot;
+    }
     return value as ContractSnapshot;
   } catch { return null; }
 }
@@ -533,6 +718,48 @@ export async function checkEngineContract(options: CheckOptions): Promise<Contra
   };
 }
 
+export interface McpCheckOptions {
+  /** the installed MCP declarations (engineMcpTypesPath) */
+  file: string;
+  snapshot: ContractSnapshot | null;
+  now?: () => number;
+  compiler?: () => Promise<Ts | null>;
+}
+
+/** The consumed MCP tools' declarations against the snapshot's `mcp`: always parsed (the file's hash says nothing about them). */
+export async function checkMcpContract(options: McpCheckOptions): Promise<McpContractReport> {
+  const checkedAt = (options.now ?? Date.now)();
+  const reviewed = options.snapshot?.mcp;
+  const notChecked = (reason: NonNullable<McpContractReport["reason"]>): McpContractReport =>
+    ({ status: "not-checked", checkedAt, reason, changes: [], action: reason === "partial" || reason === "unstable" ? "recheck" : "none" });
+  if (!reviewed) return notChecked("snapshot-unavailable");
+  const read = await readTypesFile(options.file);
+  if (!read.ok) return notChecked(read.reason);
+  const ts = await (options.compiler ?? loadCompiler)();
+  if (!ts) return notChecked("compiler-unavailable");
+  let after: Surface;
+  try { after = extractMcpSurface(ts, read.text, reviewed.consumes); }
+  catch (error) { return notChecked(error instanceof NotParsable ? "partial" : "unreadable"); }
+  const absent = Object.entries(after).filter(([, entry]) => SERVER_ABSENT in entry.members).map(([tool]) => tool);
+  if (reviewed.consumes.length && absent.length === reviewed.consumes.length) return { ...notChecked("server-absent"), absent };
+  const changes = compareMcpSurfaces(reviewed.symbols, after)
+    .sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.symbol.localeCompare(b.symbol))
+    .map(change => ({ ...change, added: change.added.slice(0, REPORT_MEMBERS), removed: change.removed.slice(0, REPORT_MEMBERS), changed: change.changed.slice(0, REPORT_MEMBERS) }));
+  const severity = changes.reduce<EngineCompatibilitySeverity>((all, change) => worse(all, change.severity), "cosmetic");
+  return {
+    status: changes.length ? "changed" : "matches", checkedAt, changes, ...(absent.length ? { absent } : {}),
+    ...(changes.length ? { severity } : {}),
+    action: !changes.length ? "none" : severity === "breaking" ? "review" : severity === "additive" ? "review-soon" : "warn-once",
+  };
+}
+
+/** One line for host.log about the MCP tools; names the tools that moved, never their words. */
+export function mcpReportLine(report: McpContractReport): string {
+  if (report.status === "matches") return `[engine contract] MCP tools match the reviewed snapshot${report.absent?.length ? ` (not connected: ${report.absent.join(", ")})` : ""}`;
+  if (report.status === "not-checked") return `[engine contract] MCP tools not checked (${report.reason})`;
+  return `[engine contract] MCP tools: ${report.severity} change; ${report.changes.map(change => change.symbol).slice(0, 5).join(", ")}`;
+}
+
 /** One line for host.log. */
 export function reportLine(report: ContractReport): string {
   const version = report.appVersion ? ` Claude Code ${report.appVersion}` : "";
@@ -544,7 +771,7 @@ export function reportLine(report: ContractReport): string {
 
 /** The part of a report a phone is shown. */
 export function compatibilityOf(report: ContractReport): EngineCompatibility {
-  const { schema: _schema, changes: _changes, truncated: _truncated, ...summary } = report;
+  const { schema: _schema, changes: _changes, truncated: _truncated, mcp: _mcp, ...summary } = report;
   return summary;
 }
 
@@ -566,6 +793,9 @@ export interface MonitorOptions {
   retryMs?: number[];
   /** a quiet re-check by stat, in case the directory watch is lost or never started */
   pollMs?: number;
+  /** the installed MCP declarations (engineMcpTypesPath): checked with the API's, reported in `ContractReport.mcp` and
+   * host.log only (a phone's summary leaves it out) */
+  mcpFile?: string;
 }
 export interface EngineContractMonitor {
   /** the latest outcome of a check */
@@ -584,6 +814,7 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
   const pollMs = options.pollMs ?? 5 * 60_000;
   let latest: ContractReport | null = null;
   let announced = "";
+  let announcedMcp = "";
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   let running: Promise<ContractReport> | null = null;
@@ -592,9 +823,10 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
   let signature = "";
   let watcher: fs.FSWatcher | null = null;
 
-  const stamp = async (): Promise<string> => {
-    try { const s = await fsp.stat(options.file); return `${s.size}:${s.mtimeMs}`; } catch { return "none"; }
+  const stampOf = async (file: string): Promise<string> => {
+    try { const s = await fsp.stat(file); return `${s.size}:${s.mtimeMs}`; } catch { return "none"; }
   };
+  const stamp = async (): Promise<string> => `${await stampOf(options.file)}${options.mcpFile ? `|${await stampOf(options.mcpFile)}` : ""}`;
 
   const publish = (report: ContractReport): void => {
     latest = report;
@@ -604,6 +836,12 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
     const fresh = outcome !== announced;
     announced = outcome;
     if (fresh) options.log(reportLine(report));
+    if (report.mcp) {
+      const mcp = report.mcp;
+      const mcpOutcome = `${mcp.status}:${mcp.reason ?? ""}:${mcp.severity ?? ""}:${mcp.changes.map(change => `${change.symbol}/${change.severity}`).join(",")}`;
+      if (mcpOutcome !== announcedMcp) options.log(mcpReportLine(mcp));
+      announcedMcp = mcpOutcome;
+    }
     if (pair && fresh) {
       try {
         const file = path.join(options.dir, `${pair}.json`);
@@ -629,6 +867,15 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
           if (!again) break;
           await new Promise(resolve => setTimeout(resolve, retryMs[attempt]));
         }
+        if (report && options.mcpFile && !stopped) {
+          let mcp: McpContractReport | undefined;
+          for (let attempt = 0; !stopped; attempt++) {
+            mcp = await checkMcpContract({ file: options.mcpFile, snapshot, ...(options.now ? { now: options.now } : {}), ...(options.compiler ? { compiler: options.compiler } : {}) });
+            if (!(mcp.status === "not-checked" && (mcp.reason === "partial" || mcp.reason === "unstable") && attempt < retryMs.length)) break;
+            await new Promise(resolve => setTimeout(resolve, retryMs[attempt]));
+          }
+          if (mcp) report = { ...report, mcp };
+        }
         if (report && !stopped) { signature = await stamp(); publish(report); }
         return report ?? latest!;
       } catch (error) {
@@ -651,6 +898,14 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
     watcher = fs.watch(path.dirname(options.file), { persistent: false }, (_event, name) => { if (!name || name === path.basename(options.file)) schedule(); });
     watcher.on("error", () => { watcher?.close(); watcher = null; });
   } catch { /* no folder yet: the poll below picks the file up when it appears */ }
+  let mcpWatcher: fs.FSWatcher | null = null;
+  if (options.mcpFile) {
+    const mcpFile = options.mcpFile;
+    try {
+      mcpWatcher = fs.watch(path.dirname(mcpFile), { persistent: false }, (_event, name) => { if (!name || name === path.basename(mcpFile)) schedule(); });
+      mcpWatcher.on("error", () => { mcpWatcher?.close(); mcpWatcher = null; });
+    } catch { /* the poll picks it up */ }
+  }
   const poll = setInterval(() => { void stamp().then(now => { if (now !== signature) schedule(); }); }, pollMs);
   poll.unref();
 
@@ -658,7 +913,7 @@ export function startEngineContractMonitor(options: MonitorOptions): EngineContr
   return {
     current: () => latest,
     check: run,
-    stop: () => { stopped = true; if (timer) clearTimeout(timer); clearInterval(poll); watcher?.close(); },
+    stop: () => { stopped = true; if (timer) clearTimeout(timer); clearInterval(poll); watcher?.close(); mcpWatcher?.close(); },
   };
 }
 
@@ -694,11 +949,25 @@ export function scanConsumedApi(ts: Ts, files: { name: string; text: string }[])
   return { calls: [...calls].sort(), events: [...events].sort(), types: [...types].sort() };
 }
 
-/** Builds the snapshot a reviewer would commit from an installed declarations file and the mod's consumed API. */
-export function buildSnapshot(ts: Ts, bytes: Uint8Array, consumes: ConsumedApi): ContractSnapshot {
+/**
+ * Builds the snapshot a reviewer would commit from an installed declarations file and the mod's consumed API, and,
+ * given the MCP declarations and the tools the mod reads, their `mcp` section.
+ */
+export function buildSnapshot(ts: Ts, bytes: Uint8Array, consumes: ConsumedApi, mcp?: { bytes: Uint8Array; consumes: string[] }): ContractSnapshot {
   const text = Buffer.from(bytes).toString("utf8");
   return {
     schema: CONTRACT_SCHEMA, engineVersion: engineVersionOf(text), fullHash: sha256(bytes), consumes,
     symbols: sortedSurface(extractSurface(ts, text, consumes)),
+    ...(mcp ? { mcp: buildMcpContract(ts, mcp.bytes, mcp.consumes) } : {}),
   };
+}
+
+/** The `mcp` section alone, for a snapshot whose reviewed API stays as it is. */
+export function buildMcpContract(ts: Ts, bytes: Uint8Array, consumes: string[]): McpContract {
+  return { consumes: [...consumes].sort(), symbols: sortedSurface(extractMcpSurface(ts, Buffer.from(bytes).toString("utf8"), consumes)) };
+}
+
+/** The consumed tools a written `mcp` section could not find (its server not connected, or the tool gone). */
+export function unpinnedMcpTools(contract: McpContract): string[] {
+  return Object.entries(contract.symbols).filter(([, entry]) => ABSENT in entry.members || SERVER_ABSENT in entry.members).map(([tool]) => tool);
 }

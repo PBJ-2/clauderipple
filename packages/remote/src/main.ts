@@ -49,7 +49,7 @@ import { VERSION } from "../../router/src/version.ts";
 import { requestHostUpdate, refreshHostUpdate } from "./host-update.ts";
 import { applyProcessPriority } from "../../router/src/process-priority.ts";
 import { processSnapshot } from "./processes.ts";
-import { engineTypesPath, startEngineContractMonitor } from "./engine-contract.ts";
+import { engineMcpTypesPath, engineTypesPath, startEngineContractMonitor } from "./engine-contract.ts";
 
 /** How long the host waits for the first process list before it starts anyway with an empty one. */
 const PROCESS_PRIME_WAIT_MS = 10_000;
@@ -298,7 +298,7 @@ async function runHost(): Promise<void> {
   let engineContract: { stop(): void } | null = null;
   try {
     engineContract = startEngineContractMonitor({
-      file: engineTypesPath(homeDir()), dir: path.join(dir, "engine-compat"), log,
+      file: engineTypesPath(homeDir()), mcpFile: engineMcpTypesPath(homeDir()), dir: path.join(dir, "engine-compat"), log,
       onReport: info => host.setEngineCompatibility(info),
     });
   } catch (error) { log(`[engine contract] not started: ${error instanceof Error ? error.message : String(error)}`); }

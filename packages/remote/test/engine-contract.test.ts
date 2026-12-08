@@ -7,9 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
 import {
-  CONTRACT_SCHEMA, buildSnapshot, checkEngineContract, engineVersionOf, loadSnapshot, parseSnapshot, reportLine, scanConsumedApi, sha256, splitTopLevel, startEngineContractMonitor,
+  CONTRACT_SCHEMA, buildSnapshot, checkEngineContract, checkMcpContract, compatibilityOf, engineVersionOf, loadSnapshot, mcpReportLine, parseSnapshot, reportLine, scanConsumedApi,
+  scanConsumedMcp, sha256, splitTopLevel, startEngineContractMonitor, unpinnedMcpTools,
 } from "../src/engine-contract.ts";
-import type { ConsumedApi, ContractReport, ContractSnapshot } from "../src/engine-contract.ts";
+import type { ConsumedApi, ContractReport, ContractSnapshot, McpContractReport } from "../src/engine-contract.ts";
 
 const CONSUMES: ConsumedApi = { calls: ["prompt.submit", "turn.abort"], events: ["turn.step"], types: ["Register"] };
 
@@ -357,6 +358,190 @@ test("the committed snapshot parses and covers everything the mod's source consu
     "the mod uses engine API the snapshot does not record: review it, then run node scripts/engine-contract-snapshot.mts --write");
   for (const [name, entry] of Object.entries(snapshot.symbols)) assert.ok(!("<absent>" in entry.members), `${name} is not in the engine's declarations`);
   assert.ok(snapshot.symbols["on:turn.step"], "the stream the mod rewrites is part of the contract");
+});
+
+// ---- the MCP tools the mod reads ---------------------------------------------------------------
+
+const MCP_TOOLS = ["mcp__ccd_session_mgmt__get_session", "mcp__ccd_session_mgmt__list_sessions", "mcp__ccd_sidebar__list_sections"];
+/** A stand-in for the engine's claude-code-mcp/index.d.ts: inputs only, the answers' shape in the descriptions. */
+const MCP_BASE = `// The inputs of the MCP tools the session had connected when this mod
+// was last saved, from each server's tools/list inputSchema.
+export {}
+declare module 'claude-code' {
+  interface McpToolInputs {
+    /** A tool of a server the mod never reads. */
+    "mcp__other__poke": {
+      n?: number
+    }
+    /** Get one session by id, or "self". */
+    mcp__ccd_session_mgmt__get_session: {
+      /** The sessionId, or the literal string "self". */
+      session_id: string
+    }
+    /** List the user's other sessions. Returns a JSON array; \`group\` is {id, name} or null, omitted while unknown. */
+    mcp__ccd_session_mgmt__list_sessions: {
+      /** Include archived sessions. */
+      include_archived?: boolean
+      /** Max sessions to return. In a row, \`state\` is needs_input, failed, working, unread or idle. */
+      limit?: number
+      group?: string
+    }
+    /** List the sidebar's sections. Fails while no app window is open. */
+    mcp__ccd_sidebar__list_sections: {}
+  }
+}
+`;
+
+function mcpVariant(...edits: [from: string, to: string][]): string {
+  let text = MCP_BASE;
+  for (const [from, to] of edits) {
+    assert.ok(text.includes(from), `fixture edit does not apply: ${from}`);
+    text = text.replace(from, to);
+  }
+  return text;
+}
+
+function mcpSnapshot(text = MCP_BASE): ContractSnapshot {
+  return buildSnapshot(ts, Buffer.from(BASE), CONSUMES, { bytes: Buffer.from(text), consumes: MCP_TOOLS });
+}
+
+async function checkMcp(t: { after(fn: () => void): void }, installed: string, baseline: ContractSnapshot | null = mcpSnapshot()): Promise<McpContractReport> {
+  const file = path.join(tmp(t), "index.d.ts");
+  fs.writeFileSync(file, installed);
+  return checkMcpContract({ file, snapshot: baseline, now: () => 1_000 });
+}
+
+test("the MCP tools the mod reads are pinned by their inputs and their descriptions, nothing else of the file", () => {
+  const contract = mcpSnapshot().mcp!;
+  assert.deepEqual(contract.consumes, MCP_TOOLS);
+  assert.deepEqual(Object.keys(contract.symbols), MCP_TOOLS, "a server the mod never reads is not part of the contract");
+  const list = contract.symbols["mcp__ccd_session_mgmt__list_sessions"]!;
+  assert.equal(list.role, "out", "inputs are what the mod builds");
+  assert.equal(list.members["limit"], "?: number");
+  assert.equal(list.members["group"], "?: string");
+  assert.match(list.members["doc"]!, /^List the user's other sessions\. Returns a JSON array/);
+  assert.match(list.members["doc:limit"]!, /`state` is needs_input, failed, working, unread or idle/);
+  assert.deepEqual(contract.symbols["mcp__ccd_sidebar__list_sections"]!.members, { doc: "List the sidebar's sections. Fails while no app window is open." });
+  assert.deepEqual(unpinnedMcpTools(contract), []);
+});
+
+test("the same MCP tools however the file is laid out, and beside other servers, match", async t => {
+  const report = await checkMcp(t, mcpVariant(
+    ["    /** A tool of a server the mod never reads. */", "    /** A server connected since. */\n    \"mcp__new__thing\": { x: string }\n    /** A tool of a server the mod never reads. */"],
+    ["      /** Include archived sessions. */", "      group?: string\n      /** Include archived sessions. */"],
+    ["      limit?: number\n      group?: string\n", "      limit?: number\n"],
+    ["/** Include archived sessions. */", "/**\n       * Include archived\n       * sessions.\n       */"],
+  ));
+  assert.equal(report.status, "matches");
+  assert.equal(report.action, "none");
+  assert.deepEqual(report.changes, []);
+  assert.equal(mcpReportLine(report), "[engine contract] MCP tools match the reviewed snapshot");
+});
+
+test("a reworded description asks for a review soon: what the app answers is stated only there", async t => {
+  const report = await checkMcp(t, mcpVariant(["`state` is needs_input, failed, working, unread or idle", "`state` is needs_input, failed, working, unread, idle or snoozed"]));
+  assert.equal(report.status, "changed");
+  assert.equal(report.severity, "additive");
+  assert.equal(report.action, "review-soon");
+  assert.deepEqual(report.changes.map(change => [change.symbol, change.changed.map(c => c.member)]), [["mcp__ccd_session_mgmt__list_sessions", ["doc:limit"]]]);
+  assert.match(mcpReportLine(report), /MCP tools: additive change; mcp__ccd_session_mgmt__list_sessions/);
+});
+
+test("an input taken away or made required, and a tool its server no longer declares, are breaking", async t => {
+  const removed = await checkMcp(t, mcpVariant(["      /** Include archived sessions. */\n      include_archived?: boolean\n", ""]));
+  assert.equal(removed.severity, "breaking");
+  assert.deepEqual(removed.changes[0]!.removed, ["doc:include_archived", "include_archived"]);
+  const required = await checkMcp(t, mcpVariant(["      limit?: number", "      limit: number"]));
+  assert.equal(required.severity, "breaking");
+  assert.equal(required.action, "review");
+  const gone = await checkMcp(t, mcpVariant(["    mcp__ccd_sidebar__list_sections: {}", "    mcp__ccd_sidebar__list_groups: {}"]));
+  assert.equal(gone.severity, "breaking");
+  assert.deepEqual(gone.changes.map(change => [change.symbol, change.removed]), [["mcp__ccd_sidebar__list_sections", ["(symbol)"]]]);
+  const added = await checkMcp(t, mcpVariant(["      group?: string\n", "      group?: string\n      cursor?: string\n"]));
+  assert.equal(added.severity, "additive", "a new optional input is no change to what the mod sends");
+});
+
+test("a server that was not connected when the file was written is not checked, and is no removal", async t => {
+  const noSidebar = mcpVariant(["    /** List the sidebar's sections. Fails while no app window is open. */\n    mcp__ccd_sidebar__list_sections: {}\n", ""]);
+  const partial = await checkMcp(t, noSidebar);
+  assert.equal(partial.status, "matches");
+  assert.deepEqual(partial.absent, ["mcp__ccd_sidebar__list_sections"]);
+  const none = await checkMcp(t, "export {}\ndeclare module 'claude-code' {\n  interface McpToolInputs {\n    \"mcp__other__poke\": { n?: number }\n  }\n}\n");
+  assert.equal(none.status, "not-checked");
+  assert.equal(none.reason, "server-absent");
+  assert.equal(none.action, "none");
+});
+
+test("the MCP check is not checked without its file, its compiler, a whole file or a reviewed section", async t => {
+  const dir = tmp(t);
+  assert.equal((await checkMcpContract({ file: path.join(dir, "absent.d.ts"), snapshot: mcpSnapshot() })).reason, "missing");
+  const file = path.join(dir, "index.d.ts");
+  fs.writeFileSync(file, MCP_BASE);
+  assert.equal((await checkMcpContract({ file, snapshot: mcpSnapshot(), compiler: async () => null })).reason, "compiler-unavailable");
+  assert.equal((await checkMcpContract({ file, snapshot: snapshotOf(BASE) })).reason, "snapshot-unavailable", "a snapshot from before the MCP tools were pinned");
+  const half = await checkMcp(t, MCP_BASE.slice(0, MCP_BASE.indexOf("limit?: number")));
+  assert.equal(half.reason, "partial");
+  assert.equal(half.action, "recheck");
+});
+
+test("a malformed MCP section leaves the reviewed API standing; the tools are then not checked", () => {
+  const snapshot = mcpSnapshot();
+  const parsed = parseSnapshot(JSON.stringify({ ...snapshot, mcp: { consumes: "x" } }));
+  assert.ok(parsed);
+  assert.equal(parsed.mcp, undefined);
+  assert.equal(parsed.fullHash, snapshot.fullHash);
+  assert.deepEqual(parseSnapshot(JSON.stringify(snapshot))!.mcp, snapshot.mcp);
+});
+
+test("the monitor checks the MCP tools beside the API, logs them once, and a phone's summary carries none of it", async t => {
+  const dir = tmp(t);
+  const file = path.join(dir, "core", "index.d.ts");
+  const mcpFile = path.join(dir, "mcp", "index.d.ts");
+  fs.mkdirSync(path.dirname(file));
+  fs.mkdirSync(path.dirname(mcpFile));
+  fs.writeFileSync(file, BASE);
+  fs.writeFileSync(mcpFile, MCP_BASE);
+  const lines: string[] = [];
+  const reports: object[] = [];
+  const monitor = startEngineContractMonitor({
+    file, mcpFile, dir: path.join(dir, "out"), snapshot: mcpSnapshot(), log: line => lines.push(line), onReport: info => reports.push(info),
+    debounceMs: 20, retryMs: [20, 20], pollMs: 60_000,
+  });
+  t.after(() => monitor.stop());
+  await until(() => reports.length === 1);
+  assert.deepEqual(lines, ["[engine contract] matches the reviewed snapshot Claude Code 1.0.0", "[engine contract] MCP tools match the reviewed snapshot"]);
+  assert.equal(monitor.current()!.mcp!.status, "matches");
+  assert.ok(!("mcp" in reports[0]!), "the phone's engineCompatibility is the API's alone, as before");
+  assert.ok(!("mcp" in compatibilityOf(monitor.current()!)));
+  fs.writeFileSync(mcpFile, mcpVariant(["      limit?: number", "      limit: number"]));
+  await until(() => lines.length === 3);
+  assert.match(lines[2]!, /^\[engine contract\] MCP tools: breaking change; mcp__ccd_session_mgmt__list_sessions$/);
+  await monitor.check();
+  assert.equal(lines.length, 3, "the same outcome is not logged again");
+});
+
+test("the committed snapshot pins every MCP tool whose answer the mod reads", () => {
+  const mcp = loadSnapshot()?.mcp;
+  assert.ok(mcp, "packages/remote/engine-contract.snapshot.json has an mcp section");
+  const hooks = path.resolve(import.meta.dirname, "..", "..", "mod", "hooks");
+  const files = fs.readdirSync(hooks, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile() && /\.tsx?$/.test(entry.name))
+    .map(entry => ({ name: entry.name, text: fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8") }));
+  const used = scanConsumedMcp(ts, files);
+  for (const tool of ["mcp__ccd_session_mgmt__get_session"]) assert.ok(used.includes(tool), tool);
+  assert.deepEqual(used.filter(tool => !mcp.consumes.includes(tool)), [],
+    "the mod reads MCP tools the snapshot does not pin: review them, then run node scripts/engine-contract-snapshot.mts --write-mcp");
+  assert.deepEqual(unpinnedMcpTools(mcp), []);
+});
+
+test("scanConsumedMcp takes literal server and tool names only", () => {
+  assert.deepEqual(scanConsumedMcp(ts, [{ name: "a.ts", text: `
+const tool = 'x'
+await $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: 'self' })
+await $.mcp.call("claude.ai Gmail", \`create_draft\`, {})
+await $.mcp.call('ccd_session_mgmt', \`set_session_\${tool}\`, {})
+await other.mcp.call('a', 'b')
+// $.mcp.call('ccd_sidebar', 'list_sections')
+` }]), ["mcp__ccd_session_mgmt__get_session", "mcp__claude_ai_Gmail__create_draft"]);
 });
 
 test("scanConsumedApi reads syntax: comments and strings do not count, aliases of $ are not guessed", () => {

@@ -2682,5 +2682,20 @@
     "()#4e5046dba8": "<P extends never, K extends string>(StateDollar, StateRef<P, K>, ((StateValue<P, K> | undefined) => StateValue<P, K>), Pick<StateSetOptions, \"lasts\">?) => Promise<StateValue<P, K>>"
    }
   }
+ },
+ "mcp": {
+  "consumes": [
+   "mcp__ccd_session_mgmt__get_session"
+  ],
+  "symbols": {
+   "mcp__ccd_session_mgmt__get_session": {
+    "role": "out",
+    "members": {
+     "doc": "Get detailed metadata for a single CCD session by ID, or for this session with \"self\". Returns the same fields as a list_sessions entry, `live` and `pid` apart (including the sidebar `group` and `pinned`, which the ccd_sidebar tools change when available, `link`, `remoteControlActive` an…#6905eb96",
+     "doc:session_id": "The sessionId to look up (from list_sessions / search_session_transcripts), or the literal string \"self\" for this session.",
+     "session_id": ": string"
+    }
+   }
+  }
  }
 }
