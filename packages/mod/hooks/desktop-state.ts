@@ -430,6 +430,8 @@ export class AppStateReporter {
     if (answer.status === 200 && answer.json?.ok === true) {
       this.pushed++
       this.failures = 0
+      // A full replaces what the host holds as sent: a session gone from the list is not remembered past it.
+      if (full) this.sent.clear()
       for (const row of rows) this.sent.set(row.id, JSON.stringify(row))
       if (withSections) this.sectionsSent = sectionsText
       if (full) { this.needFull = false; this.lastFullAt = now }
