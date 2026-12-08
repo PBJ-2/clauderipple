@@ -195,10 +195,13 @@ test("the working directory comes from the environment block, in either spelling
 
 test("Claude Code's environment block sent as its own message is the working directory, never the task or history", () => {
   // The shape Claude Code 2.1.339 sends a main session (captured 2026-12-09): a `system` message after
-  // the person's message. A translating hop may pass it on as a `user` message; both are read the same.
+  // the person's message.
   const env = (cwd: string, role = "system") => ({ role, content: [{ type: "text", text: `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${cwd}\n - Is a git repository: false\n\nToday's date is 2026-12-09.` }] });
-  assert.equal(workingDirectory("", [user("hello"), env("/w/as-user", "user")]), "/w/as-user");
-  assert.equal(extractTask([user("hello"), env("/w/as-user", "user")]), "hello");
+  // The same text as a `user` message is something the person pasted: it is the task and history, never the folder.
+  const pasted = env("/w/pasted", "user");
+  assert.equal(workingDirectory("", [user("hello"), pasted]), undefined);
+  assert.match(extractTask([user("hello"), assistant("hi"), pasted]) ?? "", /^# Environment\nYou have been invoked/);
+  assert.equal(historyOf([user("hello"), assistant("hi"), pasted]).length, 2, "the earlier turn is history; the pasted block is the newest task");
   const first = [user("hello"), env("/w/main")];
   assert.equal(workingDirectory([{ type: "text", text: "You are Claude Code." }], first), "/w/main");
   assert.equal(extractTask(first), "hello");
@@ -279,6 +282,23 @@ test("the main session's turns continue one agy session; a rewound history repla
     assert.doesNotMatch(all, /SECRET-SYSTEM-PROMPT|SECRET_TOOL_DEFINITION|CLAUDE\.md here/);
     assert.equal(agyLog().filter((e) => e.violation).length, 0, JSON.stringify(agyLog().filter((e) => e.violation)));
     assert.ok(agyLog().filter((e) => e.event === "start").every((e) => JSON.stringify(e.argv) === '["acp"]' && fs.realpathSync(e.cwd!) === fs.realpathSync(cwd)));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an environment block the person pastes as the newest message is the task, not a re-run of the last one", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const pasted = { role: "user", content: [{ type: "text", text: "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /elsewhere\nWhat does this mean?" }] };
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), pasted]));
+    assert.equal(second.status, 200);
+    const two = info(second.text);
+    assert.deepEqual([two.sessionId, two.turns, two.replay], [info(first.text).sessionId, 2, false], "the conversation continues with the pasted text as its task");
+    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /^# Environment\n[\s\S]*What does this mean\?$/);
+    assert.ok(agyLog().filter((e) => e.event === "start").every((e) => fs.realpathSync(e.cwd!) === fs.realpathSync(cwd)), "the pasted folder is not the working directory");
   } finally {
     await pool.close();
   }

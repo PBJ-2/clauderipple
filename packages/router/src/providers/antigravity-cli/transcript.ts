@@ -61,35 +61,36 @@ export function normaliseMessage(message: unknown): Turn | undefined {
 // Claude Code 2.1.339 sends its environment block (working directory, platform, skills, date) as a
 // message of its own after the person's message, with role `system` (measured 2026-12-09 on a main
 // session's request: `[user: reminders + prompt, system: "# Environment\nYou have been invoked in the
-// following environment: …"]`; a translating adapter may pass it on as a `user` message). It is
-// context, not the task: it is never the task, never history, and only the place the working
-// directory is read from when the system prompt has none.
+// following environment: …"]`). It is context, not the task: it is never the task, never history, and
+// only the place the working directory is read from when the system prompt has none. Only a `system`
+// message is taken for it: a `user` message is always the person's, so text pasted there that happens
+// to start with the same heading is the task, never the block.
 const ENVIRONMENT_MESSAGE = /^\s*# Environment\s*\r?\n\s*You have been invoked in the following environment/;
 
-/** Whether `message` is Claude Code's environment block sent as a message (role `system`, or `user`). */
+/** Whether `message` is Claude Code's environment block sent as a `system`-role message. */
 export function isContextMessage(message: unknown): boolean {
   const m = message as Message | null;
-  if (!m || (m.role !== "user" && m.role !== "system")) return false;
+  if (!m || m.role !== "system") return false;
   const blocks = blocksOf(m.content);
   if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
   const text = blocks.map((block) => (typeof block.text === "string" ? block.text.replace(REMINDER, "") : "")).join("\n").trim();
   return ENVIRONMENT_MESSAGE.test(text);
 }
 
-/** Index of the newest user message that is the person's (not Claude Code's environment block), or -1. */
+/** Index of the newest `user` message (the person's; Claude Code's environment block is a `system` one), or -1. */
 export function newestUserIndex(messages: unknown): number {
   if (!Array.isArray(messages)) return -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if ((messages[i] as Message | null)?.role === "user" && !isContextMessage(messages[i])) return i;
+    if ((messages[i] as Message | null)?.role === "user") return i;
   }
   return -1;
 }
 
-/** Everything before the newest user message, normalised; Claude Code's environment blocks left out. */
+/** Everything before the newest user message, normalised; `system` messages (the environment block) left out. */
 export function historyOf(messages: unknown): Turn[] {
   const at = newestUserIndex(messages);
   if (at <= 0) return [];
-  return (messages as unknown[]).slice(0, at).filter((message) => !isContextMessage(message)).map(normaliseMessage).filter((turn): turn is Turn => !!turn);
+  return (messages as unknown[]).slice(0, at).map(normaliseMessage).filter((turn): turn is Turn => !!turn);
 }
 
 export function digestTurns(turns: readonly Turn[]): string {
