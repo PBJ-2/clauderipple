@@ -109,6 +109,7 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
   log?.info(`start effort=${effort ?? "-"} ${!session ? "new session" : session.waiting ? "tool result for the waiting session" : "continuing session"}`);
   let bytes = 0;
   let ping: NodeJS.Timeout | undefined;
+  let holdTimer: NodeJS.Timeout | undefined;
   let received = false;
   let keep = false;
   let recoveryTimer: NodeJS.Timeout | undefined;
@@ -243,13 +244,17 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
     if (json.stream) {
       const holdUntil = Date.now() + acpStreamTiming.holdMs;
       let silent = true;
-      ping = setInterval(() => {
+      const tick = () => {
         if (silent && !res.headersSent && Date.now() >= holdUntil) {
           silent = false;
           log?.warn(`no output from agy in ${Math.round(acpStreamTiming.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
         }
         if ((res.headersSent || Date.now() >= holdUntil) && mayPing(res)) send([...mapper.start(), { event: "ping", data: { type: "ping" } }]);
-      }, acpStreamTiming.pingMs);
+      };
+      ping = setInterval(tick, acpStreamTiming.pingMs);
+      // The interval alone would first open the stream at the next tick past the hold (180 s with
+      // the defaults), the very moment Claude Code gives up on a silent call; open it at the hold.
+      holdTimer = setTimeout(tick, acpStreamTiming.holdMs);
     }
     if (session) {
       try { await run(session, false); }
@@ -303,6 +308,7 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
   } finally {
     clearTimeout(recoveryTimer);
     clearInterval(ping);
+    clearTimeout(holdTimer);
     signal.removeEventListener("abort", abort);
     if (session && !keep) await sessions.drop(session);
     res.off("close", cancel);
