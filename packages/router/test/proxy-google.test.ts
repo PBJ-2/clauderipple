@@ -848,6 +848,10 @@ test("agy's give-up notice after its own retries is a final 429 the fallback tak
   // The same words followed by more output are the model's own text.
   const text = JSON.parse((await r.send({ model: "gemini-acp", messages: [{ role: "user", content: "notice then text" }] })).body);
   assert.match(text.content[0].text, /RESOURCE_EXHAUSTED \(code 429\)[\s\S]* and more$/);
+  // A single chunk that starts like the notice and goes on over further lines is a normal reply.
+  const summary = await r.send({ model: "gemini-acp", messages: [{ role: "user", content: "notice with summary" }] });
+  assert.equal(summary.status, 200, summary.body);
+  assert.match(JSON.parse(summary.body).content[0].text, /RESOURCE_EXHAUSTED \(code 429\): x\nHere is the summary\.\.\.$/);
 });
 
 test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {

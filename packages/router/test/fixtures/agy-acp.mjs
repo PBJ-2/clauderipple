@@ -95,6 +95,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         reply(id, { stopReason: "end_turn" });
         break;
       }
+      if (scenario === "notice with summary") {
+        // One chunk that opens like the notice and goes on: a model reply, not agy giving up.
+        chunk("⚠ RESOURCE_EXHAUSTED (code 429): x\nHere is the summary...");
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
       if (scenario === "quota" || scenario === "rate") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "RESOURCE_EXHAUSTED", data: {
           reason: scenario === "quota" ? "QUOTA_EXHAUSTED" : "RATE_LIMIT_EXCEEDED", details: [{ retryDelay: "180s" }],

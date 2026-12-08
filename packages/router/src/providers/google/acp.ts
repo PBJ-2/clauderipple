@@ -49,7 +49,7 @@ class AcpRequestError extends Error {}
  * it would reach the client as the reply and be kept as the conversation's last answer, so a turn
  * whose only output is such a notice is that failure, with agy's status code.
  */
-const AGY_NOTICE = /^\s*⚠\s*([A-Z][A-Z_]+) \(code (\d{3})\): (.+?)\s*$/s;
+const AGY_NOTICE = /^\s*⚠[ \t]*([A-Z][A-Z_]+) \(code (\d{3})\): ([^\r\n]+?)\s*$/;
 class AgyNotice extends Error {
   readonly code: number;
   constructor(notice: string) {
