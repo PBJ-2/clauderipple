@@ -93,8 +93,9 @@ export async function openToolBridge(declarations: FunctionDeclaration[], onCall
     mcp: { type: "http" as const, name: "client", url: `http://127.0.0.1:${(server.address() as AddressInfo).port}${endpoint}`, headers: [] },
     allow(available: string[]) { allowed = new Set(available); },
     allows(title: string | null | undefined) {
-      const titlePrefix = "Run " + prefix;
-      return Boolean(title?.startsWith(titlePrefix) && allowed.has(names.get(title.slice(titlePrefix.length)) ?? ""));
+      // agy 1.5.26 uses "MCP Tool <name>"; older versions used "Run mcp_client_<name>".
+      const titlePrefix = ["Run " + prefix, "MCP Tool "].find(value => title?.startsWith(value));
+      return Boolean(titlePrefix && allowed.has(names.get(title!.slice(titlePrefix.length)) ?? ""));
     },
     close() { server.close(); server.closeAllConnections(); },
   };
