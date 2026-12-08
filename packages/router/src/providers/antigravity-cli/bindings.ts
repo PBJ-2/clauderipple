@@ -64,10 +64,17 @@ export class BindingStore {
     return entries;
   }
 
-  /** The record for `key`; none for one marked unusable (`markUnusable`). */
+  /** The record for `key`; none for one marked unusable (`markUnusable`) or unused for `BINDING_MAX_AGE_MS`. */
   get(key: string): Binding | undefined {
     if (this.unusable.has(key)) return undefined;
-    return this.load().get(key);
+    const entries = this.load();
+    const binding = entries.get(key);
+    if (binding && binding.lastUsed < Date.now() - BINDING_MAX_AGE_MS) {
+      // A router that ran for a week without writing still forgets it.
+      entries.delete(key);
+      return undefined;
+    }
+    return binding;
   }
 
   /**

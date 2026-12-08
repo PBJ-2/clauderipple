@@ -741,3 +741,12 @@ test("the bindings file is owner-only", { skip: process.platform === "win32" && 
   assert.equal(new BindingStore(bindingsFile(home)).get("old"), undefined);
   assert.equal(new BindingStore(bindingsFile(home)).get("k")?.agySessionId, "s");
 });
+
+test("a binding that ages past a week while the router runs is gone on lookup, with no write in between", (t) => {
+  const store = new BindingStore(bindingsFile(home));
+  const now = Date.now();
+  store.set("k", { agySessionId: "s", cwd: "/w", model: "m", historyDigest: "d", lastUsed: now });
+  assert.equal(store.get("k")?.agySessionId, "s");
+  t.mock.method(Date, "now", () => now + 7 * 24 * 60 * 60_000 + 1);
+  assert.equal(store.get("k"), undefined);
+});
