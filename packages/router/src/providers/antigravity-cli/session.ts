@@ -200,7 +200,9 @@ export class AgySession {
   /**
    * Reopen a saved session: `session/resume` (agy 1.5.26: about 2 s, memory and cache kept), else
    * `session/load`. Both carry the contract's fields (cwd; load also `mcpServers`). A sign-in or rate
-   * limit refusal is thrown as it is; anything else is `AgyRestoreFailed`, and the caller starts fresh.
+   * limit refusal is thrown as it is, and so is a request agy never answered (`AgySetupStalled`): what
+   * it does with it is unknown, so nothing more is asked of this process and the caller stops it.
+   * Anything else is `AgyRestoreFailed`, and the caller starts fresh.
    */
   async restore(id: string, signal?: AbortSignal): Promise<void> {
     this.sessionId = id;
@@ -217,7 +219,7 @@ export class AgySession {
         this.opening(response ?? {});
         return;
       } catch (error) {
-        if (signal?.aborted || isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
+        if (signal?.aborted || error instanceof AgySetupStalled || isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
         if (this.conn.signal.aborted) break;
       }
     }

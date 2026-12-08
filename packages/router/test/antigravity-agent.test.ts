@@ -595,6 +595,41 @@ test("a stalled session/new is bounded: agy is stopped and the turn fails unwrit
   }
 });
 
+test("a stalled session/resume stops agy and fails unwritten, never trying session/load on the same process; the next turn replays", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]));
+  await first.pool.close();
+  // The router restarted: the binding is on disk, its process is gone.
+  const { adapter, pool } = rig({ setupMs: 300 }, new BindingStore(bindingsFile(home)));
+  fs.writeFileSync(path.join(state, "stall-resume"), "");
+  try {
+    const history = [user("hello"), assistant(answer(opened.text))];
+    const before = agyLog().length;
+    const t0 = Date.now();
+    const stalled = await serve(adapter, request(cwd, [...history, user("next")], { stream: true }));
+    assert.ok(Date.now() - t0 < 3_000, "bounded");
+    assert.equal(stalled.status, 504);
+    assert.equal(stalled.outcome.unwritten?.status, 504, "nothing was sent, so a fallback may take it");
+    assert.match(stalled.text, /did not answer session\/resume/);
+    const calls = agyLog().slice(before);
+    assert.ok(calls.some((e) => e.method === "session/resume"));
+    assert.deepEqual(calls.filter((e) => e.method === "session/load" || e.method === "session/new" || e.prompt !== undefined), [], "nothing more was asked of that process");
+    const pid = calls.find((e) => e.event === "start")!.pid;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.throws(() => process.kill(pid, 0), "the stalled agy was stopped");
+    // The claim stays on disk: the same history replays into a fresh session.
+    fs.rmSync(path.join(state, "stall-resume"));
+    const again = await serve(adapter, request(cwd, [...history, user("next")]));
+    assert.equal(again.status, 200, again.text);
+    const two = info(again.text);
+    assert.deepEqual([two.opened, two.replay], ["new", true]);
+    assert.notEqual(two.pid, pid);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("the dashboard probe bounds a stalled session/new", async () => {
   fs.writeFileSync(path.join(state, "stall-new"), "");
   const saved = agentProbeTiming.setupMs;

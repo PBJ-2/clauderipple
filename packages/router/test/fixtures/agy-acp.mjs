@@ -279,6 +279,8 @@ async function plainAgent() {
         if (typeof params.cwd !== "string" || (method === "session/load" && !Array.isArray(params.mcpServers))) {
           log({ violation: `${method} without its contract fields` });
         }
+        // A CLI that hangs while resuming: never answers while the marker file exists.
+        if (method === "session/resume" && fs.existsSync(path.join(state, "stall-resume"))) break;
         if (method === "session/resume" && fs.existsSync(path.join(state, "resume-unavailable"))) {
           fail(id, { code: -32601, message: "Method not found" });
           break;

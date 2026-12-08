@@ -2743,7 +2743,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   variable pointing at this router). Warm for 10 minutes after a turn, at most 8 idle. A cold
   conversation is reopened with `session/resume {sessionId, cwd}` (agy 1.5.26: ~2 s, memory and cache
   kept), else `session/load {sessionId, cwd, mcpServers: []}` (its replayed history is ignored), else a
-  fresh session with replay. A restore resets model, thought level and mode (measured), so after every
+  fresh session with replay. Only a resume that agy answered with an error falls through to load: a
+  resume or load it never answered is a stalled setup request (below), and nothing more is asked of
+  that process. A restore resets model, thought level and mode (measured), so after every
   `session/new`/`resume`/`load` the router sets the model (`agy-` prefix off), `thought_level` (the
   request's effort clamped to the model's levels — Gemini low…xhigh, Claude low…high; `max` → the top;
   none → agy's default) and the mode; a warm session gets only what changed.
