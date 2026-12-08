@@ -124,7 +124,7 @@ function controlledQueries(readInputs = true, waitForExit = false) {
   return { queryFn, queries };
 }
 
-function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away">> = {}) {
+function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sessions-"));
   const cwd = path.join(dir, "project");
   fs.mkdirSync(cwd);
@@ -2193,7 +2193,7 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs" | "laneItemMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs" | "laneItemMs" | "onListed">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
@@ -2214,6 +2214,17 @@ test("a desktop session's summary carries the Claude app's own session id", asyn
   const expected = `local_${f.id}`;
   assert.equal(f.sessions.summaryOf(f.id)?.appSessionId, expected);
   assert.equal(f.sessions.list().find(s => s.id === f.id)?.appSessionId, expected);
+});
+
+test("the app directory's shadow sees each list as it goes out and cannot change it; the alias import reads the app's rows", async t => {
+  const seen: (readonly import("../src/protocol.ts").SessionSummary[])[] = [];
+  const f = appNativeModFixture(t, 500, { onListed: rows => { seen.push(rows); } });
+  const list = f.sessions.list();
+  assert.equal(seen.at(-1), list, "the very list returned, not a copy it could have changed");
+  f.app.row(2_000_001, "ffffffff-ffff-4fff-8fff-ffffffffffff", [f.id]);
+  assert.deepEqual(f.sessions.appAliases(), [{ app: `local_${f.id}`, cli: [f.id, "ffffffff-ffff-4fff-8fff-ffffffffffff"], host: [] }]);
+  const broken = appNativeModFixture(t, 500, { onListed: () => { throw new Error("shadow failed") } });
+  assert.deepEqual(broken.sessions.list().map(s => s.id), [broken.id], "a failing observer leaves the list as it was");
 });
 
 for (const order of ["report-first", "transcript-first"] as const) test(`an app-created session delivers through the mod exactly once with ${order}`, async t => {

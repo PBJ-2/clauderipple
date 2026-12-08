@@ -117,7 +117,8 @@ const LEASE = /^[\w-]{1,64}$/;
 const MARKS: ReadonlySet<string> = new Set(["needs_input", "failed", "working", "unread", "idle", "unknown"]);
 const SECTION_KINDS: ReadonlySet<string> = new Set(["pinned", "routines", "sessions", "manual", "other"]);
 
-function validRow(value: unknown): value is AppDirectoryRow {
+/** One directory row, its allowlisted fields only (the host also checks its own cache's rows with this when it reads them back). */
+export function validAppRow(value: unknown): value is AppDirectoryRow {
   if (!isRecord(value) || !only(value, ["id", "title", "cwd", "archived", "activityAt", "state", "group", "pinned", "nestedUnder", "sideChat", "running", "live"])) return false;
   if (typeof value.id !== "string" || !APP_ID.test(value.id) || typeof value.archived !== "boolean" || typeof value.pinned !== "boolean") return false;
   if (value.title !== undefined && !(typeof value.title === "string" && value.title.length <= 200)) return false;
@@ -134,7 +135,7 @@ function validRow(value: unknown): value is AppDirectoryRow {
   return true;
 }
 
-function validSection(value: unknown): value is AppSection {
+export function validAppSection(value: unknown): value is AppSection {
   if (!isRecord(value) || !only(value, ["id", "kind", "name", "order", "collapsed", "shown", "count"])) return false;
   if (typeof value.id !== "string" || !APP_ID.test(value.id) || typeof value.kind !== "string" || !SECTION_KINDS.has(value.kind)) return false;
   if (typeof value.name !== "string" || value.name.length > 200 || typeof value.order !== "number" || !Number.isFinite(value.order)) return false;
@@ -160,9 +161,9 @@ function validReport(raw: Record<string, unknown>): raw is Record<string, unknow
   if (!isTime(raw.seq) || raw.seq < 1 || (raw.mode !== "full" && raw.mode !== "delta") || !isTime(raw.observedAt) || typeof raw.capped !== "boolean" || !isTime(raw.limit)) return false;
   const complete = raw.complete;
   if (!isRecord(complete) || !only(complete, ["rows", "sections"]) || typeof complete.rows !== "boolean" || typeof complete.sections !== "boolean") return false;
-  if (!Array.isArray(raw.rows) || raw.rows.length > APPSTATE_ROWS_MAX || !raw.rows.every(validRow)) return false;
+  if (!Array.isArray(raw.rows) || raw.rows.length > APPSTATE_ROWS_MAX || !raw.rows.every(validAppRow)) return false;
   if (new Set(raw.rows.map(row => row.id)).size !== raw.rows.length) return false;
-  if (raw.sections !== undefined && (!Array.isArray(raw.sections) || raw.sections.length > APPSTATE_SECTIONS_MAX || !raw.sections.every(validSection))) return false;
+  if (raw.sections !== undefined && (!Array.isArray(raw.sections) || raw.sections.length > APPSTATE_SECTIONS_MAX || !raw.sections.every(validAppSection))) return false;
   return true;
 }
 

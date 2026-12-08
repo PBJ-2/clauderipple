@@ -3,6 +3,9 @@
 // class in test/mod/desktop-state.test.ts.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { APPSTATE_BEAT_MS, AppSessionDirectory, MISSED_BEATS } from "../src/app-session-directory.ts";
 import { clientFeatures, clientSessions } from "../src/client-compat.ts";
 import type { AppDirectoryRow, AppStateHello, AppStateReport, SessionSummary } from "../src/protocol.ts";
@@ -127,6 +130,170 @@ test("freshness needs the lease and a recent report: a silent reporter's rows go
   assert.equal(dir.fresh(dir.record("local_x")!), false, "the lease lapsed");
   const status = dir.status() as { scopes: { desktop: { fresh: number; records: number; reporter: { held: boolean } } } };
   assert.deepEqual([status.scopes.desktop.fresh, status.scopes.desktop.records, status.scopes.desktop.reporter.held], [0, 2, false]);
+  // A new holder: the old holder's rows are not current under it until its own first full.
+  const next = answer(dir.hello(hello("p-b", "local_b", "cli-b"))).lease!;
+  assert.equal(dir.fresh(dir.record("local_x")!), false);
+  dir.report({ ...report(dir, next, 1, [row("local_x")]), producer: "p-b" });
+  assert.equal(dir.fresh(dir.record("local_x")!), true);
+});
+
+// ---- the last-known cache, the alias import, the shadow comparison (package 2) ------------------------------------
+
+function tempFile(t: import("node:test").TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-directory-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, "app-directory.json");
+}
+
+test("a restarted host reads its last-known cache as stale, never fresh, until a new baseline arrives", t => {
+  const file = tempFile(t);
+  const at = clock();
+  const first = directory(at, { file });
+  const lease = answer(first.dir.hello(hello("p-a", "local_a", "cli-1"))).lease!;
+  first.dir.hello(hello("p-a", "local_a", "cli-2", 1, lease));
+  first.dir.report({ ...report(first.dir, lease, 1, [row("local_a", { title: "private title", pinned: true }), row("local_b")]), sections: [{ id: "g", kind: "manual", name: "G", order: 0 }] });
+  first.dir.flush();
+  const saved = fs.readFileSync(file, "utf8");
+  assert.ok(!saved.includes("p-a") && !saved.includes(lease), "no producer or lease in the cache");
+  assert.equal((fs.statSync(file).mode & 0o777).toString(8), "600");
+  at.now += 60_000;
+  const second = directory(at, { file });
+  const restored = second.dir.record("local_a")!;
+  assert.deepEqual([restored.restored, restored.row!.title, restored.row!.pinned, restored.cliAliases, restored.bindingGeneration], [true, "private title", true, ["cli-1"], 2]);
+  assert.equal(second.dir.fresh(restored), false, "the cache is never a current observation");
+  assert.equal(second.dir.records().filter(record => second.dir.fresh(record)).length, 0);
+  assert.deepEqual(second.dir.sections(), [{ id: "g", kind: "manual", name: "G", order: 0 }]);
+  const status = second.dir.status() as { scopes: { desktop: { restored: number; fresh: number; reporter: unknown } } };
+  assert.deepEqual([status.scopes.desktop.restored, status.scopes.desktop.fresh, status.scopes.desktop.reporter], [2, 0, null]);
+  // The same CLI naming itself again after the restart moves nothing; a report under the new lease makes the rows fresh.
+  const again = answer(second.dir.hello(hello("p-a2", "local_a", "cli-2", 1))).lease!;
+  assert.equal(second.dir.record("local_a")!.bindingGeneration, 2);
+  assert.equal(second.dir.fresh(second.dir.record("local_a")!), false, "a hello is no directory observation");
+  second.dir.report({ ...report(second.dir, again, 1, [row("local_a")]), producer: "p-a2" });
+  assert.equal(second.dir.fresh(second.dir.record("local_a")!), true);
+  assert.equal(second.dir.fresh(second.dir.record("local_b")!), false, "a row the new baseline did not carry stays not current");
+  assert.equal(second.dir.records().length, 2, "and is kept");
+});
+
+test("an unreadable cache is no cache, said once", t => {
+  const file = tempFile(t);
+  fs.writeFileSync(file, "{ not json");
+  const { dir, lines } = directory(clock(), { file });
+  assert.deepEqual([dir.records().length, lines], [0, ["[app state] last-known cache unreadable; starting without it"]]);
+  fs.writeFileSync(file, JSON.stringify({ schema: 99, scopes: { desktop: { records: [{ app: "local_a" }] } } }));
+  assert.equal(directory(clock(), { file }).dir.records().length, 0, "a cache of another schema is not read");
+  // Read back through the wire's allowlist: a row or a section with anything else in it does not come back.
+  fs.writeFileSync(file, JSON.stringify({ schema: 1, scopes: { desktop: { records: [{ app: "local_a", row: { ...row("local_a"), pid: 4242 } }, { app: "local_b", row: row("local_b") }],
+    sections: [{ id: "g", kind: "manual", name: "G", order: 0, members: ["x"] }] } } }));
+  const read = directory(clock(), { file }).dir;
+  assert.deepEqual([read.record("local_a")!.row, read.record("local_b")!.row!.id, read.sections()], [undefined, "local_b", null]);
+});
+
+test("the host's own aliases are imported once, merged, with disputed ids kept for both; the flag survives a restart", t => {
+  const file = tempFile(t);
+  const { dir, lines } = directory(clock(), { file });
+  dir.hello(hello("p-a", "local_a", "cli-now"));
+  const entries = [{ app: "local_a", cli: ["cli-old", "cli-now"], host: ["rec-1"] }, { app: "local_b", cli: ["cli-b"], host: ["rec-1", "rec-2"] }];
+  assert.equal(dir.importAliases(entries), 2);
+  assert.deepEqual([dir.record("local_a")!.cliAliases, dir.record("local_a")!.hostAliases], [["cli-old"], ["rec-1"]], "the current CLI id is the binding, not an alias");
+  assert.deepEqual(dir.record("local_b")!.hostAliases, ["rec-1", "rec-2"], "an id two app sessions claim stays with both");
+  assert.deepEqual((dir.status() as { aliases: unknown }).aliases, { imported: true, disputed: 1 });
+  assert.match(lines.at(-1)!, /imported the host's aliases for 2 app sessions \(1 ids claimed by two, both kept\)/);
+  assert.equal(dir.importAliases([{ app: "local_c", cli: ["x"], host: [] }]), 0, "once");
+  assert.equal(dir.record("local_c"), undefined);
+  const restarted = directory(clock(), { file }).dir;
+  assert.equal(restarted.importAliases(entries), 0, "the flag is kept with the cache");
+  assert.deepEqual(restarted.record("local_b")!.hostAliases, ["rec-1", "rec-2"]);
+  // A crash before the write leaves no flag: the import runs again, to the same result.
+  const crashed = directory(clock()).dir;
+  crashed.importAliases(entries);
+  crashed.importAliases(entries);
+  assert.deepEqual(crashed.record("local_a")!.cliAliases, ["cli-old", "cli-now"]);
+});
+
+/** A list row as Sessions.list() projects a Claude app session. */
+const listed = (id: string, app: string | undefined, extra: Partial<SessionSummary> = {}): SessionSummary => ({
+  id, title: app ? app.toUpperCase() : id, cwd: "/w", model: "m", effort: null, state: "idle", pending: 0, createdAt: 1, updatedAt: 2, lastSeq: 0, epoch: "e",
+  ...(app ? { appSessionId: app, origin: "desktop" as const } : {}), unread: false, group: "sidebar:ungrouped", order: 0, attention: null, ...extra,
+});
+
+test("the shadow counts mismatches by category and how long they stand, over current rows only, and logs counts alone", () => {
+  const { dir, at, lines } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report({ ...report(dir, lease, 1, [
+    row("local_a", { title: "Same", state: "unread" }), row("local_b", { title: "PC title", state: "working", pinned: true }), row("local_c", { state: "needs_input" }),
+    row("local_d", { state: "failed", archived: true }), row("local_e", { state: "unknown" }), row("local_hidden", { group: { id: "g-hidden", name: "H" } }),
+    row("local_missing"),
+  ]), sections: [{ id: "g-hidden", kind: "manual", name: "H", order: 0, shown: false }] });
+  const rows = [
+    listed("s-a", "local_a", { title: "Same", unread: true }),
+    listed("s-b", "local_b", { title: "Phone title", state: "idle", group: "sidebar:pinned" }),
+    listed("s-c", "local_c", { attention: { reason: "permission", at: 1 } }),
+    listed("s-d", "local_d", { state: "error", archived: true }),
+    listed("s-e", "local_e"),
+    listed("s-x", "local_unreported"),
+    listed("s-dup", "local_a", { title: "Same", unread: true }),
+    listed("terminal", undefined),
+  ];
+  dir.observeList(rows);
+  type Status = { shadow: { compared: number; notCurrent: number; rows: number; mismatches: Record<string, Record<string, number>> } };
+  let shadow = (dir.status() as Status).shadow;
+  assert.deepEqual([shadow.rows, shadow.compared, shadow.notCurrent], [8, 5, 0]);
+  assert.deepEqual(shadow.mismatches, { title: { "<10s": 1 }, state: { "<10s": 1 }, missingInDirectory: { "<10s": 1 }, missingInList: { "<10s": 1 }, duplicateInList: { "<10s": 1 } },
+    "B's title and mark differ; a listed app session the app's whole list left out; the hidden section's row is left out on purpose; an unknown mark is not compared");
+  // The holder renews its lease every beat, as its mod does.
+  const pass = (ms: number) => { for (let left = ms; left > 0; left -= APPSTATE_BEAT_MS) { at.now += Math.min(left, APPSTATE_BEAT_MS); dir.hello(hello("p-a", "local_a", "cli-a", 0, lease)); } };
+  // Throttled: a list a moment later is not compared again; later, the ages move on.
+  at.now += 1_000;
+  dir.observeList(rows);
+  pass(30_000);
+  dir.report(report(dir, lease, 2, [], { mode: "delta" }));
+  dir.observeList(rows.filter(r => r.id !== "s-dup"));
+  shadow = (dir.status() as Status).shadow;
+  assert.deepEqual(shadow.mismatches, { title: { "<1m": 1 }, state: { "<1m": 1 }, missingInDirectory: { "<1m": 1 }, missingInList: { "<1m": 1 } });
+  // B agrees again: its mismatches are dropped, not aged.
+  dir.report(report(dir, lease, 3, [row("local_b", { title: "Phone title", state: "idle", pinned: true })], { mode: "delta" }));
+  pass(10_000);
+  dir.observeList(rows.filter(r => r.id !== "s-dup"));
+  assert.deepEqual((dir.status() as Status).shadow.mismatches, { missingInDirectory: { "<1m": 1 }, missingInList: { "<1m": 1 } });
+  // A capped list says nothing about what it left out: the unreported row is merely not current. Rows of the old baseline
+  // it did not carry are no longer compared; the one it carried and the host's list lacks is.
+  dir.report(report(dir, lease, 4, [row("local_a", { title: "Same", state: "unread" })], { capped: true, complete: { rows: false, sections: true } }));
+  pass(10_000);
+  dir.observeList([listed("s-x", "local_unreported")]);
+  assert.deepEqual([(dir.status() as Status).shadow.notCurrent, (dir.status() as Status).shadow.mismatches], [1, { missingInList: { "<10s": 1 } }]);
+  // Counts only, anywhere they are told.
+  const told = JSON.stringify(dir.status()) + lines.join("\n");
+  for (const leaked of ["PC title", "Phone title", "local_", "cli-a", lease]) assert.ok(!told.includes(leaked), leaked);
+  assert.match(lines.find(line => line.startsWith("[app state] shadow:"))!, /^\[app state\] shadow: 5 compared, 0 not current; title <10s:1; state <10s:1; missingInDirectory <10s:1; missingInList <10s:1; duplicateInList <10s:1$/);
+});
+
+test("rows of a reporter gone quiet are not compared: stale data is no mismatch", () => {
+  const { dir, at } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report(report(dir, lease, 1, [row("local_a", { title: "old" })]));
+  at.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  dir.observeList([listed("s-a", "local_a", { title: "new" })]);
+  const shadow = (dir.status() as { shadow: { compared: number; notCurrent: number; mismatches: object } }).shadow;
+  assert.deepEqual([shadow.compared, shadow.notCurrent, shadow.mismatches], [0, 1, {}]);
+});
+
+test("exactly one record for an app session through two clears, a leader change and a restart", t => {
+  const file = tempFile(t);
+  const at = clock();
+  let { dir } = directory(at, { file });
+  const a1 = answer(dir.hello(hello("p-a", "local_a", "cli-1"))).lease!;
+  dir.report(report(dir, a1, 1, [row("local_a"), row("local_b")]));
+  dir.hello(hello("p-a", "local_a", "cli-2", 1, a1));
+  dir.hello(hello("p-a", "local_a", "cli-3", 2, a1));
+  at.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  const b1 = answer(dir.hello(hello("p-b", "local_b", "cli-b"))).lease!;
+  dir.report({ ...report(dir, b1, 1, [row("local_a", { title: "after the leader moved" }), row("local_b")]), producer: "p-b" });
+  dir.flush();
+  dir = directory(at, { file }).dir;
+  dir.hello(hello("p-a", "local_a", "cli-4", 3));
+  assert.deepEqual(dir.records().map(record => record.app).sort(), ["local_a", "local_b"]);
+  assert.deepEqual([dir.record("local_a")!.cliAliases, dir.record("local_a")!.binding!.cli, dir.record("local_a")!.row!.title], [["cli-1", "cli-2", "cli-3"], "cli-4", "after the leader moved"]);
 });
 
 // ---- old phones --------------------------------------------------------------------------------

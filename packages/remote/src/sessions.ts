@@ -202,6 +202,8 @@ export interface SessionsOptions {
   settingsJobExpiryMs?: number;
   /** Optional file-notification boundary; polling remains authoritative when unavailable. */
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
+  /** Each list as it was projected, for the app directory's shadow comparison (phase 3): it reads, never changes, the list. */
+  onListed?: (rows: readonly SessionSummary[]) => void;
 }
 
 /** An async iterable the SDK reads user messages from; a session's query lives as long as it. */
@@ -1080,7 +1082,7 @@ export class Sessions {
     // A record's current CLI id is that row's too (it is never listed apart from it): a phone or link that names the
     // conversation by its CLI id finds the row.
     for (const r of this.records.values()) if (r.sdkSessionId && r.sdkSessionId !== r.id) takenOver.set(r.id, [...(takenOver.get(r.id) ?? []), r.sdkSessionId]);
-    return listed.map(s => {
+    const result = listed.map(s => {
       const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
       const taken = takenOver.get(s.id);
       // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
@@ -1091,6 +1093,32 @@ export class Sessions {
       const { supersedes: _, ...rest } = read;
       return supersedes.length ? { ...rest, supersedes } : rest;
     });
+    // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
+    try { this.opts.onListed?.(result); } catch { /* shadow only */ }
+    return result;
+  }
+
+  /**
+   * What the host's own records tie to each Claude app session (phase 3, the app directory's one-time import): the CLI
+   * ids the app's sidebar row names now and left before, the host records holding those ids, and the ids converge folded
+   * into those records (which lead to them). Read from the files as the list is; empty without the app's sidebar.
+   */
+  appAliases(): { app: string; cli: string[]; host: string[] }[] {
+    // Read afresh: this runs once, and a cached read may be up to 3 s behind the app's files.
+    const rows = this.sidebar?.read(0);
+    if (!rows) return [];
+    const entries = new Map<string, { cli: Set<string>; host: Set<string> }>();
+    for (const row of new Set([...rows.sessions.values(), ...rows.cleared.values()])) {
+      if (!row.sessionId.startsWith("local_")) continue;
+      const entry = entries.get(row.sessionId) ?? { cli: new Set<string>(), host: new Set<string>() };
+      for (const cli of [...row.prior, ...(row.cliSessionId ? [row.cliSessionId] : [])]) entry.cli.add(cli);
+      entries.set(row.sessionId, entry);
+    }
+    for (const entry of entries.values()) {
+      for (const r of this.records.values()) if (r.sdkSessionId && entry.cli.has(r.sdkSessionId)) entry.host.add(r.id);
+      for (const id of this.retired) if (entry.host.has(this.followed(id))) entry.host.add(id);
+    }
+    return [...entries].map(([app, entry]) => ({ app, cli: [...entry.cli], host: [...entry.host] }));
   }
 
   groups(): string[] | undefined {

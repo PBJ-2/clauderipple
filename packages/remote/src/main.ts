@@ -230,8 +230,9 @@ async function runHost(): Promise<void> {
   const activitySweep = setInterval(() => activity.sweep(), 5_000);
   activitySweep.unref();
   // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): shadow only, read by nothing a
-  // phone sees. The reporter reads every ~2 s while a phone is connected.
-  const appDirectory = new AppSessionDirectory({ log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
+  // phone sees. The reporter reads every ~2 s while a phone is connected. Its last-known cache is never fresh after a
+  // restart; the host's list is compared with it as it goes out (counts in /local/status `appState.shadow`).
+  const appDirectory = new AppSessionDirectory({ file: path.join(dir, "app-directory.json"), log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
   sessions = new Sessions({
     dir, router, permissions,
     desktopProjects: path.join(os.homedir(), ".claude", "projects"),
@@ -256,6 +257,7 @@ async function runHost(): Promise<void> {
     onConversation: (id, cli) => activity.restart(id, cli),
     // A record folded into another (one app session, one row): phones on the old id are sent nothing more of it.
     onRetired: from => server?.retire(from),
+    onListed: rows => appDirectory.observeList(rows),
   });
   const live = sessions;
   const host: HostServer = new HostServer({
@@ -297,6 +299,9 @@ async function runHost(): Promise<void> {
   // must fail to bind before it can append to the running host's session logs.
   try { permissions.open(); live.recover(); }
   catch (error) { await host.close(); throw error; }
+  // Once ever (the flag is kept with the directory's cache): the aliases the host's own records already hold.
+  try { appDirectory.importAliases(live.appAliases()); }
+  catch (error) { log(`[app state] alias import put off: ${error instanceof Error ? error.name : "error"}`); }
   power.update(live.busy());
   // Advisory: says whether the engine's plugin API still matches what the mod was reviewed against.
   // Whatever goes wrong in it, the host keeps serving.
@@ -328,6 +333,7 @@ async function runHost(): Promise<void> {
   const stop = (code = 0): void => {
     engineContract?.stop();
     clearInterval(activitySweep);
+    appDirectory.flush();
     power.release();
     watch.stop();
     relayHost?.stop();

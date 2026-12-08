@@ -13,9 +13,17 @@
 // Reports are sequenced per lease: a repeat or an older one is ignored, a delta after a gap is refused until the next
 // full (the mod sends one). A row a delta leaves out is unchanged; a row missing from a full is unknown, never gone (the
 // list is capped and has no cursor), so nothing here deletes a record on the strength of a list.
+//
+// Package 2 (shadow): what was last accepted is kept on disk (`app-directory.json`, the host's last-known cache) and
+// read back at start as restored, never fresh; the host's own aliases (the app's sidebar rows, the records that follow
+// them, ids folded by converge) are imported once; and the host's list as Sessions.list() projects it is compared with
+// the directory (`observeList`): mismatch counts by category and age only, in the host status and one bounded log line.
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { APPSTATE_SECTIONS_MAX, validAppRow, validAppSection } from "./desktop-observation.ts";
 import type { AppStateHost } from "./local-control.ts";
-import type { AppDirectoryRow, AppSection, AppStateHello, AppStateReport } from "./protocol.ts";
+import type { AppDirectoryRow, AppSection, AppStateHello, AppStateReport, SessionSummary } from "./protocol.ts";
 
 /** The mods' hello cadence the host expects (desktop-state.ts APPSTATE_BEAT_MS), and how many may be missed. */
 export const APPSTATE_BEAT_MS = 5_000;
@@ -31,6 +39,26 @@ export const DEFAULT_SCOPE = "desktop";
 const RECORDS_MAX = 2_000;
 /** Earlier CLI ids (and host record ids) kept per app session. */
 const ALIASES_MAX = 16;
+const CACHE_SCHEMA = 1;
+/** Writes of the cache are put off this long, so a burst of reports is one write. */
+const SAVE_DELAY_MS = 2_000;
+/** The shadow comparison runs at most this often (on the list the host projects anyway; it never asks for one). */
+export const SHADOW_EVERY_MS = 5_000;
+/** Its log line, when the counts changed, at most this often. */
+const SHADOW_LOG_MS = 60_000;
+export type ShadowCategory = "title" | "state" | "unread" | "archived" | "pinned" | "missingInDirectory" | "missingInList" | "duplicateInList";
+/** How long a mismatch has stood: a transient one (the two sources read moments apart) apart from a lasting one. */
+export type ShadowAge = "<10s" | "<1m" | "<10m" | ">=10m";
+const AGES: readonly [number, ShadowAge][] = [[10_000, "<10s"], [60_000, "<1m"], [600_000, "<10m"]];
+const ageOf = (ms: number): ShadowAge => AGES.find(([limit]) => ms < limit)?.[1] ?? ">=10m";
+/** The log line's fixed order. */
+const CATEGORIES: readonly ShadowCategory[] = ["title", "state", "unread", "archived", "pinned", "missingInDirectory", "missingInList", "duplicateInList"];
+const AGES_SHOWN: readonly ShadowAge[] = ["<10s", "<1m", "<10m", ">=10m"];
+/** The mark buckets both lists can say, the phone's attention groups as the app's sidebar dots. */
+type Bucket = "needs_input" | "failed" | "working" | "idle";
+
+/** What the host's own records tie to one app session, for the one-time import. */
+export interface AliasEntry { app: string; cli: string[]; host: string[] }
 
 export interface Binding { producer: string; cli: string; generation: number; at: number }
 export interface DirectoryRecord {
@@ -47,12 +75,18 @@ export interface DirectoryRecord {
   bindingGeneration: number;
   /** CLI ids this app session held before (oldest first) */
   cliAliases: string[];
+  /** host record ids that stood for this app session (imported once from Sessions: records, folds) */
+  hostAliases: string[];
+  /** read from the last-known cache at start and not observed since: never fresh */
+  restored?: true;
 }
 
 interface Lease { id: string; producer: string; scope: string; grantedAt: number; renewedAt: number; seq: number; baseline: number }
 interface ScopeState { records: Map<string, DirectoryRecord>; sections: AppSection[] | null; sectionsAt: number | null; reportAt: number | null; fullAt: number | null; baseline: number; capped: boolean; complete: boolean }
 
 export interface DirectoryOptions {
+  /** the last-known cache (host dir / app-directory.json); none: memory only */
+  file?: string;
   now?: () => number;
   log?: (line: string) => void;
   /** whether a phone is connected now: the reporter reads every ~2 s then, every ~20 s otherwise */
@@ -73,11 +107,123 @@ export class AppSessionDirectory implements AppStateHost {
   private readonly scopes = new Map<string, ScopeState>();
   /** refused or ignored pushes, by kind (status counts only) */
   readonly counts = { superseded: 0, gap: 0, duplicate: 0, epoch: 0, duplicateCli: 0, staleHello: 0 };
+  /** the host's own aliases were imported (persisted with the cache, so the import runs once) */
+  private aliasesImported = false;
+  /** ids two app sessions both claimed in the import: both mappings are kept */
+  private disputed = 0;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private shadowAt = -Infinity;
+  private shadowLoggedAt = -Infinity;
+  private shadowLine = "";
+  /** when each mismatch (app id + category) was first seen; dropped once it agrees again */
+  private readonly mismatchSince = new Map<string, number>();
+  private shadowResult: { comparedAgoAt: number; rows: number; compared: number; skippedStale: number; mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> } | null = null;
 
   constructor(opts: DirectoryOptions = {}) {
     this.opts = opts;
     this.beatMs = opts.beatMs ?? APPSTATE_BEAT_MS;
     this.epoch = (opts.token ?? token)();
+    this.load();
+  }
+
+  // ---- the last-known cache ------------------------------------------------------------------
+
+  /** Reads the cache once, at start: every record restored, none fresh. An unreadable cache is no cache. */
+  private load(): void {
+    if (!this.opts.file) return;
+    let raw: unknown;
+    try { raw = JSON.parse(fs.readFileSync(this.opts.file, "utf8")) as unknown; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.opts.log?.(`[app state] last-known cache unreadable; starting without it`);
+      return;
+    }
+    const value = raw && typeof raw === "object" ? raw as { schema?: unknown; aliasesImported?: unknown; scopes?: unknown } : null;
+    if (!value || value.schema !== CACHE_SCHEMA || !value.scopes || typeof value.scopes !== "object") return;
+    this.aliasesImported = value.aliasesImported === true;
+    const id = /^[\w-]{1,100}$/;
+    const strings = (list: unknown, max: number): string[] => Array.isArray(list) ? list.filter((item): item is string => typeof item === "string" && item.length <= 200).slice(-max) : [];
+    for (const [name, saved] of Object.entries(value.scopes as Record<string, unknown>)) {
+      if (!id.test(name) || !saved || typeof saved !== "object") continue;
+      const { records, sections } = saved as { records?: unknown; sections?: unknown };
+      const state = this.scope(name);
+      // Read back through the same allowlist the wire uses: a cache edited or cut by hand brings nothing else in.
+      if (Array.isArray(sections) && sections.length <= APPSTATE_SECTIONS_MAX && sections.every(validAppSection)) state.sections = sections;
+      for (const item of Array.isArray(records) ? records.slice(0, RECORDS_MAX) : []) {
+        if (!item || typeof item !== "object") continue;
+        const record = item as Partial<DirectoryRecord>;
+        if (typeof record.app !== "string" || !id.test(record.app)) continue;
+        const binding = record.binding;
+        state.records.set(record.app, {
+          scope: name, app: record.app, restored: true,
+          ...(validAppRow(record.row) && record.row.id === record.app ? { row: record.row } : {}),
+          ...(typeof record.rowAt === "number" ? { rowAt: record.rowAt } : {}),
+          // The last binding comes back as it was, dated as it was: no mod named it in this run, so it is not current
+          // (bind() counts a CLI id as held only within MISSED_BEATS), and the same CLI naming it again moves nothing.
+          ...(binding && typeof binding.cli === "string" && typeof binding.generation === "number" && typeof binding.at === "number"
+            ? { binding: { producer: "", cli: binding.cli, generation: binding.generation, at: binding.at } } : {}),
+          bindingGeneration: typeof record.bindingGeneration === "number" ? record.bindingGeneration : 0,
+          cliAliases: strings(record.cliAliases, ALIASES_MAX), hostAliases: strings(record.hostAliases, ALIASES_MAX),
+        });
+      }
+    }
+  }
+
+  /** The cache is written a moment after a change (one write for a burst), atomically. */
+  private scheduleSave(): void {
+    if (!this.opts.file || this.saveTimer) return;
+    this.saveTimer = setTimeout(() => { this.saveTimer = null; this.flush(); }, SAVE_DELAY_MS);
+    this.saveTimer.unref?.();
+  }
+
+  /** Writes the cache now (host shutdown, tests). Only allowlisted row fields are in it: what the report carried. */
+  flush(): void {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    const file = this.opts.file;
+    if (!file) return;
+    const scopes: Record<string, unknown> = {};
+    for (const [name, state] of this.scopes) {
+      scopes[name] = {
+        records: [...state.records.values()].map(record => ({
+          app: record.app, ...(record.row ? { row: record.row, rowAt: record.rowAt } : {}), bindingGeneration: record.bindingGeneration,
+          cliAliases: record.cliAliases, hostAliases: record.hostAliases, ...(record.binding ? { binding: { cli: record.binding.cli, generation: record.binding.generation, at: record.binding.at } } : {}),
+        })),
+        ...(state.sections ? { sections: state.sections } : {}),
+      };
+    }
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const temp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify({ schema: CACHE_SCHEMA, savedAt: this.now(), aliasesImported: this.aliasesImported, scopes }), { mode: 0o600 });
+      fs.renameSync(temp, file);
+    } catch (error) { this.opts.log?.(`[app state] last-known cache not written: ${(error as NodeJS.ErrnoException).code ?? "error"}`); }
+  }
+
+  // ---- aliases from the host's own records, once ------------------------------------------------
+
+  /**
+   * Takes the host's own app-session aliases once (Sessions.appAliases: the sidebar rows' CLI ids, the records that hold
+   * them, the ids converge folded into those). Idempotent: merged, never replacing; the flag is written with the cache, so
+   * a crash before the write imports again (to the same result). An id two app sessions claim stays with both (counted).
+   * Returns how many app sessions it touched; 0 once imported.
+   */
+  importAliases(entries: readonly AliasEntry[]): number {
+    if (this.aliasesImported) return 0;
+    const owners = new Map<string, Set<string>>();
+    for (const entry of entries) for (const id of [...entry.cli, ...entry.host]) owners.set(id, (owners.get(id) ?? new Set()).add(entry.app));
+    this.disputed += [...owners.values()].filter(apps => apps.size > 1).length;
+    let touched = 0;
+    for (const entry of entries) {
+      if (!/^[\w-]{1,100}$/.test(entry.app)) continue;
+      const record = this.ensure(DEFAULT_SCOPE, entry.app);
+      const merge = (into: string[], ids: readonly string[]): string[] => [...new Set([...into, ...ids.filter(id => id.length <= 200)])].slice(-ALIASES_MAX);
+      record.cliAliases = merge(record.cliAliases, entry.cli.filter(id => id !== record.binding?.cli));
+      record.hostAliases = merge(record.hostAliases, entry.host);
+      touched++;
+    }
+    this.aliasesImported = true;
+    this.flush();
+    if (touched) this.opts.log?.(`[app state] imported the host's aliases for ${touched} app sessions${this.disputed ? ` (${this.disputed} ids claimed by two, both kept)` : ""}`);
+    return touched;
   }
 
   private now(): number { return (this.opts.now ?? Date.now)(); }
@@ -92,7 +238,7 @@ export class AppSessionDirectory implements AppStateHost {
     const records = this.scope(scope).records;
     let record = records.get(app);
     if (!record) {
-      record = { scope, app, bindingGeneration: 0, cliAliases: [] };
+      record = { scope, app, bindingGeneration: 0, cliAliases: [], hostAliases: [] };
       records.set(app, record);
       this.evict(records);
     }
@@ -147,6 +293,7 @@ export class AppSessionDirectory implements AppStateHost {
     if (!was || was.cli !== body.cli) {
       record.bindingGeneration++;
       if (was?.cli && !record.cliAliases.includes(was.cli)) record.cliAliases = [...record.cliAliases, was.cli].slice(-ALIASES_MAX);
+      this.scheduleSave();
     }
     record.binding = { producer: body.producer, cli: body.cli!, generation: body.generation!, at: now };
   }
@@ -169,21 +316,108 @@ export class AppSessionDirectory implements AppStateHost {
       record.row = row;
       record.rowAt = now;
       record.rowBaseline = state.baseline;
+      delete record.restored;
     }
     if (body.sections) { state.sections = body.sections; state.sectionsAt = now; }
     state.reportAt = now;
     if (body.mode === "full") { state.fullAt = now; state.capped = body.capped; state.complete = body.complete.rows && !body.capped; }
+    if (body.rows.length || body.sections) this.scheduleSave();
     return { status: 200, body: { ok: true } };
   }
 
   /**
-   * Whether a record's row is a current observation: its scope's lease stands, a report came recently, and the row was
-   * in the baseline the latest deltas follow (or changed since). A row only ever seen beyond a capped list is not.
+   * Whether a record's row is a current observation: its scope's lease stands and has sent its baseline, a report came
+   * recently, and the row was in the baseline the latest deltas follow (or changed since). A row only ever seen beyond a
+   * capped list is not, nor a row of the cache read at start.
    */
   fresh(record: DirectoryRecord, now = this.now()): boolean {
     const state = this.scopes.get(record.scope);
-    return !!record.row && !!state && this.alive(this.leases.get(record.scope), now) && state.reportAt !== null && now - state.reportAt <= REPORT_FRESH_MS
-      && record.rowBaseline === state.baseline;
+    const lease = this.leases.get(record.scope);
+    // A new holder's lease has no baseline until its first full: the old holder's rows are not current under it.
+    return !!record.row && !record.restored && !!state && this.alive(lease, now) && lease.baseline > 0 && lease.baseline === state.baseline
+      && state.reportAt !== null && now - state.reportAt <= REPORT_FRESH_MS && record.rowBaseline === state.baseline;
+  }
+
+  // ---- shadow comparison with the host's own list ------------------------------------------------
+
+  /**
+   * The list the host has just projected (Sessions.list(), for a phone or a push): compared with the directory at most
+   * every SHADOW_EVERY_MS. It never asks for a list of its own, and it never changes one.
+   */
+  observeList(rows: readonly SessionSummary[]): void {
+    const now = this.now();
+    if (now - this.shadowAt < SHADOW_EVERY_MS) return;
+    this.shadowAt = now;
+    try { this.compare(rows, now); }
+    catch (error) { this.opts.log?.(`[app state] shadow comparison failed: ${error instanceof Error ? error.name : "error"}`); }
+  }
+
+  /** The legacy row's mark, in the app's buckets. */
+  private static legacyBucket(row: SessionSummary): Bucket {
+    const reason = row.attention?.reason;
+    if (reason === "permission" || reason === "question" || row.state === "waiting" || row.pending > 0) return "needs_input";
+    if (reason === "failed" || row.state === "error") return "failed";
+    if (row.state === "running" || row.state === "starting" || row.background) return "working";
+    return "idle";
+  }
+
+  /** Counts where the directory and the host's list disagree about an app session, by category and how long it has. */
+  private compare(rows: readonly SessionSummary[], now: number): void {
+    const scope = DEFAULT_SCOPE;
+    const state = this.scopes.get(scope);
+    const seen = new Set<string>();
+    const mismatched = new Set<string>();
+    let compared = 0, skippedStale = 0;
+    const mark = (app: string, category: ShadowCategory): void => { mismatched.add(`${app}\u0000${category}`); };
+    for (const row of rows) {
+      const app = row.appSessionId;
+      if (!app) continue;
+      // One app session, one row (design §4 package 2): a second row naming it is a mismatch of its own.
+      if (seen.has(app)) { mark(app, "duplicateInList"); continue; }
+      seen.add(app);
+      const record = state?.records.get(app);
+      if (!record?.row || !this.fresh(record, now)) {
+        // Missing only counts against a list the app said was whole; otherwise it is merely not seen yet.
+        if (state?.complete && this.alive(this.leases.get(scope), now) && !record?.row) mark(app, "missingInDirectory");
+        else skippedStale++;
+        continue;
+      }
+      compared++;
+      const dir = record.row;
+      if (dir.title !== undefined && dir.title.trim() && dir.title.trim() !== row.title.trim()) mark(app, "title");
+      if (dir.archived !== !!row.archived) mark(app, "archived");
+      if (dir.pinned !== (row.group === "sidebar:pinned")) mark(app, "pinned");
+      if (dir.state !== undefined && dir.state !== "unknown") {
+        if ((dir.state === "unread") !== !!row.unread) mark(app, "unread");
+        const bucket: Bucket = dir.state === "unread" ? "idle" : dir.state;
+        if (bucket !== AppSessionDirectory.legacyBucket(row)) mark(app, "state");
+      }
+    }
+    // A current app row the host's list leaves out; a row filed in a section the person hid is left out on purpose.
+    const hidden = new Set((state?.sections ?? []).filter(section => section.shown === false).map(section => section.id));
+    for (const record of state?.records.values() ?? []) {
+      if (seen.has(record.app) || !record.row || record.row.archived || record.row.sideChat || !this.fresh(record, now)) continue;
+      if (record.row.group && hidden.has(record.row.group.id)) continue;
+      mark(record.app, "missingInList");
+    }
+    for (const key of [...this.mismatchSince.keys()]) if (!mismatched.has(key)) this.mismatchSince.delete(key);
+    const mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> = {};
+    for (const key of mismatched) {
+      if (!this.mismatchSince.has(key)) this.mismatchSince.set(key, now);
+      const category = key.slice(key.indexOf("\u0000") + 1) as ShadowCategory;
+      const age = ageOf(now - this.mismatchSince.get(key)!);
+      const byAge = mismatches[category] ??= {};
+      byAge[age] = (byAge[age] ?? 0) + 1;
+    }
+    this.shadowResult = { comparedAgoAt: now, rows: rows.length, compared, skippedStale, mismatches };
+    // One line when the counts move, at most once a minute: categories and ages only.
+    const line = CATEGORIES.filter(category => mismatches[category])
+      .map(category => `${category} ${AGES_SHOWN.filter(age => mismatches[category]![age]).map(age => `${age}:${mismatches[category]![age]}`).join(",")}`).join("; ");
+    if (line !== this.shadowLine && now - this.shadowLoggedAt >= SHADOW_LOG_MS) {
+      this.shadowLine = line;
+      this.shadowLoggedAt = now;
+      this.opts.log?.(`[app state] shadow: ${compared} compared, ${skippedStale} not current; ${line || "no mismatch"}`);
+    }
   }
 
   record(app: string, scope = DEFAULT_SCOPE): DirectoryRecord | undefined { return this.scopes.get(scope)?.records.get(app); }
@@ -200,11 +434,16 @@ export class AppSessionDirectory implements AppStateHost {
       scopes[name] = {
         reporter: lease ? { held: this.alive(lease, now), renewedAgoMs: now - lease.renewedAt, seq: lease.seq, baseline: lease.baseline > 0 } : null,
         records: records.length, rows: records.filter(record => record.row).length, fresh: records.filter(record => this.fresh(record, now)).length,
+        restored: records.filter(record => record.restored).length,
         bound: records.filter(record => record.binding && now - record.binding.at <= this.beatMs * MISSED_BEATS).length,
         capped: state.capped, complete: state.complete, sections: state.sections?.length ?? null,
         reportAgoMs: state.reportAt === null ? null : now - state.reportAt, fullAgoMs: state.fullAt === null ? null : now - state.fullAt,
       };
     }
-    return { epoch: this.epoch.slice(0, 6), scopes, refused: { ...this.counts } };
+    const shadow = this.shadowResult;
+    return {
+      epoch: this.epoch.slice(0, 6), scopes, refused: { ...this.counts }, aliases: { imported: this.aliasesImported, disputed: this.disputed },
+      shadow: shadow ? { comparedAgoMs: now - shadow.comparedAgoAt, rows: shadow.rows, compared: shadow.compared, notCurrent: shadow.skippedStale, mismatches: shadow.mismatches } : null,
+    };
   }
 }
