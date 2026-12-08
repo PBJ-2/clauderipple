@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { APPSTATE_BEAT_MS, AppSessionDirectory, MISSED_BEATS } from "../src/app-session-directory.ts";
 import { clientFeatures, clientSessions } from "../src/client-compat.ts";
+import { validAppStatePush } from "../src/desktop-observation.ts";
 import type { AppDirectoryRow, AppStateHello, AppStateReport, SessionSummary } from "../src/protocol.ts";
 
 const clock = (start = 1_765_000_000_000) => ({ now: start });
@@ -297,15 +298,115 @@ test("exactly one record for an app session through two clears, a leader change 
   assert.deepEqual([dir.record("local_a")!.cliAliases, dir.record("local_a")!.binding!.cli, dir.record("local_a")!.row!.title], [["cli-1", "cli-2", "cli-3"], "cli-4", "after the leader moved"]);
 });
 
-test("the alias import waits for a read of the app's rows; a failed or empty read leaves it to run again", t => {
+test("a mod that says it cannot read the list takes no lease and lets go of the one it holds; another mod takes it at once", () => {
+  const { dir, lines } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report(report(dir, lease, 1, [row("local_x")]));
+  const resigned = answer(dir.hello({ ...hello("p-a", "local_a", "cli-a", 0, lease), eligible: false }));
+  assert.deepEqual([resigned.ok, resigned.reporter, resigned.lease], [true, false, undefined]);
+  assert.equal(dir.record("local_a")!.binding!.cli, "cli-a", "its conversation is still bound");
+  assert.equal(dir.report(report(dir, lease, 2, [], { mode: "delta" })).status, 409, "its lease is gone");
+  const taken = answer(dir.hello(hello("p-b", "local_b", "cli-b")));
+  assert.deepEqual([taken.reporter, taken.needFull], [true, true], "no wait for the old lease to run out");
+  assert.equal(answer(dir.hello({ ...hello("p-c", "local_c", "cli-c"), eligible: false })).reporter, false);
+  assert.match(lines.join("\n"), /given up by mod p-a/);
+});
+
+test("a restarted host counts no restored binding as current until a mod names it again", t => {
   const file = tempFile(t);
-  const { dir } = directory(clock(), { file });
-  assert.equal(dir.aliasesPending, true);
-  assert.equal(dir.importAliases(null), 0);
-  assert.equal(dir.aliasesPending, true, "nothing read: not marked done");
-  assert.deepEqual((directory(clock(), { file }).dir.status() as { aliases: unknown }).aliases, { imported: false, disputed: 0 });
-  assert.equal(dir.importAliases([{ app: "local_a", cli: ["cli-old"], host: [] }]), 1);
-  assert.equal(dir.aliasesPending, false);
+  const at = clock();
+  const first = directory(at, { file }).dir;
+  first.hello(hello("p-a", "local_a", "cli-1"));
+  first.flush();
+  // The host comes back within the three beats a binding counts as current.
+  at.now += 2_000;
+  const second = directory(at, { file }).dir;
+  type Status = { scopes: { desktop: { bound: number } } };
+  assert.equal((second.status() as Status).scopes.desktop.bound, 0, "a restored binding is not current");
+  // Another app session's mod naming that CLI id is not refused as a duplicate on the strength of the cache.
+  second.hello(hello("p-b", "local_b", "cli-1"));
+  assert.deepEqual([second.counts.duplicateCli, second.record("local_b")!.binding!.cli], [0, "cli-1"]);
+  second.hello(hello("p-a2", "local_a", "cli-2", 1));
+  assert.equal((second.status() as Status).scopes.desktop.bound, 2);
+});
+
+test("a hello with no current CLI leaves the app session bound to none; the next CLI id moves it on once", () => {
+  const { dir } = directory();
+  dir.hello(hello("p-a", "local_a", "cli-1"));
+  dir.hello({ v: 1, kind: "hello", producer: "p-a", app: "local_a", noCli: true, generation: 0 });
+  let record = dir.record("local_a")!;
+  assert.deepEqual([record.binding!.cli, record.cliAliases, record.bindingGeneration], ["", ["cli-1"], 1]);
+  type Status = { scopes: { desktop: { bound: number; noCli: number } } };
+  assert.deepEqual([(dir.status() as Status).scopes.desktop.bound, (dir.status() as Status).scopes.desktop.noCli], [0, 1]);
+  // Another app session may name the id this one left.
+  dir.hello(hello("p-b", "local_b", "cli-1"));
+  assert.equal(dir.counts.duplicateCli, 0);
+  dir.hello(hello("p-a", "local_a", "cli-2", 1));
+  record = dir.record("local_a")!;
+  assert.deepEqual([record.binding!.cli, record.cliAliases, record.bindingGeneration], ["cli-2", ["cli-1"], 2]);
+  // The same conversation named again after a noCli moment is the binding again, not an alias of itself.
+  dir.hello({ v: 1, kind: "hello", producer: "p-a", app: "local_a", noCli: true, generation: 1 });
+  dir.hello(hello("p-a", "local_a", "cli-2", 1));
+  record = dir.record("local_a")!;
+  assert.deepEqual([record.binding!.cli, record.cliAliases, record.bindingGeneration], ["cli-2", ["cli-1"], 2]);
+});
+
+test("the wire takes noCli, eligible and absent only in their own shapes", () => {
+  const base = { v: 1, kind: "hello", producer: "p-a", app: "local_a", generation: 0 };
+  assert.ok(validAppStatePush({ ...base, noCli: true }));
+  assert.ok(validAppStatePush({ ...base, cli: "c", eligible: false }));
+  for (const bad of [{ ...base, noCli: true, cli: "c" }, { ...base }, { ...base, noCli: false }, { ...base, cli: "c", eligible: true }, { v: 1, kind: "hello", producer: "p-a", eligible: false }]) assert.equal(validAppStatePush(bad), false, JSON.stringify(bad));
+  const dir = new AppSessionDirectory({ token: () => "tok" });
+  const delta = { ...report(dir, "tok", 2, [row("local_x")], { mode: "delta" }) };
+  assert.ok(validAppStatePush({ ...delta, absent: ["local_y"] }));
+  assert.equal(validAppStatePush({ ...delta, absent: ["local_x"] }), false, "an id both carried and absent");
+  assert.equal(validAppStatePush({ ...delta, absent: ["local_y", "local_y"] }), false);
+  assert.equal(validAppStatePush({ ...delta, absent: ["../x"] }), false);
+  assert.equal(validAppStatePush({ ...delta, mode: "full", absent: ["local_y"] }), false, "a full says it by leaving the row out");
+});
+
+test("completeness is the latest report's own: a capped delta, or a new holder before its first full, counts nothing missing", () => {
+  const { dir, at } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report(report(dir, lease, 1, [row("local_a")]));
+  const hostList = [listed("s-a", "local_a"), listed("s-x", "local_unreported")];
+  dir.observeList(hostList);
+  type Status = { shadow: { notCurrent: number; mismatches: Record<string, unknown> } };
+  assert.deepEqual(Object.keys((dir.status() as Status).shadow.mismatches), ["missingInDirectory"], "a whole list that leaves it out: missing");
+  // A delta of a list that came back capped: nothing is known missing any more.
+  dir.report(report(dir, lease, 2, [], { mode: "delta", capped: true, complete: { rows: false, sections: true } }));
+  at.now += 5_000;
+  dir.hello(hello("p-a", "local_a", "cli-a", 0, lease));
+  dir.observeList(hostList);
+  assert.deepEqual([(dir.status() as Status).shadow.mismatches, (dir.status() as Status).shadow.notCurrent], [{}, 1]);
+  // A whole delta again; then the holder goes quiet and a new one takes the lease: until its own full, nothing is missing.
+  dir.report(report(dir, lease, 3, [], { mode: "delta" }));
+  at.now += 5_000;
+  dir.observeList(hostList);
+  assert.deepEqual(Object.keys((dir.status() as Status).shadow.mismatches), ["missingInDirectory"]);
+  at.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  const next = answer(dir.hello(hello("p-b", "local_b", "cli-b"))).lease!;
+  dir.observeList(hostList);
+  assert.deepEqual((dir.status() as Status).shadow.mismatches, {}, "a new holder that has not reported yet");
+  dir.report({ ...report(dir, next, 1, [row("local_a")]), producer: "p-b" });
+  at.now += 5_000;
+  dir.hello(hello("p-b", "local_b", "cli-b", 0, next));
+  dir.observeList(hostList);
+  assert.deepEqual(Object.keys((dir.status() as Status).shadow.mismatches), ["missingInDirectory"], "its own whole full");
+});
+
+test("a delta's absent rows are kept but not current: not compared, and not missing from the host's list", () => {
+  const { dir } = directory();
+  const lease = answer(dir.hello(hello("p-a", "local_a", "cli-a"))).lease!;
+  dir.report(report(dir, lease, 1, [row("local_a"), row("local_gone")]));
+  dir.report(report(dir, lease, 2, [], { mode: "delta", absent: ["local_gone", "local_never"] }));
+  assert.ok(dir.record("local_gone")!.row, "kept");
+  assert.equal(dir.record("local_never"), undefined, "an absent id makes no record");
+  assert.equal(dir.fresh(dir.record("local_gone")!), false);
+  dir.observeList([listed("s-a", "local_a")]);
+  assert.deepEqual((dir.status() as { shadow: { mismatches: object } }).shadow.mismatches, {}, "not missingInList");
+  dir.report(report(dir, lease, 3, [row("local_gone")], { mode: "delta" }));
+  assert.equal(dir.fresh(dir.record("local_gone")!), true, "back in the list");
 });
 
 test("unread is compared only where the mark says it: working, failed or needs_input may hide a latent unread", () => {
@@ -333,6 +434,17 @@ test("at the record cap a new record evicts the oldest, never itself", () => {
   assert.equal(dir.record("local_new")?.binding?.cli, "cli-new", "the record just added stays");
   assert.equal(dir.records().length, 2_000);
   assert.equal(dir.record("local_a"), undefined, "the oldest went: local_a's binding is older than every row");
+});
+
+test("the alias import waits for a read of the app's rows; a failed or empty read leaves it to run again", t => {
+  const file = tempFile(t);
+  const { dir } = directory(clock(), { file });
+  assert.equal(dir.aliasesPending, true);
+  assert.equal(dir.importAliases(null), 0);
+  assert.equal(dir.aliasesPending, true, "nothing read: not marked done");
+  assert.deepEqual((directory(clock(), { file }).dir.status() as { aliases: unknown }).aliases, { imported: false, disputed: 0 });
+  assert.equal(dir.importAliases([{ app: "local_a", cli: ["cli-old"], host: [] }]), 1);
+  assert.equal(dir.aliasesPending, false);
 });
 
 // ---- old phones --------------------------------------------------------------------------------

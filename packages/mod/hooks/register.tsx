@@ -2513,7 +2513,8 @@ function startTimers($: EngineInterface): void {
   timersStarted = true
   $.clock.after(1, async () => { await refreshRouter($); await tick($) })
   $.clock.every(1500, async () => { await pollPhoneInbox($) })
-  // Its own cadence inside (hello every 5 s; the holder's list every ~2 s with a phone connected, ~20 s otherwise).
+  // Its own cadence inside (hello every 5 s ± 20%, apart from the reads; the holder's list every ~2 s with a phone
+  // connected, ~20 s otherwise).
   $.clock.every(1000, async () => { await appStateOf($).tick() })
   $.clock.every(3000, async () => { await pollSettingsJobs($) })
   $.clock.every(3000, async () => { await refreshRouter($) })
@@ -2999,6 +3000,9 @@ export const register: Register = on => {
     return result
   })
   on('session.end', async ($, e, next) => {
+    // A /clear ends the conversation with no session.start after it: until `$.session.id()` names the next one, the app
+    // directory's hello says this app session has no current CLI rather than the ended one.
+    try { if (typeof e.sessionId === 'string') appStateReporter?.ended(e.sessionId) } catch { /* shadow only */ }
     await update($, delegationPin, () => null)
     await update($, heardPrompts, () => [])
     return next(e)

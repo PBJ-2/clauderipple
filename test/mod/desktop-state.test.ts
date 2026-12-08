@@ -11,7 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(context.parentURL?.includes('/packages/mod/hooks/') && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/.test(specifier) ? `${specifier}.ts` : specifier, context)
 } })
 const {
-  ABSENT_MS, APPSTATE_BEAT_MS, AppStateReporter, DIRECTORY_LIMIT, LIST_IDLE_MS, LIST_WATCHED_MS, READ_DEADLINE_MS, parseSections, parseSelf, parseSessionList, rowOf, timeOf,
+  ABSENT_MS, APPSTATE_BEAT_MS, AppStateReporter, DIRECTORY_LIMIT, LIST_IDLE_MS, LIST_STALL_MS, LIST_WATCHED_MS, READ_DEADLINE_MS, WAKE_GAP_MS, parseSections, parseSelf, parseSessionList, rowOf, timeOf,
 } = await import('../../packages/mod/hooks/desktop-state.ts')
 
 /** An MCP answer as `$.mcp.call` resolves it: content blocks and isError. */
@@ -130,6 +130,11 @@ const ROW_A = { ...FULL_ROW, sessionId: 'local_a', title: 'A', state: 'unread' }
 const ROW_B = { ...FULL_ROW, sessionId: 'local_b', title: 'B', state: 'idle', group: null, pinned: false }
 const SECTIONS = [{ id: 'pinned', kind: 'pinned', name: '', order: 0, shown: true }, { id: 'g-1', kind: 'manual', name: '출시', order: 1, session_count: 1 }]
 const PRIVATE = ['4242', 'bypassPermissions', 'claude://', 'feat/secret', 'claude-opus', 'helper']
+/**
+ * Seconds from a mod's start to its first report, with random() at 0.5: the first hello waits half a beat (2.5 s, said
+ * at the 4th tick), and the tick after it binds, names the conversation, takes the lease and reports.
+ */
+const UP = 5
 
 /** A host (the real AppSessionDirectory behind the router's validator), a clock, and the Claude app's answers. */
 function world(options: { route?: 'absent' | 'foreign' } = {}) {
@@ -139,11 +144,13 @@ function world(options: { route?: 'absent' | 'foreign' } = {}) {
   const w = {
     clock, watching: false, lose: 0,
     host: new AppSessionDirectory({ now: () => clock.now, watching: () => w.watching, token: () => `t${++tokens}` }),
-    posts: [] as { producer: string; body: Body; status: number }[],
+    posts: [] as { producer: string; body: Body; status: number; at?: number }[],
     calls: [] as string[],
     lines: [] as string[],
-    list: (): unknown => answer([ROW_A, ROW_B]),
-    sections: (): unknown => answer(SECTIONS),
+    /** The Claude app's answers, as each mod (`producer`) gets them. */
+    list: (_producer: string): unknown => answer([ROW_A, ROW_B]),
+    sections: (_producer: string): unknown => answer(SECTIONS),
+    self: (_producer: string, app: string): unknown => answer({ ...FULL_ROW, sessionId: app, title: `self ${app}`, state: 'working' }),
     /** One app session's mod: its conversation (`state`) and the Claude app it reads. */
     mod(state: { app: string; cli: string; gen: number }, producer: string, extra: Partial<AppStateTransport> = {}) {
       return new AppStateReporter({
@@ -153,9 +160,9 @@ function world(options: { route?: 'absent' | 'foreign' } = {}) {
         desktop: async () => true,
         cli: async () => state.cli,
         generation: () => state.gen,
-        listSessions: async limit => { w.calls.push(`${producer}:list:${limit}`); return w.list() },
-        self: async () => { w.calls.push(`${producer}:self`); return answer({ ...FULL_ROW, sessionId: state.app, title: `self ${state.app}`, state: 'working' }) },
-        sections: async () => { w.calls.push(`${producer}:sections`); return w.sections() },
+        listSessions: async limit => { w.calls.push(`${producer}:list:${limit}`); return w.list(producer) },
+        self: async () => { w.calls.push(`${producer}:self`); return w.self(producer, state.app) },
+        sections: async () => { w.calls.push(`${producer}:sections`); return w.sections(producer) },
         post: async text => {
           const body = JSON.parse(text) as Body
           assert.ok(validAppStatePush(body), `the router would refuse ${text.slice(0, 300)}`)
@@ -163,7 +170,7 @@ function world(options: { route?: 'absent' | 'foreign' } = {}) {
           if (options.route === 'foreign') { w.posts.push({ producer, body, status: 200 }); return { status: 200, text: '{"requests":[]}' } }
           if (body.kind === 'report' && w.lose > 0) { w.lose--; throw new Error('connection reset') }
           const result = body.kind === 'hello' ? w.host.hello(body as never) : w.host.report(body as never)
-          w.posts.push({ producer, body, status: result.status })
+          w.posts.push({ producer, body, status: result.status, at: clock.now })
           return { status: result.status, text: JSON.stringify(result.body) }
         },
         failed: (where, detail) => { w.lines.push(`${where}: ${detail}`) },
@@ -195,7 +202,7 @@ test('a process that is not the Claude app\'s own reports nothing and reads noth
 for (const route of ['absent', 'foreign'] as const) test(`a router or host without the route (${route}) costs one hello a minute and no read of the app`, async () => {
   const w = world({ route })
   const reporter = w.mod({ app: 'local_a', cli: 'cli-1', gen: 0 }, 'p-old')
-  await w.run(ABSENT_MS / 1000 + 1, reporter)
+  await w.run(UP + ABSENT_MS / 1000, reporter)
   assert.equal(w.posts.length, 2)
   assert.ok(w.posts.every(post => post.body.kind === 'hello' && !('app' in post.body)), 'the first hello names nothing of the app')
   assert.deepEqual(w.calls, [], 'no MCP read before the host has answered')
@@ -204,7 +211,7 @@ for (const route of ['absent', 'foreign'] as const) test(`a router or host witho
 test('the lease holder reports a full baseline, then only what changed; nothing private travels', async () => {
   const w = world()
   const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
+  await w.run(UP, a)
   assert.deepEqual(w.hellos().map(post => 'app' in post.body), [false, true], 'a hello that asks, then one that names the conversation')
   const [full] = w.reports()
   assert.equal(full!.status, 200)
@@ -242,7 +249,8 @@ test('one reporter per host: a second session\'s mod says hello and never lists;
   assert.equal(w.host.record('local_b')!.binding!.cli, 'cli-b')
   const lastOfA = w.reports('p-a').at(-1)!.body
   // A goes quiet (its process is busy or gone) for longer than three beats: B takes the lease over and reports.
-  await w.run((APPSTATE_BEAT_MS * MISSED_BEATS) / 1000 + 2, b)
+  // Three beats past A's last hello, B's next hello (a beat at most) takes the lease; its read lane reports the tick after.
+  await w.run((APPSTATE_BEAT_MS * (MISSED_BEATS + 1)) / 1000 + 2, b)
   const fromB = w.reports('p-b')
   assert.ok(fromB.length >= 1)
   assert.equal(fromB[0]!.body.mode, 'full')
@@ -258,7 +266,7 @@ test('a /clear moves the conversation: the mod names its new CLI id at once and 
   const w = world()
   const state = { app: 'local_self', cli: 'cli-1', gen: 0 }
   const a = w.mod(state, 'p-a')
-  await w.run(3, a)
+  await w.run(UP + 1, a)
   const records = w.host.records().length
   state.cli = 'cli-2'
   state.gen = 1
@@ -282,7 +290,9 @@ test('a /clear between the two CLI reads binds nothing; the next tick binds the 
   const state = { app: 'local_self', cli: 'cli-1', gen: 0 }
   let clearing = false
   const a = w.mod(state, 'p-a', { self: async () => { if (clearing) { state.cli = 'cli-2'; state.gen = 1; clearing = false } return answer({ ...FULL_ROW, sessionId: 'local_self' }) } })
-  await w.run(1, a)
+  // The host has answered the first hello; nothing is bound yet.
+  await w.run(UP - 1, a)
+  assert.equal(w.hellos().length, 1)
   clearing = true
   await w.run(1, a)
   assert.equal(w.hellos().filter(post => 'app' in post.body).length, 0, 'nothing named while the conversation moved under the read')
@@ -290,38 +300,67 @@ test('a /clear between the two CLI reads binds nothing; the next tick binds the 
   assert.equal(w.hellos().at(-1)!.body.cli, 'cli-2')
 })
 
-test('a read that never answers is given up at its deadline, ticks never overlap, and the hello goes on', async () => {
+test('a read that never answers is never started again while it is out, and the hello keeps the lease all the while', async () => {
   const w = world()
-  const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
-  let stalled = 0
-  w.list = () => { stalled++; return new Promise(() => {}) }
-  await w.run(LIST_IDLE_MS / 1000, a)
-  assert.equal(stalled, 1)
-  const hellos = w.hellos().length
-  await w.run(READ_DEADLINE_MS / 1000 + 1, a)
-  assert.equal(stalled, 1, 'no second read while the first is out')
-  await w.run(10, a)
-  assert.ok(w.hellos().length > hellos, 'the timer goes on after the deadline')
-  assert.ok(stalled >= 2, 'and the list is read again after its backoff')
+  w.watching = true
+  const a = w.mod({ app: 'local_a', cli: 'cli-a', gen: 0 }, 'p-a')
+  const b = w.mod({ app: 'local_b', cli: 'cli-b', gen: 0 }, 'p-b')
+  await w.run(UP, a)
+  await w.run(UP, a, b)
+  assert.ok(w.reports('p-a').length >= 1 && w.reports('p-b').length === 0)
+  // The app stops answering A's list and sections reads (B's are fine): each read waits out its deadline, and none ends.
+  const started = { list: 0, sections: 0 }
+  const answers: (() => void)[] = []
+  const stall = (kind: keyof typeof started, value: unknown) => (producer: string): unknown => {
+    if (producer !== 'p-a') return value
+    started[kind]++
+    return new Promise(resolve => answers.push(() => resolve(value)))
+  }
+  w.list = stall('list', answer([ROW_A, ROW_B]))
+  w.sections = stall('sections', answer(SECTIONS))
+  await w.run(LIST_STALL_MS / 1000 - 15, a, b)
+  assert.ok(LIST_STALL_MS - 15_000 > 4 * READ_DEADLINE_MS, 'several deadlines have passed')
+  assert.deepEqual(started, { list: 1, sections: 1 }, 'one call of each kind out, however many deadlines have passed')
+  assert.equal(w.reports('p-b').length, 0, 'the reads never held the hello: A renewed its lease all the while')
+  assert.ok(w.hellos('p-a').length >= 7)
+  assert.ok(w.hellos('p-a').every(post => post.body.eligible === undefined))
+  // A list read out this long: A says it is no candidate, and B takes the lease over and reports.
+  await w.run(30, a, b)
+  assert.ok(w.hellos('p-a').some(post => post.body.eligible === false))
+  assert.ok(w.reports('p-b').some(post => post.status === 200 && post.body.mode === 'full'))
+  assert.equal(started.list, 1)
+  // The app answers at last: A may ask again, but B holds the lease now and keeps it.
+  for (const done of answers.splice(0)) done()
+  const fromB = w.reports('p-b').length
+  await w.run(20, a, b)
+  assert.equal(w.hellos('p-a').at(-1)!.body.eligible, undefined)
+  assert.ok(w.reports('p-b').length > fromB)
+  assert.ok(w.reports('p-a').every(post => post.status === 200 || post.status === 409))
 })
 
-test('an answer of an unknown shape three times turns that read off with one line; the rest goes on', async () => {
+test('an answer of an unknown shape three times turns that read off with one line, and the mod lets the lease go to one that can read', async () => {
   const w = world()
-  const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
-  w.list = () => answer({ sessions: [ROW_A] })
-  await w.run(120, a)
+  const a = w.mod({ app: 'local_a', cli: 'cli-a', gen: 0 }, 'p-a')
+  const b = w.mod({ app: 'local_b', cli: 'cli-b', gen: 0 }, 'p-b')
+  await w.run(UP, a)
+  await w.run(10, a, b)
+  assert.equal(w.reports('p-b').length, 0, 'A holds the lease')
+  w.list = producer => producer === 'p-a' ? answer({ sessions: [ROW_A] }) : answer([ROW_A, ROW_B])
+  await w.run(120, a, b)
   assert.equal(a.disabled('list'), true)
   assert.equal(a.disabled('sections'), false)
   assert.equal(w.lines.length, 1)
   assert.match(w.lines[0]!, /^app state: list answered 3 times in a shape this mod does not know \(shape\)/)
-  const hellos = w.hellos().length
-  const sections = w.calls.filter(call => call === 'p-a:sections').length
+  assert.ok(w.hellos('p-a').some(post => post.body.eligible === false), 'its hellos say it is no candidate')
+  assert.ok(w.reports('p-b').some(post => post.status === 200 && post.body.mode === 'full'), 'another mod took the lease over and reports')
+  const hellos = w.hellos('p-a').length
   const lists = w.calls.filter(call => call === 'p-a:list:200').length
-  await w.run(120, a)
+  const fromB = w.reports('p-b').length
+  await w.run(120, a, b)
   assert.equal(w.calls.filter(call => call === 'p-a:list:200').length, lists)
-  assert.ok(w.hellos().length > hellos && w.calls.filter(call => call === 'p-a:sections').length > sections)
+  assert.ok(w.hellos('p-a').length > hellos, 'its hellos go on: its conversation stays bound')
+  assert.equal(w.host.record('local_a')!.binding!.cli, 'cli-a')
+  assert.ok(w.reports('p-b').length > fromB)
   assert.equal(w.lines.length, 1, 'said once')
 })
 
@@ -330,7 +369,7 @@ test('a capped list is reported incomplete and a later shorter list deletes noth
   const many = Array.from({ length: DIRECTORY_LIMIT }, (_, i) => ({ ...ROW_B, sessionId: `local_${i}` }))
   w.list = () => answer(many)
   const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
+  await w.run(UP, a)
   const full = w.reports()[0]!.body
   assert.deepEqual([full.capped, full.complete.rows, full.limit], [true, false, DIRECTORY_LIMIT])
   assert.equal(w.host.records().length, DIRECTORY_LIMIT + 1)
@@ -342,7 +381,7 @@ test('a capped list is reported incomplete and a later shorter list deletes noth
 test('with a phone connected the list is read every ~2 s, otherwise every ~20 s', async () => {
   const w = world()
   const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
+  await w.run(UP, a)
   const lists = () => w.calls.filter(call => call === 'p-a:list:200').length
   let before = lists()
   await w.run(60, a)
@@ -357,7 +396,7 @@ test('with a phone connected the list is read every ~2 s, otherwise every ~20 s'
 test('a lost report leaves a gap: the next delta is refused and a full follows; a restarted host gets a full under its own epoch', async () => {
   const w = world()
   const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
-  await w.run(2, a)
+  await w.run(UP, a)
   w.lose = 1
   w.list = () => answer([ROW_A])
   // The lost one at the next read (20 s); the one after it (20 s later) finds the gap.
@@ -371,4 +410,79 @@ test('a lost report leaves a gap: the next delta is refused and a full follows; 
   const last = w.reports().at(-1)!
   assert.deepEqual([last.body.epoch, last.body.mode, last.body.seq, last.status], ['fresh-host', 'full', 1, 200])
   assert.ok(w.host.records().length >= 2)
+})
+
+test('after session.end the hello says the app session has no current CLI, until the engine names the next one', async () => {
+  const w = world()
+  const state = { app: 'local_self', cli: 'cli-1', gen: 0 }
+  const a = w.mod(state, 'p-a')
+  await w.run(UP + 1, a)
+  assert.equal(w.host.record('local_self')!.binding!.cli, 'cli-1')
+  // A /clear in the Code tab: the conversation ends, no session.start follows, and the engine still answers the old id.
+  a.ended('cli-1')
+  const hellos = w.hellos().length
+  await w.run(1, a)
+  const said = w.hellos().slice(hellos)
+  assert.equal(said.length, 1, 'said at once, not at the next beat')
+  assert.deepEqual([said[0]!.body.app, said[0]!.body.noCli, 'cli' in said[0]!.body], ['local_self', true, false])
+  let record = w.host.record('local_self')!
+  assert.deepEqual([record.binding!.cli, record.cliAliases, record.bindingGeneration], ['', ['cli-1'], 1], 'the old CLI is no longer current')
+  // The app session is the same: its mod still holds the lease and reports the directory through the interval.
+  const reports = w.reports().length
+  await w.run(LIST_IDLE_MS / 1000, a)
+  assert.ok(w.reports().length > reports)
+  assert.ok(w.hellos().slice(hellos).every(post => post.body.noCli === true && !('cli' in post.body)))
+  // The next turn starts the next conversation: the hello names it at once; one record throughout.
+  state.cli = 'cli-2'
+  await w.run(1, a)
+  assert.equal(w.hellos().at(-1)!.body.cli, 'cli-2')
+  record = w.host.record('local_self')!
+  assert.deepEqual([record.binding!.cli, record.cliAliases, record.bindingGeneration], ['cli-2', ['cli-1'], 2])
+  assert.deepEqual(w.host.records().map(entry => entry.app).sort(), ['local_a', 'local_b', 'local_self'])
+})
+
+test('a row that drops out of the list is said absent in the next delta: kept, and no longer current', async () => {
+  const w = world()
+  const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a')
+  await w.run(UP, a)
+  assert.ok(w.host.fresh(w.host.record('local_b')!))
+  w.list = () => answer([ROW_A])
+  await w.run(LIST_IDLE_MS / 1000, a)
+  const delta = w.reports().at(-1)!
+  assert.deepEqual([delta.body.mode, delta.body.rows, delta.body.absent, delta.status], ['delta', [], ['local_b'], 200])
+  assert.ok(w.host.record('local_b'), 'not deleted: the list may only have left it beyond its cap')
+  assert.equal(w.host.fresh(w.host.record('local_b')!), false)
+  assert.ok(w.host.fresh(w.host.record('local_a')!))
+  await w.run(LIST_IDLE_MS / 1000, a)
+  assert.equal('absent' in w.reports().at(-1)!.body, false, 'said once')
+  // Back in the list: sent again, current again.
+  w.list = () => answer([ROW_A, ROW_B])
+  await w.run(LIST_IDLE_MS / 1000, a)
+  assert.deepEqual(w.reports().at(-1)!.body.rows.map((row: Body) => row.id), ['local_b'])
+  assert.ok(w.host.fresh(w.host.record('local_b')!))
+})
+
+test('hellos come a beat ± 20% apart, and the first after a start or a wake waits a random part of a beat', async () => {
+  const w = world()
+  let random = 0.9
+  const a = w.mod({ app: 'local_self', cli: 'cli-1', gen: 0 }, 'p-a', { random: () => random })
+  const start = w.clock.now
+  await w.run(10, a)
+  assert.equal(w.hellos()[0]!.at! - start, 6_000, 'the first tick (1 s) and 0.9 of a beat after it')
+  const gaps = (from: number) => w.hellos().slice(from).map((post, i, all) => i ? post.at! - all[i - 1]!.at! : 0).slice(1)
+  random = 0
+  let from = w.hellos().length
+  await w.run(25, a)
+  assert.ok(gaps(from).length >= 4 && gaps(from).slice(1).every(gap => gap === 4_000), String(gaps(from)))
+  random = 1
+  from = w.hellos().length
+  await w.run(40, a)
+  assert.ok(gaps(from).length >= 5 && gaps(from).slice(1).every(gap => gap === 6_000), String(gaps(from)))
+  // The computer sleeps past WAKE_GAP_MS: the first hello after the wake is spread again, not sent at the first tick.
+  w.clock.now += WAKE_GAP_MS + 10_000
+  random = 0.6
+  const woke = w.clock.now
+  from = w.hellos().length
+  await w.run(6, a)
+  assert.equal(w.hellos()[from]!.at! - woke, 1_000 + 3_000)
 })

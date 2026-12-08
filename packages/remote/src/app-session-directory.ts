@@ -11,8 +11,9 @@
 //     it on the holder's hellos and lets it go after MISSED_BEATS missed ones; a report under any other lease is refused.
 //
 // Reports are sequenced per lease: a repeat or an older one is ignored, a delta after a gap is refused until the next
-// full (the mod sends one). A row a delta leaves out is unchanged; a row missing from a full is unknown, never gone (the
-// list is capped and has no cursor), so nothing here deletes a record on the strength of a list.
+// full (the mod sends one). A row a delta leaves out is unchanged, unless the delta names it `absent` (no longer in the
+// list); a row absent or missing from a full is not current, never gone (the list is capped and has no cursor), so
+// nothing here deletes a record on the strength of a list.
 //
 // Package 2 (shadow): what was last accepted is kept on disk (`app-directory.json`, the host's last-known cache) and
 // read back at start as restored, never fresh; the host's own aliases (the app's sidebar rows, the records that follow
@@ -63,7 +64,11 @@ type Bucket = "needs_input" | "failed" | "working" | "idle";
 /** What the host's own records tie to one app session, for the one-time import. */
 export interface AliasEntry { app: string; cli: string[]; host: string[] }
 
-export interface Binding { producer: string; cli: string; generation: number; at: number }
+/**
+ * `cli` "": the app session has no current CLI (a /clear, before the next conversation is named). `restored`: read from
+ * the last-known cache; no mod of this host run has named it, so it is never current, however recent its `at`.
+ */
+export interface Binding { producer: string; cli: string; generation: number; at: number; restored?: true }
 export interface DirectoryRecord {
   scope: string;
   /** the app's session id (`local_…`) */
@@ -82,9 +87,12 @@ export interface DirectoryRecord {
   hostAliases: string[];
   /** read from the last-known cache at start and not observed since: never fresh */
   restored?: true;
+  /** a delta said the list no longer holds it (beyond a capped list, or gone): kept, but no current observation */
+  absent?: true;
 }
 
 interface Lease { id: string; producer: string; scope: string; grantedAt: number; renewedAt: number; seq: number; baseline: number }
+/** `capped`, `complete`: of the latest report (a delta's too), and reset when a new lease is granted. */
 interface ScopeState { records: Map<string, DirectoryRecord>; sections: AppSection[] | null; sectionsAt: number | null; reportAt: number | null; fullAt: number | null; baseline: number; capped: boolean; complete: boolean }
 
 export interface DirectoryOptions {
@@ -160,10 +168,10 @@ export class AppSessionDirectory implements AppStateHost {
           scope: name, app: record.app, restored: true,
           ...(validAppRow(record.row) && record.row.id === record.app ? { row: record.row } : {}),
           ...(typeof record.rowAt === "number" ? { rowAt: record.rowAt } : {}),
-          // The last binding comes back as it was, dated as it was: no mod named it in this run, so it is not current
-          // (bind() counts a CLI id as held only within MISSED_BEATS), and the same CLI naming it again moves nothing.
+          // The last binding comes back as it was, marked restored: no mod named it in this run, so it is never current
+          // (held() refuses it, however recent its date), and the same CLI naming it again moves nothing.
           ...(binding && typeof binding.cli === "string" && typeof binding.generation === "number" && typeof binding.at === "number"
-            ? { binding: { producer: "", cli: binding.cli, generation: binding.generation, at: binding.at } } : {}),
+            ? { binding: { producer: "", cli: binding.cli, generation: binding.generation, at: binding.at, restored: true as const } } : {}),
           bindingGeneration: typeof record.bindingGeneration === "number" ? record.bindingGeneration : 0,
           cliAliases: strings(record.cliAliases, ALIASES_MAX), hostAliases: strings(record.hostAliases, ALIASES_MAX),
         });
@@ -266,45 +274,70 @@ export class AppSessionDirectory implements AppStateHost {
     return !!lease && now - lease.renewedAt <= this.beatMs * MISSED_BEATS;
   }
 
+  /** Whether a binding names a CLI id a mod of this host run says is current now. */
+  private held(binding: Binding | undefined, now: number): boolean {
+    return !!binding && !binding.restored && binding.cli !== "" && now - binding.at <= this.beatMs * MISSED_BEATS;
+  }
+
   /**
    * A mod's hello: its conversation (E) and its claim to the scope's lease. A hello without an app session id is a mod
-   * finding out whether the host takes these at all: it gets the epoch, and no lease (nothing to report from yet).
+   * finding out whether the host takes these at all: it gets the epoch, and no lease (nothing to report from yet). A mod
+   * that says it cannot report now (`eligible: false`) gets no lease, and lets go of one it holds for another to take.
    */
   hello(body: AppStateHello): { status: number; body: unknown } {
     const now = this.now();
     const scope = DEFAULT_SCOPE;
     const named = typeof body.app === "string";
     if (named) this.bind(scope, body as AppStateHello & { app: string }, now);
+    const candidate = named && body.eligible !== false;
     let lease = this.leases.get(scope);
-    if (named && !this.alive(lease, now)) {
+    if (named && !candidate && lease && lease.producer === body.producer) {
+      this.leases.delete(scope);
+      lease = undefined;
+      this.opts.log?.(`[app state] reporter lease for ${scope} given up by mod ${body.producer.slice(0, 10)} (it cannot read the list)`);
+    }
+    if (candidate && !this.alive(lease, now)) {
       lease = { id: (this.opts.token ?? token)(), producer: body.producer, scope, grantedAt: now, renewedAt: now, seq: 0, baseline: 0 };
       this.leases.set(scope, lease);
+      // What the old holder said of the list's completeness is not the new one's to stand on.
+      const state = this.scope(scope);
+      state.complete = false;
+      state.capped = false;
       this.opts.log?.(`[app state] reporter lease for ${scope} granted to mod ${body.producer.slice(0, 10)}`);
-    } else if (named && lease && lease.producer === body.producer) lease.renewedAt = now;
-    const reporter = named && !!lease && lease.producer === body.producer;
+    } else if (candidate && lease && lease.producer === body.producer) lease.renewedAt = now;
+    const reporter = candidate && !!lease && lease.producer === body.producer;
     return { status: 200, body: {
       ok: true, epoch: this.epoch, reporter, ...(reporter ? { lease: lease!.id } : {}), watching: this.opts.watching?.() ?? false, beatMs: this.beatMs,
       ...(reporter && !lease!.baseline ? { needFull: true } : {}),
     } };
   }
 
-  /** The conversation a mod names becomes its app session's binding; a /clear moves it on and keeps the old CLI id. */
+  /**
+   * The conversation a mod names becomes its app session's binding; a /clear moves it on and keeps the old CLI id. A hello
+   * that names no current CLI (`noCli`) leaves the app session bound to none: the old id is an alias at once, and the
+   * binding generation counts up when the next CLI id is named.
+   */
   private bind(scope: string, body: AppStateHello & { app: string }, now: number): void {
     const records = this.scope(scope).records;
+    const cli = body.noCli ? "" : body.cli!;
     // A CLI id another app session's own mod names now is not this one's to take: the first claim stands.
     for (const other of records.values()) {
-      if (other.app !== body.app && other.binding && other.binding.cli === body.cli && now - other.binding.at <= this.beatMs * MISSED_BEATS) { this.counts.duplicateCli++; return; }
+      if (cli && other.app !== body.app && other.binding?.cli === cli && this.held(other.binding, now)) { this.counts.duplicateCli++; return; }
     }
     const record = this.ensure(scope, body.app);
     const was = record.binding;
     // The same mod's hello for an earlier generation (a late one) does not move the binding back.
     if (was && was.producer === body.producer && body.generation! < was.generation) { this.counts.staleHello++; return; }
-    if (!was || was.cli !== body.cli) {
-      record.bindingGeneration++;
+    if (!was || was.cli !== cli) {
+      // The CLI id this app session held last, whether it is bound now or was left by a /clear.
+      const last = was?.cli || (was ? record.cliAliases.at(-1) : undefined);
+      if (cli && cli !== last) record.bindingGeneration++;
+      // The conversation it had before a noCli hello, named again: it is the binding, not an alias of it.
+      if (cli && cli === last) record.cliAliases = record.cliAliases.filter(id => id !== cli);
       if (was?.cli && !record.cliAliases.includes(was.cli)) record.cliAliases = [...record.cliAliases, was.cli].slice(-ALIASES_MAX);
       this.scheduleSave();
     }
-    record.binding = { producer: body.producer, cli: body.cli!, generation: body.generation!, at: now };
+    record.binding = { producer: body.producer, cli, generation: body.generation!, at: now };
   }
 
   /** The lease holder's directory report: applied whole, or not at all. */
@@ -326,25 +359,39 @@ export class AppSessionDirectory implements AppStateHost {
       record.rowAt = now;
       record.rowBaseline = state.baseline;
       delete record.restored;
+      delete record.absent;
+    }
+    // Rows this list no longer holds: kept as they were (a capped list has no cursor; nothing is deleted on a list's
+    // strength), but no longer current observations.
+    for (const id of body.absent ?? []) {
+      const record = state.records.get(id);
+      if (record) record.absent = true;
     }
     if (body.sections) { state.sections = body.sections; state.sectionsAt = now; }
     state.reportAt = now;
-    if (body.mode === "full") { state.fullAt = now; state.capped = body.capped; state.complete = body.complete.rows && !body.capped; }
+    if (body.mode === "full") state.fullAt = now;
+    // Completeness is the latest report's own: a capped or cut delta after a whole full is not whole.
+    state.capped = body.capped;
+    state.complete = body.complete.rows && !body.capped;
     if (body.rows.length || body.sections) this.scheduleSave();
     return { status: 200, body: { ok: true } };
   }
 
   /**
    * Whether a record's row is a current observation: its scope's lease stands and has sent its baseline, a report came
-   * recently, and the row was in the baseline the latest deltas follow (or changed since). A row only ever seen beyond a
-   * capped list is not, nor a row of the cache read at start.
+   * recently, and the row was in the baseline the latest deltas follow (or changed since) and no delta has said it left
+   * the list. A row only ever seen beyond a capped list is not, nor a row of the cache read at start.
    */
   fresh(record: DirectoryRecord, now = this.now()): boolean {
     const state = this.scopes.get(record.scope);
-    const lease = this.leases.get(record.scope);
+    return !!record.row && !record.restored && !record.absent && !!state && this.current(record.scope, state, now) && record.rowBaseline === state.baseline;
+  }
+
+  /** Whether the scope's reports are current: its lease stands, has sent its own baseline, and reported recently. */
+  private current(scope: string, state: ScopeState, now: number): boolean {
+    const lease = this.leases.get(scope);
     // A new holder's lease has no baseline until its first full: the old holder's rows are not current under it.
-    return !!record.row && !record.restored && !!state && this.alive(lease, now) && lease.baseline > 0 && lease.baseline === state.baseline
-      && state.reportAt !== null && now - state.reportAt <= REPORT_FRESH_MS && record.rowBaseline === state.baseline;
+    return this.alive(lease, now) && lease.baseline > 0 && lease.baseline === state.baseline && state.reportAt !== null && now - state.reportAt <= REPORT_FRESH_MS;
   }
 
   // ---- shadow comparison with the host's own list ------------------------------------------------
@@ -386,8 +433,9 @@ export class AppSessionDirectory implements AppStateHost {
       seen.add(app);
       const record = state?.records.get(app);
       if (!record?.row || !this.fresh(record, now)) {
-        // Missing only counts against a list the app said was whole; otherwise it is merely not seen yet.
-        if (state?.complete && this.alive(this.leases.get(scope), now) && !record?.row) mark(app, "missingInDirectory");
+        // Missing only counts against the current holder's latest report, when that one said it was whole; otherwise it
+        // is merely not seen yet (a capped or cut report, a new holder before its first full, a reporter gone quiet).
+        if (state?.complete && this.current(scope, state, now)) mark(app, "missingInDirectory");
         else skippedStale++;
         continue;
       }
@@ -446,7 +494,8 @@ export class AppSessionDirectory implements AppStateHost {
         reporter: lease ? { held: this.alive(lease, now), renewedAgoMs: now - lease.renewedAt, seq: lease.seq, baseline: lease.baseline > 0 } : null,
         records: records.length, rows: records.filter(record => record.row).length, fresh: records.filter(record => this.fresh(record, now)).length,
         restored: records.filter(record => record.restored).length,
-        bound: records.filter(record => record.binding && now - record.binding.at <= this.beatMs * MISSED_BEATS).length,
+        bound: records.filter(record => this.held(record.binding, now)).length,
+        noCli: records.filter(record => record.binding && !record.binding.restored && record.binding.cli === "" && now - record.binding.at <= this.beatMs * MISSED_BEATS).length,
         capped: state.capped, complete: state.complete, sections: state.sections?.length ?? null,
         reportAgoMs: state.reportAt === null ? null : now - state.reportAt, fullAgoMs: state.fullAt === null ? null : now - state.fullAt,
       };

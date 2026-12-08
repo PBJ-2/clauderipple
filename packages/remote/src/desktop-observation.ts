@@ -145,24 +145,33 @@ export function validAppSection(value: unknown): value is AppSection {
 }
 
 function validHello(raw: Record<string, unknown>): raw is Record<string, unknown> & AppStateHello {
-  if (!only(raw, ["v", "kind", "producer", "app", "cli", "generation", "lease", "epoch"])) return false;
+  if (!only(raw, ["v", "kind", "producer", "app", "cli", "noCli", "generation", "eligible", "lease", "epoch"])) return false;
   if (typeof raw.producer !== "string" || !PRODUCER.test(raw.producer)) return false;
-  // The conversation is named whole or not at all (a mod's first hello names none).
-  const named = raw.app !== undefined || raw.cli !== undefined || raw.generation !== undefined;
-  if (named && (typeof raw.app !== "string" || !APP_ID.test(raw.app) || !isText(raw.cli, 200) || !isTime(raw.generation))) return false;
+  // The conversation is named whole or not at all (a mod's first hello names none): its CLI id, or that it has none now.
+  const named = raw.app !== undefined || raw.cli !== undefined || raw.noCli !== undefined || raw.generation !== undefined || raw.eligible !== undefined;
+  const cli = raw.noCli === undefined ? isText(raw.cli, 200) : raw.noCli === true && raw.cli === undefined;
+  if (named && (typeof raw.app !== "string" || !APP_ID.test(raw.app) || !cli || !isTime(raw.generation))) return false;
+  if (raw.eligible !== undefined && raw.eligible !== false) return false;
   if (raw.lease !== undefined && !(typeof raw.lease === "string" && LEASE.test(raw.lease))) return false;
   if (raw.epoch !== undefined && !(typeof raw.epoch === "string" && LEASE.test(raw.epoch))) return false;
   return true;
 }
 
 function validReport(raw: Record<string, unknown>): raw is Record<string, unknown> & AppStateReport {
-  if (!only(raw, ["v", "kind", "producer", "epoch", "lease", "seq", "mode", "observedAt", "capped", "limit", "complete", "rows", "sections"])) return false;
+  if (!only(raw, ["v", "kind", "producer", "epoch", "lease", "seq", "mode", "observedAt", "capped", "limit", "complete", "rows", "absent", "sections"])) return false;
   if (typeof raw.producer !== "string" || !PRODUCER.test(raw.producer) || typeof raw.epoch !== "string" || !LEASE.test(raw.epoch) || typeof raw.lease !== "string" || !LEASE.test(raw.lease)) return false;
   if (!isTime(raw.seq) || raw.seq < 1 || (raw.mode !== "full" && raw.mode !== "delta") || !isTime(raw.observedAt) || typeof raw.capped !== "boolean" || !isTime(raw.limit)) return false;
   const complete = raw.complete;
   if (!isRecord(complete) || !only(complete, ["rows", "sections"]) || typeof complete.rows !== "boolean" || typeof complete.sections !== "boolean") return false;
   if (!Array.isArray(raw.rows) || raw.rows.length > APPSTATE_ROWS_MAX || !raw.rows.every(validAppRow)) return false;
   if (new Set(raw.rows.map(row => row.id)).size !== raw.rows.length) return false;
+  // Ids no longer in the list: a delta's alone, each once, none of them a row it carries.
+  if (raw.absent !== undefined) {
+    const absent = raw.absent;
+    if (raw.mode !== "delta" || !Array.isArray(absent) || absent.length > APPSTATE_ROWS_MAX || !absent.every(id => typeof id === "string" && APP_ID.test(id))) return false;
+    const carried = new Set(raw.rows.map(row => row.id));
+    if (new Set(absent).size !== absent.length || absent.some(id => carried.has(id as string))) return false;
+  }
   if (raw.sections !== undefined && (!Array.isArray(raw.sections) || raw.sections.length > APPSTATE_SECTIONS_MAX || !raw.sections.every(validAppSection))) return false;
   return true;
 }

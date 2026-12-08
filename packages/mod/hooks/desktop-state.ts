@@ -9,7 +9,8 @@
 // /local/appstate (remote/src/app-session-directory.ts). Every Claude app session's mod says which conversation it is
 // (`hello`: its app session id, its CLI id now and its conversation generation) and asks for the reporter lease; the
 // host grants one, and only the holder reads the directory (list_sessions, its own get_session, list_sections) and
-// reports it. All of it runs from a timer, one step at a time, every read and post under a deadline: no hook waits on it.
+// reports it. All of it runs from a timer, every read and post under a deadline: no hook waits on it. The hello and the
+// reads are two lanes, each one step at a time: a slow read never holds the hello that keeps the lease.
 //
 // Pure of the engine: register.tsx makes the calls and hands the answers in.
 import { utf8Bytes } from './desktop-activity'
@@ -158,8 +159,14 @@ export function parseSections(answer: unknown): Read<AppSection[]> {
 
 // ---- the reporter ----------------------------------------------------------------------------------------------------
 
-/** How often every app session's mod says hello: the host renews the holder's lease on it and lets it go after 3 missed. */
+/**
+ * How often every app session's mod says hello, jittered ±20% (at most 6 s: three missed is still past the host's 15 s):
+ * the host renews the holder's lease on it and lets it go after 3 missed. The first hello after a start or a wake is put
+ * off by a random part of one beat, so the mods of many sessions do not all ask at once.
+ */
 export const APPSTATE_BEAT_MS = 5_000
+/** A tick this much later than the one before: the computer slept (or the process stood still); the next hello is spread again. */
+export const WAKE_GAP_MS = 15_000
 /** The directory read while a phone is connected, and otherwise (design §3.4: ~2 s, 10–30 s); each is jittered ±20%. */
 export const LIST_WATCHED_MS = 2_000
 export const LIST_IDLE_MS = 20_000
@@ -169,7 +176,10 @@ export const SECTIONS_IDLE_MS = 60_000
 export const SELF_REFRESH_MS = 5 * 60_000
 /** A whole baseline at least this often, so a host that missed a delta never drifts for long. */
 export const FULL_EVERY_MS = 5 * 60_000
-/** No read or post may hold the reporter longer than this; the next tick goes on without it. */
+/**
+ * No read or post may hold its lane longer than this; the next tick goes on without it. A read given up at its deadline
+ * is not cancelled (the engine has no way to): no read of that kind starts again until it has answered.
+ */
 export const READ_DEADLINE_MS = 8_000
 export const POST_DEADLINE_MS = 5_000
 /** After a failed read or post, waits that grow, each jittered. */
@@ -178,6 +188,13 @@ export const BACKOFF_MS: readonly number[] = [5_000, 10_000, 20_000, 40_000, 60_
 export const ABSENT_MS = 60_000
 /** An answer of an unknown shape this many times in a row turns that one read off until the mod restarts. */
 export const SHAPE_STRIKES = 3
+/**
+ * A list read still unanswered this long: this mod cannot report the directory now, so its hellos say it is no candidate
+ * and the host lets another mod take the lease (as it does at once for a mod whose list read is turned off).
+ */
+export const LIST_STALL_MS = 60_000
+/** Ids one delta names as no longer in the list (as many as a report may carry rows). */
+const ABSENT_MAX = 256
 /** One report stays under the router's and host's 512 KiB cap. */
 export const REPORT_BYTES = 480 * 1024
 
@@ -205,32 +222,50 @@ export interface AppStateTransport {
 }
 
 type Capability = 'self' | 'list' | 'sections'
-type Gate = { nextAt: number; failures: number; strikes: number; off: boolean }
+/** `pending`: a call of this kind has not answered yet (past its deadline too), since `since`. */
+type Gate = { nextAt: number; failures: number; strikes: number; off: boolean; pending: boolean; since: number }
+const gate = (): Gate => ({ nextAt: 0, failures: 0, strikes: 0, off: false, pending: false, since: 0 })
 const record = (text: string): Record<string, unknown> | null => {
   try { const value = JSON.parse(text) as unknown; return isRecord(value) ? value : null } catch { return null }
 }
 const TOKEN = /^[\w-]{1,64}$/
 
 /**
- * One per mod instance. `tick` is called from a timer; it does one step at a time and never throws. Until the host has
- * answered a hello the mod reads nothing of the app (a router or host that predates the route costs one post a minute).
+ * One per mod instance. `tick` is called from a timer and never throws; it runs two lanes, each one step at a time: the
+ * hello (the lease and this conversation) and the reads (binding, and as the holder the directory and its report). Until
+ * the host has answered a hello the mod reads nothing of the app (a router or host that predates the route costs one
+ * post a minute).
  */
 export class AppStateReporter {
   private readonly t: AppStateTransport
   private readonly producer: string
-  private running = false
+  private beating = false
+  private reading = false
   private off: boolean | null = null
+  /** the hello lane's wait after a failed hello (and the read lane's too: no host, nothing to report to) */
   private retryAt = 0
   private failures = 0
+  /** the read lane's own wait after a failed report or step */
+  private readRetryAt = 0
+  private readFailures = 0
   /** the host answered a hello: the route exists */
   private heard = false
+  /** when the host last answered a hello: a lease not renewed for three beats is gone (after a sleep), nothing is read under it */
+  private heardAt = -Infinity
+  /** this conversation as last confirmed by get_session('self') between two reads of the CLI id */
   private bound: { app: string; cli: string; gen: number; at: number } | null = null
+  /** the CLI id session.end named, while `$.session.id()` still answers it: this app session has no current CLI */
+  private endedCli: string | null = null
   private selfRow: AppRow | null = null
-  private lastBeat = -Infinity
+  /** null: not placed yet (the first tick spreads it over a beat) */
+  private nextBeatAt: number | null = null
+  private lastTickAt = -Infinity
   private epoch: string | null = null
   private lease: string | null = null
   private watching = false
   private seq = 0
+  /** counts up on every resetStream: a report's answer that comes back under a newer stream is not this stream's */
+  private stream = 0
   private needFull = true
   private lastFullAt = -Infinity
   /** each row as the host last took it */
@@ -238,11 +273,7 @@ export class AppStateReporter {
   private sections: AppSection[] | null = null
   private sectionsOk = false
   private sectionsSent: string | null = null
-  private readonly gates: Record<Capability, Gate> = {
-    self: { nextAt: 0, failures: 0, strikes: 0, off: false },
-    list: { nextAt: 0, failures: 0, strikes: 0, off: false },
-    sections: { nextAt: 0, failures: 0, strikes: 0, off: false },
-  }
+  private readonly gates: Record<Capability, Gate> = { self: gate(), list: gate(), sections: gate() }
   /** reports the host took (tests and diagnostics) */
   pushed = 0
 
@@ -251,33 +282,72 @@ export class AppStateReporter {
     this.producer = producer
   }
 
-  /** One step: bind this conversation, say hello when due, and, holding the lease, read and report the directory when due. */
+  /** One tick of both lanes: the hello when due; binding this conversation and, holding the lease, the directory when due. */
   async tick(): Promise<void> {
-    if (this.running) return
-    this.running = true
-    try { await this.step() }
-    catch { this.t.failed('app state', 'step failed'); this.backoff(await this.t.now().catch(() => 0)) }
-    finally { this.running = false }
+    await Promise.all([this.beat(), this.reads()])
   }
 
   /** Whether a read is turned off for good (an answer of an unknown shape, SHAPE_STRIKES times in a row). */
   disabled(capability: Capability): boolean { return this.gates[capability].off }
 
-  private async step(): Promise<void> {
+  /**
+   * session.end: the conversation `cli` ended (a /clear, a resume, an exit). While `$.session.id()` still answers it, this
+   * app session has no current CLI: the next hello says so at once, and names the next CLI id as soon as the engine does.
+   */
+  ended(cli: string): void {
+    this.endedCli = cli
+    this.nextBeatAt = -Infinity
+  }
+
+  private async beat(): Promise<void> {
+    if (this.beating) return
+    this.beating = true
+    try { await this.beatStep() }
+    catch { this.t.failed('app state', 'hello failed'); this.backoff(await this.t.now().catch(() => 0)) }
+    finally { this.beating = false }
+  }
+
+  private async beatStep(): Promise<void> {
     if (this.off === null) this.off = !await this.t.desktop()
     if (this.off) return
     const now = await this.t.now()
-    if (now < this.retryAt) return
-    if (!this.heard) { await this.hello(now); return }
+    // After a start or a wake the first hello waits a random part of a beat: many sessions' mods do not ask at once.
+    if (this.nextBeatAt === null || now - this.lastTickAt > WAKE_GAP_MS) this.nextBeatAt = now + Math.round(this.t.random() * APPSTATE_BEAT_MS)
+    this.lastTickAt = now
+    if (now < this.retryAt || now < this.nextBeatAt) return
+    await this.hello(now)
+  }
+
+  private async reads(): Promise<void> {
+    if (this.reading) return
+    this.reading = true
+    try { await this.readStep() }
+    catch { this.t.failed('app state', 'step failed'); this.readBackoff(await this.t.now().catch(() => 0)) }
+    finally { this.reading = false }
+  }
+
+  private async readStep(): Promise<void> {
+    if (this.off !== false || !this.heard) return
+    const now = await this.t.now()
+    if (now < this.retryAt || now < this.readRetryAt) return
     if (!await this.bind(now)) return
-    if (now - this.lastBeat >= APPSTATE_BEAT_MS && !await this.hello(now)) return
-    if (this.lease && this.epoch) await this.directory(now)
+    if (this.lease && this.epoch && now - this.heardAt <= APPSTATE_BEAT_MS * 3) await this.directory(now)
   }
 
   private jitter(ms: number): number { return Math.round(ms * (0.8 + 0.4 * this.t.random())) }
 
   private backoff(now: number): void {
     this.retryAt = now + this.jitter(BACKOFF_MS[Math.min(this.failures++, BACKOFF_MS.length - 1)]!)
+  }
+
+  private readBackoff(now: number): void {
+    this.readRetryAt = now + this.jitter(BACKOFF_MS[Math.min(this.readFailures++, BACKOFF_MS.length - 1)]!)
+  }
+
+  /** Whether this mod can report the directory now: its list read is neither turned off nor stuck unanswered. */
+  private eligible(now: number): boolean {
+    const list = this.gates.list
+    return !list.off && !(list.pending && now - list.since >= LIST_STALL_MS)
   }
 
   private async deadline<T>(work: Promise<T>, ms: number): Promise<T> {
@@ -290,10 +360,17 @@ export class AppStateReporter {
   /** One read of the app through its gate: answered and of a known shape, or null (backed off, or turned off). */
   private async read<T>(capability: Capability, call: () => Promise<unknown>, parse: (answer: unknown) => Read<T>, now: number): Promise<Read<T> | null> {
     const gate = this.gates[capability]
-    if (gate.off || now < gate.nextAt) return null
+    // One call of a kind out at a time: a call given up at its deadline still runs in the engine, and a second beside it
+    // would only stack up behind it.
+    if (gate.off || gate.pending || now < gate.nextAt) return null
+    gate.pending = true
+    gate.since = now
+    const work = Promise.resolve().then(call)
+    const settled = (): void => { gate.pending = false }
+    void work.then(settled, settled)
     let answer: unknown
     // The wait after a failure counts from the failure: a read given up at its deadline is not tried again at once.
-    try { answer = await this.deadline(call(), READ_DEADLINE_MS) }
+    try { answer = await this.deadline(work, READ_DEADLINE_MS) }
     catch { gate.nextAt = await this.t.now() + this.jitter(BACKOFF_MS[Math.min(gate.failures++, BACKOFF_MS.length - 1)]!); return null }
     const read = parse(answer)
     if (read.ok) { gate.failures = 0; gate.strikes = 0; return read }
@@ -312,11 +389,15 @@ export class AppStateReporter {
 
   /**
    * This conversation as the app names it: its app id from get_session('self'), between two reads of the CLI id (a /clear
-   * between them binds nothing; the next tick tries again). Read again when the CLI id or the generation moves.
+   * between them binds nothing; the next tick tries again). Read again when the CLI id or the generation moves. After a
+   * session.end, while the engine still answers the ended CLI id, the app session stays bound with no current CLI.
    */
   private async bind(now: number): Promise<boolean> {
     const cli = await this.t.cli()
     const gen = this.t.generation()
+    if (this.endedCli !== null && cli !== this.endedCli) this.endedCli = null
+    // The app session is the same through a /clear: its directory goes on being read; only its CLI is not current.
+    if (cli === this.endedCli) return !!this.bound
     if (this.bound && this.bound.cli === cli && this.bound.gen === gen && now - this.bound.at < SELF_REFRESH_MS) return true
     const self = await this.read('self', () => this.t.self(), parseSelf, now)
     if (!self?.ok) return !!this.bound && this.bound.cli === cli && this.bound.gen === gen
@@ -325,8 +406,20 @@ export class AppStateReporter {
     this.bound = { app: self.value.id, cli, gen, at: now }
     this.selfRow = self.value
     // The host hears of a rebind (a /clear) at once, not at the next beat.
-    if (moved) this.lastBeat = -Infinity
+    if (moved) { this.nextBeatAt = -Infinity; await this.beat() }
     return true
+  }
+
+  /**
+   * What a hello says of this conversation, the CLI id read afresh: the app session and its CLI id when the binding is
+   * current; the app session with no current CLI when the conversation ended or moved and is not bound again yet.
+   */
+  private async conversation(): Promise<{ app: string; cli: string; generation: number } | { app: string; noCli: true; generation: number } | null> {
+    const bound = this.bound
+    if (!bound) return null
+    const cli = await this.t.cli()
+    const generation = this.t.generation()
+    return cli !== this.endedCli && cli === bound.cli && generation === bound.gen ? { app: bound.app, cli, generation } : { app: bound.app, noCli: true, generation }
   }
 
   private async post(body: object): Promise<{ status: number; json: Record<string, unknown> | null } | null> {
@@ -338,19 +431,25 @@ export class AppStateReporter {
 
   /** Forgets the stream: a new lease or host epoch starts again from a full baseline. */
   private resetStream(): void {
+    this.stream++
     this.seq = 0
     this.needFull = true
     this.sent.clear()
     this.sectionsSent = null
   }
 
-  /** Hello: this conversation (once bound) and the lease it holds; the host answers its epoch, the lease and whether a phone watches. */
+  /**
+   * Hello: this conversation (once bound) and the lease it holds; the host answers its epoch, the lease and whether a phone
+   * watches. A mod that cannot report the directory now (its list read turned off or stuck) says it is no candidate, and
+   * the host gives the lease to another.
+   */
   private async hello(now: number): Promise<boolean> {
-    const bound = this.bound
+    const conversation = await this.conversation()
     const body = { v: 1, kind: 'hello', producer: this.producer,
-      ...(bound ? { app: bound.app, cli: bound.cli, generation: bound.gen } : {}),
+      ...(conversation ?? {}),
+      ...(conversation && !this.eligible(now) ? { eligible: false } : {}),
       ...(this.lease && this.epoch ? { lease: this.lease, epoch: this.epoch } : {}) }
-    this.lastBeat = now
+    this.nextBeatAt = now + this.jitter(APPSTATE_BEAT_MS)
     const answer = await this.post(body)
     if (!answer) { this.backoff(await this.t.now()); return false }
     const said = answer.json
@@ -362,6 +461,7 @@ export class AppStateReporter {
     }
     this.failures = 0
     this.heard = true
+    this.heardAt = now
     if (said.epoch !== this.epoch) { this.epoch = said.epoch; this.lease = null; this.resetStream() }
     const lease = said.reporter && typeof said.lease === 'string' && TOKEN.test(said.lease) ? said.lease : null
     if (lease !== this.lease) {
@@ -402,11 +502,16 @@ export class AppStateReporter {
   private async report(now: number, all: AppRow[], capped: boolean): Promise<void> {
     const full = this.needFull || now - this.lastFullAt >= FULL_EVERY_MS
     let rows = full ? all : all.filter(row => this.sent.get(row.id) !== JSON.stringify(row))
+    // A row the host took that this list no longer holds: said as not in this list (it may be beyond a capped list, or
+    // gone; never a deletion), so the host stops counting it current. A full says as much by leaving it out.
+    const listed = new Set(all.map(row => row.id))
+    const absent = full ? [] : [...this.sent.keys()].filter(id => !listed.has(id)).slice(0, ABSENT_MAX)
     const sectionsText = this.sections ? JSON.stringify(this.sections) : null
     const withSections = !!sectionsText && (full || sectionsText !== this.sectionsSent)
     const build = (carried: AppRow[], trimmed: boolean) => ({
       v: 1, kind: 'report', producer: this.producer, epoch: this.epoch!, lease: this.lease!, seq: this.seq + 1, mode: full ? 'full' : 'delta', observedAt: now,
       capped, limit: DIRECTORY_LIMIT, complete: { rows: !capped && !trimmed, sections: this.sectionsOk }, rows: carried,
+      ...(absent.length ? { absent } : {}),
       ...(withSections ? { sections: this.sections! } : {}),
     })
     // Over the byte bound, the rows least recently active wait: a delta sends them next time, a full says it is incomplete.
@@ -425,13 +530,17 @@ export class AppStateReporter {
       body = build(rows, true)
     }
     this.seq++
+    // The hello lane may take a new lease or epoch while this post is out: its answer then belongs to a stream gone by.
+    const stream = this.stream
     const answer = await this.post(body)
-    if (!answer) { this.backoff(await this.t.now()); return }
+    if (stream !== this.stream) return
+    if (!answer) { this.readBackoff(await this.t.now()); return }
     if (answer.status === 200 && answer.json?.ok === true) {
       this.pushed++
-      this.failures = 0
+      this.readFailures = 0
       // A full replaces what the host holds as sent: a session gone from the list is not remembered past it.
       if (full) this.sent.clear()
+      for (const id of absent) this.sent.delete(id)
       for (const row of rows) this.sent.set(row.id, JSON.stringify(row))
       if (withSections) this.sectionsSent = sectionsText
       if (full) { this.needFull = false; this.lastFullAt = now }
@@ -440,10 +549,10 @@ export class AppStateReporter {
     const error = answer.json?.error
     if (answer.status === 409 && error === 'gap') { this.needFull = true; this.gates.list.nextAt = now; return }
     // A lease another producer took over, or a host that restarted: hello again at once; nothing of this report is resent.
-    if (answer.status === 409) { this.lease = null; this.lastBeat = -Infinity; this.resetStream(); return }
+    if (answer.status === 409) { this.lease = null; this.nextBeatAt = -Infinity; this.resetStream(); return }
     if (answer.status === 404) { this.retryAt = now + ABSENT_MS; this.heard = false; this.lease = null; return }
     if (answer.status === 400 || answer.status === 413) this.t.failed('app state', `host refused a report (${answer.status}): ${rows.length} rows`)
     this.needFull = true
-    this.backoff(now)
+    this.readBackoff(now)
   }
 }

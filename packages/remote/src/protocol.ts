@@ -562,6 +562,12 @@ export interface AppStateHello {
   app?: string;
   cli?: string;
   generation?: number;
+  /** in place of `cli`: this app session has no current CLI (its conversation ended, a /clear, and the engine names no
+   * next one yet, or the CLI id moved and is not bound again yet) */
+  noCli?: true;
+  /** false: this mod cannot report the directory now (its list read is turned off or stuck); it takes no lease, and a
+   * lease it holds is let go at once for another mod to take */
+  eligible?: false;
   /** the lease this producer holds, and the host epoch it was granted under */
   lease?: string;
   epoch?: string;
@@ -583,6 +589,9 @@ export interface AppStateReport {
   /** whether every row and the sections were read in this observation */
   complete: { rows: boolean; sections: boolean };
   rows: AppDirectoryRow[];
+  /** delta only: ids the stream carried before that this list no longer holds (beyond a capped list, or gone; not a
+   * deletion): no longer current observations */
+  absent?: string[];
   /** the sidebar's sections, in order; absent: not read this time (unchanged) */
   sections?: AppSection[];
 }
