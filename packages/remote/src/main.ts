@@ -38,6 +38,7 @@ import { findClaude, specFor, cliLoginWarning, resolveHostClaude } from "./servi
 import { installService, uninstallService, serviceStatus, servicePaths, renderService, supervisorName, controlShutdown, refreshPlan, hostStatus, refreshRunningHost } from "./host-service.ts";
 import { Sessions, summarize } from "./sessions.ts";
 import { ActivityStore } from "./activity-projection.ts";
+import { AppSessionDirectory } from "./app-session-directory.ts";
 import { REMOTE_USAGE } from "./usage.ts";
 import { desktopHandoff } from "./handoff.ts";
 import { installCrashHandlers, syncLineWriter } from "./crash-guard.ts";
@@ -228,6 +229,9 @@ async function runHost(): Promise<void> {
   const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
   const activitySweep = setInterval(() => activity.sweep(), 5_000);
   activitySweep.unref();
+  // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): shadow only, read by nothing a
+  // phone sees. The reporter reads every ~2 s while a phone is connected.
+  const appDirectory = new AppSessionDirectory({ log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
   sessions = new Sessions({
     dir, router, permissions,
     desktopProjects: path.join(os.homedir(), ".claude", "projects"),
@@ -277,6 +281,7 @@ async function runHost(): Promise<void> {
       // Exactly the conversation the push names (activityTarget follows no /clear move): rows tagged for one
       // conversation never land under the next one's id.
       activity: body => activity.push(live.activityTarget(body.session), body),
+      appState: appDirectory,
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),

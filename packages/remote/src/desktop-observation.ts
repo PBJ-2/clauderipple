@@ -1,8 +1,9 @@
 // What a Claude app session's mod pushes about its own engine (activityV1): the wire shape and its validator only.
 // The router checks a push with this before it relays it (router/src/admin.ts /api/phone-activity) and the host checks
-// it again (local-control.ts /local/activity); the host folds it in activity-projection.ts. No imports beyond the
-// protocol's types, so the router can take this file alone.
-import type { ActivityPhase, ToolActivityState } from "./protocol.ts";
+// it again (local-control.ts /local/activity); the host folds it in activity-projection.ts. The app's directory
+// (appStateV1: /api/phone-appstate → /local/appstate → app-session-directory.ts) is checked here the same way. No imports
+// beyond the protocol's types, so the router can take this file alone.
+import type { ActivityPhase, AppDirectoryRow, AppSection, AppStateHello, AppStatePush, AppStateReport, ToolActivityState } from "./protocol.ts";
 
 /** Largest push body, in bytes: a few dozen tool rows with their safe input fields. */
 export const ACTIVITY_BODY_CAP = 64 * 1024;
@@ -102,6 +103,76 @@ function validTool(value: unknown): value is ActivityToolPush {
   if (value.endedAt !== undefined && !isTime(value.endedAt)) return false;
   if (value.input !== undefined && !validInput(value.input)) return false;
   return true;
+}
+
+// ---- the app's directory (appStateV1, protocol.ts AppStatePush) ---------------------------------
+
+/** Largest directory body, in bytes: a list read of APPSTATE_ROWS rows with their titles and folders. */
+export const APPSTATE_BODY_CAP = 512 * 1024;
+/** Rows one report may carry: the mod's list read (200) and its own row. */
+export const APPSTATE_ROWS_MAX = 256;
+export const APPSTATE_SECTIONS_MAX = 64;
+const APP_ID = /^[\w-]{1,100}$/;
+const LEASE = /^[\w-]{1,64}$/;
+const MARKS: ReadonlySet<string> = new Set(["needs_input", "failed", "working", "unread", "idle", "unknown"]);
+const SECTION_KINDS: ReadonlySet<string> = new Set(["pinned", "routines", "sessions", "manual", "other"]);
+
+function validRow(value: unknown): value is AppDirectoryRow {
+  if (!isRecord(value) || !only(value, ["id", "title", "cwd", "archived", "activityAt", "state", "group", "pinned", "nestedUnder", "sideChat", "running", "live"])) return false;
+  if (typeof value.id !== "string" || !APP_ID.test(value.id) || typeof value.archived !== "boolean" || typeof value.pinned !== "boolean") return false;
+  if (value.title !== undefined && !(typeof value.title === "string" && value.title.length <= 200)) return false;
+  if (value.cwd !== undefined && !isText(value.cwd, 1024)) return false;
+  if (value.activityAt !== undefined && !isTime(value.activityAt)) return false;
+  if (value.state !== undefined && !(typeof value.state === "string" && MARKS.has(value.state))) return false;
+  if (value.group !== undefined && value.group !== null) {
+    const group = value.group;
+    if (!isRecord(group) || !only(group, ["id", "name"]) || typeof group.id !== "string" || !APP_ID.test(group.id) || typeof group.name !== "string" || group.name.length > 200) return false;
+  }
+  if (value.nestedUnder !== undefined && !(typeof value.nestedUnder === "string" && APP_ID.test(value.nestedUnder))) return false;
+  if (value.sideChat !== undefined && value.sideChat !== true) return false;
+  for (const key of ["running", "live"] as const) if (value[key] !== undefined && typeof value[key] !== "boolean") return false;
+  return true;
+}
+
+function validSection(value: unknown): value is AppSection {
+  if (!isRecord(value) || !only(value, ["id", "kind", "name", "order", "collapsed", "shown", "count"])) return false;
+  if (typeof value.id !== "string" || !APP_ID.test(value.id) || typeof value.kind !== "string" || !SECTION_KINDS.has(value.kind)) return false;
+  if (typeof value.name !== "string" || value.name.length > 200 || typeof value.order !== "number" || !Number.isFinite(value.order)) return false;
+  for (const key of ["collapsed", "shown"] as const) if (value[key] !== undefined && typeof value[key] !== "boolean") return false;
+  if (value.count !== undefined && !isTime(value.count)) return false;
+  return true;
+}
+
+function validHello(raw: Record<string, unknown>): raw is Record<string, unknown> & AppStateHello {
+  if (!only(raw, ["v", "kind", "producer", "app", "cli", "generation", "lease", "epoch"])) return false;
+  if (typeof raw.producer !== "string" || !PRODUCER.test(raw.producer)) return false;
+  // The conversation is named whole or not at all (a mod's first hello names none).
+  const named = raw.app !== undefined || raw.cli !== undefined || raw.generation !== undefined;
+  if (named && (typeof raw.app !== "string" || !APP_ID.test(raw.app) || !isText(raw.cli, 200) || !isTime(raw.generation))) return false;
+  if (raw.lease !== undefined && !(typeof raw.lease === "string" && LEASE.test(raw.lease))) return false;
+  if (raw.epoch !== undefined && !(typeof raw.epoch === "string" && LEASE.test(raw.epoch))) return false;
+  return true;
+}
+
+function validReport(raw: Record<string, unknown>): raw is Record<string, unknown> & AppStateReport {
+  if (!only(raw, ["v", "kind", "producer", "epoch", "lease", "seq", "mode", "observedAt", "capped", "limit", "complete", "rows", "sections"])) return false;
+  if (typeof raw.producer !== "string" || !PRODUCER.test(raw.producer) || typeof raw.epoch !== "string" || !LEASE.test(raw.epoch) || typeof raw.lease !== "string" || !LEASE.test(raw.lease)) return false;
+  if (!isTime(raw.seq) || raw.seq < 1 || (raw.mode !== "full" && raw.mode !== "delta") || !isTime(raw.observedAt) || typeof raw.capped !== "boolean" || !isTime(raw.limit)) return false;
+  const complete = raw.complete;
+  if (!isRecord(complete) || !only(complete, ["rows", "sections"]) || typeof complete.rows !== "boolean" || typeof complete.sections !== "boolean") return false;
+  if (!Array.isArray(raw.rows) || raw.rows.length > APPSTATE_ROWS_MAX || !raw.rows.every(validRow)) return false;
+  if (new Set(raw.rows.map(row => row.id)).size !== raw.rows.length) return false;
+  if (raw.sections !== undefined && (!Array.isArray(raw.sections) || raw.sections.length > APPSTATE_SECTIONS_MAX || !raw.sections.every(validSection))) return false;
+  return true;
+}
+
+/**
+ * The two bodies a mod sends about the app's directory (protocol.ts AppStatePush). The field lists are an allowlist:
+ * a body with any other field (a pid, a link, a mode, the MCP text) is refused, never trimmed and passed on.
+ */
+export function validAppStatePush(raw: unknown): raw is AppStatePush {
+  if (!isRecord(raw) || raw.v !== 1) return false;
+  return raw.kind === "hello" ? validHello(raw) : raw.kind === "report" ? validReport(raw) : false;
 }
 
 /** The one push body a mod sends; anything else is refused, never guessed at. */

@@ -527,7 +527,7 @@ test("the committed snapshot pins every MCP tool whose answer the mod reads", ()
   const files = fs.readdirSync(hooks, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile() && /\.tsx?$/.test(entry.name))
     .map(entry => ({ name: entry.name, text: fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8") }));
   const used = scanConsumedMcp(ts, files);
-  for (const tool of ["mcp__ccd_session_mgmt__get_session"]) assert.ok(used.includes(tool), tool);
+  for (const tool of ["mcp__ccd_session_mgmt__get_session", "mcp__ccd_session_mgmt__list_sessions", "mcp__ccd_sidebar__list_sections"]) assert.ok(used.includes(tool), tool);
   assert.deepEqual(used.filter(tool => !mcp.consumes.includes(tool)), [],
     "the mod reads MCP tools the snapshot does not pin: review them, then run node scripts/engine-contract-snapshot.mts --write-mcp");
   assert.deepEqual(unpinnedMcpTools(mcp), []);

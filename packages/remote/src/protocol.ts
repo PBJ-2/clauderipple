@@ -520,6 +520,74 @@ export interface ToolActivity {
 /** Host → attached `activityV1` clients: the session's live tool rows (`reset`: the whole set, replacing what the client holds). */
 export interface ActivityFrame { t: "activity"; session: string; activity: SessionActivity | null; tools: ToolActivity[]; reset?: true; at: number }
 
+/**
+ * The Claude app's own session directory, reported by the Claude app sessions' mods (phase 3, `appStateV1`): mod →
+ * router `/api/phone-appstate` → host `/local/appstate` (src/app-session-directory.ts). Two bodies, both `v: 1`:
+ *   - `hello`, from every app session's mod every few seconds: its own conversation (E: the app session id, the CLI id
+ *     `$.session.id()` answers now, the mod's conversation generation) and a request for the host's reporter lease.
+ *     The host grants one lease per scope, renewed by the holder's hellos, expired after three missed ones.
+ *   - `report`, from the lease holder only: the app's directory (D: list_sessions, get_session('self'),
+ *     list_sections), under the host's epoch and the lease, sequenced per lease. `full` is a whole baseline; `delta`
+ *     carries changed rows only (a row it leaves out is unchanged). A session missing from a full that is `capped` or
+ *     not `complete` is unknown, never gone.
+ * Only these fields travel: never the MCP text, a command, a credential, a transcript, a pid, a link or a mode.
+ * Nothing of it reaches a phone yet: the host compares it with its own list (shadow) and reports counts only.
+ */
+export type AppMark = "needs_input" | "failed" | "working" | "unread" | "idle" | "unknown";
+export interface AppDirectoryRow {
+  /** the app's session id (`local_…`) */
+  id: string;
+  title?: string;
+  cwd?: string;
+  archived: boolean;
+  activityAt?: number;
+  /** the sidebar row's mark; absent when the app could not say (and once archived) */
+  state?: AppMark;
+  /** absent: unknown (groups not reported yet); null: ungrouped */
+  group?: { id: string; name: string } | null;
+  pinned: boolean;
+  nestedUnder?: string;
+  sideChat?: true;
+  running?: boolean;
+  live?: boolean;
+}
+export interface AppSection { id: string; kind: "pinned" | "routines" | "sessions" | "manual" | "other"; name: string; order: number; collapsed?: boolean; shown?: boolean; count?: number }
+export interface AppStateHello {
+  v: 1;
+  kind: "hello";
+  /** one id per mod instance (a CLI process) */
+  producer: string;
+  /** this conversation's app session id (get_session('self').sessionId), and its CLI id and generation now; all three
+   * absent in a mod's first hello, which only asks whether the host takes these (it reads nothing of the app before) */
+  app?: string;
+  cli?: string;
+  generation?: number;
+  /** the lease this producer holds, and the host epoch it was granted under */
+  lease?: string;
+  epoch?: string;
+}
+export interface AppStateReport {
+  v: 1;
+  kind: "report";
+  producer: string;
+  epoch: string;
+  lease: string;
+  /** counts up per lease from 1; a delta after a gap is refused until the next full */
+  seq: number;
+  mode: "full" | "delta";
+  /** the mod's clock when the list read began (this computer's clock: display only, the host dates by receipt) */
+  observedAt: number;
+  /** the list came back as long as asked: sessions beyond it may exist */
+  capped: boolean;
+  limit: number;
+  /** whether every row and the sections were read in this observation */
+  complete: { rows: boolean; sections: boolean };
+  rows: AppDirectoryRow[];
+  /** the sidebar's sections, in order; absent: not read this time (unchanged) */
+  sections?: AppSection[];
+}
+export type AppStatePush = AppStateHello | AppStateReport;
+
 export interface BackgroundTask {
   id: string; kind: "agent" | "shell" | "monitor" | "schedule" | "subscription" | "other"; label: string; startedAt: number | null;
   sub?: string; state?: "running" | "done" | "failed" | "stopped" | "unknown";
@@ -615,8 +683,12 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 
 // ---- client → host --------------------------------------------------------------------
 
-/** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1"] as const;
+/**
+ * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
+ * app's own directory as the mods report it: marks, freshness, app pins and groups) is declared for the list switch to
+ * come; no list projection reads it yet, so a client that announces it gets exactly what one that does not gets.
+ */
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =

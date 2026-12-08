@@ -16,7 +16,8 @@ import { HostServer } from "../src/server.ts";
 import { ExpoNotifier } from "../src/expo-push.ts";
 import { posixModes } from "../../../test/capabilities.ts";
 
-async function fixture(t: import("node:test").TestContext, relay?: string, listen = "127.0.0.1", mod?: import("../src/local-control.ts").ModHost, launches?: import("../src/local-control.ts").LaunchHost) {
+async function fixture(t: import("node:test").TestContext, relay?: string, listen = "127.0.0.1", mod?: import("../src/local-control.ts").ModHost, launches?: import("../src/local-control.ts").LaunchHost,
+  appState?: import("../src/local-control.ts").AppStateHost) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-local-"));
   const cfg = loadConfig(dir);
   if (relay) cfg.relay = relay;
@@ -29,7 +30,7 @@ async function fixture(t: import("node:test").TestContext, relay?: string, liste
   const inbox = new ModInbox(() => true, (_offer, outcome, reason) => outcomes.push(reason ? `${outcome}:${reason}` : outcome), undefined, undefined, undefined, line => logs.push(line));
   const settingsJobs = new SettingsJobs();
   t.after(() => { inbox.close(); settingsJobs.close(); });
-  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "public-key", inbox, settingsJobs, phones: () => host.phones(), rotate: token => host.rotateToken(token), ...(mod ? { mod } : {}), ...(launches ? { launches } : {}) });
+  const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "public-key", inbox, settingsJobs, phones: () => host.phones(), rotate: token => host.rotateToken(token), ...(mod ? { mod } : {}), ...(launches ? { launches } : {}), ...(appState ? { appState } : {}) });
   host = new HostServer({
     listen, port: 0, token: cfg.token, webDir: fileURLToPath(new URL("../web", import.meta.url)),
     sessions: { list: () => [], groups: () => undefined, pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, watchAttached: () => {} } as never,
@@ -457,4 +458,31 @@ test("launch offers ride only a launch-capable inbox read, never a read for a St
   assert.equal((await f.call("launch/result", { launchId: "launch-1", outcome: "started", childId: "local_abc", detached: true })).status, 200);
   assert.deepEqual(results, [{ launchId: "launch-1", outcome: "started", childId: "local_abc", detached: true }]);
   assert.equal(f.logs.join("\n").includes("private words"), false);
+});
+
+test("the app directory's route answers hellos and reports, and the host status carries its counts and nothing private", async t => {
+  const { AppSessionDirectory } = await import("../src/app-session-directory.ts");
+  let token = 0;
+  const directory = new AppSessionDirectory({ token: () => `tok${++token}` });
+  const f = await fixture(t, undefined, "127.0.0.1", undefined, undefined, directory);
+  const probe = await f.call("appstate", { v: 1, kind: "hello", producer: "p-one" });
+  assert.equal(probe.status, 200);
+  assert.deepEqual(await probe.json(), { ok: true, epoch: directory.epoch, reporter: false, watching: false, beatMs: 5000 });
+  const hello = await (await f.call("appstate", { v: 1, kind: "hello", producer: "p-one", app: "local_a", cli: "cli-1", generation: 0 })).json() as { lease: string; reporter: boolean; needFull?: true };
+  assert.deepEqual([hello.reporter, hello.needFull], [true, true]);
+  const row = { id: "local_a", title: "private title", cwd: "/Users/someone/secret-project", archived: false, pinned: true, state: "unread" };
+  const report = { v: 1, kind: "report", producer: "p-one", epoch: directory.epoch, lease: hello.lease, seq: 1, mode: "full", observedAt: 1, capped: false, limit: 200, complete: { rows: true, sections: true }, rows: [row], sections: [] };
+  assert.equal((await f.call("appstate", report)).status, 200);
+  assert.equal((await f.call("appstate", { ...report, seq: 2, mode: "delta", lease: "someone-else" })).status, 409);
+  assert.equal((await f.call("appstate", { ...report, rows: [{ ...row, link: "claude://x" }] })).status, 400, "the host checks the allowlist again");
+  const status = await (await f.call("status")).json() as { appState: { scopes: { desktop: { records: number; fresh: number; reporter: { held: boolean } } } } };
+  assert.deepEqual([status.appState.scopes.desktop.records, status.appState.scopes.desktop.fresh, status.appState.scopes.desktop.reporter.held], [1, 1, true]);
+  const text = JSON.stringify(status.appState);
+  for (const leaked of ["private title", "secret-project", "local_a", "cli-1", hello.lease]) assert.ok(!text.includes(leaked), leaked);
+});
+
+test("a host without the app directory answers its route as unknown and its status as before", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.call("appstate", { v: 1, kind: "hello", producer: "p-one" })).status, 404);
+  assert.equal("appState" in (await (await f.call("status")).json() as object), false);
 });

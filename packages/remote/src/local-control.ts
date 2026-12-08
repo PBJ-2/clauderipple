@@ -9,7 +9,8 @@ import { MOD_HOLDING, MOD_MODE, STOPS_ONLY, validInboxAction, type ModInbox } fr
 import { LAUNCH_CAP, validLaunchClaim, validLaunchResult, type LaunchDecline, type LaunchOffer, type LaunchResultBody } from "./desktop-create.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
-import { ACTIVITY_BODY_CAP, validActivityPush, type ActivityPush } from "./desktop-observation.ts";
+import { ACTIVITY_BODY_CAP, APPSTATE_BODY_CAP, validActivityPush, validAppStatePush, type ActivityPush } from "./desktop-observation.ts";
+import type { AppStateHello, AppStateReport } from "./protocol.ts";
 
 export interface Phone { clientId: string; connected: boolean; lastSeen: number | null; push: boolean }
 export interface LocalControlOptions {
@@ -33,6 +34,8 @@ export interface LocalControlOptions {
   /** Live activity (activityV1): a Claude app session's mod reports what its engine does. Not ok: an older producer's
    * late push; `reset`: nothing earlier of this producer is held (activity-projection.ts PushOutcome). */
   activity?(body: ActivityPush): { ok: boolean; reset?: boolean; running?: number };
+  /** The Claude app's own directory (appStateV1, app-session-directory.ts): the mods' hellos and the lease holder's reports. */
+  appState?: AppStateHost;
   /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
    * True once the `unwatch` has left this process, not when it was only queued. */
   sleeping?(): boolean | Promise<boolean>;
@@ -53,6 +56,14 @@ export interface LaunchHost {
   launchOffers: { pending(sessionId: string): LaunchOffer[] };
   launchClaim(launchId: string, rev?: number, decline?: LaunchDecline): boolean;
   launchResult(body: LaunchResultBody): boolean;
+}
+
+/** What the host does with the app's directory as the mods report it (AppSessionDirectory). Each answer is an HTTP status and its body. */
+export interface AppStateHost {
+  hello(body: AppStateHello): { status: number; body: unknown };
+  report(body: AppStateReport): { status: number; body: unknown };
+  /** counts only (no id, title or path), for /local/status */
+  status(): unknown;
 }
 
 /** A mod's approval request carries the tool's whole input (a Write's content): larger than the settings cap. */
@@ -231,6 +242,16 @@ export class LocalControl {
         json(res, outcome.ok ? 200 : 409, outcome.ok ? { ok: true, ...(outcome.reset ? { reset: true } : {}), ...(outcome.running !== undefined ? { running: outcome.running } : {}) } : { error: "stale activity" });
         return;
       }
+      if (route === "/local/appstate" && req.method === "POST" && this.opts.appState) {
+        let raw: unknown;
+        // As for activity: 413 apart from 400, so a mod can tell a body too large from a malformed one.
+        try { raw = await settingsBody(req, APPSTATE_BODY_CAP); }
+        catch (error) { json(res, error instanceof SyntaxError ? 400 : 413, { error: error instanceof SyntaxError ? "invalid app state" : "app state too large" }); return; }
+        if (!validAppStatePush(raw)) { json(res, 400, { error: "invalid app state" }); return; }
+        const answer = raw.kind === "hello" ? this.opts.appState.hello(raw) : this.opts.appState.report(raw);
+        json(res, answer.status, answer.body);
+        return;
+      }
       if (route === "/local/status" && req.method === "GET") {
         const cfg = this.running;
         const saved = loadConfig(this.opts.dir, false);
@@ -241,6 +262,8 @@ export class LocalControl {
           phones: this.opts.phones(), settings: { bind: saved.bind, ...(saved.relay ? { relay: saved.relay } : {}) }, defaultRelay: DEFAULT_RELAY,
           restartRequired: saved.bind !== cfg.bind || saved.relay !== cfg.relay,
           busy: this.opts.busy?.() ?? false,
+          // The app directory's counts (shadow comparison included): no id, title or path.
+          ...(this.opts.appState ? { appState: this.opts.appState.status() } : {}),
         });
         return;
       }

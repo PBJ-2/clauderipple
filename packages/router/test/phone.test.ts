@@ -454,3 +454,44 @@ test("the live-activity route validates the mod's push, forwards it to the host 
   assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body, headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal(calls.length, 2);
 });
+
+test("the app-state route takes only allowlisted hellos and reports, forwards them once and relays the host's status", async t => {
+  const calls: { url: string; method: string; body?: string; timeout: boolean }[] = [];
+  let answer: { status: number; body: unknown } = { status: 200, body: { ok: true, epoch: "e1", reporter: true, lease: "l1", watching: false, beatMs: 5000 } };
+  const f = await admin(t, { fetch: async (url, init) => {
+    assert.equal(new Headers(init?.headers).get("x-ripple-local"), "s".repeat(43));
+    calls.push({ url: String(url), method: init?.method ?? "GET", timeout: !!init?.signal, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return Response.json(answer.body, { status: answer.status });
+  } });
+  const hello = JSON.stringify({ v: 1, kind: "hello", producer: "p-one", app: "local_a", cli: "cli-1", generation: 0 });
+  const probe = JSON.stringify({ v: 1, kind: "hello", producer: "p-one" });
+  const row = { id: "local_a", title: "A", archived: false, pinned: false, state: "unread", group: null };
+  const report = JSON.stringify({ v: 1, kind: "report", producer: "p-one", epoch: "e1", lease: "l1", seq: 1, mode: "full", observedAt: 1, capped: false, limit: 200,
+    complete: { rows: true, sections: false }, rows: [row] });
+  for (const body of [probe, hello, report]) {
+    const ok = await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("cache-control"), "no-store");
+  }
+  assert.deepEqual(calls.map(call => [call.url, call.method, call.body, call.timeout]), [probe, hello, report].map(body => ["http://127.0.0.1:18797/local/appstate", "POST", body, true]));
+  answer = { status: 409, body: { error: "superseded" } };
+  const refused = await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: report });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: "superseded" });
+  // Any field beyond the allowlist (a pid, a link, a mode, the MCP text), a half-named conversation, or a malformed body
+  // is refused here: the host is never asked.
+  const parsed = JSON.parse(report) as Record<string, unknown>;
+  for (const bad of [
+    "{", JSON.stringify({ v: 1, kind: "other" }), JSON.stringify({ v: 1, kind: "hello", producer: "p-one", app: "local_a" }),
+    JSON.stringify({ ...JSON.parse(hello), extra: 1 }), JSON.stringify({ ...parsed, rows: [{ ...row, pid: 4242 }] }), JSON.stringify({ ...parsed, rows: [{ ...row, permissionMode: "bypassPermissions" }] }),
+    JSON.stringify({ ...parsed, text: "[{\"sessionId\":\"local_a\"}]" }), JSON.stringify({ ...parsed, rows: [row, row] }), JSON.stringify({ ...parsed, seq: 0 }),
+    JSON.stringify({ ...parsed, rows: [{ ...row, state: "snoozed" }] }), JSON.stringify({ ...parsed, rows: [{ ...row, group: { id: "g", name: "n", members: [] } }] }),
+  ]) assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: bad })).status, 400, bad.slice(0, 120));
+  const large = JSON.stringify({ ...parsed, rows: Array.from({ length: 200 }, (_, i) => ({ ...row, id: `local_${i}`, cwd: "/".repeat(1024), title: "t".repeat(200) })), sections: [] });
+  assert.ok(large.length < 512 * 1024, "200 rows at their longest fit");
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: large })).status, 409, "and are relayed");
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: JSON.stringify({ ...JSON.parse(hello), cli: "x".repeat(600 * 1024) }) })).status, 413);
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: hello, headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 5);
+});

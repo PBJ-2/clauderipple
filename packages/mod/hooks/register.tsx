@@ -22,6 +22,7 @@ import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
 import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
 import { ActivityRecorder, observed, producerId } from './desktop-activity'
+import { AppStateReporter } from './desktop-state'
 import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
@@ -1740,6 +1741,34 @@ function activityOf($: EngineInterface): ActivityRecorder {
   }, producerId())
   return activityRecorder
 }
+/**
+ * The Claude app's own directory for the host (desktop-state.ts, phase 3): every app session's mod names its conversation
+ * to the host, and the one the host gives the reporter lease reads the app's session list and sidebar sections. Run from
+ * a timer only (startTimers): a read never holds a hook, and nothing is read of the app until the host has answered.
+ */
+let appStateReporter: AppStateReporter | null = null
+let appStateAdmin: { url: string; at: number } | null = null
+function appStateOf($: EngineInterface): AppStateReporter {
+  appStateReporter ??= new AppStateReporter({
+    now: () => $.clock.now(),
+    sleep: ms => $.clock.sleep(ms),
+    random: () => Math.random(),
+    desktop: async () => await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop',
+    cli: () => $.session.id(),
+    generation: () => generation,
+    listSessions: limit => $.mcp.call('ccd_session_mgmt', 'list_sessions', { include_archived: true, limit }),
+    self: () => $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: 'self' }),
+    sections: () => $.mcp.call('ccd_sidebar', 'list_sections', {}),
+    post: async body => {
+      const now = await $.clock.now()
+      if (!appStateAdmin || now - appStateAdmin.at > 30_000) appStateAdmin = { url: await adminUrl($), at: now }
+      const answer = await $.http.fetch(`${appStateAdmin.url}/api/phone-appstate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      return { status: answer.status, text: answer.text }
+    },
+    failed: (where, detail) => { void report($, where, detail).catch(() => undefined) },
+  }, producerId())
+  return appStateReporter
+}
 let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
@@ -2484,6 +2513,8 @@ function startTimers($: EngineInterface): void {
   timersStarted = true
   $.clock.after(1, async () => { await refreshRouter($); await tick($) })
   $.clock.every(1500, async () => { await pollPhoneInbox($) })
+  // Its own cadence inside (hello every 5 s; the holder's list every ~2 s with a phone connected, ~20 s otherwise).
+  $.clock.every(1000, async () => { await appStateOf($).tick() })
   $.clock.every(3000, async () => { await pollSettingsJobs($) })
   $.clock.every(3000, async () => { await refreshRouter($) })
   $.clock.every(15000, async () => { await tick($) })

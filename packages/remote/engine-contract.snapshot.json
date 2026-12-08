@@ -2685,7 +2685,9 @@
  },
  "mcp": {
   "consumes": [
-   "mcp__ccd_session_mgmt__get_session"
+   "mcp__ccd_session_mgmt__get_session",
+   "mcp__ccd_session_mgmt__list_sessions",
+   "mcp__ccd_sidebar__list_sections"
   ],
   "symbols": {
    "mcp__ccd_session_mgmt__get_session": {
@@ -2694,6 +2696,26 @@
      "doc": "Get detailed metadata for a single CCD session by ID, or for this session with \"self\". Returns the same fields as a list_sessions entry, `live` and `pid` apart (including the sidebar `group` and `pinned`, which the ccd_sidebar tools change when available, `link`, `remoteControlActive` an…#6905eb96",
      "doc:session_id": "The sessionId to look up (from list_sessions / search_session_transcripts), or the literal string \"self\" for this session.",
      "session_id": ": string"
+    }
+   },
+   "mcp__ccd_session_mgmt__list_sessions": {
+    "role": "out",
+    "members": {
+     "doc": "List the user's other CCD sessions (active and optionally archived). Returns a JSON array, most recent first, without this session. Use it for \"what other sessions do I have\" or \"which need me\" (`state`), to find a session by title/branch/PR/sidebar section, or — after a PR you opened ha…#89810282",
+     "doc:group": "Only sessions in this custom sidebar group, which the sidebar calls a section (id or exact name).",
+     "doc:include_archived": "Include sessions already archived. Default false. A stopped session is listed either way: `live` is true while the app holds its Claude Code process (`pid`), idle or working, even if an SSH link to it is down.",
+     "doc:limit": "Max sessions to return (most recent first). Default 20. In a row, `state` follows the mark on its sidebar row: \"needs_input\" (an approval or a question waits for the user, in it or its side chat, even while `isRunning`), \"failed\", \"working\" (background work too), \"unread\" (finished, not …#7436bc57",
+     "doc:linked": "Only this session's linked family: the session that started it, the sessions it or they started, and their own linked sessions. Default false.",
+     "group": "?: string",
+     "include_archived": "?: boolean",
+     "limit": "?: number",
+     "linked": "?: boolean"
+    }
+   },
+   "mcp__ccd_sidebar__list_sections": {
+    "role": "out",
+    "members": {
+     "doc": "List the Code-tab sidebar's sections in order: the built-in ones (ids \"pinned\", \"routines\" for scheduled tasks, and \"sessions\", the list of all other sessions, headed Recents or by its grouping) plus each section the user or you made (kind \"manual\"; list_groups gives the same ids). Retur…#c4c4d856"
     }
    }
   }

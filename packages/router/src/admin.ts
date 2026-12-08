@@ -24,7 +24,7 @@ import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
 import { MOD_HOLDING, MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
 import { validLaunchClaim, validLaunchResult } from "../../remote/src/desktop-create.ts";
-import { ACTIVITY_BODY_CAP, validActivityPush } from "../../remote/src/desktop-observation.ts";
+import { ACTIVITY_BODY_CAP, APPSTATE_BODY_CAP, validActivityPush, validAppStatePush } from "../../remote/src/desktop-observation.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
@@ -2524,6 +2524,24 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid activity" }); return; }
         if (!validActivityPush(raw)) { sendJson(res, 400, { error: "invalid activity" }); return; }
         const answer = await phoneRequest("activity", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
+        return;
+      }
+      if (pathname === "/api/phone-appstate") {
+        // The Claude app's own directory (appStateV1): every app session's mod says which conversation it is and asks for
+        // the reporter lease (`hello`); the lease holder reports the app's session list (`report`). Validated here as on
+        // the host (an allowlist: any other field is refused); the host's status is relayed (409: a superseded lease or a gap).
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        const tooLarge = new Error("app state body too large");
+        try { body = (await readBody(req, APPSTATE_BODY_CAP, tooLarge)).toString("utf8"); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "app state too large" : "invalid app state" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid app state" }); return; }
+        if (!validAppStatePush(raw)) { sendJson(res, 400, { error: "invalid app state" }); return; }
+        const answer = await phoneRequest("appstate", method, body, deps.phone);
         sendJson(res, answer.status, answer.body);
         return;
       }
