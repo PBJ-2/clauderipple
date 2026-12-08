@@ -235,3 +235,121 @@ test("an old client gets byte-identical summaries: no new field, and the same by
     assert.equal(JSON.stringify(rest), JSON.stringify(sent.find(s => s.id === CLI)));
   }
 });
+
+// ---- package 4: execution guards -------------------------------------------------------------------------------
+
+test("the queue offer follows a fresh working or idle row, and today's registry once the row is stale", async t => {
+  const r = reporter();
+  const f = appSession(t, r.directory);
+  // The registry says idle; the app's row says it works: the message waits for the turn.
+  r.send([appRow({ state: "working" })]);
+  await f.sessions.send(CLI, "held", "Wait for the turn");
+  assert.equal(f.sessions.summaryOf(CLI)?.queue?.[0]?.wait, "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), []);
+  // The row says idle while the registry still says busy: the row is the word, and the mod is offered the message.
+  f.registry.get(CLI)!.status = "busy";
+  r.send([appRow({ state: "idle" })]);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(CLI).length === 1);
+  assert.equal(f.sessions.modInbox.claim("held"), true);
+  assert.equal(f.sessions.modInbox.result("held", "submitted"), true);
+  // A stale working never holds a send: the registry says idle, and the next message is offered at once.
+  f.registry.get(CLI)!.status = "idle";
+  r.send([appRow({ state: "working" })]);
+  r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  await f.sessions.send(CLI, "after", "After the stale row");
+  await waitFor(() => f.sessions.modInbox.pending(CLI).some(offer => offer.itemId === "after"));
+});
+
+test("a fresh needs_input holds the queue; working over background work alone lets it go; a row older than the host's own submit is no word", async t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  const wait = () => f.sessions.summaryOf(CLI)?.queue?.[0]?.wait;
+  r.send([appRow({ state: "needs_input" })]);
+  await f.sessions.send(CLI, "asked", "While the app asks");
+  assert.equal(wait(), "desktop_busy");
+  // The registry confirms the main turn ended and only background agents run: working is that, and the message goes.
+  Object.assign(f.registry.get(CLI)!, { status: "idle", backgroundOnly: true, turnEndedAt: r.clock.now - 10_000 });
+  r.send([appRow({ state: "working" })]);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(CLI).length === 1);
+  assert.equal(f.sessions.modInbox.claim("asked"), true);
+  assert.equal(f.sessions.modInbox.result("asked", "submitted"), true);
+  // The mod just submitted it; an idle row received a moment later may have been read before that, so it says nothing
+  // of the turn the submit started: today's guard decides (background work alone, a submit the transcript has not shown
+  // as a turn yet: busy).
+  r.clock.now += 1_000;
+  r.send([appRow({ state: "idle" })]);
+  await f.sessions.send(CLI, "next", "Right behind it");
+  await waitFor(() => wait() === "desktop_busy");
+  f.sessions.pollQueued();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), []);
+  // A report a beat after the submit is the app's word again: idle, and the message goes.
+  r.clock.now += APPSTATE_BEAT_MS;
+  r.send([appRow({ state: "idle" })]);
+  await waitFor(() => { f.sessions.pollQueued(); return f.sessions.modInbox.pending(CLI).some(offer => offer.itemId === "next"); });
+});
+
+test("a row received within a beat of the mod's submit or of a Stop's refusal is no word for the guards; a later one is", async t => {
+  const r = reporter();
+  // One clock for the host and the directory: the margin is between the host's own act and the report's receipt.
+  const f = appSession(t, r.directory, () => r.clock.now);
+  const wait = () => f.sessions.summaryOf(CLI)?.queue?.[0]?.wait;
+  // A drain the mod's result started is let finish first: the poll skips a session whose drain is still running.
+  const drainingTwo = (): boolean => (f.sessions as unknown as { draining: Set<string> }).draining.has(CLI);
+  const poll = async (): Promise<void> => { f.sessions.pollQueued(); await new Promise(resolve => setTimeout(resolve, 20)); };
+  r.send([appRow({ state: "idle" })]);
+  await f.sessions.send(CLI, "one", "First");
+  await waitFor(() => f.sessions.modInbox.pending(CLI).length === 1);
+  assert.equal(f.sessions.modInbox.claim("one"), true);
+  assert.equal(f.sessions.modInbox.result("one", "submitted"), true);
+  // Received just after the submit, its list read may have begun before it: today's registry (idle) decides.
+  r.clock.now += 1_000;
+  r.send([appRow({ state: "working" })]);
+  assert.equal(f.row().stateSource, "app", "the list still shows the row");
+  await f.sessions.send(CLI, "two", "Second");
+  // The host's queue poll (every second) finds the registry idle.
+  await waitFor(() => { f.sessions.pollQueued(); return f.sessions.modInbox.pending(CLI).some(offer => offer.itemId === "two"); });
+  assert.equal(f.sessions.modInbox.claim("two"), true);
+  // The engine refuses it for a Stop that stands, well after that submit: a working row received a moment after the
+  // refusal is not someone typing since, so it does not lift the Stop's hold.
+  r.clock.now += APPSTATE_BEAT_MS + 1_000;
+  assert.equal(f.sessions.modInbox.result("two", "failed", "drop:stopped"), true);
+  await waitFor(() => wait() === "stopped" && !drainingTwo());
+  r.clock.now += 1_000;
+  r.send([appRow({ state: "working" })]);
+  await poll();
+  assert.equal(wait(), "stopped");
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), []);
+  // A beat later the app still works: someone typed there, which lifts the hold; the message waits for that turn.
+  r.clock.now += APPSTATE_BEAT_MS + 1_000;
+  r.send([appRow({ state: "working" })]);
+  await poll();
+  assert.equal(wait(), "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), []);
+  r.clock.now += 1_000;
+  r.send([appRow({ state: "idle" })]);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(CLI).some(offer => offer.itemId === "two"));
+});
+
+test("a fresh needs_input or working row keeps the app's ask from going stale; an idle one leaves it to the registry", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory);
+  const working = (f.sessions as unknown as { appWorking(id: string): boolean }).appWorking.bind(f.sessions);
+  assert.equal(working(CLI), false, "the registry says idle");
+  r.send([appRow({ state: "needs_input" })]);
+  assert.equal(working(CLI), true);
+  r.send([appRow({ state: "working" })]);
+  assert.equal(working(CLI), true);
+  // Idle never lets a resume past a registry that says the app's process writes the conversation now.
+  f.registry.get(CLI)!.status = "busy";
+  r.send([appRow({ state: "idle" })]);
+  assert.equal(working(CLI), true);
+  f.registry.get(CLI)!.status = "idle";
+  assert.equal(working(CLI), false);
+  r.send([appRow({ state: "working" })]);
+  r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  assert.equal(working(CLI), false, "a stale working holds nothing");
+});
