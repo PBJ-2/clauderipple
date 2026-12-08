@@ -65,11 +65,18 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
  * A client that does not announce `activityV1` never gets the `activity` field (nor an `activity` frame: server.ts sends
  * those only to clients that asked). An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
  * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
- * it sees the queue as it was before such items were listed.
+ * it sees the queue as it was before such items were listed. One that does not announce `appStateV1` never gets a Claude
+ * app session's `stateSource` or `stateObservedAt`: the rest of its summary is the same bytes, in the same order.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
+  // Where an app session's list state came from, and its age (appStateV1), is new: an older client gets none of it.
+  const sourced = features.has("appStateV1") ? sessions : sessions.map(session => {
+    if (session.stateSource === undefined && session.stateObservedAt === undefined) return session;
+    const { stateSource: _source, stateObservedAt: _at, ...rest } = session;
+    return rest;
+  });
   // The live status line (activityV1) is new: a client that did not ask gets the summary it always had.
-  const listed = features.has("activityV1") ? sessions : sessions.map(session => {
+  const listed = features.has("activityV1") ? sourced : sourced.map(session => {
     if (!session.activity) return session;
     const { activity: _, ...rest } = session;
     return rest;

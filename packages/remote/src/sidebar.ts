@@ -5,7 +5,8 @@ import path from "node:path";
 import { object } from "./bridge-client.ts";
 import { SidebarStorage } from "./sidebar-storage.ts";
 import { windowsDesktopRoot } from "./desktop-paths.ts";
-import type { Attention, SessionSummary } from "./protocol.ts";
+import type { AppAuthority } from "./app-session-directory.ts";
+import type { AppDirectoryRow, AppSection, Attention, SessionSummary } from "./protocol.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const number = (v: unknown): number => typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -40,6 +41,58 @@ export function appAttention(attention: Attention | null | undefined, row: Pick<
   if (attention.reason !== "finished" || attention.marked || row.unread) return attention;
   return now - attention.at < APP_UNREAD_GRACE_MS ? attention : null;
 }
+
+/**
+ * The list group a Claude app row is filed under, in the summary's words (as DesktopSidebar's own sections name them):
+ * pinned (unless the person hid the pinned section), the section its group is (routines, the plain sessions section or a
+ * manual one, by its own name), or ungrouped. A group the sections do not list is named as the row names it.
+ */
+export function appGroup(row: Pick<AppDirectoryRow, "pinned" | "group">, sections: readonly AppSection[]): string {
+  if (row.pinned && !sections.some(section => section.kind === "pinned" && section.shown === false)) return "sidebar:pinned";
+  if (!row.group) return UNGROUPED;
+  const section = sections.find(candidate => candidate.id === row.group!.id);
+  if (section?.kind === "routines") return "sidebar:routines";
+  if (section?.kind === "sessions") return UNGROUPED;
+  if (section?.kind === "pinned") return "sidebar:pinned";
+  return section?.name || row.group.name || UNGROUPED;
+}
+
+/**
+ * A Claude app session's summary as its fresh directory row says it (phase 3, packages 3–4; owner decision 2026-12-08):
+ * the row is the word for the title, the list status (the app's mark: needs_input, failed, working, unread, idle), the
+ * archive flag, the pin and the group. The phone's buckets (web/sidebar.ts sessionGroup) follow the mark:
+ *   - needs_input: waiting (the app asks the person something, an approval or a question)
+ *   - failed: error
+ *   - working: running, or the main turn idle with `background` when the registry confirms only background work runs
+ *     (the mark covers both, design §2: whether the main turn runs is the engine's to say, not the row's)
+ *   - unread (검토 대기) / idle: neither running, waiting nor failed; `unread` is the app's dot
+ * The person's own "mark unread" (`attention.marked`, 4ac346c9) stands on any mark, as does an approval the host holds
+ * (`pending`, and the caller's waiting()): those are the host's, not the row's. Every other attention (a finished turn, a
+ * failure, a wrap_up question) is the row's to say, so it is not shown. The host's archive flag (the phone's own archive)
+ * stays on beside the app's. A field the summary does not carry is not added unless the row says something there, so a
+ * row that agrees with the files leaves the same summary, key for key.
+ */
+export function appRowSummary(s: SessionSummary, authority: AppAuthority): SessionSummary {
+  const { row, mark } = authority;
+  const out: SessionSummary = { ...s, title: row.title?.trim() || s.title };
+  if (row.archived) out.archived = true;
+  out.group = appGroup(row, authority.sections);
+  const held = s.attention;
+  if (held !== undefined) out.attention = held && (held.marked || held.reason === "permission") ? held : null;
+  if (mark === "unread" || s.unread !== undefined) out.unread = mark === "unread";
+  if (mark === "needs_input" || mark === "failed") {
+    out.state = mark === "failed" ? "error" : "waiting";
+    if (s.background) out.background = false;
+  } else if (mark === "working") {
+    const main = s.state === "running" || s.state === "starting";
+    const background = !!s.background && (s.state === "idle" || s.state === "stopped");
+    if (!main && !background) { out.state = "running"; if (s.background) out.background = false; }
+  } else {
+    if (s.state === "running" || s.state === "starting" || s.state === "waiting" || s.state === "error") out.state = "idle";
+    if (s.background) out.background = false;
+  }
+  return out;
+}
 /**
  * `superseded`: CLI session ids an app session has moved on from (resume, compact, handoff); its row is the one that lists.
  * `cleared`: the rows of app sessions that name no CLI id right now (a /clear in the Code tab, before the next turn starts
@@ -61,6 +114,8 @@ export class DesktopSidebar {
   private cache = new Map<string, { stamp: string; value: unknown }>();
   private at = -Infinity;
   private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
+  /** When the snapshot in use was read from the files; null before the first read that worked. */
+  private readTime: number | null = null;
   private opts: SidebarOptions;
   constructor(opts: SidebarOptions = {}) {
     this.opts = opts;
@@ -123,8 +178,10 @@ export class DesktopSidebar {
     const unread = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
     const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
     for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result);
-    this.current = result; this.at = now; return result;
+    this.current = result; this.at = now; this.readTime = now; return result;
   }
+  /** When the snapshot in use was read from the app's files (host clock), or null before one was. */
+  snapshotAt(): number | null { return this.readTime; }
   private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, unread: Set<string>, result: SidebarSnapshot): void {
     const dir = path.join(this.root, "claude-code-sessions", scope);
     let names: string[];
@@ -199,8 +256,14 @@ export class DesktopSidebar {
 
   /** `superseded`: CLI ids the host knows an app session moved on from (a /clear in place it ran), on top of the app's own. */
   /** `standsFor`: whether this session is the host's record of an app session, which stands for its row while the row is cleared. */
+  /**
+   * `fromApp`: the fresh directory row that gives this app session's title, list status, archive flag, pin and group
+   * (sessions.ts appAuthority, which applies it to the whole summary after). For such a row this snapshot's row is used for
+   * what it is (the row's membership, its order, its ids and dates), never for those fields: neither its unread dot, title,
+   * archive flag nor group is taken. The keys stand where they always do.
+   */
   join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set(),
-    standsFor: (id: string) => boolean = () => false): SessionSummary[] {
+    standsFor: (id: string) => boolean = () => false, fromApp: (s: SessionSummary, appSessionId: string) => AppAuthority | undefined = () => undefined): SessionSummary[] {
     const sidebar = this.read(), now = (this.opts.now ?? Date.now)();
     if (!sidebar.groups.length) return sessions;
     return sessions.flatMap(s => {
@@ -220,6 +283,11 @@ export class DesktopSidebar {
       const supersedes = [...new Set([...(s.supersedes ?? []), ...row.prior])];
       // A record's row is the app session's too: a `#local_…` link in a conversation finds it by the app's id.
       const appSessionId = s.appSessionId ?? (row.sessionId.startsWith("local_") ? row.sessionId : undefined);
+      const app = appSessionId ? fromApp(s, appSessionId) : undefined;
+      if (app) {
+        return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(app.row.archived ? { archived: true } : {}),
+          title: s.title, unread: app.mark === "unread", group: appGroup(app.row, app.sections), order: row.order, updatedAt: row.activity }];
+      }
       const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, row, now) };
       return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });

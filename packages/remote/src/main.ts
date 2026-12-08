@@ -229,9 +229,10 @@ async function runHost(): Promise<void> {
   const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
   const activitySweep = setInterval(() => activity.sweep(), 5_000);
   activitySweep.unref();
-  // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): shadow only, read by nothing a
-  // phone sees. The reporter reads every ~2 s while a phone is connected. Its last-known cache is never fresh after a
-  // restart; the host's list is compared with it as it goes out (counts in /local/status `appState.shadow`).
+  // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): a fresh row gives its session's
+  // list state and weighs in the app-side send guards; without one the files' projection stands. The reporter reads every
+  // ~2 s while a phone is connected. Its last-known cache is never fresh after a restart; the host's list is compared with
+  // it as it goes out (counts in /local/status `appState.shadow`).
   const appDirectory = new AppSessionDirectory({ file: path.join(dir, "app-directory.json"), log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
   sessions = new Sessions({
     dir, router, permissions,
@@ -258,6 +259,7 @@ async function runHost(): Promise<void> {
     // A record folded into another (one app session, one row): phones on the old id are sent nothing more of it.
     onRetired: from => server?.retire(from),
     onListed: rows => appDirectory.observeList(rows),
+    appDirectory,
   });
   const live = sessions;
   const host: HostServer = new HostServer({

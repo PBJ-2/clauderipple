@@ -1,6 +1,7 @@
 // The Claude app's own session directory, as the app sessions' mods report it (phase 3, appStateV1; design:
-// QA-data paseo-parity-2026-12-08/phase-3-design.md §2–§3). Shadow only: nothing here changes what a phone sees, what is
-// sent or which controls work. The host keeps today's file-based list; this module holds the app's own account beside it.
+// QA-data paseo-parity-2026-12-08/phase-3-design.md §2–§3). Packages 3–5: a fresh row (`authority`) is what the host says
+// of its app session's title, list status, archive flag, pin and group, and what the app-side send guards weigh; without
+// one the host's file-based projection and today's guards stand, every control working through today's paths.
 //
 // Two producers, disjoint facts (design §3.2):
 //   - E, from every app session's mod (`hello`, every few seconds): which app session it is, the CLI id its conversation
@@ -24,7 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { APPSTATE_SECTIONS_MAX, validAppRow, validAppSection } from "./desktop-observation.ts";
 import type { AppStateHost } from "./local-control.ts";
-import type { AppDirectoryRow, AppSection, AppStateHello, AppStateReport, SessionSummary } from "./protocol.ts";
+import type { AppDirectoryRow, AppMark, AppSection, AppStateHello, AppStateReport, SessionSummary } from "./protocol.ts";
 
 /** The mods' hello cadence the host expects (desktop-state.ts APPSTATE_BEAT_MS), and how many may be missed. */
 export const APPSTATE_BEAT_MS = 5_000;
@@ -34,9 +35,10 @@ export const REPORT_FRESH_MS = 90_000;
 /**
  * One scope until the host can tell desktop profiles apart (design §3.1 wants paired host + desktop account + adapter
  * version; the mod cannot name the account without guessing from optional identity fields, so it does not).
- * Known gap, to close before any phone reads the directory: a switch of the desktop account keeps reporting into this
- * one scope, so the last-known cache and the records can mix two accounts' sessions (design §3.3: wipe or switch the
- * scope before serving another account). Shadow only until then.
+ * Known gap (design NOT-NOW 5): a switch of the desktop account keeps reporting into this one scope, so the last-known
+ * cache and the records can mix two accounts' sessions. What a phone sees is held to `authority`'s invariant instead: only
+ * a row in the current lease holder's own latest baseline is ever shown, so a row of another account's cache, of a lease
+ * before, or read back after a restart is never one.
  */
 export const DEFAULT_SCOPE = "desktop";
 /** Records kept per scope; past it the one observed longest ago goes (never the one being added). */
@@ -60,6 +62,13 @@ const CATEGORIES: readonly ShadowCategory[] = ["title", "state", "unread", "arch
 const AGES_SHOWN: readonly ShadowAge[] = ["<10s", "<1m", "<10m", ">=10m"];
 /** The mark buckets both lists can say, the phone's attention groups as the app's sidebar dots. */
 type Bucket = "needs_input" | "failed" | "working" | "idle";
+
+/**
+ * A fresh row as the host may show it (AppSessionDirectory.authority): the row, its mark (one of the five the app's
+ * sidebar shows), when the host received the latest report the row stands in (host clock), and the sidebar's sections as
+ * last reported, for the row's group.
+ */
+export interface AppAuthority { row: AppDirectoryRow; mark: Exclude<AppMark, "unknown">; observedAt: number; sections: readonly AppSection[] }
 
 /** What the host's own records tie to one app session, for the one-time import. */
 export interface AliasEntry { app: string; cli: string[]; host: string[] }
@@ -128,7 +137,7 @@ export class AppSessionDirectory implements AppStateHost {
   private shadowLine = "";
   /** when each mismatch (app id + category) was first seen; dropped once it agrees again */
   private readonly mismatchSince = new Map<string, number>();
-  private shadowResult: { comparedAgoAt: number; rows: number; compared: number; skippedStale: number; mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> } | null = null;
+  private shadowResult: { comparedAgoAt: number; rows: number; compared: number; skippedStale: number; fromApp: number; mismatches: Partial<Record<ShadowCategory, Partial<Record<ShadowAge, number>>>> } | null = null;
 
   constructor(opts: DirectoryOptions = {}) {
     this.opts = opts;
@@ -387,6 +396,27 @@ export class AppSessionDirectory implements AppStateHost {
     return !!record.row && !record.restored && !record.absent && !!state && this.current(record.scope, state, now) && record.rowBaseline === state.baseline;
   }
 
+  /**
+   * The app's own word for one app session, or undefined when it has none to give now (packages 3–5). Invariant (design
+   * NOT-NOW 5, the account scope gap): a row is given only while it is `fresh`: the scope's lease stands, its holder has
+   * sent a baseline of its own and the scope's latest baseline is that one, a report came within REPORT_FRESH_MS, the row
+   * was in that baseline (or a delta after it carried it), no delta since named it absent, and it was not read back from
+   * the last-known cache. A row from before a host restart, from a lease before the current one, from another producer
+   * or another account's earlier reports, or one beyond a capped list, is never given, so it never overrides the files.
+   * A fresh row gives its session only when it can say what the list shows: a known mark (`state`, not absent or
+   * `unknown`) and a group as reported (null for none, not absent). Otherwise the session is the files' whole, never
+   * part the row's and part the files' (no per-field merging).
+   */
+  authority(app: string, now = this.now()): AppAuthority | undefined {
+    const record = this.scopes.get(DEFAULT_SCOPE)?.records.get(app);
+    if (!record?.row || !this.fresh(record, now)) return undefined;
+    const row = record.row;
+    if (row.id !== app || row.state === undefined || row.state === "unknown" || row.group === undefined) return undefined;
+    const state = this.scopes.get(record.scope)!;
+    // The row stands through every report since the one that carried it (a delta that leaves it out leaves it unchanged).
+    return { row, mark: row.state, observedAt: state.reportAt!, sections: state.sections ?? [] };
+  }
+
   /** Whether the scope's reports are current: its lease stands, has sent its own baseline, and reported recently. */
   private current(scope: string, state: ScopeState, now: number): boolean {
     const lease = this.leases.get(scope);
@@ -423,7 +453,7 @@ export class AppSessionDirectory implements AppStateHost {
     const state = this.scopes.get(scope);
     const seen = new Set<string>();
     const mismatched = new Set<string>();
-    let compared = 0, skippedStale = 0;
+    let compared = 0, skippedStale = 0, fromApp = 0;
     const mark = (app: string, category: ShadowCategory): void => { mismatched.add(`${app}\u0000${category}`); };
     for (const row of rows) {
       const app = row.appSessionId;
@@ -431,6 +461,8 @@ export class AppSessionDirectory implements AppStateHost {
       // One app session, one row (design §4 package 2): a second row naming it is a mismatch of its own.
       if (seen.has(app)) { mark(app, "duplicateInList"); continue; }
       seen.add(app);
+      // A row the list took from the directory itself (stateSource "app") says nothing of the files: not compared.
+      if (row.stateSource === "app") { fromApp++; continue; }
       const record = state?.records.get(app);
       if (!record?.row || !this.fresh(record, now)) {
         // Missing only counts against the current holder's latest report, when that one said it was whole; otherwise it
@@ -468,7 +500,7 @@ export class AppSessionDirectory implements AppStateHost {
       const byAge = mismatches[category] ??= {};
       byAge[age] = (byAge[age] ?? 0) + 1;
     }
-    this.shadowResult = { comparedAgoAt: now, rows: rows.length, compared, skippedStale, mismatches };
+    this.shadowResult = { comparedAgoAt: now, rows: rows.length, compared, skippedStale, fromApp, mismatches };
     // One line when the counts move, at most once a minute: categories and ages only.
     const line = CATEGORIES.filter(category => mismatches[category])
       .map(category => `${category} ${AGES_SHOWN.filter(age => mismatches[category]![age]).map(age => `${age}:${mismatches[category]![age]}`).join(",")}`).join("; ");
@@ -503,7 +535,7 @@ export class AppSessionDirectory implements AppStateHost {
     const shadow = this.shadowResult;
     return {
       epoch: this.epoch.slice(0, 6), scopes, refused: { ...this.counts }, aliases: { imported: this.aliasesImported, disputed: this.disputed },
-      shadow: shadow ? { comparedAgoMs: now - shadow.comparedAgoAt, rows: shadow.rows, compared: shadow.compared, notCurrent: shadow.skippedStale, mismatches: shadow.mismatches } : null,
+      shadow: shadow ? { comparedAgoMs: now - shadow.comparedAgoAt, rows: shadow.rows, compared: shadow.compared, notCurrent: shadow.skippedStale, fromApp: shadow.fromApp, mismatches: shadow.mismatches } : null,
     };
   }
 }

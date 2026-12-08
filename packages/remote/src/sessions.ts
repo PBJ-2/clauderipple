@@ -22,7 +22,8 @@ import { ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, typ
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
-import { DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
+import { appRowSummary, DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
+import type { AppAuthority, AppSessionDirectory } from "./app-session-directory.ts";
 import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, SettingsBlockedError, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
@@ -204,6 +205,9 @@ export interface SessionsOptions {
   watchTranscript?: (id: string, changed: () => void, failed: (error: unknown) => void) => (() => void) | null;
   /** Each list as it was projected, for the app directory's shadow comparison (phase 3): it reads, never changes, the list. */
   onListed?: (rows: readonly SessionSummary[]) => void;
+  /** The Claude app's own directory as its sessions' mods report it (phase 3, packages 3–5): a fresh row gives its
+   * session's list state and weighs in the app-side send guards (appAuthority). None: today's file-based paths alone. */
+  appDirectory?: Pick<AppSessionDirectory, "authority">;
 }
 
 /** An async iterable the SDK reads user messages from; a session's query lives as long as it. */
@@ -1056,8 +1060,15 @@ export class Sessions {
       return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
     const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
+    // Each session's source is settled once per pass (a row can turn stale between two looks): the fresh row whole, or
+    // the files whole, never part of each.
+    const authorities = new Map<string, AppAuthority | undefined>();
+    const authority = (s: SessionSummary, app = s.appSessionId): AppAuthority | undefined => {
+      if (!authorities.has(s.id)) authorities.set(s.id, this.appAuthority(s, app));
+      return authorities.get(s.id);
+    };
     const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId || !!this.records.get(id)?.desktopLaunch, new Set(this.moved.keys()),
-      id => { const r = this.records.get(id); return !!r && this.followsApp(r); }) ?? sessions;
+      id => { const r = this.records.get(id); return !!r && this.followsApp(r); }, authority) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
@@ -1082,16 +1093,25 @@ export class Sessions {
     // A record's current CLI id is that row's too (it is never listed apart from it): a phone or link that names the
     // conversation by its CLI id finds the row.
     for (const r of this.records.values()) if (r.sdkSessionId && r.sdkSessionId !== r.id) takenOver.set(r.id, [...(takenOver.get(r.id) ?? []), r.sdkSessionId]);
-    const result = listed.map(s => {
+    // A Claude app session with a fresh row in the app's directory shows what the row says (appAuthority); every other one
+    // the files' projection above, whole. An approval the host holds stands over either (waiting).
+    const filesAt = this.sidebar?.snapshotAt() ?? this.now();
+    const result = listed.map(listedRow => {
+      const app = authority(listedRow);
+      const s = app ? waiting(appRowSummary(listedRow, app)) : listedRow;
       const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
       const taken = takenOver.get(s.id);
       // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
       // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
       // Nor is any other listed row one it took over: two rows naming each other leave a phone no way to tell which is current.
       const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id && !present.has(id));
-      if (!taken && supersedes.length === (read.supersedes?.length ?? 0)) return read;
-      const { supersedes: _, ...rest } = read;
-      return supersedes.length ? { ...rest, supersedes } : rest;
+      const followed = !taken && supersedes.length === (read.supersedes?.length ?? 0) ? read : (() => {
+        const { supersedes: _, ...rest } = read;
+        return supersedes.length ? { ...rest, supersedes } : rest;
+      })();
+      // Where an app session's list state came from, and when it was observed (appStateV1 clients only: client-compat.ts).
+      if (!followed.appSessionId) return followed;
+      return { ...followed, stateSource: app ? "app" as const : "files" as const, stateObservedAt: app ? app.observedAt : filesAt };
     });
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
     try { this.opts.onListed?.(result); } catch { /* shadow only */ }
@@ -1263,7 +1283,9 @@ export class Sessions {
     const sessions = this.list();
     this.pollMacAlerts(sessions);
     if (this.sidebar) {
-      const fingerprint = JSON.stringify([this.groups(), sessions]);
+      // When an app session's state was observed moves with every report and every read of the files: the list goes out
+      // again for that at most once a minute (the age a phone shows is in minutes), never on every poll.
+      const fingerprint = JSON.stringify([this.groups(), sessions.map(s => s.stateObservedAt === undefined ? s : { ...s, stateObservedAt: Math.floor(s.stateObservedAt / 60_000) })]);
       if (fingerprint !== this.sidebarFingerprint) { this.sidebarFingerprint = fingerprint; this.opts.onSessions(); }
     }
     const ids = new Set(sessions.flatMap(s => {
@@ -1762,7 +1784,9 @@ export class Sessions {
     if (current && current.reason !== "permission") { this.attention.delete(id); changed = true; }
     // Only a row the list still shows as unread needs a record: once read up to its activity, the
     // earlier timestamp stands, so a presence ping that changes nothing never rewrites list-state.json.
-    const activity = this.sidebar?.unreadActivity(this.records.get(id)?.sdkSessionId ?? id);
+    // A fresh row of the app's directory says it (the app's dot and its last activity); otherwise the app's files.
+    const app = this.appAuthorityOf(id);
+    const activity = app ? (app.mark === "unread" ? app.row.activityAt ?? app.observedAt : undefined) : this.sidebar?.unreadActivity(this.records.get(id)?.sdkSessionId ?? id);
     if (activity !== undefined && activity > (this.readAt.get(id) ?? 0)) {
       this.readAt.set(id, Math.max(this.now(), activity)); changed = true;
     }
@@ -2063,7 +2087,13 @@ export class Sessions {
 
   summaryOf(id: string): SessionSummary | undefined {
     const r = this.records.get(id);
-    if (r) return this.summary(r);
+    // A record of a Claude app session reads as the list shows it: a fresh row of the app's directory gives its state
+    // (never for a conversation the host runs itself: appAuthorityOf).
+    if (r) {
+      const s = this.summary(r);
+      const app = this.appAuthorityOf(id);
+      return app ? appRowSummary(s, app) : s;
+    }
     // A Mac session the host is not tailing has no record: its push (onAlert) still needs a title.
     return this.desktop?.has(id) ? this.list().find(s => s.id === id) : undefined;
   }
@@ -5918,6 +5948,37 @@ export class Sessions {
   private handedOff(id: string): boolean {
     const r = this.records.get(id);
     return !!r && !r.desktopBridge && r.desktopHandoff !== undefined;
+  }
+
+  /**
+   * The fresh row in the Claude app's own directory that gives this listed session's title, list status, archive flag,
+   * pin and group (phase 3, packages 3–5), or undefined, and the files' projection stands whole: no directory, no fresh
+   * row (the app closed, no mod or an older one, a row beyond the app's capped list, a reporter gone quiet, the cache read
+   * at start: AppSessionDirectory.authority), no app session id, or a conversation the app does not hold now (the host
+   * runs it through the SDK or is handing it over, a CLI outside the app holds it).
+   */
+  private appAuthority(s: SessionSummary, appSessionId = s.appSessionId): AppAuthority | undefined {
+    if (!appSessionId || !this.opts.appDirectory || s.ownedExternally || this.live.has(s.id) || this.handingOff.has(s.id) || this.hostRuns(this.records.get(s.id))) return undefined;
+    return this.opts.appDirectory.authority(appSessionId);
+  }
+
+  /** A record of a conversation the host runs through the SDK (the app holds none of it): its list state stays the host's. */
+  private hostRuns(r: SessionRecord | undefined): boolean {
+    return !!r && !this.followsApp(r) && !r.desktopLaunch && !r.environmentBridgeId;
+  }
+
+  /**
+   * appAuthority for a session id or CLI id outside a list pass (the guards name the conversation by its CLI id): its app
+   * session named by the app's own record or row, and the same exclusions for the host record that holds it.
+   */
+  private appAuthorityOf(id: string): AppAuthority | undefined {
+    if (!this.opts.appDirectory) return undefined;
+    const record = this.records.get(id) ?? this.recordForCli(id);
+    if (this.live.has(id) || this.handingOff.has(id) || record && (this.live.has(record.id) || this.handingOff.has(record.id) || this.hostRuns(record))) return undefined;
+    const cli = record?.sdkSessionId ?? id;
+    if (this.desktop?.externalProcess(cli)) return undefined;
+    const app = this.desktopSettings?.appSessionIdFor(cli) ?? this.sidebar?.read().sessions.get(cli)?.sessionId;
+    return app?.startsWith("local_") ? this.opts.appDirectory.authority(app) : undefined;
   }
 
   /**

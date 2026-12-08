@@ -462,6 +462,14 @@ export interface SessionSummary {
   /** The session wants the person's eye; the phone's `seen` clears all but a permission request.
    * Absent on older hosts; null means nothing is waiting. */
   attention?: Attention | null;
+  /** Claude app sessions, `appStateV1` clients only: where the title, list status (state, unread, attention), archive
+   * flag, pin and group came from. `app`: the Claude app's own row, reported fresh by an app session's mod. `files`: the
+   * app's files as the host read them, because no fresh row stands for this session (the app closed, no mod or an
+   * older one, a row beyond the app's capped list, a reporter gone quiet). Absent for every other session. */
+  stateSource?: "app" | "files";
+  /** When that state was observed (host clock, ms): the latest report the app row stands in, or the host's last read of
+   * the app's files. A client shows the age of `files` state from it ("last checked N min ago"). */
+  stateObservedAt?: number;
   createdAt: number;
   updatedAt: number;
   lastSeq: number;
@@ -531,7 +539,8 @@ export interface ActivityFrame { t: "activity"; session: string; activity: Sessi
  *     carries changed rows only (a row it leaves out is unchanged). A session missing from a full that is `capped` or
  *     not `complete` is unknown, never gone.
  * Only these fields travel: never the MCP text, a command, a credential, a transcript, a pid, a link or a mode.
- * Nothing of it reaches a phone yet: the host compares it with its own list (shadow) and reports counts only.
+ * A fresh row is the authority for its session's title, list status, archive flag, pin and group (sessions.ts
+ * `appAuthority`); without one the host's file-based projection stands. The host also compares the two (shadow).
  */
 export type AppMark = "needs_input" | "failed" | "working" | "unread" | "idle" | "unknown";
 export interface AppDirectoryRow {
@@ -694,8 +703,8 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 
 /**
  * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
- * app's own directory as the mods report it: marks, freshness, app pins and groups) is declared for the list switch to
- * come; no list projection reads it yet, so a client that announces it gets exactly what one that does not gets.
+ * app's own directory as the mods report it): a client that announces it gets each Claude app session's `stateSource`
+ * and `stateObservedAt`; one that does not gets the summaries it always had, without them.
  */
 export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
