@@ -131,7 +131,7 @@ async function rig(options: Options) {
   });
   await proxy.listen();
 
-  async function send(body: Record<string, unknown>, headers: Record<string, string> = {}): Promise<{ status: number; text: string; record: RequestRecord | undefined }> {
+  async function send(body: Record<string, unknown>, headers: Record<string, string> = {}, requestPath = "/v1/messages"): Promise<{ status: number; text: string; record: RequestRecord | undefined }> {
     const socket = net.connect(port, "127.0.0.1");
     await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -148,13 +148,13 @@ async function rig(options: Options) {
       secure.setTimeout(15_000, () => { secure.destroy(); reject(new Error("local proxy response timed out")); });
     });
     const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nauthorization: Bearer app-login\r\ncontent-type: application/json\r\n${extra}content-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
+    secure.write(`POST ${requestPath} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nauthorization: Bearer app-login\r\ncontent-type: application/json\r\n${extra}content-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
     const text = await result;
     secure.destroy();
     const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0);
     // The record is written when the request finishes, which can trail the last byte by a tick.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    return { status, text, record: requests.list(10).find((entry) => entry.kind === "messages") };
+    return { status, text, record: requests.list(10).find((entry) => entry.kind === (requestPath === "/v1/messages/count_tokens" ? "count_tokens" : "messages")) };
   }
 
   return {
@@ -270,6 +270,22 @@ test("a smallFast request on the retired Google ACP route is answered by Claude,
     assert.equal(r.claudeSeen[0]!.body.model, CLAUDE_SMALL_MODEL);
     assert.equal(title.record?.provider, "anthropic");
     assert.match(title.record?.note ?? "", /fallback to Claude \(acp unusable\)/);
+  } finally { await r.stop(); }
+});
+
+test("count_tokens on the retired Google ACP route is still estimated locally, never sent on to its Claude fallback", async () => {
+  const acp = { type: "google" as const, auth: "antigravity-acp" as const, models: [{ id: "gemini-acp" }] };
+  const link = { "claude-sonnet-5-5": { provider: "acp", model: "gemini-acp", fallbacks: [{ provider: "anthropic", model: "claude-sonnet-5-5" }] } };
+  const r = await rig({ claude: true, providers: { acp }, routes: link });
+  try {
+    const counted = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, {}, "/v1/messages/count_tokens");
+    assert.equal(counted.status, 200, counted.text);
+    assert.match(counted.text, /"input_tokens":\d+/);
+    assert.equal(r.claudeSeen.length, 0, "the body did not go upstream");
+    // A turn on the same route still skips the retired primary for its fallback.
+    const turn = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "main" });
+    assert.equal(turn.status, 200, turn.text);
+    assert.equal(r.claudeSeen.length, 1);
   } finally { await r.stop(); }
 });
 

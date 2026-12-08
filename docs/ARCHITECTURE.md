@@ -2830,7 +2830,8 @@ ladder's next rung takes the turn; with none, the 400 is written. It also counts
 wherever usability is decided** — the proxy's preflight (`targetUsable`, so a slot, a ladder and the
 side-request Claude last resort pick past it before anything is sent), the worker picker's
 `/api/mod-options` and the status `usable` flag — whatever its probe says. count_tokens is still answered
-locally. Its dashboard probe, status and on-disk housekeeping (checkpoint expiry, workspace removal)
+locally: the preflight's skip to a fallback does not apply to it, so its body never goes upstream to
+a fallback (Anthropic among them). Its dashboard probe, status and on-disk housekeeping (checkpoint expiry, workspace removal)
 still run, and an existing config keeps loading. The dashboard's Google form lists the option only for
 a provider that still has it saved, labelled retired. The code below is kept (not deleted in this
 change); what follows describes how it behaved while it was live, and why it was retired (the

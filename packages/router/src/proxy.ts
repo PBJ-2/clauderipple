@@ -1497,7 +1497,11 @@ export class Proxy {
         }
       }
       const why: { reason?: string } = {};
-      let route = placed ? this.chooseTarget(placed, cfg, log, ladderKey, why) : null;
+      // count_tokens on the retired Google ACP route is still answered locally (an estimate) as it
+      // always was: the retirement's skip to a fallback would send its body upstream instead.
+      const retiredPrimary = placed && cfg.providers[placed.provider] ? providerFor(cfg.providers[placed.provider]!, placed.model) : undefined;
+      const countsOnRetired = pathname.startsWith("/v1/messages/count_tokens") && retiredPrimary?.type === "google" && retiredPrimary.auth === "antigravity-acp";
+      let route = placed ? (countsOnRetired ? placed : this.chooseTarget(placed, cfg, log, ladderKey, why)) : null;
       if (resolved?.ladderPick && route && (route.provider !== resolved.provider || route.model !== resolved.model)) {
         unwrittenFallbackNote = `ladder pick=${resolved.ladderPick} fallback ${resolved.provider}/${resolved.model} → ${route.provider}/${route.model}: ${why.reason ?? this.unavailableReason(resolved) ?? "provider_unusable"}`;
       }
