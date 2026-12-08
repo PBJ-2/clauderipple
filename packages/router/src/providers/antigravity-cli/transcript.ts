@@ -58,18 +58,38 @@ export function normaliseMessage(message: unknown): Turn | undefined {
   return text ? { role: m.role, text } : undefined;
 }
 
-/** Index of the newest user message, or -1. */
+// Claude Code 2.1.339 sends its environment block (working directory, platform, skills, date) as a
+// message of its own after the person's message, with role `system` (measured 2026-12-09 on a main
+// session's request: `[user: reminders + prompt, system: "# Environment\nYou have been invoked in the
+// following environment: …"]`; a translating adapter may pass it on as a `user` message). It is
+// context, not the task: it is never the task, never history, and only the place the working
+// directory is read from when the system prompt has none.
+const ENVIRONMENT_MESSAGE = /^\s*# Environment\s*\r?\n\s*You have been invoked in the following environment/;
+
+/** Whether `message` is Claude Code's environment block sent as a message (role `system`, or `user`). */
+export function isContextMessage(message: unknown): boolean {
+  const m = message as Message | null;
+  if (!m || (m.role !== "user" && m.role !== "system")) return false;
+  const blocks = blocksOf(m.content);
+  if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
+  const text = blocks.map((block) => (typeof block.text === "string" ? block.text.replace(REMINDER, "") : "")).join("\n").trim();
+  return ENVIRONMENT_MESSAGE.test(text);
+}
+
+/** Index of the newest user message that is the person's (not Claude Code's environment block), or -1. */
 export function newestUserIndex(messages: unknown): number {
   if (!Array.isArray(messages)) return -1;
-  for (let i = messages.length - 1; i >= 0; i--) if ((messages[i] as Message | null)?.role === "user") return i;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if ((messages[i] as Message | null)?.role === "user" && !isContextMessage(messages[i])) return i;
+  }
   return -1;
 }
 
-/** Everything before the newest user message, normalised. */
+/** Everything before the newest user message, normalised; Claude Code's environment blocks left out. */
 export function historyOf(messages: unknown): Turn[] {
   const at = newestUserIndex(messages);
   if (at <= 0) return [];
-  return (messages as unknown[]).slice(0, at).map(normaliseMessage).filter((turn): turn is Turn => !!turn);
+  return (messages as unknown[]).slice(0, at).filter((message) => !isContextMessage(message)).map(normaliseMessage).filter((turn): turn is Turn => !!turn);
 }
 
 export function digestTurns(turns: readonly Turn[]): string {
@@ -170,17 +190,8 @@ function lastMatch(pattern: RegExp, text: string): string | undefined {
   return found;
 }
 
-/**
- * The session's working directory, from the environment block Claude Code writes into the system
- * prompt (`# Environment` … ` - Primary working directory: /path`, or `<env>` … `Working directory:
- * /path` in older CLIs). A worktree-isolated worker is told its worktree there.
- *
- * Claude Code appends that block after an agent's own prompt, so it is read under the last
- * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
- * that mentions the main checkout comes earlier and must not send agy to the wrong checkout.
- */
-export function workingDirectory(system: unknown): string | undefined {
-  const text = textOfSystem(system);
+/** The working directory an environment block names, read under its last heading as below. */
+function directoryIn(text: string): string | undefined {
   const block = Math.max(text.lastIndexOf("# Environment"), text.lastIndexOf("<env>"));
   if (block >= 0) {
     const section = text.slice(block);
@@ -188,6 +199,28 @@ export function workingDirectory(system: unknown): string | undefined {
     if (found) return found;
   }
   return lastMatch(PRIMARY_CWD, text) ?? lastMatch(OLDER_CWD, text);
+}
+
+/**
+ * The session's working directory, from the environment block Claude Code writes (`# Environment` …
+ * ` - Primary working directory: /path`, or `<env>` … `Working directory: /path` in older CLIs): in the
+ * system prompt, or — Claude Code 2.1.339's main session — in its own user message (`isContextMessage`),
+ * the newest one. A worktree-isolated worker is told its worktree there.
+ *
+ * Claude Code appends that block after an agent's own prompt, so it is read under the last
+ * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
+ * that mentions the main checkout comes earlier and must not send agy to the wrong checkout. Text in
+ * the person's own messages is never read for it.
+ */
+export function workingDirectory(system: unknown, messages?: unknown): string | undefined {
+  const fromSystem = directoryIn(textOfSystem(system));
+  if (fromSystem || !Array.isArray(messages)) return fromSystem;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!isContextMessage(messages[i])) continue;
+    const found = directoryIn(blocksOf((messages[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
+    if (found) return found;
+  }
+  return undefined;
 }
 
 // ---- Rendering agy's steps -----------------------------------------------------------------------

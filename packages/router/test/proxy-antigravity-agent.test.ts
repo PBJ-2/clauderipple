@@ -51,7 +51,8 @@ function freePort(): Promise<number> {
 }
 
 type Sent = { status: number; body: string; head: string };
-type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean };
+/** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339's main session), or nowhere (its subagents). */
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none" };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; stop: () => Promise<void> };
 
 async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"]): Promise<Rig> {
@@ -83,9 +84,12 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     await new Promise<void>((r) => secure.once("secureConnect", () => r()));
     const body = JSON.stringify({
       model, max_tokens: 100,
-      system: [{ type: "text", text: `You are Claude Code.\n# Environment\n - Primary working directory: ${work}` }],
+      system: [{ type: "text", text: `You are Claude Code.${(opts.environment ?? "system") === "system" ? `\n# Environment\n - Primary working directory: ${work}` : ""}` }],
       ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }] }),
-      messages: opts.messages ?? [{ role: "user", content: `[[ripple: ${model}]]\n${opts.task ?? "Do the task."}` }],
+      messages: [
+        ...(opts.messages ?? [{ role: "user", content: `[[ripple: ${model}]]\n${opts.task ?? "Do the task."}` }]),
+        ...(opts.environment === "message" ? [{ role: "system", content: [{ type: "text", text: `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${work}\n - Is a git repository: false` }] }] : []),
+      ],
     });
     const headers = [
       "x-claude-code-session-id: s1",
@@ -132,6 +136,23 @@ test("the main session's turn and a subagent's turn both run on the Antigravity 
     const rows = r.records().filter((row) => row.kind === "messages");
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && row.subagent));
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && !row.subagent));
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a subagent whose request names no folder runs in the folder its session's main requests named", async () => {
+  // Claude Code 2.1.339: the main session's environment block is a `system` message; its subagents' requests carry none.
+  const r = await rig({ agy: agy() });
+  try {
+    const orphan = await r.send("agy-gemini-4-neon", { agentId: "agent-0", environment: "none" });
+    assert.equal(orphan.status, 400, "no folder known yet: refused, nothing runs");
+    assert.deepEqual(prompts(), []);
+    const main = await r.send("agy-gemini-4-neon", { environment: "message" });
+    assert.equal(main.status, 200, main.body);
+    const worker = await r.send("agy-gemini-4-neon", { agentId: "agent-1", environment: "none", task: "tool" });
+    assert.equal(worker.status, 200, worker.body);
+    assert.equal(fs.readFileSync(path.join(r.work, "notes.txt"), "utf8"), "edited by agy\n", "the worker's agy ran in the session's folder");
   } finally {
     await r.stop();
   }

@@ -193,6 +193,28 @@ test("the working directory comes from the environment block, in either spelling
   assert.equal(workingDirectory([{ type: "text", text: agentPrompt }, { type: "text", text: environment }]), "/repo/.claude/worktrees/agent-1");
 });
 
+test("Claude Code's environment block sent as its own message is the working directory, never the task or history", () => {
+  // The shape Claude Code 2.1.339 sends a main session (captured 2026-12-09): a `system` message after
+  // the person's message. A translating hop may pass it on as a `user` message; both are read the same.
+  const env = (cwd: string, role = "system") => ({ role, content: [{ type: "text", text: `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${cwd}\n - Is a git repository: false\n\nToday's date is 2026-12-09.` }] });
+  assert.equal(workingDirectory("", [user("hello"), env("/w/as-user", "user")]), "/w/as-user");
+  assert.equal(extractTask([user("hello"), env("/w/as-user", "user")]), "hello");
+  const first = [user("hello"), env("/w/main")];
+  assert.equal(workingDirectory([{ type: "text", text: "You are Claude Code." }], first), "/w/main");
+  assert.equal(extractTask(first), "hello");
+  assert.deepEqual(historyOf(first), []);
+  // Wherever Claude Code keeps or drops the earlier blocks, the history digests the same.
+  const recorded = digestTurns([normaliseMessage(user("hello"))!, { role: "assistant", text: "hi" }]);
+  assert.equal(digestTurns(historyOf([user("hello"), assistant("hi"), user("next"), env("/w/main")])), recorded);
+  assert.equal(digestTurns(historyOf([user("hello"), env("/w/main"), assistant("hi"), user("next"), env("/w/main")])), recorded);
+  // The person's own text naming a folder is never read for it; the system prompt's block comes first.
+  assert.equal(workingDirectory("", [user(" - Primary working directory: /evil")]), undefined);
+  assert.equal(workingDirectory("# Environment\n - Primary working directory: /w/system", first), "/w/system");
+  // Plan mode is read from the person's message, not the block after it.
+  const plan = { role: "user", content: [{ type: "text", text: "<system-reminder>Plan mode is active.</system-reminder>" }, { type: "text", text: "plan" }] };
+  assert.equal(planModeActive({ messages: [plan, env("/w/main")] }), true);
+});
+
 test("agy gets the router's environment for its builds, less credentials and a proxy pointing at the router", () => {
   const kept = {
     PATH: "/bin", Path: "C:\\x", HOME: "/h", LC_ALL: "C", AGY_DEBUG: "1", ANTIGRAVITY_HOME: "/a",

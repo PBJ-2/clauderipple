@@ -56,6 +56,7 @@ import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgyPool, AntigravityAgentAdapter, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
+import { workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -344,6 +345,8 @@ export class Proxy {
   private readonly agyPools = new Map<string, AgyPool>();
   /** Which agy session holds which conversation, for every Antigravity agent provider (one file). */
   private agyBindings: BindingStore | undefined;
+  /** Claude Code session id → the working directory its main-session requests name (for its subagents' agy turns). */
+  private readonly sessionDirs = new Map<string, string>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -1237,6 +1240,16 @@ export class Proxy {
       if (pathname === "/v1/messages") {
         const conversation = requestConversationKey(json, record.session, typeof agentId === "string" ? agentId : undefined);
         if (conversation) record.conversation = conversation;
+        // The Antigravity agent runs in the session's folder, and Claude Code 2.1.339 names it only on
+        // the main session's requests; its subagents' requests carry no environment block. So the
+        // folder a session's main request names is kept, once per session, whatever model answers it.
+        if (!subagent && record.session && !this.sessionDirs.has(record.session) && Object.values(cfg.providers).some((p) => p.type === "antigravity-cli")) {
+          const dir = workingDirectory(json.system, json.messages);
+          if (dir) {
+            this.sessionDirs.set(record.session, dir);
+            if (this.sessionDirs.size > 2_000) this.sessionDirs.delete(this.sessionDirs.keys().next().value!);
+          }
+        }
       }
       if (kind === "auto-mode-classifier") record.purpose = "auto-mode-classifier";
       if (searchBackend && kind === "web-fetch") record.purpose = "web-fetch";
@@ -1909,6 +1922,7 @@ export class Proxy {
                 ...(subagent ? { agentId: agentId as string } : {}),
                 ...(record.conversation ? { conversation: record.conversation } : {}),
                 ...(route.kind === "compaction" ? { compaction: true } : {}),
+                ...(record.session && this.sessionDirs.has(record.session) ? { sessionCwd: this.sessionDirs.get(record.session)! } : {}),
               });
               // 400 is a request this provider cannot take (no task text, no working directory): not
               // the provider's health; nor is agy's give-up notice, which is this request's content.
