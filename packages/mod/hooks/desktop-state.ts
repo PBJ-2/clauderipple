@@ -344,10 +344,14 @@ export class AppStateReporter {
     this.readRetryAt = now + this.jitter(BACKOFF_MS[Math.min(this.readFailures++, BACKOFF_MS.length - 1)]!)
   }
 
-  /** Whether this mod can report the directory now: its list read is neither turned off nor stuck unanswered. */
+  /**
+   * Whether this mod can report the directory now: neither its list read nor its own row's read (which a rebind after a
+   * /clear waits on before any list is read) is turned off or stuck unanswered. A mod stuck on either hands the lease on
+   * (red team 2026-12-08: a self read that stopped answering after a /clear kept the lease and reported nothing).
+   */
   private eligible(now: number): boolean {
-    const list = this.gates.list
-    return !list.off && !(list.pending && now - list.since >= LIST_STALL_MS)
+    const stuck = (gate: Gate): boolean => gate.off || (gate.pending && now - gate.since >= LIST_STALL_MS)
+    return !stuck(this.gates.list) && !stuck(this.gates.self)
   }
 
   private async deadline<T>(work: Promise<T>, ms: number): Promise<T> {

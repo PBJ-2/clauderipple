@@ -338,6 +338,23 @@ test('a read that never answers is never started again while it is out, and the 
   assert.ok(w.reports('p-a').every(post => post.status === 200 || post.status === 409))
 })
 
+test('a /clear whose own-row read never answers hands the lease on: the holder cannot rebind, so it cannot list either', async () => {
+  const w = world()
+  const state = { app: 'local_a', cli: 'cli-a', gen: 0 }
+  const a = w.mod(state, 'p-a')
+  const b = w.mod({ app: 'local_b', cli: 'cli-b', gen: 0 }, 'p-b')
+  await w.run(UP, a)
+  await w.run(10, a, b)
+  assert.equal(w.reports('p-b').length, 0, 'A holds the lease')
+  // A's conversation moves, and the app stops answering A's own-row read: A can bind nothing, so it lists nothing.
+  w.self = (producer, app) => producer === 'p-a' ? new Promise(() => {}) : answer({ ...FULL_ROW, sessionId: app })
+  state.cli = 'cli-a2'
+  state.gen = 1
+  await w.run(LIST_STALL_MS / 1000 + 30, a, b)
+  assert.ok(w.hellos('p-a').some(post => post.body.eligible === false), 'its hellos say it is no candidate')
+  assert.ok(w.reports('p-b').some(post => post.status === 200 && post.body.mode === 'full'), 'another mod took the lease over and reports')
+})
+
 test('an answer of an unknown shape three times turns that read off with one line, and the mod lets the lease go to one that can read', async () => {
   const w = world()
   const a = w.mod({ app: 'local_a', cli: 'cli-a', gen: 0 }, 'p-a')
