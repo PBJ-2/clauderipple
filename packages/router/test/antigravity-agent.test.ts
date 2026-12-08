@@ -732,6 +732,22 @@ test("a held warning line followed by agy's give-up notice shows the warning and
   }
 });
 
+test("held warning text goes out before the error when the prompt then fails", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const streamed = await serve(adapter, request(cwd, [user("tool then warning then error")], { stream: true }));
+    assert.equal(streamed.status, 200);
+    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow");
+    const at = frames(streamed.text).findIndex((f) => f.event === "error");
+    assert.ok(at > 0, "an in-stream error");
+    assert.ok(frames(streamed.text).slice(0, at).some((f) => f.event === "content_block_delta" && /build is slow/.test(JSON.stringify(f.data))), "the warning before the error");
+    assert.match(JSON.stringify(frames(streamed.text)[at]!.data), /the model stream broke.*may have partly run/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("plan mode runs agy in plan mode and denies its permission requests; otherwise auto, allowed and shown (R8)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

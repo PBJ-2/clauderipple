@@ -753,7 +753,13 @@ export class AntigravityAgentAdapter {
           if (!settled) session.kill();
           return { kind: "failed", error: new AgyStalled("agy silent") };
         }
-        if ("error" in event) return { kind: "failed", error: event.error };
+        if ("error" in event) {
+          // Held text that is not agy's notice is part of what agy said: it goes out before the error
+          // once the stream is open. Into an unopened one it would open it, and the turn, nothing
+          // written yet, would lose its fallback.
+          if (notice !== undefined && !AGY_NOTICE.test(notice) && reply.committed) flush();
+          return { kind: "failed", error: event.error };
+        }
         if ("answer" in event) {
           const stop = event.answer.stopReason;
           if (notice !== undefined && AGY_NOTICE.test(notice) && (!reply.text || acted)) return { kind: "failed", error: new AgyGaveUp(notice) };

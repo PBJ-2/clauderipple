@@ -400,6 +400,14 @@ async function plainAgent() {
             chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
             done();
             break;
+          case "tool then warning then error":
+            // A real warning line, held as a possible notice, then the prompt fails.
+            update({ sessionUpdate: "tool_call", toolCallId: "t7", title: "Edit a.ts", kind: "edit", status: "completed" });
+            chunk("Editing a.ts.");
+            chunk("\n⚠ Note: the build is slow");
+            running = undefined;
+            fail(id, { code: -32603, message: "Internal error: the model stream broke" });
+            break;
           case "neon gives up":
             // Only Gemini 4 Neon gets agy's give-up notice; another model of the same connection answers.
             chunk(current.model === "gemini-4-neon" ? "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)" : info());
