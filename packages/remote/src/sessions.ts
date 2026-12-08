@@ -356,6 +356,11 @@ class EnvironmentModeError extends Error {}
 /** How long (and how many) ids a session lists as withdrawn from its queue: as long as a phone keeps the bubble (its 10 minutes). */
 const WITHDRAWN_KEEP_MS = 10 * 60_000;
 const WITHDRAWN_MAX = 20;
+/** How long a photo a phone uploaded is kept for the send that names it when its session's log starts over or is
+ * folded into another (a send waits in its session's lane for seconds; a phone's upload expires after 5 minutes). */
+const UPLOAD_KEEP_MS = 15 * 60_000;
+/** How many folded record ids the list state keeps, newest last (a fold is rare: one per app session's duplicate). */
+const RETIRED_MAX = 256;
 const MOD_CLAIMED ="Claude 앱에서 메시지를 처리하고 있습니다. 처리가 완료된 후 다시 시도해 주세요.";
 /** A Claude Code CLI outside the app (a terminal, Paseo) holds the session: nothing may queue for it or resume it (#171). */
 const DESKTOP_EXTERNAL = "이 세션은 터미널 등 Claude 앱 외부에서 실행 중이어서 메시지를 보낼 수 없습니다. 해당 프로그램에서 실행 중인 Claude Code를 종료한 뒤 다시 시도해 주세요.";
@@ -449,7 +454,9 @@ export function uuidFrom(text: string): string {
  * and up to which activity the phone has read each session (the app's unread dot is its own file,
  * which the host only reads — so the phone's reading is remembered here). */
 /** `moved`: a Claude app session's CLI id → the id its /clear in place gave it (the list shows the new one). */
-export interface ListState { attention: Record<string, Attention>; archived: string[]; readAt: Record<string, number>; moved?: Record<string, string> }
+export interface ListState { attention: Record<string, Attention>; archived: string[]; readAt: Record<string, number>; moved?: Record<string, string>;
+  /** Record ids folded into another (Sessions.converge): each leads to that record through `moved`. */
+  retired?: string[] }
 
 /**
  * The attention a state change should leave behind, or null when it should leave none.
@@ -841,6 +848,7 @@ export class Sessions {
     for (const id of listState?.archived ?? []) this.archived.add(id);
     for (const [id, at] of Object.entries(listState?.readAt ?? {})) if (typeof at === "number" && Number.isFinite(at)) this.readAt.set(id, at);
     for (const [from, to] of Object.entries(listState?.moved ?? {})) if (CLI_ID.test(from) && CLI_ID.test(to) && from !== to) this.moved.set(from, to);
+    for (const id of (Array.isArray(listState?.retired) ? listState.retired : []).slice(-RETIRED_MAX)) if (typeof id === "string" && this.moved.has(id)) this.retired.add(id);
     // On a Mac the sidebar option carries no root (the app's default folder is meant): a null here
     // switched every model/effort sync off in production while the tests, which pass a root, passed.
     this.desktopSettings = opts.desktopSidebar || opts.environmentRoot ? new DesktopSettings(opts.desktopSidebar?.root ?? opts.environmentRoot, this.now) : null;
@@ -1031,7 +1039,7 @@ export class Sessions {
   list(): SessionSummary[] {
     this.adoptEnvironmentSessions();
     this.adoptLaunches();
-    this.followAppMoves();
+    this.followAppMovesSafely();
     // A session an approval waits on at the Mac reads as waiting, whatever the registry says.
     const waiting = (s: SessionSummary): SessionSummary => this.approvals.active(s.id).length && s.state !== "waiting" ? { ...s, state: "waiting" } : s;
     const host = Array.from(this.records.values()).sort((a, b) => b.updatedAt - a.updatedAt).map((r) => waiting(this.summary(r)));
@@ -1151,6 +1159,36 @@ export class Sessions {
     }
     // Phones learn of the new epoch from the next session list; this one is being built from inside list().
     if (moved) setImmediate(() => { if (!this.shuttingDown) this.opts.onSessions(); });
+  }
+
+  /** A write followAppMoves could not make (a full disk): the registry and list state are written again on the next try. */
+  private followUnsaved = false;
+  /** Timer-driven steps failing now, so a failure that repeats every tick is logged once (its first), until the step succeeds. */
+  private problems = new Set<string>();
+
+  /** Logs a timer-driven step's failure, once until it succeeds again (the caller deletes its entry then); never throws. */
+  private problem(step: string, error: unknown, after: string): void {
+    if (this.problems.has(step)) return;
+    this.problems.add(step);
+    (this.opts.log ?? console.error)(`[${step}] ${error instanceof Error ? error.message : String(error)}; ${after}`);
+  }
+
+  /**
+   * followAppMoves for the timers, watches and handlers that call it in passing (the queue's 1 s poll, the registry
+   * watch, the session list, an activity push): it writes the registry, the list state and the logs, and a write that
+   * fails (a full disk) must never throw out of a timer, which would end the host (red team 2026-12-08, round 2). The
+   * failure is logged once, and the next call tries again: a move whose record could not be saved is undone
+   * (repoint), and what was changed in memory is written again first.
+   */
+  private followAppMovesSafely(): void {
+    try {
+      if (this.followUnsaved) { this.save(); this.saveListState(); this.followUnsaved = false; }
+      this.followAppMoves();
+      this.problems.delete("following app moves");
+    } catch (error) {
+      this.followUnsaved = true;
+      this.problem("following app moves", error, "tried again on the next poll");
+    }
   }
 
   private pollEnvironmentAdoption(r: SessionRecord): void {
@@ -1841,7 +1879,7 @@ export class Sessions {
     // row name it (the sidebar is read at most every 3 s). If the app session's row names it now, its record follows
     // there first, so the turn's activity is the row's from its first push, not filed under an id no list holds.
     if (this.sidebar && CLI_ID.test(cliId) && !this.sidebar.read().sessions.has(cliId) && this.sidebar.read(250).sessions.has(cliId)) {
-      this.followAppMoves();
+      this.followAppMovesSafely();
       const followed = this.recordForCli(cliId);
       if (followed) return followed.id;
     }
@@ -1856,11 +1894,21 @@ export class Sessions {
    * an SDK resume of it would write a conversation the app has cleared (red team 2026-12-08). What is sent waits
    * (desktop_waiting) and goes to the new one once the record follows there.
    */
-  private appMovedOn(r: SessionRecord): boolean {
+  private appMovedOn(r: SessionRecord, fresh = false): boolean {
     const cli = r.sdkSessionId;
     if (!cli || !this.sidebar || !this.followsApp(r) || this.live.has(r.id)) return false;
-    const rows = this.sidebar.read();
+    const rows = this.sidebar.read(fresh ? 0 : undefined);
     return rows.superseded.has(cli) && !rows.sessions.has(cli);
+  }
+
+  /**
+   * appMovedOn, with the app's records read afresh whenever the conversation's CLI is not running: then nothing but
+   * the app's records stands between a send and an SDK resume of it, and the sidebar is cached for up to 3 s. A /clear
+   * typed in the Code tab right after a cached read ends the CLI at once, and the cache still named it as the row's
+   * conversation, so the host resumed the conversation the app had just cleared (red team 2026-12-08, round 2).
+   */
+  private appMovedOnNow(r: SessionRecord): boolean {
+    return this.appMovedOn(r, !!r.sdkSessionId && !this.desktop?.liveProcess(r.sdkSessionId));
   }
 
   /** Whether this record follows a Claude app session's row (Remote Control, or handed off and tailed): the app moves it on. */
@@ -1931,8 +1979,20 @@ export class Sessions {
     try { this.log(r.id); return true; } catch { return false; }
   }
 
-  /** Ids of records folded into another this run, so a late read by the old id (a phone's pump retry) reaches the one that stays. */
+  /** Ids of records folded into another (`list-state.json`, newest last, RETIRED_MAX), so a late read by the old id (a
+   * phone's pump retry, a host restarted since) reaches the one that stays, and never the old conversation's transcript. */
   private retired = new Set<string>();
+
+  /**
+   * The record a folded record's id leads to now (converge), or undefined for an id that was never folded or has a
+   * record again. Kept in the list state (`retired`, with the move in `moved`), so it holds across a host restart.
+   * A phone that attaches by the old id is sent the list that leads it on (server attach), never events under it.
+   */
+  successor(id: string): string | undefined {
+    if (!this.retired.has(id) || this.records.has(id)) return undefined;
+    const to = this.followed(id);
+    return to !== id && this.records.has(to) ? to : undefined;
+  }
 
   /** Folds record `old` into `into`: its queue, receipts, attention and read mark move, and its id leads to `into` (the list's `supersedes`). */
   private foldRecord(old: SessionRecord, into: SessionRecord): void {
@@ -1944,12 +2004,17 @@ export class Sessions {
       this.logs.delete(key);
     }
     this.seenIds.delete(old.id);
+    // Photos uploaded under the old id for a send still on its way go with it: the old id reads as `into` from now on.
+    try { this.carryUploads(old.id, into.id); }
+    catch (error) { (this.opts.log ?? console.error)(`[sessions] photos of ${old.id.slice(0, 8)} not carried: ${error instanceof Error ? error.message : String(error)}`); }
     this.records.delete(old.id);
     this.persistedOffsets.delete(old.id);
     this.carryState(old.id, into.id);
     for (const [from, to] of [...this.moved]) if (to === old.id) { if (from === into.id) this.moved.delete(from); else this.moved.set(from, into.id); }
     this.moved.set(old.id, into.id);
+    this.retired.delete(into.id);
     this.retired.add(old.id);
+    for (const id of [...this.retired].slice(0, Math.max(0, this.retired.size - RETIRED_MAX))) this.retired.delete(id);
     this.saveListState();
     this.save();
     (this.opts.log ?? console.error)(`[sessions] folded record ${old.id.slice(0, 8)} into ${into.id.slice(0, 8)}: one app session, one row`);
@@ -2040,9 +2105,11 @@ export class Sessions {
     if (!this.records.has(id)) {
       // A record folded into another (converge) is read as the one that stays: a timer that still names it (a phone's
       // pump retry) must not throw outside any handler, nor make a second record for it.
+      // Never the old id's own transcript, which may still be on disk under it: the record that stays, or nothing.
       if (this.retired.has(id)) {
-        const to = this.followed(id);
-        if (to !== id && this.records.has(to)) return this.log(to);
+        const to = this.successor(id);
+        if (to) return this.log(to);
+        throw new Error("no such session");
       }
       // Never a second record (or a second view) for a conversation a record holds: 2026-12-08, a record adopted this
       // way for an id another record already held, and the next /clear moved both onto one CLI id.
@@ -2191,7 +2258,8 @@ export class Sessions {
   }
 
   private saveListState(): void {
-    writeFileAtomic(this.listFile, JSON.stringify({ attention: Object.fromEntries(this.attention), archived: [...this.archived], readAt: Object.fromEntries(this.readAt), moved: Object.fromEntries(this.moved) } satisfies ListState));
+    writeFileAtomic(this.listFile, JSON.stringify({ attention: Object.fromEntries(this.attention), archived: [...this.archived], readAt: Object.fromEntries(this.readAt), moved: Object.fromEntries(this.moved),
+      ...(this.retired.size ? { retired: [...this.retired] } : {}) } satisfies ListState));
   }
 
   /** Set/clear a session's attention, persisting only when it actually changed. */
@@ -2642,6 +2710,18 @@ export class Sessions {
     return item.wait === "desktop_waiting" && (kind === "prompt" || kind === "command") && this.rcAppSession(id, desktopId) && !this.records.get(id)?.environmentBridgeId;
   }
 
+  /**
+   * Whether a /clear for this session is the Claude app's to run, in place through its mod: a Remote Control record,
+   * the app's own session without a record, or one the app holds now. A queued one waits for the mod (desktop_waiting)
+   * and never forks a fresh host session beside the app's. A session the host handed to the app keeps its fallback,
+   * as does one Ripple started in a Remote Control environment.
+   */
+  private clearsInApp(id: string, desktopId: string): boolean {
+    const r = this.records.get(id);
+    if (r?.environmentBridgeId || this.handedOff(id)) return false;
+    return !!r?.desktopBridge || this.appModSession(id, desktopId) || this.rcAppSession(id, desktopId) || !r && !!this.desktop?.has(id);
+  }
+
   /** Text, photos or a slash command for a Remote Control session whose mod answers now. */
   private rcModItem(id: string, desktopId: string, text: string, attachments: readonly { mediaType?: string }[]): boolean {
     const kind = this.modKind(id, desktopId, text, attachments);
@@ -2708,17 +2788,28 @@ export class Sessions {
   /** Every session with something queued, from the desktop poll: Mac sessions change state without a record. */
   drainQueues(): void {
     // A record whose app session moved on follows it before anything queued for it is looked at (queueHead).
-    if (this.sendQueue.sessions().length) this.followAppMoves();
+    if (this.sendQueue.sessions().length) this.followAppMovesSafely();
     for (const id of this.sendQueue.sessions()) void this.drainQueue(id);
   }
 
-  /** A cheap queue-only tick: registry idle wins over a stale Remote Control state cache. */
+  /**
+   * A cheap queue-only tick: registry idle wins over a stale Remote Control state cache. Run by a 1 s interval and the
+   * registry watch, outside any handler: whatever fails in it is logged once and tried again on the next tick, never
+   * thrown (a throw there ends the host).
+   */
   pollQueued(): void {
+    try {
+      this.pollQueuedNow();
+      this.problems.delete("queue poll");
+    } catch (error) { this.problem("queue poll", error, "tried again on the next tick"); }
+  }
+
+  private pollQueuedNow(): void {
     if (this.shuttingDown) return;
     if (!this.sendQueue.sessions().length) { this.closeQueueWatch(); return; }
     // The sidebar this poll reads may already name the app session's next conversation: the record follows it first,
     // so nothing queued is weighed against the conversation the app cleared (queueHead).
-    this.followAppMoves();
+    this.followAppMovesSafely();
     const ids = this.sendQueue.sessions();
     if (!ids.length) { this.closeQueueWatch(); return; }
     this.watchQueueRegistry();
@@ -2754,7 +2845,11 @@ export class Sessions {
 
   private async drainQueue(id: string, registryIdle = false): Promise<void> {
     if (this.shuttingDown || this.draining.has(id)) return;
-    const head = this.queueHead(id, registryIdle);
+    // Every caller drops this promise (`void`): a throw here, before the lane's catch (a wait the queue could not
+    // write to a full disk), would be an unhandled rejection, which ends the host. The next poll tries again.
+    let head: QueueItem | undefined;
+    try { head = this.queueHead(id, registryIdle); this.problems.delete("queue drain"); }
+    catch (error) { this.problem("queue drain", error, "tried again on the next poll"); return; }
     if (!head) return;
     const waited = this.sessionLanes.has(id);
     this.draining.add(id);
@@ -2865,6 +2960,13 @@ export class Sessions {
     // mod, offered again on a later drain, while the mod is away or its offer expired: the bridge's post would fail
     // it as offline and hold the queue on a failure the mod's return never clears (red team 2026-12-08).
     if (this.waitsForMod(id, desktopId, head)) return;
+    // A queued /clear of a Claude app session runs in place through the mod, or waits for it; it never becomes a fresh
+    // host session. The gap that let it: the app's next CLI appeared after a /clear typed in the Code tab and its mod
+    // had not read its inbox yet (modClear false), and the dispatch below forked a session beside the app's (round 2).
+    if (modItemKind(head.text, head.attachments) === "clear" && this.clearsInApp(id, desktopId)) {
+      if (this.sendQueue.wait(id, head.id, "desktop_waiting")) this.opts.onSessions();
+      return;
+    }
     await this.dispatchQueued(id, head, true, token);
   }
 
@@ -3089,11 +3191,18 @@ export class Sessions {
     let changed = false;
     for (const r of this.records.values()) {
       if (r.sdkSessionId !== from) continue;
+      const offset = r.transcriptOffset;
       r.sdkSessionId = to;
       // Saved before the old log goes: a host that stops in between comes back to the new transcript
-      // from its start, never to an empty log paired with the old transcript's cursor.
+      // from its start, never to an empty log paired with the old transcript's cursor. Not saved (a full disk):
+      // nothing moved, so the next followAppMoves tries the whole move again.
       r.transcriptOffset = 0;
-      this.save();
+      try { this.save(); }
+      catch (error) {
+        r.sdkSessionId = from;
+        if (offset === undefined) delete r.transcriptOffset; else r.transcriptOffset = offset;
+        throw error;
+      }
       this.restartLog(r);
       this.opts.onConversation?.(r.id, to);
       changed = true;
@@ -3122,12 +3231,63 @@ export class Sessions {
       this.logs.delete(key);
     }
     this.seenIds.delete(r.id);
-    fs.rmSync(path.join(this.opts.dir, "sessions", r.id), { recursive: true, force: true });
+    this.clearLogDir(path.join(this.opts.dir, "sessions", r.id));
     this.log(r.id);
     r.transcriptOffset = 0;
     r.contextWindow = null;
     this.bridgeTitleSize.delete(r.id);
     this.watchDesktop(r.id);
+  }
+
+  /**
+   * Empties a log's folder for a new log (restartLog), all but the photos a phone uploaded lately (UPLOAD_KEEP_MS): a
+   * send that uploaded them may still be on its way (waiting for the session's lane, or the very send whose
+   * followAppMoves moved the record), and names them by id. The new log reads them as its own (EventLog.blob reads
+   * any file in its blobs folder). The epoch file goes last: a host stopped part way finds the old epoch and no
+   * events, never segments without an epoch.
+   */
+  private clearLogDir(dir: string): void {
+    let names: string[];
+    try { names = fs.readdirSync(dir); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    for (const name of names) if (name !== "blobs" && name !== "meta.json") fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+    this.dropOldUploads(path.join(dir, "blobs"));
+    fs.rmSync(path.join(dir, "meta.json"), { force: true });
+  }
+
+  /** Deletes the files of a blobs folder older than UPLOAD_KEEP_MS (by their write time, the upload's). */
+  private dropOldUploads(blobs: string): void {
+    let names: string[];
+    try { names = fs.readdirSync(blobs); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    const now = Date.now();
+    for (const name of names) {
+      const file = path.join(blobs, name);
+      let stat: fs.Stats;
+      try { stat = fs.lstatSync(file); } catch { continue; }
+      if (!stat.isFile() || now - stat.mtimeMs > UPLOAD_KEEP_MS) fs.rmSync(file, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * The photos a phone uploaded lately (UPLOAD_KEEP_MS) to a record folded into another, moved into the one that stays:
+   * the old id reads as that record from now on (log), and a send that uploaded them before the fold names them by id.
+   */
+  private carryUploads(from: string, into: string): void {
+    const source = path.join(this.opts.dir, "sessions", from, "blobs");
+    let names: string[];
+    try { names = fs.readdirSync(source); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    const target = path.join(this.opts.dir, "sessions", into, "blobs");
+    const now = Date.now();
+    for (const name of names) {
+      const file = path.join(source, name);
+      let stat: fs.Stats;
+      try { stat = fs.lstatSync(file); } catch { continue; }
+      if (!stat.isFile() || now - stat.mtimeMs > UPLOAD_KEEP_MS || fs.existsSync(path.join(target, name))) continue;
+      fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+      fs.renameSync(file, path.join(target, name));
+    }
   }
 
   /**
@@ -4180,9 +4340,9 @@ export class Sessions {
     // A /clear in the Code tab left the app session without a conversation until its next turn starts one: the message
     // waits for it (it follows the record there), never resuming the conversation that was cleared. A record the app's
     // row has already moved on from follows it first, so the message goes to the new conversation.
-    this.followAppMoves();
+    this.followAppMovesSafely();
     const cleared = this.records.get(id);
-    if (cleared && this.appMovedOn(cleared) && !this.seen(id, clientMsgId)) {
+    if (cleared && !this.seen(id, clientMsgId) && this.appMovedOnNow(cleared)) {
       this.enqueue(id, clientMsgId, text, attachments, false, false, receivedAt);
       if (this.sendQueue.wait(id, clientMsgId, "desktop_waiting")) this.opts.onSessions();
       return id;
@@ -4281,12 +4441,15 @@ export class Sessions {
     // no SDK resume of the cleared conversation, and no fresh host session for a /clear in place of it (it waits, and
     // runs in place in the new conversation through the mod once the record follows there).
     const follower = this.records.get(id);
-    if (follower && this.appMovedOn(follower) && !/^\/exit\s*$/.test(text)) throw new DesktopBlockedError();
+    if (follower && !/^\/exit\s*$/.test(text) && this.appMovedOnNow(follower)) throw new DesktopBlockedError();
     // Delegated turns own their own receipts; this wrapper only forwards them.
     if (CLEAR_TEXT.test(text) && !attachments.length) {
       // A Claude app session that is not handed off must not fork into a host session here (a queued
       // /clear that outlived its mod): the send waits instead, and the next try runs it in place.
       if (this.appModSession(id, this.records.get(id)?.sdkSessionId ?? id) && !this.handedOff(id)) throw new DesktopBlockedError();
+      // Nor one queued for an app session the app does not hold right now (its next CLI starting, its mod not yet
+      // reading): it waits for the mod, never a separate session (drainHead).
+      if (queued && this.clearsInApp(id, this.records.get(id)?.sdkSessionId ?? id)) throw new DesktopBlockedError();
       const s = this.list().find(s => s.id === id);
       if (!s) throw new Error("no such session");
       // This is a fresh conversation, not an SDK /clear: carry its label separately from the
@@ -4353,7 +4516,9 @@ export class Sessions {
       return sent;
     });
     const desktopId = existing?.sdkSessionId ?? id;
-    if (existing && this.appMovedOn(existing)) throw new DesktopBlockedError();
+    // Before a Remote Control record is made the host's below (desktopBridge off): it would no longer follow the app,
+    // and nothing would stop a later resume of the conversation the app cleared.
+    if (existing && this.appMovedOnNow(existing)) throw new DesktopBlockedError();
     // A pending launch's child, under its own CLI id (a row the phone opened from the list before the launch bound
     // it): only the app's own paths (its mod, the queue) write it, never an SDK resume beside the app's process.
     if (!this.live.has(id) && !existing?.desktopLaunch && this.launchOwnsCli(desktopId)) throw new CodedError("desktop_starting", DESKTOP_STARTING);
@@ -5355,8 +5520,9 @@ export class Sessions {
   // ---- the query ----------------------------------------------------------------------------
 
   private start(r: SessionRecord): Live {
-    // Never an SDK writer for a conversation the app session moved on from (a /clear typed in the Code tab).
-    if (this.appMovedOn(r)) throw new DesktopBlockedError();
+    // Never an SDK writer for a conversation the app session moved on from (a /clear typed in the Code tab), as the
+    // app's records say now: the sidebar's cache may predate the /clear (appMovedOnNow).
+    if (this.appMovedOn(r, true)) throw new DesktopBlockedError();
     if (r.sdkSessionId && this.desktop?.isOpen(r.sdkSessionId)) {
       if (!this.handedOff(r.id)) throw new DesktopBlockedError();
       if (this.appWorking(r.sdkSessionId)) throw new DesktopBusyError();

@@ -258,7 +258,7 @@ async function fixture(t: import("node:test").TestContext, opts: { listed?: stri
   const log: FixtureLog = { epoch: "e1", lastSeq: 0, tail: () => ({ events: [], hasOlder: false }), readAfter: () => ({ events: [], more: false }) };
   const sessions = {
     list: () => (opts.listed ?? ["cli-1", "cli-2"]).map(summary), groups: () => undefined, has: (id: string) => id === "cli-1" || id === "cli-2", log: () => log,
-    syncBridge: async () => {}, repairFiles: () => {}, summaryOf: (id: string) => summary(id),
+    syncBridge: async () => {}, repairFiles: () => {}, summaryOf: (id: string) => summary(id), successor: () => undefined,
     pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, watchAttached: () => {},
   };
   const local = new LocalControl({ dir, config: cfg, version: "test", hostPublicKey: "k", phones: () => [], rotate: () => {}, activity: body => activityStore.push(body.session, body) });

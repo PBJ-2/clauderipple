@@ -55,17 +55,20 @@ function recordFixture(t: TestContext, record = true) {
   const lists: SessionSummary[][] = [];
   const conversations: [string, string][] = [];
   const hooks: { retired?: (from: string) => void } = {};
+  const logs: string[] = [];
+  /** SDK queries the host started: none of these tests may start one (an app session is the app's to run). */
+  const queries: unknown[] = [];
   const open = (): Sessions => {
     const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
       router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
-      queryFn: () => { throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
-      desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log() {},
+      queryFn: (args: unknown) => { queries.push(args); throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
+      desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log: (line: string) => { logs.push(line); },
       onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); },
       onRetired: from => hooks.retired?.(from) });
     t.after(async () => { sessions.shutdown(); await nextTick(); });
     return sessions;
   };
-  const f = { sessions: open(), open, registry, app, file, cwd, lists, conversations, root, hooks, clock: { advance: (ms: number) => { now += ms; }, now: () => now },
+  const f = { sessions: open(), open, registry, app, file, cwd, lists, conversations, root, hooks, logs, queries, clock: { advance: (ms: number) => { now += ms; }, now: () => now },
     events: (): SessionEvent[] => f.sessions.log(APP).readAfter(0).events,
     texts: () => reduce(f.events()).items.flatMap(item => item.type === "user" || item.type === "assistant" ? [typeof item.text === "string" ? item.text : ""] : []),
     /** A host restart: the running host stops, and a new one reads what it saved. */
@@ -457,4 +460,151 @@ test("records an earlier host left are never merged into one whose log cannot be
   oneRowOf(f, APP);
   assert.equal(f.sessions.activityTarget(NEXT), APP);
   assert.ok(f.sessions.log(APP), "its log reads");
+});
+
+// Red team 2026-12-08, round 2.
+
+/** The Code tab's /clear lands right after the host read the sidebar (cached for 3 s): the CLI exits, the row names only the id it left. */
+function clearInsideCache(f: ReturnType<typeof recordFixture>): void {
+  f.registry.delete(APP);
+  f.app.row(2_000_000, "", [APP]);
+}
+
+test("a message sent right after a /clear typed in the Code tab, inside the sidebar's cache, is never resumed into the cleared conversation", async t => {
+  const f = recordFixture(t);
+  oneRow(f, "the sidebar is read now, naming the conversation");
+  clearInsideCache(f);
+  assert.equal(await f.sessions.send(APP, "inside-cache", "For the next conversation"), APP);
+  await nextTick();
+  await nextTick();
+  assert.deepEqual(f.sessions.summaryOf(APP)?.queue?.map(item => [item.id, item.wait, item.error]), [["inside-cache", "desktop_waiting", undefined]], "it waits for the next conversation");
+  assert.equal(f.queries.length, 0, "no SDK resume of the cleared conversation");
+  assert.equal(f.sessions.summaryOf(APP)?.desktopBridge, true, "the record still follows the app session");
+});
+
+test("a message queued before a /clear typed in the Code tab, inside the sidebar's cache, is never resumed into the cleared conversation", async t => {
+  const f = recordFixture(t);
+  // Queued while the app runs a turn in the conversation (no mod reads for it).
+  f.registry.get(APP)!.status = "busy";
+  f.sessions.enqueue(APP, "queued-busy", "After this turn");
+  await nextTick();
+  oneRow(f, "the sidebar is read now, naming the conversation");
+  clearInsideCache(f);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.summaryOf(APP)?.queue?.[0]?.wait === "desktop_waiting");
+  assert.equal(f.sessions.summaryOf(APP)?.queue?.[0]?.error, undefined);
+  assert.equal(f.queries.length, 0, "no SDK resume of the cleared conversation");
+  assert.equal(f.sessions.summaryOf(APP)?.desktopBridge, true, "the record still follows the app session");
+});
+
+test("a write that fails while the record follows the app (a full disk) never throws out of the queue's poll: logged once, and the move is made once it can be", async t => {
+  const f = recordFixture(t);
+  f.registry.get(APP)!.status = "busy";
+  f.sessions.enqueue(APP, "queued-1", "After this turn");
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP]);
+  f.clock.advance(3_001);
+  // The registry cannot be written: a directory stands where its file goes.
+  const registry = path.join(f.root, "host", "sessions.json");
+  fs.rmSync(registry);
+  fs.mkdirSync(registry);
+  f.logs.length = 0;
+  assert.doesNotThrow(() => f.sessions.pollQueued());
+  assert.doesNotThrow(() => f.sessions.pollQueued());
+  await nextTick();
+  assert.equal(f.logs.filter(line => line.includes("following app moves")).length, 1, "logged once, not every tick");
+  assert.equal(f.sessions.activityTarget(NEXT), NEXT, "nothing moved that was not saved");
+  fs.rmdirSync(registry);
+  f.sessions.pollQueued();
+  assert.equal(f.sessions.activityTarget(NEXT), APP, "the next poll makes the move");
+  assert.equal((JSON.parse(fs.readFileSync(registry, "utf8")) as { sdkSessionId: string }[])[0]?.sdkSessionId, NEXT, "and saves it");
+});
+
+test("a /clear queued in the gap waits for the next conversation's mod, never a fresh session, when the next CLI starts before its mod reads", async t => {
+  const f = recordFixture(t);
+  typedClear(f, APP, [APP]);
+  assert.equal(await f.sessions.send(APP, "clear-gap", "/clear"), APP);
+  nextTurn(f, N1, [APP]);
+  f.registry.get(N1)!.status = "idle";
+  f.clock.advance(3_001);
+  // The next CLI is running, its mod has not read its inbox yet.
+  f.sessions.pollQueued();
+  for (let i = 0; i < 5; i++) await nextTick();
+  assert.deepEqual(f.sessions.summaryOf(APP)?.queue?.map(item => [item.id, item.wait, item.error]), [["clear-gap", "desktop_waiting", undefined]], "it waits");
+  oneRow(f, "no fresh session beside the app session");
+  assert.equal(f.queries.length, 0);
+  // Send Now of it waits the same way.
+  await assert.rejects(Promise.resolve(f.sessions.sendQueued(APP, "clear-gap")));
+  oneRow(f, "still one row after Send Now");
+  assert.equal(f.queries.length, 0);
+  f.sessions.modInbox.listen(N1, f.clock.now());
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "clear-gap" && offer.kind === "clear"));
+});
+
+const PHOTO = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+test("a photo uploaded before the record follows a /clear typed in the Code tab is still there for the send that names it", async t => {
+  const f = recordFixture(t);
+  const blob = f.sessions.log(APP).image(PHOTO);
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP]);
+  f.clock.advance(3_001);
+  f.sessions.modInbox.listen(NEXT, f.clock.now());
+  // The send itself is first to see the move: its log starts over before its photo is read.
+  assert.equal(await f.sessions.send(APP, "photo-1", "Look", [{ blob, name: "a.png", mediaType: "image/png" }]), APP);
+  await waitFor(() => f.sessions.modInbox.pending(NEXT).some(offer => offer.itemId === "photo-1"));
+  assert.equal(f.sessions.activityTarget(NEXT), APP, "the record followed");
+});
+
+test("a photo uploaded under a record that is then folded away is still there for the send that names it", async t => {
+  const f = recordFixture(t);
+  const blob = f.sessions.log(APP).image(PHOTO);
+  typedClear(f, APP, [APP]);
+  nextTurn(f, N1, [APP]);
+  f.registry.get(N1)!.status = "idle";
+  f.sessions.log(N1);
+  f.clock.advance(3_001);
+  oneRowOf(f, N1);
+  f.sessions.modInbox.listen(N1, f.clock.now());
+  // The phone still names the old id: the send goes to the record that stays, with the photo it uploaded.
+  assert.equal(await f.sessions.orderedSend(APP, "photo-2", "Look", [{ blob, name: "a.png", mediaType: "image/png" }]), N1);
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "photo-2"));
+});
+
+/** A phone connected to a HostServer over a fake socket. */
+function phone(t: TestContext, f: ReturnType<typeof recordFixture>) {
+  const host = new HostServer({ listen: "127.0.0.1", port: 0, token: "token", webDir: fileURLToPath(new URL("../web", import.meta.url)), sessions: f.sessions,
+    router: { status: async () => ({ ok: true, proxyEnv: {} }), models: async () => [] } as never, hostName: "test", version: "test", recentCli: async () => [] });
+  t.after(() => host.close());
+  const handlers = new Map<string, ((data?: unknown) => void)[]>();
+  const sent: Record<string, unknown>[] = [];
+  const peer = { readyState: 1, OPEN: 1, bufferedAmount: 0, send: (text: string) => { sent.push(JSON.parse(text)); }, close: () => {}, terminate: () => {},
+    on: (event: string, fn: (data?: unknown) => void) => { handlers.set(event, [...handlers.get(event) ?? [], fn]); } };
+  host.connected(peer as never);
+  const say = (msg: unknown) => { for (const fn of handlers.get("message") ?? []) fn(JSON.stringify(msg)); };
+  say({ t: "hello", token: "token", clientId: "phone", features: [] });
+  return { host, sent, say };
+}
+
+for (const restart of [false, true]) test(`a folded record's old id is never served: an attach by it is led to the record that stays${restart ? ", after a host restart" : ""}`, async t => {
+  const f = recordFixture(t);
+  typedClear(f, APP, [APP]);
+  nextTurn(f, N1, [APP]);
+  f.sessions.log(N1);
+  f.clock.advance(3_001);
+  oneRowOf(f, N1);
+  if (restart) await f.reopen();
+  assert.equal(f.sessions.successor(APP), N1);
+  assert.equal(f.sessions.log(APP).epoch, f.sessions.log(N1).epoch, "a read by the old id is the record that stays");
+  const { sent, say } = phone(t, f);
+  const from = sent.length;
+  say({ t: "attach", session: APP });
+  await waitFor(() => sent.slice(from).some(m => m.t === "error"));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answer = sent.slice(from);
+  assert.equal(answer.some(m => m.t === "events" && m.session === APP), false, "no events under the old id");
+  assert.ok(answer.some(m => m.t === "error" && m.code === "no_session" && m.session === APP));
+  const list = answer.find(m => m.t === "sessions") as { sessions: SessionSummary[] } | undefined;
+  assert.ok(list?.sessions.find(s => s.id === N1)?.supersedes?.includes(APP), "the list it is sent leads it to the record that stays");
 });

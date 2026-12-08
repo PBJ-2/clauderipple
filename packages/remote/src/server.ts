@@ -594,6 +594,16 @@ export class HostServer {
   }
 
   private attachLog(c: Client, session: string, epoch: string | undefined, afterSeq: number | undefined): void {
+    // A record folded into another (one app session, one row) is never served under its old id, whatever is still on
+    // disk under it (the old conversation's transcript): the phone is sent the list, whose row for the record that
+    // stays names the old id in `supersedes`, so it follows there (its movedOn), and told the old id is gone.
+    const successor = this.opts.sessions.successor(session);
+    if (successor) {
+      const list = this.sessionList();
+      if (list) this.sendSessions(c, list);
+      this.send(c, { t: "error", code: "no_session", message: "no such session", session });
+      return;
+    }
     if (!this.opts.sessions.has(session)) { this.send(c, { t: "error", code: "no_session", message: "no such session", session }); return; }
     this.markSeen(c, session);
     // A Mac session may already have approvals waiting from before this attach (or before the
