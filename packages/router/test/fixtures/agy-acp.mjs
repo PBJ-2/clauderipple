@@ -88,6 +88,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         } } })), 400);
         break;
       }
+      if (scenario === "gave up" || scenario === "notice then text") {
+        // agy 1.5.26 after its own retries: the refusal as one message chunk, then end_turn.
+        chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+        if (scenario === "notice then text") chunk(" and more");
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
       if (scenario === "quota" || scenario === "rate") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "RESOURCE_EXHAUSTED", data: {
           reason: scenario === "quota" ? "QUOTA_EXHAUSTED" : "RATE_LIMIT_EXCEEDED", details: [{ retryDelay: "180s" }],

@@ -780,7 +780,11 @@ export class GoogleAdapter {
 
     if (this.cfg.auth === "antigravity-acp") {
       const { handleAcp } = await import("./acp.ts");
-      return handleAcp(this.acpSessions, options?.conversation, res, json, upstreamRequest, model, useEffort);
+      const label = `ACP ${this.name} ${model}:`;
+      return handleAcp(this.acpSessions, options?.conversation, res, json, upstreamRequest, model, useEffort, {
+        info: message => this.log.info(`${label} ${message}`),
+        warn: message => this.log.warn(`${label} ${message}`),
+      });
     }
     const transport = createTransport(this.cfg.auth, {
       ...(this.cfg.apiKey ? { apiKey: this.cfg.apiKey } : {}),

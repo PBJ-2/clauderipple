@@ -825,6 +825,29 @@ test("a quota refusal after a silent ACP stream still goes to the fallback; a lo
   const held = await r.send({ model: "gemini-acp", stream: true, messages: [{ role: "user", content: "slow quota" }] });
   assert.equal(held.status, 200);
   assert.match(held.body, /event: message_start[\s\S]*event: ping[\s\S]*"type":"rate_limit_error"/, held.body);
+  assert.match(await r.logs(), /WARN ACP google gemini-acp: no output from agy in 0 s; opening the stream/);
+});
+
+test("agy's give-up notice after its own retries is a final 429 the fallback takes, never the reply", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ acpFallback: true, provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const turn = await r.send({ model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "gave up" }] });
+  assert.equal(turn.status, 200, turn.body);
+  assert.match(turn.body, /"model":"gemini-backup"/);
+  assert.match(await r.logs(), /FAILOVER .*google\/gemini-acp → backup\/gemini-backup/);
+  for (const stream of [true, false]) {
+    const refused = await r.send({ model: "gemini-acp", stream, metadata: { user_id: "thread-1" }, messages: [{ role: "user", content: "gave up" }] });
+    assert.equal(refused.status, 429, refused.body);
+    assert.equal(JSON.parse(refused.body).error.type, "rate_limit_error");
+    assert.match(JSON.parse(refused.body).error.message, /gave up after retrying: RESOURCE_EXHAUSTED \(code 429\)/);
+    // agy has already retried for minutes; Claude Code must not run the same wait again.
+    assert.match(refused.headers, /x-should-retry: false/i);
+  }
+  assert.match(await r.logs(), /ACP google gemini-acp: start effort=- new session/);
+  // The same words followed by more output are the model's own text.
+  const text = JSON.parse((await r.send({ model: "gemini-acp", messages: [{ role: "user", content: "notice then text" }] })).body);
+  assert.match(text.content[0].text, /RESOURCE_EXHAUSTED \(code 429\)[\s\S]* and more$/);
 });
 
 test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {

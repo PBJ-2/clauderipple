@@ -2828,9 +2828,25 @@ local output truncation discard an unfinished request. A stream that already
 delivered content reports interruption to the client.
 
 This path supports streamed and buffered replies. A streamed reply writes nothing
-until agy's first output, for up to 120 s, so a quota refusal in that silence is
+until agy's first output, for up to 200 s, so a quota refusal in that silence is
 still an unwritten 429 the proxy hands to a configured fallback; past that the
-stream opens with `message_start` and 15 s pings. Token usage comes from agy's
+stream opens with `message_start` and 15 s pings, and the router logs a warning.
+The router also logs a line when an ACP request starts (new session, continuation
+or tool result), because the request line itself is written only when it ends.
+
+agy retries a refused model call itself and reports nothing over ACP while it
+does: no session update, no error (measured agy 1.5.26, 2026-12-08: nine attempts
+with backoff growing to about 30 s, 141-155 s in all). When it gives up it does not
+fail the prompt. It sends one `agent_message_chunk`, `"\n⚠ RESOURCE_EXHAUSTED (code
+429): Resource has been exhausted (e.g. check quota)"`, and answers `end_turn`. A
+turn whose only output is such a notice (`⚠ STATUS (code NNN): …`) is that failure
+with agy's code: a 429 is unwritten for the fallback, as above (hence the 200 s
+hold), and every such failure carries `x-should-retry: false`, since a client retry
+only repeats agy's minutes of retries. The same words followed by more output stay
+the model's text. Nothing earlier is observable over ACP; agy's debug log shows
+each attempt but is not a contract.
+
+Token usage comes from agy's
 final prompt response. A tool handoff or local output limit can precede this
 report. The router matches stop sequences across text chunks and returns
 the matched delimiter in `stop_sequence`. ACP v1 exposes no per-turn tokenizer

@@ -31,27 +31,51 @@ function promptBlocks(request: GeminiRequest): ContentBlock[] {
 /**
  * A streamed reply is not committed (status and first bytes) until the model says something: a
  * quota refusal agy reports after a long silence must still reach the proxy as a 429 it can hand to
- * the configured fallback, as other translated providers' pre-output failures do. Past `holdMs` of
- * silence the stream opens with message_start and pings keep it alive; the bound stays well under
- * the 300 s that common HTTP clients wait for response headers by default. Mutable for tests.
+ * the configured fallback, as other translated providers' pre-output failures do. agy retries an
+ * upstream 429 itself for about two and a half minutes before it says so (`AGY_NOTICE`), so the
+ * hold outlasts that; past `holdMs` of silence the stream opens with message_start and pings keep
+ * it alive. The bound stays under the 300 s that common HTTP clients wait for response headers by
+ * default. Mutable for tests.
  */
-export const acpStreamTiming = { holdMs: 120_000, pingMs: 15_000 };
+export const acpStreamTiming = { holdMs: 200_000, pingMs: 15_000 };
 
 class AcpRequestError extends Error {}
+
+/**
+ * agy retries a refused model call itself and says nothing over ACP while it does (measured agy
+ * 1.5.26: nine attempts with growing backoff, 141-155 s in all). When it gives up it does not fail
+ * the prompt: it sends one agent message chunk, `"\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has
+ * been exhausted (e.g. check quota)"`, and answers the prompt `end_turn`. Taken as the model's text
+ * it would reach the client as the reply and be kept as the conversation's last answer, so a turn
+ * whose only output is such a notice is that failure, with agy's status code.
+ */
+const AGY_NOTICE = /^\s*⚠\s*([A-Z][A-Z_]+) \(code (\d{3})\): (.+?)\s*$/s;
+class AgyNotice extends Error {
+  readonly code: number;
+  constructor(notice: string) {
+    const [, status, code, detail] = AGY_NOTICE.exec(notice)!;
+    super(`Antigravity gave up after retrying: ${status} (code ${code}): ${detail}`);
+    this.code = Number(code);
+  }
+}
 
 function acpFailure(error: unknown) {
   if (isAcpAuthError(error)) return { status: 401, type: "authentication_error" };
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   if (error instanceof AcpRequestError || code === -32602) return { status: 400, type: "invalid_request_error" };
+  // agy already spent minutes retrying: a client that retries too only waits that long again.
+  const final = error instanceof AgyNotice;
   const evidence = rateLimitEvidence(error);
   if (evidence) {
     const retryAfterMs = googleRetryDelayMs(evidence);
-    return { status: 429, type: "rate_limit_error", retryAfterMs, exhaustion: providerExhaustion(429, evidence, retryAfterMs) };
+    return { status: 429, type: "rate_limit_error", retryAfterMs, exhaustion: providerExhaustion(429, evidence, retryAfterMs), final };
   }
-  return { status: 502, type: "overloaded_error" };
+  return { status: 502, type: "overloaded_error", final };
 }
 
-export async function handleAcp(sessions: AcpConversations, owner: string | undefined, res: http.ServerResponse, json: AnthropicRequest, request: GeminiRequest, model: string, effort?: string): Promise<GoogleOutcome> {
+export type AcpLog = { info(message: string): void; warn(message: string): void };
+
+export async function handleAcp(sessions: AcpConversations, owner: string | undefined, res: http.ServerResponse, json: AnthropicRequest, request: GeminiRequest, model: string, effort?: string, log?: AcpLog): Promise<GoogleOutcome> {
   const disconnected = new AbortController();
   const cancel = () => disconnected.abort(new Error("Client disconnected"));
   res.once("close", cancel);
@@ -75,6 +99,8 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
     m.content.some(b => b.type === "tool_use" && typeof b.id === "string" && /^toolu_[0-9a-f]{24}$/.test(b.id)));
   let session = identified && lastAssistant >= 0 && suffix.length && suffix.every(m => m.role === "user")
     ? sessions.take(historyKey(scope, json.messages.slice(0, lastAssistant + 1)), instructions, tools, result?.tool_use_id) : undefined;
+  // The proxy logs a request when it ends; agy can be silent for minutes before that.
+  log?.info(`start effort=${effort ?? "-"} ${!session ? "new session" : session.waiting ? "tool result for the waiting session" : "continuing session"}`);
   let bytes = 0;
   let ping: NodeJS.Timeout | undefined;
   let received = false;
@@ -139,6 +165,8 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
       }
     }
 
+    // agy's give-up notice, held until the turn shows it was the whole output (AGY_NOTICE).
+    let notice: string | undefined;
     for (;;) {
       const event = await current.turn!.next();
       clearTimeout(recoveryTimer);
@@ -148,10 +176,20 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
         throw event.error;
       }
       if ("text" in event) {
+        if (!received && notice === undefined && AGY_NOTICE.test(event.text)) {
+          notice = event.text;
+          continue;
+        }
         received = true;
-        acceptText(event.text);
+        acceptText((notice ?? "") + event.text);
+        notice = undefined;
         if (!output.stop) continue;
       } else if ("call" in event) {
+        if (notice !== undefined) {
+          received = true;
+          acceptText(notice);
+          notice = undefined;
+        }
         const unavailable = !allowed.includes(event.call.name) ? "The client no longer offers this tool."
           : !sessions.canWaitForTool() ? "The router is already waiting on 32 client tools. Try again later." : undefined;
         if (unavailable) {
@@ -169,6 +207,7 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
       } else {
         const answer = event.answer;
         current.turn = undefined;
+        if (notice !== undefined) throw new AgyNotice(notice);
         if (answer.stopReason === "refusal") throw new AcpRequestError("Antigravity declined this prompt.");
         if (answer.stopReason !== "end_turn" && answer.stopReason !== "max_tokens") throw new Error(`Antigravity stopped the turn: ${answer.stopReason}`);
         const usage = (answer as { usage?: Record<string, number> }).usage;
@@ -197,7 +236,12 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
     signal.throwIfAborted();
     if (json.stream) {
       const holdUntil = Date.now() + acpStreamTiming.holdMs;
+      let silent = true;
       ping = setInterval(() => {
+        if (silent && !res.headersSent && Date.now() >= holdUntil) {
+          silent = false;
+          log?.warn(`no output from agy in ${Math.round(acpStreamTiming.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
+        }
         if ((res.headersSent || Date.now() >= holdUntil) && mayPing(res)) send([...mapper.start(), { event: "ping", data: { type: "ping" } }]);
       }, acpStreamTiming.pingMs);
     }
@@ -229,13 +273,14 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
   } catch (error) {
     keep = false;
     const message = errorDetail(error);
-    const { status, type, retryAfterMs, exhaustion } = acpFailure(error);
+    const { status, type, retryAfterMs, exhaustion, final } = acpFailure(error);
     if (res.destroyed) return { status: 0, bytes, note: "ACP client disconnected" };
     const failure = mapper.failWithType(message, type);
     if (res.headersSent) { send(failure); res.end(); }
     else {
       const body = JSON.stringify({ type: "error", error: mapper.failure });
       const headers = {
+        ...(final ? { "x-should-retry": "false" } : {}),
         ...(retryAfterMs ? { "retry-after": String(Math.ceil(retryAfterMs / 1000)) } : {}),
         ...(exhaustion ? exhaustionHeaders(exhaustion) : {}),
       };
