@@ -132,21 +132,33 @@ export function answersToolCalls(messages: unknown): boolean {
 /** How much replayed history a prompt carries, counted from the end. */
 export const REPLAY_MAX_CHARS = 400_000;
 
-/** `User:` / `Assistant:` lines of a history, the newest kept when it is longer than `max`. */
+const OMITTED = "[Earlier messages omitted.]";
+const TRUNCATED = "[…truncated]";
+
+/**
+ * `User:` / `Assistant:` lines of a history, filled from the newest back up to `max` characters. The
+ * message that does not fit whole keeps its end (marked `[…truncated]`) in the room left, so even one
+ * oversized newest message leaves its most recent text rather than nothing.
+ */
 export function transcript(turns: readonly Turn[], max = REPLAY_MAX_CHARS): string {
   const lines: string[] = [];
   let size = 0;
-  let cut = false;
   for (let i = turns.length - 1; i >= 0; i--) {
-    const line = `${turns[i]!.role === "user" ? "User" : "Assistant"}: ${turns[i]!.text}`;
-    if (size + line.length + 2 > max) {
-      cut = true;
-      break;
+    const label = `${turns[i]!.role === "user" ? "User" : "Assistant"}: `;
+    const text = turns[i]!.text;
+    if (size + label.length + text.length + 2 <= max) {
+      lines.unshift(label + text);
+      size += label.length + text.length + 2;
+      continue;
     }
-    lines.unshift(line);
-    size += line.length + 2;
+    const room = max - size - 2 - label.length - TRUNCATED.length - 1;
+    let tail = room > 0 ? text.slice(-room) : "";
+    // Not half of a surrogate pair at the cut.
+    if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
+    if (tail) lines.unshift(`${label}${TRUNCATED} ${tail}`);
+    if (!tail || i > 0) lines.unshift(OMITTED);
+    break;
   }
-  if (cut) lines.unshift("[Earlier messages omitted.]");
   return lines.join("\n\n");
 }
 

@@ -19,7 +19,7 @@ import {
   type AgentTimings,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
@@ -183,6 +183,21 @@ test("progress lines and the replay prompt", () => {
   assert.equal(failedLine("npm test", `exit 1: ${"x".repeat(300)}\nstack`).length <= 2 + "npm test".length + 2 + 200, true);
   assert.equal(replayPrompt([], "Do it."), "Do it.");
   assert.equal(replayPrompt([{ role: "user", text: "a" }, { role: "assistant", text: "b" }], "c"), "Earlier in this conversation (for context):\nUser: a\n\nAssistant: b\n\nNow: c");
+});
+
+test("a history longer than the cap keeps its most recent text: an oversized message keeps its tail", () => {
+  // The newest message alone is over the cap: its end is kept, not just "[Earlier messages omitted.]".
+  const huge = `${"old ".repeat(50)}RECENT END`;
+  const one = transcript([{ role: "user", text: "first" }, { role: "assistant", text: huge }], 60);
+  assert.ok(one.length <= 60 + "[Earlier messages omitted.]\n\n".length, one);
+  assert.match(one, /^\[Earlier messages omitted\.\]\n\nAssistant: \[…truncated\] .*RECENT END$/s);
+  // Whole messages fill back from the newest; the one that does not fit keeps its tail.
+  const mixed = transcript([{ role: "user", text: `${"x".repeat(100)}TAIL` }, { role: "assistant", text: "short reply" }, { role: "user", text: "last" }], 80);
+  assert.match(mixed, /^User: \[…truncated\] x*TAIL\n\nAssistant: short reply\n\nUser: last$/);
+  assert.ok(mixed.length <= 80, `${mixed.length}`);
+  // The truncated message here is the oldest: nothing else is omitted.
+  assert.doesNotMatch(mixed, /omitted/);
+  assert.equal(transcript([{ role: "user", text: "a" }], 100), "User: a");
 });
 
 test("the working directory comes from the environment block, in either spelling, and an agent prompt cannot move it", () => {

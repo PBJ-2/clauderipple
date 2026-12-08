@@ -2716,7 +2716,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Same cwd, same model and `digest(history) === historyDigest` → **continue**: the task alone goes to the
   bound session. Anything else (no binding, a rewind or an edit, an interrupted turn, a cwd change, a
   failed restore) → a **fresh** agy session whose prompt replays the history as text: "Earlier in this
-  conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters) and
+  conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters,
+  filled back from the newest; the message that does not fit whole keeps its tail, marked
+  `[…truncated]`, so an oversized one never leaves only "[Earlier messages omitted.]") and
   "Now: <task>". The old session is closed, not deleted. **Crash safety:** the record's `historyDigest`
   is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
   only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
