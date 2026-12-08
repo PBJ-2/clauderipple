@@ -2828,7 +2828,7 @@ local output truncation discard an unfinished request. A stream that already
 delivered content reports interruption to the client.
 
 This path supports streamed and buffered replies. A streamed reply writes nothing
-until agy's first output, for up to 200 s, so a quota refusal in that silence is
+until agy's first output, for up to 170 s, so a quota refusal in that silence is
 still an unwritten 429 the proxy hands to a configured fallback; past that the
 stream opens with `message_start` and 15 s pings, and the router logs a warning.
 The router also logs a line when an ACP request starts (new session, continuation
@@ -2840,8 +2840,10 @@ with backoff growing to about 30 s, 141-155 s in all). When it gives up it does 
 fail the prompt. It sends one `agent_message_chunk`, `"\n⚠ RESOURCE_EXHAUSTED (code
 429): Resource has been exhausted (e.g. check quota)"`, and answers `end_turn`. A
 turn whose only output is such a notice (`⚠ STATUS (code NNN): …`) is that failure
-with agy's code: a 429 is unwritten for the fallback, as above (hence the 200 s
-hold), and every such failure carries `x-should-retry: false`, since a client retry
+with agy's code: a 429 is unwritten for the fallback, as above (hence the 170 s
+hold, kept under the ~180 s after which Claude Code gives up on a silent call; agy's give-up
+comes after 141-155 s for a fresh session, but a cold continuation that replays history may
+outlast the hold and then ends as an in-stream error), and every such failure carries `x-should-retry: false`, since a client retry
 only repeats agy's minutes of retries. The same words followed by more output stay
 the model's text. Nothing earlier is observable over ACP; agy's debug log shows
 each attempt but is not a contract.

@@ -32,12 +32,13 @@ function promptBlocks(request: GeminiRequest): ContentBlock[] {
  * A streamed reply is not committed (status and first bytes) until the model says something: a
  * quota refusal agy reports after a long silence must still reach the proxy as a 429 it can hand to
  * the configured fallback, as other translated providers' pre-output failures do. agy retries an
- * upstream 429 itself for about two and a half minutes before it says so (`AGY_NOTICE`), so the
+ * upstream 429 itself for 141-155 s with a fresh session before it says so (`AGY_NOTICE`), so the
  * hold outlasts that; past `holdMs` of silence the stream opens with message_start and pings keep
- * it alive. The bound stays under the 300 s that common HTTP clients wait for response headers by
- * default. Mutable for tests.
+ * it alive. The bound stays under the ~180 s after which Claude Code gives up on a call with no
+ * answer (hold.ts, measured 2026-10-20). A cold continuation that replays history can take longer
+ * than the hold, and its refusal then ends as an in-stream error. Mutable for tests.
  */
-export const acpStreamTiming = { holdMs: 200_000, pingMs: 15_000 };
+export const acpStreamTiming = { holdMs: 170_000, pingMs: 15_000 };
 
 class AcpRequestError extends Error {}
 
