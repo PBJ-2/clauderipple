@@ -2640,142 +2640,157 @@ They were not live-tested during the original implementation. Files are under `s
   `PATCH/DELETE /api/google-accounts/:id`, and `POST /api/providers/probe` with
   `{type:"google", auth:"antigravity"}`. CLI: `clauderipple google-login` / `google-logout`.
 
-### 4d-iii. Antigravity CLI delegate (implemented 2026-12-07)
+### 4d-iii. The Antigravity agent (implemented 2026-12-09; the `agy -p` delegate of 2026-12-07 before it)
 
-`type: "antigravity-cli"` — Gemini through the official Antigravity CLI (`agy`), for workers
-only, off unless the user adds it (dashboard: Google → "Antigravity CLI (delegate)"). Code:
-`packages/router/src/providers/antigravity-cli/index.ts`, dispatched from `proxy.ts`.
+`type: "antigravity-cli"` — Gemini (and the Claude models Antigravity's quota offers) through the
+official Antigravity CLI's **own agent**, for the main session and for workers alike. Off unless the
+user adds it (dashboard: "Antigravity agent"). Code: `packages/router/src/providers/antigravity-cli/`
+(`index.ts` the adapter, `session.ts` one `agy acp` process, `pool.ts` the live processes and
+per-conversation lock, `bindings.ts` the on-disk bindings, `transcript.ts` what agy is told and how a
+conversation is recognised, `probe.ts` the dashboard check), dispatched from `proxy.ts`. The type name,
+the `agy-` model ids, worker files and the dashboard tile survived the change; no config migration.
 
-**Why it is not a provider wire.** Google's Antigravity terms permit calling the CLI "as a tool or
-subagent from another harness" and headless `agy -p`; they do not permit another client driving
-Antigravity turn by turn (that is §4d-ii's problem). So this is a delegation: a worker's request
-becomes **one complete `agy -p` task** — Antigravity's own system prompt, agent loop and tools, in
-the worker's working directory — and Claude Code gets back one assistant text message,
-`stop_reason: end_turn`, never a `tool_use`. From Claude Code's side the worker did one turn.
+**Basis.** Google's Antigravity FAQ permits third-party UIs to connect to the *unmodified* Antigravity
+agent over ACP, and calling the CLI as a tool or subagent; Paseo ships exactly this ("choose Antigravity
+when starting an agent"). What it forbids is reusing Antigravity's OAuth outside its runtime and using
+Antigravity as a raw model proxy for an external agent loop (§4d-ii's problem). So every Claude Code
+turn routed here is **one user message to agy's own agent**: agy's system prompt, agent loop and tools
+do the work in the session's working directory; Claude Code receives streamed text and never a
+`tool_use`, and agy's tool calls are never returned to it. Claude Code is only the window.
 
-- **Its own provider type, not a `google` auth.** Nothing of the Google adapter applies (no wire, no
-  translation, no account pool), and every `type === "google"` branch would have needed a guard. Like
-  `grok`, a CLI-backed connection is its own type; it still generates workers from `models` like any
-  provider (agents.ts), so ripple:auto's ladder and the dashboard worker slots can pick them.
-- **Models** come from `agy models` (`<id>\t<name>` lines, 1.5.25), Gemini and the Claude models
-  Antigravity's quota offers (`claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-…`) alike. Every
-  one is declared as **`agy-<agy id>`** (`agy-gemini-4-hydrogen`, `agy-claude-opus-5-5`; owner,
-  2026-12-07): agy's own ids are ids other routes already own — a bare `claude-*` id belongs to the
-  Claude pool and passes through to Anthropic, the Google provider declares the same `gemini-*` ids,
-  and an id two providers declare is ambiguous and refused unqualified (`declaredBy`). With the
-  prefix every worker name (`agy-gemini-4-hydrogen.md`), marker (`[[ripple: agy-claude-opus-5-5@high]]`)
-  and slot names this delegate alone, and the others' bare ids keep their owners. The prefix never
-  reaches agy (`agyModelId`). One model's effort variants (`gemini-4-hydrogen-{low,medium,high,xhigh}`)
-  are one worker whose `effortLevels` are the variants; a request's effort picks the variant
-  (clamped, ties up), which goes out as `--model gemini-4-hydrogen-xhigh`. A model without variants
-  gets `--effort` from agy's ladder (low…max).
-- **Subagents only.** The `x-claude-code-agent-id` header (§4, CLI 2.1.304) is present only on a
-  subagent's request; without it the turn is refused 400 with a clear message, and so is any
-  non-`turn` kind (compaction, web search/fetch, classifier). count_tokens is answered locally.
-- **Task:** the text of the newest user message (first turn: the brief; later: a SendMessage
-  follow-up), with `<system-reminder>` sections, `[[ripple: …]]` marker lines and the mod's
-  `clauderipple-ladder` line removed. Claude Code's system prompt and tool definitions are never
-  passed on. A `thread: continue` is refused (THREAD_UNSUPPORTED) like on the translated providers.
-  A turn whose newest user message returns `tool_result`s is another model's agent loop in progress
-  (a conventional worker whose provider gave out mid-task, landing on this rung of its ladder); agy
-  makes no tool calls and cannot take it up, so it is **declined unwritten** (400, no health
-  penalty), like a provider that cannot answer, and the proxy offers it to the ladder's next rung;
-  only with none left is the 400 written. A newest user turn with no text is declined the same way.
-- **Working directory:** ` - Primary working directory: <path>` (or `Working directory:`) from the
-  environment block of the worker's system prompt: the first such line under the last `# Environment`
-  heading or `<env>` tag, else the last such line anywhere. Claude Code appends that block after the
-  agent's own prompt, so a custom agent prompt that mentions another checkout on such a line cannot
-  send agy there (red-team, 2026-12-07; the first match anywhere did). Missing or not an existing
-  directory → 400, nothing runs anywhere else.
-- **argv, no shell:** `--output-format stream-json --mode auto --model <m> [--effort <e>]
-  [--conversation <id>] --print-timeout 0 -p <task>`. The prompt is last so it is the prompt whether
-  agy reads it as `-p`'s value or as the first positional argument (a task starting with `-` gets a
-  `Task:` line in front). `--mode auto` because agy's own mode text says `accept-edits` auto-approves
-  edits but *prompts for commands*, while `auto` auto-approves edits and safe commands and prompts only
-  on irreversible actions; a headless run soft-denies what would prompt (changelog). Never
-  `--dangerously-skip-permissions`. No `--sandbox` (owner, 2026-12-07): agy's terminal sandbox blocks
-  network access and files outside the workspace, so installs and many test suites fail, and the
-  other workers run unsandboxed in their folder too. A sandbox the user enables in agy's own
-  `settings.json` still applies, since headless runs honour it.
-- **No total limit, a stall limit.** agy runs with `--print-timeout 0`; the process group is killed
-  (Windows: `taskkill /T /F`) when nothing — no stream-json event, no stderr byte — arrives for 10
-  minutes (529; retryable only if agy had written no event, otherwise final — see Errors), or when
-  the client disconnects. Concurrent worker turns each run
-  their own `agy`; there is no lock or queue. agy runs in its own process group (`detached`), and the
-  run is settled when agy **exits**, after a 500 ms drain of its output, with our pipe ends then
-  destroyed — never on `close`: a process agy left running in the background (a dev server, a
-  watcher) inherits stdout/stderr, and `close` would wait for it (§5, the inherited-pipe failure). On
-  POSIX a stop signals the group even after agy has exited, so what it left is stopped too; on
-  Windows `taskkill /T` is sent only while agy runs (pid reuse). The task also ends with agy: on
-  POSIX its exit sends the group SIGTERM, and SIGKILL when the run settles, before the git summary
-  and the answer — a command left in the background must not go on changing the folder after the
-  router reported the task finished. Windows cannot name the tree of an exited agy (pid reuse), so
-  there a process agy left running outlives it.
-- **stream-json shape (measured on agy 1.5.25, 2026-12-07):** NDJSON, each object named by `event`
-  and carrying its body under that name: `{"event":"init","conversation_id":…}`,
-  `{"event":"step_update","step_update":{…,"text_delta","usage"}}`, and the terminal
-  `{"event":"result","result":{"conversation_id","status":"SUCCESS","response","usage":{input_tokens,
-  output_tokens,thinking_tokens,cache_read_tokens,total_tokens}}}` (`finished_reason` only when a turn
-  ended early). Read tolerantly in `runAgy`/`resultOf`: that nested result, else a `result`-typed
-  event, else the last untyped object with a string `response`; the conversation id from any event's
-  `conversation_id`/`session_id`. Failures also print `AGY_ERROR: {…}` on stderr and exit 3.
-- **Keepalive:** for up to 15 s the answer stays unwritten, so a fast failure is a clean HTTP error;
-  after that the SSE stream opens (`message_start`) and pings every 15 s, like the translated adapters.
-  A failure after that is an SSE `error` event. The commit timer and the pings run until the answer
-  is written — through the git summary after the run, not only while agy runs.
-- **Errors:** not signed in → 401 ("run `agy` once on the router host to sign in"); quota spent
-  ("exhausted your quota", credits too low) → 429 (`x-should-retry: false`, `retry-after`) that rests
-  for 30 min either **that model only** — when agy's own words scope it ("… on this model", "for the
-  model", "model quota", or the model's id; a `model` field in the `AGY_ERROR` JSON does not count),
-  recorded in `ModelHealth` as `quota_exhausted` with an `until`, so the connection's other models
-  (Claude beside Gemini) keep answering — or, otherwise, the whole connection as a `quota_exhausted`
-  provider exhaustion (red-team, 2026-12-07: a per-model refusal used to rest every model); other
-  rate limits → 429; agy missing → 502. These three leave the answer
-  unwritten and the proxy offers the turn to the route's fallbacks (a ladder's next rung) once, as the
-  Google adapter does for capacity — **only while agy cannot have acted**: it wrote no stream-json
-  event, or nothing past `init` (tools run only after a model answers, and an answer is a step).
-  **Once agy has taken a step, every failure is final** (owner, 2026-12-07; red-team: a retried 529
-  re-ran an instruction that had already edited files): a stall, a crash, or a quota/rate-limit
-  refusal mid-task is answered with `x-should-retry: false` (an SSE `api_error` if the stream is
-  open), never handed to a fallback, and its message says the task may have partly run, followed by
-  `git status --short`/`git diff --stat` of the folder. A stall or crash after `init` alone counts as
-  started too. Provider health and the pool hear every outcome, so later turns skip a spent provider.
-  stderr is redacted (`redactTokenLike`, `redactErrorText`) before it reaches a message or log.
-- **Answer:** agy's report, then — when the cwd is a git repo — `git status --short` and
-  `git diff --stat` taken after the run (each git call through `execBounded`, 30 s, its process
-  group killed and its pipes let go at the deadline; a call that fails or times out shows as
-  "failed"), then a footer naming the agy conversation id, the model
-  variant and the elapsed time. Usage is agy's own numbers, already in Anthropic's split: `input_tokens` is
-  the uncached part beside `cache_read_tokens` (measured 2026-12-07: a real edit task reported input
-  21,471 with 39,062 cached reads; `total_tokens` is input + output only), so input =
-  `input_tokens`, cached = `cache_read_tokens`, output = `output_tokens + thinking_tokens`; with none
-  reported the request log says `usage unreported`.
-- **Follow-ups:** the agy conversation id is remembered per worker conversation (the router's
-  `requestConversationKey`: session + agent id), kept across adapter rebuilds, so a SendMessage
-  follow-up runs `--conversation <id>`. The id is remembered only when the task succeeded, and a
-  follow-up that fails once agy has started it forgets the id, so a conversation whose last turn
-  failed is never continued. Unknown (router restarted, or the task failed) → a fresh task with
-  the follow-up text and a one-line note that the earlier context was lost.
-- **Environment: a deny-list** (owner, 2026-12-07; an allow-list until then). agy runs the task's
-  commands unsandboxed in the worker's folder, so it gets the router's environment as a shell there
-  would — `JAVA_HOME`, `NVM_DIR`, `CARGO_HOME`, `GOPATH`, `ANDROID_HOME` and the rest a build needs —
-  less (case-insensitively) credentials the router holds or could hold: `ANTHROPIC_*`, `OPENAI_*`,
-  `GEMINI_*`, `GOOGLE_API_KEY`, `COMMAND_CODE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and any
-  `*_API_KEY`, `*_APIKEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`; ClaudeRipple's own `CLAUDERIPPLE_*`;
-  and an `HTTP(S)_PROXY`/`ALL_PROXY` that points at this router's listener (loopback, `listen.port`),
-  which would send every command's HTTPS through the router. A user's own proxy is kept.
-  (`agyEnvironment`; the dashboard probe's `agy models` uses the same.)
-- **Limits:** no streaming of intermediate steps (one answer when the task ends); edits land
-  directly in the worker's cwd, so workers that change files want worktree isolation; a task's
-  prompt travels as one argv element (Windows caps a command line at 32 K characters). agy's own
-  tool calls (edits, commands) happen inside agy, so Claude Code's permission prompts and
-  `PreToolUse` hooks never see them — inherent to delegating a whole task; only agy's `--mode auto`
-  and its own settings govern them (owner, 2026-12-07: no `--sandbox`, see above).
-- **Not the ACP connection.** Google's `auth: "antigravity-acp"` (§4d-iv) also runs the local
-  `agy`, but as a model wire (`agy acp`) with Claude Code's own tools served back to it; the
-  delegate is a separate provider type that hands agy a whole task with its own tools.
+**Hard rule: no Claude Code text in agy's system position.** Google answers 429 when Claude Code's
+system prompt sits in agy's agent instructions (measured 2026-12-08, §4d-iv). The router spawns plain
+`agy acp` — no custom agent file, no `--agent`, no `_meta…systemPrompt`, no `--sandbox`, no
+`--include-default-customizations=false`, no `--dangerously-skip-permissions` — and sends only
+user-position prompts. Claude Code's system prompt and tool definitions are discarded. (Probe
+2026-12-09: plain `agy acp` with user-position prompts draws no 429 and keeps continuity.)
 
-### 4d-iv. Google `auth: "antigravity-acp"`
+- **Routing.** A turn is accepted from the main session and from a subagent. Compaction: below.
+  Web search, web fetch and the auto-mode classifier are declined (400, unwritten), and so is a turn
+  whose class is `auxiliary` or `side_reply`, or that `isSmallFastSideRequest` names: agy is an agent,
+  not a completion model, so the slot's fallback or the ladder's next rung takes those. A decline costs
+  the request's one unwritten fallback nothing. count_tokens is answered locally (`estimateTokens`).
+  `thread: continue` is refused (THREAD_UNSUPPORTED) as on the translated providers. A newest user
+  message carrying `tool_result`s is another model's loop on a ladder and is declined unwritten.
+- **Task.** The newest user message's text with `<system-reminder>` sections, the `[[ripple: …]]`
+  marker line and the mod's `clauderipple-ladder` line removed, plus its images as ACP image blocks
+  (agy advertises `promptCapabilities.image`). No text and no image → declined.
+- **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
+  block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
+  line (an agent prompt naming another checkout cannot move it). The block is read from the system
+  prompt, else from Claude Code's own environment message: **Claude Code 2.1.339 sends a main
+  session's block as a `system`-role message after the person's message** (`# Environment\nYou have
+  been invoked in the following environment: …`, measured live 2026-12-09), which is context — never the
+  task, never history. **Its subagents' requests carry no block at all** (measured with a built-in
+  general-purpose agent and a `--agents` custom agent), so the proxy keeps the folder each session's
+  main request names (once per `X-Claude-Code-Session-Id`, in memory, only while an Antigravity agent
+  provider is configured) and a subagent with no block of its own runs in its session's folder — a
+  worktree-isolated worker included, should Claude Code tell it its worktree nowhere. The person's own
+  text is never read for it. It must be an absolute path that exists on the router host, else 400 "The
+  Antigravity agent runs on the router host; this session's folder is not on it". **SSH sessions are not
+  supported:** the router cannot tell an SSH host's request from a local one (§1a has no marker), and
+  agy can only run on the router host.
+- **Conversation binding.** Key: a subagent's `requestConversationKey` (session + agent id, stable
+  across SendMessage follow-ups); the main session's `("main", X-Claude-Code-Session-Id)`, which
+  survives compaction (the first user message does not); without a session id, `requestConversationKey`;
+  each scoped by provider name and model id (a model switch is a new agy session). The record
+  (`<router home>/antigravity-agent/bindings.json`, 0600 in a 0700 directory, written whole and renamed,
+  forgotten 7 days after last use) holds `{agySessionId, cwd, model, historyDigest, used, lastUsed}`.
+  History = every message before the newest user message, normalised with exactly the task's stripping
+  for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped.
+  Same cwd, same model and `digest(history) === historyDigest` → **continue**: the task alone goes to the
+  bound session. Anything else (no binding, a rewind or an edit, an interrupted turn, a cwd change, a
+  failed restore) → a **fresh** agy session whose prompt replays the history as text: "Earlier in this
+  conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters) and
+  "Now: <task>". The old session is closed, not deleted. **Crash safety:** the record's `historyDigest`
+  is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
+  only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
+  a crash, cancel or failure mid-turn replays the next turn and never resumes past an unacknowledged
+  reply (a worker's first turn and its follow-up digest equal, measured in tests).
+- **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
+  process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
+  `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy
+  variable pointing at this router). Warm for 10 minutes after a turn, at most 8 idle. A cold
+  conversation is reopened with `session/resume {sessionId, cwd}` (agy 1.5.26: ~2 s, memory and cache
+  kept), else `session/load {sessionId, cwd, mcpServers: []}` (its replayed history is ignored), else a
+  fresh session with replay. A restore resets model, thought level and mode (measured), so after every
+  `session/new`/`resume`/`load` the router sets the model (`agy-` prefix off), `thought_level` (the
+  request's effort clamped to the model's levels — Gemini low…xhigh, Claude low…high; `max` → the top;
+  none → agy's default) and the mode; a warm session gets only what changed.
+- **Concurrency.** A per-conversation lock: a second request for the same key waits (a client retry
+  while the first settles). A client that disconnects gets `session/cancel` (a notification); the prompt
+  must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live
+  binding dropped (the record stays, with its digest cleared). A turn on which agy reports nothing at all
+  for 10 minutes is cancelled the same way and failed (529). A waiting request goes ahead after those
+  same 10 minutes, in a fresh session with replay, and never takes the busy session.
+- **Permissions (plan-mode-only mapping).** In agy's `auto` mode safe commands run unasked; agy still
+  sends `session/request_permission` for some actions, which the router answers `allow_once` (never
+  "always"), logs, and shows as a `✓ allowed:` line — nobody can answer inside Claude Code, Paseo's
+  default is full access, and the user routed the session to agy on purpose. When Claude Code is in
+  **plan mode** (its system prompt or a `<system-reminder>` of the newest message says "Plan mode is
+  active" / "Plan mode still active"), the turn runs in agy's `plan` mode and every permission request is
+  denied (`✗ denied:`). Claude Code's other permission modes are not visible to the router: agy acts like
+  Paseo's full access except in plan mode. Claude Code's permission prompts and `PreToolUse` hooks never
+  see agy's tools.
+- **Compaction.** Never asked of the bound session. A compaction reaching this provider runs in a
+  fresh, throwaway agy session (same cwd, agy's `default` mode, every permission denied) whose single
+  prompt is "Conversation to summarize:" + the replay transcript + Claude Code's own final instruction
+  (its summary prompt and any `/compact` argument); the answer is streamed back and the session closed.
+  The binding is untouched; the next turn's history starts with the summary, no longer matches, and
+  replays into a fresh session that starts small, so Claude Code's gauge and agy agree.
+- **Rendering.** One Anthropic text block (streamed or buffered), `stop_reason: end_turn`, no
+  `tool_use` ever; `max_tokens` is ignored. agy's message chunks are appended as they come. A tool call's
+  first sighting is a quoted progress line between paragraphs — `✎` edit, `📖` read, `▶` execute,
+  `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
+  ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
+  Thoughts, usage, command, config and mode updates are not rendered. Usage: `input_tokens` =
+  `inputTokens`, `cache_read_input_tokens` = `cachedReadTokens`, `output_tokens` = `outputTokens` (which
+  already includes thoughts), in the final `message_delta`; `message_start` carries the binding's last
+  known `usage_update.used` (0 for a fresh session), so the context gauge tracks agy's real context.
+- **Hold and keepalive.** A stream opens on its first rendered byte; before that it stays unwritten for
+  up to 170 s (under the ~180 s Claude Code waits, as §4d-iv), then opens with `message_start` and 15 s
+  pings, with a logged warning.
+- **Errors.** agy missing → 502; not signed in (`-32000`) → 401 "run `agy` on the router host and sign
+  in"; spent quota → 429 that rests that model only when agy's words scope it to the model (`ModelHealth`),
+  otherwise the connection (`providerExhaustion`), with agy's retry delay or 30 min; a bare rate limit →
+  429 that rests nothing; agy's give-up notice (`⚠ STATUS (code NNN): …` as the turn's only output, §4d-iv)
+  → `requestSpecific` (rests nothing, `x-should-retry: false`). These are **unwritten** for the route's
+  fallback only while nothing was written **and agy has not acted**. **Once agy has emitted any
+  `tool_call` (or a permission was allowed), every failure is final** — buffered and streamed alike, never
+  handed to a fallback, `x-should-retry: false`, its message saying the turn may have partly run (an SSE
+  `error` event after the text so far when the stream is open). A turn that never reached the prompt
+  (spawn, sign-in, model not offered) costs nothing to retry elsewhere.
+- **Dashboard probe.** Plain `agy acp` in a throwaway folder: `session/new`, the model selector, and each
+  model selected once to read agy's `usage_update.size` (its context window; a model with no new report
+  keeps the last one) and the `thought_level` values it takes; no prompt is sent; the folder is deleted.
+  Models are saved as `agy-<id>` with `contextWindow` and `effortLevels`. Its models are offered wherever
+  a session or worker model is chosen (picker, Model Links, main and worker slots, ladders, compaction),
+  never where a side request's model is (smallFast, classifier, web search backend).
+- **Measured live (2026-12-09, agy 1.5.26, Claude Code 2.1.339 `claude -p`, Gemini 4 Neon):** the probe
+  read 8 models (Gemini 4 Neon/Carbon/Hydrogen, three Orchestrators, Claude Opus/Sonnet 5.5) with their
+  windows (1,048,576 / 1,000,000) and thought levels (Carbon and the Claude models stop at high; the
+  Orchestrators list none); a main session's second turn via `--resume` continued the warm agy session
+  (task alone, 12,126 cached input tokens) and recalled the first turn; a file edit landed in the session
+  folder under a `✎` progress line with no permission request in `auto`; a general-purpose subagent
+  routed by marker answered in its session's folder; killing the client cancelled the turn, which
+  settled at once, and its binding stayed claimed (`historyDigest: null`).
+- **Limits.** agy reads AGENTS.md / GEMINI.md, not CLAUDE.md. Claude-app-only tools (artifacts, the
+  simulator panel, the sidebar, approvals) are not available to agy. Edits land directly in the session's
+  folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
+  lines and the working state, but no tool rows, file chips, plan or approval cards. Out of scope: agy's
+  own usage/limits display (`agy usage`).
+
+### 4d-iv. Google `auth: "antigravity-acp"` (retired 2026-12-09)
+
+**Retired.** This route sends nothing to agy any more: every messages request on it is declined
+unwritten (400, "Antigravity CLI (ACP) is retired: Google refuses Claude Code's prompt there. Use the
+Antigravity agent connection."), at no cost to the request's one fallback, so a slot's fallback or a
+ladder's next rung takes the turn; with none, the 400 is written. count_tokens is still answered
+locally. Its dashboard probe, status and on-disk housekeeping (checkpoint expiry, workspace removal)
+still run, and an existing config keeps loading. The dashboard's Google form lists the option only for
+a provider that still has it saved, labelled retired. The code below is kept (not deleted in this
+change); what follows describes how it behaved while it was live, and why it was retired (the
+measurement further down). Gemini through Antigravity is now §4d-iii.
 
 The router runs the installed `agy acp` over stdio. The CLI owns its login.
 The dashboard probe initializes an ACP v1 session and reads its model selector.
