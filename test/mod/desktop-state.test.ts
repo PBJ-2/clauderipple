@@ -338,6 +338,18 @@ test('a read that never answers is never started again while it is out, and the 
   assert.ok(w.reports('p-a').every(post => post.status === 200 || post.status === 409))
 })
 
+test('a list too long for the engine\'s output cap answers a notice: the mod asks for fewer and keeps the lease', async () => {
+  const w = world()
+  const asked: number[] = []
+  const notice = { content: [{ type: 'text', text: 'Error: result (85,895 characters across 2,596 lines) exceeds maximum allowed tokens.' }] }
+  const reporter = w.mod({ app: 'local_a', cli: 'cli-a', gen: 0 }, 'p-a', { listSessions: async limit => { asked.push(limit); return limit > 50 ? notice : answer([ROW_A, ROW_B]) } })
+  await w.run(UP + 20, reporter)
+  assert.deepEqual(asked.slice(0, 3), [DIRECTORY_LIMIT, DIRECTORY_LIMIT / 2, DIRECTORY_LIMIT / 4])
+  assert.equal(reporter.disabled('list'), false)
+  assert.ok(w.reports('p-a').some(post => post.status === 200 && post.body.mode === 'full' && post.body.limit === 50))
+  assert.ok(w.hellos('p-a').every(post => post.body.eligible === undefined))
+})
+
 test('a /clear whose own-row read never answers hands the lease on: the holder cannot rebind, so it cannot list either', async () => {
   const w = world()
   const state = { app: 'local_a', cli: 'cli-a', gen: 0 }

@@ -60,6 +60,11 @@ export type Read<T> = { ok: true; value: T } | { ok: false; reason: ReadFailure 
 
 /** How many sessions one list read asks for (its default is 20). A list that comes back this long may hold more. */
 export const DIRECTORY_LIMIT = 200
+/**
+ * The fewest sessions a list read asks for once answers too large have halved it. An answer over the engine's MCP output
+ * cap comes back as a notice, not JSON: measured 2026-12-08, 190 sessions were 85,895 characters and over it.
+ */
+export const DIRECTORY_LIMIT_MIN = 25
 export const TITLE_CHARS = 200
 export const CWD_CHARS = 1024
 const ID = /^[\w-]{1,100}$/
@@ -248,6 +253,8 @@ export class AppStateReporter {
   /** the read lane's own wait after a failed report or step */
   private readRetryAt = 0
   private readFailures = 0
+  /** How many sessions the list read asks for: halved while its answers come back too large to be JSON. */
+  private listLimit = DIRECTORY_LIMIT
   /** the host answered a hello: the route exists */
   private heard = false
   /** when the host last answered a hello: a lease not renewed for three beats is gone (after a sleep), nothing is read under it */
@@ -378,6 +385,11 @@ export class AppStateReporter {
     catch { gate.nextAt = await this.t.now() + this.jitter(BACKOFF_MS[Math.min(gate.failures++, BACKOFF_MS.length - 1)]!); return null }
     const read = parse(answer)
     if (read.ok) { gate.failures = 0; gate.strikes = 0; return read }
+    // A list too long for the engine's output cap answers a notice, not JSON: ask for fewer at once, with no strike.
+    if (capability === 'list' && read.reason === 'malformed' && this.listLimit > DIRECTORY_LIMIT_MIN) {
+      this.listLimit = Math.max(DIRECTORY_LIMIT_MIN, Math.floor(this.listLimit / 2))
+      return read
+    }
     if (read.reason === 'shape' || read.reason === 'malformed') {
       if (++gate.strikes >= SHAPE_STRIKES) {
         gate.off = true
@@ -492,7 +504,8 @@ export class AppStateReporter {
       gates.sections.nextAt = Math.max(gates.sections.nextAt, now + this.jitter(this.watching ? SECTIONS_WATCHED_MS : SECTIONS_IDLE_MS))
     }
     if (gates.list.off || now < gates.list.nextAt) return
-    const list = await this.read('list', () => this.t.listSessions(DIRECTORY_LIMIT), answer => parseSessionList(answer, DIRECTORY_LIMIT), now)
+    const limit = this.listLimit
+    const list = await this.read('list', () => this.t.listSessions(limit), answer => parseSessionList(answer, limit), now)
     if (!list?.ok) return
     gates.list.nextAt = now + this.jitter(this.watching ? LIST_WATCHED_MS : LIST_IDLE_MS)
     // list_sessions leaves the caller out: its own row comes from get_session('self'), read with the list.
@@ -500,10 +513,10 @@ export class AppStateReporter {
     if (self?.ok && self.value.id === this.bound?.app) this.selfRow = self.value
     const rows = [...list.value.rows]
     if (this.selfRow && !rows.some(row => row.id === this.selfRow!.id)) rows.push(this.selfRow)
-    await this.report(now, rows, list.value.capped)
+    await this.report(now, rows, list.value.capped, limit)
   }
 
-  private async report(now: number, all: AppRow[], capped: boolean): Promise<void> {
+  private async report(now: number, all: AppRow[], capped: boolean, limit: number): Promise<void> {
     const full = this.needFull || now - this.lastFullAt >= FULL_EVERY_MS
     let rows = full ? all : all.filter(row => this.sent.get(row.id) !== JSON.stringify(row))
     // A row the host took that this list no longer holds: said as not in this list (it may be beyond a capped list, or
@@ -514,7 +527,7 @@ export class AppStateReporter {
     const withSections = !!sectionsText && (full || sectionsText !== this.sectionsSent)
     const build = (carried: AppRow[], trimmed: boolean) => ({
       v: 1, kind: 'report', producer: this.producer, epoch: this.epoch!, lease: this.lease!, seq: this.seq + 1, mode: full ? 'full' : 'delta', observedAt: now,
-      capped, limit: DIRECTORY_LIMIT, complete: { rows: !capped && !trimmed, sections: this.sectionsOk }, rows: carried,
+      capped, limit, complete: { rows: !capped && !trimmed, sections: this.sectionsOk }, rows: carried,
       ...(absent.length ? { absent } : {}),
       ...(withSections ? { sections: this.sections! } : {}),
     })
