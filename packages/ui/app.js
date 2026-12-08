@@ -160,7 +160,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code", "antigravity-cli": "Antigravity CLI" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code", "antigravity-cli": "Antigravity agent" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -252,12 +252,14 @@ function groupedModels(config) {
   }
   return groups;
 }
-// The Antigravity CLI delegate answers a subagent's turn only: the router refuses the main session's
-// turns and Claude Code's side requests (titles, search, compaction) for it. Its models are offered
-// where a worker is chosen — the worker slot, the ladder — and nowhere a session model is.
-function isDelegateProvider(provider) { return Boolean(provider) && provider.type === "antigravity-cli"; }
-function sessionModelGroups(config) { return groupedModels(config).filter((group) => !isDelegateProvider(group.provider)); }
-function slotModelGroups(groups, slot) { return slot === "subagent" ? groups : groups.filter((group) => !isDelegateProvider(group.provider)); }
+// The Antigravity agent answers the main session's and subagents' turns, but it is an agent, not a
+// completion model: the router declines Claude Code's side requests (titles, suggestions, search, the
+// classifier) for it. Its models are offered wherever a session or worker model is chosen, and
+// nowhere a side request's model is (the smallFast slot, the classifier, the web search backend).
+function isAgentProvider(provider) { return Boolean(provider) && provider.type === "antigravity-cli"; }
+function sessionModelGroups(config) { return groupedModels(config); }
+function sideModelGroups(config) { return groupedModels(config).filter((group) => !isAgentProvider(group.provider)); }
+function slotModelGroups(groups, slot) { return slot === "smallFast" ? groups.filter((group) => !isAgentProvider(group.provider)) : groups; }
 function presetById(id) { return presets.find((preset) => preset.id === id); }
 function modelEffortLevels(provider, model) {
   const entry = modelsOf(provider).find((item) => item.id === model);
@@ -274,8 +276,8 @@ function fallbackEffortLevels(provider, model) {
   if (provider.type === "chatgpt") return CHATGPT_ULTRA_MODELS.has(model) ? [...CHATGPT_EFFORT_LEVELS, "ultra"] : [...CHATGPT_EFFORT_LEVELS];
   // What the router's grok adapter sends a model the proxy's listing has not described.
   if (provider.type === "grok") return ["low", "medium", "high", "xhigh"];
-  // agy's own `--effort` ladder, for a model it lists without effort variants.
-  if (provider.type === "antigravity-cli") return ["low", "medium", "high", "xhigh", "max"];
+  // agy's thought levels, for a model the probe saved without its own.
+  if (provider.type === "antigravity-cli") return ["low", "medium", "high", "xhigh"];
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "openai-compatible") return provider.caps && provider.caps.reasoning === "effort" && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : [];
   return provider.caps && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : (preset && preset.effortLevels) || [];
@@ -1602,7 +1604,7 @@ function renderClientPickerModels(enabled) {
   if (!enabled) return;
   const box = $("#client-picker-models");
   const checked = new Set(((currentConfig.cli && currentConfig.cli.extraModels) || []).map((item) => item.model));
-  // What this picker adds is chosen as the session's model, which a worker-only delegate refuses.
+  // What this picker adds is chosen as the session's model.
   const groups = sessionModelGroups(currentConfig);
   const key = JSON.stringify([
     [...checked].sort(),
@@ -1811,7 +1813,7 @@ function renderModelSlots() {
   const nodes = MODEL_SLOTS.map((slot) => {
     const select = el("select", {});
     select.appendChild(el("option", { value: "", text: t("slots.slotDefault") }));
-    // Only the worker slot runs subagents; a delegate's model in `main` or `smallFast` could only be refused.
+    // `smallFast` answers Claude Code's side requests, which an agent's model could only decline.
     const slotGroups = slotModelGroups(groups, slot);
     for (const group of slotGroups) for (const model of group.models) {
       const option = el("option", { value: model.id, text: `${labelOf(model)} · ${providerDisplayName(group.name, group.provider)}` });
@@ -1856,7 +1858,8 @@ function renderWebSearchSlot() {
     select.appendChild(native);
   }
   let found = false;
-  for (const group of sessionModelGroups(currentConfig)) for (const model of group.models) {
+  // A search is one of Claude Code's side requests, which an agent's model declines.
+  for (const group of sideModelGroups(currentConfig)) for (const model of group.models) {
     if (providerCannotSearch(group.name, model.id)) continue;
     // A Claude account searches on its own when routed to, but `serveWebSearch` has no backend for
     // that provider kind: named here, the search would quietly fall back to `smallFast`.
@@ -1966,8 +1969,8 @@ const CLASSIFIER_REFUSES_STAGE2 = new Set(["claude-sonnet-5-5", "claude-opus-5-5
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
 function classifierGroups(config) {
-  // The classifier is one of Claude Code's own side requests, which the worker-only delegate refuses.
-  const groups = sessionModelGroups(config);
+  // The classifier is one of Claude Code's own side requests, which an agent's model declines.
+  const groups = sideModelGroups(config);
   for (const [name, provider] of Object.entries(config.providers || {})) {
     if (provider.type !== "anthropic" || !isTargetProvider(provider) || modelsOf(provider).length) continue;
     groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: labelOf(model) })) });
@@ -2850,8 +2853,7 @@ function claudeSelect(selected) {
 function targetSelect(route) {
   const select = el("select", {});
   select.appendChild(selectOption("", t("slots.passthrough")));
-  // A link answers every turn of its Claude model, the main session's included, which a worker-only
-  // delegate refuses; so the delegate's models are not offered as a target.
+  // A link answers every turn of its Claude model, the main session's included.
   for (const group of sessionModelGroups(currentConfig)) {
     const optgroup = el("optgroup", { label: providerDisplayName(group.name, group.provider) });
     for (const model of group.models) optgroup.appendChild(selectOption(JSON.stringify([group.name, model.id]), labelOf(model)));
@@ -3290,9 +3292,9 @@ let providerDetailGeneration = 0;
 function providerKind(name, provider) {
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "chatgpt") return t("providers.chatgpt");
-  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity-acp" ? "Antigravity CLI (ACP)" : provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
+  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity-acp" ? t("providers.googleAcpRetired") : provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
-  if (provider.type === "antigravity-cli") return t("providers.agyDelegate");
+  if (provider.type === "antigravity-cli") return t("providers.agyAgent");
   if (provider.type === "command-code") return provider.transport === "cli" ? t("providers.commandCodeKindCli") : provider.transport === "api" ? t("providers.commandCodeKindApi") : t("providers.commandCodeKindProvider");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
@@ -4826,7 +4828,7 @@ function openProviderChooser() {
     tile(t("providers.anthropic"), t("providers.anthropicHelp"), { kind: "anthropic" }),
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
-    tile(t("providers.agyDelegate"), t("providers.agyDelegateHelp"), { kind: "antigravity-cli" }),
+    tile(t("providers.agyAgent"), t("providers.agyAgentHelp"), { kind: "antigravity-cli" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
     tile("Command Code", t("providers.commandCodeTile"), { kind: "command-code" }),
   ], null, true);
@@ -5144,15 +5146,14 @@ function openGrokProviderForm(options) {
 }
 
 /**
- * Gemini through the official Antigravity CLI, as a delegate for workers. Nothing to type: agy keeps
- * its own sign-in. The form checks that agy is there, lists what `agy models` offers and saves the
- * ticked models as workers. Never offered in the session's model picker: the router refuses a main
- * session's turn for it.
+ * The Antigravity agent: the official Antigravity CLI's own agent, as a session model or a worker.
+ * Nothing to type: agy keeps its own sign-in. The form checks that agy is there and signed in, lists
+ * the models its agent offers and saves the ticked ones.
  */
 function openAntigravityCliProviderForm(options) {
   let formActive = true;
   const existing = options.provider;
-  const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyDelegate"), maxlength: "60" });
+  const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyAgent"), maxlength: "60" });
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
   let foundModels = modelsOf(existing);
@@ -5223,7 +5224,12 @@ function openGoogleProviderForm(options) {
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
   showKey.addEventListener("click", () => { const show = keyInput.type === "password"; keyInput.type = show ? "text" : "password"; showKey.textContent = show ? t("common.hide") : t("common.show"); });
   const keyField = el("div", { class: "form-field key-field" }, [el("span", { text: t("providers.apiKey") }), el("div", { class: "key-control" }, [keyInput, showKey]), el("small", { text: t("providers.googleKeyHelp") })]);
-  const auth = el("select", {}, [selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity")), selectOption("antigravity-acp", "Antigravity CLI (ACP)")]);
+  // The ACP route is retired (the router declines every turn on it): it is listed only for a provider
+  // that still has it saved, so the form shows what it is and can be switched away from.
+  const auth = el("select", {}, [
+    selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity")),
+    ...(existing && existing.auth === "antigravity-acp" ? [selectOption("antigravity-acp", t("providers.googleAcpRetired"))] : []),
+  ]);
   auth.value = (existing && existing.auth) || "api-key";
   const authField = inputRow(t("providers.credentials"), auth, t("providers.googleAuthHelp"));
   const login = el("button", { class: "btn secondary", type: "button", text: t("providers.addGoogleAccount") });
@@ -6888,10 +6894,9 @@ function modCompactModelItems() {
   const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: `Claude ${modCap(name)}` }));
   const seen = new Set(claude.map((item) => item.value));
   const groups = new Map();
-  // Compaction is a side request of the session, which a worker-only delegate refuses.
-  const delegates = new Set(((modState.options && modState.options.providers) || []).filter((provider) => isDelegateProvider(provider)).map((provider) => provider.name));
+  // The Antigravity agent's models are offered too: it answers a compaction in a throwaway session.
   for (const model of (modState.options && modState.options.models) || []) {
-    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model) || delegates.has(model.provider)) continue;
+    if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model)) continue;
     seen.add(model.model);
     if (!groups.has(model.provider)) groups.set(model.provider, []);
     groups.get(model.provider).push({ value: model.model, label: model.name || model.model });
