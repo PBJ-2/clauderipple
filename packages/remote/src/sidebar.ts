@@ -15,11 +15,18 @@ export const UNGROUPED = "sidebar:ungrouped";
 export const PHONE_GROUP = "sidebar:phone";
 export interface SidebarSession { cliSessionId: string; sessionId: string; title: string; unread: boolean; archived: boolean; hidden?: boolean; group: string; order: number; activity: number; created: number;
   /** CLI ids this app session held before (its `priorCliSessionIds`: a /clear in place, a resume), oldest first, capped at the newest few. */
-  prior: string[] }
+  prior: string[];
+  /** The row names no CLI id now (`cliSessionId` is empty): its conversation was cleared and the next one has not started. */
+  cleared?: true }
 /** How many earlier CLI ids a row names to the phone: the phone only needs the id it has open, and that is the newest or near it. */
 const PRIOR_CAP = 8;
-/** `superseded`: CLI session ids an app session has moved on from (resume, compact, handoff); its row is the one that lists. */
-export interface SidebarSnapshot { groups: { name: string; sessions: string[] }[]; sessions: Map<string, SidebarSession>; superseded: Set<string> }
+/**
+ * `superseded`: CLI session ids an app session has moved on from (resume, compact, handoff); its row is the one that lists.
+ * `cleared`: the rows of app sessions that name no CLI id right now (a /clear in the Code tab, before the next turn starts
+ * the new CLI: experiment 1b), by each id they left. The row is still the app session's: only the host's own record of
+ * it may stand for it until the new CLI exists (the cleared conversation itself is never listed as the session).
+ */
+export interface SidebarSnapshot { groups: { name: string; sessions: string[] }[]; sessions: Map<string, SidebarSession>; superseded: Set<string>; cleared: Map<string, SidebarSession> }
 export interface SidebarOptions { root?: string; now?: () => number; onError?: (error: unknown) => void }
 
 /** Verified on Windows with bundled CLI 2.1.304: app data moved out of Roaming/Claude.
@@ -33,7 +40,7 @@ export class DesktopSidebar {
   private storage: SidebarStorage;
   private cache = new Map<string, { stamp: string; value: unknown }>();
   private at = -Infinity;
-  private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set() };
+  private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
   private opts: SidebarOptions;
   constructor(opts: SidebarOptions = {}) {
     this.opts = opts;
@@ -55,9 +62,10 @@ export class DesktopSidebar {
       this.cache.delete(file); return null;
     }
   }
-  read(): SidebarSnapshot {
+  /** `maxAge`: how old a snapshot may be (ms); a caller that met an id the app may have just named asks for a fresher one. */
+  read(maxAge = 3000): SidebarSnapshot {
     const now = (this.opts.now ?? Date.now)();
-    if (now - this.at < 3000) return this.current;
+    if (now - this.at < maxAge) return this.current;
     try { return this.refresh(now); }
     catch (error) {
       this.at = now;
@@ -78,7 +86,7 @@ export class DesktopSidebar {
       .filter(k => k.split("/").every(v => UUID.test(v)) && k.split("/").length === 2 && (!account || k.startsWith(account + "/")));
     const unreadState = object(object(this.storage.read("epitaxy-unread-v1"))?.state);
     const unread = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
-    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set() };
+    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
     for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result);
     this.current = result; this.at = now; return result;
   }
@@ -98,7 +106,8 @@ export class DesktopSidebar {
       // The ids a session left are left even while it names none: after a /clear in the Code tab the row holds no CLI
       // id until the next turn starts one (experiment 1b), and the id it cleared is a finished conversation, not this row.
       for (const prior of array(v.priorCliSessionIds)) if (typeof prior === "string" && UUID.test(prior)) result.superseded.add(prior);
-      if (!UUID.test(string(v.cliSessionId))) continue;
+      const cleared = !UUID.test(string(v.cliSessionId));
+      if (cleared && !array(v.priorCliSessionIds).some(p => typeof p === "string" && UUID.test(p))) continue;
       const sessionId = string(v.sessionId) || name.slice(0, -5), group = string(assignments?.[`code:${sessionId}`]);
       const routine = typeof v.scheduledTaskId === "string" && v.scheduledTaskId.length > 0;
       // The app persists its unread set to Local Storage late; a session focused in the app after
@@ -106,11 +115,17 @@ export class DesktopSidebar {
       // showed yellow on the phone while the Mac, which had it open, showed it working).
       const focused = number(v.lastFocusedAt), active = number(v.lastActivityAt);
       const seen = focused > 0 && active > 0 && focused >= active;
-      rows.push({ cliSessionId: string(v.cliSessionId), sessionId, title: string(v.title), unread: unread.has(sessionId) && !seen,
+      rows.push({ cliSessionId: cleared ? "" : string(v.cliSessionId), sessionId, title: string(v.title), unread: unread.has(sessionId) && !seen,
         archived: v.isArchived === true || archived.has(sessionId), group: routine ? "routines" : manual.some(g => g?.id === group) ? group : "sessions",
         order: 0, activity: number(v.lastActivityAt) || number(v.createdAt), created: number(v.createdAt),
-        prior: array(v.priorCliSessionIds).filter((p): p is string => typeof p === "string" && UUID.test(p) && p !== string(v.cliSessionId)).slice(-PRIOR_CAP) });
+        prior: array(v.priorCliSessionIds).filter((p): p is string => typeof p === "string" && UUID.test(p) && p !== string(v.cliSessionId)).slice(-PRIOR_CAP),
+        ...(cleared ? { cleared: true as const } : {}) });
     }
+    // A cleared row is placed as any other (its group and order are the app session's), then filed by the ids it left.
+    const place = (r: SidebarSession) => {
+      if (!r.cleared) { result.sessions.set(r.cliSessionId, r); return; }
+      for (const prior of r.prior) if (!result.cleared.has(prior)) result.cleared.set(prior, r);
+    };
     const pinned = new Set(array(prefs?.["starred-local-code-sessions"]).filter((v): v is string => typeof v === "string"));
     const configured = array(layout?.sections).map(object).filter((v): v is Record<string, unknown> => v !== null);
     const sectionList: Record<string, unknown>[] = configured.length ? configured.sort((a, b) => number(a.order) - number(b.order)) :
@@ -121,7 +136,7 @@ export class DesktopSidebar {
       const id = string(section.id), groupName = section.kind === "pinned" ? "sidebar:pinned" : section.kind === "routines" ? "sidebar:routines" : section.kind === "sessions" ? UNGROUPED : string(section.name);
       if (!groupName) continue;
       const members = new Set(array(section.members).filter((v): v is string => typeof v === "string"));
-      const selected = rows.filter(r => !r.archived && !consumed.has(r.cliSessionId) && (section.kind === "pinned" ? pinned.has(r.sessionId) : r.group === id || members.has(`code:${r.sessionId}`)));
+      const selected = rows.filter(r => !r.archived && !consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId)) && (section.kind === "pinned" ? pinned.has(r.sessionId) : r.group === id || members.has(`code:${r.sessionId}`)));
       const order = array(orders?.[id]);
       selected.sort((a, b) => {
         let delta: number;
@@ -133,12 +148,12 @@ export class DesktopSidebar {
         else delta = b.activity - a.activity;
         return (section.ascending === true ? -delta : delta) || a.sessionId.localeCompare(b.sessionId);
       });
-      const group = { name: groupName, sessions: selected.map(r => r.cliSessionId) };
+      const group = { name: groupName, sessions: selected.flatMap(r => r.cleared ? [] : [r.cliSessionId]) };
       result.groups.push(group);
-      selected.forEach((r, order) => { consumed.add(r.cliSessionId); result.sessions.set(r.cliSessionId, { ...r, group: groupName, order }); });
+      selected.forEach((r, order) => { consumed.add(r.sessionId); place({ ...r, group: groupName, order }); });
     }
     // Archived rows must reach the phone's archive; hidden sections are a separate exclusion.
-    for (const r of rows) if (!result.sessions.has(r.cliSessionId)) result.sessions.set(r.cliSessionId, { ...r, ...(!r.archived ? { hidden: true } : {}) });
+    for (const r of rows) if (!consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId))) place({ ...r, ...(!r.archived ? { hidden: true } : {}) });
   }
   /** The activity time of a row the app still lists as unread, for a phone that has just read it;
    * undefined when the app already counts it read (focused since) or does not list it at all. */
@@ -148,11 +163,16 @@ export class DesktopSidebar {
   }
 
   /** `superseded`: CLI ids the host knows an app session moved on from (a /clear in place it ran), on top of the app's own. */
-  join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set()): SessionSummary[] {
+  /** `standsFor`: whether this session is the host's record of an app session, which stands for its row while the row is cleared. */
+  join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set(),
+    standsFor: (id: string) => boolean = () => false): SessionSummary[] {
     const sidebar = this.read();
     if (!sidebar.groups.length) return sessions;
     return sessions.flatMap(s => {
-      const row = sidebar.sessions.get(cliId(s.id));
+      // After a /clear in the Code tab and before the next turn, the app's row names no CLI id: the record that follows
+      // the app session keeps its row (the person sees the session, never zero rows), while a bare transcript of the
+      // conversation it left is not listed as the session (c8cf8856).
+      const row = sidebar.sessions.get(cliId(s.id)) ?? (standsFor(s.id) ? sidebar.cleared.get(cliId(s.id)) : undefined);
       if (row?.hidden) return [];
       // The host keeps one record per CLI session id; an app session that has moved on from one
       // (2026-10-13: 클로드리플 and 클로드리플2 each listed twice, the old half stuck at "42 min").
@@ -163,7 +183,9 @@ export class DesktopSidebar {
       // The app's own record of the ids this conversation moved on from: a /clear typed in the Code tab
       // names no one to the host, so this is how the phone that has an old id open learns where it went.
       const supersedes = [...new Set([...(s.supersedes ?? []), ...row.prior])];
-      return [{ ...s, ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
+      // A record's row is the app session's too: a `#local_…` link in a conversation finds it by the app's id.
+      const appSessionId = s.appSessionId ?? (row.sessionId.startsWith("local_") ? row.sessionId : undefined);
+      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });
   }
 }

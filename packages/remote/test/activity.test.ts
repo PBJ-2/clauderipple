@@ -556,7 +556,9 @@ const thinking = { turnId: "turn-1", phase: "thinking" as const, startedAt: 1, p
 
 test("a push is filed under exactly the conversation it names, never the id a /clear in place moved it to", () => {
   // `followed` would forward the old conversation's id to the new one's: activity does not use it.
-  const self = { records: new Map([["rec-1", { id: "rec-1", sdkSessionId: "cli-rec" }]]), followed: () => "cli-B" };
+  const proto = Sessions.prototype as unknown as Record<"recordForCli" | "outranks" | "pinned" | "followsApp", unknown>;
+  const self = { records: new Map([["rec-1", { id: "rec-1", sdkSessionId: "cli-rec" }]]), followed: () => "cli-B", sidebar: null,
+    recordForCli: proto.recordForCli, outranks: proto.outranks, pinned: proto.pinned, followsApp: proto.followsApp };
   const target = (id: string): string => Sessions.prototype.activityTarget.call(self as never, id);
   assert.equal(target("cli-A"), "cli-A");
   assert.equal(target("cli-B"), "cli-B");

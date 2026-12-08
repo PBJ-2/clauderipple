@@ -58,6 +58,12 @@ test("a session cleared in the Code tab, its row naming no CLI id until the next
   f.advance();
   const listed = f.sidebar.join([summary(old), summary(other)], v => v);
   assert.deepEqual(listed.map(s => s.id), [other], "the cleared conversation is not listed as if it were the session");
+  assert.equal(f.sidebar.read().sessions.has(old), false, "the cleared row names no CLI id");
+  assert.equal(f.sidebar.read().cleared.get(old)?.sessionId, `local_${id}`, "the cleared row is filed by the id it left");
+  // The host's record of the app session stands for its row until the next turn starts the new conversation.
+  const kept = f.sidebar.join([summary(old), summary(other)], v => v, () => false, new Set(), s => s === old);
+  assert.deepEqual(kept.map(s => s.id), [old, other]);
+  assert.deepEqual([kept[0]!.title, kept[0]!.appSessionId], ["앱 제목 c", `local_${id}`], "listed as the app session's row");
 });
 
 test("Windows sidebar discovers only one complete, verified packaged-app layout", t => {

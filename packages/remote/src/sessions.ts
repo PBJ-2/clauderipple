@@ -862,6 +862,8 @@ export class Sessions {
       excluded: () => new Set(Array.from(this.records.values()).filter(r => !r.desktopBridge && (this.live.has(r.id) || r.desktopHandoff === "pending" || r.desktopHandoff === "failed")).flatMap(r => r.sdkSessionId ? [r.id, r.sdkSessionId] : [r.id])),
     });
     this.restoreCursors();
+    // An earlier host could leave two records of one app session (on one CLI id, or on two of its ids): one row each.
+    this.converge();
   }
 
   /**
@@ -905,7 +907,7 @@ export class Sessions {
 
   private finishAppSettings(job: SettingsJob, outcome: SettingsJobOutcome): void {
     if (this.shuttingDown) return;
-    const record = [...this.records.values()].find(r => r.sdkSessionId === job.cliSessionId);
+    const record = this.recordForCli(job.cliSessionId);
     const id = record?.id ?? job.cliSessionId;
     const guard = record?.appSettingsGuard;
     if (guard?.jobId === job.jobId) {
@@ -1036,7 +1038,8 @@ export class Sessions {
       return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
     const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
-    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId || !!this.records.get(id)?.desktopLaunch, new Set(this.moved.keys())) ?? sessions;
+    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId || !!this.records.get(id)?.desktopLaunch, new Set(this.moved.keys()),
+      id => { const r = this.records.get(id); return !!r && this.followsApp(r); }) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
@@ -1052,12 +1055,16 @@ export class Sessions {
       // A record keeps its own id through a move: it takes nothing over from itself.
       if (to !== from) takenOver.set(to, [...(takenOver.get(to) ?? []), from]);
     }
+    // A record's current CLI id is that row's too (it is never listed apart from it): a phone or link that names the
+    // conversation by its CLI id finds the row.
+    for (const r of this.records.values()) if (r.sdkSessionId && r.sdkSessionId !== r.id) takenOver.set(r.id, [...(takenOver.get(r.id) ?? []), r.sdkSessionId]);
     return listed.map(s => {
       const read = s.unread && (this.readAt.get(s.id) ?? 0) >= s.updatedAt ? { ...s, unread: false } : s;
       const taken = takenOver.get(s.id);
       // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
       // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
-      const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id);
+      // Nor is any other listed row one it took over: two rows naming each other leave a phone no way to tell which is current.
+      const supersedes = [...new Set([...(taken ?? []), ...(read.supersedes ?? [])])].filter(id => id !== s.id && !present.has(id));
       if (!taken && supersedes.length === (read.supersedes?.length ?? 0)) return read;
       const { supersedes: _, ...rest } = read;
       return supersedes.length ? { ...rest, supersedes } : rest;
@@ -1106,8 +1113,9 @@ export class Sessions {
     if (!this.sidebar) return;
     const rows = this.sidebar.read();
     if (!rows.superseded.size) return;
-    let moved = false;
+    let moved = this.converge();
     for (const r of [...this.records.values()]) {
+      if (!this.records.has(r.id)) continue;
       const from = r.sdkSessionId;
       if (!from || !rows.superseded.has(from) || rows.sessions.has(from) || this.live.has(r.id)) continue;
       if (!r.desktopBridge && r.desktopHandoff !== "attempted") continue;
@@ -1650,7 +1658,8 @@ export class Sessions {
       .catch(error => (this.opts.log ?? console.error)(`[alert] ${id}: ${error instanceof Error ? error.message : String(error)}`));
   }
 
-  has(id: string): boolean { return !this.skippedRecords.has(id) && (this.records.has(id) || (this.desktop?.has(id) ?? false)); }
+  /** A CLI id a record holds is not a session of its own: the record's row is (the list names the id in its `supersedes`). */
+  has(id: string): boolean { return !this.skippedRecords.has(id) && (this.records.has(id) || !this.recordForCli(id) && (this.desktop?.has(id) ?? false)); }
 
   /** Archive/unarchive: only a flag. Transcripts and files are never deleted, just hidden by default. */
   setArchived(id: string, archived: boolean): boolean {
@@ -1720,6 +1729,8 @@ export class Sessions {
     if (!this.desktop) throw new Error("no such session");
     // A desktop-first create's child is that create's row (mergeLaunchChild): never a second one under its CLI id.
     if ([...this.records.values()].some(r => r.desktopLaunch && r.sdkSessionId === id)) throw new Error("no such session");
+    // Nor a second record for a CLI id any record holds: one app session, one row (converge).
+    if (this.recordForCli(id)) throw new Error("no such session");
     // A pending launch's child, before it is bound: never resumed through the SDK (bridgeMode records only follow the
     // app's own session, and are folded into the create's row once bound).
     if (!bridgeMode && this.launchOwnsCli(id)) throw new CodedError("desktop_starting", DESKTOP_STARTING);
@@ -1818,8 +1829,111 @@ export class Sessions {
    * the next one's (the old id is no longer listed, so nothing of it is sent).
    */
   activityTarget(cliId: string): string {
-    for (const r of this.records.values()) if (r.sdkSessionId === cliId) return r.id;
+    const held = this.recordForCli(cliId);
+    if (held) return held.id;
+    // The first push of a conversation a /clear in the Code tab started can come before the host has seen the app's
+    // row name it (the sidebar is read at most every 3 s). If the app session's row names it now, its record follows
+    // there first, so the turn's activity is the row's from its first push, not filed under an id no list holds.
+    if (this.sidebar && CLI_ID.test(cliId) && !this.sidebar.read().sessions.has(cliId) && this.sidebar.read(250).sessions.has(cliId)) {
+      this.followAppMoves();
+      const followed = this.recordForCli(cliId);
+      if (followed) return followed.id;
+    }
     return cliId;
+  }
+
+  /**
+   * Whether this record's app session was cleared in the Code tab and has no conversation yet: the app's row names no
+   * CLI id (it names the record's in the ids it left), and no process runs the record's. The next turn in the app starts
+   * the new conversation, and the record follows there (followAppMoves).
+   */
+  private awaitingCli(r: SessionRecord): boolean {
+    const cli = r.sdkSessionId;
+    if (!cli || !this.sidebar || !this.followsApp(r)) return false;
+    const rows = this.sidebar.read();
+    return rows.cleared.has(cli) && !rows.sessions.has(cli) && !this.desktop?.liveProcess(cli);
+  }
+
+  /** Whether this record follows a Claude app session's row (Remote Control, or handed off and tailed): the app moves it on. */
+  private followsApp(r: SessionRecord): boolean { return !!r.desktopBridge || r.desktopHandoff === "attempted"; }
+
+  /** A record that must stay whatever else holds its app session: a create's own row, an environment the host made, or one the host drives. */
+  private pinned(r: SessionRecord): boolean { return !!r.desktopLaunch || !!r.environmentBridgeId || !this.followsApp(r); }
+
+  /** Of two records for one app session, the one that stays when they are merged: a pinned one, then the newer conversation, then the id. */
+  private outranks(a: SessionRecord, b: SessionRecord): boolean {
+    if (this.pinned(a) !== this.pinned(b)) return this.pinned(a);
+    if (a.createdAt !== b.createdAt) return a.createdAt > b.createdAt;
+    return a.id < b.id;
+  }
+
+  /**
+   * The record that holds CLI session `cliId` now. One app session has one record (converge); should two ever hold the
+   * same id, the one that stays when they are merged answers, so activity, sends and settings all land on the same row
+   * (2026-12-08: the first of two such records took the activity while the list showed both).
+   */
+  private recordForCli(cliId: string): SessionRecord | undefined {
+    let best: SessionRecord | undefined;
+    for (const r of this.records.values()) if (r.sdkSessionId === cliId && (!best || this.outranks(r, best))) best = r;
+    return best;
+  }
+
+  /** Whether a record can be merged into another now: it follows the app, and nothing of it is in flight on the host. */
+  private foldable(r: SessionRecord): boolean {
+    return !this.pinned(r) && !r.environmentCreateUnknown && !this.live.has(r.id) && !this.handingOff.has(r.id) && !this.closing.has(r.id) &&
+      !this.sessionLanes.has(r.id) && !this.sendQueue.items(r.id).some(item => item.claimedBy) && this.opts.permissions.pending(r.id).length === 0;
+  }
+
+  /**
+   * One app session, one record. Two records come to hold one CLI id when a second was adopted for an id a record
+   * already held and a later /clear moved both (2026-12-08: 5d099084 and 4455d8ae both on 2aa89d4f, each listed, each
+   * naming the other as superseded); two hold ids of one app session when a record was made for the new conversation
+   * before the old one followed. The record that stays is the one holding the app session's newest id (outranks
+   * between equals); every other is folded into it, one way: its id and what the host holds under it lead to the one
+   * that stays. Returns whether anything was folded.
+   */
+  private converge(): boolean {
+    const groups: { ids: string[]; records: SessionRecord[] }[] = [];
+    const byCli = new Map<string, SessionRecord[]>();
+    for (const r of this.records.values()) if (r.sdkSessionId) byCli.set(r.sdkSessionId, [...(byCli.get(r.sdkSessionId) ?? []), r]);
+    for (const [cli, records] of byCli) if (records.length > 1) groups.push({ ids: [cli], records });
+    const rows = this.sidebar?.read();
+    for (const row of new Set([...rows?.sessions.values() ?? [], ...rows?.cleared.values() ?? []])) {
+      // Newest first: the id the row names now, then the ids it left, latest first.
+      const ids = [...(row.cliSessionId ? [row.cliSessionId] : []), ...[...row.prior].reverse()];
+      const records = [...this.records.values()].filter(r => r.sdkSessionId && this.followsApp(r) && ids.includes(r.sdkSessionId));
+      if (records.length > 1) groups.push({ ids, records });
+    }
+    let folded = false;
+    for (const group of groups) {
+      const records = group.records.filter(r => this.records.get(r.id) === r);
+      if (records.length < 2) continue;
+      const age = (r: SessionRecord) => group.ids.indexOf(r.sdkSessionId!);
+      const stays = records.reduce((best, r) => this.pinned(r) !== this.pinned(best) ? (this.pinned(r) ? r : best)
+        : age(r) !== age(best) ? (age(r) < age(best) ? r : best) : this.outranks(r, best) ? r : best);
+      for (const r of records) if (r !== stays && this.foldable(r)) { this.foldRecord(r, stays); folded = true; }
+    }
+    return folded;
+  }
+
+  /** Folds record `old` into `into`: its queue, receipts, attention and read mark move, and its id leads to `into` (the list's `supersedes`). */
+  private foldRecord(old: SessionRecord, into: SessionRecord): void {
+    this.closeBridge(old.id);
+    this.unwatchDesktop(old.id);
+    for (const [key, log] of [...this.logs]) {
+      if (key !== old.id && !key.startsWith(`${old.id}/`)) continue;
+      log.close();
+      this.logs.delete(key);
+    }
+    this.seenIds.delete(old.id);
+    this.records.delete(old.id);
+    this.persistedOffsets.delete(old.id);
+    this.carryState(old.id, into.id);
+    for (const [from, to] of [...this.moved]) if (to === old.id) { if (from === into.id) this.moved.delete(from); else this.moved.set(from, into.id); }
+    this.moved.set(old.id, into.id);
+    this.saveListState();
+    this.save();
+    (this.opts.log ?? console.error)(`[sessions] folded record ${old.id.slice(0, 8)} into ${into.id.slice(0, 8)}: one app session, one row`);
   }
 
   summaryOf(id: string): SessionSummary | undefined {
@@ -1903,6 +2017,9 @@ export class Sessions {
   log(id: string): EventLog {
     if (this.skippedRecords.has(id)) throw new Error("Session log is unreadable; session skipped during recovery");
     if (!this.records.has(id)) {
+      // Never a second record (or a second view) for a conversation a record holds: 2026-12-08, a record adopted this
+      // way for an id another record already held, and the next /clear moved both onto one CLI id.
+      if (this.recordForCli(id)) throw new Error("no such session");
       const process = this.desktop?.liveProcess(id);
       if (process?.bridgeSessionId && this.desktop?.has(id)) {
         this.continueDesktop(id, "", true);
@@ -2911,6 +3028,7 @@ export class Sessions {
     if (!this.modInbox.claimed(itemId) || this.clearFrom.get(itemId) !== from || !CLI_ID.test(to) || to === from) return false;
     this.movedClears.add(itemId);
     this.repoint(from, to);
+    this.converge();
     // A recorded session's new log holds the /clear's own id as an empty user event, drawn as nothing: the app
     // shows nothing for a /clear and the transcript has no line for it, so this is what takes the phone's bubble
     // back (an app that predates `SessionSummary.ran` included). A phone's resend of the id is then a duplicate.
@@ -2974,12 +3092,12 @@ export class Sessions {
 
   /**
    * The id a session the Claude app moved on from answers to now: the newest id in its chain of moves
-   * (a session with a record keeps its own id, so it is never followed).
+   * (a session with a record keeps its own id, so it is never followed). A CLI id a record holds is that record's.
    */
   private followed(id: string): string {
     let current = id;
     for (let hops = 0; hops < 16 && !this.records.has(current) && this.moved.has(current); hops++) current = this.moved.get(current)!;
-    return current;
+    return this.records.has(current) ? current : this.recordForCli(current)?.id ?? current;
   }
 
   /**
@@ -3247,7 +3365,7 @@ export class Sessions {
     this.sweepApprovals();
     const known = this.approvals.get(req.askId);
     if (known) return { state: known.recordId && known.state === "pending" ? "hold" : "local" };
-    const phoneId = [...this.records.values()].find(r => r.sdkSessionId === req.session)?.id ?? req.session;
+    const phoneId = this.recordForCli(req.session)?.id ?? req.session;
     if (!this.appModSession(phoneId, req.session)) return { state: "local" };
     // Opened before the await: a second start for the same ask finds it and never opens a second hold.
     this.approvals.open({ askId: req.askId, phoneId, desktopId: req.session, tool: req.tool });
@@ -4019,6 +4137,14 @@ export class Sessions {
     // the socket resumes the queue right after a send, which would release a failed item (red team 2026-12-01).
     // The phone keeps it as a failed message; sending it again is the person's choice, as for a text-first start.
     this.refuseEnvironmentFirst(id, clientMsgId);
+    // A /clear in the Code tab left the app session without a conversation until its next turn starts one: the message
+    // waits for it (it follows the record there), never resuming the conversation that was cleared.
+    const cleared = this.records.get(id);
+    if (cleared && this.awaitingCli(cleared) && !this.seen(id, clientMsgId)) {
+      this.enqueue(id, clientMsgId, text, attachments, false, false, receivedAt);
+      if (this.sendQueue.wait(id, clientMsgId, "desktop_waiting")) this.opts.onSessions();
+      return id;
+    }
     const desktopId = this.records.get(id)?.sdkSessionId ?? id;
     // Refused up front, not queued: a message waiting on a CLI outside the app is stranded when that
     // CLI exits and the row leaves the list, and resuming beside it would fork the conversation.
@@ -4180,6 +4306,7 @@ export class Sessions {
       return sent;
     });
     const desktopId = existing?.sdkSessionId ?? id;
+    if (existing && this.awaitingCli(existing)) throw new DesktopBlockedError();
     // A pending launch's child, under its own CLI id (a row the phone opened from the list before the launch bound
     // it): only the app's own paths (its mod, the queue) write it, never an SDK resume beside the app's process.
     if (!this.live.has(id) && !existing?.desktopLaunch && this.launchOwnsCli(desktopId)) throw new CodedError("desktop_starting", DESKTOP_STARTING);

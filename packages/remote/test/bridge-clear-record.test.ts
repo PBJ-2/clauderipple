@@ -52,17 +52,24 @@ function recordFixture(t: TestContext, record = true) {
   let now = 5_000_000;
   const lists: SessionSummary[][] = [];
   const conversations: [string, string][] = [];
-  const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
-    router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
-    queryFn: () => { throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
-    desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log() {},
-    onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); } });
-  t.after(async () => { sessions.shutdown(); await nextTick(); });
+  const open = (): Sessions => {
+    const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
+      router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
+      queryFn: () => { throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
+      desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log() {},
+      onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); } });
+    t.after(async () => { sessions.shutdown(); await nextTick(); });
+    return sessions;
+  };
+  const f = { sessions: open(), registry, app, file, cwd, lists, conversations, root, clock: { advance: (ms: number) => { now += ms; }, now: () => now },
+    events: (): SessionEvent[] => f.sessions.log(APP).readAfter(0).events,
+    texts: () => reduce(f.events()).items.flatMap(item => item.type === "user" || item.type === "assistant" ? [typeof item.text === "string" ? item.text : ""] : []),
+    /** A host restart: the running host stops, and a new one reads what it saved. */
+    reopen: async () => { f.sessions.shutdown(); await nextTick(); f.sessions = open(); f.sessions.recover(); },
+  };
   // The phone opened it: the host keeps a record (and its own log) for the app's conversation.
-  if (record) sessions.log(APP);
-  const events = (): SessionEvent[] => sessions.log(APP).readAfter(0).events;
-  const texts = () => reduce(events()).items.flatMap(item => item.type === "user" || item.type === "assistant" ? [typeof item.text === "string" ? item.text : ""] : []);
-  return { sessions, registry, app, file, cwd, lists, conversations, events, texts, root, clock: { advance: (ms: number) => { now += ms; }, now: () => now } };
+  if (record) f.sessions.log(APP);
+  return f;
 }
 
 /** The app moved its conversation on to NEXT: the registry and the transcript follow, as the app writes them. */
@@ -184,3 +191,151 @@ test("a /clear in an app session without a record: the new id is listed at once,
   assert.equal(f.sessions.modInbox.result("clear-r", "submitted"), true);
   assert.deepEqual(f.sessions.summaryOf(NEXT)?.ran, ["clear-r"]);
 });
+
+// A /clear typed in the Code tab ends the CLI, and the app's row names no CLI id until the next turn starts the new one
+// (experiment 1b); that turn's row then names the ids it left (`priorCliSessionIds`). One app session is one phone row
+// throughout, showing its current conversation (2026-12-08: two /clears left two records on one CLI id, both listed,
+// each naming the other as superseded, the activity under the older one, and no row at all until a turn ran).
+const N1 = "c1c1c1c1-c1c1-c1c1-c1c1-c1c1c1c1c1c1";
+const N2 = "c2c2c2c2-c2c2-c2c2-c2c2-c2c2c2c2c2c2";
+const N3 = "c3c3c3c3-c3c3-c3c3-c3c3-c3c3c3c3c3c3";
+const OTHER = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+
+/** /clear typed in the Code tab of the conversation at `from`: its CLI exits, and the row names only the ids it left. */
+function typedClear(f: ReturnType<typeof recordFixture>, from: string, prior: string[]): void {
+  f.registry.delete(from);
+  f.app.row(2_000_000, "", prior);
+  f.clock.advance(3_001);
+}
+
+/** The next turn in the app starts the new conversation: its CLI, its transcript, and the row naming it. */
+function nextTurn(f: ReturnType<typeof recordFixture>, cli: string, prior: string[]): void {
+  f.registry.set(cli, { sessionId: cli, pid: 43, status: "busy", bridgeSessionId: "session_rc" });
+  fs.writeFileSync(f.file(cli), line({ type: "user", uuid: `first-${cli}`, cwd: f.cwd, message: { content: `Fresh in ${cli.slice(0, 2)}` } }));
+  f.app.row(2_000_000, cli, prior);
+}
+
+/** The one row the list holds; it is the app session's (the fixture has no other). */
+function oneRow(f: ReturnType<typeof recordFixture>, why: string): SessionSummary {
+  const list = f.sessions.list();
+  assert.deepEqual(list.map(s => s.id), [APP], why);
+  return list[0]!;
+}
+
+for (const restart of [false, true]) test(`three /clears typed in the Code tab keep one row that follows each new conversation${restart ? ", across host restarts" : ""}`, async t => {
+  const f = recordFixture(t);
+  oneRow(f, "before");
+  let prior = [APP];
+  let from = APP;
+  for (const [i, cli] of [N1, N2, N3].entries()) {
+    typedClear(f, from, prior);
+    if (restart) await f.reopen();
+    const cleared = oneRow(f, `clear ${i + 1}: the session keeps its row while no conversation runs`);
+    assert.equal(cleared.appSessionId, `local_${APP}`, "the row is the app session's");
+    assert.equal(f.sessions.activityTarget(from), APP);
+    nextTurn(f, cli, prior);
+    // The turn's first push comes before the sidebar is due to be read again: it still lands on the row.
+    f.clock.advance(300);
+    assert.equal(f.sessions.activityTarget(cli), APP, `clear ${i + 1}: the new conversation's activity is the row's from its first push`);
+    if (restart) await f.reopen();
+    const row = oneRow(f, `clear ${i + 1}: after the turn started`);
+    assert.equal(f.sessions.activityTarget(cli), APP);
+    for (const old of [...prior, cli].filter(id => id !== APP)) assert.ok(row.supersedes?.includes(old), `clear ${i + 1}: ${old.slice(0, 2)} leads to the row`);
+    assert.equal(row.supersedes?.includes(APP) ?? false, false, "a row never names itself");
+    await f.sessions.pollDesktop();
+    assert.deepEqual(f.texts(), [`Fresh in ${cli.slice(0, 2)}`], `clear ${i + 1}: the row shows the current conversation only`);
+    for (const old of prior.filter(id => id !== APP)) assert.equal(f.sessions.activityTarget(old), old, "a late push of a cleared conversation is not the row's");
+    prior = [...prior, cli];
+    from = cli;
+  }
+});
+
+test("two /clears with no turn between keep the row, and a message sent meanwhile waits for the next conversation", async t => {
+  const f = recordFixture(t);
+  typedClear(f, APP, [APP]);
+  typedClear(f, APP, [APP]);
+  oneRow(f, "still one row after the second clear");
+  assert.equal(await f.sessions.send(APP, "while-cleared", "For the next conversation"), APP);
+  assert.equal(f.sessions.summaryOf(APP)?.queue?.[0]?.wait, "desktop_waiting", "it waits: no conversation runs to take it");
+  f.sessions.pollQueued();
+  await nextTick();
+  assert.equal(f.sessions.summaryOf(APP)?.queue?.[0]?.id, "while-cleared", "never sent into the conversation that was cleared");
+  nextTurn(f, N1, [APP]);
+  f.registry.get(N1)!.status = "idle";
+  f.clock.advance(3_001);
+  oneRow(f, "the row follows the new conversation");
+  f.sessions.modInbox.listen(N1, f.clock.now());
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "while-cleared"));
+});
+
+test("a record made for the new conversation before the old one followed is merged into one row, one way", async t => {
+  const f = recordFixture(t);
+  const attention = f.sessions.markUnread(APP);
+  typedClear(f, APP, [APP]);
+  nextTurn(f, N1, [APP]);
+  // A phone opened the new conversation by its own id before the record followed (the sidebar read was not due yet).
+  f.sessions.log(N1);
+  f.clock.advance(3_001);
+  const list = f.sessions.list();
+  assert.deepEqual(list.map(s => s.id), [N1], "one row: the record holding the app session's newest id");
+  assert.ok(list[0]!.supersedes?.includes(APP), "the merged row's id leads to it");
+  assert.equal(f.sessions.activityTarget(N1), N1);
+  assert.deepEqual(f.sessions.summaryOf(N1)?.attention, attention, "what the host held for the merged row moved with it");
+  // The next clear moves the one record on; nothing moves twice.
+  typedClear(f, N1, [APP, N1]);
+  nextTurn(f, N2, [APP, N1]);
+  f.clock.advance(3_001);
+  const after = f.sessions.list();
+  assert.deepEqual(after.map(s => s.id), [N1]);
+  assert.ok(after[0]!.supersedes?.includes(APP) && after[0]!.supersedes?.includes(N2));
+  assert.equal(f.sessions.activityTarget(N2), N1);
+});
+
+test("a CLI id a record holds never gets a second record", async t => {
+  const f = recordFixture(t);
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP]);
+  f.clock.advance(3_001);
+  oneRow(f, "the record follows");
+  assert.equal(f.sessions.has(NEXT), false, "the new id is the record's, not a session of its own");
+  assert.throws(() => f.sessions.log(NEXT), /no such session/);
+  f.sessions.enqueue(NEXT, "by-cli-id", "Sent by the CLI id");
+  assert.deepEqual(f.sessions.summaryOf(APP)?.queue?.map(item => item.id), ["by-cli-id"], "a send by the CLI id goes to the record");
+  oneRow(f, "still one row");
+});
+
+test("two records an earlier host left on one CLI id are merged on load: one row, its activity, and the old id leads to it", async t => {
+  const f = recordFixture(t);
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP, OTHER]);
+  f.clock.advance(3_001);
+  f.sessions.list();
+  f.sessions.shutdown();
+  await nextTick();
+  // As 2026-12-08's sessions.json: a second record, adopted for an id the first already held, both moved on together.
+  const file = path.join(f.root, "host", "sessions.json");
+  const records = JSON.parse(fs.readFileSync(file, "utf8")) as { id: string; sdkSessionId: string; createdAt: number }[];
+  assert.equal(records.length, 1);
+  assert.equal(records[0]!.sdkSessionId, NEXT);
+  records.push({ ...records[0]!, id: OTHER, createdAt: records[0]!.createdAt + 1 });
+  fs.writeFileSync(file, JSON.stringify(records));
+  await f.reopen();
+  const list = f.sessions.list();
+  assert.deepEqual(list.map(s => s.id), [OTHER], "one row: the newer record");
+  assert.ok(list[0]!.supersedes?.includes(APP), "the merged record's id leads to the row, one way");
+  assert.equal(f.sessions.activityTarget(NEXT), OTHER);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8")) as { id: string }[];
+  assert.deepEqual(saved.map(r => r.id), [OTHER], "saved merged");
+  // The next /clear moves the one record.
+  typedClear(f, NEXT, [APP, OTHER, NEXT]);
+  oneRowOf(f, OTHER);
+  nextTurn(f, N1, [APP, OTHER, NEXT]);
+  f.clock.advance(300);
+  assert.equal(f.sessions.activityTarget(N1), OTHER);
+  oneRowOf(f, OTHER);
+});
+
+function oneRowOf(f: ReturnType<typeof recordFixture>, id: string): void {
+  assert.deepEqual(f.sessions.list().map(s => s.id), [id]);
+}
