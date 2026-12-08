@@ -18,7 +18,8 @@ const windows = process.env.RIPPLE_TEST_AGY_WINDOWS;
 const sizes = { "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "claude-opus-5-5": 1000000, "claude-sonnet-5-5": 1000000, mystery: 777000 };
 const configOptions = windows
   ? [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: Object.keys(sizes).map(value => ({ value, name: value })) }]
-  : [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "initial", options: [{ value: "gemini-acp", name: "Test Gemini" }] }];
+  : [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "initial", options: [{ value: "gemini-acp", name: "Test Gemini" }, { value: "gemini-acp-2", name: "Test Gemini 2" }] }];
+let selectedModel = "initial";
 let reportedSize;
 function reportWindow(model) {
   if (windows !== "report" || sizes[model] === reportedSize) return;
@@ -61,7 +62,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       break;
     case "session/set_config_option":
-      assert.ok(windows ? params.value in sizes : params.value === "gemini-acp");
+      assert.ok(windows ? params.value in sizes : ["gemini-acp", "gemini-acp-2"].includes(params.value));
+      selectedModel = params.value;
       reply(id, { configOptions: [] });
       reportWindow(params.value);
       break;
@@ -92,6 +94,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         // agy 1.5.26 after its own retries: the refusal as one message chunk, then end_turn.
         chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
         if (scenario === "notice then text") chunk(" and more");
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
+      if (scenario === "ladder") {
+        // Only the first model gets agy's give-up notice; its sibling answers.
+        if (selectedModel === "gemini-acp") chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+        else chunk("second rung answered");
         reply(id, { stopReason: "end_turn" });
         break;
       }

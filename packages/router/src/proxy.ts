@@ -1774,8 +1774,12 @@ export class Proxy {
                 // The local ACP agent's limit is the provider's: charge it as any answer is, so later
                 // turns start on the fallback, and let this turn take that fallback too while nothing
                 // has been written.
-                this.pool.penalise(poolName, "default", o.status, o.retryAfterMs);
-                this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                // Not when the refusal is this request's content (agy's give-up notice): that rests
+                // nothing, or a sibling model of this provider on the ladder is skipped untried.
+                if (!o.requestSpecific) {
+                  this.pool.penalise(poolName, "default", o.status, o.retryAfterMs);
+                  this.providerHealth.observe(route.provider, o.status, o.exhaustion);
+                }
                 const alreadyRetried = unwrittenSeen;
                 unwrittenSeen = true;
                 unwrittenTried.add(triedKey(route));
@@ -1826,7 +1830,7 @@ export class Proxy {
                 else if (o.status > 0) this.pool.succeed(poolName, using.id);
               } else if (provider.auth === "antigravity-acp") {
                 // agy owns its login. A fresh external sign-in can recover without a config edit.
-                if (o.status >= 400) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs);
+                if (o.status >= 400) { if (!o.requestSpecific) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs); }
                 else if (o.status > 0 && !path.startsWith("/v1/messages/count_tokens")) this.pool.succeed(poolName, "default");
               } else this.recordOutcome(route.provider, o.status);
               if (!path.startsWith("/v1/messages/count_tokens")) {

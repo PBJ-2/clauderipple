@@ -608,7 +608,7 @@ test("Antigravity ACP discovers models, hands a client tool back, and streams th
   assert.equal((await probeAcp(false)).ok, false);
   const probe = await probeAcp();
   assert.equal(probe.ok, true, probe.error);
-  assert.deepEqual(probe.models, [{ id: "gemini-acp", name: "Test Gemini" }]);
+  assert.deepEqual(probe.models, [{ id: "gemini-acp", name: "Test Gemini" }, { id: "gemini-acp-2", name: "Test Gemini 2" }]);
   const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: probe.models }) });
   t.after(() => r.stop());
   const model = "gemini-acp";
@@ -852,6 +852,18 @@ test("agy's give-up notice after its own retries is a final 429 the fallback tak
   const summary = await r.send({ model: "gemini-acp", messages: [{ role: "user", content: "notice with summary" }] });
   assert.equal(summary.status, 200, summary.body);
   assert.match(JSON.parse(summary.body).content[0].text, /RESOURCE_EXHAUSTED \(code 429\): x\nHere is the summary\.\.\.$/);
+});
+
+test("agy's give-up notice rests neither the credential nor the provider: a sibling ACP model on the ladder is tried", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }, { id: "gemini-acp-2" }] }) });
+  t.after(() => r.stop());
+  r.config.routes["claude-opus-4-8"] = { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "google", model: "gemini-acp-2" }] };
+  const turn = await r.send({ model: "claude-opus-4-8", messages: [{ role: "user", content: "ladder" }] });
+  assert.equal(turn.status, 200, turn.body + "\n" + await r.logs());
+  assert.equal(JSON.parse(turn.body).content[0].text, "second rung answered");
+  assert.match(await r.logs(), /FAILOVER .*google\/gemini-acp → google\/gemini-acp-2/);
+  assert.notEqual(r.health().google?.[0]?.state, "cooling");
 });
 
 test("ACP submits a correction sent with a tool result even when the resumed prompt ends at max_tokens", { timeout: 20_000 }, async t => {

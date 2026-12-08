@@ -2844,8 +2844,10 @@ with agy's code: a 429 is unwritten for the fallback, as above (hence the 170 s
 hold, kept under the ~180 s after which Claude Code gives up on a silent call; agy's give-up
 comes after 141-155 s for a fresh session, but a cold continuation that replays history may
 outlast the hold and then ends as an in-stream error), and every such failure carries `x-should-retry: false`, since a client retry
-only repeats agy's minutes of retries. The same words followed by more output stay
-the model's text. Nothing earlier is observable over ACP; agy's debug log shows
+only repeats agy's minutes of retries. The notice is the content-specific refusal below, not quota: it rests neither the ACP
+credential nor the provider, so a sibling model of the provider on a worker ladder is
+still tried. Only the notice's exact one-line form counts; the same words followed by
+more output (more lines, or later chunks) stay the model's text. Nothing earlier is observable over ACP; agy's debug log shows
 each attempt but is not a contract.
 
 **Google refuses Claude Code's system prompt as agy's system instructions**

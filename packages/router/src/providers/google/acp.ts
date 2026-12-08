@@ -67,6 +67,11 @@ function acpFailure(error: unknown) {
   // agy already spent minutes retrying: a client that retries too only waits that long again.
   const final = error instanceof AgyNotice;
   const evidence = rateLimitEvidence(error);
+  if (final) {
+    // Google refuses this request's content (Claude Code's system prompt), not the account's quota:
+    // no exhaustion evidence, and the proxy rests neither the credential nor the provider.
+    return { status: 429, type: "rate_limit_error", final, requestSpecific: true as const };
+  }
   if (evidence) {
     const retryAfterMs = googleRetryDelayMs(evidence);
     return { status: 429, type: "rate_limit_error", retryAfterMs, exhaustion: providerExhaustion(429, evidence, retryAfterMs), final };
@@ -274,7 +279,11 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
   } catch (error) {
     keep = false;
     const message = errorDetail(error);
-    const { status, type, retryAfterMs, exhaustion, final } = acpFailure(error);
+    const failed = acpFailure(error);
+    const { status, type, final } = failed;
+    const retryAfterMs = "retryAfterMs" in failed ? failed.retryAfterMs : undefined;
+    const exhaustion = "exhaustion" in failed ? failed.exhaustion : undefined;
+    const requestSpecific = "requestSpecific" in failed;
     if (res.destroyed) return { status: 0, bytes, note: "ACP client disconnected" };
     const failure = mapper.failWithType(message, type);
     if (res.headersSent) { send(failure); res.end(); }
@@ -286,11 +295,11 @@ export async function handleAcp(sessions: AcpConversations, owner: string | unde
         ...(exhaustion ? exhaustionHeaders(exhaustion) : {}),
       };
       // Nothing has reached the client: the proxy can hand the turn to a configured fallback.
-      if (status === 429) return { kind: "rate-limited", status, bytes: 0, errorBody: body, headers, note: message, retryAfterMs, exhaustion };
+      if (status === 429) return { kind: "rate-limited", status, bytes: 0, errorBody: body, headers, note: message, retryAfterMs, exhaustion, ...(requestSpecific ? { requestSpecific } : {}) };
       bytes = Buffer.byteLength(body);
       res.writeHead(status, { "content-type": "application/json", ...headers }).end(body);
     }
-    return { status, bytes, note: message, retryAfterMs, exhaustion };
+    return { status, bytes, note: message, retryAfterMs, exhaustion, ...(requestSpecific ? { requestSpecific } : {}) };
   } finally {
     clearTimeout(recoveryTimer);
     clearInterval(ping);
