@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { Sessions } from "../src/sessions.ts";
 import { BridgeClient } from "../src/bridge-client.ts";
@@ -17,6 +18,7 @@ import type { DesktopProcess } from "../src/desktop.ts";
 import type { SessionEvent, SessionSummary } from "../src/protocol.ts";
 import { reduce } from "../web/timeline.ts";
 import { claudeAppData } from "./app-data.ts";
+import { HostServer } from "../src/server.ts";
 
 const APP = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
 const NEXT = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -52,16 +54,18 @@ function recordFixture(t: TestContext, record = true) {
   let now = 5_000_000;
   const lists: SessionSummary[][] = [];
   const conversations: [string, string][] = [];
+  const hooks: { retired?: (from: string) => void } = {};
   const open = (): Sessions => {
     const sessions: Sessions = new Sessions({ dir: path.join(root, "host"), permissions: PermissionQueue.open(path.join(root, "permissions.json")),
       router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
       queryFn: () => { throw new Error("must not start a host session"); }, desktopProjects: projects, desktopRegistry: () => registry,
       desktopProcesses: () => "", desktopSidebar: { root: app.root }, bridgeClient, modOfferMs: 500, modResultMs: 500, now: () => now, log() {},
-      onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); } });
+      onEvent() {}, onSessions: () => { lists.push(sessions.list()); }, onConversation: (id, cli) => { conversations.push([id, cli]); },
+      onRetired: from => hooks.retired?.(from) });
     t.after(async () => { sessions.shutdown(); await nextTick(); });
     return sessions;
   };
-  const f = { sessions: open(), registry, app, file, cwd, lists, conversations, root, clock: { advance: (ms: number) => { now += ms; }, now: () => now },
+  const f = { sessions: open(), open, registry, app, file, cwd, lists, conversations, root, hooks, clock: { advance: (ms: number) => { now += ms; }, now: () => now },
     events: (): SessionEvent[] => f.sessions.log(APP).readAfter(0).events,
     texts: () => reduce(f.events()).items.flatMap(item => item.type === "user" || item.type === "assistant" ? [typeof item.text === "string" ? item.text : ""] : []),
     /** A host restart: the running host stops, and a new one reads what it saved. */
@@ -339,3 +343,118 @@ test("two records an earlier host left on one CLI id are merged on load: one row
 function oneRowOf(f: ReturnType<typeof recordFixture>, id: string): void {
   assert.deepEqual(f.sessions.list().map(s => s.id), [id]);
 }
+
+test("a message queued after a /clear in the Code tab is never resumed into the cleared conversation when the queue poll is first to see the next one", async t => {
+  const f = recordFixture(t);
+  typedClear(f, APP, [APP]);
+  assert.equal(await f.sessions.send(APP, "queued-1", "For the next conversation"), APP);
+  nextTurn(f, N1, [APP]);
+  f.registry.get(N1)!.status = "idle";
+  f.sessions.modInbox.listen(N1, f.clock.now());
+  // The sidebar is due again and names N1, and no list has run to move the record: the queue's own poll reads it first.
+  f.clock.advance(3_001);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "queued-1"));
+  assert.equal(f.sessions.summaryOf(APP)?.queue?.[0]?.error, undefined, "never failed by an SDK resume of the cleared conversation");
+  oneRow(f, "one row, on the new conversation");
+});
+
+test("a /clear from the phone while the Code tab's /clear has left no conversation waits for the next one, and never starts a host session", async t => {
+  const f = recordFixture(t);
+  typedClear(f, APP, [APP]);
+  assert.equal(await f.sessions.send(APP, "clear-gap", "/clear"), APP);
+  assert.equal(await f.sessions.send(APP, "help-gap", "/help"), APP);
+  f.sessions.pollQueued();
+  await nextTick();
+  await nextTick();
+  assert.deepEqual(f.sessions.summaryOf(APP)?.queue?.map(item => [item.id, item.wait, item.error]), [["clear-gap", "desktop_waiting", undefined], ["help-gap", "desktop_waiting", undefined]],
+    "both wait, as a prompt does");
+  oneRow(f, "no fresh session beside the app session");
+  // The next conversation starts: the /clear runs in place in it, through its mod.
+  nextTurn(f, N1, [APP]);
+  f.registry.get(N1)!.status = "idle";
+  f.sessions.modInbox.listen(N1, f.clock.now(), ["command"]);
+  f.clock.advance(3_001);
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.modInbox.pending(N1).some(offer => offer.itemId === "clear-gap" && offer.kind === "clear"));
+  oneRow(f, "still one row");
+});
+
+for (const wired of [true, false]) test(`a phone attached to a record that is folded away is sent nothing that crashes the host${wired ? ", and is let go of" : " (the old id reads as the one that stays)"}`, async t => {
+  const f = recordFixture(t);
+  const host = new HostServer({ listen: "127.0.0.1", port: 0, token: "token", webDir: fileURLToPath(new URL("../web", import.meta.url)), sessions: f.sessions,
+    router: { status: async () => ({ ok: true, proxyEnv: {} }), models: async () => [] } as never, hostName: "test", version: "test", recentCli: async () => [] });
+  t.after(() => host.close());
+  if (wired) f.hooks.retired = from => host.retire(from);
+  const handlers = new Map<string, ((data?: unknown) => void)[]>();
+  const sent: Record<string, unknown>[] = [];
+  const peer = { readyState: 1, OPEN: 1, bufferedAmount: 0, send: (text: string) => { sent.push(JSON.parse(text)); }, close: () => {}, terminate: () => {},
+    on: (event: string, fn: (data?: unknown) => void) => { handlers.set(event, [...handlers.get(event) ?? [], fn]); } };
+  host.connected(peer as never);
+  const say = (msg: unknown) => { for (const fn of handlers.get("message") ?? []) fn(JSON.stringify(msg)); };
+  say({ t: "hello", token: "token", clientId: "phone", features: [] });
+  say({ t: "attach", session: APP });
+  await waitFor(() => sent.some(m => m.t === "events" && m.session === APP));
+  // The phone's socket is backed up with an event of the record still owed: its pump waits on a retry timer.
+  peer.bufferedAmount = 2 * 1024 * 1024;
+  f.sessions.log(APP).append({ kind: "notice", code: "desktop_bridge", text: "owed" });
+  host.onEvent(APP);
+  // Meanwhile a record is made for the next conversation before the old one followed: the fold's case.
+  typedClear(f, APP, [APP]);
+  nextTurn(f, N1, [APP]);
+  f.sessions.log(N1);
+  f.clock.advance(3_001);
+  assert.deepEqual(f.sessions.list().map(s => s.id), [N1], "the old record is folded into the new one");
+  const from = sent.length;
+  peer.bufferedAmount = 0;
+  // The retry fires outside any socket handler: a throw there would end the host (and this test run).
+  await new Promise(resolve => setTimeout(resolve, 450));
+  if (wired) assert.equal(sent.slice(from).some(m => m.session === APP), false, "nothing more of the old id goes to the phone; the list leads it on");
+  assert.equal(f.sessions.log(APP), f.sessions.log(N1), "a late read by the old id is the record that stays");
+});
+
+test("records an earlier host left are merged only once the host owns its port: a second process's load writes nothing", async t => {
+  const f = recordFixture(t);
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP, OTHER]);
+  f.clock.advance(3_001);
+  f.sessions.list();
+  f.sessions.shutdown();
+  await nextTick();
+  const file = path.join(f.root, "host", "sessions.json");
+  const records = JSON.parse(fs.readFileSync(file, "utf8")) as { id: string; createdAt: number }[];
+  records.push({ ...records[0]!, id: OTHER, createdAt: records[0]!.createdAt + 1 });
+  fs.writeFileSync(file, JSON.stringify(records));
+  const before = fs.readFileSync(file, "utf8");
+  const listState = path.join(f.root, "host", "list-state.json");
+  const listBefore = fs.existsSync(listState) ? fs.readFileSync(listState, "utf8") : null;
+  // Loaded as a second host would be, before it tries the port (main: new Sessions, then listen, then recover).
+  f.sessions = f.open();
+  assert.equal(fs.readFileSync(file, "utf8"), before, "the registry is not rewritten on load");
+  assert.equal(fs.existsSync(listState) ? fs.readFileSync(listState, "utf8") : null, listBefore, "nor the list state");
+  // The host that owns the port merges them.
+  f.sessions.recover();
+  assert.deepEqual((JSON.parse(fs.readFileSync(file, "utf8")) as { id: string }[]).map(r => r.id), [OTHER]);
+  oneRowOf(f, OTHER);
+});
+
+test("records an earlier host left are never merged into one whose log cannot be read: the readable one keeps the row", async t => {
+  const f = recordFixture(t);
+  appMoved(f);
+  f.app.row(2_000_000, NEXT, [APP, OTHER]);
+  f.clock.advance(3_001);
+  f.sessions.list();
+  f.sessions.shutdown();
+  await nextTick();
+  const file = path.join(f.root, "host", "sessions.json");
+  const records = JSON.parse(fs.readFileSync(file, "utf8")) as { id: string; createdAt: number }[];
+  records.push({ ...records[0]!, id: OTHER, createdAt: records[0]!.createdAt + 1 });
+  fs.writeFileSync(file, JSON.stringify(records));
+  // The newer record, the one a merge would keep, has a damaged log.
+  fs.mkdirSync(path.join(f.root, "host", "sessions", OTHER), { recursive: true });
+  fs.writeFileSync(path.join(f.root, "host", "sessions", OTHER, "meta.json"), JSON.stringify({ epoch: "damaged" }));
+  await f.reopen();
+  oneRowOf(f, APP);
+  assert.equal(f.sessions.activityTarget(NEXT), APP);
+  assert.ok(f.sessions.log(APP), "its log reads");
+});

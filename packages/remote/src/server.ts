@@ -347,7 +347,10 @@ export class HostServer {
   /** Schedules one send of the session's unsent events at the end of its window (at most one window per client and session). */
   private pumpLater(c: Client, session: string): void {
     if (c.batches.has(session)) return;
-    c.batches.set(session, setTimeout(() => this.pumpNow(c, session), BATCH_MS));
+    c.batches.set(session, setTimeout(() => {
+      try { this.pumpNow(c, session); }
+      catch (error) { this.opts.log?.(`pump ${session} dropped: ${error instanceof Error ? error.message : String(error)}`); this.detach(c, session); }
+    }, BATCH_MS));
   }
 
   /** Cancels the session's window, if one is open, and sends everything the client is owed, in order. */
@@ -629,8 +632,37 @@ export class HostServer {
     if (c.retries.has(session)) return;
     c.retries.set(session, setTimeout(() => {
       c.retries.delete(session);
-      this.pump(c, session);
+      // Outside any socket handler: a session that cannot be read any more must not take the host down.
+      try { this.pump(c, session); }
+      catch (error) { this.opts.log?.(`pump ${session} dropped: ${error instanceof Error ? error.message : String(error)}`); this.detach(c, session); }
     }, 200));
+  }
+
+  /** The client is sent nothing more of this session: its cursor and any pump or window waiting for it go. */
+  private detach(c: Client, session: string): void {
+    c.attached.delete(session);
+    c.pendingTail.delete(session);
+    const retry = c.retries.get(session);
+    if (retry) clearTimeout(retry);
+    c.retries.delete(session);
+    const batch = c.batches.get(session);
+    if (batch) clearTimeout(batch);
+    c.batches.delete(session);
+  }
+
+  /**
+   * Record `from` was folded into another (Sessions.converge): phones attached to `from` are sent nothing more of it, and
+   * no pump retry or event window for it fires later. The next list names `from` in that record's `supersedes`, so a
+   * phone that had it open follows there and attaches to it.
+   */
+  retire(from: string): void {
+    let changed = false;
+    for (const c of this.clients) {
+      if (!c.attached.has(from) && !c.retries.has(from) && !c.batches.has(from) && !c.pendingTail.has(from)) continue;
+      this.detach(c, from);
+      changed = true;
+    }
+    if (changed) this.syncWatches();
   }
 
   private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>): void {
@@ -745,14 +777,7 @@ export class HostServer {
       case "hello": return;
       case "attach": this.attach(c, msg.session, msg.epoch, msg.afterSeq); return;
       case "detach": {
-        c.attached.delete(msg.session);
-        c.pendingTail.delete(msg.session);
-        const retry = c.retries.get(msg.session);
-        if (retry) clearTimeout(retry);
-        c.retries.delete(msg.session);
-        const batch = c.batches.get(msg.session);
-        if (batch) clearTimeout(batch);
-        c.batches.delete(msg.session);
+        this.detach(c, msg.session);
         this.syncWatches();
         return;
       }

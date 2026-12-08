@@ -250,6 +250,8 @@ async function runHost(): Promise<void> {
     onLoginProblem: (problem) => { cliLoginProblem = problem; reportLoginProblem(); },
     // A session moved on to another conversation under the same id: the live rows held are the old one's.
     onConversation: (id, cli) => activity.restart(id, cli),
+    // A record folded into another (one app session, one row): phones on the old id are sent nothing more of it.
+    onRetired: from => server?.retire(from),
   });
   const live = sessions;
   const host: HostServer = new HostServer({
