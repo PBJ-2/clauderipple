@@ -1,7 +1,8 @@
 // The Claude app's own session directory, as the app sessions' mods report it (phase 3, appStateV1; design:
 // QA-data paseo-parity-2026-12-08/phase-3-design.md §2–§3). Packages 3–5: a fresh row (`authority`) is what the host says
-// of its app session's title, list status, archive flag, pin and group, and what the app-side send guards weigh; without
-// one the host's file-based projection and today's guards stand, every control working through today's paths.
+// of its app session's title, list status, archive flag, pin and group; without one the host's file-based projection
+// stands. The app-side send guards never weigh it (the row trails the app's process registry by a second or two): every
+// control works through today's paths.
 //
 // Two producers, disjoint facts (design §3.2):
 //   - E, from every app session's mod (`hello`, every few seconds): which app session it is, the CLI id its conversation

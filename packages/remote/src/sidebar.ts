@@ -63,7 +63,7 @@ export function appGroup(row: Pick<AppDirectoryRow, "pinned" | "group">, section
 }
 
 /**
- * A Claude app session's summary as its fresh directory row says it (phase 3, packages 3–4; owner decision 2026-12-08):
+ * A Claude app session's summary as its fresh directory row says it (phase 3, package 3; owner decision 2026-12-08):
  * the row is the word for the title, the list status (the app's mark: needs_input, failed, working, unread, idle), the
  * archive flag, the pin and the group. The phone's buckets (web/sidebar.ts sessionGroup) follow the mark:
  *   - needs_input: waiting (the app asks the person something, an approval or a question)

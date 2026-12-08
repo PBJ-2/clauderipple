@@ -23,7 +23,7 @@ import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
 import { appRowSummary, DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
-import { APPSTATE_BEAT_MS, type AppAuthority, type AppSessionDirectory } from "./app-session-directory.ts";
+import type { AppAuthority, AppSessionDirectory } from "./app-session-directory.ts";
 import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, SettingsBlockedError, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
 import type { HandoffRunner } from "./handoff.ts";
@@ -206,7 +206,7 @@ export interface SessionsOptions {
   /** Each list as it was projected, for the app directory's shadow comparison (phase 3): it reads, never changes, the list. */
   onListed?: (rows: readonly SessionSummary[]) => void;
   /** The Claude app's own directory as its sessions' mods report it (phase 3, packages 3–5): a fresh row gives its
-   * session's list state and weighs in the app-side send guards (appAuthority). None: today's file-based paths alone. */
+   * session's list state (appAuthority), never a send guard's. None: today's file-based paths alone. */
   appDirectory?: Pick<AppSessionDirectory, "authority">;
 }
 
@@ -353,13 +353,6 @@ const SEND_NOW_RESULT_MS = 12_000;
  * two tool calls is in within about a second (s2b), and listing it drew a row that vanished a beat later.
  */
 const STEER_LISTED_MS = 2_000;
-/**
- * After the host changed what runs in a Claude app conversation through the mod (a submit, a Stop), the app's directory
- * row is not weighed by the send guards until a report this much later: the host dates a report by its receipt, and the
- * reporter's list read began before that, so a row received just after the change may have been read before it. Meanwhile
- * today's registry and transcript reads decide (modTurnUnseen covers this very window). One mod beat.
- */
-const APP_ROW_SETTLE_MS = APPSTATE_BEAT_MS;
 /** How long a mode change through the bridge waits for the mod to read the new mode back: two of its 1.5 s polls and some. */
 const MODE_READBACK_MS = 4_000;
 /** What a mode read-back leaves of the lane's deadline, for the answer to go out before the lane ends it. */
@@ -666,12 +659,6 @@ export class Sessions {
   private alertsArmed = false;
   /** Claude app conversation id → when the mod last submitted a phone message into it (modTurnUnseen). */
   private modSubmitted = new Map<string, number>();
-  /**
-   * Claude app conversation id → when the host last changed what runs there through the mod: something submitted (a
-   * message, a command), a turn stopped, a submit the engine refused for a Stop. A row of the app's directory read before
-   * that (and for APP_ROW_SETTLE_MS after it) says nothing of what it did, so the send guards do not weigh it (appGuard).
-   */
-  private modActedAt = new Map<string, number>();
   /** Claude app sessions: the status line read from the transcript at `size`. Recomputed only when
    * that file grew, so a poll never rereads a transcript it has already read (a 256 KB window). */
   private statuses = new Map<string, { size: number; status: string }>();
@@ -2908,11 +2895,8 @@ export class Sessions {
       if (this.sendQueue.held(id) || this.draining.has(id)) continue;
       const r = this.records.get(id);
       if (r && !r.desktopBridge) { void this.drainQueue(id); continue; }
-      const desktopId = r?.sdkSessionId ?? id;
-      const process = this.desktop?.liveProcess(desktopId);
-      // A fresh row of the app's directory that says the app runs nothing there is the word over a registry still busy
-      // (appBusy); the drain weighs the rest as it always does.
-      if (!process || process.status === "idle" || this.appGuard(desktopId) && !this.appBusy(desktopId)) void this.drainQueue(id, process?.status === "idle");
+      const process = this.desktop?.liveProcess(r?.sdkSessionId ?? id);
+      if (!process || process.status === "idle") void this.drainQueue(id, process?.status === "idle");
     }
   }
 
@@ -3252,7 +3236,6 @@ export class Sessions {
   private finishAbort(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
     const done = this.abortWaiters.get(offer.itemId);
     this.abortWaiters.delete(offer.itemId);
-    if (outcome === "submitted") this.noteModActed(offer.sessionId);
     done?.(outcome === "submitted" ? "stopped" : reason === "no-turn" ? "idle" : "failed");
   }
 
@@ -3491,8 +3474,6 @@ export class Sessions {
     const now = this.now();
     const probes = this.stoppedApps.get(desktopId)?.probes ?? 0;
     this.stoppedApps.set(desktopId, { at: now, probeAt: now + Math.min(STOPPED_PROBE_MAX_MS, STOPPED_PROBE_MS * 2 ** probes), probes: probes + 1 });
-    // A row still saying working from before the Stop must not read as someone typing since (queueHead lifts the hold then).
-    this.noteModActed(desktopId);
   }
 
   /**
@@ -3570,7 +3551,7 @@ export class Sessions {
     // A prompt's turn starts after the mod's answer; a command answers once it has run (a /compact starts no turn).
     if (outcome === "submitted" && (offer.kind === undefined || offer.kind === "prompt")) this.modSubmitted.set(offer.sessionId, this.now());
     // Something entered the session: no Stop holds it any more.
-    if (outcome === "submitted") { this.stoppedApps.delete(offer.sessionId); this.noteModActed(offer.sessionId); }
+    if (outcome === "submitted") this.stoppedApps.delete(offer.sessionId);
     const prompt = offer.kind === undefined || offer.kind === "prompt";
     if (prompt && outcome === "failed" && reason === "drop:stopped") {
       // The engine refused it because a Stop stands and nobody has typed since: nothing entered, so it is
@@ -6003,52 +5984,13 @@ export class Sessions {
   }
 
   /**
-   * The fresh row a send guard weighs for this conversation (package 4): appAuthorityOf, unless the host changed what
-   * runs there through the mod (a submit, a Stop) since the row's latest report, or less than APP_ROW_SETTLE_MS before
-   * it: that row is no word on what the change did (the next report is). Without one the guards are today's, so a
-   * `working` that has gone stale never holds a send.
-   */
-  private appGuard(desktopId: string): AppAuthority | undefined {
-    const app = this.appAuthorityOf(desktopId);
-    if (!app) return undefined;
-    const acted = this.modActedAt.get(desktopId);
-    if (acted === undefined) return app;
-    if (app.observedAt > acted + APP_ROW_SETTLE_MS) { this.modActedAt.delete(desktopId); return app; }
-    return undefined;
-  }
-
-  private noteModActed(desktopId: string): void {
-    this.modActedAt.delete(desktopId);
-    this.modActedAt.set(desktopId, this.now());
-    // One entry per conversation the mod acted in lately; the oldest go first (each settles within a beat anyway).
-    while (this.modActedAt.size > 500) this.modActedAt.delete(this.modActedAt.keys().next().value!);
-  }
-
-  /**
-   * Whether the app is running a turn in this conversation now. A fresh row in the app's directory says it (appGuard):
-   * needs_input holds the next message as a turn does, idle, unread and failed let it go, and working holds it unless the
-   * registry confirms that only background work runs after the main turn ended (the row's working covers both, and which
-   * one it is is the engine's to say: design §2). The mod's submit is queued behind a turn the engine runs in any case.
-   * Without a fresh row, today's file-based read (appBusyFiles).
-   */
-  private appBusy(desktopId: string): boolean {
-    if (!this.desktop) return false;
-    const app = this.appGuard(desktopId);
-    if (!app) return this.appBusyFiles(desktopId);
-    if (app.mark === "needs_input") return true;
-    if (app.mark !== "working") return false;
-    const process = this.desktop.liveProcess(desktopId, 0);
-    return !process?.backgroundOnly || this.modTurnUnseen(desktopId, process.turnEndedAt);
-  }
-
-  /**
    * Whether the app is running a turn in this conversation now, from a fresh registry read (the
    * cached one is up to a second old). A holder with no registry status is taken as working. While
    * the app is idle the host may resume the session: the app reads the transcript afresh at its next
    * turn, so its turn follows the phone's (2026-10-25, session 0cac4b9b). The router lookup in
    * start() still runs between this check and the SDK spawn; that window is milliseconds.
    */
-  private appBusyFiles(desktopId: string): boolean {
+  private appBusy(desktopId: string): boolean {
     if (!this.desktop) return false;
     const process = this.desktop.liveProcess(desktopId, 0);
     if (process?.backgroundOnly && this.modTurnUnseen(desktopId, process.turnEndedAt)) return true;
@@ -6065,14 +6007,10 @@ export class Sessions {
     return endedAt === undefined || at > endedAt;
   }
 
-  /** The app's turn, or its background agents that still run in this conversation after its turn ended: the
-   * host must not resume it beside them, and their approval prompts are not stale. A fresh row that says working or
-   * needs_input holds a resume back too; one that says idle never lets a resume past the registry, which says whether a
-   * process of the app's writes the conversation now (never a second writer beside it). */
+  /** appBusy, or the app's background agents still run in this conversation after its turn ended: the
+   * host must not resume it beside them, and their approval prompts are not stale. */
   private appWorking(desktopId: string): boolean {
-    const mark = this.appGuard(desktopId)?.mark;
-    if (mark === "working" || mark === "needs_input") return true;
-    return this.appBusyFiles(desktopId) || this.desktop?.liveProcess(desktopId, 0)?.backgroundOnly === true;
+    return this.appBusy(desktopId) || this.desktop?.liveProcess(desktopId, 0)?.backgroundOnly === true;
   }
 
   private sdkIdle(r: SessionRecord, live = this.live.get(r.id)): boolean {
