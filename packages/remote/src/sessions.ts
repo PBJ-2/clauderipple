@@ -1098,6 +1098,8 @@ export class Sessions {
     // When the app last confirmed a session's state, to the minute (the age a phone shows is in minutes): it moves only
     // when the app reports, never by itself, so an unchanged list never goes out again because time passed.
     const minute = (at: number): number => Math.floor(at / 60_000) * 60_000;
+    /** The phone's "last checked" line shows from this age on (apps/ripple-remote app-state.ts); younger, no time is sent. */
+    const APP_CONFIRMED_SHOWN_MS = 2 * 60_000;
     const result = listed.map(s => {
       const readAt = this.readAt.get(s.id) ?? 0;
       const taken = takenOver.get(s.id);
@@ -1114,8 +1116,12 @@ export class Sessions {
       if (!files.appSessionId) return files;
       const app = this.appAuthority(s);
       if (!app) {
+        // The time goes out only once the app's last confirmation is old enough for the phone to show it (2 min): a row the
+        // app still confirms (a session a terminal holds, so the files speak for it) would otherwise move each minute and
+        // send the whole list out again with it (red team 2026-12-08).
         const confirmed = this.opts.appDirectory?.confirmedAt(files.appSessionId);
-        return { ...files, [APP_VIEW]: { ...files, stateSource: "files" as const, ...(confirmed !== undefined ? { stateObservedAt: minute(confirmed) } : {}) } };
+        const old = confirmed !== undefined && this.now() - confirmed >= APP_CONFIRMED_SHOWN_MS;
+        return { ...files, [APP_VIEW]: { ...files, stateSource: "files" as const, ...(old ? { stateObservedAt: minute(confirmed) } : {}) } };
       }
       // The row gives the title and the archive flag; the host's own archive flag (the phone's archive) stays beside it.
       const unjoinedRow = unjoined.get(s.id);
