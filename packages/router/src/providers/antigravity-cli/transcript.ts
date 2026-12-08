@@ -7,8 +7,6 @@
 // turn it answered; otherwise the history is replayed, as text, into a fresh session.
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -220,14 +218,11 @@ function lastMatch(pattern: RegExp, text: string): string | undefined {
 // - a Workflow agent: its prompt's first line says "… (a separate working copy of the worktree at
 //   `<worktree>`). Changes you make here do NOT affect the main working directory (`<main>`)."
 // A user message is also where a brief quotes whatever it likes (a pasted log, an earlier agent's
-// prompt), so a notice counts only in the place Claude Code puts it and only for a real worktree.
+// prompt), and a fork inherits its parent's environment block, so these notices are never followed:
+// their words in a subagent's messages make the turn `unsure` (it runs nowhere).
 const WORKTREE_LINE = /^[ \t]*(?:-[ \t]*)?This is a git worktree\b/m;
 const FORK_MARKER = /\bYou are operating in an isolated git worktree\b/;
-const FORK_NOTICE = /^You've inherited the conversation context above from a parent agent working in [^\r\n]*?\. You are operating in an isolated git worktree at ([^\r\n]+?)(?: —|,) same relative file structure/;
 const WORKFLOW_MARKER = /\ba separate working copy of the worktree\b/;
-// Only the opening words of a Workflow agent's line are not known (the binary holds the notice from
-// "` (a separate working copy" on): it must be on the block's first line, with no quotation before it.
-const WORKFLOW_NOTICE = /^[^\r\n"“”]*?\(a separate working copy of the worktree at `([^`\r\n]+)`\)\. Changes you make here do NOT affect the main working directory \(`[^`\r\n]+`\)/;
 
 function firstMatch(pattern: RegExp, text: string): string | undefined {
   return text.matchAll(pattern).next().value?.[1];
@@ -257,37 +252,18 @@ function environmentIn(text: string): SessionFolder | undefined {
   return dir ? { dir } : undefined;
 }
 
-/** Whether `dir` is an absolute path to a git worktree: a folder whose `.git` is a file, not a folder. */
-function isGitWorktree(dir: string): boolean {
-  try {
-    return path.isAbsolute(dir) && fs.statSync(dir).isDirectory() && fs.statSync(path.join(dir, ".git")).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The worktree notices in a subagent's own messages: `genuine` holds each worktree a notice names
- * where Claude Code puts one (a text block that starts with a fork's notice, or whose first line
- * carries a Workflow agent's) and that is a real git worktree; `stray` says the notices' words appear
- * anywhere else, or name no real worktree.
- */
-function worktreeNotices(messages: unknown[]): { genuine: Set<string>; stray: boolean } {
-  const genuine = new Set<string>();
-  let stray = false;
+/** Whether a fork's or a Workflow agent's worktree notice words appear in a subagent's own messages. */
+function worktreeNoticeWords(messages: unknown[]): boolean {
   for (const message of messages) {
     const m = message as Message | null;
     if (m?.role !== "user") continue;
     for (const block of blocksOf(m.content)) {
       if (block.type !== "text" || typeof block.text !== "string") continue;
-      const text = block.text.replace(REMINDER, "").trim();
-      if (!FORK_MARKER.test(text) && !WORKFLOW_MARKER.test(text)) continue;
-      const dir = (FORK_NOTICE.exec(text) ?? WORKFLOW_NOTICE.exec(text))?.[1]?.trim().replace(/^`(.*)`$/, "$1");
-      if (dir && isGitWorktree(dir)) genuine.add(dir);
-      else stray = true;
+      const text = block.text.replace(REMINDER, "");
+      if (FORK_MARKER.test(text) || WORKFLOW_MARKER.test(text)) return true;
     }
   }
-  return { genuine, stray };
+  return false;
 }
 
 /**
@@ -295,12 +271,10 @@ function worktreeNotices(messages: unknown[]): { genuine: Set<string>; stray: bo
  * - the environment block Claude Code writes (`# Environment` … ` - Primary working directory: /path`,
  *   or `<env>` … `Working directory: /path` in older CLIs), in the system prompt or in a `system`-role
  *   message (`isContextMessage`; Claude Code 2.1.339 sends it so, main session and subagents alike), the
- *   newest first. A block that says it is a worktree wins over everything else;
- * - else, for a subagent, a fork's or a Workflow agent's worktree notice in its own messages, only
- *   where Claude Code puts one and only for a real git worktree (`worktreeNotices`). The notice's words
- *   anywhere else (a pasted log, a quoted prompt), or naming no real worktree, are no folder: the turn
- *   is `unsure` and runs nowhere rather than in a guessed checkout. Two notices naming two worktrees
- *   are the same.
+ *   newest first. A block that says it is a worktree wins over a block that does not;
+ * - but a subagent whose own messages carry a fork's or a Workflow agent's worktree notice words
+ *   (`worktreeNoticeWords`), genuine or quoted, is `unsure` and runs nowhere: neither the notice nor
+ *   the (possibly inherited) block can be trusted to name its checkout.
  *
  * Claude Code appends that block after an agent's own prompt, so it is read under the last
  * `# Environment` heading or `<env>` tag, and failing those from the last such line: an agent prompt
@@ -313,14 +287,14 @@ export function sessionFolder(system: unknown, messages?: unknown, subagent = fa
   for (let i = list.length - 1; i >= 0; i--) {
     if (isContextMessage(list[i])) blocks.push(blocksOf((list[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
   }
+  // A fork or Workflow agent's notice cannot be told from the same words quoted in a brief, and a
+  // fork inherits its parent's (worktree-marked) environment block, so neither the notice nor the
+  // block can be trusted once those words appear: such a subagent is run nowhere (owner, 2026-12-09,
+  // after two review rounds found a quoted notice and an inherited block each picking a wrong checkout).
+  if (subagent && worktreeNoticeWords(list)) return { worktree: true, unsure: true };
   const found = blocks.map(environmentIn).filter((env): env is SessionFolder => !!env);
   const worktree = found.find((env) => env.worktree);
   if (worktree) return worktree;
-  if (subagent) {
-    const notices = worktreeNotices(list);
-    if (notices.genuine.size === 1 && !notices.stray) return { dir: [...notices.genuine][0]!, worktree: true };
-    if (notices.genuine.size || notices.stray) return { worktree: true, unsure: true };
-  }
   return found[0] ?? {};
 }
 

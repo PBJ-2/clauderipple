@@ -2698,17 +2698,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   repository. …`; a fork's directive says "… You are operating in an isolated git worktree at
   <path> — same relative file structure, separate working copy. …"; a Workflow agent's prompt says
   "(a separate working copy of the worktree at \`<path>\`). Changes you make here do NOT affect the main
-  working directory (…)". A block that says worktree wins over everything (a fork inherits its
-  parent's plain block). The two notices are read only from a subagent's own user messages (never a
-  main session's, reminders left out) and **only where Claude Code puts them**: a text block that
-  starts with the fork's notice ("You've inherited the conversation context above …", separator " —"
-  or ","), or whose first line carries the Workflow notice with no quotation before it (the binary
-  keeps only the notice's own words, from "\` (a separate working copy" on, so its opening words are
-  not known) — and only when the path is absolute, exists and is a git worktree (its `.git` is a
-  file). A brief quotes whatever it likes, so the notices' words anywhere else (a pasted log, a quoted
-  prompt), a path that is no worktree, or two notices naming different worktrees **refuse the turn**
-  (400 "can't tell which worktree this worker runs in", nothing run) unless the block itself says
-  worktree. **A worktree marker whose path cannot be read refuses the turn** too (400, nothing run):
+  working directory (…)". A block that says worktree wins over one that does not. **The fork and
+  Workflow notices are never followed** (owner decision 2026-12-09, after two review rounds): a brief
+  can quote their words anywhere (a pasted log, a blockquote), and a fork inherits its parent's block,
+  which may itself say worktree and name the parent's checkout. So when their words appear in a
+  subagent's own user messages (never read in a main session's; reminders left out), genuine or quoted,
+  the turn **is refused** (400 "can't tell which worktree this worker runs in", nothing run), whatever
+  block comes with them. Forks and Workflow agents therefore cannot run on the Antigravity agent.
+  **A worktree marker whose path cannot be read refuses the turn** too (400, nothing run):
   falling back would edit the parent checkout. Only a request with no worktree marker and no folder of its own runs
   in the folder the session's main request named (kept once per `X-Claude-Code-Session-Id`, in memory,
   only while an Antigravity agent provider is configured), for a client that sends a subagent no block.
