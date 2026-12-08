@@ -14,12 +14,7 @@ const string = (v: unknown): string => typeof v === "string" ? v : "";
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 export const UNGROUPED = "sidebar:ungrouped";
 export const PHONE_GROUP = "sidebar:phone";
-/**
- * `unread`: the app's unread dot, read from its Local Storage, unless `unreadDeferred`: then the app's unread set was not
- * read for this row when the snapshot was made (the directory gave its state, SidebarOptions.deferUnread) and `unread`
- * holds only whether the row could be unread (not focused since its last activity); `unreadOf` reads the set if asked.
- */
-export interface SidebarSession { cliSessionId: string; sessionId: string; title: string; unread: boolean; unreadDeferred?: true; archived: boolean; hidden?: boolean; group: string; order: number; activity: number; created: number;
+export interface SidebarSession { cliSessionId: string; sessionId: string; title: string; unread: boolean; archived: boolean; hidden?: boolean; group: string; order: number; activity: number; created: number;
   /** CLI ids this app session held before (its `priorCliSessionIds`: a /clear in place, a resume), oldest first, capped at the newest few. */
   prior: string[];
   /** The row names no CLI id now (`cliSessionId` is empty): its conversation was cleared and the next one has not started. */
@@ -105,12 +100,7 @@ export function appRowSummary(s: SessionSummary, authority: AppAuthority): Sessi
  * it may stand for it until the new CLI exists (the cleared conversation itself is never listed as the session).
  */
 export interface SidebarSnapshot { groups: { name: string; sessions: string[] }[]; sessions: Map<string, SidebarSession>; superseded: Set<string>; cleared: Map<string, SidebarSession> }
-/**
- * `deferUnread`: the app sessions whose list state the app's directory gives now (sessions.ts appAuthority): the app's
- * unread set (Local Storage, a LevelDB read) is not read for them when a snapshot is made, only if a caller asks for one
- * of theirs after all (`unreadOf`), so a snapshot whose rows the directory all gives reads none of it.
- */
-export interface SidebarOptions { root?: string; now?: () => number; onError?: (error: unknown) => void; deferUnread?: (appSessionId: string) => boolean }
+export interface SidebarOptions { root?: string; now?: () => number; onError?: (error: unknown) => void }
 
 /** Verified on Windows with bundled CLI 2.1.304: app data moved out of Roaming/Claude.
  * Enable only a single on-disk layout we recognize, never a guessed AppData path. */
@@ -126,9 +116,6 @@ export class DesktopSidebar {
   private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
   /** When the snapshot in use was read from the files; null before the first read that worked. */
   private readTime: number | null = null;
-  /** The app's unread set as read for the current snapshot (null: not read for it yet), and the last one read at all. */
-  private unreadIds: Set<string> | null = null;
-  private lastUnreadIds = new Set<string>();
   private opts: SidebarOptions;
   constructor(opts: SidebarOptions = {}) {
     this.opts = opts;
@@ -187,37 +174,15 @@ export class DesktopSidebar {
     const account = string(config?.lastKnownAccountUuid);
     const scopeKeys = [...new Set([...Object.keys(scopes ?? {}), ...Object.keys(sections ?? {})])]
       .filter(k => k.split("/").every(v => UUID.test(v)) && k.split("/").length === 2 && (!account || k.startsWith(account + "/")));
-    // Read for this snapshot when a row needs it (any row the directory does not give), at most once.
-    this.unreadIds = null;
-    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
-    for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, result);
-    this.current = result; this.at = now; this.readTime = now; return result;
-  }
-  /** The app's unread set (Local Storage), read once per snapshot. */
-  private unreadSet(): Set<string> {
-    if (this.unreadIds) return this.unreadIds;
     const unreadState = object(object(this.storage.read("epitaxy-unread-v1"))?.state);
-    this.unreadIds = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
-    this.lastUnreadIds = this.unreadIds;
-    return this.unreadIds;
-  }
-  /**
-   * A row's unread dot. A row whose dot was deferred (SidebarOptions.deferUnread) and could be unread reads the app's
-   * unread set now; a read that fails then is said through onError (as `read` says it) and the set read last stands.
-   */
-  unreadOf(row: SidebarSession): boolean {
-    if (!row.unreadDeferred || !row.unread) return row.unread;
-    try { return this.unreadSet().has(row.sessionId); }
-    catch (error) {
-      if (!this.opts.onError) throw error;
-      this.opts.onError(error);
-      this.unreadIds = this.lastUnreadIds;
-      return this.lastUnreadIds.has(row.sessionId);
-    }
+    const unread = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
+    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
+    for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result);
+    this.current = result; this.at = now; this.readTime = now; return result;
   }
   /** When the snapshot in use was read from the app's files (host clock), or null before one was. */
   snapshotAt(): number | null { return this.readTime; }
-  private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, result: SidebarSnapshot): void {
+  private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, unread: Set<string>, result: SidebarSnapshot): void {
     const dir = path.join(this.root, "claude-code-sessions", scope);
     let names: string[];
     try { names = fs.readdirSync(dir); }
@@ -242,9 +207,7 @@ export class DesktopSidebar {
       // showed yellow on the phone while the Mac, which had it open, showed it working).
       const focused = number(v.lastFocusedAt), active = number(v.lastActivityAt);
       const seen = focused > 0 && active > 0 && focused >= active;
-      // A row the directory gives keeps only whether it could be unread; the app's unread set is read for it if asked.
-      const deferred = !seen && this.opts.deferUnread?.(sessionId) === true;
-      rows.push({ cliSessionId: cleared ? "" : string(v.cliSessionId), sessionId, title: string(v.title), unread: !seen && (deferred || this.unreadSet().has(sessionId)), ...(deferred ? { unreadDeferred: true as const } : {}),
+      rows.push({ cliSessionId: cleared ? "" : string(v.cliSessionId), sessionId, title: string(v.title), unread: unread.has(sessionId) && !seen,
         archived: v.isArchived === true || archived.has(sessionId), group: routine ? "routines" : manual.some(g => g?.id === group) ? group : "sessions",
         order: 0, activity: number(v.lastActivityAt) || number(v.createdAt), created: number(v.createdAt),
         prior: array(v.priorCliSessionIds).filter((p): p is string => typeof p === "string" && UUID.test(p) && p !== string(v.cliSessionId)).slice(-PRIOR_CAP),
@@ -288,7 +251,7 @@ export class DesktopSidebar {
    * undefined when the app already counts it read (focused since) or does not list it at all. */
   unreadActivity(cliId: string): number | undefined {
     const row = this.read().sessions.get(cliId);
-    return row && this.unreadOf(row) ? row.activity : undefined;
+    return row?.unread ? row.activity : undefined;
   }
 
   /** `superseded`: CLI ids the host knows an app session moved on from (a /clear in place it ran), on top of the app's own. */
@@ -296,8 +259,8 @@ export class DesktopSidebar {
   /**
    * `fromApp`: the fresh directory row that gives this app session's title, list status, archive flag, pin and group
    * (sessions.ts appAuthority, which applies it to the whole summary after). For such a row this snapshot's row is used for
-   * what it is (the row's membership, its order, its ids and dates), never for those fields: the app's unread set is not
-   * read for it, nor its title, archive flag or group taken. The keys stand where they always do.
+   * what it is (the row's membership, its order, its ids and dates), never for those fields: neither its unread dot, title,
+   * archive flag nor group is taken. The keys stand where they always do.
    */
   join(sessions: SessionSummary[], cliId: (id: string) => string, pendingAppSession: (id: string) => boolean = () => false, superseded: ReadonlySet<string> = new Set(),
     standsFor: (id: string) => boolean = () => false, fromApp: (s: SessionSummary, appSessionId: string) => AppAuthority | undefined = () => undefined): SessionSummary[] {
@@ -325,9 +288,8 @@ export class DesktopSidebar {
         return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(app.row.archived ? { archived: true } : {}),
           title: s.title, unread: app.mark === "unread", group: appGroup(app.row, app.sections), order: row.order, updatedAt: row.activity }];
       }
-      const unread = this.unreadOf(row);
-      const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, { unread }, now) };
-      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread, group: row.group, order: row.order, updatedAt: row.activity }];
+      const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, row, now) };
+      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });
   }
 }

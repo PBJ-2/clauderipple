@@ -13,8 +13,6 @@ import type { DesktopProcess } from "../src/desktop.ts";
 import { PermissionQueue } from "../src/permissions.ts";
 import type { AppDirectoryRow, AppSection, AppStateReport, SessionSummary } from "../src/protocol.ts";
 import { Sessions, type SessionsOptions } from "../src/sessions.ts";
-import { SidebarStorage } from "../src/sidebar-storage.ts";
-import { DesktopSidebar } from "../src/sidebar.ts";
 import { sessionGroup } from "../web/sidebar.ts";
 import { claudeAppData } from "./app-data.ts";
 
@@ -277,24 +275,4 @@ test("a fresh needs_input or working row does not keep the app's ask from going 
   f.registry.get(CLI)!.status = "busy";
   r.send([appRow({ state: "idle" })]);
   assert.equal(working(CLI), true, "the registry says busy");
-});
-
-// ---- package 5: no duplicate reads -----------------------------------------------------------------------------
-
-test("a list pass reads neither the app's unread set nor the sidebar's dot for a session a fresh row gives; a stale one reads them", t => {
-  const r = reporter();
-  const f = appSession(t, r.directory);
-  r.send([appRow({ state: "unread" })]);
-  let leveldb = 0, dots = 0;
-  const read = SidebarStorage.prototype.read, unreadOf = DesktopSidebar.prototype.unreadOf;
-  t.after(() => { SidebarStorage.prototype.read = read; DesktopSidebar.prototype.unreadOf = unreadOf; });
-  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { leveldb++; return read.apply(this, args); };
-  DesktopSidebar.prototype.unreadOf = function (this: DesktopSidebar, ...args: Parameters<DesktopSidebar["unreadOf"]>) { dots++; return unreadOf.apply(this, args); };
-  assert.equal(f.row().unread, true);
-  f.sessions.markSeen(CLI);
-  f.sessions.markUnread(CLI);
-  assert.deepEqual([leveldb, dots], [0, 0], "the row gave the dot; the app's Local Storage was not read");
-  r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
-  assert.equal(f.row().stateSource, "files");
-  assert.ok(leveldb >= 1 && dots >= 1, "without a fresh row the app's unread set is read, as today");
 });
