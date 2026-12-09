@@ -24,7 +24,7 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -1037,6 +1037,30 @@ test("plan mode lets agy look and write its own plan in its brain folder, refuse
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();
+  }
+});
+
+test("plan mode judges an edit by the real path: a link inside the brain folder into a project is refused", { skip: process.platform === "win32" }, () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "cr-plan-brain-"));
+  try {
+    const realBrain = path.join(base, "real-brain");
+    const project = path.join(base, "project");
+    fs.mkdirSync(path.join(realBrain, "s1"), { recursive: true });
+    fs.mkdirSync(project);
+    // agy's brain reached through a linked home folder (~/.gemini a link) still counts as the brain.
+    const brain = path.join(base, "brain");
+    fs.symlinkSync(realBrain, brain);
+    fs.symlinkSync(project, path.join(realBrain, "s1", "escape"));
+    fs.symlinkSync(path.join(project, "missing.ts"), path.join(realBrain, "s1", "dangling.ts"));
+    const edit = (file: string) => planModeAllows({ kind: "edit", rawInput: { TargetFile: file } }, brain);
+    assert.equal(edit(path.join(brain, "s1", "implementation_plan.md")), true, "a new file in the brain");
+    assert.equal(edit(path.join(brain, "s1", "new", "deeper", "notes.md")), true, "a new file in a new folder of the brain");
+    assert.equal(edit(path.join(brain, "s1", "escape", "a.ts")), false, "through a link into the project");
+    assert.equal(edit(path.join(brain, "s1", "escape", "new", "b.ts")), false, "a new folder behind that link");
+    assert.equal(edit(path.join(brain, "s1", "dangling.ts")), false, "a dangling link that would write into the project");
+    assert.equal(edit(path.join(brain, "s1", "..", "..", "project", "a.ts")), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 

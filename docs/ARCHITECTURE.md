@@ -2820,7 +2820,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   every request was denied, reads included) a permission request is allowed when it only looks (kind
   `read`, `search`, `fetch`) or is an edit whose every file (the request's locations and path
   arguments, and those agy's tool calls gave for the same call id) resolves inside agy's own
-  `~/.gemini/antigravity-cli/brain/` (where agy writes its plan), plus ClaudeRipple's worker MCP tool;
+  `~/.gemini/antigravity-cli/brain/` (where agy writes its plan) — as **real paths**: the deepest existing
+  ancestor of each file and the brain folder go through `realpath`, so a link or junction under the
+  brain into a project is that project, and a dangling link is refused — plus ClaudeRipple's worker MCP tool;
   an edit elsewhere, a command or any other kind is denied (`✗ denied:`). **The plan in the reply:**
   agy writes its plan as `write_file` of `implementation_plan.md` with `ArtifactMetadata.UserFacing`
   and the text in `rawInput.Content`, and its answer only links the file (`file://…/brain/…`), which the

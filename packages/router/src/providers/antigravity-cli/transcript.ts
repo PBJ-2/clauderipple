@@ -533,18 +533,51 @@ function callPaths(call: KnownCall): string[] {
 }
 
 /**
+ * Where `file` really is: the real path of its deepest existing ancestor (links and junctions
+ * resolved), with the parts that do not exist yet appended (they cannot be links). Undefined when
+ * that cannot be told: a dangling link on the way (writing through it lands wherever it points), or
+ * any error but "does not exist".
+ */
+function realLocation(file: string): string | undefined {
+  const rest: string[] = [];
+  let at = path.resolve(file);
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(at), ...rest);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      try {
+        fs.lstatSync(at);
+        return undefined; // it exists, yet its real path does not: a dangling link
+      } catch { /* does not exist: look one level up */ }
+    }
+    const parent = path.dirname(at);
+    if (parent === at) return undefined;
+    rest.unshift(path.basename(at));
+    at = parent;
+  }
+}
+
+/**
  * Whether agy may do `call` while Claude Code is in plan mode: looking (read, search, fetch) is
  * allowed, and so is an edit whose every file is inside agy's own brain folder (where it writes its
  * plan, `implementation_plan.md`). An edit anywhere else, a command or any other kind is refused.
  * The kind and files are the request's own, else what agy's tool calls said of the same call.
+ * Inside means really inside: both sides are compared as real paths, so a link or junction under the
+ * brain folder that points into a project is an edit of that project, and refused.
  */
 export function planModeAllows(call: KnownCall, brain: string): boolean {
   const kind = typeof call.kind === "string" ? call.kind : undefined;
   if (kind && LOOKING.has(kind)) return true;
   if (kind !== "edit") return false;
   const paths = callPaths(call);
-  const root = path.resolve(brain);
-  return paths.length > 0 && paths.every((file) => path.isAbsolute(file) && path.resolve(file).startsWith(root + path.sep));
+  const root = realLocation(brain);
+  if (!root || !paths.length) return false;
+  return paths.every((file) => {
+    if (!path.isAbsolute(file)) return false;
+    const real = realLocation(file);
+    return !!real && real.startsWith(root + path.sep);
+  });
 }
 
 /**
