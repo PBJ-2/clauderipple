@@ -302,6 +302,8 @@ class Reply {
   push(piece: string): void {
     if (!piece) return;
     this.text += piece;
+    // The answer's text took the line away; a tool settling after it must not bring its step back.
+    this.step = undefined;
     this.onStep?.(null);
     this.append("text", piece);
   }
