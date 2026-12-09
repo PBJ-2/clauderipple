@@ -564,6 +564,9 @@ type TurnEnd =
   | { kind: "failed"; error: unknown }
   | { kind: "cancelled"; settled: boolean };
 
+/** Updates that only a prompt agy took in produces: its reply, thoughts, tool calls and plan. */
+const TURN_CONTENT = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+
 function usageOf(answer: PromptResponse): RequestUsage | undefined {
   const u = (answer as { usage?: Record<string, unknown> }).usage;
   if (!u || typeof u !== "object") return undefined;
@@ -868,13 +871,22 @@ export class AntigravityAgentAdapter {
       kind: compaction ? "compaction" : work.who.agentId ? "worker" : "main", provider: this.name, since: Date.now(),
       ...(!compaction && work.who.session ? { session: work.who.session } : {}),
     };
+    /** agy showed it took the prompt in (`prompt`'s `onDelivered`). */
+    let delivered = false;
     /**
      * A prompted turn was cut: its record (still claimed, no digest) remembers the conversation it had
      * up to its own message, so Claude Code's resume note can continue the session that holds its work.
+     * Only once agy took the prompt in: a session that may never have received the task would be told
+     * only "resume" and lose it, so a cut before that leaves the record unmarked and the resume replays.
      */
     let interruptedMarked = false;
     const markInterrupted = (): void => {
       if (interruptedMarked || compaction || !key || !session?.sessionId) return;
+      if (!delivered) {
+        this.log.info(`agy ${this.name}: turn cut before agy acknowledged its prompt; a resume replays the task`);
+        interruptedMarked = true;
+        return;
+      }
       interruptedMarked = true;
       const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
       store.update(key, session.sessionId, { interrupted: digestTurns(withoutTrailingReplies([...work.history, ...(newest ? [newest] : [])])) });
@@ -990,7 +1002,7 @@ export class AntigravityAgentAdapter {
         onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
       });
-      const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; });
+      const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; });
       if (end.kind !== "done") markInterrupted();
       if (end.kind === "cancelled") {
         if (end.settled && session.alive) this.pool.done(key, session);
@@ -1080,7 +1092,12 @@ export class AntigravityAgentAdapter {
    * Run one prompt, rendering what agy reports: its text as it comes, each tool it starts as one
    * progress line, a failed tool's first error line, a plan as a checklist; never output dumps.
    */
-  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision, onAct: () => void): Promise<TurnEnd> {
+  /**
+   * One prompt. `onDelivered` is called once agy shows it took the prompt in: the first update of the
+   * turn's own content (a message, thought, tool call or plan) or a permission request. Updates agy
+   * sends of its own accord (commands, mode, config, usage, title) do not count.
+   */
+  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision, onAct: () => void, onDelivered: () => void = () => {}): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
@@ -1127,10 +1144,12 @@ export class AntigravityAgentAdapter {
     const mayBeNotice = (text: string): boolean => AGY_NOTICE.test(text) || /^\s*(?:⚠[^\r\n]*)?$/.test(text);
     session.hooks = {
       update: (update) => {
+        if (TURN_CONTENT.has(update.sessionUpdate)) onDelivered();
         remember(update);
         events.push({ update });
       },
       permission: (request) => {
+        onDelivered();
         const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {});
         events.push({ permission: request, decision });
         return decision;

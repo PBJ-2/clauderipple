@@ -733,6 +733,28 @@ test("Claude Code's resume note after a cut turn continues the session that was 
   }
 });
 
+test("a turn cut before agy said anything of its prompt is not resumed: the resume note replays the original task", async () => {
+  const cwd = workdir();
+  const { adapter, pool } = rig({ settleMs: 400 });
+  const note = { role: "user", content: [{ type: "text", text: "<system-reminder>\nYour response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.\n</system-reminder>" }] };
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    // The prompt went out, but agy sent nothing for it (no chunk, no tool call) before the cut: it may
+    // never have taken the task in, so continuing its session would lose the task.
+    const cut = await serve(adapter, request(cwd, [...history, user("silent")], { stream: true }), { abortAfterMs: 300 });
+    assert.equal(cut.outcome.status, 0);
+    const resumed = await serve(adapter, request(cwd, [...history, user("silent"), note]));
+    assert.equal(resumed.status, 200, resumed.text);
+    assert.deepEqual([info(resumed.text).replay, info(resumed.text).sessionId === one.sessionId], [true, false], "a fresh session told the whole conversation");
+    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /\bsilent\b[\s\S]*Your response above was cut off mid-stream/, "the original task travels with the note");
+    assert.doesNotMatch(resumed.outcome.note, /resuming the interrupted turn/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a turn that does not settle within the bound after a cancel has its agy killed", async () => {
   const { adapter, pool } = rig({ settleMs: 300 });
   const cwd = workdir();

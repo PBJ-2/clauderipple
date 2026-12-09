@@ -2705,8 +2705,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   stopped) leaves `interrupted` on its still-claimed record — the digest of its conversation up to its
   own message, replies dropped — and a resume note whose history (trailing replies dropped) matches it
   continues that same agy session, warm or reopened, which holds the work done before the cut
-  (`resuming the interrupted turn (…)` in the log). Any other resume note replays with the note as the
-  task.
+  (`resuming the interrupted turn (…)` in the log). Only a turn agy **took in** is marked: one that
+  sent an update of the turn's own content (a message or thought chunk, a tool call, a plan) or a
+  permission request; commands, mode, config, usage and title updates do not count. A turn cut before
+  that may never have reached agy's conversation, and continuing it with only "resume" would lose the
+  task, so its record stays unmarked and the resume note replays the whole conversation, original task
+  included ("turn cut before agy acknowledged its prompt" in the log). Any other resume note replays
+  with the note as the task.
 - **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
   block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
   line (an agent prompt naming another checkout cannot move it). The block is read from the system
