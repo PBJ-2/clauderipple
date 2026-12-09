@@ -358,6 +358,16 @@ class Reply {
   }
 
   /**
+   * The same checklist with another live entry (the step in progress moved between open entries): the
+   * thinking block keeps the checklist it already shows, and only the live step follows.
+   */
+  checklistLive(lines: string[], live: number): void {
+    const entry = live >= 0 ? lines[live] : undefined;
+    if (entry) this.onStep?.({ line: entry, step: { kind: "plan", target: entry.replace(/^[☐☑]\s*/u, "") } });
+    else this.onStep?.(null);
+  }
+
+  /**
    * A progress line whose live step is `step` (`text`: the older mods' one-line form, `info`: the structured
    * one) while the thinking block keeps `line`. A null `step` is a line that ends the live step instead.
    */
@@ -1090,9 +1100,10 @@ export class AntigravityAgentAdapter {
     const plans = new Map<string, string>();
     /** The plan texts already shown. */
     const shownPlans = new Set<string>();
-    /** agy's `update_steps` calls, and the checklist last shown for them. */
+    /** agy's `update_steps` calls, and the checklist last shown for them and its live entry. */
     const stepCalls = new Set<string>();
     let lastChecklist: string | undefined;
+    let lastLive = -1;
     /** Commands whose output lines were shown. */
     const detailed = new Set<string>();
     /** A command was left running in the background; commands that may go async and have not settled. */
@@ -1261,8 +1272,14 @@ export class AntigravityAgentAdapter {
               const list = steps ? stepsChecklist(steps) : undefined;
               if (list && list.lines.join("\n") !== lastChecklist) {
                 lastChecklist = list.lines.join("\n");
+                lastLive = list.live;
                 flush();
                 reply.checklist(list.lines, list.live);
+                shown = undefined;
+              } else if (list && list.live !== lastLive) {
+                // Same boxes, another entry in progress (in_progress and pending both read "☐").
+                lastLive = list.live;
+                reply.checklistLive(list.lines, list.live);
                 shown = undefined;
               }
               break;

@@ -654,6 +654,15 @@ async function plainAgent() {
             done();
             break;
           }
+          case "update steps moved": {
+            // The step in progress moves while no entry is checked: the checklist reads the same, its live step does not.
+            const steps = (statuses) => ({ steps: [["Read the files", statuses[0]], ["Write the fix", statuses[1]], ["Run the tests", statuses[2]]].map(([title, status]) => ({ title, status })) });
+            update({ sessionUpdate: "tool_call", toolCallId: "m1", title: "Run update_steps", kind: "other", status: "completed", rawInput: steps(["done", "pending", "in_progress"]) });
+            update({ sessionUpdate: "tool_call", toolCallId: "m2", title: "Run update_steps", kind: "other", status: "completed", rawInput: steps(["done", "in_progress", "pending"]) });
+            chunk("moved");
+            done();
+            break;
+          }
           case "plan artifact": {
             // agy in plan mode (agy 1.5.27): it asks before reading, writes its plan as a user-facing
             // artifact into its own brain folder, and is refused an edit in the project or a command.

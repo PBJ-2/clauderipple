@@ -1276,6 +1276,12 @@ test("agy's update_steps task list is a checklist whose live step is the entry i
     assert.doesNotMatch(served.text, /update_steps/);
     assert.deepEqual(lines[0], { line: "☐ Run the tests", step: { kind: "plan", target: "Run the tests" } }, "the entry in progress, not the first unchecked one");
     assert.equal(answer(served.text), "stepped");
+    // The step in progress moves from one open entry to another: the checklist reads the same and is
+    // not repeated, but the live step follows.
+    lines.length = 0;
+    const moved = await serve(adapter, request(cwd, [user("update steps moved")], { stream: true }), { who: { session: "s-moved" } });
+    assert.equal(progress(moved.text), "Plan:\n☑ Read the files\n☐ Write the fix\n☐ Run the tests");
+    assert.deepEqual(lines.filter((l) => l.line).map((l) => l.step?.target), ["Run the tests", "Write the fix"]);
   } finally {
     await pool.close();
   }
