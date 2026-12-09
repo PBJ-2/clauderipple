@@ -380,6 +380,11 @@ async function plainAgent() {
         break;
       }
       case "session/set_mode":
+        // agy without the OS terminal sandbox refuses `auto` (seen once in nine live probes, 2026-12-09).
+        if (params.modeId === "auto" && fs.existsSync(path.join(state, "no-auto"))) {
+          fail(id, { code: -32603, message: "Auto mode is not available: it needs the OS terminal sandbox, which could not be started" });
+          break;
+        }
         current.mode = params.modeId;
         answer(id, {});
         update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });

@@ -903,6 +903,23 @@ test("plan mode runs agy in plan mode and denies its permission requests; otherw
   }
 });
 
+test("agy refusing auto mode (no terminal sandbox) runs the turn in accept-edits instead of failing it, and is not asked again", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "no-auto"), "");
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    assert.equal(first.status, 200, first.text);
+    assert.equal(info(first.text).mode, "accept-edits");
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), user("permission")]));
+    assert.equal(second.status, 200, second.text);
+    assert.equal(agyLog().filter((e) => e.permission).at(-1)!.permission, "yes", "still allowed as in auto");
+    assert.deepEqual(agyLog().filter((e) => e.method === "session/set_mode").map((e) => e.modeId), ["auto", "accept-edits"], "auto is not asked again on the warm session");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("what agy does is shown as progress lines between its text, never as output dumps", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

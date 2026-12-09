@@ -799,7 +799,8 @@ export class AntigravityAgentAdapter {
         await session.create(signal);
       }
       if (!key) this.pool.hold(session);
-      await session.configure(agyModel, effort, mode, signal);
+      const configured = await session.configure(agyModel, effort, mode, signal);
+      if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);
       // Claimed before the prompt goes out: a crash from here on leaves a record that never matches.
       // Unsaved, this session is not continued later (`claim`); it is a fresh one with replay, or the
       // one claimed above.

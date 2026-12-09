@@ -2755,7 +2755,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   that process. A restore resets model, thought level and mode (measured), so after every
   `session/new`/`resume`/`load` the router sets the model (`agy-` prefix off), `thought_level` (the
   request's effort clamped to the model's levels — Gemini low…xhigh, Claude low…high; `max` → the top;
-  none → agy's default) and the mode; a warm session gets only what changed.
+  none → agy's default) and the mode; a warm session gets only what changed. agy can refuse `auto`
+  ("Auto mode is not available: it needs the OS terminal sandbox…", once in nine live probes on
+  2026-12-09); the session then takes `accept-edits` instead (logged as a warning, not asked for `auto`
+  again by that process) and the turn runs — the router still allows what agy asks, as in `auto`. A
+  refusal that is a stall, or a client that left, still fails as any setup request does.
 - **Concurrency.** A per-conversation lock: a second request for the same key waits (a client retry
   while the first settles). A client that disconnects gets `session/cancel` (a notification); the prompt
   must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live

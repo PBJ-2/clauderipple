@@ -10,6 +10,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
+import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
 import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
 
@@ -26,6 +27,12 @@ const RESTORE_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 1_500;
 /** How long any one setup request may take before the process is given up on. */
 export const SETUP_TIMEOUT_MS = 30_000;
+/** The mode a session takes when agy refuses `auto` (`configure`). */
+const AUTO_FALLBACK = "accept-edits";
+
+function redactMessage(error: unknown): string {
+  return redactErrorText(redactTokenLike(error instanceof Error ? error.message : String(error)), [], 200);
+}
 
 type Connection = {
   agent: {
@@ -80,6 +87,8 @@ export class AgySession {
   private mode: string | undefined;
   private model: string | undefined;
   private thought: string | undefined;
+  /** agy refused `auto` in this process: `accept-edits` is set instead without asking again. */
+  private autoRefused = false;
   /** The running turn's hooks; between turns agy's notifications (a load's replay) go nowhere. */
   hooks: TurnHooks | undefined;
   /** Session-local loopback MCP server for main-session worker delegation, closed with this process. */
@@ -250,8 +259,14 @@ export class AgySession {
    * Put the session in `model`, `effort` and `mode`. A session just opened has agy's defaults (a
    * restore resets all three, measured), so each is compared with what agy last reported and set
    * when it differs. The thought levels are the selected model's (Claude: low…high; Gemini: low…xhigh).
+   *
+   * agy can refuse `auto` ("Auto mode is not available: it needs the OS terminal sandbox…", once in
+   * nine probes on 2026-12-09). Failing the turn for it cost the person the turn; `accept-edits` is the
+   * nearest mode (edits run unasked, commands ask, and the router allows what `auto` would), so the
+   * session falls back to it and says so (`modeFallback`). A refused `auto` is not asked again in this
+   * process. A request agy never answered, or a client that left, still fails as before.
    */
-  async configure(model: string, effort: string | undefined, mode: AgyMode, signal?: AbortSignal): Promise<void> {
+  async configure(model: string, effort: string | undefined, mode: AgyMode, signal?: AbortSignal): Promise<{ modeFallback?: string }> {
     const id = this.sessionId!;
     const models = selector(this.options, "model");
     if (models && !models.values.some((value) => value.value === model)) throw new AgyModelMissing(`Antigravity does not offer model ${model}. Check the connection's model list.`);
@@ -269,16 +284,28 @@ export class AgySession {
         this.thought = value;
       }
     }
-    if (this.mode !== mode) {
-      const option = selector(this.options, "mode");
-      if (this.modes.includes(mode) || !option) {
-        await this.setup("session/set_mode", { sessionId: id, modeId: mode }, signal);
-      } else {
-        const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: id, configId: option.id, value: mode }, signal);
-        this.remember(changed.configOptions);
-      }
-      this.mode = mode;
+    const wanted = mode === "auto" && this.autoRefused ? AUTO_FALLBACK : mode;
+    if (this.mode === wanted) return {};
+    try {
+      await this.setMode(wanted, signal);
+      return {};
+    } catch (error) {
+      if (wanted !== "auto" || signal?.aborted || error instanceof AgySetupStalled || !this.alive) throw error;
+      this.autoRefused = true;
+      await this.setMode(AUTO_FALLBACK, signal);
+      return { modeFallback: `${redactMessage(error)}; using ${AUTO_FALLBACK}` };
     }
+  }
+
+  private async setMode(mode: string, signal?: AbortSignal): Promise<void> {
+    const option = selector(this.options, "mode");
+    if (this.modes.includes(mode) || !option) {
+      await this.setup("session/set_mode", { sessionId: this.sessionId!, modeId: mode }, signal);
+    } else {
+      const changed = await this.setup<{ configOptions?: SessionConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId!, configId: option.id, value: mode }, signal);
+      this.remember(changed.configOptions);
+    }
+    this.mode = mode;
   }
 
   /** The current mode, as last set or reported. */
