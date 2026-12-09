@@ -615,6 +615,24 @@ export function stepInfo(kind: unknown, title: unknown, locations: unknown, summ
   return { kind: typeof kind === "string" && kind ? kind : "other", ...(target ? { target } : {}), ...(summary ? { summary: oneLine(summary) } : {}) };
 }
 
+/** A finished command's words for one that went on in the background. */
+const WENT_BACKGROUND = /\b(?:running in the background|background (?:task|command|process)|still running)\b/i;
+
+/**
+ * Whether an `execute` call leaves a command of agy's running past its turn (agy 1.5.27's `run_command`:
+ * `IsDaemon` "for long-running support processes … dev servers, file watchers"; a command that outlives
+ * `WaitMsBeforeAsync` "continues running in the background as a task"): a daemon, or a finished call
+ * whose output says it went on in the background. A call with `WaitMsBeforeAsync` that never settles
+ * within the turn is counted by the caller.
+ */
+export function leavesBackground(rawInput: unknown, update: { status?: unknown; rawOutput?: unknown; content?: unknown }): boolean {
+  if (rawInput && typeof rawInput === "object" && (rawInput as { IsDaemon?: unknown }).IsDaemon === true) return true;
+  if (update.status !== "completed") return false;
+  const raw = update.rawOutput;
+  const text = typeof raw === "string" ? raw : raw && typeof raw === "object" && typeof (raw as { output?: unknown }).output === "string" ? (raw as { output: string }).output : "";
+  return WENT_BACKGROUND.test(text) || WENT_BACKGROUND.test(failureText({ content: update.content }));
+}
+
 /** How many of a finished command's last output lines the thinking block keeps. */
 const OUTPUT_TAIL = 5;
 

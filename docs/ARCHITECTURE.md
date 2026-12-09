@@ -2779,7 +2779,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 - **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
   process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
   `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy
-  variable pointing at this router). Warm for 10 minutes after a turn, at most 8 idle. A cold
+  variable pointing at this router). Warm for 10 minutes after a turn, at most 8 idle. **Background
+  commands (2026-12-10):** closing the process ends the commands agy left running (a dev server). A
+  turn that leaves one — an `execute` call with `rawInput.IsDaemon: true`, a completed one whose output
+  says it went on in the background, or one with `WaitMsBeforeAsync` that never settled within the turn
+  — keeps its idle process up to 2 hours from that turn's end instead of 10 minutes (logged), and the
+  8-idle cap closes such a process only when no other idle one is left to close. A restart still ends
+  them. A cold
   conversation is reopened with `session/resume {sessionId, cwd}` (agy 1.5.26: ~2 s, memory and cache
   kept), else `session/load {sessionId, cwd, mcpServers: []}` (its replayed history is ignored), else a
   fresh session with replay. Only a resume that agy answered with an error falls through to load: a

@@ -614,6 +614,19 @@ async function plainAgent() {
             }, 20);
             break;
           }
+          case "dev server":
+          case "async command":
+            // agy 1.5.27's run_command: a daemon (IsDaemon) keeps running as a background task; a command
+            // past its WaitMsBeforeAsync goes on in the background and its call is not settled in the turn.
+            if (scenario === "dev server") {
+              update({ sessionUpdate: "tool_call", toolCallId: "b1", title: "npm run dev", kind: "execute", status: "in_progress", rawInput: { CommandLine: "npm run dev", IsDaemon: true, WaitMsBeforeAsync: 3000 } });
+              update({ sessionUpdate: "tool_call_update", toolCallId: "b1", status: "completed", rawOutput: { output: "Command is running in the background" } });
+            } else {
+              update({ sessionUpdate: "tool_call", toolCallId: "b2", title: "npm run build", kind: "execute", status: "in_progress", rawInput: { CommandLine: "npm run build", WaitMsBeforeAsync: 500 } });
+            }
+            chunk("started");
+            done();
+            break;
           case "titled slow":
             // agy names the session a little into its first prompt (agy 1.5.27: about a second).
             chunk("naming");

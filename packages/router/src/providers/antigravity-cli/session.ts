@@ -101,6 +101,11 @@ export class AgySession {
    */
   title: string | undefined;
   onTitle: ((title: string) => void) | undefined;
+  /**
+   * Until when this process is kept although idle: a turn left commands of agy's running in the
+   * background (a dev server), which go with the process. 0 when none were seen.
+   */
+  backgroundUntil = 0;
   stderr = "";
   exited = false;
   readonly exit: Promise<void>;

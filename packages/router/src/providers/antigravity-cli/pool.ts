@@ -127,8 +127,20 @@ export class AgyPool {
     }
     clearTimeout(this.idle.get(key));
     this.idle.delete(key);
-    this.idle.set(key, setTimeout(() => this.expire(key, session), this.timings.idleMs).unref());
-    while (this.idle.size > this.timings.maxIdle) this.expire(this.idle.keys().next().value!);
+    // A process whose agy left commands running in the background (a dev server) is kept until its
+    // bound (`backgroundUntil`) rather than the idle window: closing it ends them.
+    const delay = Math.max(this.timings.idleMs, session.backgroundUntil - Date.now());
+    this.idle.set(key, setTimeout(() => this.expire(key, session), delay).unref());
+    while (this.idle.size > this.timings.maxIdle) this.expire(this.evictable());
+  }
+
+  /** The idle conversation to close first: the oldest without background commands, else the oldest. */
+  private evictable(): string {
+    const now = Date.now();
+    for (const key of this.idle.keys()) {
+      if ((this.lives.get(key)?.backgroundUntil ?? 0) <= now) return key;
+    }
+    return this.idle.keys().next().value!;
   }
 
   /** Stop `session` now (a stuck turn): the conversation keeps its binding, not its process. */

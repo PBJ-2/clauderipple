@@ -1183,6 +1183,26 @@ test("a step line goes when its tool completes or fails, not when agy next write
   }
 });
 
+test("an idle agy whose commands still run in the background (a dev server) is kept past the idle window, up to its bound", async () => {
+  const { adapter, pool } = rig({ idleMs: 200, backgroundMs: 900 });
+  const cwd = workdir();
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const pidOf = (prompt: string): number => agyLog().find((e) => e.prompt === prompt)!.pid;
+  try {
+    await serve(adapter, request(cwd, [user("hello")]), { who: { session: "s-plain" } });
+    await serve(adapter, request(cwd, [user("dev server")]), { who: { session: "s-dev" } });
+    await serve(adapter, request(cwd, [user("async command")]), { who: { session: "s-async" } });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(alive(pidOf("hello")), false, "a plain idle session goes after the idle window");
+    assert.equal(alive(pidOf("dev server")), true, "a daemon keeps its agy");
+    assert.equal(alive(pidOf("async command")), true, "so does a command that went on past its wait");
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(alive(pidOf("dev server")), false, "but not past the bound");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a finished command leaves its exit code and last few output lines in the thinking block, never in the live step", async () => {
   const steps: (string | null)[] = [];
   class Recorder extends AgentProgress {
