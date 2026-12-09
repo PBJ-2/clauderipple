@@ -198,18 +198,32 @@ function textOfSystem(system: unknown): string {
 const PLAN_MODE = /\bPlan mode (?:is |still )?active\b/;
 
 /**
- * Whether Claude Code is in plan mode for this turn: its system prompt, or a `<system-reminder>` of
- * the newest user message, says so. Text the person typed does not count.
+ * Whether Claude Code is in plan mode for this turn: its system prompt, a `<system-reminder>` of
+ * the newest user message, or a `role: "system"` message adjacent to the newest user turn (Claude
+ * Code 2.1.339's system channel) says so. Text the person typed does not count, and earlier turns'
+ * system messages do not carry over once plan mode ends.
  */
 export function planModeActive(json: { system?: unknown; messages?: unknown }): boolean {
   if (PLAN_MODE.test(textOfSystem(json.system))) return true;
-  const at = newestUserIndex(json.messages);
+  if (!Array.isArray(json.messages)) return false;
+  const list = json.messages as Message[];
+  const at = newestUserIndex(list);
   if (at < 0) return false;
-  const reminders: string[] = [];
-  for (const block of blocksOf((json.messages as Message[])[at]!.content)) {
-    if (block.type === "text" && typeof block.text === "string") reminders.push(...(block.text.match(REMINDER) ?? []));
+  for (const block of blocksOf(list[at]!.content)) {
+    if (block.type !== "text" || typeof block.text !== "string") continue;
+    for (const reminder of block.text.match(REMINDER) ?? []) {
+      if (PLAN_MODE.test(reminder)) return true;
+    }
   }
-  return reminders.some((reminder) => PLAN_MODE.test(reminder));
+  const hasPlanInSystem = (message: Message | undefined): boolean =>
+    !!message && blocksOf(message.content).some((block) => block.type === "text" && typeof block.text === "string" && PLAN_MODE.test(block.text));
+  for (let i = at + 1; i < list.length && list[i]?.role === "system"; i++) {
+    if (hasPlanInSystem(list[i])) return true;
+  }
+  for (let i = at - 1; i >= 0 && list[i]?.role === "system"; i--) {
+    if (hasPlanInSystem(list[i])) return true;
+  }
+  return false;
 }
 
 /** Active eager-delegation directive carried on the newest turn's hidden context. */
@@ -462,6 +476,17 @@ export function stepToolLine(kind: unknown, title: unknown, summary?: string): s
   return toolLine(kind, summary ?? (typeof title === "string" ? shortTitle(title) : title));
 }
 
+/**
+ * The structured live step for a tool call: its ACP kind, the short object it works on (the base name of
+ * `locations[0].path`, else the title shortened; never a full path) and agy's summary when given.
+ */
+export function stepInfo(kind: unknown, title: unknown, locations: unknown, summary?: string): StepInfo {
+  const path = Array.isArray(locations) ? (locations[0] as { path?: unknown } | undefined)?.path : undefined;
+  const base = typeof path === "string" ? path.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
+  const target = base ?? (typeof title === "string" && title.trim() ? oneLine(shortTitle(title)) : undefined);
+  return { kind: typeof kind === "string" && kind ? kind : "other", ...(target ? { target } : {}), ...(summary ? { summary: oneLine(summary) } : {}) };
+}
+
 /** A tool call that failed: its title and the first line of the error agy reported. */
 export function failedLine(title: string, error: string): string {
   const first = error.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
@@ -476,17 +501,6 @@ export function failureText(update: { content?: unknown; rawOutput?: unknown }):
     }
   }
   const raw = update.rawOutput;
-/**
- * The structured live step for a tool call: its ACP kind, the short object it works on (the base name of
- * `locations[0].path`, else the title shortened; never a full path) and agy's summary when given.
- */
-export function stepInfo(kind: unknown, title: unknown, locations: unknown, summary?: string): StepInfo {
-  const path = Array.isArray(locations) ? (locations[0] as { path?: unknown } | undefined)?.path : undefined;
-  const base = typeof path === "string" ? path.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
-  const target = base ?? (typeof title === "string" && title.trim() ? oneLine(shortTitle(title)) : undefined);
-  return { kind: typeof kind === "string" && kind ? kind : "other", ...(target ? { target } : {}), ...(summary ? { summary: oneLine(summary) } : {}) };
-}
-
   if (typeof raw === "string") return raw;
   if (raw && typeof raw === "object") {
     const error = (raw as { error?: unknown; message?: unknown }).error ?? (raw as { message?: unknown }).message;
