@@ -7,6 +7,9 @@
 // turn it answered; otherwise the history is replayed, as text, into a fresh session.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -300,6 +303,40 @@ export function sessionFolder(system: unknown, messages?: unknown, subagent = fa
   const worktree = found.find((env) => env.worktree);
   if (worktree) return worktree;
   return found[0] ?? {};
+}
+
+/**
+ * The folder a Claude Code session last worked in, from its own transcript on this host
+ * (`~/.claude/projects/<folder>/<session id>.jsonl`, every row carries `cwd`). The environment block
+ * is sent once, early in a conversation: a conversation rewound to its start no longer carries it,
+ * and the router forgets the folder it saw when it restarts, so such a session's turns were refused
+ * with "no working directory" (2026-12-09). Undefined when the id is not a session id, no transcript
+ * is found, or its last rows name no folder.
+ */
+export function transcriptCwd(sessionId: string, home = os.homedir()): string | undefined {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) return undefined;
+  const projects = path.join(home, ".claude", "projects");
+  let folders: string[];
+  try { folders = fs.readdirSync(projects); } catch { return undefined; }
+  for (const folder of folders) {
+    const file = path.join(projects, folder, `${sessionId}.jsonl`);
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(file, "r");
+      const size = fs.fstatSync(fd).size;
+      const length = Math.min(size, 256 * 1024);
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, size - length);
+      const rows = buffer.toString("utf8").split("\n");
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const match = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(rows[i]!);
+        if (!match) continue;
+        const dir = JSON.parse(`"${match[1]}"`) as string;
+        if (path.isAbsolute(dir)) return dir;
+      }
+    } catch { /* not this folder's */ } finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return undefined;
 }
 
 /** The folder `sessionFolder` reads for a main session: undefined when there is none, or none readable. */

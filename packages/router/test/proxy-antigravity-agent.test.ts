@@ -54,7 +54,7 @@ function freePort(): Promise<number> {
 
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
-type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number };
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
 
 /** `deadUpstream`: Claude's upstream is a closed local port, so a request that wrongly reaches it never leaves the machine. */
@@ -76,6 +76,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     home,
     requests,
     agentDir: path.join(home, "agents"),
+    claudeHome: home,
     antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000 },
     ...(deadUpstream ? { upstreamAgent: Object.assign(new https.Agent(), { createConnection: () => tls.connect({ host: "127.0.0.1", port: deadPort }) }) } : {}),
   });
@@ -97,7 +98,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
       ],
     });
     const headers = [
-      "x-claude-code-session-id: s1",
+      `x-claude-code-session-id: ${opts.session ?? "s1"}`,
       ...(opts.agentId ? [`x-claude-code-agent-id: ${opts.agentId}`] : []),
       ...(opts.requestClass ? [`x-claude-code-request-class: ${opts.requestClass}`] : []),
     ].join("\r\n");
@@ -141,6 +142,24 @@ test("the main session's turn and a subagent's turn both run on the Antigravity 
     const rows = r.records().filter((row) => row.kind === "messages");
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && row.subagent));
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && !row.subagent));
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a main turn whose request names no folder (a conversation rewound to its start, after a router restart) runs in the folder its own transcript names", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    const session = "ce47a0fa-23dc-4a27-a65f-f2651be26437";
+    const unknown = await r.send("agy-gemini-4-neon", { environment: "none", session });
+    assert.equal(unknown.status, 400, "no transcript: refused, nothing runs");
+    assert.match(unknown.body, /no working directory/);
+    const project = path.join(r.home, ".claude", "projects", "-work");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, `${session}.jsonl`), `${JSON.stringify({ type: "user", cwd: "/elsewhere-old", sessionId: session })}\n${JSON.stringify({ type: "assistant", cwd: r.work, sessionId: session })}\n`);
+    const main = await r.send("agy-gemini-4-neon", { environment: "none", session, task: "tool" });
+    assert.equal(main.status, 200, main.body);
+    assert.equal(fs.readFileSync(path.join(r.work, "notes.txt"), "utf8"), "edited by agy\n", "agy ran in the transcript's latest folder");
   } finally {
     await r.stop();
   }

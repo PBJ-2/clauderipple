@@ -57,7 +57,7 @@ import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
-import { workingDirectory } from "./providers/antigravity-cli/transcript.ts";
+import { transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -297,6 +297,8 @@ export type ProxyDeps = {
   claudeLoginKey?: () => string | undefined;
   /** Where agent definitions are read from. Defaults to `~/.claude/agents`; tests inject a tmp dir. */
   agentDir?: string;
+  /** The home whose `.claude/projects` transcripts name a session's folder (`transcriptCwd`). Defaults to the user's; tests inject a tmp dir. */
+  claudeHome?: string;
   /** TLS dialer for absolute-form proxy requests. Production uses node:tls; integration tests inject a local CA. */
   tlsConnect?: (options: tls.ConnectionOptions) => tls.TLSSocket;
   /** Native Anthropic upstream seams for integration tests; production always uses port 443 and the default agent. */
@@ -1968,7 +1970,16 @@ export class Proxy {
                 ...(subagent ? { agentId: agentId as string } : {}),
                 ...(record.conversation ? { conversation: record.conversation } : {}),
                 ...(route.kind === "compaction" ? { compaction: true } : {}),
-                ...(record.session && this.sessionDirs.has(record.session) ? { sessionCwd: this.sessionDirs.get(record.session)! } : {}),
+                ...(record.session ? (() => {
+                  // A session whose requests no longer carry the environment block (rewound to its start)
+                  // and that the router has not seen since it restarted: its own transcript names its folder.
+                  let dir = this.sessionDirs.get(record.session);
+                  if (!dir && !subagent) {
+                    dir = transcriptCwd(record.session, this.deps.claudeHome);
+                    if (dir) this.sessionDirs.set(record.session, dir);
+                  }
+                  return dir ? { sessionCwd: dir } : {};
+                })() : {}),
               });
               // 400 is a request this provider cannot take (no task text, no working directory): not
               // the provider's health; nor is agy's give-up notice, which is this request's content.
