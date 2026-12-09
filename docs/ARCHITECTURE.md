@@ -2929,7 +2929,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   a turn that starts after the last look is cut by the drain. The wait holds **no service lock**, so a
   second `restart --force` or an install runs during it; when the router that answers is no longer the
   one it waited for (`pid` changed: another restart replaced it), it stops without restarting again.
-  `--force` skips the wait. A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
+  `--force` skips the wait. A look that fails (no answer, a timeout) is not "no turn": it is looked at
+  again, and after 3 failures in a row the restart goes ahead only when nothing answers the router's
+  `/api/status` either (it is down); a router that answers but whose turns cannot be read is **not**
+  restarted ("! not restarted: … `clauderipple restart --force` restarts anyway", exit 1). A router
+  from before the endpoint (404) is restarted without waiting, saying so. A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
   once** and only logs the agy turns it may cut: a router-side wait (tried in 74340b02) was killed
   undrained by installers that stop the router on their own deadline — the macOS installer's bootout
   (launchd `ExitTimeOut` 120 s), the Windows installer's shutdown request with a hard stop at 100 s

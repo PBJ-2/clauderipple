@@ -168,12 +168,37 @@ export type RestartOptions = {
 /**
  * What the router says of its Antigravity agent turns (`GET /api/restart`, ARCHITECTURE §4d-iii
  * "Restarts"): how many run, which process answers (null when it does not say), and the turns as
- * one phrase. Null when nothing answers or an older router has no such endpoint.
+ * one phrase.
  */
 export type RestartState = { agyTurns: number; pid: number | null; turns: string };
 
-export function readRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartState | null {
+/**
+ * One look at `GET /api/restart`: the state; "unsupported" when the router answers 404 (a version from
+ * before the endpoint); null when the look failed (no answer, a timeout, anything unreadable).
+ */
+export type RestartLook = RestartState | "unsupported" | null;
+
+/** One read of the restart endpoint, in a child process like probeStatus; "missing" for a 404. Injected in tests. */
+export type RestartProbe = (url: string, timeoutMs: number) => Record<string, unknown> | "missing" | null;
+
+/** Exit code of the probe child for a 404. */
+const MISSING_EXIT = 3;
+
+export const probeRestart: RestartProbe = (url, timeoutMs) => {
+  try {
+    const rt = runtime();
+    const script = `fetch(${JSON.stringify(url)}, {signal: AbortSignal.timeout(${timeoutMs})}).then(async r => { if (r.status === 404) process.exit(${MISSING_EXIT}); if (!r.ok) process.exit(1); const s = await r.json(); process.stdout.write(JSON.stringify(s)); }).catch(() => process.exit(1));`;
+    const out = execFileSync(rt.node, ["-e", script], { env: { ...process.env, ...rt.env }, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: timeoutMs + 1_000 }).toString();
+    const parsed = JSON.parse(out) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch (error) {
+    return (error as { status?: unknown }).status === MISSING_EXIT ? "missing" : null;
+  }
+};
+
+export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart): RestartLook {
   const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
+  if (state === "missing") return "unsupported";
   if (!state || typeof state.agyTurns !== "number") return null;
   const pid = Number(state.pid);
   return { agyTurns: state.agyTurns, pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
@@ -181,15 +206,27 @@ export function readRestartState(home: string = homeDir(), probe: StatusProbe = 
 
 /** The longest `clauderipple restart` waits for Antigravity agent turns before it restarts anyway. */
 export const AGY_WAIT_MS = 30 * 60_000;
+/** Failed looks in a row after which the wait stops looking (a router that is down, or hung). */
+export const AGY_LOOK_FAILURES = 3;
 
 /**
  * How a wait for Antigravity agent turns ended. "clear": none runs; "cap": AGY_WAIT_MS passed with
  * turns still running; "replaced": the router that had them is no longer the one answering (another
- * restart replaced it meanwhile).
+ * restart replaced it meanwhile); "unsupported": an older router that does not report them; "down":
+ * the looks kept failing and nothing answers the router's status either; "unreadable": the looks
+ * kept failing while the router still answers, so a restart could cut a live turn.
  */
-export type AgyWaitEnd = "clear" | "cap" | "replaced";
+export type AgyWaitEnd = "clear" | "cap" | "replaced" | "unsupported" | "down" | "unreadable";
 
-export type AgyWaitOptions = { onProgress?: (msg: string) => void; waitMs?: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => void };
+export type AgyWaitOptions = {
+  onProgress?: (msg: string) => void;
+  waitMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+  /** Whether anything answers the router's status, asked once the looks have failed AGY_LOOK_FAILURES times. */
+  answers?: () => boolean;
+};
 
 /**
  * Before a restart asks the router to drain: while the router reports Antigravity agent turns in
@@ -197,8 +234,12 @@ export type AgyWaitOptions = { onProgress?: (msg: string) => void; waitMs?: numb
  * once on any shutdown request, because installers stop it on a deadline of their own; this wait is
  * the restart command's alone, and it holds no service lock, so a `restart --force` (or any other
  * service operation) runs meanwhile. A turn that starts after the last look is cut by the drain.
+ *
+ * A failed look is not "no turn": it is looked at again, and after AGY_LOOK_FAILURES in a row the
+ * wait ends "down" when nothing answers the router's status (the restart then brings it back) and
+ * "unreadable" otherwise (the caller does not restart; `--force` does).
  */
-export function waitForAgyTurns(readState: () => RestartState | null, opts: AgyWaitOptions = {}): AgyWaitEnd {
+export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptions = {}): AgyWaitEnd {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
   const waitMs = opts.waitMs ?? AGY_WAIT_MS;
@@ -207,15 +248,43 @@ export function waitForAgyTurns(readState: () => RestartState | null, opts: AgyW
   const t0 = now();
   let lastTick = -1;
   let firstPid: number | null | undefined;
+  let failures = 0;
+  let seen = 0;
+  let next: RestartLook | undefined;
   for (;;) {
-    const state = readState();
-    const turns = state?.agyTurns ?? 0;
-    if (state && firstPid === undefined) firstPid = state.pid;
-    if (state && firstPid && state.pid && state.pid !== firstPid) {
+    const state = next !== undefined ? next : readState();
+    next = undefined;
+    if (state === "unsupported") {
+      opts.onProgress?.("the running router does not report Antigravity agent turns (an older version); restarting without waiting");
+      return "unsupported";
+    }
+    if (state === null) {
+      if (++failures >= AGY_LOOK_FAILURES) {
+        if (!(opts.answers?.() ?? true)) {
+          opts.onProgress?.("the router does not answer; restarting");
+          return "down";
+        }
+        // It answers now: a router that was just relaunched (another restart) has only now come up.
+        const again = readState();
+        if (again !== null) {
+          next = again;
+          continue;
+        }
+        opts.onProgress?.(`could not read the router's Antigravity agent turns ${failures + 1} times in a row${seen ? ` (${seen} were running)` : ""}; not restarting, so as not to cut them. \`clauderipple restart --force\` restarts anyway`);
+        return "unreadable";
+      }
+      sleep(pollMs);
+      continue;
+    }
+    failures = 0;
+    const turns = state.agyTurns;
+    if (firstPid === undefined) firstPid = state.pid;
+    if (firstPid && state.pid && state.pid !== firstPid) {
       opts.onProgress?.("the router was replaced meanwhile (another restart); not restarting it again");
       return "replaced";
     }
     if (turns <= 0) return "clear";
+    seen = turns;
     const elapsed = now() - t0;
     if (elapsed >= waitMs) {
       opts.onProgress?.(`${turns} Antigravity agent turn(s) still running after ${minutes} min; restarting now, which cuts them`);

@@ -9,7 +9,7 @@ import * as launchd from "./launchd.ts";
 import * as schtasks from "./schtasks.ts";
 import * as systemd from "./systemd.ts";
 import type { AgentRemove, AgentRestart, AgentStart, AgentStop, Ownership } from "./ownership.ts";
-import { type AgyWaitOptions, type RestartState, type RouterIdentity, adminUrl, awaitIdentity, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
+import { type AgyWaitOptions, type RestartLook, type RouterIdentity, adminUrl, awaitIdentity, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
 import { runtime } from "./runtime.ts";
 import { windowsPowerShellEnv } from "./windows-powershell.ts";
 
@@ -406,8 +406,12 @@ export function restartAgent(opts: { waitMs?: number; onProgress?: (msg: string)
   return isLinux ? systemd.restartAgent(home, opts) : launchd.restartAgent(home, opts);
 }
 
-/** A restart's result, or "replaced": another restart replaced the router while this one waited. */
-export type RestartRouterResult = RestartResult | "replaced";
+/**
+ * A restart's result; "replaced": another restart replaced the router while this one waited;
+ * "agy-unreadable": the router answers but its Antigravity agent turns could not be read, so it was
+ * not restarted (a restart could cut a live turn).
+ */
+export type RestartRouterResult = RestartResult | "replaced" | "agy-unreadable";
 
 /**
  * `clauderipple restart`: first wait for the Antigravity agent turns in progress (up to 30 min,
@@ -418,13 +422,18 @@ export type RestartRouterResult = RestartResult | "replaced";
  */
 export function restartRouter(
   opts: { waitMs?: number; onProgress?: (msg: string) => void; home?: string; force?: boolean } = {},
-  deps: { readState?: () => RestartState | null; restart?: () => RestartResult; agyWait?: AgyWaitOptions } = {},
+  deps: { readState?: () => RestartLook; restart?: () => RestartResult; agyWait?: AgyWaitOptions } = {},
 ): RestartRouterResult {
   const { force, ...restartOpts } = opts;
   const home = opts.home ?? homeDir();
   if (!force) {
-    const end = waitForAgyTurns(deps.readState ?? (() => readRestartState(home)), { ...(opts.onProgress ? { onProgress: opts.onProgress } : {}), ...deps.agyWait });
+    const end = waitForAgyTurns(deps.readState ?? (() => readRestartState(home)), {
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+      answers: () => probeRouter(home, { expectedPid: null }).state !== "absent",
+      ...deps.agyWait,
+    });
     if (end === "replaced") return "replaced";
+    if (end === "unreadable") return "agy-unreadable";
   }
   return (deps.restart ?? (() => restartAgent(restartOpts)))();
 }

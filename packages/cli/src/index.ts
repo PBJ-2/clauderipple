@@ -843,8 +843,12 @@ async function dispatchCommand(): Promise<void> {
     case "restart": {
       // Waits for Antigravity agent turns first (up to 30 min, no service lock held); `--force` does not.
       const r = restartRouter({ onProgress: (m) => console.log(`  ${m}`), force: flag("force") });
-      console.log(r === "replaced" ? "✓ router already restarted by another restart while this one waited" : describeRestart(r));
-      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown") process.exitCode = 1;
+      console.log(
+        r === "replaced" ? "✓ router already restarted by another restart while this one waited"
+        : r === "agy-unreadable" ? "! not restarted: whether Antigravity agent turns are running could not be read. `clauderipple restart --force` restarts anyway"
+        : describeRestart(r),
+      );
+      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown" || r === "agy-unreadable") process.exitCode = 1;
       break;
     }
     case "stop": {

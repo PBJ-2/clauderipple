@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { renderUnit, unitName, unitPath, unitOwnership, installAgent, startAgent, restartAgent, stopAgent, removeAgent, agentState } from "../src/systemd.ts";
 import { desktopClaudeCodeDirs, latestDesktopClaude } from "../src/claude-auth.ts";
 import { configLibraryDir } from "../src/picker.ts";
-import { waitForAgyTurns } from "../src/router-state.ts";
+import { probeRestart, waitForAgyTurns } from "../src/router-state.ts";
 import { restartRouter } from "../src/supervisor.ts";
 
 const cli = path.resolve(import.meta.dirname, "../src/index.ts");
@@ -200,6 +200,68 @@ test("a restart whose router was replaced while it waited does not restart again
   let looked = 0;
   assert.equal(restartRouter({ force: true }, { readState: () => { looked++; return { agyTurns: 3, pid: 1, turns: "" }; }, restart }), "drained");
   assert.equal(looked, 0, "--force restarts at once");
+});
+
+// A look that fails (a timeout, a refused connection) is not "no agy turn": one such look once ended the
+// wait and restarted into a live turn.
+const turnsSeq = (seq: Array<number | null | "unsupported">) => () => {
+  const next = seq.length > 1 ? seq.shift()! : seq[0]!;
+  return typeof next === "number" ? { agyTurns: next, pid: 7, turns: "" } : next;
+};
+
+test("a failed look does not end the wait for agy turns: it looks again", () => {
+  let restarted = 0;
+  let looks = 0;
+  const seq = turnsSeq([1, null, 1, 0]);
+  const result = restartRouter({}, { readState: () => { looks++; return seq(); }, restart: () => { restarted++; return "drained"; }, agyWait: { ...virtualWait(), answers: () => true } });
+  assert.equal(result, "drained");
+  assert.equal(looks, 4, "the failed look was followed by more, not by the restart");
+  assert.equal(restarted, 1);
+});
+
+test("looks that keep failing while the router answers end the wait without a restart, saying so", () => {
+  let restarted = 0;
+  const said: string[] = [];
+  const result = restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq([2, null]), restart: () => { restarted++; return "drained"; }, agyWait: { ...virtualWait(), answers: () => true } });
+  assert.equal(result, "agy-unreadable");
+  assert.equal(restarted, 0, "never restarted into the turns it last saw");
+  assert.match(said.at(-1)!, /^could not read the router's Antigravity agent turns 4 times in a row \(2 were running\); not restarting, so as not to cut them\. `clauderipple restart --force` restarts anyway$/);
+});
+
+test("a router that is truly down, or too old to report agy turns, is restarted without waiting", () => {
+  let restarted = 0;
+  const restart = () => { restarted++; return "drained" as const; };
+  const said: string[] = [];
+  assert.equal(restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq([null]), restart, agyWait: { ...virtualWait(), answers: () => false } }), "drained");
+  assert.match(said.at(-1)!, /^the router does not answer; restarting$/);
+  assert.equal(restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq(["unsupported"]), restart, agyWait: virtualWait() }), "drained");
+  assert.match(said.at(-1)!, /does not report Antigravity agent turns \(an older version\); restarting without waiting/);
+  assert.equal(restarted, 2);
+});
+
+test("a look at /api/restart tells an older router (404) from a failed look", async () => {
+  // The probe blocks this process while its child asks, so the router stand-in is a process of its own.
+  const routerCode = `require("node:http").createServer((req, res) => {
+    if (req.url === "/old/api/restart") { res.writeHead(404).end(); return; }
+    if (req.url === "/broken/api/restart") { res.writeHead(500).end(); return; }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agyTurns: 1, pid: 99, turns: "main 5s" }));
+  }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`;
+  const { spawn } = await import("node:child_process");
+  const router = spawn(process.execPath, ["-e", routerCode], { stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    const port = await new Promise<number>((resolve) => router.stdout.once("data", (chunk: Buffer) => resolve(Number(String(chunk).trim()))));
+    const look = (p: string) => probeRestart(`http://127.0.0.1:${port}${p}/api/restart`, 3_000);
+    assert.deepEqual(look(""), { agyTurns: 1, pid: 99, turns: "main 5s" });
+    assert.equal(look("/old"), "missing");
+    assert.equal(look("/broken"), null);
+  } finally {
+    router.kill();
+  }
+  const closed = net.createServer();
+  await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const gone = (closed.address() as net.AddressInfo).port;
+  await new Promise((resolve) => closed.close(resolve));
+  assert.equal(probeRestart(`http://127.0.0.1:${gone}/api/restart`, 500), null, "nothing answers: a failed look, not an older router");
 });
 
 test("the wait for agy turns ends at its cap and then restarts, saying it cuts them", () => {
