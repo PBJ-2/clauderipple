@@ -43,7 +43,7 @@ export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep, type StepInfo } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 export { agyConversationsDir, type AgyCall } from "./generations.ts";
-export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions } from "./workers.ts";
+export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, DEFAULT_MCP_WAIT_MS, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions, type WorkerWaitResult } from "./workers.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
 
@@ -726,6 +726,9 @@ export class AntigravityAgentAdapter {
     const onClose = (): void => { if (!res.writableEnded) disconnected.abort(new Error("client disconnected")); };
     res.on("close", onClose);
     const signal = disconnected.signal;
+    const turnWorkers = new AbortController();
+    const onTurnDisconnect = (): void => { turnWorkers.abort(signal.reason); };
+    signal.addEventListener("abort", onTurnDisconnect, { once: true });
     const reply = new Reply(res, json.stream === true, model, this.timings, () =>
       this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`));
     // The main session's turn tells the session's band what it is doing now; a worker's and a
@@ -820,8 +823,8 @@ export class AntigravityAgentAdapter {
       watch = this.watchCalls(session, replay, onCall);
       prompting = true;
       session.workerMcp?.setTurn({
-        signal,
-        onStep: (line, step) => reply.stepped(line, step),
+        signal: turnWorkers.signal,
+        onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
       });
       const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; });
@@ -897,6 +900,8 @@ export class AntigravityAgentAdapter {
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
     } finally {
       watch?.stop();
+      signal.removeEventListener("abort", onTurnDisconnect);
+      if (!turnWorkers.signal.aborted) turnWorkers.abort(new Error("turn ended"));
       session?.workerMcp?.setTurn(undefined);
       reply.stop();
       live?.progress.clear(live.session, reply);
@@ -953,12 +958,12 @@ export class AntigravityAgentAdapter {
       const summary = toolSummary(rawInput);
       if (summary) summaries.set(id, summary);
       if (kind !== undefined && kind !== null) kinds.set(id, kind);
+      if (Array.isArray(locations) && locations.length) places.set(id, locations);
       if (seen.has(id)) {
         if (typeof title === "string" && title) seen.set(id, title);
         return;
       }
       seen.set(id, typeof title === "string" && title ? title : "tool");
-      if (Array.isArray(locations) && locations.length) places.set(id, locations);
       act();
       flush();
       reply.stepped(toolLine(kind, title), stepOf(id));

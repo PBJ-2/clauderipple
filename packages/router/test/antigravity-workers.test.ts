@@ -233,7 +233,7 @@ test("AntigravityAgentAdapter delegates single + parallel workers across warm tu
     // Turn 1: fresh session -> delegate_worker
     const t1 = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-main" } });
     assert.equal(t1.outcome.status, 200);
-    assert.match(t1.text, /tools=delegate_worker,delegate_workers/);
+    assert.match(t1.text, /tools=delegate_worker,delegate_workers,wait_workers/);
     assert.match(t1.text, /REPORT\(Review patch\|standard\|review\)/);
 
     // Turn 2: warm session reuse -> delegate_workers runs 2 jobs concurrently in one poll batch
@@ -412,8 +412,86 @@ test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
   assert.equal(isWorkerMcpPermission({
     sessionId: "s",
     options: [],
+    toolCall: { toolCallId: "2b", title: "MCP Tool wait_workers", rawInput: { ServerName: "ripple", ToolName: "wait_workers" } },
+  }), true);
+  assert.equal(isWorkerMcpPermission({
+    sessionId: "s",
+    options: [],
     toolCall: { toolCallId: "3", title: "Write secret.txt", rawInput: { Path: "/etc/hosts" } },
   }), false);
+});
+
+test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes waiting across long runs", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 200 });
+  const mcp = await openWorkerMcp({ bridge, session: "s-long", cwd: "/work", waitMs: 60 });
+  const turn = new AbortController();
+  mcp.setTurn({ signal: turn.signal });
+  const stopMod = startFakeMod(bridge, "s-long", async (job) => {
+    const delay = job.description === "Fast" ? 15 : 140;
+    await new Promise((r) => setTimeout(r, delay));
+    return { ok: true, status: "completed", text: `done:${job.description}`, model: "gpt-6.2-sol@high" };
+  });
+  const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return r.json() as Promise<{ result?: { content?: { text: string }[]; isError?: boolean }; error?: { code: number; message: string } }>;
+  };
+  try {
+    // 1. Start 2 workers (15ms fast, 140ms slow) with 60ms wait slice -> returns Fast completed + Slow running
+    const first = await rpc("tools/call", {
+      name: "delegate_workers",
+      arguments: {
+        workers: [
+          { description: "Fast", task: "Quick check", tier: "light" },
+          { description: "Slow", task: "Deep review", tier: "hard" },
+        ],
+      },
+    });
+    assert.equal(first.result?.isError, false);
+    const firstText = first.result?.content?.[0]?.text ?? "";
+    assert.match(firstText, /\[Fast\] \(status: completed/);
+    assert.match(firstText, /done:Fast/);
+    assert.match(firstText, /\[Slow\] \(status: running \| job_id: (wk_[0-9a-f]+)/);
+    const jobId = /job_id: (wk_[0-9a-f]+)/.exec(firstText)![1]!;
+    // Slow worker is STILL alive and NOT cancelled after the first MCP call returned
+    assert.equal(bridge.hasInflight("s-long"), true);
+    assert.deepEqual(bridge.poll("s-long", [jobId]).cancelled, []);
+
+    // 2. Call wait_workers -> still running on second 60ms slice (~120ms), then completes on third (~140ms)
+    let waited = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    let waitedText = waited.result?.content?.[0]?.text ?? "";
+    if (/status: running/.test(waitedText)) {
+      waited = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+      waitedText = waited.result?.content?.[0]?.text ?? "";
+    }
+    assert.equal(waited.result?.isError, false);
+    assert.match(waitedText, /\[Slow\] \(status: completed/);
+    assert.match(waitedText, /done:Slow/);
+    assert.equal(bridge.hasInflight("s-long"), false);
+
+    // 3. Re-querying an already-collected or unknown job_id reports missing cleanly
+    const missing = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    assert.equal(missing.result?.isError, true);
+    assert.match(missing.result?.content?.[0]?.text ?? "", /status: missing/);
+
+    // 4. Worker that finishes during the gap between delegate_worker returning and wait_workers arriving is still collected
+    const gapCall = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "Slow", task: "Gap test", tier: "hard" } });
+    const gapText = gapCall.result?.content?.[0]?.text ?? "";
+    const gapId = /job_id: (wk_[0-9a-f]+)/.exec(gapText)![1]!;
+    await new Promise((r) => setTimeout(r, 140));
+    const collected = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [gapId] } });
+    assert.equal(collected.result?.isError, false);
+    assert.match(collected.result?.content?.[0]?.text ?? "", /done:Slow/);
+
+    // 5. Aborting the turn cancels a still-running worker so it is reported in poll().cancelled
+    const abortCall = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "Slow", task: "Abort test" } });
+    const abortId = /job_id: (wk_[0-9a-f]+)/.exec(abortCall.result?.content?.[0]?.text ?? "")![1]!;
+    turn.abort(new Error("turn ended"));
+    assert.deepEqual(bridge.poll("s-long", [abortId]).cancelled, [abortId]);
+  } finally {
+    stopMod();
+    mcp.close();
+    bridge.close();
+  }
 });
 
 test("eagerDelegation detects ClaudeRipple eager notes from reminder, system channel, or trailing context block without matching plain user text", () => {

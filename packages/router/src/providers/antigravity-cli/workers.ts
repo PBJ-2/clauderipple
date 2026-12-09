@@ -23,6 +23,7 @@ import { VERSION } from "../../version.ts";
 export const WORKER_MCP_NAME = "ripple";
 export const WORKER_TOOL_SINGLE = "delegate_worker";
 export const WORKER_TOOL_PARALLEL = "delegate_workers";
+export const WORKER_TOOL_WAIT = "wait_workers";
 
 export const WORKER_TIERS = ["light", "standard", "hard", "max"] as const;
 export type WorkerTier = (typeof WORKER_TIERS)[number];
@@ -73,6 +74,8 @@ export type WorkerBridgeOptions = {
   runTimeoutMs?: number;
   /** Retention window for cancelled job ids reported back to the mod. */
   cancelRetentionMs?: number;
+  /** Retention window for completed-but-uncollected results awaited via `wait_workers`. */
+  resultRetentionMs?: number;
 };
 
 const MAX_SESSIONS = 500;
@@ -83,17 +86,21 @@ const MAX_MODEL_CHARS = 120;
 const MAX_REASON_CHARS = 400;
 const MAX_RESULT_CHARS = 512_000;
 const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
+/** Single MCP call wait slice: safely under `agy`'s 3-minute MCP tool-call timeout. */
+export const DEFAULT_MCP_WAIT_MS = 150_000;
 
 const DEFAULT_BRIDGE_OPTIONS: Required<WorkerBridgeOptions> = {
   modAliveMs: 15_000,
   claimTimeoutMs: 15_000,
-  noModGraceMs: 4_000,
+  noModGraceMs: 6_000,
   runTimeoutMs: 30 * 60_000,
   cancelRetentionMs: 5 * 60_000,
+  resultRetentionMs: 10 * 60_000,
 };
 
 type JobEntry = {
   offer: WorkerJobOffer;
+  startedAt: number;
   state: "queued" | "running" | "done" | "cancelled";
   agentId?: string;
   model?: string;
@@ -101,8 +108,20 @@ type JobEntry = {
   runTimer?: NodeJS.Timeout | undefined;
   onAbort?: (() => void) | undefined;
   signal: AbortSignal;
+  promise: Promise<WorkerOutcome>;
   resolve: (outcome: WorkerOutcome) => void;
 };
+
+type CompletedEntry = {
+  spec: WorkerSpec;
+  outcome: WorkerOutcome;
+  at: number;
+};
+
+export type WorkerWaitResult =
+  | { kind: "done"; jobId: string; spec: WorkerSpec; outcome: WorkerOutcome }
+  | { kind: "running"; jobId: string; spec: WorkerSpec; elapsedMs: number }
+  | { kind: "missing"; jobId: string };
 
 /**
  * In-memory coordinator connecting `agy`'s loopback MCP tool calls with the live ClaudeRipple mod.
@@ -111,6 +130,7 @@ type JobEntry = {
 export class WorkerBridge {
   private readonly opts: Required<WorkerBridgeOptions>;
   private readonly jobs = new Map<string, JobEntry>();
+  private readonly completed = new Map<string, Map<string, CompletedEntry>>();
   private readonly lastSeen = new Map<string, number>();
   private readonly cancelled = new Map<string, Map<string, number>>();
   private closed = false;
@@ -153,40 +173,98 @@ export class WorkerBridge {
     return false;
   }
 
-  /** Enqueue one worker job and wait until the mod finishes it, denies it, or `signal` aborts. */
-  run(session: string, spec: WorkerSpec, signal: AbortSignal): Promise<WorkerOutcome> {
+  /** Enqueue one worker job and return its job id and completion promise immediately. */
+  start(session: string, spec: WorkerSpec, signal: AbortSignal): { jobId: string; promise: Promise<WorkerOutcome> } {
+    const jobId = `wk_${crypto.randomBytes(8).toString("hex")}`;
     if (this.closed) {
-      return Promise.resolve({ ok: false, status: "cancelled", text: "Router is shutting down." });
+      const outcome: WorkerOutcome = { ok: false, status: "cancelled", text: "Router is shutting down." };
+      this.storeCompleted(session, jobId, spec, outcome);
+      return { jobId, promise: Promise.resolve(outcome) };
     }
     if (signal.aborted) {
-      return Promise.resolve({ ok: false, status: "cancelled", text: "Worker request was cancelled." });
+      const outcome: WorkerOutcome = { ok: false, status: "cancelled", text: "Worker request was cancelled." };
+      this.storeCompleted(session, jobId, spec, outcome);
+      return { jobId, promise: Promise.resolve(outcome) };
     }
-    const jobId = `wk_${crypto.randomBytes(8).toString("hex")}`;
     const offer: WorkerJobOffer = { ...spec, jobId, session };
-    return new Promise<WorkerOutcome>((resolve) => {
-      const entry: JobEntry = { offer, state: "queued", signal, resolve };
-      const graceMs = this.modAlive(session) ? this.opts.claimTimeoutMs : this.opts.noModGraceMs;
-      entry.claimTimer = setTimeout(() => {
-        if (entry.state !== "queued") return;
-        const alive = this.modAlive(session);
-        this.settle(entry, "done", {
-          ok: false,
-          status: "failed",
-          text: alive
-            ? "Timed out waiting for the ClaudeRipple mod to start this worker."
-            : "ClaudeRipple mod is not active in this session, so no worker could be started.",
-        });
-      }, graceMs);
-      entry.claimTimer.unref();
+    const { promise, resolve } = Promise.withResolvers<WorkerOutcome>();
+    const entry: JobEntry = { offer, startedAt: Date.now(), state: "queued", signal, promise, resolve };
+    const graceMs = this.modAlive(session) ? this.opts.claimTimeoutMs : this.opts.noModGraceMs;
+    entry.claimTimer = setTimeout(() => {
+      if (entry.state !== "queued") return;
+      const alive = this.modAlive(session);
+      this.settle(entry, "done", {
+        ok: false,
+        status: "failed",
+        text: alive
+          ? "Timed out waiting for the ClaudeRipple mod to start this worker."
+          : "ClaudeRipple mod is not active in this session, so no worker could be started.",
+      });
+    }, graceMs);
+    entry.claimTimer.unref();
 
-      const onAbort = (): void => {
-        if (entry.state !== "queued" && entry.state !== "running") return;
-        this.markCancelled(session, jobId);
-        this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Worker cancelled." });
-      };
-      entry.onAbort = onAbort;
-      signal.addEventListener("abort", onAbort, { once: true });
-      this.jobs.set(jobId, entry);
+    const onAbort = (): void => {
+      if (entry.state !== "queued" && entry.state !== "running") return;
+      this.markCancelled(session, jobId);
+      this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Worker cancelled." });
+    };
+    entry.onAbort = onAbort;
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.jobs.set(jobId, entry);
+    return { jobId, promise };
+  }
+
+  /** Enqueue one worker job and wait until the mod finishes it, denies it, or `signal` aborts. */
+  async run(session: string, spec: WorkerSpec, signal: AbortSignal): Promise<WorkerOutcome> {
+    const { jobId, promise } = this.start(session, spec, signal);
+    const outcome = await promise;
+    this.takeCompleted(session, jobId);
+    return outcome;
+  }
+
+  /**
+   * Wait up to `waitMs` for all `jobIds` in `session` to complete. Any job still running when
+   * `waitMs` elapses stays active in the bridge (never cancelled) and is reported as `running` so
+   * `agy` can resume waiting via `wait_workers` without hitting its 3-minute MCP call timeout.
+   */
+  async waitFor(session: string, jobIds: readonly string[], waitMs: number, waitSignal?: AbortSignal): Promise<WorkerWaitResult[]> {
+    const unique: string[] = [];
+    const seenIds = new Set<string>();
+    for (const id of jobIds) {
+      if (!seenIds.has(id)) { seenIds.add(id); unique.push(id); }
+    }
+    this.pruneCompleted(session, Date.now());
+    const pending: Promise<WorkerOutcome>[] = [];
+    for (const id of unique) {
+      const entry = this.jobs.get(id);
+      if (entry && entry.offer.session === session) pending.push(entry.promise);
+    }
+    if (pending.length && waitMs > 0 && !waitSignal?.aborted) {
+      let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          Promise.all(pending),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); timer.unref(); }),
+          ...(waitSignal ? [new Promise<void>((resolve) => {
+            onAbort = () => resolve();
+            waitSignal.addEventListener("abort", onAbort, { once: true });
+          })] : []),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        if (waitSignal && onAbort) waitSignal.removeEventListener("abort", onAbort);
+      }
+    }
+    const now = Date.now();
+    return unique.map((jobId): WorkerWaitResult => {
+      const done = this.takeCompleted(session, jobId);
+      if (done) return { kind: "done", jobId, spec: done.spec, outcome: done.outcome };
+      const entry = this.jobs.get(jobId);
+      if (entry && entry.offer.session === session) {
+        return { kind: "running", jobId, spec: entry.offer, elapsedMs: Math.max(0, now - entry.startedAt) };
+      }
+      return { kind: "missing", jobId };
     });
   }
 
@@ -247,6 +325,7 @@ export class WorkerBridge {
       this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Router stopped." });
     }
     this.jobs.clear();
+    this.completed.clear();
     this.cancelled.clear();
     this.lastSeen.clear();
   }
@@ -257,7 +336,39 @@ export class WorkerBridge {
     if (entry.runTimer) { clearTimeout(entry.runTimer); entry.runTimer = undefined; }
     if (entry.onAbort) { entry.signal.removeEventListener("abort", entry.onAbort); entry.onAbort = undefined; }
     this.jobs.delete(entry.offer.jobId);
+    this.storeCompleted(entry.offer.session, entry.offer.jobId, entry.offer, outcome);
     entry.resolve(outcome);
+  }
+
+  private storeCompleted(session: string, jobId: string, spec: WorkerSpec, outcome: WorkerOutcome): void {
+    const now = Date.now();
+    this.pruneCompleted(session, now);
+    let map = this.completed.get(session);
+    if (!map) {
+      map = new Map();
+      this.completed.set(session, map);
+    }
+    map.set(jobId, { spec, outcome, at: now });
+    if (this.completed.size > MAX_SESSIONS) this.completed.delete(this.completed.keys().next().value!);
+  }
+
+  private takeCompleted(session: string, jobId: string): CompletedEntry | undefined {
+    const map = this.completed.get(session);
+    if (!map) return undefined;
+    const item = map.get(jobId);
+    if (!item) return undefined;
+    map.delete(jobId);
+    if (!map.size) this.completed.delete(session);
+    return item;
+  }
+
+  private pruneCompleted(session: string, now: number): void {
+    const map = this.completed.get(session);
+    if (!map) return;
+    for (const [id, item] of map) {
+      if (now - item.at > this.opts.resultRetentionMs) map.delete(id);
+    }
+    if (!map.size) this.completed.delete(session);
   }
 
   private touch(session: string, now: number): void {
@@ -291,6 +402,7 @@ export class WorkerBridge {
 const WORKER_MCP_INSTRUCTIONS = [
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
+  "If a worker call returns entries with `status: running` and a `job_id`, call `wait_workers` with those `job_ids` to keep waiting for their results.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
@@ -330,6 +442,23 @@ const WORKER_MCP_TOOLS = [
         },
       },
       required: ["workers"],
+    },
+  },
+  {
+    name: WORKER_TOOL_WAIT,
+    description: "Continue waiting for still-running ClaudeRipple workers returned by a prior delegate_worker or delegate_workers call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_PARALLEL_WORKERS,
+          items: { type: "string" },
+          description: "Job IDs of still-running workers to continue waiting for.",
+        },
+      },
+      required: ["job_ids"],
     },
   },
 ] as const;
@@ -394,6 +523,20 @@ function formatOutcome(spec: WorkerSpec, outcome: WorkerOutcome): string {
   return `[${spec.description}] (${header})\n${body}`;
 }
 
+function formatWaitResults(results: readonly WorkerWaitResult[]): { text: string; isError: boolean } {
+  const stillRunningIds = results.filter((r): r is Extract<WorkerWaitResult, { kind: "running" }> => r.kind === "running").map((r) => r.jobId);
+  const parts = results.map((r) => {
+    if (r.kind === "done") return formatOutcome(r.spec, r.outcome);
+    if (r.kind === "running") {
+      const secs = Math.max(1, Math.round(r.elapsedMs / 1000));
+      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running. Call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)} to continue waiting for completion.`;
+    }
+    return `[${r.jobId}] (status: missing)\nNo active or uncollected worker found with this job_id in the current session.`;
+  });
+  const allFailed = stillRunningIds.length === 0 && results.every((r) => r.kind === "missing" || (r.kind === "done" && !r.outcome.ok));
+  return { text: parts.join("\n\n---\n\n"), isError: allFailed };
+}
+
 export type WorkerMcpTurn = {
   signal: AbortSignal;
   onStep?: (line: string, step: string) => void;
@@ -408,12 +551,13 @@ export type WorkerMcpHandle = {
 };
 
 /**
- * Open a per-`AgySession` loopback HTTP MCP server advertising `delegate_worker` and
- * `delegate_workers`. Stays alive across warm turns on the same `AgySession` and closes when the
- * session closes or is killed.
+ * Open a per-`AgySession` loopback HTTP MCP server advertising `delegate_worker`,
+ * `delegate_workers`, and `wait_workers`. Stays alive across warm turns on the same `AgySession`
+ * and closes when the session closes or is killed.
  */
-export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string }): Promise<WorkerMcpHandle> {
+export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string; waitMs?: number }): Promise<WorkerMcpHandle> {
   const { bridge, session, cwd } = options;
+  const waitMs = options.waitMs ?? DEFAULT_MCP_WAIT_MS;
   const endpoint = `/${crypto.randomUUID()}`;
   let currentTurn: WorkerMcpTurn | undefined;
   let inflight = 0;
@@ -471,6 +615,40 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
         case "tools/call": {
           const name = parsed.params?.name;
           const args = parsed.params?.arguments;
+          const httpClosed = new AbortController();
+          res.once("close", () => { if (!res.writableEnded) httpClosed.abort(new Error("mcp client closed")); });
+          const turn = currentTurn;
+          const waitSignal = turn ? AbortSignal.any([httpClosed.signal, turn.signal]) : httpClosed.signal;
+
+          if (name === WORKER_TOOL_WAIT) {
+            const rawIds = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>).job_ids : undefined;
+            if (!Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > MAX_PARALLEL_WORKERS) {
+              send({ error: { code: -32602, message: `\`job_ids\` must be an array of 1-${MAX_PARALLEL_WORKERS} strings.` } });
+              return;
+            }
+            const jobIds: string[] = [];
+            for (let i = 0; i < rawIds.length; i++) {
+              const id = typeof rawIds[i] === "string" ? rawIds[i].trim() : "";
+              if (!id || id.length > 80) {
+                send({ error: { code: -32602, message: `job_ids[${i}] must be a non-empty string.` } });
+                return;
+              }
+              jobIds.push(id);
+            }
+            const label = jobIds.length === 1 ? `Waiting for worker ${jobIds[0]}` : `Waiting for ${jobIds.length} workers`;
+            inflight++;
+            turn?.onStep?.(label, label);
+            try {
+              const results = await bridge.waitFor(session, jobIds, waitMs, waitSignal);
+              const { text, isError } = formatWaitResults(results);
+              send({ result: { content: [{ type: "text", text }], isError } });
+            } finally {
+              inflight--;
+              turn?.onDone?.();
+            }
+            return;
+          }
+
           let specs: WorkerSpec[];
           if (name === WORKER_TOOL_SINGLE) {
             const parsedSpec = parseWorkerSpec(args, cwd);
@@ -499,20 +677,18 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
             return;
           }
 
-          const httpClosed = new AbortController();
-          res.once("close", () => { if (!res.writableEnded) httpClosed.abort(new Error("mcp client closed")); });
-          const turn = currentTurn;
-          const signal = turn ? AbortSignal.any([httpClosed.signal, turn.signal]) : httpClosed.signal;
-
+          // Bind worker lifetime to the active main turn (or HTTP socket when called standalone),
+          // so returning a chunked `running` response at `waitMs` keeps the worker alive for `wait_workers`.
+          const jobSignal = turn ? turn.signal : httpClosed.signal;
           const label = specs.length === 1 ? `Worker: ${specs[0]!.description}` : `${specs.length} workers: ${specs.map((s) => s.description).join(", ")}`;
           const short = specs.length === 1 ? `Worker: ${specs[0]!.description.slice(0, 80)}` : `${specs.length} workers running`;
           inflight++;
           turn?.onStep?.(label, short);
           try {
-            const outcomes = await Promise.all(specs.map((spec) => bridge.run(session, spec, signal)));
-            const text = specs.map((spec, i) => formatOutcome(spec, outcomes[i]!)).join("\n\n---\n\n");
-            const allFailed = outcomes.every((o) => !o.ok);
-            send({ result: { content: [{ type: "text", text }], isError: allFailed } });
+            const started = specs.map((spec) => bridge.start(session, spec, jobSignal));
+            const results = await bridge.waitFor(session, started.map((s) => s.jobId), waitMs, waitSignal);
+            const { text, isError } = formatWaitResults(results);
+            send({ result: { content: [{ type: "text", text }], isError } });
           } finally {
             inflight--;
             turn?.onDone?.();
@@ -544,12 +720,14 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
   };
 }
 
+const WORKER_TOOL_NAMES = new Set<string>([WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT]);
+
 /** Whether an `agy` permission request is for ClaudeRipple's own worker MCP tool. */
 export function isWorkerMcpPermission(request: RequestPermissionRequest): boolean {
   const raw = request.toolCall?.rawInput as Record<string, unknown> | undefined;
   if (raw && typeof raw === "object") {
-    if (raw.ServerName === WORKER_MCP_NAME && (raw.ToolName === WORKER_TOOL_SINGLE || raw.ToolName === WORKER_TOOL_PARALLEL)) return true;
+    if (raw.ServerName === WORKER_MCP_NAME && typeof raw.ToolName === "string" && WORKER_TOOL_NAMES.has(raw.ToolName)) return true;
   }
   const title = request.toolCall?.title;
-  return title === `MCP Tool ${WORKER_TOOL_SINGLE}` || title === `MCP Tool ${WORKER_TOOL_PARALLEL}`;
+  return typeof title === "string" && title.startsWith("MCP Tool ") && WORKER_TOOL_NAMES.has(title.slice("MCP Tool ".length));
 }
