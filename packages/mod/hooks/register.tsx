@@ -9,6 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
+import { buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2526,7 +2527,209 @@ function startTimers($: EngineInterface): void {
   $.clock.every(3000, async () => { await pollSettingsJobs($) })
   $.clock.every(3000, async () => { await refreshRouter($) })
   $.clock.every(15000, async () => { await tick($) })
-  $.clock.every(1000, async () => { await agentsClock($) })
+  $.clock.every(1000, async () => { await agentsClock($); await pollWorkerJobs($) })
+}
+
+// ---- Antigravity main-session worker delegation bridge -----------------------------------------
+// The router exposes `/api/mod/worker-jobs` so an Antigravity (`agy acp`) main session can delegate
+// tasks through this mod's real `$.agent.spawn(...)` + `requestPick` ladder, keeping Agents panel
+// cards, pins, availability checks, and `worker-picks.jsonl` intact while consuming `agent.report`
+// so no stray `<task-notification>` enters the main chat.
+type BridgedWorker = { jobId: string; session: string; model?: string; cancelled: boolean }
+const bridgedByAgent = new Map<string, BridgedWorker>()
+const bridgedByJob = new Map<string, { agentId?: string; session: string; cancelled: boolean }>()
+const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
+let workerJobsPolling = false
+let workerJobsRetryAt = 0
+
+async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>): Promise<boolean> {
+  const body = JSON.stringify(payload)
+  try {
+    const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    })
+    if (reply.status === 200 || reply.status === 409) {
+      unsentWorkerResults.delete(jobId)
+      return true
+    }
+  } catch { /* queued below for retry */ }
+  const now = await $.clock.now()
+  const prior = unsentWorkerResults.get(jobId)
+  unsentWorkerResults.set(jobId, { body, since: prior?.since ?? now, retryAt: now + 2_000 })
+  while (unsentWorkerResults.size > 40) unsentWorkerResults.delete(unsentWorkerResults.keys().next().value!)
+  return false
+}
+
+async function flushUnsentWorkerResults($: EngineInterface, admin: string): Promise<void> {
+  if (!unsentWorkerResults.size) return
+  const now = await $.clock.now()
+  for (const [jobId, item] of [...unsentWorkerResults]) {
+    if (now - item.since > 5 * 60_000) { unsentWorkerResults.delete(jobId); continue }
+    if (now < item.retryAt) continue
+    try {
+      const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: item.body,
+      })
+      if (reply.status === 200 || reply.status === 409) unsentWorkerResults.delete(jobId)
+      else item.retryAt = now + 2_000
+    } catch { item.retryAt = now + 5_000 }
+  }
+}
+
+async function runBridgedWorkerJob($: EngineInterface, admin: string, session: string, job: BridgeJobOffer): Promise<void> {
+  if (bridgedByJob.has(job.jobId)) return
+  const jobRec: { agentId?: string; session: string; cancelled: boolean } = { session, cancelled: false }
+  bridgedByJob.set(job.jobId, jobRec)
+  let pending: PendingEffort | undefined
+  const dropPending = () => { if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) } }
+  try {
+    const claim = await $.http.fetch(`${admin}/api/mod/worker-jobs/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jobId: job.jobId, session }),
+    })
+    if (claim.status === 409) { bridgedByJob.delete(job.jobId); return }
+    if (claim.status !== 200) { bridgedByJob.delete(job.jobId); return }
+    if (jobRec.cancelled) { bridgedByJob.delete(job.jobId); return }
+    const s = await currentSettings($)
+    const files = await workerFiles($)
+    const subagentType = resolveBridgeSubagentType(job, s.agentAuto, files.keys())
+    const parentModel = await $.session.model()
+    let input: AgentSpawnInput = {
+      tool_use_id: '',
+      subagentType,
+      description: job.description,
+      prompt: buildBridgePrompt(job),
+      parentModel,
+      provider: { plugin: 'ripple', tier: 'user' },
+      background: true,
+      fork: false,
+      ...(job.cwd ? { cwd: job.cwd } : {}),
+    }
+    let chosen: WorkerPick | undefined
+    if (takesOver(input, s)) {
+      const routed = await requestPick($, input, s)
+      if ('deny' in routed) {
+        bridgedByJob.delete(job.jobId)
+        if (!jobRec.cancelled) {
+          await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'denied', text: routed.deny })
+        }
+        return
+      }
+      input = routed.input
+      chosen = routed.pick
+    } else if (!NATIVE_AGENTS.includes(input.subagentType)) {
+      const marker = readMarker(input.prompt)
+      if (tierOf(marker)) input = { ...input, prompt: input.prompt.replace(MARKER, '').replace(/^\s*\n/, '') }
+      const fix = await workerFix($, input)
+      if (fix) input = { ...input, prompt: fix.prompt, model: fix.model }
+    }
+    const bare = withoutReason(input.prompt)
+    if (bare !== input.prompt) input = { ...input, prompt: bare }
+    try {
+      if (!NATIVE_AGENTS.includes(input.subagentType) && input.description.trim()) {
+        const file = files.get(input.subagentType)
+        const model = input.model ?? (file ? agentModel(file) : undefined) ?? await definitionModel($, input.subagentType) ?? parentModel
+        const effort = chosen?.effort ?? /@([a-z]+)$/.exec(model)?.[1]
+        input = { ...input, description: spawnTitle(input.description, model, effort, await read($, routerModels), pinnedAccountName(model, files.values()), pinnedAccountNames(files.values())) }
+      }
+    } catch (error) { await report($, 'worker bridge title', error) }
+    pending = chosen && (chosen.target.agent === 'general-purpose' || input.subagentType === 'ripple:auto') ? { description: input.description, type: input.subagentType, effort: chosen.effort } : undefined
+    if (pending) pendingEfforts.push(pending)
+    const spawned = await $.agent.spawn({
+      subagentType: input.subagentType,
+      description: input.description,
+      prompt: input.prompt,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+    })
+    if ('deny' in spawned && typeof spawned.deny === 'string') {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      if (!jobRec.cancelled) {
+        await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'denied', text: spawned.deny })
+      }
+      return
+    }
+    const agentId = spawned.agentId
+    if (!agentId) {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      if (!jobRec.cancelled) {
+        await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'failed', text: 'Worker did not start.' })
+      }
+      return
+    }
+    if (pending) pending.agentId = agentId
+    const resolvedModel = typeof spawned.model === 'string' && spawned.model ? spawned.model : input.model
+    jobRec.agentId = agentId
+    bridgedByAgent.set(agentId, {
+      jobId: job.jobId,
+      session,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      cancelled: jobRec.cancelled,
+    })
+    try {
+      const provider = await spawnProvider($, input.subagentType, resolvedModel ?? '')
+      const effort = chosen?.effort ?? /@([a-z]+)$/.exec(resolvedModel ?? '')?.[1]
+      const now = await $.clock.now()
+      const early = endedEarly.get(agentId)
+      endedEarly.delete(agentId)
+      const rec: AgentRec = { id: agentId, description: input.description, type: input.subagentType, model: resolvedModel ?? '', ...(chosen ? { pick: chosen } : {}), ...(provider ? { provider } : {}), ...(effort ? { effort } : {}), state: early?.state ?? 'running', startedAt: Math.min(now, early ? early.endedAt - (Number(early.outcome.ms) || 0) : now), ...(early ? { endedAt: early.endedAt } : {}), cost: 0 }
+      await update($, agents, list => retainAgents([...list.filter(a => a.id !== rec.id), rec]))
+      await countAgents($)
+      if (early && chosen?.id) await persistWorkerPick($, { ...early.outcome, pick: chosen.id, model: resolvedModel ?? null, cost: 0 })
+    } catch (error) { await report($, 'worker bridge record', error) }
+    finally { dropPending() }
+  } catch (error) {
+    dropPending()
+    bridgedByJob.delete(job.jobId)
+    if (!jobRec.cancelled) {
+      await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'failed', text: reason(error) })
+    }
+  }
+}
+
+async function pollWorkerJobs($: EngineInterface): Promise<void> {
+  if (workerJobsPolling) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0) return
+  workerJobsPolling = true
+  try {
+    const now = await $.clock.now()
+    if (now < workerJobsRetryAt) return
+    const session = await $.session.id()
+    if (!session) return
+    const admin = await adminUrl($)
+    await flushUnsentWorkerResults($, admin)
+    const active: string[] = []
+    for (const [jobId, rec] of bridgedByJob) {
+      if (rec.session === session && active.length < 32) active.push(jobId)
+    }
+    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}`
+    const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
+    if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
+    if (response.status !== 200) { workerJobsRetryAt = now + 10_000; return }
+    const { jobs, cancelled } = parseBridgePoll(JSON.parse(response.text), session)
+    for (const jobId of cancelled) {
+      const rec = bridgedByJob.get(jobId)
+      if (rec) {
+        rec.cancelled = true
+        if (rec.agentId) {
+          const run = bridgedByAgent.get(rec.agentId)
+          if (run) run.cancelled = true
+        }
+        bridgedByJob.delete(jobId)
+      }
+    }
+    await Promise.all(jobs.map(job => bridgedByJob.has(job.jobId) ? Promise.resolve() : runBridgedWorkerJob($, admin, session, job)))
+    workerJobsRetryAt = 0
+  } catch {
+    workerJobsRetryAt = await $.clock.now() + 10_000
+  } finally { workerJobsPolling = false }
 }
 /**
  * The Agents pane's clocks: each second an agent or a background task runs while the pane is open,
@@ -3320,7 +3523,7 @@ export const register: Register = on => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now() }
+    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); $.clock.after(1, async () => { await pollWorkerJobs($) }) }
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)
@@ -3383,6 +3586,9 @@ export const register: Register = on => {
     return next(e)
   })
   on('agent.spawn', async ($, e, next) => {
+    // Spawns initiated by this plugin's own worker bridge are already prepared and recorded by
+    // `runBridgedWorkerJob`, so never double-route or double-record them if the engine re-enters.
+    if (next.origin?.plugin === 'ripple') return next(e)
     // A resumed run's content is pinned by the engine, including its model and title. Its card goes
     // back to running: a finished agent a message woke stayed under "done" while the Claude app's
     // background list showed it running (2026-11-07).
@@ -3516,6 +3722,29 @@ export const register: Register = on => {
     } catch (error) { await report($, 'agent.spawn record', error) }
     finally { dropPending() }
     return result
+  })
+  on('agent.report', async ($, e, next) => {
+    const bridged = bridgedByAgent.get(e.agentId)
+    if (!bridged) return next(e)
+    bridgedByAgent.delete(e.agentId)
+    bridgedByJob.delete(bridged.jobId)
+    const reviewed = await next(e)
+    if (!bridged.cancelled) {
+      const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
+      const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
+      try {
+        await sendWorkerResult($, await adminUrl($), bridged.jobId, {
+          jobId: bridged.jobId,
+          session: bridged.session,
+          ok: e.status === 'completed',
+          status: e.status,
+          text: `${warning}${body}`,
+          agentId: e.agentId,
+          ...(bridged.model ? { model: bridged.model } : {}),
+        })
+      } catch (error) { await report($, 'worker bridge report', error) }
+    }
+    return { consumed: 'ripple-worker-bridge' }
   })
   on('tool.call', async ($, e, next) => {
     let started = 0

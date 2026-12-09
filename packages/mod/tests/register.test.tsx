@@ -5884,3 +5884,119 @@ test('live activity: a worker\'s calls are scoped by the Agent call that started
   const row = pushes.flatMap(p => p.tools ?? []).find(r => r.input?.file_path === '/work/a.md')!
   expect(row.scope).toBe(SPAWN.tool_use_id)
 })
+
+test('worker bridge: polls queued job, spawns via ripple:auto, consumes agent.report, and posts result back', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  const sent: AgentSpawnInput[] = []
+  on('agent.spawn', (_$, e) => { sent.push(e); return { result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' } as never })
+  const jobId = 'wk_0123456789abcdef'
+  let offered = true
+  const claimed: unknown[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Check auth flow', task: 'Inspect auth.ts and summarize findings.', tier: 'hard', domain: 'review' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') {
+      claimed.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-1', text: 'Delegate auth check.' })
+  await b.clock.advance(10)
+  expect(claimed).toHaveLength(1)
+  expect(sent).toHaveLength(1)
+  // Routed through requestPick (tier marker stripped and worker ladder applied).
+  expect(sent[0]!.prompt).toContain('Inspect auth.ts and summarize findings.')
+  expect(sent[0]!.prompt).not.toContain('[[ripple: hard')
+
+  // Bridged worker report is consumed (no main-chat task-notification) and forwarded to router.
+  const bridgedReply = await $.agent.report({
+    agentId: 'worker-1',
+    subagentType: sent[0]!.subagentType,
+    provider: { plugin: 'ripple', tier: 'user' },
+    status: 'completed',
+    text: 'Auth checks out cleanly.',
+  } as never)
+  expect(bridgedReply).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', ok: true, status: 'completed', text: 'Auth checks out cleanly.', agentId: 'worker-1' })
+
+  // Ordinary non-bridged subagent report passes through untouched.
+  const ordinary = await $.agent.report({
+    agentId: 'other-worker',
+    subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' },
+    status: 'completed',
+    text: 'Normal report.',
+  } as never)
+  expect(ordinary).toEqual({ text: 'Normal report.' })
+})
+
+test('worker bridge: denied spawn posts denied outcome and cancelled job consumes report silently', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  const denyJob = 'wk_aaaaaaaaaaaaaaaa'
+  const cancelJob = 'wk_bbbbbbbbbbbbbbbb'
+  let pollCount = 0
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      pollCount++
+      if (pollCount === 1) {
+        return {
+          value: {
+            ok: true, status: 200, headers: {},
+            text: JSON.stringify({
+              jobs: [
+                // Explicit model without Model reason -> denied by requestPick!
+                { jobId: denyJob, session: 'session-test', description: 'Unreasoned model', task: 'Do work', model: 'gpt-6-1-sol' },
+                { jobId: cancelJob, session: 'session-test', description: 'Will cancel', task: 'Run long check', tier: 'light' },
+              ],
+              cancelled: [],
+            }),
+          },
+        }
+      }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs: [], cancelled: [cancelJob] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-2', text: 'Delegate two tasks.' })
+  await b.clock.advance(10)
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId: denyJob, ok: false, status: 'denied' })
+
+  // Next poll marks cancelJob cancelled.
+  await b.clock.advance(1100)
+  const afterCancel = await $.agent.report({
+    agentId: 'worker-1',
+    subagentType: 'ripple:auto',
+    provider: { plugin: 'ripple', tier: 'user' },
+    status: 'completed',
+    text: 'Late result after cancel.',
+  } as never)
+  expect(afterCancel).toEqual({ consumed: 'ripple-worker-bridge' })
+  // Cancelled job does not post a late result back to the router.
+  expect(results).toHaveLength(1)
+})
