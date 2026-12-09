@@ -31,14 +31,14 @@ import { AgyPool } from "./pool.ts";
 import { stepLine, type AgentProgress } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, compactionPrompt, digestTurns, extractTask, failedLine, failureText, historyOf, newestUserIndex,
+  answersToolCalls, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyOf, newestUserIndex,
   normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, shortTitle, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
 import { isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
 
-export { answersToolCalls, extractTask, sessionFolder, workingDirectory } from "./transcript.ts";
+export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
@@ -779,7 +779,10 @@ export class AntigravityAgentAdapter {
       // Unsaved, this session is not continued later (`claim`); it is a fresh one with replay, or the
       // one claimed above.
       if (key) claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() });
-      const text = compaction ? work.compaction : replay ? replayPrompt(work.history, work.task) : work.task;
+      const eager = wantsWorkers ? eagerDelegation(json) : undefined;
+      const eagerLine = eager ? eagerDelegationPrompt(eager) : undefined;
+      const promptTask = compaction ? work.compaction : eagerLine ? (work.task ? `${eagerLine}\n\n${work.task}` : eagerLine) : work.task;
+      const text = compaction ? promptTask : replay ? replayPrompt(work.history, promptTask) : promptTask;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);
 

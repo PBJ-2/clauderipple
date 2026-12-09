@@ -22,6 +22,9 @@ export const LADDER_LINE = /^\s*<!-- clauderipple-ladder \S+ -->[ \t]*\r?\n?/gm;
 // "Set model to …" output) rides in the next user message. It was handed to agy as part of the task
 // on the first turn after a switch (2026-12-09); it is the app's bookkeeping, not the person's words.
 export const LOCAL_COMMAND = /<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
+// ClaudeRipple's own per-prompt eager-delegation note (packages/mod/hooks/modes.ts).
+const EAGER_NOTE = /(?:^|\n)[ \t]*ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.[ \t]*(?:$|\r?\n)/;
+const EAGER_NOTE_EXACT = /^ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.$/;
 
 /** One normalised message: a role and its text, the way both a digest and a replay see it. */
 export type Turn = { role: "user" | "assistant"; text: string };
@@ -39,9 +42,13 @@ function blocksOf(content: unknown): Block[] {
  */
 export function userText(content: unknown, images = false): string {
   const parts: string[] = [];
-  for (const block of blocksOf(content)) {
+  const blocks = blocksOf(content);
+  const multi = Array.isArray(content);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
     if (block.type === "text" && typeof block.text === "string") {
       const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
+      if (multi && i > 0 && EAGER_NOTE_EXACT.test(text)) continue;
       if (text) parts.push(text);
     } else if (images && block.type === "image") parts.push("[image]");
   }
@@ -202,6 +209,75 @@ export function planModeActive(json: { system?: unknown; messages?: unknown }): 
     if (block.type === "text" && typeof block.text === "string") reminders.push(...(block.text.match(REMINDER) ?? []));
   }
   return reminders.some((reminder) => PLAN_MODE.test(reminder));
+}
+
+/** Active eager-delegation directive carried on the newest turn's hidden context. */
+export type EagerDelegation = { mode?: string };
+
+function matchEagerText(text: string): EagerDelegation | undefined {
+  const m = EAGER_NOTE.exec(text);
+  if (!m) return undefined;
+  const mode = m[1]?.trim();
+  return mode ? { mode } : {};
+}
+
+function matchEagerMessage(message: unknown): EagerDelegation | undefined {
+  const m = message as Message | null;
+  if (!m) return undefined;
+  for (const block of blocksOf(m.content)) {
+    if (block.type !== "text" || typeof block.text !== "string") continue;
+    const found = matchEagerText(block.text.replace(/<\/?system-reminder>/g, "\n"));
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Whether ClaudeRipple's eager-delegation mode is active for this turn: inspects the newest user
+ * message's `<system-reminder>` blocks, any standalone trailing note block attached by `prompt.submit`
+ * `context`, and `role: "system"` messages adjacent to the newest user turn (Claude Code 2.1.339's
+ * system channel). Plain text typed by the person does not count, and earlier turns' system messages
+ * do not carry over once eager mode is turned off.
+ */
+export function eagerDelegation(json: { messages?: unknown }): EagerDelegation | undefined {
+  if (!Array.isArray(json.messages)) return undefined;
+  const list = json.messages as Message[];
+  const at = newestUserIndex(list);
+  if (at < 0) return undefined;
+  const current = list[at]!;
+  const blocks = blocksOf(current.content);
+  const multi = Array.isArray(current.content);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    if (block.type !== "text" || typeof block.text !== "string") continue;
+    for (const reminder of block.text.match(REMINDER) ?? []) {
+      const found = matchEagerText(reminder.replace(/<\/?system-reminder>/g, "\n"));
+      if (found) return found;
+    }
+    if (multi && i > 0) {
+      const stripped = block.text.replace(REMINDER, "").trim();
+      const exact = EAGER_NOTE_EXACT.exec(stripped);
+      if (exact) {
+        const mode = exact[1]?.trim();
+        return mode ? { mode } : {};
+      }
+    }
+  }
+  for (let i = at + 1; i < list.length && list[i]?.role === "system"; i++) {
+    const found = matchEagerMessage(list[i]);
+    if (found) return found;
+  }
+  for (let i = at - 1; i >= 0 && list[i]?.role === "system"; i--) {
+    const found = matchEagerMessage(list[i]);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** Per-turn orchestrator directive handed to `agy` while ClaudeRipple eager delegation is on. */
+export function eagerDelegationPrompt(eager: EagerDelegation): string {
+  const prefix = eager.mode ? `ClaudeRipple mode ${eager.mode}` : "ClaudeRipple";
+  return `[${prefix}: delegate everything except judgment and final review to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for parallel independent tasks).]`;
 }
 
 const PRIMARY_CWD = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/gm;

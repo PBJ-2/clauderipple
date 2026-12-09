@@ -10,6 +10,9 @@ import {
   AgyPool,
   AntigravityAgentAdapter,
   WorkerBridge,
+  eagerDelegation,
+  eagerDelegationPrompt,
+  extractTask,
   isWorkerMcpPermission,
   openWorkerMcp,
   type AgentRequest,
@@ -411,4 +414,121 @@ test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
     options: [],
     toolCall: { toolCallId: "3", title: "Write secret.txt", rawInput: { Path: "/etc/hosts" } },
   }), false);
+});
+
+test("eagerDelegation detects ClaudeRipple eager notes from reminder, system channel, or trailing context block without matching plain user text", () => {
+  const baseNote = "ClaudeRipple: delegate everything except judgment and final review to ripple:auto.";
+  const modeNote = "ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to ripple:auto.";
+
+  // 1. `<system-reminder>` on newest user message (Base + named mode)
+  assert.deepEqual(
+    eagerDelegation({ messages: [{ role: "user", content: [{ type: "text", text: "Fix auth.ts" }, { type: "text", text: `<system-reminder>${baseNote}</system-reminder>` }] }] }),
+    {},
+  );
+  assert.deepEqual(
+    eagerDelegation({ messages: [{ role: "user", content: [{ type: "text", text: `<system-reminder>\n${modeNote}\n</system-reminder>\nRefactor router` }] }] }),
+    { mode: "Burn GPT" },
+  );
+
+  // 2. Trailing or preceding adjacent `role: "system"` message (Claude Code 2.1.339 system channel)
+  assert.deepEqual(
+    eagerDelegation({ messages: [{ role: "user", content: "Build feature" }, { role: "system", content: modeNote }] }),
+    { mode: "Burn GPT" },
+  );
+  assert.deepEqual(
+    eagerDelegation({ messages: [{ role: "system", content: baseNote }, { role: "user", content: "Build feature" }] }),
+    {},
+  );
+
+  // 3. Standalone trailing unwrapped context block (index > 0) — detected AND stripped from extractTask
+  const trailing = [{ role: "user", content: [{ type: "text", text: "Check tests" }, { type: "text", text: baseNote }] }];
+  assert.deepEqual(eagerDelegation({ messages: trailing }), {});
+  assert.equal(extractTask(trailing), "Check tests");
+
+  // 4. Plain user-typed text does NOT trigger eager delegation and is NOT stripped
+  assert.equal(eagerDelegation({ messages: [{ role: "user", content: baseNote }] }), undefined);
+  assert.equal(extractTask([{ role: "user", content: baseNote }]), baseNote);
+  assert.equal(eagerDelegation({ messages: [{ role: "user", content: [{ type: "text", text: baseNote }] }] }), undefined);
+
+  // 5. Earlier turn's `role: "system"` message does NOT carry over once eager is turned off
+  assert.equal(
+    eagerDelegation({
+      messages: [
+        { role: "user", content: "turn 1" },
+        { role: "system", content: baseNote },
+        { role: "assistant", content: "done 1" },
+        { role: "user", content: "turn 2" },
+        { role: "system", content: "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /tmp" },
+      ],
+    }),
+    undefined,
+  );
+
+  // Prompt formatting
+  assert.equal(
+    eagerDelegationPrompt({}),
+    "[ClaudeRipple: delegate everything except judgment and final review to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for parallel independent tasks).]",
+  );
+  assert.equal(
+    eagerDelegationPrompt({ mode: "Burn GPT" }),
+    "[ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for parallel independent tasks).]",
+  );
+});
+
+test("Main session forwards eager delegation directive to agy, keeps warm continuity across toggles, and skips subagents", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, {
+    timings: FAST,
+    workers: bridge,
+  });
+  const modeNote = "ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to ripple:auto.";
+  const readPrompts = () =>
+    fs.readFileSync(path.join(state, "log.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { prompt?: string })
+      .filter((entry) => typeof entry.prompt === "string")
+      .map((entry) => entry.prompt!);
+
+  try {
+    // Turn 1: Main session with eager Mode note -> agy receives orchestrator directive
+    const msg1 = { role: "user", content: [{ type: "text", text: "Audit auth" }, { type: "text", text: `<system-reminder>${modeNote}</system-reminder>` }] };
+    const r1 = await serve(adapter, makeRequest(dir, "", { messages: [msg1] }), { who: { session: "s-eager" } });
+    assert.equal(r1.outcome.status, 200);
+    const info1 = JSON.parse(r1.text) as { sessionId: string; turns: number; replay: boolean };
+
+    // Turn 2: Eager turned OFF -> warm session continues with NO replay and NO directive
+    const msg2 = { role: "user", content: "Follow up normally" };
+    const r2 = await serve(
+      adapter,
+      makeRequest(dir, "", { messages: [msg1, { role: "assistant", content: r1.text }, msg2] }),
+      { who: { session: "s-eager" } },
+    );
+    assert.equal(r2.outcome.status, 200);
+    const info2 = JSON.parse(r2.text) as { sessionId: string; turns: number; replay: boolean };
+    assert.equal(info2.sessionId, info1.sessionId);
+    assert.equal(info2.turns, 2);
+    assert.equal(info2.replay, false);
+
+    // Subagent with eager note -> NO worker MCP attached, so NO directive prepended
+    const rSub = await serve(
+      adapter,
+      makeRequest(dir, "", { messages: [msg1] }),
+      { who: { session: "s-eager", agentId: "worker-1", conversation: "sub-1" } },
+    );
+    assert.equal(rSub.outcome.status, 200);
+
+    const prompts = readPrompts();
+    assert.equal(prompts.length, 3);
+    assert.match(prompts[0]!, /^\[ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to the ripple worker tools/);
+    assert.match(prompts[0]!, /Audit auth$/);
+    assert.equal(prompts[1], "Follow up normally");
+    assert.equal(prompts[2], "Audit auth");
+  } finally {
+    await pool.close();
+    bridge.close();
+  }
 });
