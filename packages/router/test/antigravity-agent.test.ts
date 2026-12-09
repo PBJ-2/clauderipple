@@ -24,7 +24,7 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -688,6 +688,48 @@ test("a request whose conversation is still running after the wait fails busy; i
     assert.notEqual(digest, null);
   } finally {
     await pool.close();
+  }
+});
+
+test("the resume note is recognised wrapped in a reminder or as the whole message, never inside the person's own text", () => {
+  const words = "Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.";
+  assert.equal(resumeNote([{ role: "user", content: `<system-reminder>\n${words}\n</system-reminder>` }]), words);
+  assert.equal(resumeNote([{ role: "user", content: words }]), words);
+  assert.equal(resumeNote([{ role: "user", content: `Why did it say "${words}"?` }]), undefined);
+  assert.equal(resumeNote([{ role: "user", content: [{ type: "text", text: `<system-reminder>${words}</system-reminder>` }, { type: "text", text: "and also fix b.ts" }] }]), undefined);
+});
+
+test("Claude Code's resume note after a cut turn continues the session that was cut, also after a restart; elsewhere it replays, never a 400", async () => {
+  const cwd = workdir();
+  const first = rig({ settleMs: 400 });
+  const note = { role: "user", content: [{ type: "text", text: "<system-reminder>\nYour response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.\n</system-reminder>" }] };
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]));
+  const one = info(opened.text);
+  const history = [user("hello"), assistant(answer(opened.text))];
+  // The turn is cut while agy works (the client went away, as a restart cuts it).
+  const cut = await serve(first.adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300 });
+  assert.equal(cut.outcome.status, 0);
+  const resumed = await serve(first.adapter, request(cwd, [...history, user("slow"), assistant("working"), note]));
+  assert.equal(resumed.status, 200, resumed.text);
+  const two = info(resumed.text);
+  assert.deepEqual([two.sessionId, two.replay], [one.sessionId, false], "the cut session carries on, with its own memory of the work");
+  assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /^Your response above was cut off mid-stream\. Resume directly from where it stops[\s\S]*Check what already ran before repeating any step\.\)$/);
+  assert.match(resumed.outcome.note, /resuming the interrupted turn \(continuing warm session\)/);
+  // Cut again, then the router restarts: the resume reopens the session with session/resume.
+  const history2 = [...history, user("slow"), assistant("working"), assistant(answer(resumed.text))];
+  await serve(first.adapter, request(cwd, [...history2, user("slow")], { stream: true }), { abortAfterMs: 300 });
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const after = await serve(second.adapter, request(cwd, [...history2, user("slow"), note]));
+    assert.equal(after.status, 200, after.text);
+    assert.deepEqual([info(after.text).sessionId, info(after.text).opened, info(after.text).replay], [one.sessionId, "resumed", false]);
+    // A resume note whose conversation is not the cut one replays (with the note as the task), never a 400.
+    const other = await serve(second.adapter, request(cwd, [user("something else"), assistant("partial"), note]), { who: { session: "s-other" } });
+    assert.equal(other.status, 200, other.text);
+    assert.equal(info(other.text).replay, true);
+  } finally {
+    await second.pool.close();
   }
 });
 

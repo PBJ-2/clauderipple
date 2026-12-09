@@ -2687,7 +2687,19 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   message carrying `tool_result`s is another model's loop on a ladder and is declined unwritten.
 - **Task.** The newest user message's text with `<system-reminder>` sections, the `[[ripple: …]]`
   marker line and the mod's `clauderipple-ladder` line removed, plus its images as ACP image blocks
-  (agy advertises `promptCapabilities.image`). No text and no image → declined.
+  (agy advertises `promptCapabilities.image`). No text and no image → declined. **Resume note
+  (2026-12-10).** After a cut reply (a router restart, a watchdog stop) Claude Code sends a meta user
+  message "Your response above was cut off mid-stream. Resume directly from where it stops — no
+  apology, no recap. If none of it survived, answer the request from the start." (its transcript,
+  2.1.335), which has no text once reminders are removed: five such requests were refused `no task
+  text` on 2026-12-09. A newest user message that is only that note (in a reminder or as its whole
+  text) is now a task: the note plus "(Your previous turn was interrupted before it finished. Check
+  what already ran before repeating any step.)". A prompted turn that is cut (cancelled, failed,
+  stopped) leaves `interrupted` on its still-claimed record — the digest of its conversation up to its
+  own message, replies dropped — and a resume note whose history (trailing replies dropped) matches it
+  continues that same agy session, warm or reopened, which holds the work done before the cut
+  (`resuming the interrupted turn (…)` in the log). Any other resume note replays with the note as the
+  task.
 - **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
   block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
   line (an agent prompt naming another checkout cannot move it). The block is read from the system

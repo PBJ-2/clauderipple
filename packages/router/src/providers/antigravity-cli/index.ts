@@ -32,7 +32,8 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactedHistory, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, replayPrompt, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
+  newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, replayPrompt, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -632,7 +633,10 @@ export class AntigravityAgentAdapter {
     if (answersToolCalls(json.messages)) {
       return this.decline(400, "invalid_request_error", "Antigravity agent: this turn returns tool results to a model's tool calls, which the Antigravity agent cannot continue; nothing was run.", "tool results, not a task");
     }
-    const task = extractTask(json.messages);
+    // Claude Code's note after a cut reply has no text of its own once its reminder is removed: it is
+    // a request to carry on, which agy is told in Claude Code's own words.
+    const resume = who.compaction ? undefined : resumeNote(json.messages);
+    const task = resume ? resumeTask(resume) : extractTask(json.messages);
     const images = taskImages(json.messages);
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
@@ -668,7 +672,7 @@ export class AntigravityAgentAdapter {
       // asked, and the next turn, whose history now starts with the summary, replays.
       return this.run(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? "") }, who.onCall);
     }
-    return this.run(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who }, who.onCall);
+    return this.run(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume ? { resume: true } : {}) }, who.onCall);
   }
 
   /** The turn's model-call watch, from just before its prompt; none without a listener or a usable session id. */
@@ -723,7 +727,7 @@ export class AntigravityAgentAdapter {
 
   private async run(
     res: http.ServerResponse, json: Record<string, unknown>, model: string, effort: string | undefined, cwd: string, cli: string | null,
-    work: { compaction: string } | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest },
+    work: { compaction: string } | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest; resume?: true },
     onCall?: (call: AgyCall) => void,
   ): Promise<AgyOutcome> {
     const t0 = Date.now();
@@ -784,6 +788,17 @@ export class AntigravityAgentAdapter {
       return { calls: { n: calls.n, total: total ?? calls.sum }, ...(rest ? { usage: rest } : {}) };
     };
     let label = compaction ? "compaction" : "new session";
+    /**
+     * A prompted turn was cut: its record (still claimed, no digest) remembers the conversation it had
+     * up to its own message, so Claude Code's resume note can continue the session that holds its work.
+     */
+    let interruptedMarked = false;
+    const markInterrupted = (): void => {
+      if (interruptedMarked || compaction || !key || !session?.sessionId) return;
+      interruptedMarked = true;
+      const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
+      store.update(key, session.sessionId, { interrupted: digestTurns(withoutTrailingReplies([...work.history, ...(newest ? [newest] : [])])) });
+    };
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
       if (key) lock = await this.pool.lock(key, signal, this.timings.lockWaitMs);
@@ -793,7 +808,12 @@ export class AntigravityAgentAdapter {
       if (!compaction) {
         digest = digestTurns(work.history);
         const binding = key ? store.get(key) : undefined;
-        const why = binding ? this.replayReason(binding, cwd, model, digest, json.messages, work.history) : undefined;
+        // Claude Code's resume note after a cut turn continues the session that was cut, which holds the
+        // work agy did before the cut, when the conversation is the one that turn had (its history up to
+        // the cut message, the partial reply aside). Anything else after a cut still replays.
+        const resuming = !!binding && !!work.resume && binding.historyDigest === null && binding.cwd === cwd && binding.model === model &&
+          !!binding.interrupted && binding.interrupted === digestTurns(withoutTrailingReplies(work.history));
+        const why = binding && !resuming ? this.replayReason(binding, cwd, model, digest, json.messages, work.history) : undefined;
         let continuing = !!binding && !why;
         if (why) label = `${why}; replaying`;
         else if (!binding && key && scope) {
@@ -839,6 +859,7 @@ export class AntigravityAgentAdapter {
           await session.create(signal, mcpServers);
           if (key) this.pool.adopt(key, session);
         }
+        if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
       } else {
         session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
         await session.create(signal);
@@ -877,6 +898,7 @@ export class AntigravityAgentAdapter {
         onDone: () => reply.endStep(),
       });
       const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; });
+      if (end.kind !== "done") markInterrupted();
       if (end.kind === "cancelled") {
         if (end.settled && session.alive) this.pool.done(key, session);
         else this.pool.kill(key, session);
@@ -907,6 +929,7 @@ export class AntigravityAgentAdapter {
         note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {
+      if (prompting) markInterrupted();
       if (session) {
         // A setup request agy never answered (stalled, or the client left while it waited) leaves the
         // process in a state nobody knows: it is stopped and the conversation loses its live session

@@ -22,6 +22,11 @@ export type Binding = {
   normaliser?: number;
   /** The conversation without its model (`bindingScope`): finds the record a model switch left behind. */
   scope?: string;
+  /**
+   * Set when a prompted turn was cut (cancelled, failed, stopped): the digest of its conversation up to
+   * its own message, without replies. Only Claude Code's resume note continues the session from it.
+   */
+  interrupted?: string;
   lastUsed: number;
 };
 

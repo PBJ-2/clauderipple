@@ -151,6 +151,40 @@ export function extractTask(messages: unknown): string | undefined {
   return userText((messages as Message[])[at]!.content) || undefined;
 }
 
+// Claude Code's own note after a reply was cut off (a router restart, a watchdog stop): a meta user
+// message, "Your response above was cut off mid-stream. Resume directly from where it stops — no
+// apology, no recap. If none of it survived, answer the request from the start." (its transcript,
+// 2026-12-09, Claude Code 2.1.335). On the wire it carried no text of its own once reminders were
+// removed: five such requests were refused "no task text" right after two cut turns.
+const RESUME_NOTE = /Your response above was cut off mid-stream\.[^<]*/;
+
+/**
+ * Claude Code's resume note, when the newest user message is only that (inside a reminder or as its
+ * whole text); undefined for any other message, including one where the person typed more.
+ */
+export function resumeNote(messages: unknown): string | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  const content = (messages as Message[])[at]!.content;
+  const raw = blocksOf(content).map((block) => (block.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n");
+  const note = RESUME_NOTE.exec(raw)?.[0].trim();
+  if (!note) return undefined;
+  const own = userText(content);
+  return !own || own === note ? note : undefined;
+}
+
+/** What agy is told for a resume note: Claude Code's own words, and that steps may already have run. */
+export function resumeTask(note: string): string {
+  return `${note}\n\n(Your previous turn was interrupted before it finished. Check what already ran before repeating any step.)`;
+}
+
+/** A history without the assistant turns it ends with: what a cut turn's conversation was before its reply. */
+export function withoutTrailingReplies(turns: readonly Turn[]): Turn[] {
+  let end = turns.length;
+  while (end > 0 && turns[end - 1]!.role === "assistant") end--;
+  return turns.slice(0, end);
+}
+
 /** The newest user message's images, as ACP image blocks (base64 sources only). */
 export function taskImages(messages: unknown): { type: "image"; mimeType: string; data: string }[] {
   const at = newestUserIndex(messages);
