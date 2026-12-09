@@ -7,7 +7,7 @@ import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normali
 import { rungOf, workerLadderLine } from './ladder'
 import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
-import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
+import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
 import { bridgeSpawnModelArg, buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
@@ -1151,6 +1151,10 @@ async function toggleAuto($: EngineInterface): Promise<void> {
 async function keepWarmOn($: EngineInterface, s: Settings): Promise<boolean> {
   return await read($, warmHere) ?? s.keepWarm
 }
+/** Whether this chat's model is an Antigravity agent, which keeps its own context (no Anthropic cache to warm). */
+async function onAgyModel($: EngineInterface): Promise<boolean> {
+  return isAgyModel(await read($, modelIs) ?? await $.session.model())
+}
 /** Returns the new state and whether Settings agree with it, so a reply can say what a new chat will do. */
 async function toggleWarm($: EngineInterface): Promise<{ on: boolean, followsSettings: boolean }> {
   const s = await currentSettings($)
@@ -1684,7 +1688,8 @@ async function tick($: EngineInterface): Promise<void> {
     await scheduleCountdown($)
     if (await read($, handoff)) await driveHandoff($)
     const s = { ...await currentSettings($) }
-    s.keepWarm = await keepWarmOn($, s)
+    // An Antigravity agent has no Claude prompt cache to keep through Claude Code: a ping would only spend a turn.
+    s.keepWarm = await keepWarmOn($, s) && !await onAgyModel($)
     const decision = shouldPing({ settings: s, memo: await read($, cache), warm: await read($, warm), now: await $.clock.now(), idle: !await read($, busy) && !await read($, deciding) && !forking,
       // A restarted process has no live count until its next reply: the store's figure stands in.
       contextTokens: liveContextTokens((await read($, context))?.tokens, rememberedContext), lastRealReplyAt: await read($, lastRealReplyAt) })
@@ -3847,6 +3852,15 @@ export const register: Register = on => {
           return { skip: 'keep warm holds this chat\'s cache' }
         }
       } catch (error) { await report($, 'session.compact warm', error) }
+      // An Antigravity agent session keeps its own conversation (and its own /compact): a Claude summary
+      // of the idle chat would only make the router rebuild the agent's context. Skipped whatever
+      // keep-warm says; the threshold compaction inside a turn and a manual /compact still go on.
+      try {
+        if (!await read($, busy) && await onAgyModel($)) {
+          await $.ui.log('ClaudeRipple: idle compaction skipped, an Antigravity agent session keeps its own context', { to: 'debug' })
+          return { skip: 'an Antigravity agent session keeps its own context' }
+        }
+      } catch (error) { await report($, 'session.compact agy', error) }
     }
     // A finished compaction of the main conversation adds one to the Compact icon's count; a skipped
     // one, a subagent's own and the ahead-of-time precompute do not.

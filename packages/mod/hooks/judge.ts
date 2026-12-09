@@ -345,6 +345,14 @@ export function choosePick(input: { verdict?: Verdict; text: string; current?: P
  * Claude Code 2.1.321 -p: low→max and high→medium on a resumed session wrote 14 and 17 tokens of
  * cache against ~60k read (a plain resume without an effort change rewrites ~22k by itself).
  */
+/**
+ * An Antigravity agent model (`agy-…`, maybe `@effort`, `[1m]`). The agent keeps its own conversation
+ * and context; Claude Code's cache keep-warm and its idle compaction have nothing to serve there.
+ */
+export function isAgyModel(modelId: string | null | undefined): boolean {
+  return typeof modelId === 'string' && /^agy-/i.test(modelId.trim())
+}
+
 export function isCacheSafeModel(modelId: string): boolean {
   return /(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|[^\d])/.test(modelId)
 }

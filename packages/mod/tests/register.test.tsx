@@ -2506,7 +2506,50 @@ for (const [name, patch, options, flame] of [
   })
 }
 
-test('the flame turns keep-warm on for one chat while Settings keep it off: its idle precompute is skipped', async ($, on) => {
+// An Antigravity agent session keeps its own context; Claude Code's idle compaction only costs the router a rebuild.
+for (const [name, patch] of [['keep-warm on', { keepWarm: true }], ['keep-warm off', { keepWarm: false }]] as const) {
+  test(`an Antigravity agent session's idle precompute and idle auto are skipped with ${name}; a manual one and one in a turn are not`, async ($, on) => {
+    const b = boundaries(on, patch, { tokens: 220000 })
+    http(on)
+    judgeStub(on)
+    stepStub(on)
+    let core = 0
+    on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: USAGE } }))
+    on('session.compact', () => { core++; return { messages: MESSAGES } })
+    await start($)
+    await step($, 'agy-gemini-4-neon@high')
+    await complete($)
+    for (let i = 0; i < 54; i++) await b.clock.advance(60000)
+    const out = await precompute($)
+    expect('skip' in out && typeof out.skip === 'string' && out.skip.length > 0).toBe(true)
+    expect('skip' in await $.session.compact({ trigger: 'auto', messages: MESSAGES })).toBe(true)
+    expect(core).toBe(0)
+    expect(b.logs.some(log => log.includes('idle compaction skipped'))).toBe(true)
+    expect('skip' in await $.session.compact({ trigger: 'manual', messages: MESSAGES })).toBe(false)
+    expect('skip' in await precompute($, { agentId: 'worker' })).toBe(false)
+    expect(core).toBe(2)
+    await submit($)
+    expect('skip' in await precompute($)).toBe(false)
+    expect('skip' in await $.session.compact({ trigger: 'auto', messages: MESSAGES })).toBe(false)
+    expect(core).toBe(4)
+  })
+}
+
+test('keep-warm does not ping an Antigravity agent session', async ($, on) => {
+  const b = boundaries(on, { keepWarm: true }, { tokens: 220000 })
+  http(on)
+  judgeStub(on)
+  stepStub(on)
+  let forks = 0
+  on('model.fork', () => { forks++; return { value: { isAnswered: true, text: 'ok', usage: USAGE } } })
+  await start($)
+  await step($, 'agy-gemini-4-neon')
+  await complete($)
+  for (let i = 0; i < 3375; i++) await b.clock.advance(1000)
+  expect(forks).toBe(0)
+})
+
+test('the flame turns keep-warm on for one chat while Settings keep it off: its idle precompute is skipped',async ($, on) => {
   const b = boundaries(on, { keepWarm: false }, { tokens: 220000 })
   http(on)
   judgeStub(on)
