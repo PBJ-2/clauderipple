@@ -627,6 +627,28 @@ export function failureText(update: { content?: unknown; rawOutput?: unknown }):
   return "";
 }
 
+/**
+ * agy's own task list: its `update_steps` tool (agy 1.5.27) arrives as an ordinary tool call, titled
+ * "Run update_steps", whose `rawInput.steps` is `[{title, status: "in_progress" | "pending" | "done"}]`.
+ * Shown as "• Run update_steps" it said nothing (2026-12-09). Undefined for any other call.
+ */
+export function agySteps(update: { title?: unknown; rawInput?: unknown; name?: unknown }): { title: string; status: string }[] | undefined {
+  const steps = update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as { steps?: unknown }).steps : undefined;
+  if (!Array.isArray(steps) || !steps.length) return undefined;
+  const named = update.name === "update_steps" || (typeof update.title === "string" && /\bupdate_steps\b/.test(update.title));
+  const entries = steps.filter((step): step is { title: string; status?: unknown } => !!step && typeof (step as { title?: unknown }).title === "string");
+  if (entries.length !== steps.length || (!named && !entries.every((step) => typeof step.status === "string"))) return undefined;
+  return entries.map((step) => ({ title: step.title, status: typeof step.status === "string" ? step.status : "pending" }));
+}
+
+/** agy's steps as a checklist, and the index of the live one: the first in progress, else the first pending. */
+export function stepsChecklist(steps: readonly { title: string; status: string }[]): { lines: string[]; live: number } {
+  const lines = steps.map((step) => `${step.status === "done" || step.status === "completed" ? "☑" : "☐"} ${oneLine(step.title)}`);
+  const running = steps.findIndex((step) => step.status === "in_progress");
+  const live = running >= 0 ? running : steps.findIndex((step) => step.status !== "done" && step.status !== "completed");
+  return { lines, live };
+}
+
 /** A plan update as a short checklist. */
 export function planLines(entries: unknown): string[] {
   if (!Array.isArray(entries)) return [];

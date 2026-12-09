@@ -2830,6 +2830,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
   ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
+  **agy's task list (2026-12-10):** agy's `update_steps` arrives as an ordinary tool call ("Run
+  update_steps", `rawInput.steps: [{title, status: in_progress|pending|done}]`) and showed only as
+  "• Run update_steps"; it is rendered like a plan (`Plan:` then `☑`/`☐` lines, once per changed list),
+  its live step the first entry `in_progress`, else the first pending one, cleared when all are done.
+  It does not count as agy acting.
   **Thoughts (2026-12-09).** agy's `agent_thought_chunk` text streams into the same thinking block, in
   arrival order with the progress lines (chunks of one thought run together; a thought after a line, or a
   line after a thought, starts a new line; blank space leading a thought is dropped), so the app's

@@ -1183,6 +1183,34 @@ test("a step line goes when its tool completes or fails, not when agy next write
   }
 });
 
+test("agy's update_steps task list is a checklist whose live step is the entry in progress, never a tool line", async () => {
+  const lines: { line: string | null; step?: StepInfo }[] = [];
+  class Recorder extends AgentProgress {
+    override set(session: string, line: string, owner: object, step?: StepInfo): void {
+      super.set(session, line, owner, step);
+      lines.push({ line, ...(step ? { step } : {}) });
+    }
+    override clear(session: string, owner: object): void {
+      const had = this.get(session);
+      super.clear(session, owner);
+      if (had && !this.get(session)) lines.push({ line: null });
+    }
+  }
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: new Recorder() });
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("update steps")], { stream: true }));
+    assert.equal(progress(served.text), "Plan:\n☑ Read the files\n☐ Write the fix\n☐ Run the tests\n✎ Edit a.ts\nPlan:\n☑ Read the files\n☑ Write the fix\n☑ Run the tests");
+    assert.doesNotMatch(served.text, /update_steps/);
+    assert.deepEqual(lines[0], { line: "☐ Run the tests", step: { kind: "plan", target: "Run the tests" } }, "the entry in progress, not the first unchecked one");
+    assert.equal(answer(served.text), "stepped");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a step line is a plan's first open entry, else the batch's last line", () => {
   assert.equal(stepLine(["▶ Run ls"]), "▶ Run ls");
   assert.equal(stepLine(["Plan:", "☑ Read", "☐ Fix", "☐ Test"]), "☐ Fix");

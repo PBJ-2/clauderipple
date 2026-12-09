@@ -32,7 +32,7 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactedHistory, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  agyBrainDir, agySteps, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
 
@@ -339,6 +339,16 @@ class Reply {
     // A plan's entry is the structured step "plan", worded as the entry's own text.
     const target = lines[0] === "Plan:" && text ? text.replace(/^[☐☑]\s*/u, "") : undefined;
     this.report(lines, text, target ? { kind: "plan", target } : undefined);
+  }
+
+  /**
+   * A checklist (agy's `update_steps`) whose live step is entry `live` (none when every entry is done:
+   * the live step is then cleared), not the first unchecked one `line` would pick.
+   */
+  checklist(lines: string[], live: number): void {
+    const entry = live >= 0 ? lines[live] : undefined;
+    this.report(["Plan:", ...lines], entry, entry ? { kind: "plan", target: entry.replace(/^[☐☑]\s*/u, "") } : undefined);
+    if (!entry) this.onStep?.(null);
   }
 
   /**
@@ -1018,6 +1028,9 @@ export class AntigravityAgentAdapter {
     const plans = new Map<string, string>();
     /** The plan texts already shown. */
     const shownPlans = new Set<string>();
+    /** agy's `update_steps` calls, and the checklist last shown for them. */
+    const stepCalls = new Set<string>();
+    let lastChecklist: string | undefined;
     // agy's give-up notice (AGY_NOTICE), held while it may be the turn's last words: as its whole
     // output (nothing ran, so the ladder may take the turn), or after agy acted (the turn is a final
     // failure: agy may have changed files and then given up). It may come in more than one chunk, so
@@ -1173,6 +1186,20 @@ export class AntigravityAgentAdapter {
           }
           case "tool_call":
           case "tool_call_update": {
+            // agy's task list is a checklist like an ACP plan, not a tool line; it changes nothing, so
+            // it does not count as agy acting. Its later updates (completion) add nothing.
+            const steps = agySteps(update as { title?: unknown; rawInput?: unknown; name?: unknown });
+            if (steps || stepCalls.has(update.toolCallId)) {
+              stepCalls.add(update.toolCallId);
+              const list = steps ? stepsChecklist(steps) : undefined;
+              if (list && list.lines.join("\n") !== lastChecklist) {
+                lastChecklist = list.lines.join("\n");
+                flush();
+                reply.checklist(list.lines, list.live);
+                shown = undefined;
+              }
+              break;
+            }
             sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
             const plan = userFacingPlan(update.rawInput);
             if (plan) plans.set(update.toolCallId, plan);

@@ -614,6 +614,17 @@ async function plainAgent() {
             }, 20);
             break;
           }
+          case "update steps": {
+            // agy 1.5.27's task list: its update_steps tool as an ordinary tool call, then progress on it.
+            const steps = (statuses) => ({ steps: [["Read the files", statuses[0]], ["Write the fix", statuses[1]], ["Run the tests", statuses[2]]].map(([title, status]) => ({ title, status })), toolSummary: "Update the task list" });
+            update({ sessionUpdate: "tool_call", toolCallId: "u1", title: "Run update_steps", kind: "other", status: "pending", rawInput: steps(["done", "pending", "in_progress"]) });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "u1", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "u2", title: "Edit a.ts", kind: "edit", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "u3", title: "Run update_steps", kind: "other", status: "completed", rawInput: steps(["done", "done", "done"]) });
+            chunk("stepped");
+            done();
+            break;
+          }
           case "plan artifact": {
             // agy in plan mode (agy 1.5.27): it asks before reading, writes its plan as a user-facing
             // artifact into its own brain folder, and is refused an edit in the project or a command.
