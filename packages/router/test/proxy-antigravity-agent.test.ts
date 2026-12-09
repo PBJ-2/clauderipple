@@ -7,6 +7,7 @@ import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,7 @@ import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
 import { UpstreamHealth } from "../src/health.ts";
 import { Logger } from "../src/log.ts";
+import { saveClaudeOAuthAccount, updateClaudeAccount } from "../src/providers/anthropic-accounts.ts";
 import { Proxy } from "../src/proxy.ts";
 import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
@@ -53,15 +55,17 @@ function freePort(): Promise<number> {
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
 type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number };
-type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; stop: () => Promise<void> };
+type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
 
-async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"]): Promise<Rig> {
+/** `deadUpstream`: Claude's upstream is a closed local port, so a request that wrongly reaches it never leaves the machine. */
+async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"], deadUpstream = false): Promise<Rig> {
   const home = fs.mkdtempSync(path.join(root, "home-"));
   const work = fs.mkdtempSync(path.join(root, "work-"));
   const ca = createCa({ cn: "clauderipple test" });
   fs.writeFileSync(path.join(home, "ca.pem"), ca.certPem);
   fs.writeFileSync(path.join(home, "ca.key"), ca.keyPem);
   const proxyPort = await freePort();
+  const deadPort = deadUpstream ? await freePort() : 0;
   const cfg: Config = { ...DEFAULTS, listen: { host: "127.0.0.1", port: proxyPort }, providers, routes, direct: [], aliases: {}, ...(cliModels ? { cli: { ...DEFAULTS.cli, models: cliModels } } : {}) };
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const proxy = new Proxy({
@@ -73,6 +77,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     requests,
     agentDir: path.join(home, "agents"),
     antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000 },
+    ...(deadUpstream ? { upstreamAgent: Object.assign(new https.Agent(), { createConnection: () => tls.connect({ host: "127.0.0.1", port: deadPort }) }) } : {}),
   });
   await proxy.listen();
   const send = async (model: string, opts: SendOptions = {}): Promise<Sent> => {
@@ -105,7 +110,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const split = text.indexOf("\r\n\r\n");
     return { status, body: split >= 0 ? text.slice(split + 4) : "", head: split >= 0 ? text.slice(0, split) : text };
   };
-  return { send, records: () => requests.list(20), work, stop: () => proxy.close() };
+  return { send, records: () => requests.list(20), work, home, proxy, stop: () => proxy.close() };
 }
 
 async function fallbackServer(): Promise<{ port: number; calls: () => number; close: () => void }> {
@@ -252,6 +257,43 @@ test("a side request on the agent's own model with no fallback goes to the small
   } finally {
     await self.stop();
     up.close();
+  }
+});
+
+test("a Claude pool small/fast slot with every account cooling or paused is not used: the side request keeps its 400", async () => {
+  const claude = { type: "anthropic" as const, auth: "claude-code" as const, accountPool: true, models: [{ id: "claude-sonnet-5-5" }] };
+  const grant = (n: string) => ({ accessToken: `${n}-token`, refreshToken: `${n}-refresh`, expiresAt: Date.now() + 3_600_000, accountId: `${n}-uuid`, email: `${n}@example.test` });
+  const ask = (r: Rig) => r.send("agy-gemini-4-neon", { requestClass: "side_reply", tools: false, task: "Suggest a title." });
+  const refused = (res: Sent, r: Rig) => {
+    assert.equal(res.status, 400, res.body);
+    assert.match(res.body, /not a completion model/);
+    const row = r.records().find((x) => x.kind === "messages")!;
+    assert.equal(row.refusal, "unroutable");
+    assert.notEqual(row.provider, "claude", "nothing was sent to the Claude pool");
+  };
+  // Every account cooling after a quota answer.
+  const cooling = await rig({ agy: agy(), claude }, {}, { smallFast: "claude-sonnet-5-5" }, true);
+  try {
+    saveClaudeOAuthAccount(cooling.home, grant("a"));
+    saveClaudeOAuthAccount(cooling.home, grant("b"));
+    const pool = (cooling.proxy as unknown as { pool: { hasUsable: (p: string, c: unknown[]) => boolean; penalise: (p: string, id: string, status: number, retryAfterMs?: number) => unknown } }).pool;
+    const accounts = (cooling.proxy as unknown as { claudeAccounts: { peekCredentials: () => { id: string }[] } }).claudeAccounts.peekCredentials();
+    assert.equal(accounts.length, 2);
+    // The pool learns the accounts' owners on first sight, as it has long before a quota answer arrives.
+    assert.equal(pool.hasUsable("claude", accounts), true);
+    for (const { id } of accounts) pool.penalise("claude", id, 429, 3_600_000);
+    assert.equal(pool.hasUsable("claude", accounts), false);
+    refused(await ask(cooling), cooling);
+  } finally {
+    await cooling.stop();
+  }
+  // Every account paused: not a 401.
+  const paused = await rig({ agy: agy(), claude }, {}, { smallFast: "claude-sonnet-5-5" }, true);
+  try {
+    for (const n of ["c", "d"]) updateClaudeAccount(paused.home, saveClaudeOAuthAccount(paused.home, grant(n)).id, { paused: true });
+    refused(await ask(paused), paused);
+  } finally {
+    await paused.stop();
   }
 });
 

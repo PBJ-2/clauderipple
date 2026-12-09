@@ -3173,8 +3173,7 @@ export class Proxy {
    * route and its fallbacks, the provider that declares it, the Claude pool — and `route: null` for a
    * Claude id nothing routes (the app's own login). Undefined with no slot, a slot nothing can place,
    * a slot that is an Antigravity agent model itself (it declines these too), one already tried, or
-   * one whose provider cannot answer now (a native Claude provider decides that for itself: with no
-   * usable pool account it answers on the app's sign-in).
+   * one whose provider cannot answer now (a Claude pool with no eligible, not-cooling, not-paused account).
    */
   private sideRequestSlot(cfg: Config, log: Logger, tried: ReadonlySet<string>, claudePool: boolean): { route: Resolved | null; model: string; fallbacks: NonNullable<Resolved["fallbacks"]> } | undefined {
     const slot = cfg.cli.models?.smallFast?.trim();
@@ -3190,7 +3189,9 @@ export class Proxy {
     if (!configured) return undefined;
     const type = providerFor(configured, route.model).type;
     if (type === "antigravity-cli" || tried.has(`${route.provider}\0${route.model}`)) return undefined;
-    if (type !== "anthropic" && !this.targetUsable(route, cfg)) return undefined;
+    // Usable now, a Claude pool included: with every account cooling or paused the slot would send on
+    // a cooling credential or answer 401, where the agent's own 400 is the honest answer.
+    if (!this.targetUsable(route, cfg)) return undefined;
     const fallbacks = (placed.fallbacks ?? [])
       .filter((f) => !(f.provider === route.provider && f.model === route.model))
       .map((f) => {
