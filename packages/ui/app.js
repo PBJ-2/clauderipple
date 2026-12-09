@@ -5188,12 +5188,17 @@ function openAntigravityCliProviderForm(options) {
     finally { if (formActive) probeButton.disabled = false; }
   }
   probeButton.addEventListener("click", () => void runProbe());
+  // A session model is chosen in the app's picker: without this box the form saved the models and
+  // none of them reached the picker (2026-12-09, Neon missing after an app restart).
+  const pickerInput = el("input", { type: "checkbox", checked: existing ? modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id)) : true });
   const form = el("div", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
     inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
     el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
     probeButton, result, modelArea,
-  ]);
+    el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
+    pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
+  ].filter(Boolean));
   const saveButton = el("button", { class: "btn", type: "button", "data-default-action": "", text: existing ? t("common.save") : t("providers.add") });
   saveButton.addEventListener("click", async () => {
     const typedName = nameInput.value.trim();
@@ -5206,8 +5211,9 @@ function openAntigravityCliProviderForm(options) {
     const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models")) : {};
     next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels };
     applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
+    applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), true);
     saveButton.disabled = true;
-    try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); }
+    try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); await offerPickerOn(pickerInput.checked && checkedModels.length > 0); }
     catch (error) { toast(t("common.saveFailed"), true, error.message); }
     finally { saveButton.disabled = false; }
   });
