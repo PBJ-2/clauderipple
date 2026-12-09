@@ -389,7 +389,10 @@ export function modelOf(record: StatusRequest): string {
   return displayText(source.startsWith(record.target) || record.target.startsWith(source) ? bare(record.target) : bare(record.target) + ' (' + bare(source) + ')', DISPLAY.name)
 }
 
-export function routeOf(record: StatusRequest): RouteView {
+export function routeOf(request: StatusRequest): RouteView {
+  // An Antigravity agent turn's tokens are on its model calls' rows; the band shows the turn's own
+  // cache share and output rate from its totals, as it did when the turn row carried them.
+  const record = request.agentCalls ? { ...request, usage: request.agentCalls.total } : request
   const route: RouteView = {
     model: modelOf(record),
     provider: record.provider,

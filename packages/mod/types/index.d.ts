@@ -22,6 +22,11 @@ export type StatusRequest = {
   /** The service tier the request asked for ('priority' is Fast); the tier served often differs. */
   requestedTier?: string
   usage?: { input: number; cached: number; cacheWrite?: number; output: number }
+  /**
+   * An Antigravity agent turn whose model calls are rows of their own: their count and the turn's
+   * totals, for showing the turn. Its `usage` is only what those rows missed (usually none).
+   */
+  agentCalls?: { n: number; total: { input: number; cached: number; cacheWrite?: number; output: number } }
   /** 'messages' for a model call; the log polls only those. */
   kind?: string
   /** A side request, such as 'web-search', answered in one piece after the search. */
