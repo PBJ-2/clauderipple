@@ -2174,6 +2174,36 @@ test('Fable pauses without paying a judge or rewriting effort', async ($, on) =>
   expect(debug.text).toContain('"paused": true')
 })
 
+// 2026-12-10: a new session's band was drawn washed out until its first message. The app's /clear SessionStart names the
+// model the chat is given, which is not always the one its requests run on; the band took that name for a model Auto
+// pauses on and dimmed every quiet word. Only what a prompt or turn read from the session's model may pause it.
+test('a new session whose SessionStart names a model Auto pauses on is not drawn paused before its first message', async ($, on) => {
+  boundaries(on)
+  http(on)
+  await start($)
+  await $.classic.SessionStart({ source: 'clear', model: 'gpt-6.2-sol' })
+  const debug = await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })
+  expect(debug.text).toContain('"paused": false')
+  const ui = await band($, 'desktop')
+  const word = await ui.find({ type: 'Text', text: /^(High|Medium|Low|—)$/ })
+  expect(word?.props.color).toBe('#f2f0eb')
+  await ui.unmount()
+})
+
+test('a /clear keeps the pause the last prompt read from the session model, and a resume reads its own', async ($, on) => {
+  const b = boundaries(on)
+  b.setModel('gpt-6.2-sol')
+  http(on)
+  await start($)
+  await submit($)
+  const paused = async () => (await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })).text
+  expect(await paused()).toContain('"paused": true')
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": true')
+  await $.classic.SessionStart({ source: 'resume', session_id: 'other-chat', seconds_since_last_response: 120, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": false')
+})
+
 test('a later person app-effort change turns Auto off and wins', async ($, on) => {
   const b = boundaries(on)
   http(on)
