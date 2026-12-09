@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { StepInfo } from "./progress.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -475,6 +476,17 @@ export function failureText(update: { content?: unknown; rawOutput?: unknown }):
     }
   }
   const raw = update.rawOutput;
+/**
+ * The structured live step for a tool call: its ACP kind, the short object it works on (the base name of
+ * `locations[0].path`, else the title shortened; never a full path) and agy's summary when given.
+ */
+export function stepInfo(kind: unknown, title: unknown, locations: unknown, summary?: string): StepInfo {
+  const path = Array.isArray(locations) ? (locations[0] as { path?: unknown } | undefined)?.path : undefined;
+  const base = typeof path === "string" ? path.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
+  const target = base ?? (typeof title === "string" && title.trim() ? oneLine(shortTitle(title)) : undefined);
+  return { kind: typeof kind === "string" && kind ? kind : "other", ...(target ? { target } : {}), ...(summary ? { summary: oneLine(summary) } : {}) };
+}
+
   if (typeof raw === "string") return raw;
   if (raw && typeof raw === "object") {
     const error = (raw as { error?: unknown; message?: unknown }).error ?? (raw as { message?: unknown }).message;

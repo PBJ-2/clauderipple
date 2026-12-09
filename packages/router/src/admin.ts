@@ -154,7 +154,7 @@ export type AdminDeps = {
   /** Registers a main conversation's RAM-only, one-shot compaction model; null forgets it. */
   compactPick?: (session: string, model: string | null) => void;
   /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
-  agentProgress?: (session: string) => { line: string; at: number } | undefined;
+  agentProgress?: (session: string) => { line: string; at: number; step?: { kind: string; target?: string; summary?: string } } | undefined;
   /** Coordinates Antigravity main-session worker delegation with the ClaudeRipple mod (`/api/mod/worker-jobs`). */
   workerBridge?: WorkerBridge;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */

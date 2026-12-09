@@ -469,7 +469,7 @@ async function plainAgent() {
           }
           case "text tool text":
             chunk("First.");
-            update({ sessionUpdate: "tool_call", toolCallId: "t8", title: "Read a.ts", kind: "read", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "t8", title: "Read a.ts", kind: "read", status: "completed", locations: [{ path: "/Users/me/src/a.ts" }] });
             update({ sessionUpdate: "tool_call", toolCallId: "t9", title: "Run ls", kind: "execute", status: "completed" });
             chunk("Second.");
             update({ sessionUpdate: "tool_call", toolCallId: "t10", title: "Edit a.ts", kind: "edit", status: "completed" });

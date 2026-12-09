@@ -28,11 +28,11 @@ import { mayPing } from "../stream-writer.ts";
 import { bindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyPool } from "./pool.ts";
-import { stepLine, type AgentProgress } from "./progress.ts";
+import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyOf, newestUserIndex,
-  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, shortTitle, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
+  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -40,7 +40,7 @@ import { isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer }
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
-export { AgentProgress, stepLine, type LiveStep } from "./progress.ts";
+export { AgentProgress, stepLine, type LiveStep, type StepInfo } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 export { agyConversationsDir, type AgyCall } from "./generations.ts";
 export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions } from "./workers.ts";
@@ -244,10 +244,8 @@ class Reply {
   readonly messageId = `msg_${crypto.randomBytes(12).toString("hex")}`;
   private readonly timings: { holdMs: number; pingMs: number };
   private readonly onOpen: () => void;
-  /** Told the turn's current step as each progress line goes out, and null once agy writes its answer. */
-  onStep: ((line: string | null) => void) | undefined;
-  /** The last step published, for `endStep`'s "done" form. */
-  private step: string | undefined;
+  /** Told the turn's current step as each progress line goes out, and null once the step is over (its tool settled, or agy writes its answer). */
+  onStep: ((live: { line: string; step?: StepInfo } | null) => void) | undefined;
 
   constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void) {
     this.res = res;
@@ -308,8 +306,7 @@ class Reply {
   push(piece: string): void {
     if (!piece) return;
     this.text += piece;
-    // The answer's text took the line away; a tool settling after it must not bring its step back.
-    this.step = undefined;
+    // The answer's text took the step away.
     this.onStep?.(null);
     this.append("text", piece);
   }
@@ -329,12 +326,19 @@ class Reply {
 
   /** Progress lines go into a thinking block, one per line, never into the answer text. */
   line(...lines: string[]): void {
-    this.report(lines, stepLine(lines));
+    const text = stepLine(lines);
+    // A plan's entry is the structured step "plan", worded as the entry's own text.
+    const target = lines[0] === "Plan:" && text ? text.replace(/^[☐☑]\s*/u, "") : undefined;
+    this.report(lines, text, target ? { kind: "plan", target } : undefined);
   }
 
-  /** A progress line whose live step is `step` (a shorter form of it) while the thinking block keeps `line`. */
-  stepped(line: string, step: string): void {
-    this.report([line], step);
+  /**
+   * A progress line whose live step is `step` (`text`: the older mods' one-line form, `info`: the structured
+   * one) while the thinking block keeps `line`. A null `step` is a line that ends the live step instead.
+   */
+  stepped(line: string, step: { text: string; info?: StepInfo } | null): void {
+    this.report([line], step?.text, step?.info);
+    if (!step) this.onStep?.(null);
   }
 
   /**
@@ -353,25 +357,22 @@ class Reply {
     this.append("thinking", `${joined ? "\n" : ""}${text}`);
   }
 
-  private report(lines: string[], step: string | undefined): void {
+  private report(lines: string[], step: string | undefined, info?: StepInfo): void {
     const last = this.blocks.at(-1);
     // A thought may already end on a line break; a progress line never leaves a blank one.
     const continuing = last?.type === "thinking" && !last.thinking.endsWith("\n");
     this.inThought = false;
     this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
-    if (step) {
-      this.step = step;
-      this.onStep?.(step);
-    }
+    if (step) this.onStep?.({ line: step, ...(info ? { step: info } : {}) });
   }
 
   /**
-   * The step the last progress line named is over (its tool finished). The band shows it as done
-   * ("✓ …") rather than nothing: the band polls every 3 s and most of agy's reads finish well inside
-   * that, so clearing it left the band showing no work at all while agy went on (2026-12-09).
+   * The step the last progress line named is over (its tool finished or failed). It is cleared, not shown
+   * as "done": agy's thoughts stream into the thinking block now, so the app's own thinking state shows
+   * between tools (2026-12-09).
    */
   endStep(): void {
-    this.onStep?.(this.step ? `✓ ${this.step}` : null);
+    this.onStep?.(null);
   }
 
   stop(): void {
@@ -730,7 +731,7 @@ export class AntigravityAgentAdapter {
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
-    if (live) reply.onStep = (line) => line ? live.progress.set(live.session, line, reply) : live.progress.clear(live.session, reply);
+    if (live) reply.onStep = (now) => now ? live.progress.set(live.session, now.line, reply, now.step) : live.progress.clear(live.session, reply);
     let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
     let session: AgySession | undefined;
     let acted = false;
@@ -943,8 +944,12 @@ export class AntigravityAgentAdapter {
     // shortened; the thinking block keeps the full title.
     const kinds = new Map<string, unknown>();
     const summaries = new Map<string, string>();
-    const stepOf = (id: string): string => stepToolLine(kinds.get(id), seen.get(id), summaries.get(id));
-    const sighted = (id: string, kind: unknown, title: unknown, rawInput?: unknown): void => {
+    const places = new Map<string, unknown>();
+    const stepOf = (id: string): { text: string; info: StepInfo } => ({
+      text: stepToolLine(kinds.get(id), seen.get(id), summaries.get(id)),
+      info: stepInfo(kinds.get(id), seen.get(id), places.get(id), summaries.get(id)),
+    });
+    const sighted = (id: string, kind: unknown, title: unknown, rawInput?: unknown, locations?: unknown): void => {
       const summary = toolSummary(rawInput);
       if (summary) summaries.set(id, summary);
       if (kind !== undefined && kind !== null) kinds.set(id, kind);
@@ -953,6 +958,7 @@ export class AntigravityAgentAdapter {
         return;
       }
       seen.set(id, typeof title === "string" && title ? title : "tool");
+      if (Array.isArray(locations) && locations.length) places.set(id, locations);
       act();
       flush();
       reply.stepped(toolLine(kind, title), stepOf(id));
@@ -961,17 +967,16 @@ export class AntigravityAgentAdapter {
     const failure = (update: { toolCallId: string }): void => {
       const error = failureText(update as { content?: unknown; rawOutput?: unknown });
       const title = seen.get(update.toolCallId)!;
-      const summary = summaries.get(update.toolCallId);
-      reply.stepped(failedLine(title, error), failedLine(summary ?? shortTitle(title), error));
-      shown = update.toolCallId;
+      // The thinking block keeps the failure's line; the live step is over.
+      reply.stepped(failedLine(title, error), null);
+      shown = undefined;
     };
     // A tool that completes or fails while it is the live step ends it: agy may now reason silently,
     // and the band must not keep showing a finished command.
     const settled = (update: { toolCallId: string; status?: string | null }): void => {
       if (shown === update.toolCallId && (update.status === "completed" || update.status === "failed")) {
         shown = undefined;
-        // A failure has already put its own "✗ …" line up as the step; that line stays.
-        if (update.status === "completed") reply.endStep();
+        reply.endStep();
       }
     };
     try {
@@ -1021,12 +1026,15 @@ export class AntigravityAgentAdapter {
           if (event.decision === "allow") {
             act();
             this.log.info(`agy ${this.name}: allowed ${title}`);
-            reply.stepped(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, `✓ allowed: ${shortTitle(String(title)).replace(/\s+/g, " ").slice(0, 200)}`);
+            // The tool runs now: its own step stands (the permission line itself is not a step).
+            const id = event.permission.toolCall?.toolCallId;
+            reply.stepped(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, id && seen.has(id) ? stepOf(id) : null);
+            shown = id;
           } else {
             this.log.info(`agy ${this.name}: denied ${title} (${session.currentMode} mode)`);
-            reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, `✗ denied: ${shortTitle(String(title)).replace(/\s+/g, " ").slice(0, 200)}`);
+            reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, null);
+            shown = undefined;
           }
-          shown = event.permission.toolCall?.toolCallId;
           continue;
         }
         const update = event.update;
@@ -1046,7 +1054,7 @@ export class AntigravityAgentAdapter {
             break;
           }
           case "tool_call":
-            sighted(update.toolCallId, update.kind, update.title, update.rawInput);
+            sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               failure(update);
@@ -1054,7 +1062,7 @@ export class AntigravityAgentAdapter {
             settled(update);
             break;
           case "tool_call_update":
-            sighted(update.toolCallId, update.kind, update.title, update.rawInput);
+            sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               failure(update);

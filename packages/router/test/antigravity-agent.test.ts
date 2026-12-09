@@ -21,9 +21,10 @@ import {
   type AgentRequest,
   type AgentTimings,
   type AgyCall,
+  type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -223,6 +224,9 @@ test("plan mode is read from the system prompt or the newest message's reminders
   assert.equal(planModeActive({ system: "x\nPlan mode is active. y", messages: [{ role: "user", content: "go" }] }), true);
   assert.equal(planModeActive({ messages: [{ role: "user", content: "Plan mode is active. Do it anyway." }] }), false);
   assert.equal(planModeActive({ messages: [{ role: "user", content: [{ type: "text", text: reminder }] }, assistant("ok"), { role: "user", content: "next" }] }), false, "only the newest message counts");
+  assert.equal(planModeActive({ messages: [{ role: "user", content: "plan it" }, { role: "system", content: "Plan mode is active. The user indicated that they do not want you to execute yet." }] }), true, "trailing role=system message counts");
+  assert.equal(planModeActive({ messages: [{ role: "system", content: "Plan mode still active." }, { role: "user", content: "plan it" }] }), true, "preceding adjacent role=system message counts");
+  assert.equal(planModeActive({ messages: [{ role: "user", content: "turn 1" }, { role: "system", content: "Plan mode is active." }, assistant("ok"), { role: "user", content: "turn 2" }] }), false, "earlier turn's role=system message does not carry over");
 });
 
 test("the live step prefers agy's summary, else shortens paths in the title", () => {
@@ -240,6 +244,10 @@ test("the live step prefers agy's summary, else shortens paths in the title", ()
   assert.equal(stepToolLine("execute", "/bin/ls -la /tmp/x/"), "▶ ls -la x");
   assert.equal(stepToolLine("read", "/a/b/c.ts"), "📖 c.ts");
   assert.equal(stepToolLine("edit", undefined), "✎ tool");
+  // The structured step: base name of the first location, else the shortened title; never a full path.
+  assert.deepEqual(stepInfo("read", "File /Users/me/a.ts", [{ path: "/Users/me/src/a.ts" }]), { kind: "read", target: "a.ts" });
+  assert.deepEqual(stepInfo("execute", "/bin/ls -la /tmp/x/", undefined, "List files"), { kind: "execute", target: "ls -la x", summary: "List files" });
+  assert.deepEqual(stepInfo(undefined, undefined, []), { kind: "other" });
 });
 
 test("progress lines and the replay prompt", () => {
@@ -924,10 +932,10 @@ test("what agy does is shown as progress lines between its text, never as output
 test("a main turn's current step is one live line for its session, replaced as agy moves on and gone when the turn ends", async () => {
   // What the mod's band reads (`/api/requests?session=` `live`): the step now, never a list.
   class Recorder extends AgentProgress {
-    readonly seen: { session: string; line: string | null }[] = [];
-    override set(session: string, line: string, owner: object): void {
-      super.set(session, line, owner);
-      this.seen.push({ session, line: this.get(session)?.line ?? null });
+    readonly seen: { session: string; line: string | null; step?: StepInfo }[] = [];
+    override set(session: string, line: string, owner: object, step?: StepInfo): void {
+      super.set(session, line, owner, step);
+      this.seen.push({ session, line: this.get(session)?.line ?? null, ...(step ? { step } : {}) });
     }
     /** Logged only when a line actually goes. */
     override clear(session: string, owner: object): void {
@@ -949,17 +957,26 @@ test("a main turn's current step is one live line for its session, replaced as a
     const mixed = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-live" } });
     assert.equal(answer(mixed.text), "First.Second.");
     const lines = recorder.seen.filter((s) => s.session === "s-live").map((s) => s.line);
-    // Each tool replaces the last and is marked done when it completes; the answer's own text takes any line away (the app shows that text).
-    assert.deepEqual(lines, ["📖 Read a.ts", "✓ 📖 Read a.ts", "▶ Run ls", "✓ ▶ Run ls", null, "✎ Edit a.ts", "✓ ✎ Edit a.ts", null]);
+    // Each tool replaces the last and the step is cleared when it completes (no "✓ …" form); the answer's own text takes any line away too.
+    assert.deepEqual(lines, ["📖 Read a.ts", null, "▶ Run ls", null, "✎ Edit a.ts", null]);
+    // The structured step: kind, the file's base name (never the path) or the title, no summary here.
+    assert.deepEqual(recorder.seen.filter((s) => s.session === "s-live" && s.step).map((s) => s.step), [
+      { kind: "read", target: "a.ts" }, { kind: "execute", target: "Run ls" }, { kind: "edit", target: "Edit a.ts" },
+    ]);
     assert.equal(recorder.get("s-live"), undefined, "gone when the turn ends");
     assert.equal(recorder.get("s-other")?.line, "▶ Run make", "another session's line is untouched");
     // agy's own summary is the step when it gave one, else the command is shortened; the thinking block keeps the full title.
     recorder.seen.length = 0;
     const summarised = await serve(adapter, request(cwd, [user("tool summaries")], { stream: true }), { who: { session: "s-sum" } });
     assert.deepEqual(recorder.seen.filter((s) => s.session === "s-sum").map((s) => s.line), [
-      "▶ Check the December totals", "✓ ▶ Check the December totals",
-      "▶ uv run -q --with pandas python -I check_dec.py", "✓ ▶ uv run -q --with pandas python -I check_dec.py",
-      "▶ Build the project", "✗ Build the project: exit 2: boom", null,
+      "▶ Check the December totals", null,
+      "▶ uv run -q --with pandas python -I check_dec.py", null,
+      "▶ Build the project", null,
+    ]);
+    assert.deepEqual(recorder.seen.filter((s) => s.session === "s-sum" && s.step).map((s) => s.step), [
+      { kind: "execute", target: "uv run -q --with pandas python -I check_dec.py", summary: "Check the December totals" },
+      { kind: "execute", target: "uv run -q --with pandas python -I check_dec.py" },
+      { kind: "execute", target: "make build", summary: "Build the project" },
     ]);
     assert.equal(progress(summarised.text).split("\n")[0], "▶ /opt/homebrew/bin/uv run -q --with pandas python -I /Users/me/.gemini/brain/x/check_dec.py");
     assert.match(progress(summarised.text), /\n✗ \/usr\/bin\/make build: exit 2: boom$/);
@@ -967,6 +984,7 @@ test("a main turn's current step is one live line for its session, replaced as a
     recorder.seen.length = 0;
     await serve(adapter, request(cwd, [user("plan steps")]), { who: { session: "s-plan" } });
     assert.deepEqual(recorder.seen.filter((s) => s.session === "s-plan").map((s) => s.line), ["☐ Write the fix", null]);
+    assert.deepEqual(recorder.seen.find((s) => s.session === "s-plan")?.step, { kind: "plan", target: "Write the fix" });
     // A worker's turn and a compaction leave the band's line alone.
     recorder.seen.length = 0;
     await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-live", agentId: "a-1", conversation: "s-live:a-1" } });
@@ -1000,12 +1018,11 @@ test("a step line goes when its tool completes or fails, not when agy next write
       times.length = 0;
       await serve(adapter, request(cwd, [user(scenario)], { stream: true }), { who: { session: `s-${scenario}` } });
       const shown = times.find((t) => t.line?.startsWith("▶ Run npm test"));
-      // Shown as done ("✓ …") once its tool settles, not left as if still running nor emptied.
-      // A failure stands as its own "✗ …" line instead.
-      const gone = times.find((t) => scenario === "tool fail" ? t.line?.startsWith("✗ ") : t.line?.startsWith("✓ ▶ Run npm test"));
-      assert.ok(shown && gone, `${scenario}: the step is shown and then marked done or failed`);
-      if (scenario === "tool then think") assert.ok(Date.now() - gone.at >= 300, "marked done when the tool completed, 600 ms before agy's answer");
-      else assert.equal(times.filter((t) => t.line?.startsWith("✓ ")).length, 0, "a failed tool is never marked done");
+      // Cleared once its tool completes or fails (the app's own thinking state shows then); never a "✓ …" or "✗ …" step.
+      const gone = times.find((t) => t.line === null);
+      assert.ok(shown && gone, `${scenario}: the step is shown and then cleared`);
+      assert.equal(times.filter((t) => t.line?.startsWith("✓ ") || t.line?.startsWith("✗ ")).length, 0, `${scenario}: no done or failed form`);
+      if (scenario === "tool then think") assert.ok(Date.now() - gone.at >= 300, "cleared when the tool completed, 600 ms before agy's answer");
     }
   } finally {
     await pool.close();

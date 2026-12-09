@@ -2595,13 +2595,14 @@ test("GET /api/requests?session= carries that session's live Antigravity agent s
     const requests = new RequestLog(path.join(home, "logs", "requests.jsonl"));
     const cfg = makeCfg({ admin: { port: 0 } });
     const progress = new AgentProgress();
-    progress.set("s-a", "▶ npm test", {});
+    progress.set("s-a", "▶ npm test", {}, { kind: "execute", target: "npm test" });
     const extra = await startAdmin({ config: () => cfg, configFile: path.join(home, "extra-config.json"), log: new Logger(null, 1_000_000, 1, false), stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test", requests,
       agentProgress: (session) => progress.get(session) });
     try {
       const live = async (query: string): Promise<unknown> => ((await (await fetch(`${base()}:${extra.port}/api/requests?kind=messages&${query}`)).json()) as { live?: unknown }).live;
-      const own = await live("session=s-a") as { line: string; at: number };
+      const own = await live("session=s-a") as { line: string; at: number; step: unknown };
       assert.equal(own.line, "▶ npm test");
+      assert.deepEqual(own.step, { kind: "execute", target: "npm test" });
       assert.equal(typeof own.at, "number");
       assert.equal(await live("session=s-b"), undefined, "another session's band never sees it");
       assert.equal(await live("n=60"), undefined, "nor does the log of every session");
