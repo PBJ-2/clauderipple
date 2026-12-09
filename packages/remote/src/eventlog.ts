@@ -28,8 +28,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * events contributed to the index, kept to write its sidecar (`events-N.idx`) when it is sealed.
  */
 interface Segment { fd: number; bytes: number; number: number; file: string; rows: Row[] | null }
-/** What one event adds to the index: [offset, length, kind, msg, refKey, refused, src, srcHash]. Null where absent. */
-type Row = [number, number, EventBody["kind"], string | null, string | null, 0 | 1, string | null, number | null];
+/** What one event adds to the index: [offset, length, kind, msg, refKey, refused, src, srcHash, streamed]. Null where absent;
+ * `streamed` (1) marks a thinking event that is a streamed delta, and is left off every other row (a row from before it
+ * existed has 8 elements). */
+type Row = [number, number, EventBody["kind"], string | null, string | null, 0 | 1, string | null, number | null, 1?];
 const SIDECAR_VERSION = 1;
 /** Handles on sealed segments, least recently read first. */
 const SEALED_HANDLES = 48;
@@ -52,7 +54,7 @@ function releaseSegment(segment: Segment): void {
   const handle = sealedHandles.get(segment);
   if (handle !== undefined) { sealedHandles.delete(segment); closeSync(handle); }
 }
-interface Entry { seq: number; segment: Segment; offset: number; length: number; kind: EventBody["kind"]; msg?: string }
+interface Entry { seq: number; segment: Segment; offset: number; length: number; kind: EventBody["kind"]; msg?: string; streamed?: true }
 
 /** Whether an event lists a file that was not delivered, on the message or on one of its tool calls. */
 export function hasRefusedFile(event: EventBody): boolean {
@@ -124,6 +126,8 @@ export class EventLog {
   private entries: Entry[] = [];
   private segments: Segment[] = [];
   private finalized = new Set<string>();
+  /** Keys of thinking blocks whose final (a thinking line, or the narration it became) is in the log: their streamed deltas are redundant. */
+  private finalizedThinking = new Set<string>();
   private closed = false;
   /** Transcript line uuid → fingerprints of every version of it already converted (#126, 2026-11-05).
    * One uuid can legitimately be emitted twice (a partial line, then the completed one), and a
@@ -211,7 +215,7 @@ export class EventLog {
     if (parsed?.v !== SIDECAR_VERSION || parsed.size !== size || !Array.isArray(parsed.rows)) return null;
     let end = 0;
     for (const row of parsed.rows as unknown[]) {
-      if (!Array.isArray(row) || row.length !== 8 || row[0] !== end || typeof row[1] !== "number" || row[1] <= 0 || typeof row[2] !== "string") return null;
+      if (!Array.isArray(row) || (row.length !== 8 && row.length !== 9) || row[0] !== end || typeof row[1] !== "number" || row[1] <= 0 || typeof row[2] !== "string") return null;
       end += row[1];
     }
     return end === size ? parsed.rows as Row[] : null;
@@ -263,12 +267,13 @@ export class EventLog {
 
   /** The row `event` adds to the index (see `indexRow`). */
   private rowOf(event: SessionEvent, offset: number, length: number): Row {
-    const msg = event.kind === "assistant" || event.kind === "delta" ? event.msg : null;
+    // A thinking block is told apart by message and block (the timeline's `h<msg>:<block>`), as a message can hold several.
+    const msg = event.kind === "assistant" || event.kind === "delta" ? event.msg : event.kind === "thinking" || event.kind === "narration" ? `${event.msg}:${event.block}` : null;
     // The timeline replaces an assistant message, and a tool's result, by these keys: a later event
     // with the same key is the current state, so only a key whose newest event still holds a refused
     // file is a candidate for repair.
     const key = event.kind === "assistant" ? `a${event.msg}` : event.kind === "tool_result" ? `r${event.toolUseId}` : null;
-    return [offset, length, event.kind, msg, key, key !== null && hasRefusedFile(event) ? 1 : 0, event.src ?? null, event.src ? (typeof event.srcHash === "number" ? event.srcHash : HOST_LINE) : null];
+    return [offset, length, event.kind, msg, key, key !== null && hasRefusedFile(event) ? 1 : 0, event.src ?? null, event.src ? (typeof event.srcHash === "number" ? event.srcHash : HOST_LINE) : null, ...(event.kind === "thinking" && event.delta ? [1 as const] : [])] as Row;
   }
 
   private index(event: SessionEvent, segment: Segment, offset: number, length: number): Row {
@@ -279,11 +284,15 @@ export class EventLog {
   }
 
   private indexRow(row: Row, segment: Segment): void {
-    const [offset, length, kind, msg, key, refused, src, srcHash] = row;
+    const [offset, length, kind, msg, key, refused, src, srcHash, streamed] = row;
     const entry: Entry = { seq: this.entries.length + 1, segment, offset, length, kind };
     if (msg !== null) {
       entry.msg = msg;
       if (kind === "assistant") this.finalized.add(msg);
+      if (kind === "thinking" || kind === "narration") {
+        if (streamed) entry.streamed = true;
+        else this.finalizedThinking.add(msg);
+      }
     }
     if (key !== null) {
       if (refused) this.refusedLatest.set(key, this.entries.length);
@@ -487,6 +496,7 @@ export class EventLog {
 
   private assertOpen(): void { if (this.closed) throw new Error("Event log is closed"); }
   private visible(entry: Entry): boolean {
+    if (entry.streamed && entry.msg !== undefined) return !this.finalizedThinking.has(entry.msg);
     return entry.kind !== "delta" || entry.msg === undefined || !this.finalized.has(entry.msg);
   }
 

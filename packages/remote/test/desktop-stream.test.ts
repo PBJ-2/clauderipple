@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
+import { signatureOf } from "./narration-signature.ts";
 import type { SessionEvent } from "../src/protocol.ts";
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -206,4 +207,51 @@ test("a CLI that never names lines keeps its streamed words until the transcript
   f.emitEphemeral(start("msg_2"));
   await wait(20);
   assert.equal(appended.some(e => e.kind === "assistant"), false, "no row is emptied without evidence the line will not come");
+});
+
+test("a narration that streamed as thinking stands where it was written, above the answer that streamed after it", async t => {
+  const { f, appended } = await opened(t);
+  const narration = { type: "thinking", thinking: "Reading the file", signature: signatureOf("narration") };
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "Reading the file"));
+  f.emitEphemeral(textBlock(1));
+  f.emitEphemeral(words(1, "Here is the answer"));
+  await wait(80);
+  f.emit(durable("narration-line", "msg_1", [narration]));
+  f.emit(durable("text-line", "msg_1", [{ type: "text", text: "Here is the answer" }]));
+  await tick();
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "narration-line", sessionId: bridgeId, message: { id: "msg_1", model: "m", content: [narration] } }) + transcript("text-line", "msg_1", { type: "text", text: "Here is the answer" }));
+  await f.sessions.pollDesktop();
+  const rows = timelineItems(reduce(appended)).flatMap(item => item.type === "assistant" ? [item.text] : []);
+  assert.deepEqual(rows, ["Reading the file", "Here is the answer"], "the narration row is above the answer");
+  assert.equal(reduce(appended).items.filter(item => item.type === "thinking").length, 0, "the streamed thinking row became the narration row");
+});
+
+test("a transcript line that comes late does not hide or end the next message's live thinking", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "first"));
+  await wait(80);
+  f.emit(durable("think-1", "msg_1", [{ type: "thinking", thinking: "first", signature: "" }]));
+  f.emitEphemeral(stop(0));
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "second"));
+  await wait(150);
+  assert.deepEqual(thinking(appended), ["msg_1:0/0=first"], "the second message waits for the first one's line");
+  f.setNow(f.now() + 3_000);
+  await wait(200);
+  assert.deepEqual(thinking(appended), ["msg_1:0/0=first", "msg_2:0/0=second"], "the wait ended");
+  f.emitEphemeral(thought(0, " more"));
+  await wait(80);
+  // The first message's line arrives after that, with no delta of the second message after it.
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "think-1", sessionId: bridgeId, message: { id: "msg_1", model: "m", content: [{ type: "thinking", thinking: "first", signature: "" }] } }));
+  await f.sessions.pollDesktop();
+  // The turn is still running (the idle the fixture's poll reports is left out).
+  const view = reduce([...appended.filter(e => e.kind !== "state"), { kind: "state", state: "running", seq: Math.max(...appended.map(e => e.seq)) + 1, at: 0 }]);
+  assert.deepEqual(view.items.flatMap(item => item.type === "thinking" ? [[item.key, item.text, item.streaming]] : []), [["hmsg_1:0:0", "first", false], ["hmsg_2:0:0", "second more", true]], "only the first row is finished");
+  const tail = timelineItems(view).at(-1);
+  assert.ok(tail?.type === "thinking" && tail.streaming && tail.text === "second more", "the live thinking is still the tail row, shown");
 });

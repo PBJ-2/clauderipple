@@ -491,7 +491,8 @@ test("thinking streams finalize at original block indices without exposing signa
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   const stored = f.sessions.log(id).readAfter(0).events;
   const thoughts = stored.filter(e => e.kind === "thinking");
-  assert.deepEqual(thoughts.map(e => [e.block, e.text, e.delta === true]), [[2, "thought 2", true], [2, "thought 2 complete", false], [4, "thought 4", true], [4, "thought 4 complete", false]]);
+  // A page leaves out the deltas of a block whose final is in the log, as it does for text.
+  assert.deepEqual(thoughts.map(e => [e.block, e.text, e.delta === true]), [[2, "thought 2 complete", false], [4, "thought 4 complete", false]]);
   assert.ok(!JSON.stringify(stored).includes("private signature"));
   assert.deepEqual(reduce(stored).items.filter(i => i.type === "thinking").map(i => i.text), ["thought 2 complete", "thought 4 complete"]);
 });
@@ -505,7 +506,7 @@ test("a narration block is stored as its own event and its streamed thinking tai
   assert.deepEqual(narrations.map(e => [e.block, e.text]), [[4, "thought 4 complete"]]);
   assert.ok(!JSON.stringify(stored).includes(signatureOf("narration")), "a signature never reaches the log");
   const view = reduce(stored);
-  assert.deepEqual(view.items.filter(i => i.type === "thinking").map(i => [i.key, i.streaming]), [["hm1:2", false], ["hm1:4", false]]);
+  assert.deepEqual(view.items.filter(i => i.type === "thinking").map(i => [i.key, i.streaming]), [["hm1:2", false]], "the narrated block's thinking row became its narration row");
   const rows = timelineItems(view);
   assert.ok(rows.every(row => row.type !== "thinking"), "the thinking that narrated is not a live line");
   assert.ok(rows.some(row => row.type === "assistant" && row.text === "thought 4 complete"));

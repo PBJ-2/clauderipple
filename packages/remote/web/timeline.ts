@@ -137,6 +137,31 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
     if (at === undefined) { byKey.set(item.key, items.length); items.push(item); }
     else items[at] = item;
   };
+  /**
+   * A thinking or narration block's final. It touches only its own message's rows: its own row, the streamed
+   * thinking row of the block (`replaces`, which a narration takes the slot of, so it stands where it was
+   * written and not below the answer that streamed after it), or a new row. It never ends another
+   * message's live row, and a new row goes before a live row at the tail rather than after it, because
+   * only a thinking row at the tail is shown as live (a final arriving late, after the next message
+   * began streaming, would otherwise hide that message's thinking).
+   */
+  const putFinal = (item: Item, replaces?: string): void => {
+    const own = byKey.get(item.key) ?? (replaces === undefined ? undefined : byKey.get(replaces));
+    if (own !== undefined) {
+      if (items[own]?.key === streamingKey) streamingKey = null;
+      if (replaces !== undefined && byKey.get(replaces) === own) byKey.delete(replaces);
+      items[own] = item;
+      byKey.set(item.key, own);
+      return;
+    }
+    const live = streamingKey === null ? undefined : byKey.get(streamingKey);
+    if (live === undefined || live !== items.length - 1) { byKey.set(item.key, items.length); items.push(item); return; }
+    const shifted = items[live]!;
+    items.splice(live, 0, item);
+    byKey.set(item.key, live);
+    byKey.set(streamingKey!, live + 1);
+    if (shifted.type === "assistant") for (const [id, owner] of toolOwner) if (owner.item === live) toolOwner.set(id, { ...owner, item: live + 1 });
+  };
   for (const e of events) {
     if (e.seq <= lastSeq) continue;
     lastSeq = e.seq;
@@ -180,14 +205,14 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         const key = `h${e.msg}:${e.block}`;
         const prev = byKey.has(key) ? items[byKey.get(key)!] : undefined;
         const text = e.delta ? (prev?.type === "thinking" && typeof prev.text === "string" ? prev.text : "") + (typeof e.text === "string" ? e.text : e.text.preview) : e.text;
-        put({ type: "thinking", key, ver: `h${e.seq}`, msg: e.msg, text, streaming: e.delta === true, at: e.at });
+        const item: Item = { type: "thinking", key, ver: `h${e.seq}`, msg: e.msg, text, streaming: e.delta === true, at: e.at };
+        if (e.delta) put(item); else putFinal(item);
         break;
       }
       case "narration": {
         // A progress sentence between tool calls is the model's words, drawn where it wrote them: the
-        // tool runs on either side stay separate, and the thinking that streamed here stops being live.
-        finishStream();
-        put({ type: "assistant", key: `n${e.msg}:${e.block}`, ver: `n${e.seq}`, text: e.text, streaming: false, tools: [], model: model ?? "", at: e.at });
+        // tool runs on either side stay separate, and the thinking that streamed here is this row, no longer live.
+        putFinal({ type: "assistant", key: `n${e.msg}:${e.block}`, ver: `n${e.seq}`, text: e.text, streaming: false, tools: [], model: model ?? "", at: e.at }, `h${e.msg}:${e.block}`);
         break;
       }
       case "delta": {

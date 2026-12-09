@@ -175,6 +175,26 @@ test("all pages skip finalized deltas but keep unfinalized ones across reopen", 
   check(open(t, dir));
 });
 
+test("all pages skip the streamed deltas of a thinking block whose final is in the log, across reopen and a sealed segment", t => {
+  const dir = directory(t);
+  const log = open(t, dir, 600);
+  log.append({ kind: "thinking", msg: "m:0", block: 0, text: "one", delta: true });
+  log.append({ kind: "thinking", msg: "live:0", block: 0, text: "live", delta: true });
+  log.append({ kind: "thinking", msg: "m:1", block: 1, text: "other block", delta: true });
+  log.append({ kind: "thinking", msg: "m:0", block: 0, text: "one two", delta: true });
+  log.append({ kind: "thinking", msg: "m:0", block: 0, text: "one two three" });
+  log.append({ kind: "narration", msg: "n:0", block: 0, text: "narrated" });
+  log.append({ kind: "thinking", msg: "n:0", block: 0, text: "x".repeat(300), delta: true });
+  function check(current: EventLog): void {
+    assert.deepEqual(current.readAfter(0).events.map(event => event.seq), [2, 3, 5, 6], "the finalized block's deltas are gone, its final and the others stay");
+    assert.deepEqual(current.tail().events.map(event => event.seq), [2, 3, 5, 6]);
+    assert.equal(current.tailStart(), 2, "they do not count toward the history budget either");
+  }
+  check(log);
+  log.close();
+  check(open(t, dir, 600));
+});
+
 test("large text fields externalize and round-trip, and blob ids cannot escape", t => {
   const dir = directory(t);
   const log = open(t, dir);
