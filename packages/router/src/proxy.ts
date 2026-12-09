@@ -1986,7 +1986,7 @@ export class Proxy {
             // request asks for, instead of a side model naming the session from its transcript. With no
             // title from agy (yet), it goes on as any side request.
             if (side && !subagent && record.session && isTitleRequest(json)) {
-              const title = await this.antigravityAgent(route.provider, provider).titleFor(route.model, record.session, AGY_TITLE_WAIT_MS);
+              const title = await this.antigravityAgent(route.provider, provider).titleFor(record.session, AGY_TITLE_WAIT_MS);
               if (title && !res.headersSent && !res.destroyed) {
                 const bytes = writeLocalAnswer(res, model, JSON.stringify({ title }), json.stream === true);
                 tag = `AGY ${route.tag} effort=-`;

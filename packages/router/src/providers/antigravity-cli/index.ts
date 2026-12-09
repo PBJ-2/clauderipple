@@ -26,7 +26,7 @@ import { AGY_NOTICE } from "../google/acp.ts";
 import { isAcpAuthError, rateLimitEvidence } from "../google/acp-session.ts";
 import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
-import { bindingKey, bindingScope, type Binding } from "./bindings.ts";
+import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
@@ -649,12 +649,22 @@ export class AntigravityAgentAdapter {
   private readonly titleWaiters = new Map<string, (() => void)[]>();
 
   /**
-   * agy's own title for a main session's conversation on `model`, for Claude Code's title request.
+   * The key of a conversation's record, carrying over a record kept under a per-model key by a router
+   * from before 2026-12-10 (one per model of this connection; the newest wins).
+   */
+  private keyOf(conversation: string): string {
+    const key = conversationKey(this.name, conversation);
+    this.pool.store.adopt(key, (this.cfg.models ?? []).map((model) => legacyBindingKey(this.name, model.id, conversation)));
+    return key;
+  }
+
+  /**
+   * agy's own title for a main session's conversation, for Claude Code's title request.
    * While that conversation's turn is running and agy has not named it yet (agy does about a second
    * into the first prompt), waits up to `waitMs` for it. Undefined when agy gave none.
    */
-  async titleFor(model: string, session: string, waitMs: number): Promise<string | undefined> {
-    const key = bindingKey(this.name, model, `main\0${session}`);
+  async titleFor(session: string, waitMs: number): Promise<string | undefined> {
+    const key = this.keyOf(`main\0${session}`);
     const known = this.pool.store.get(key)?.title;
     if (known || waitMs <= 0 || !this.pool.locked(key)) return known;
     await new Promise<void>((resolve) => {
@@ -763,15 +773,15 @@ export class AntigravityAgentAdapter {
 
   /**
    * Why a bound conversation cannot continue its agy session (logged as "<reason>; replaying"), or
-   * undefined when it can. Reasons, first match: the working directory changed; the model changed;
-   * the previous turn was interrupted (claimed, never acknowledged: no digest); the record was made
-   * under another normaliser whose rules are no longer kept; Claude Code compacted the conversation;
-   * anything else (a rewind, an edit) is a genuine mismatch. A record made under an older normaliser
-   * that is still kept is re-verified under those rules and continues when it matches.
+   * undefined when it can. Reasons, first match: the working directory changed; the previous turn was
+   * interrupted (claimed, never acknowledged: no digest); the record was made under another
+   * normaliser whose rules are no longer kept; Claude Code compacted the conversation; anything else
+   * (a rewind, an edit) is a genuine mismatch. A record made under an older normaliser that is still
+   * kept is re-verified under those rules and continues when it matches. A model or effort change is
+   * not a reason: the same session is switched (`configure`).
    */
-  private replayReason(binding: Binding, cwd: string, model: string, digest: string, messages: unknown, history: readonly Turn[]): string | undefined {
+  private replayReason(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[]): string | undefined {
     if (binding.cwd !== cwd) return "working directory changed";
-    if (binding.model !== model) return "model changed";
     if (binding.historyDigest === null) return "previous turn interrupted";
     const version = binding.normaliser ?? 1;
     if (version === NORMALISER_VERSION) {
@@ -828,14 +838,13 @@ export class AntigravityAgentAdapter {
       return [handle.config];
     };
     const conversation = compaction ? undefined : this.conversationOf(work.who);
-    const key = conversation ? bindingKey(this.name, model, conversation) : undefined;
-    const scope = conversation ? bindingScope(this.name, conversation) : undefined;
+    const key = conversation ? this.keyOf(conversation) : undefined;
     const store = this.pool.store;
     /** Claim the conversation (`historyDigest: null`) on disk; one that cannot be saved is never continued again. */
     const claim = (record: Binding): boolean => {
       // agy's title names the conversation, whichever agy session holds it now.
       const title = record.title ?? store.get(key!)?.title;
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(scope ? { scope } : {}), ...(title ? { title } : {}), lastUsed: Date.now() })) return true;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -897,6 +906,8 @@ export class AntigravityAgentAdapter {
       this.pool.turns.add(turn);
       const env = agyEnvironment(process.env, this.routerPort);
       let replay = true;
+      /** "; model a → b" when a continued conversation's turn is on another model than its session's last. */
+      let switched = "";
       let digest: string | undefined;
       if (!compaction) {
         digest = digestTurns(work.history);
@@ -904,16 +915,13 @@ export class AntigravityAgentAdapter {
         // Claude Code's resume note after a cut turn continues the session that was cut, which holds the
         // work agy did before the cut, when the conversation is the one that turn had (its history up to
         // the cut message, the partial reply aside). Anything else after a cut still replays.
-        const resuming = !!binding && !!work.resume && binding.historyDigest === null && binding.cwd === cwd && binding.model === model &&
+        const resuming = !!binding && !!work.resume && binding.historyDigest === null && binding.cwd === cwd &&
           !!binding.interrupted && binding.interrupted === digestTurns(withoutTrailingReplies(work.history));
-        const why = binding && !resuming ? this.replayReason(binding, cwd, model, digest, json.messages, work.history) : undefined;
+        const why = binding && !resuming ? this.replayReason(binding, cwd, digest, json.messages, work.history) : undefined;
         let continuing = !!binding && !why;
         if (why) label = `${why}; replaying`;
-        else if (!binding && key && scope) {
-          // No record for this model: one for another model of the same conversation is a model switch.
-          const other = store.otherModel(scope, key);
-          if (other && other.model !== model && work.history.length) label = `model changed (${agyModelId(other.model)} → ${agyModel}); replaying`;
-        }
+        // Another model (or effort) is set on the same agy session by `configure` below.
+        if (continuing && binding && binding.model !== model) switched = `; model ${agyModelId(binding.model)} → ${agyModel}`;
         // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
         // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation
         // continuable. Whether a claim can be saved is asked now, without clearing anything: one that
@@ -953,6 +961,7 @@ export class AntigravityAgentAdapter {
           if (key) this.pool.adopt(key, session);
         }
         if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
+        if (!replay) label += switched;
       } else {
         session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
         await session.create(signal);

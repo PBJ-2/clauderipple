@@ -14,14 +14,13 @@ import path from "node:path";
 export type Binding = {
   agySessionId: string;
   cwd: string;
+  /** The model the agy session was last set to; a turn on another model switches the same session (`configure`). */
   model: string;
   historyDigest: string | null;
   /** agy's last reported context use (`usage_update.used`), for the next turn's opening estimate. */
   used?: number;
   /** The normaliser version `historyDigest` was made under (transcript.ts `NORMALISER_VERSION`); absent = 1. */
   normaliser?: number;
-  /** The conversation without its model (`bindingScope`): finds the record a model switch left behind. */
-  scope?: string;
   /**
    * Set when a prompted turn was cut (cancelled, failed, stopped): the digest of its conversation up to
    * its own message, without replies. Only Claude Code's resume note continues the session from it.
@@ -32,8 +31,12 @@ export type Binding = {
   lastUsed: number;
 };
 
-/** A conversation's identity across models: the provider and Claude Code's own identity of it. */
-export function bindingScope(provider: string, conversation: string): string {
+/**
+ * A conversation's key: the provider and Claude Code's own identity of the conversation. The model is
+ * not part of it (2026-12-10): a model or effort switch mid-conversation sets the new model on the
+ * same agy session (`session/set_config_option`) instead of replaying into a new one.
+ */
+export function conversationKey(provider: string, conversation: string): string {
   return crypto.createHash("sha256").update(JSON.stringify([provider, conversation])).digest("hex").slice(0, 40);
 }
 
@@ -45,8 +48,11 @@ export function bindingsFile(home: string): string {
   return path.join(home, "antigravity-agent", "bindings.json");
 }
 
-/** A conversation's key: the provider, the model and Claude Code's own identity of the conversation. */
-export function bindingKey(provider: string, model: string, conversation: string): string {
+/**
+ * The key a conversation's record had before 2026-12-10, per model: the provider, the model and the
+ * conversation. Read only to carry such a record over to its `conversationKey` (`BindingStore.adopt`).
+ */
+export function legacyBindingKey(provider: string, model: string, conversation: string): string {
   return crypto.createHash("sha256").update(JSON.stringify([provider, model, conversation])).digest("hex").slice(0, 40);
 }
 
@@ -103,13 +109,22 @@ export class BindingStore {
     return this.persist();
   }
 
-  /** The newest record of conversation `scope` under a key other than `key` (another model's), for the log. */
-  otherModel(scope: string, key: string): Binding | undefined {
-    let found: Binding | undefined;
-    for (const [other, binding] of this.load()) {
-      if (other !== key && binding.scope === scope && (!found || binding.lastUsed > found.lastUsed)) found = binding;
+  /**
+   * Carry a conversation's records kept under per-model keys (`legacyBindingKey`, before 2026-12-10)
+   * over to `key`: the newest becomes `key`'s record, and all of them leave. Nothing happens when `key`
+   * already has a record or none of `legacy` does. Kept in memory until the next write.
+   */
+  adopt(key: string, legacy: readonly string[]): void {
+    const entries = this.load();
+    if (entries.has(key)) return;
+    let newest: Binding | undefined;
+    for (const old of legacy) {
+      const binding = entries.get(old);
+      if (!binding) continue;
+      if (!newest || binding.lastUsed > newest.lastUsed) newest = binding;
+      entries.delete(old);
     }
-    return found;
+    if (newest) entries.set(key, newest);
   }
 
   /**

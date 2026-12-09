@@ -23,7 +23,7 @@ import {
   type AgyCall,
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
-import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
+import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
@@ -176,7 +176,7 @@ const info = (text: string): Info => JSON.parse(answer(text).trim().split("\n").
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md here</system-reminder>" }, { type: "text", text }] });
 const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
-const binding = (store: BindingStore, conversation: string, model = "agy-gemini-4-neon"): Binding | undefined => store.get(bindingKey("agy", model, conversation));
+const binding = (store: BindingStore, conversation: string): Binding | undefined => store.get(conversationKey("agy", conversation));
 
 // ---- Units -------------------------------------------------------------------------------------
 
@@ -447,7 +447,7 @@ test("the main session's turns continue one agy session; a rewound history repla
   }
 });
 
-test("a replay says why: working directory, model, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
+test("a replay says why: working directory, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
   const why = (served: Served): string => /^agy \d+s (.+?); replaying session=/.exec(served.outcome.note)?.[1] ?? served.outcome.note;
@@ -468,16 +468,13 @@ test("a replay says why: working directory, model, interrupted turn, normaliser,
     assert.equal(why(await serve(adapter, request(cwd, [summary, assistant("ok"), user("go on")]), { who: { session: "s-compact" } })), "compacted");
     const h4 = await fresh("s-edit");
     assert.equal(why(await serve(adapter, request(cwd, [h4[0], assistant("edited"), user("go on")]), { who: { session: "s-edit" } })), "history changed");
-    const h5 = await fresh("s-model");
-    const switched = await serve(adapter, request(cwd, [...h5, user("x")]), { who: { session: "s-model" }, model: "agy-claude-opus-5-5" });
-    assert.match(switched.outcome.note, /model changed \(gemini-4-neon → claude-opus-5-5\); replaying/);
     // A record made under a normaliser whose rules are gone replays and says so; one whose rules are kept is re-verified and continues.
     const h6 = await fresh("s-norm");
-    const key = bindingKey("agy", "agy-gemini-4-neon", "main\0s-norm");
+    const key = conversationKey("agy", "main\0s-norm");
     store.set(key, { ...store.get(key)!, normaliser: 0 });
     assert.equal(why(await serve(adapter, request(cwd, [...h6, user("x")]), { who: { session: "s-norm" } })), "normalisation changed (v0 → v1)");
     const h7 = await fresh("s-old");
-    const oldKey = bindingKey("agy", "agy-gemini-4-neon", "main\0s-old");
+    const oldKey = conversationKey("agy", "main\0s-old");
     NORMALISERS[99] = (messages) => historyOf(messages).map((turn) => ({ ...turn, text: turn.text.toUpperCase() }));
     try {
       const messages = [...h7, user("x")];
@@ -490,6 +487,59 @@ test("a replay says why: working directory, model, interrupted turn, normaliser,
     }
   } finally {
     await pool.close();
+  }
+});
+
+test("a model or effort switch mid-conversation continues the same agy session on the new model (2026-12-10)", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]), { effort: "high" });
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    // Neon → Claude Opus at low effort: the same session, warm, told the task alone.
+    const before = agyLog().length;
+    const second = await serve(adapter, request(cwd, [...h1, user("again")]), { model: "agy-claude-opus-5-5", effort: "low" });
+    const two = info(second.text);
+    assert.deepEqual([two.sessionId, two.pid, two.turns, two.replay, two.model, two.effort], [one.sessionId, one.pid, 2, false, "claude-opus-5-5", "low"]);
+    assert.match(second.outcome.note, /continuing warm session; model gemini-4-neon → claude-opus-5-5 /);
+    assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "again");
+    assert.deepEqual(agyLog().slice(before).filter((e) => e.method === "session/set_config_option").map((e) => e.value), ["claude-opus-5-5", "low"]);
+    assert.equal(binding(store, "main\0s-1")?.model, "agy-claude-opus-5-5");
+    // Back to Neon at another effort after a router restart: resumed, still the same session.
+    await pool.close();
+    const restarted = rig({}, new BindingStore(bindingsFile(home)));
+    try {
+      const h2 = [...h1, user("again"), assistant(answer(second.text))];
+      const third = await serve(restarted.adapter, request(cwd, [...h2, user("more")]), { effort: "xhigh" });
+      const three = info(third.text);
+      assert.deepEqual([three.sessionId, three.opened, three.turns, three.replay, three.model, three.effort], [one.sessionId, "resumed", 3, false, "gemini-4-neon", "xhigh"]);
+    } finally {
+      await restarted.pool.close();
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a record kept under a per-model key by an older router is carried over and continues", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]));
+  await first.pool.close();
+  // Rewrite the file as a router from before 2026-12-10 kept it: one key per model.
+  const file = bindingsFile(home);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, Binding>;
+  const record = saved[conversationKey("agy", "main\0s-1")]!;
+  fs.writeFileSync(file, JSON.stringify({ [legacyBindingKey("agy", "agy-gemini-4-neon", "main\0s-1")]: record }));
+  const second = rig({}, new BindingStore(file));
+  try {
+    const next = await serve(second.adapter, request(cwd, [user("hello"), assistant(answer(opened.text)), user("next")]), { model: "agy-claude-opus-5-5" });
+    assert.deepEqual([info(next.text).sessionId, info(next.text).replay, info(next.text).model], [info(opened.text).sessionId, false, "claude-opus-5-5"]);
+    const after = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, Binding>;
+    assert.deepEqual(Object.keys(after), [conversationKey("agy", "main\0s-1")], "the per-model key is gone");
+  } finally {
+    await second.pool.close();
   }
 });
 
@@ -606,7 +656,7 @@ test("the binding is claimed before the prompt and a crash mid-turn replays the 
     const crashed = await serve(adapter, request(cwd, [...history, user("crash")]));
     assert.equal(crashed.status, 502);
     // On disk too: a router that died here would replay as well.
-    assert.equal(new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, null);
+    assert.equal(new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"))?.historyDigest, null);
     // Claude Code kept nothing of the failed turn; the same history no longer matches the claimed record.
     const again = await serve(adapter, request(cwd, [...history, user("retry")]));
     const two = info(again.text);
@@ -634,7 +684,7 @@ test("a claim that cannot be saved never continues the bound session: the turn r
     assert.notEqual(two.sessionId, one.sessionId, "not the bound session");
     assert.equal(two.replay, true);
     // The file still holds the old digest; the conversation is not continued from it in this process.
-    assert.equal(new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, saved);
+    assert.equal(new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"))?.historyDigest, saved);
     const third = await serve(adapter, request(cwd, [...history, user("next"), assistant(answer(second.text)), user("more")]));
     const three = info(third.text);
     assert.equal(three.replay, true, "never continued again");
@@ -827,7 +877,7 @@ test("a stalled session/resume stops agy and fails unwritten, never trying sessi
     await new Promise((r) => setTimeout(r, 100));
     assert.throws(() => process.kill(pid, 0), "the stalled agy was stopped");
     // Nothing was prompted, so the digest was never cleared: the same history continues the bound session.
-    assert.equal(typeof new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, "string", "setup never clears the digest");
+    assert.equal(typeof new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"))?.historyDigest, "string", "setup never clears the digest");
     fs.rmSync(path.join(state, "stall-resume"));
     const again = await serve(adapter, request(cwd, [...history, user("next")]));
     assert.equal(again.status, 200, again.text);

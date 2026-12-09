@@ -2749,12 +2749,19 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 - **Conversation binding.** Key: a subagent's `requestConversationKey` (session + agent id, stable
   across SendMessage follow-ups); the main session's `("main", X-Claude-Code-Session-Id)`, which
   survives compaction (the first user message does not); without a session id, `requestConversationKey`;
-  each scoped by provider name and model id (a model switch is a new agy session). The record
+  each scoped by provider name only (`conversationKey`). **A model or effort switch continues the same
+  agy session (2026-12-10):** the record keeps the model the session was last set to, and the turn's
+  `configure` sets the new model (`session/set_config_option model`, `agy-` prefix off) and thought level
+  before the prompt; the log says `continuing warm session; model gemini-4-neon → claude-opus-5-5`
+  (measured live on agy 1.5.27: Hydrogen → Neon mid-session recalled the earlier turn). The key used to
+  include the model, so every switch replayed the conversation into a new agy session; a record a
+  router of that time kept under a per-model key (`legacyBindingKey`) is carried over on first use
+  (the newest of the connection's models wins). The record
   (`<router home>/antigravity-agent/bindings.json`, 0600 in a 0700 directory, written whole and renamed,
   forgotten 7 days after last use) holds `{agySessionId, cwd, model, historyDigest, used, lastUsed}`.
   History = every message before the newest user message, normalised with exactly the task's stripping
   for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped.
-  Same cwd, same model and `digest(history) === historyDigest` → **continue**: the task alone goes to the
+  Same cwd and `digest(history) === historyDigest` → **continue**: the task alone goes to the
   bound session. Anything else (no binding, a rewind or an edit, an interrupted turn, a cwd change, a
   failed restore) → a **fresh** agy session whose prompt replays the history as text: "Earlier in this
   conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters,
@@ -2762,9 +2769,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `[…truncated]`, so an oversized one never leaves only "[Earlier messages omitted.]") and
   "Now: <task>". The old session is closed, not deleted. **Why it replays (2026-12-10)** is logged as
   `start <reason>; replaying` and kept in the row's note, first match: `working directory changed`;
-  `model changed (<old> → <new>)` (no record for this model, one for another model of the same
-  conversation — each record carries `scope`, the conversation without its model); `previous turn
-  interrupted` (claimed, never acknowledged); `normalisation changed (vN → vM)` (each digest is stored
+  `previous turn interrupted` (claimed, never acknowledged); `normalisation changed (vN → vM)` (each digest is stored
   with the normaliser version it was made under, `NORMALISER_VERSION` in transcript.ts; a record made
   under an older version whose rules are still kept in `NORMALISERS` is re-verified under them and
   continues when it matches); `compacted` (the history starts with Claude Code's "This session is being
