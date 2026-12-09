@@ -101,3 +101,31 @@ export function resolveBridgeSubagentType(job: BridgeJobOffer, agentAuto: string
   }
   return 'general-purpose'
 }
+
+export type BridgeSpawnModelAlias = 'sonnet' | 'opus' | 'haiku' | 'fable'
+
+const SPAWN_MODEL_ALIASES = new Set<string>(['sonnet', 'opus', 'haiku', 'fable'])
+
+/**
+ * `$.agent.spawn` validates `model` against the Agent tool's schema (`sonnet`, `opus`, `haiku`,
+ * `fable`). Concrete Claude ids (`claude-haiku-4-5-20251001`), routed ids (`gpt-5.4-mini@low`),
+ * and account-pinned ids (`anthropic#pin:...`) fail Zod validation if passed directly.
+ *
+ * Return a valid alias when safe, or `undefined` so the subagent starts cleanly and `turn.step`
+ * applies the exact routed `model` (and effort) on every step.
+ */
+export function bridgeSpawnModelArg(model: string | undefined, subagentType: string): BridgeSpawnModelAlias | undefined {
+  if (!model) return undefined
+  const trimmed = model.trim()
+  const lower = trimmed.toLowerCase()
+  if (SPAWN_MODEL_ALIASES.has(lower)) return lower as BridgeSpawnModelAlias
+  // Generated worker files carry their own `model:` in frontmatter; omitting `model` lets them
+  // start without failing input validation while `turn.step` applies any `@effort` suffix.
+  if (subagentType !== 'ripple:auto' && subagentType !== 'general-purpose') return undefined
+  // Account-pinned or provider-qualified ids must not be collapsed to an unpinned family alias.
+  if (trimmed.includes(':') || trimmed.includes('#')) return undefined
+  const base = lower.replace(/@[^@]*$/, '').replace(/\[[^\]]*\]$/, '')
+  if (SPAWN_MODEL_ALIASES.has(base)) return base as BridgeSpawnModelAlias
+  const claude = /^claude-(sonnet|opus|haiku|fable)(?:-|$)/.exec(base)
+  return claude ? claude[1] as BridgeSpawnModelAlias : undefined
+}

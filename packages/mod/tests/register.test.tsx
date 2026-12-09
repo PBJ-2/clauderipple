@@ -5912,14 +5912,23 @@ test('worker bridge: polls queued job, spawns via ripple:auto, consumes agent.re
   })
   http(on)
   on('agent.report', (_$, e) => ({ text: e.text }))
+  const stepInputs = stepStub(on)
   await start($)
   await $.turn.start({ turnId: 'turn-bridge-1', text: 'Delegate auth check.' })
   await b.clock.advance(10)
   expect(claimed).toHaveLength(1)
   expect(sent).toHaveLength(1)
+  // `$.agent.spawn` only accepts Agent-tool enum aliases (`sonnet`/`opus`/`haiku`/`fable`) or omitted.
+  expect([undefined, 'sonnet', 'opus', 'haiku', 'fable']).toContain(sent[0]!.model)
   // Routed through requestPick (tier marker stripped and worker ladder applied).
   expect(sent[0]!.prompt).toContain('Inspect auth.ts and summarize findings.')
   expect(sent[0]!.prompt).not.toContain('[[ripple: hard')
+
+  // `turn.step` rewrites the bridged worker's exact model (and effort for Claude workers).
+  await step($, sent[0]!.model ?? 'sonnet', undefined, 'worker-1')
+  expect(stepInputs).toHaveLength(1)
+  expect(stepInputs[0]!.model).toBeTruthy()
+  expect(stepInputs[0]!.model).not.toBe('sonnet')
 
   // Bridged worker report is consumed (no main-chat task-notification) and forwarded to router.
   const bridgedReply = await $.agent.report({

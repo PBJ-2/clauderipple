@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType, type BridgeJobOffer } from './worker-bridge'
+import { bridgeSpawnModelArg, buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2535,12 +2535,32 @@ function startTimers($: EngineInterface): void {
 // tasks through this mod's real `$.agent.spawn(...)` + `requestPick` ladder, keeping Agents panel
 // cards, pins, availability checks, and `worker-picks.jsonl` intact while consuming `agent.report`
 // so no stray `<task-notification>` enters the main chat.
-type BridgedWorker = { jobId: string; session: string; model?: string; cancelled: boolean }
+type BridgedWorker = { jobId: string; session: string; model?: string; effort?: Effort; claudeWorker?: boolean; cancelled: boolean }
+type PendingBridgeRoute = { description: string; type: string; model?: string; effort?: Effort; claudeWorker?: boolean; agentId?: string }
 const bridgedByAgent = new Map<string, BridgedWorker>()
 const bridgedByJob = new Map<string, { agentId?: string; session: string; cancelled: boolean }>()
+const pendingBridges: PendingBridgeRoute[] = []
 const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
 let workerJobsPolling = false
 let workerJobsRetryAt = 0
+
+async function heldBridgeRoute($: EngineInterface, agentId: string): Promise<PendingBridgeRoute | undefined> {
+  if (!pendingBridges.length) return undefined
+  const bound = pendingBridges.find(p => p.agentId === agentId)
+  if (bound) return bound
+  let info: { description: string; type: string } | undefined
+  try { info = (await $.agent.list()).find(x => x.id === agentId) } catch { return undefined }
+  if (!info) return undefined
+  const titled = pendingBridges.filter(p => p.agentId === undefined && p.description === info.description && p.type === info.type)
+  if (!titled.length) return undefined
+  if (titled.length === 1) {
+    titled[0]!.agentId = agentId
+    return titled[0]!
+  }
+  const first = titled[0]!
+  if (titled.every(p => p.model === first.model && p.effort === first.effort && p.claudeWorker === first.claudeWorker)) return first
+  return undefined
+}
 
 async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>): Promise<boolean> {
   const body = JSON.stringify(payload)
@@ -2585,7 +2605,11 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
   const jobRec: { agentId?: string; session: string; cancelled: boolean } = { session, cancelled: false }
   bridgedByJob.set(job.jobId, jobRec)
   let pending: PendingEffort | undefined
-  const dropPending = () => { if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) } }
+  let pendingBridge: PendingBridgeRoute | undefined
+  const dropPending = () => {
+    if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) }
+    if (pendingBridge) { const at = pendingBridges.indexOf(pendingBridge); if (at >= 0) pendingBridges.splice(at, 1) }
+  }
   try {
     const claim = await $.http.fetch(`${admin}/api/mod/worker-jobs/claim`, {
       method: 'POST',
@@ -2638,13 +2662,24 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
         input = { ...input, description: spawnTitle(input.description, model, effort, await read($, routerModels), pinnedAccountName(model, files.values()), pinnedAccountNames(files.values())) }
       }
     } catch (error) { await report($, 'worker bridge title', error) }
-    pending = chosen && (chosen.target.agent === 'general-purpose' || input.subagentType === 'ripple:auto') ? { description: input.description, type: input.subagentType, effort: chosen.effort } : undefined
+    const claudeWorker = !!(chosen && (chosen.target.agent === 'general-purpose' || input.subagentType === 'ripple:auto'))
+    pending = claudeWorker && chosen ? { description: input.description, type: input.subagentType, effort: chosen.effort } : undefined
     if (pending) pendingEfforts.push(pending)
+    pendingBridge = (input.model || (claudeWorker && chosen?.effort))
+      ? {
+          description: input.description,
+          type: input.subagentType,
+          ...(input.model ? { model: input.model } : {}),
+          ...(claudeWorker && chosen?.effort ? { effort: chosen.effort, claudeWorker: true } : {}),
+        }
+      : undefined
+    if (pendingBridge) pendingBridges.push(pendingBridge)
+    const spawnModelArg = bridgeSpawnModelArg(input.model, input.subagentType)
     const spawned = await $.agent.spawn({
       subagentType: input.subagentType,
       description: input.description,
       prompt: input.prompt,
-      ...(input.model ? { model: input.model } : {}),
+      ...(spawnModelArg ? { model: spawnModelArg } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
     })
     if ('deny' in spawned && typeof spawned.deny === 'string') {
@@ -2665,12 +2700,14 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
       return
     }
     if (pending) pending.agentId = agentId
-    const resolvedModel = typeof spawned.model === 'string' && spawned.model ? spawned.model : input.model
+    if (pendingBridge) pendingBridge.agentId = agentId
+    const resolvedModel = input.model ?? (typeof spawned.model === 'string' && spawned.model ? spawned.model : undefined)
     jobRec.agentId = agentId
     bridgedByAgent.set(agentId, {
       jobId: job.jobId,
       session,
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(claudeWorker && chosen?.effort ? { effort: chosen.effort, claudeWorker: true } : {}),
       cancelled: jobRec.cancelled,
     })
     try {
@@ -3076,6 +3113,14 @@ async function toolLine($: EngineInterface, e: ToolCallInput): Promise<string> {
 async function prepareStep($: EngineInterface, e: TurnStepInput): Promise<TurnStepInput> {
   const language = await read($, lang)
   if (e.agentId) {
+    const bridged = bridgedByAgent.get(e.agentId) ?? await heldBridgeRoute($, e.agentId)
+    if (bridged && (bridged.model || (bridged.claudeWorker && bridged.effort))) {
+      return {
+        ...e,
+        ...(bridged.model ? { model: bridged.model } : {}),
+        ...(bridged.claudeWorker && bridged.effort ? { effort: bridged.effort } : {}),
+      }
+    }
     const a = (await read($, agents)).find(a => a.id === e.agentId)
     if (!a) {
       // A worker's first step, before its spawn hook has stored the record (#140).
