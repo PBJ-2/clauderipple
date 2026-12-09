@@ -52,7 +52,7 @@ function freePort(): Promise<number> {
 
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
-type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none" };
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; stop: () => Promise<void> };
 
 async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"]): Promise<Rig> {
@@ -83,7 +83,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const secure = tls.connect({ socket: sock, servername: "api.anthropic.com", ca: ca.certPem });
     await new Promise<void>((r) => secure.once("secureConnect", () => r()));
     const body = JSON.stringify({
-      model, max_tokens: 100,
+      model, max_tokens: opts.maxTokens ?? 100,
       system: [{ type: "text", text: `You are Claude Code.${(opts.environment ?? "system") === "system" ? `\n# Environment\n - Primary working directory: ${work}` : ""}` }],
       ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }] }),
       messages: [
@@ -207,6 +207,27 @@ test("Claude Code's side requests are declined unwritten: the slot's fallback an
   } finally {
     await r.stop();
     up.close();
+  }
+});
+
+test("Claude Code's model check before a switch (max_tokens 1, one message, no tools) is answered by the router; agy never runs", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    const check = await r.send("agy-gemini-4-neon", { requestClass: "auxiliary", tools: false, maxTokens: 1, messages: [{ role: "user", content: [{ type: "text", text: "." }] }] });
+    assert.equal(check.status, 200);
+    const body = JSON.parse(check.body) as { type: string; stop_reason: string; content: { type: string; text: string }[] };
+    assert.equal(body.type, "message");
+    assert.equal(body.stop_reason, "max_tokens");
+    assert.equal(body.content[0]?.type, "text");
+    assert.deepEqual(prompts(), [], "agy is not started for a one-token check");
+    const row = r.records().find((x) => x.kind === "messages")!;
+    assert.equal(row.status, 200);
+    assert.equal(row.upstreamCalled, false);
+    // A one-message side request asking for more than one token is still declined.
+    const side = await r.send("agy-gemini-4-neon", { requestClass: "auxiliary", tools: false });
+    assert.equal(side.status, 400);
+  } finally {
+    await r.stop();
   }
 });
 

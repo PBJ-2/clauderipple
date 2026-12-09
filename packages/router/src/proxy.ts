@@ -1897,6 +1897,33 @@ export class Proxy {
             // text. Claude Code's side requests are not turns of an agent and are declined unwritten,
             // so the slot's fallback or the ladder's next rung takes them.
             const counting = path.startsWith("/v1/messages/count_tokens");
+            // Claude Code checks a model before a session switches to it: `max_tokens: 1`, one short
+            // message, no tools (querySource `model_validation`, CLI 2.1.335; the quota check has the same
+            // shape). Declined as a side request it failed the switch with this 400 (2026-12-09, an
+            // existing session could not change to Gemini 4 Neon). Starting agy for one token would take
+            // seconds and spend quota for nothing, so the router answers it: one token, `max_tokens`.
+            if (!counting && json.max_tokens === 1 && !(Array.isArray(json.tools) && json.tools.length > 0) && Array.isArray(json.messages) && json.messages.length <= 1) {
+              const id = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
+              const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+              const message = { id, type: "message", role: "assistant", model, content: [{ type: "text", text: "." }], stop_reason: "max_tokens", stop_sequence: null, usage };
+              let out: string;
+              if (json.stream === true) {
+                const ev = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+                out = ev("message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null } })
+                  + ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
+                  + ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "." } })
+                  + ev("content_block_stop", { type: "content_block_stop", index: 0 })
+                  + ev("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 1 } })
+                  + ev("message_stop", { type: "message_stop" });
+                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" }).end(out);
+              } else {
+                out = JSON.stringify(message);
+                res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+              }
+              tag = `AGY ${route.tag} effort=-`;
+              finish("200", Buffer.byteLength(out), "model check answered by the router; agy not started", false, { upstreamCalled: false as const });
+              return;
+            }
             const side = !counting && route.kind === "turn" &&
               (requestClass === "auxiliary" || requestClass === "side_reply" || isSmallFastSideRequest(cfg, model, json, kind, requestClass, subagent));
             const refusal = counting ? undefined
