@@ -11,6 +11,7 @@ import { Readable, Writable } from "node:stream";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
 import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
+import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
 
 /** The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode, `default` for a compaction. */
 export type AgyMode = "auto" | "plan" | "default";
@@ -81,6 +82,8 @@ export class AgySession {
   private thought: string | undefined;
   /** The running turn's hooks; between turns agy's notifications (a load's replay) go nowhere. */
   hooks: TurnHooks | undefined;
+  /** Session-local loopback MCP server for main-session worker delegation, closed with this process. */
+  workerMcp: WorkerMcpHandle | undefined;
   /** The context use agy last reported. */
   used: number | undefined;
   stderr = "";
@@ -96,7 +99,22 @@ export class AgySession {
     this.exit = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) resolve();
       else child.once("exit", () => resolve());
-    }).then(() => { this.exited = true; });
+    }).then(() => {
+      this.exited = true;
+      this.closeWorkerMcp();
+    });
+  }
+
+  attachWorkerMcp(handle: WorkerMcpHandle): void {
+    if (this.workerMcp && this.workerMcp !== handle) this.workerMcp.close();
+    this.workerMcp = handle;
+  }
+
+  private closeWorkerMcp(): void {
+    const handle = this.workerMcp;
+    if (!handle) return;
+    this.workerMcp = undefined;
+    try { handle.close(); } catch { /* already closed */ }
   }
 
   /**
@@ -187,10 +205,10 @@ export class AgySession {
     if (response.modes?.currentModeId) this.mode = response.modes.currentModeId;
   }
 
-  /** `session/new` in this process's working directory, with no MCP servers. */
-  async create(signal?: AbortSignal): Promise<void> {
+  /** `session/new` in this process's working directory. */
+  async create(signal?: AbortSignal, mcpServers: readonly AgyMcpServer[] = []): Promise<void> {
     const response = await this.setup<{ sessionId: string; configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } }>(
-      "session/new", { cwd: this.cwd, mcpServers: [] }, signal);
+      "session/new", { cwd: this.cwd, mcpServers }, signal);
     this.sessionId = response.sessionId;
     this.opened = "new";
     this.used = 0;
@@ -198,17 +216,18 @@ export class AgySession {
   }
 
   /**
-   * Reopen a saved session: `session/resume` (agy 1.5.26: about 2 s, memory and cache kept), else
-   * `session/load`. Both carry the contract's fields (cwd; load also `mcpServers`). A sign-in or rate
+   * Reopen a saved session: `session/resume` (agy 1.5.26+: about 2 s, memory and cache kept), else
+   * `session/load`. Both carry `mcpServers` when supplied (measured on agy 1.5.27: `session/resume`
+   * reconnects to the updated loopback MCP URL immediately). A sign-in or rate
    * limit refusal is thrown as it is, and so is a request agy never answered (`AgySetupStalled`): what
    * it does with it is unknown, so nothing more is asked of this process and the caller stops it.
    * Anything else is `AgyRestoreFailed`, and the caller starts fresh.
    */
-  async restore(id: string, signal?: AbortSignal): Promise<void> {
+  async restore(id: string, signal?: AbortSignal, mcpServers: readonly AgyMcpServer[] = []): Promise<void> {
     this.sessionId = id;
     const attempts: [string, Record<string, unknown>, "resumed" | "loaded"][] = [
-      ["session/resume", { sessionId: id, cwd: this.cwd }, "resumed"],
-      ["session/load", { sessionId: id, cwd: this.cwd, mcpServers: [] }, "loaded"],
+      ["session/resume", { sessionId: id, cwd: this.cwd, ...(mcpServers.length ? { mcpServers } : {}) }, "resumed"],
+      ["session/load", { sessionId: id, cwd: this.cwd, mcpServers }, "loaded"],
     ];
     for (const [method, params, opened] of attempts) {
       try {
@@ -297,6 +316,7 @@ export class AgySession {
       } catch { /* the process goes either way */ }
     }
     this.conn.close();
+    this.closeWorkerMcp();
     try { this.child.stdin?.end(); } catch { /* gone */ }
     this.signal("SIGTERM");
     const force = setTimeout(() => this.signal("SIGKILL"), CLOSE_TIMEOUT_MS);
@@ -308,6 +328,7 @@ export class AgySession {
   /** Stop the process and everything it started, now. */
   kill(): void {
     this.conn.close();
+    this.closeWorkerMcp();
     this.signal("SIGKILL");
   }
 

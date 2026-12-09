@@ -35,11 +35,13 @@ import {
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
+import { isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
 
 export { answersToolCalls, extractTask, sessionFolder, workingDirectory } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
+export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions } from "./workers.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
 
@@ -539,14 +541,17 @@ export class AntigravityAgentAdapter {
   private readonly routerPort: number | undefined;
   /** Where a main-session turn's current step is kept for the mod's band (progress.ts). */
   private readonly progress: AgentProgress | undefined;
+  /** Optional worker bridge letting main-session `agy` delegate to ClaudeRipple workers via the mod. */
+  private readonly workers: WorkerBridge | undefined;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
     this.routerPort = options.routerPort;
     this.progress = options.progress;
+    this.workers = options.workers;
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -635,7 +640,19 @@ export class AntigravityAgentAdapter {
     // A compaction runs in a throwaway session where agy asks before edits and commands and is told
     // no; a plan-mode turn runs in agy's plan mode, denied the same way; anything else runs in auto.
     const mode: AgyMode = compaction ? "default" : plan ? "plan" : "auto";
-    const decision: PermissionDecision = mode === "auto" ? "allow" : "deny";
+    // In `auto` mode everything is allowed. In `plan` mode, ClaudeRipple's own worker MCP tool is
+    // allowed because the spawned subagent runs inside Claude Code's session and inherits its Plan
+    // mode permission rules; all other agy tool permissions remain denied. Compactions attach no MCP.
+    const decidePermission = (request: RequestPermissionRequest): PermissionDecision =>
+      mode === "auto" ? "allow" : mode === "plan" && isWorkerMcpPermission(request) ? "allow" : "deny";
+    const wantsWorkers = !compaction && !work.who.agentId && !!work.who.session && !!this.workers;
+    const ensureMcp = async (target: AgySession): Promise<AgyMcpServer[]> => {
+      if (!wantsWorkers) return [];
+      if (target.workerMcp) return [target.workerMcp.config];
+      const handle = await openWorkerMcp({ bridge: this.workers!, session: (!compaction ? work.who.session! : ""), cwd });
+      target.attachWorkerMcp(handle);
+      return [handle.config];
+    };
     const conversation = compaction ? undefined : this.conversationOf(work.who);
     const key = conversation ? bindingKey(this.name, model, conversation) : undefined;
     const store = this.pool.store;
@@ -689,19 +706,21 @@ export class AntigravityAgentAdapter {
             if (session) this.pool.kill(key, session);
             session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
             this.pool.adopt(key!, session);
+            const mcpServers = await ensureMcp(session);
             try {
-              await session.restore(binding.agySessionId, signal);
+              await session.restore(binding.agySessionId, signal, mcpServers);
               replay = false;
               label = `continuing ${session.opened} session`;
             } catch (error) {
               if (!(error instanceof AgyRestoreFailed)) throw error;
-              await session.create(signal);
+              await session.create(signal, mcpServers);
               label = "session lost; replaying";
             }
           }
         } else {
           session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
-          await session.create(signal);
+          const mcpServers = await ensureMcp(session);
+          await session.create(signal, mcpServers);
           if (key) this.pool.adopt(key, session);
           if (binding && label === "new session") label = lock?.forced ? "previous turn still running; replaying" : "history changed; replaying";
         }
@@ -728,7 +747,12 @@ export class AntigravityAgentAdapter {
       const before = replay ? 0 : session.used ?? reply.startInput;
       session.used = undefined;
       prompting = true;
-      const end = await this.prompt(session, blocks, reply, signal, decision, () => { acted = true; });
+      session.workerMcp?.setTurn({
+        signal,
+        onStep: (line, step) => reply.stepped(line, step),
+        onDone: () => reply.endStep(),
+      });
+      const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; });
       if (end.kind === "cancelled") {
         if (end.settled && session.alive) this.pool.done(key, session);
         else this.pool.kill(key, session);
@@ -795,6 +819,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope };
     } finally {
+      session?.workerMcp?.setTurn(undefined);
       reply.stop();
       live?.progress.clear(live.session, reply);
       lock?.release();
@@ -806,7 +831,7 @@ export class AntigravityAgentAdapter {
    * Run one prompt, rendering what agy reports: its text as it comes, each tool it starts as one
    * progress line, a failed tool's first error line, a plan as a checklist; never output dumps.
    */
-  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decision: PermissionDecision, onAct: () => void): Promise<TurnEnd> {
+  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest) => PermissionDecision, onAct: () => void): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
@@ -829,6 +854,7 @@ export class AntigravityAgentAdapter {
     session.hooks = {
       update: (update) => events.push({ update }),
       permission: (request) => {
+        const decision = decidePermission(request);
         events.push({ permission: request, decision });
         return decision;
       },
@@ -874,6 +900,9 @@ export class AntigravityAgentAdapter {
     try {
       for (;;) {
         const event = await events.next(this.timings.watchdogMs, signal);
+        // While a delegated worker is actively running through the mod bridge, agy is legitimately
+        // waiting on its MCP response; keep waiting instead of tripping the silence watchdog.
+        if (event === "timeout" && session.workerMcp?.hasInflight()) continue;
         if (event === "aborted" || event === "timeout") {
           // Cancel, then give the prompt `settleMs` to end (`cancelled`, or a normal end) before the
           // process is killed. A watchdog stop fails the turn; a client that left gets nothing.

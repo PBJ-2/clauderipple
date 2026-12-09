@@ -58,6 +58,7 @@ import type { ModelHealth, ProviderExhaustion } from "./health.ts";
 import type { Stats } from "./proxy.ts";
 import type { RequestLog, RequestRecord } from "./requestlog.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
+import type { WorkerBridge, WorkerOutcomeStatus } from "./providers/antigravity-cli/workers.ts";
 import { answersWebSearch, effortLevels, targetWarnings } from "./targets.ts";
 export { effortLevels } from "./targets.ts";
 import { redactErrorText, redactTokenLike } from "./redact.ts";
@@ -154,6 +155,8 @@ export type AdminDeps = {
   compactPick?: (session: string, model: string | null) => void;
   /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
   agentProgress?: (session: string) => { line: string; at: number } | undefined;
+  /** Coordinates Antigravity main-session worker delegation with the ClaudeRipple mod (`/api/mod/worker-jobs`). */
+  workerBridge?: WorkerBridge;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */
   chatgpt?: () => {
     quota: Record<string, Record<string, unknown> | null>;
@@ -2589,6 +2592,62 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // The host's status is relayed as is: the mod reads 409 from a move probe and any non-200 as "use the Mac's dialog".
         const result = await phoneRequest(modRoute, method, body, deps.phone, query, sentAt);
         sendJson(res, result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result") {
+        // Antigravity main-session worker delegation: the mod polls queued worker jobs for its
+        // session, claims each before spawning `$.agent.spawn`, and posts the consumed report back.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") {
+          sendJson(res, 403, { error: "same-origin mod access required" }); return;
+        }
+        const bridge = deps.workerBridge;
+        if (!bridge) { sendJson(res, 404, { error: "worker bridge unavailable" }); return; }
+        const sessionOk = (v: unknown): v is string => typeof v === "string" && v.length >= 1 && v.length <= 200;
+        const jobIdOk = (v: unknown): v is string => typeof v === "string" && /^wk_[a-f0-9]{16}$/.test(v);
+        if (pathname === "/api/mod/worker-jobs") {
+          if (method !== "GET") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          const params = new URL(url, "http://127.0.0.1").searchParams;
+          const session = params.get("session") ?? undefined;
+          if (!sessionOk(session) || params.getAll("session").length !== 1) { sendJson(res, 400, { error: "invalid session" }); return; }
+          const activeRaw = params.getAll("active");
+          if (activeRaw.length > 1) { sendJson(res, 400, { error: "invalid active list" }); return; }
+          const activeIds = activeRaw[0] ? activeRaw[0].split(",").filter(Boolean) : [];
+          if (activeIds.length > 32 || activeIds.some((id) => !jobIdOk(id))) { sendJson(res, 400, { error: "invalid active list" }); return; }
+          sendJson(res, 200, bridge.poll(session, activeIds));
+          return;
+        }
+        if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+        const isResult = pathname.endsWith("/result");
+        let rawBody: string;
+        try { rawBody = (await readBody(req, isResult ? 2 * 1024 * 1024 : 4096, new Error("worker job body too large"))).toString("utf8"); }
+        catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        let parsed: unknown;
+        try { parsed = JSON.parse(rawBody); } catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        const v = parsed as Record<string, unknown>;
+        if (!jobIdOk(v.jobId) || !sessionOk(v.session)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        if (!isResult) {
+          const agentId = typeof v.agentId === "string" && v.agentId.length <= 200 ? v.agentId : undefined;
+          const model = typeof v.model === "string" && v.model.length <= 200 ? v.model : undefined;
+          const status = bridge.claim(v.jobId, v.session, { ...(agentId ? { agentId } : {}), ...(model ? { model } : {}) });
+          sendJson(res, status === "claimed" ? 200 : 409, { status });
+          return;
+        }
+        const VALID_STATUSES = new Set<WorkerOutcomeStatus>(["completed", "failed", "stopped", "denied", "cancelled"]);
+        if (typeof v.ok !== "boolean" || typeof v.status !== "string" || !VALID_STATUSES.has(v.status as WorkerOutcomeStatus) || typeof v.text !== "string") {
+          sendJson(res, 400, { error: "invalid worker job result" }); return;
+        }
+        const agentId = typeof v.agentId === "string" && v.agentId.length <= 200 ? v.agentId : undefined;
+        const model = typeof v.model === "string" && v.model.length <= 200 ? v.model : undefined;
+        const accepted = bridge.complete(v.jobId, v.session, {
+          ok: v.ok,
+          status: v.status as WorkerOutcomeStatus,
+          text: v.text,
+          ...(agentId ? { agentId } : {}),
+          ...(model ? { model } : {}),
+        });
+        sendJson(res, accepted ? 200 : 409, { ok: accepted });
         return;
       }
       if (pathname.startsWith("/api/phone/")) {

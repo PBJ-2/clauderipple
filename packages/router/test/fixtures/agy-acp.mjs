@@ -235,8 +235,8 @@ async function plainAgent() {
   const modes = () => ({ currentModeId: current.mode, availableModes: ["default", "accept-edits", "auto", "plan"].map((id) => ({ id, name: id })) });
   const update = (body) => send({ method: "session/update", params: { sessionId: current.id, update: body } });
   const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-  const fresh = (id, cwd, opened, prompts = []) => {
-    current = { id, cwd, model: "gemini-4-neon", effort: "high", mode: "default", prompts, opened };
+  const fresh = (id, cwd, opened, prompts = [], mcpServers = []) => {
+    current = { id, cwd, model: "gemini-4-neon", effort: "high", mode: "default", prompts, opened, mcpServers };
   };
   let running; // { id, scenario, cancelled }
   const permissions = new Map();
@@ -264,7 +264,7 @@ async function plainAgent() {
         }
         // A CLI that hangs while opening a session: never answers while the marker file exists.
         if (fs.existsSync(path.join(state, "stall-new"))) break;
-        fresh(`s-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, params.cwd, "new");
+        fresh(`s-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, params.cwd, "new", [], Array.isArray(params.mcpServers) ? params.mcpServers : []);
         save();
         answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });
         update({ sessionUpdate: "usage_update", used: 0, size: sizes[current.model] });
@@ -285,7 +285,7 @@ async function plainAgent() {
           fail(id, { code: -32601, message: "Method not found" });
           break;
         }
-        fresh(params.sessionId, params.cwd, method === "session/resume" ? "resumed" : "loaded", saved.prompts);
+        fresh(params.sessionId, params.cwd, method === "session/resume" ? "resumed" : "loaded", saved.prompts, Array.isArray(params.mcpServers) ? params.mcpServers : []);
         if (method === "session/load") for (const old of saved.prompts) chunk(`replayed: ${old}`);
         answer(id, { configOptions: options(), modes: modes() });
         break;
@@ -472,6 +472,67 @@ async function plainAgent() {
             chunk(info());
             done({ inputTokens: 4000, cachedReadTokens: 900, outputTokens: 30 });
             break;
+          case "delegate worker":
+          case "delegate workers":
+          case "delegate plan": {
+            const server = current.mcpServers?.[0];
+            if (!server?.url) {
+              chunk("NO_MCP");
+              done();
+              break;
+            }
+            const askPerm = (toolCall) => new Promise((resolve) => {
+              const reqId = nextRequest++;
+              permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+              send({
+                id: reqId,
+                method: "session/request_permission",
+                params: {
+                  sessionId: current.id,
+                  toolCall,
+                  options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }],
+                },
+              });
+            });
+            const rpc = async (m, p = {}) => {
+              const res = await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }) });
+              return res.json();
+            };
+            void (async () => {
+              try {
+                let editPerm = "";
+                if (scenario === "delegate plan") {
+                  editPerm = await askPerm({ toolCallId: "e1", title: "Write secret.txt", kind: "edit" });
+                }
+                const toolName = scenario === "delegate workers" ? "delegate_workers" : "delegate_worker";
+                const workerPerm = await askPerm({
+                  toolCallId: "w1",
+                  title: `MCP Tool ${toolName}`,
+                  kind: "execute",
+                  rawInput: { ServerName: "ripple", ToolName: toolName },
+                });
+                if (workerPerm !== "yes") {
+                  chunk(`WORKER_DENIED:${workerPerm}`);
+                  done();
+                  return;
+                }
+                await rpc("initialize", {});
+                const listed = await rpc("tools/list", {});
+                const toolNames = (listed.result?.tools ?? []).map((t) => t.name).join(",");
+                const callArgs = scenario === "delegate workers"
+                  ? { workers: [{ description: "UI check", task: "Check UI", tier: "light", domain: "ui" }, { description: "API check", task: "Check API", tier: "hard", domain: "backend" }] }
+                  : { description: "Review patch", task: "Inspect diff", tier: "standard", domain: "review" };
+                const called = await rpc("tools/call", { name: toolName, arguments: callArgs });
+                const text = called.result?.content?.[0]?.text ?? "";
+                chunk(`${editPerm ? `edit=${editPerm} ` : ""}tools=${toolNames} isError=${Boolean(called.result?.isError)} :: ${text}`);
+                done({ inputTokens: 20, outputTokens: 10 });
+              } catch (err) {
+                chunk(`MCP_ERR:${err instanceof Error ? err.message : String(err)}`);
+                done();
+              }
+            })();
+            break;
+          }
           default:
             chunk(info());
             done({ inputTokens: 12, outputTokens: 2 });

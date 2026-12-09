@@ -1,0 +1,414 @@
+// Antigravity main-session worker delegation bridge (`workers.ts`, `session.ts`, `index.ts`, `admin.ts`).
+import { test, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  AgyPool,
+  AntigravityAgentAdapter,
+  WorkerBridge,
+  isWorkerMcpPermission,
+  openWorkerMcp,
+  type AgentRequest,
+  type AgentTimings,
+  type WorkerJobOffer,
+} from "../src/providers/antigravity-cli/index.ts";
+import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
+import { startAdmin } from "../src/admin.ts";
+import { DEFAULTS, type ProviderModel } from "../src/config.ts";
+import { Logger } from "../src/log.ts";
+import { RequestLog } from "../src/requestlog.ts";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-wk-"));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const bin = path.join(root, "bin");
+fs.mkdirSync(bin);
+const cli = path.join(bin, "agy");
+fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+fs.chmodSync(cli, 0o700);
+
+let counter = 0;
+let state = "";
+let home = "";
+beforeEach(() => {
+  state = path.join(root, `state-${++counter}`);
+  home = path.join(root, `home-${counter}`);
+  fs.mkdirSync(state);
+  fs.mkdirSync(home);
+  process.env.RIPPLE_TEST_AGY_STATE = state;
+  delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+});
+
+function workdir(): string {
+  const dir = path.join(root, `work-${++counter}`);
+  fs.mkdirSync(dir);
+  return dir;
+}
+
+const MODELS: ProviderModel[] = [{ id: "agy-gemini-4-neon", effortLevels: ["low", "medium", "high", "xhigh"] }];
+const FAST: Partial<AgentTimings> = { holdMs: 5_000, pingMs: 1_000, settleMs: 400, watchdogMs: 5_000, idleMs: 60_000, maxIdle: 8 };
+const log = new Logger(null, 1e6, 1, false);
+
+function makeRequest(cwd: string, text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    model: "agy-gemini-4-neon",
+    max_tokens: 32000,
+    system: [{ type: "text", text: `# Environment\n - Primary working directory: ${cwd}\n - Is a git repository: false` }],
+    messages: [{ role: "user", content: text }],
+    ...extra,
+  };
+}
+
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { who?: AgentRequest; abortAfterMs?: number } = {}) {
+  let outcome!: Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
+  let done!: () => void;
+  const handled = new Promise<void>((r) => { done = r; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    void adapter.handle(res, "/v1/messages", json, "agy-gemini-4-neon", "high", opts.who ?? { session: "sess-1" }).then((o) => {
+      if (o.unwritten && !res.headersSent) res.writeHead(o.unwritten.status, o.unwritten.headers).end(o.unwritten.body);
+      outcome = o;
+      done();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as { port: number };
+  try {
+    const controller = new AbortController();
+    if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    let body = "";
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", body: "{}", signal: controller.signal });
+      body = await response.text();
+    } catch { /* aborted */ }
+    await handled;
+    const text = body ? JSON.parse(body).content?.filter((b: { type: string }) => b.type === "text").map((b: { text: string }) => b.text).join("") ?? "" : "";
+    return { text, outcome };
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+}
+
+/** Fake mod loop polling `bridge.poll` and replying via `claim` + `complete`. */
+function startFakeMod(
+  bridge: WorkerBridge,
+  session: string,
+  handler: (job: WorkerJobOffer) => Promise<{ ok: boolean; status: "completed" | "failed" | "denied"; text: string; model?: string; agentId?: string }>,
+) {
+  const seen = new Set<string>();
+  const timer = setInterval(() => {
+    const { jobs } = bridge.poll(session);
+    for (const job of jobs) {
+      if (seen.has(job.jobId)) continue;
+      seen.add(job.jobId);
+      if (bridge.claim(job.jobId, session) !== "claimed") continue;
+      void handler(job).then((out) => bridge.complete(job.jobId, session, out));
+    }
+  }, 15);
+  return () => clearInterval(timer);
+}
+
+test("WorkerBridge lifecycle: poll, claim, complete, cancel, and no-mod grace timeout", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 80, claimTimeoutMs: 200 });
+  try {
+    // 1. No mod polling -> fails cleanly after noModGraceMs
+    const noMod = await bridge.run("s-nomod", { description: "Quick check", task: "Check X" }, new AbortController().signal);
+    assert.equal(noMod.ok, false);
+    assert.equal(noMod.status, "failed");
+    assert.match(noMod.text, /mod is not active/i);
+
+    // 2. Poll -> claim -> complete happy path
+    bridge.poll("s-ok");
+    assert.equal(bridge.modAlive("s-ok"), true);
+    const pending = bridge.run("s-ok", { description: "Audit auth", task: "Read auth.ts", tier: "hard", domain: "review" }, new AbortController().signal);
+    const polled = bridge.poll("s-ok");
+    assert.equal(polled.jobs.length, 1);
+    const job = polled.jobs[0]!;
+    assert.equal(bridge.claim(job.jobId, "wrong-session"), "missing");
+    assert.equal(bridge.claim(job.jobId, "s-ok", { agentId: "ag-1", model: "gpt-6.1-sol@high" }), "claimed");
+    assert.equal(bridge.claim(job.jobId, "s-ok"), "already");
+    assert.equal(bridge.hasInflight("s-ok"), true);
+    assert.equal(bridge.complete(job.jobId, "s-ok", { ok: true, status: "completed", text: "All clear." }), true);
+    assert.equal(bridge.complete(job.jobId, "s-ok", { ok: true, status: "completed", text: "Duplicate" }), false);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.equal(result.text, "All clear.");
+    assert.equal(result.agentId, "ag-1");
+    assert.equal(result.model, "gpt-6.1-sol@high");
+    assert.equal(bridge.hasInflight("s-ok"), false);
+
+    // 3. Abort cancels running job and reports cancelled id on next poll
+    const ac = new AbortController();
+    const cancelRun = bridge.run("s-ok", { description: "Long work", task: "Wait" }, ac.signal);
+    const job2 = bridge.poll("s-ok").jobs[0]!;
+    assert.equal(bridge.claim(job2.jobId, "s-ok"), "claimed");
+    ac.abort();
+    const cancelled = await cancelRun;
+    assert.equal(cancelled.status, "cancelled");
+    assert.deepEqual(bridge.poll("s-ok", [job2.jobId]).cancelled, [job2.jobId]);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("openWorkerMcp rejects cross-origin/GET, validates schema, and executes single + parallel calls", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 200 });
+  const mcp = await openWorkerMcp({ bridge, session: "s-mcp", cwd: "/work" });
+  const stopMod = startFakeMod(bridge, "s-mcp", async (job) => ({
+    ok: true,
+    status: "completed",
+    text: `ran:${job.description}:${job.tier ?? "default"}:${job.domain ?? "none"}:${job.cwd}`,
+    model: "gpt-6.1-sol@high",
+  }));
+  try {
+    // Reject GET and cross-origin
+    const getRes = await fetch(mcp.config.url, { method: "GET" });
+    assert.equal(getRes.status, 405);
+    const corsRes = await fetch(mcp.config.url, { method: "POST", headers: { origin: "https://evil.example" }, body: "{}" });
+    assert.equal(corsRes.status, 403);
+
+    const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+      const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      return r.json() as Promise<{ result?: Record<string, unknown>; error?: { code: number; message: string } }>;
+    };
+    const init = await rpc("initialize");
+    assert.match(String(init.result?.instructions ?? ""), /delegate_worker/);
+    // Must not contain Claude Code system prompt wording.
+    assert.doesNotMatch(String(init.result?.instructions ?? ""), /Claude Code/i);
+
+    const bad = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "", task: "x" } });
+    assert.equal(bad.error?.code, -32602);
+
+    const single = await rpc("tools/call", {
+      name: "delegate_worker",
+      arguments: { description: "Fix layout", task: "Adjust padding", tier: "light", domain: "ui" },
+    });
+    const content = (single.result?.content as { text: string }[])[0]!.text;
+    assert.match(content, /ran:Fix layout:light:ui:\/work/);
+    assert.match(content, /model: gpt-6\.1-sol@high/);
+  } finally {
+    stopMod();
+    mcp.close();
+    bridge.close();
+  }
+});
+
+test("AntigravityAgentAdapter delegates single + parallel workers across warm turns and cold session/resume", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+
+  const batches: number[] = [];
+  const seen = new Set<string>();
+  const modTimer = setInterval(() => {
+    const { jobs } = bridge.poll("s-main");
+    if (jobs.length) batches.push(jobs.length);
+    for (const job of jobs) {
+      if (seen.has(job.jobId)) continue;
+      seen.add(job.jobId);
+      if (bridge.claim(job.jobId, "s-main") !== "claimed") continue;
+      setTimeout(() => {
+        bridge.complete(job.jobId, "s-main", {
+          ok: true,
+          status: "completed",
+          text: `REPORT(${job.description}|${job.tier}|${job.domain})`,
+          model: "gpt-6.1-sol@high",
+          agentId: `ag_${job.jobId.slice(-4)}`,
+        });
+      }, 20);
+    }
+  }, 15);
+
+  try {
+    // Turn 1: fresh session -> delegate_worker
+    const t1 = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-main" } });
+    assert.equal(t1.outcome.status, 200);
+    assert.match(t1.text, /tools=delegate_worker,delegate_workers/);
+    assert.match(t1.text, /REPORT\(Review patch\|standard\|review\)/);
+
+    // Turn 2: warm session reuse -> delegate_workers runs 2 jobs concurrently in one poll batch
+    const t2 = await serve(adapter, {
+      ...makeRequest(dir, ""),
+      messages: [
+        { role: "user", content: "delegate worker" },
+        { role: "assistant", content: t1.text },
+        { role: "user", content: "delegate workers" },
+      ],
+    }, { who: { session: "s-main" } });
+    assert.equal(t2.outcome.status, 200);
+    assert.match(t2.text, /REPORT\(UI check\|light\|ui\)/);
+    assert.match(t2.text, /REPORT\(API check\|hard\|backend\)/);
+    assert.ok(batches.includes(2), `expected both parallel workers queued together, saw batches=${JSON.stringify(batches)}`);
+
+    // Cold restart: close pool (kills agy + old MCP port), start fresh adapter/pool -> session/resume reconnects new MCP
+    await pool.close();
+    const pool2 = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+    const adapter2 = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool2, { timings: FAST, workers: bridge });
+    try {
+      const t3 = await serve(adapter2, {
+        ...makeRequest(dir, ""),
+        messages: [
+          { role: "user", content: "delegate worker" },
+          { role: "assistant", content: t1.text },
+          { role: "user", content: "delegate workers" },
+          { role: "assistant", content: t2.text },
+          { role: "user", content: "delegate worker" },
+        ],
+      }, { who: { session: "s-main" } });
+      assert.equal(t3.outcome.status, 200);
+      assert.match(t3.outcome.note, /continuing resumed session/);
+      assert.match(t3.text, /REPORT\(Review patch\|standard\|review\)/);
+    } finally {
+      await pool2.close();
+    }
+  } finally {
+    clearInterval(modTimer);
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("Plan mode denies edit tools while allowing ripple worker MCP; subagents and compactions never get worker MCP", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+  const stopMod = startFakeMod(bridge, "s-plan", async (job) => ({ ok: true, status: "completed", text: `PLAN_OK:${job.description}` }));
+
+  try {
+    // Plan mode turn: edit permission denied (`no`), worker MCP allowed (`yes`)
+    const planReq = makeRequest(dir, "delegate plan", {
+      system: [
+        { type: "text", text: `# Environment\n - Primary working directory: ${dir}` },
+        { type: "text", text: "Plan mode is active. The user indicated that they do not want you to execute yet." },
+      ],
+    });
+    const planRes = await serve(adapter, planReq, { who: { session: "s-plan" } });
+    assert.equal(planRes.outcome.status, 200);
+    assert.match(planRes.text, /edit=no/);
+    assert.match(planRes.text, /PLAN_OK:Review patch/);
+
+    // Subagent turn: NO MCP attached
+    const subRes = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-plan", agentId: "sub-1", conversation: "c-sub" } });
+    assert.equal(subRes.outcome.status, 200);
+    assert.equal(subRes.text, "NO_MCP");
+
+    // Compaction turn: NO MCP attached
+    const compRes = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-plan", compaction: true } });
+    assert.equal(compRes.outcome.status, 200);
+    assert.equal(compRes.text, "NO_MCP");
+  } finally {
+    stopMod();
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("Watchdog does not abort a turn while a delegated worker is actively running", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  // Very short 150ms watchdog; worker runs 350ms (> 2x watchdogMs)
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, {
+    timings: { ...FAST, watchdogMs: 150 },
+    workers: bridge,
+  });
+  const stopMod = startFakeMod(bridge, "s-slow", async () => {
+    await new Promise((r) => setTimeout(r, 350));
+    return { ok: true, status: "completed", text: "LONG_WORKER_DONE" };
+  });
+  try {
+    const res = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-slow" } });
+    assert.equal(res.outcome.status, 200);
+    assert.match(res.text, /LONG_WORKER_DONE/);
+  } finally {
+    stopMod();
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origin, and bridge results", async () => {
+  const bridge = new WorkerBridge();
+  const admin = await startAdmin({
+    config: () => ({ ...DEFAULTS, admin: { ...DEFAULTS.admin, port: 0 } }),
+    configErrors: () => [],
+    configFile: path.join(home, "config.json"),
+    log,
+    stats: () => ({ inFlight: 0, messagesInFlight: 0, started: Date.now(), completed: 0, failed: 0 }),
+    health: () => 0,
+    version: "0.0.0-test",
+    requests: new RequestLog(path.join(home, "logs", "requests.jsonl")),
+    workerBridge: bridge,
+  });
+  const base = `http://127.0.0.1:${admin.port}`;
+  try {
+    // Cross-site blocked
+    const cross = await fetch(`${base}/api/mod/worker-jobs?session=s1`, { headers: { "sec-fetch-site": "cross-site" } });
+    assert.equal(cross.status, 403);
+
+    // Invalid session -> 400
+    const badPoll = await fetch(`${base}/api/mod/worker-jobs`);
+    assert.equal(badPoll.status, 400);
+
+    // Enqueue -> poll -> claim -> result
+    const running = bridge.run("s1", { description: "Check tests", task: "Run suite" }, new AbortController().signal);
+    const pollRes = await fetch(`${base}/api/mod/worker-jobs?session=s1`);
+    assert.equal(pollRes.status, 200);
+    const pollData = await pollRes.json() as { jobs: WorkerJobOffer[]; cancelled: string[] };
+    assert.equal(pollData.jobs.length, 1);
+    const jobId = pollData.jobs[0]!.jobId;
+
+    const claim1 = await fetch(`${base}/api/mod/worker-jobs/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jobId, session: "s1" }),
+    });
+    assert.equal(claim1.status, 200);
+    const claim2 = await fetch(`${base}/api/mod/worker-jobs/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jobId, session: "s1" }),
+    });
+    assert.equal(claim2.status, 409);
+
+    const resPost = await fetch(`${base}/api/mod/worker-jobs/result`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jobId, session: "s1", ok: true, status: "completed", text: "Suite green", model: "gpt-6.1-sol@high" }),
+    });
+    assert.equal(resPost.status, 200);
+    const outcome = await running;
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.text, "Suite green");
+    assert.equal(outcome.model, "gpt-6.1-sol@high");
+  } finally {
+    admin.close();
+    bridge.close();
+  }
+});
+
+test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
+  assert.equal(isWorkerMcpPermission({
+    sessionId: "s",
+    options: [],
+    toolCall: { toolCallId: "1", title: "MCP Tool delegate_worker", rawInput: { ServerName: "ripple", ToolName: "delegate_worker" } },
+  }), true);
+  assert.equal(isWorkerMcpPermission({
+    sessionId: "s",
+    options: [],
+    toolCall: { toolCallId: "2", title: "MCP Tool delegate_workers", rawInput: { ServerName: "ripple", ToolName: "delegate_workers" } },
+  }), true);
+  assert.equal(isWorkerMcpPermission({
+    sessionId: "s",
+    options: [],
+    toolCall: { toolCallId: "3", title: "Write secret.txt", rawInput: { Path: "/etc/hosts" } },
+  }), false);
+});

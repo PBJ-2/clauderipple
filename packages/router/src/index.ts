@@ -341,6 +341,7 @@ proxy
       requests,
       compactPick: (session, model) => model === null ? proxy.compactPicks.clear(session) : proxy.compactPicks.set(session, model),
       agentProgress: (session) => proxy.agentProgress.get(session),
+      workerBridge: proxy.workerBridge,
       chatgpt: () => ({
         quota: proxy.chatgptRateLimits,
         auth: proxy.chatgptAuthStatus(),
