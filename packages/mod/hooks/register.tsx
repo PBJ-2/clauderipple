@@ -2562,6 +2562,10 @@ async function heldBridgeRoute($: EngineInterface, agentId: string): Promise<Pen
   return undefined
 }
 
+async function stopBridgedWorker($: EngineInterface, agentId: string): Promise<void> {
+  try { await $.tool.call({ tool: 'TaskStop', task_id: agentId } as ToolCallInput) } catch { /* already ended or denied */ }
+}
+
 async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>): Promise<boolean> {
   const body = JSON.stringify(payload)
   try {
@@ -2710,6 +2714,12 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
       ...(claudeWorker && chosen?.effort ? { effort: chosen.effort, claudeWorker: true } : {}),
       cancelled: jobRec.cancelled,
     })
+    if (jobRec.cancelled) {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      void stopBridgedWorker($, agentId)
+      return
+    }
     try {
       const provider = await spawnProvider($, input.subagentType, resolvedModel ?? '')
       const effort = chosen?.effort ?? /@([a-z]+)$/.exec(resolvedModel ?? '')?.[1]
@@ -2749,7 +2759,7 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}`
     const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
     if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
-    if (response.status !== 200) { workerJobsRetryAt = now + 10_000; return }
+    if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }
     const { jobs, cancelled } = parseBridgePoll(JSON.parse(response.text), session)
     for (const jobId of cancelled) {
       const rec = bridgedByJob.get(jobId)
@@ -2758,6 +2768,7 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
         if (rec.agentId) {
           const run = bridgedByAgent.get(rec.agentId)
           if (run) run.cancelled = true
+          void stopBridgedWorker($, rec.agentId)
         }
         bridgedByJob.delete(jobId)
       }
@@ -2765,7 +2776,7 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     await Promise.all(jobs.map(job => bridgedByJob.has(job.jobId) ? Promise.resolve() : runBridgedWorkerJob($, admin, session, job)))
     workerJobsRetryAt = 0
   } catch {
-    workerJobsRetryAt = await $.clock.now() + 10_000
+    workerJobsRetryAt = await $.clock.now() + 2_000
   } finally { workerJobsPolling = false }
 }
 /**
@@ -3568,7 +3579,7 @@ export const register: Register = on => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); $.clock.after(1, async () => { await pollWorkerJobs($) }) }
+    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); workerJobsRetryAt = 0; $.clock.after(1, async () => { await pollWorkerJobs($) }) }
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)

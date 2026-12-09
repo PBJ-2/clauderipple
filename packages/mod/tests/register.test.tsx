@@ -5953,9 +5953,15 @@ test('worker bridge: polls queued job, spawns via ripple:auto, consumes agent.re
   expect(ordinary).toEqual({ text: 'Normal report.' })
 })
 
-test('worker bridge: denied spawn posts denied outcome and cancelled job consumes report silently', async ($, on) => {
+test('worker bridge: denied spawn posts denied outcome and cancelled job stops worker and consumes report silently', async ($, on) => {
   const b = boundaries(on, { agentAuto: 'auto' })
   on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  const stopped: string[] = []
+  on('tool.call', { tool: 'TaskStop' }, (_$, e) => {
+    const id = (e as { task_id?: unknown }).task_id
+    if (typeof id === 'string') stopped.push(id)
+    return { result: { task_id: String(id ?? ''), message: 'stopped', task_type: 'agent' } }
+  })
   const denyJob = 'wk_aaaaaaaaaaaaaaaa'
   const cancelJob = 'wk_bbbbbbbbbbbbbbbb'
   let pollCount = 0
@@ -5996,8 +6002,9 @@ test('worker bridge: denied spawn posts denied outcome and cancelled job consume
   expect(results).toHaveLength(1)
   expect(results[0]).toMatchObject({ jobId: denyJob, ok: false, status: 'denied' })
 
-  // Next poll marks cancelJob cancelled.
+  // Next poll marks cancelJob cancelled and stops the running subagent via TaskStop.
   await b.clock.advance(1100)
+  expect(stopped).toEqual(['worker-1'])
   const afterCancel = await $.agent.report({
     agentId: 'worker-1',
     subagentType: 'ripple:auto',
@@ -6008,4 +6015,39 @@ test('worker bridge: denied spawn posts denied outcome and cancelled job consume
   expect(afterCancel).toEqual({ consumed: 'ripple-worker-bridge' })
   // Cancelled job does not post a late result back to the router.
   expect(results).toHaveLength(1)
+})
+
+test('worker bridge: transient poll failure retries within 2s and resets immediately on turn.start', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  let polls = 0
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls++
+      if (polls === 1) return { value: { ok: false, status: 502, headers: {}, text: 'restarting' } }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs: [], cancelled: [] }) } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-retry-1', text: 'First turn during restart.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(1)
+  // After 1s still backing off; by the next tick past 2s retries cleanly (well inside router's noModGraceMs).
+  await b.clock.advance(1100)
+  expect(polls).toBe(1)
+  await b.clock.advance(2000)
+  expect(polls).toBe(2)
+
+  // A new turn clears any pending backoff immediately.
+  polls = 0
+  await $.turn.complete({ turnId: 'turn-retry-1', answer: 'ok', reason: 'answer', durationMs: 100, isAborted: false })
+  await $.turn.start({ turnId: 'turn-retry-2', text: 'Fails once.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(1)
+  await $.turn.complete({ turnId: 'turn-retry-2', answer: 'ok', reason: 'answer', durationMs: 100, isAborted: false })
+  await $.turn.start({ turnId: 'turn-retry-3', text: 'Immediate retry.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(2)
 })
