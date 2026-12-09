@@ -12,7 +12,8 @@ import type { SessionEvent } from "../src/protocol.ts";
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
-const start = (id: string) => stream({ type: "message_start", message: { id } });
+// Thinking streams live only for an Antigravity agent model (sessions.ts `liveThinkingModel`).
+const start = (id: string, model = "agy-gemini-4-neon") => stream({ type: "message_start", message: { id, model } });
 const textBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
 const toolBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_${index}`, name: "Bash", input: {} } });
 const words = (index: number, text: string, parent: string | null = null) => stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } }, parent);
@@ -118,6 +119,18 @@ test("a worker's own stream and a thinking block are not drawn as the turn's wor
 const thinkingBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } });
 const thought = (index: number, text: string) => stream({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: text } });
 const thinking = (events: SessionEvent[]) => events.flatMap(e => e.kind === "thinking" && e.delta ? [`${e.msg}/${e.block}=${typeof e.text === "string" ? e.text : e.text.preview}`] : []);
+
+test("a Claude or GPT message's thinking does not stream live yet; its words still do", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1", "claude-opus-5-5"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "속생각"));
+  f.emitEphemeral(textBlock(1));
+  f.emitEphemeral(words(1, "답"));
+  await wait(80);
+  assert.deepEqual(thinking(appended), [], "Ripple Remote 1.0.20's fold misplaces a live Claude narration: its thinking waits for the transcript");
+  assert.deepEqual(deltas(appended), ["msg_1:1=답"], "the answer's words stream as before");
+});
 
 test("thinking streams live to a phone watching a Claude app turn, and its transcript line replaces that row instead of repeating it", async t => {
   const { f, appended } = await opened(t);

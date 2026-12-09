@@ -522,7 +522,17 @@ interface DesktopStream {
   /** Remote Control has named a block's line in this session: a streamed block left unnamed when the
    * next message starts was given up (an API error the CLI retried), not merely announced late. */
   lines: boolean;
+  /** Whether this message's thinking streams live: only an Antigravity agent turn's for now (`liveThinkingModel`). */
+  thinking: boolean;
 }
+/**
+ * Thinking streams live only for the Antigravity agent's models, whose progress arrives as unsigned
+ * thinking. Ripple Remote 1.0.20's timeline fold put a Claude message's narration below its answer and
+ * could hide the next message's live thinking when a streamed thinking final came late (fixed in the
+ * fold, 85cdd7e9); until a build with that fold is out, Claude and GPT thinking keeps arriving with
+ * its transcript line as before (2026-12-09).
+ */
+const liveThinkingModel = (model: unknown): boolean => typeof model === "string" && model.startsWith("agy-");
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
 
@@ -4868,7 +4878,7 @@ export class Sessions {
   private desktopStream(id: string): DesktopStream {
     let stream = this.desktopStreams.get(id);
     if (!stream) {
-      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false };
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, thinking: false };
       this.desktopStreams.set(id, stream);
     }
     return stream;
@@ -4907,13 +4917,14 @@ export class Sessions {
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
+        stream.thinking = liveThinkingModel(object(event.message)?.model);
         stream.blocks.clear();
         stream.heldSince = null;
         return;
       }
       case "content_block_start": {
         const block = object(event.content_block);
-        if (stream.message && typeof event.index === "number" && (block?.type === "text" || block?.type === "thinking")) {
+        if (stream.message && typeof event.index === "number" && (block?.type === "text" || (block?.type === "thinking" && stream.thinking))) {
           const thinking = block.type === "thinking";
           const first = thinking ? block.thinking : block.text;
           stream.blocks.set(event.index, { kind: thinking ? "thinking" : "text", key: streamKey(stream.message, event.index), text: typeof first === "string" ? first : "", sent: 0 });
