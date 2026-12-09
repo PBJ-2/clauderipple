@@ -2673,7 +2673,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   is a Claude id linked by Model Links straight to an Antigravity agent model (its titles and summaries
   carry that id) goes where that Claude id goes without the link — the Claude pool, or the app's own
   login — instead of the 400. A Claude id linked to another provider that reached the agent only as a
-  fallback keeps the 400: the user sent it away from Claude. count_tokens is answered locally (`estimateTokens`).
+  fallback keeps the 400: the user sent it away from Claude. Any other declined side request (class
+  `side_reply`/`auxiliary`, or the small/fast shape) with no fallback left goes to the **small/fast
+  slot's model** (`cli.models.smallFast`, placed like any requested model: route and its fallbacks,
+  declaring provider, Claude pool, else a Claude id on the app's login), once per request, logged as a
+  fallback (`side request declined by the Antigravity agent; small/fast slot …`) and recorded as a
+  success when the slot answers. Claude Code asks the session's own model for titles, suggestions and
+  summaries after every turn (~4 per turn, measured 2026-12-09), and each 400 turned the mod band's
+  logo red. The 400 stays only with no slot, a slot that is itself an Antigravity agent model, one
+  already tried, or one whose (non-Claude) provider cannot answer now. count_tokens is answered locally (`estimateTokens`).
   `thread: continue` is refused (THREAD_UNSUPPORTED) as on the translated providers. A newest user
   message carrying `tool_result`s is another model's loop on a ladder and is declined unwritten.
 - **Task.** The newest user message's text with `<system-reminder>` sections, the `[[ripple: …]]`

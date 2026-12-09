@@ -210,6 +210,51 @@ test("Claude Code's side requests are declined unwritten: the slot's fallback an
   }
 });
 
+test("a side request on the agent's own model with no fallback goes to the small/fast slot's model as a fallback, not an error", async () => {
+  // Claude Code asks the session's model for titles, suggestions and summaries after each turn
+  // (class side_reply / auxiliary). With a slot chosen, the slot answers them; agy never runs.
+  const up = await fallbackServer();
+  const providers = { agy: agy(), compat: { type: "anthropic-compatible" as const, url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } };
+  const r = await rig(providers, {}, { smallFast: "m2" });
+  try {
+    for (const requestClass of ["side_reply", "auxiliary"]) {
+      const side = await r.send("agy-gemini-4-neon", { requestClass, tools: false, task: "Suggest a title." });
+      assert.equal(side.status, 200, side.body);
+      assert.match(side.body, /from fallback/);
+    }
+    assert.equal(up.calls(), 2);
+    assert.deepEqual(prompts(), [], "agy never ran for a side request");
+    const rows = r.records().filter((row) => row.kind === "messages");
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.provider, "compat");
+      assert.equal(row.target, "m2");
+      assert.equal(row.source, "agy-gemini-4-neon");
+      assert.equal(row.ok, true, "a fallback, not a failure");
+      assert.equal(row.refusal, undefined);
+      assert.match(row.note ?? "", /side request declined by the Antigravity agent; small\/fast slot compat\/m2/);
+    }
+    // The session's own turn still runs on the agent.
+    const turn = await r.send("agy-gemini-4-neon");
+    assert.equal(turn.status, 200, turn.body);
+    assert.deepEqual(prompts(), ["Do the task."]);
+    assert.equal(up.calls(), 2);
+  } finally {
+    await r.stop();
+  }
+  // A slot that is an Antigravity agent model declines these too: the 400 stays, nothing runs.
+  const self = await rig({ agy: agy() }, {}, { smallFast: "agy-gemini-4-neon" });
+  try {
+    const refused = await self.send("agy-gemini-4-neon", { requestClass: "side_reply" });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body, /not a completion model/);
+    assert.deepEqual(prompts(), ["Do the task."], "only the earlier session turn ever reached agy");
+  } finally {
+    await self.stop();
+    up.close();
+  }
+});
+
 test("Claude Code's model check before a switch (max_tokens 1, one message, no tools) is answered by the router; agy never runs", async () => {
   const r = await rig({ agy: agy() });
   try {

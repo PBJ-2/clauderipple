@@ -1089,6 +1089,8 @@ export class Proxy {
     // one route fallback per request.
     let unwrittenFallbackNote: string | undefined;
     let unwrittenSeen = false;
+    /** A side request the Antigravity agent declined has gone to the small/fast slot (once per request). */
+    let slotTaken = false;
     // Every route that came back unwritten in this request, so a walk down the ladder never returns
     // to one: a delegate's decline is free (see below), and without this it could bounce between rungs.
     const unwrittenTried = new Set<string>();
@@ -1895,7 +1897,7 @@ export class Proxy {
             // The Antigravity agent (ARCHITECTURE §4d-iii): the main session's and a subagent's turns
             // alike become one user message to the unmodified agy agent over ACP, answered as streamed
             // text. Claude Code's side requests are not turns of an agent and are declined unwritten,
-            // so the slot's fallback or the ladder's next rung takes them.
+            // so the slot's fallback or the ladder's next rung takes them, else the small/fast slot.
             const counting = path.startsWith("/v1/messages/count_tokens");
             // Claude Code checks a model before a session switches to it: `max_tokens: 1`, one short
             // message, no tools (querySource `model_validation`, CLI 2.1.335; the quota check has the same
@@ -1992,6 +1994,29 @@ export class Proxy {
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
                   route = claudeOwn.route;
                   if (!route) record = { ...record, target: String(model), provider: "anthropic" };
+                  continue;
+                }
+                // Any other side request the agent declined (the titles, suggestions and summaries
+                // Claude Code asks of the session's own model after each turn) goes to the small/fast
+                // slot's model, the model the user chose for exactly these. Failing it turned the mod
+                // band red after every turn of an agent session (2026-12-09). Once per request; a slot
+                // that is itself an Antigravity agent model, or one already tried, keeps the 400.
+                const slot = side && !slotTaken && !override && json && resolved && !res.headersSent && !res.destroyed
+                  ? this.sideRequestSlot(cfg, log, unwrittenTried, poolUnlisted) : undefined;
+                if (slot && resolved) {
+                  slotTaken = true;
+                  unwrittenFallbackNote = `side request declined by the Antigravity agent; small/fast slot ${slot.route ? `${slot.route.provider}/${slot.route.model}` : `${slot.model} (passthrough)`}`;
+                  log.info(`FAILOVER ${unwrittenFallbackNote}`);
+                  // The slot's own fallbacks join the route's list, so a slot target that hands the
+                  // request back unwritten still has the rest of its slot to go to.
+                  if (slot.fallbacks.length) resolved = { ...resolved, fallbacks: [...(resolved.fallbacks ?? []), ...slot.fallbacks] };
+                  // The request names the slot's model from here on; a passthrough sends these bytes.
+                  if (pristine) pristine.model = slot.model;
+                  route = slot.route;
+                  if (!route) {
+                    body = Buffer.from(JSON.stringify(pristine ?? { ...json, model: slot.model }));
+                    record = { ...record, target: slot.model, provider: "anthropic" };
+                  }
                   continue;
                 }
                 if (!res.headersSent && !res.destroyed) {
@@ -3128,6 +3153,39 @@ export class Proxy {
     if (decision.refusal) return undefined;
     if (decision.route && cfg.providers[decision.route.provider]?.type !== "anthropic") return undefined;
     return { route: decision.route };
+  }
+
+  /**
+   * Where a side request the Antigravity agent declined goes when its route has nothing left: the
+   * `smallFast` slot's model (`cli.models.smallFast`), placed the way any requested model is — alias,
+   * route and its fallbacks, the provider that declares it, the Claude pool — and `route: null` for a
+   * Claude id nothing routes (the app's own login). Undefined with no slot, a slot nothing can place,
+   * a slot that is an Antigravity agent model itself (it declines these too), one already tried, or
+   * one whose provider cannot answer now (a native Claude provider decides that for itself: with no
+   * usable pool account it answers on the app's sign-in).
+   */
+  private sideRequestSlot(cfg: Config, log: Logger, tried: ReadonlySet<string>, claudePool: boolean): { route: Resolved | null; model: string; fallbacks: NonNullable<Resolved["fallbacks"]> } | undefined {
+    const slot = cfg.cli.models?.smallFast?.trim();
+    if (!slot) return undefined;
+    const model = slot.split("@")[0]!;
+    // An empty body: the declined request's own marker line (a worker's) must not pick the slot's target.
+    const decision = decide(slot, {}, cfg, "turn", claudePool);
+    if (decision.refusal) return undefined;
+    if (!decision.route) return model.startsWith("claude-") ? { route: null, model, fallbacks: [] } : undefined;
+    const placed = decision.route;
+    const route = this.chooseTarget(placed, cfg, log);
+    const configured = cfg.providers[route.provider];
+    if (!configured) return undefined;
+    const type = providerFor(configured, route.model).type;
+    if (type === "antigravity-cli" || tried.has(`${route.provider}\0${route.model}`)) return undefined;
+    if (type !== "anthropic" && !this.targetUsable(route, cfg)) return undefined;
+    const fallbacks = (placed.fallbacks ?? [])
+      .filter((f) => !(f.provider === route.provider && f.model === route.model))
+      .map((f) => {
+        const effort = f.effort ?? placed.effort;
+        return effort === undefined ? f : { ...f, effort };
+      });
+    return { route: { ...route, kind: "turn" }, model: route.model, fallbacks };
   }
 
   private targetUsable(target: Pick<Resolved, "provider" | "model"> & { effort?: string | undefined }, cfg: Config): boolean {
