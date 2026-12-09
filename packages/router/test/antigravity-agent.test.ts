@@ -125,10 +125,45 @@ const frames = (text: string): Frame[] => text.split("\n\n").filter(Boolean).map
   event: /^event: (.+)$/m.exec(frame)?.[1] ?? "", data: JSON.parse(/^data: (.+)$/m.exec(frame)?.[1] ?? "{}") as Record<string, unknown>,
 }));
 
-/** The assembled text of an SSE or JSON answer. */
+/** The answer text (text blocks only) of an SSE or JSON answer. */
 function answer(text: string): string {
-  if (!text.startsWith("event:")) return ((JSON.parse(text) as { content: { text: string }[] }).content[0]!.text);
-  return frames(text).filter((f) => f.event === "content_block_delta").map((f) => (f.data.delta as { text: string }).text).join("");
+  if (!text.startsWith("event:")) return (JSON.parse(text) as { content: { type: string; text?: string }[] }).content.filter((b) => b.type === "text").map((b) => b.text).join("");
+  return frames(text).filter((f) => f.event === "content_block_delta" && (f.data.delta as { type: string }).type === "text_delta").map((f) => (f.data.delta as { text: string }).text).join("");
+}
+
+/** The progress lines (thinking blocks) of an SSE or JSON answer, blocks joined by a newline. */
+function progress(text: string): string {
+  if (!text.startsWith("event:")) return (JSON.parse(text) as { content: { type: string; thinking?: string }[] }).content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("\n");
+  const kinds = new Map<number, string>();
+  const parts = new Map<number, string>();
+  for (const f of frames(text)) {
+    if (f.event === "content_block_start") kinds.set(f.data.index as number, (f.data.content_block as { type: string }).type);
+    if (f.event === "content_block_delta" && (f.data.delta as { type: string }).type === "thinking_delta") parts.set(f.data.index as number, (parts.get(f.data.index as number) ?? "") + (f.data.delta as { thinking: string }).thinking);
+  }
+  return [...parts.entries()].filter(([i]) => kinds.get(i) === "thinking").map(([, t]) => t).join("\n");
+}
+
+/** Every content block start has the next index and exactly one stop; a thinking block is unsigned (empty signature). */
+function assertBlocksWellFormed(text: string): string[] {
+  const kinds: string[] = [];
+  const open: number[] = [];
+  for (const f of frames(text)) {
+    if (f.event === "content_block_start") {
+      assert.equal(f.data.index, kinds.length, "block indexes are sequential");
+      assert.equal(open.length, 0, "the previous block is closed before the next one opens");
+      kinds.push((f.data.content_block as { type: string }).type);
+      open.push(f.data.index as number);
+    } else if (f.event === "content_block_stop") {
+      assert.deepEqual(open, [f.data.index], "a stop closes the open block");
+      open.pop();
+    } else if (f.event === "content_block_delta") {
+      const delta = f.data.delta as { type: string; signature?: string };
+      assert.deepEqual([f.data.index], open, "a delta lands in the open block");
+      if (delta.type === "signature_delta") assert.equal(delta.signature, "");
+    }
+  }
+  assert.equal(open.length, 0, "every start has a stop");
+  return kinds;
 }
 
 type Info = { sessionId: string; opened: string; pid: number; turns: number; model: string; effort: string; mode: string; replay: boolean; compaction: boolean; images: number };
@@ -432,7 +467,9 @@ test("a worker's SendMessage follow-up continues its agy session (R9)", async ()
   try {
     const brief = { role: "user", content: [{ type: "text", text: "<system-reminder>a</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: agy-gemini-4-neon]]\ntool" }] };
     const first = await serve(adapter, request(cwd, [brief], { stream: true }), { who });
-    assert.match(answer(first.text), /^> ✎ Edit notes\.txt\n\nEdited notes\.txt\.$/);
+    assert.equal(answer(first.text), "Edited notes.txt.", "no progress line in the answer");
+    assert.equal(progress(first.text), "✎ Edit notes.txt");
+    assert.deepEqual(assertBlocksWellFormed(first.text), ["thinking", "text"]);
     assert.equal(fs.readFileSync(path.join(cwd, "notes.txt"), "utf8"), "edited by agy\n", "agy edited the session's own folder");
     const followUp = [{ ...brief, content: [{ type: "text", text: "<system-reminder>b, changed</system-reminder>" }, { type: "text", text: "[[ripple: agy-gemini-4-neon]]\ntool" }] }, assistant(answer(first.text)), user("status")];
     const next = await serve(adapter, request(cwd, followUp), { who });
@@ -682,7 +719,8 @@ test("a failure after agy started a tool is final, buffered or streamed; before 
     assert.match(buffered.text, /may have partly run/);
     const streamed = await serve(adapter, request(cwd, [user("tool then quota")], { stream: true }), { who: { session: "s-2" } });
     assert.equal(streamed.status, 200);
-    assert.match(answer(streamed.text), /> ▶ Run build/);
+    assert.match(progress(streamed.text), /▶ Run build/);
+    assert.equal(answer(streamed.text), "");
     assert.ok(frames(streamed.text).some((f) => f.event === "error" && /may have partly run/.test(JSON.stringify(f.data))));
     const before = await serve(adapter, request(cwd, [user("rate")], { stream: true }), { who: { session: "s-3" } });
     assert.ok(before.outcome.unwritten, "nothing written, agy had not acted");
@@ -702,7 +740,8 @@ test("agy's give-up notice as the last words after it acted is a final failure, 
   try {
     const streamed = await serve(adapter, request(cwd, [user("tool then gave up")], { stream: true }));
     assert.equal(streamed.status, 200);
-    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.", "the text so far, without the notice");
+    assert.equal(answer(streamed.text), "Editing a.ts.", "the text so far, without the notice");
+    assert.equal(progress(streamed.text), "✎ Edit a.ts");
     const error = frames(streamed.text).find((f) => f.event === "error");
     assert.ok(error, "an in-stream error");
     assert.match(JSON.stringify(error.data), /gave up after retrying.*may have partly run/);
@@ -721,7 +760,7 @@ test("agy's give-up notice as the last words after it acted is a final failure, 
     // A warning line that is not agy's notice is part of the reply.
     const warned = await serve(adapter, request(cwd, [user("tool then warning")]), { who: { session: "s-4" } });
     assert.equal(warned.status, 200);
-    assert.equal(answer(warned.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow");
+    assert.equal(answer(warned.text), "Editing a.ts.\n⚠ Note: the build is slow");
   } finally {
     await pool.close();
   }
@@ -732,7 +771,7 @@ test("a held warning line followed by agy's give-up notice shows the warning and
   const cwd = workdir();
   try {
     const streamed = await serve(adapter, request(cwd, [user("tool then warning then gave up")], { stream: true }));
-    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow", "the warning, not the notice");
+    assert.equal(answer(streamed.text), "Editing a.ts.\n⚠ Note: the build is slow", "the warning, not the notice");
     const error = frames(streamed.text).find((f) => f.event === "error");
     assert.ok(error, "an in-stream error, not a finished reply");
     assert.match(JSON.stringify(error.data), /gave up after retrying.*may have partly run/);
@@ -752,7 +791,7 @@ test("held warning text goes out before the error when the prompt then fails", a
   try {
     const streamed = await serve(adapter, request(cwd, [user("tool then warning then error")], { stream: true }));
     assert.equal(streamed.status, 200);
-    assert.equal(answer(streamed.text), "> ✎ Edit a.ts\n\nEditing a.ts.\n⚠ Note: the build is slow");
+    assert.equal(answer(streamed.text), "Editing a.ts.\n⚠ Note: the build is slow");
     const at = frames(streamed.text).findIndex((f) => f.event === "error");
     assert.ok(at > 0, "an in-stream error");
     assert.ok(frames(streamed.text).slice(0, at).some((f) => f.event === "content_block_delta" && /build is slow/.test(JSON.stringify(f.data))), "the warning before the error");
@@ -771,10 +810,11 @@ test("plan mode runs agy in plan mode and denies its permission requests; otherw
     assert.equal(info(planned.text).mode, "plan");
     const denied = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: planReminder }, { type: "text", text: "permission" }] }]), { who: { session: "s-2" } });
     assert.equal(agyLog().filter((e) => e.permission).at(-1)!.permission, "no");
-    assert.match(answer(denied.text), /> ✗ denied: Write secret\.txt/);
+    assert.match(progress(denied.text), /✗ denied: Write secret\.txt/);
     const allowed = await serve(adapter, request(cwd, [user("permission")]), { who: { session: "s-3" } });
     assert.equal(agyLog().filter((e) => e.permission).at(-1)!.permission, "yes", "allow once, never always");
-    assert.match(answer(allowed.text), /> ✓ allowed: Write secret\.txt/);
+    assert.match(progress(allowed.text), /✓ allowed: Write secret\.txt/);
+    assert.doesNotMatch(answer(allowed.text), /allowed: Write/);
   } finally {
     await pool.close();
   }
@@ -785,11 +825,22 @@ test("what agy does is shown as progress lines between its text, never as output
   const cwd = workdir();
   try {
     const failed = await serve(adapter, request(cwd, [user("tool fail")], { stream: true }));
-    assert.equal(answer(failed.text), "> ▶ Run npm test\n\n> ✗ Run npm test: exit 1: boom\n\nTests failed.");
+    assert.equal(progress(failed.text), "▶ Run npm test\n✗ Run npm test: exit 1: boom", "consecutive lines share one thinking block, one per line, no quoting");
+    assert.equal(answer(failed.text), "Tests failed.");
+    assert.deepEqual(assertBlocksWellFormed(failed.text), ["thinking", "text"]);
+    const buffered = JSON.parse((await serve(adapter, request(cwd, [user("tool fail")]), { who: { session: "s-4" } })).text) as { content: unknown[] };
+    assert.deepEqual(buffered.content, [{ type: "thinking", thinking: "▶ Run npm test\n✗ Run npm test: exit 1: boom", signature: "" }, { type: "text", text: "Tests failed." }]);
+    const mixed = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-5" } });
+    assert.deepEqual(assertBlocksWellFormed(mixed.text), ["text", "thinking", "text", "thinking"]);
+    assert.equal(answer(mixed.text), "First.Second.", "the answer holds no progress");
+    assert.equal(progress(mixed.text), "📖 Read a.ts\n▶ Run ls\n✎ Edit a.ts");
+    const mixedBuffered = JSON.parse((await serve(adapter, request(cwd, [user("text tool text")]), { who: { session: "s-6" } })).text) as { content: { type: string }[] };
+    assert.deepEqual(mixedBuffered.content.map((b) => b.type), ["text", "thinking", "text", "thinking"]);
     const tool = await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-2" } });
     assert.doesNotMatch(answer(tool.text), /long output/);
     const plan = await serve(adapter, request(cwd, [user("plan steps")]), { who: { session: "s-3" } });
-    assert.equal(answer(plan.text), "> Plan:\n> ☑ Read the files\n> ☐ Write the fix\n\nplanned");
+    assert.equal(progress(plan.text), "Plan:\n☑ Read the files\n☐ Write the fix");
+    assert.equal(answer(plan.text), "planned");
   } finally {
     await pool.close();
   }

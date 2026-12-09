@@ -351,6 +351,14 @@ async function plainAgent() {
             chunk("Tests failed.");
             done();
             break;
+          case "text tool text":
+            chunk("First.");
+            update({ sessionUpdate: "tool_call", toolCallId: "t8", title: "Read a.ts", kind: "read", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "t9", title: "Run ls", kind: "execute", status: "completed" });
+            chunk("Second.");
+            update({ sessionUpdate: "tool_call", toolCallId: "t10", title: "Edit a.ts", kind: "edit", status: "completed" });
+            done();
+            break;
           case "permission": {
             update({ sessionUpdate: "tool_call", toolCallId: "t3", title: "Write secret.txt", kind: "edit", status: "pending" });
             const request = nextRequest++;

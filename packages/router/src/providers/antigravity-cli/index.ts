@@ -214,7 +214,7 @@ function errorBody(type: string, message: string): string {
 }
 
 /**
- * One Anthropic reply with one text block, streamed or buffered. A stream opens on its first
+ * One Anthropic reply, streamed or buffered: the answer as text blocks, agy's progress lines as unsigned thinking blocks. A stream opens on its first
  * rendered byte, or after `holdMs` of silence with `message_start` and pings: until then a failure
  * is still an unwritten HTTP error the proxy can hand to a fallback.
  */
@@ -222,7 +222,10 @@ class Reply {
   text = "";
   bytes = 0;
   private open = false;
-  private block = false;
+  /** The open streamed block's kind and index; `blocks` is the whole reply in order (the buffered body). */
+  private kind: "text" | "thinking" | null = null;
+  private index = -1;
+  private readonly blocks: ({ type: "text"; text: string } | { type: "thinking"; thinking: string; signature: string })[] = [];
   private hold: NodeJS.Timeout | undefined;
   private ping: NodeJS.Timeout | undefined;
   /** `message_start`'s input estimate: the session's last known context use (0 for a fresh one). */
@@ -270,22 +273,49 @@ class Reply {
     this.ping = setInterval(() => { if (mayPing(this.res)) this.write(sse("ping", { type: "ping" })); }, this.timings.pingMs);
   }
 
+  /** Close the open block (a thinking block gets its empty signature first, as the ChatGPT translator does) and open a `kind` one. */
+  private switchTo(kind: "text" | "thinking"): void {
+    if (this.kind === kind) return;
+    this.closeBlock();
+    this.kind = kind;
+    this.index++;
+    this.write(sse("content_block_start", { type: "content_block_start", index: this.index,
+      content_block: kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" } }));
+  }
+
+  private closeBlock(): void {
+    if (!this.kind) return;
+    // An unsigned thinking block still carries an empty signature, like the translated providers'
+    // (`thinking.ts` drops it before a session moves to Claude).
+    if (this.kind === "thinking") this.write(sse("content_block_delta", { type: "content_block_delta", index: this.index, delta: { type: "signature_delta", signature: "" } }));
+    this.write(sse("content_block_stop", { type: "content_block_stop", index: this.index }));
+    this.kind = null;
+  }
+
+  /** The answer's own text. */
   push(piece: string): void {
     if (!piece) return;
     this.text += piece;
-    if (!this.stream) return;
-    this.start();
-    if (!this.block) {
-      this.block = true;
-      this.write(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
-    }
-    this.write(sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } }));
+    this.append("text", piece);
   }
 
-  /** A progress line, as a Markdown quote between paragraphs. */
+  private append(kind: "text" | "thinking", piece: string): void {
+    const last = this.blocks.at(-1);
+    if (last && last.type === kind) {
+      if (last.type === "text") last.text += piece;
+      else last.thinking += piece;
+    } else this.blocks.push(kind === "text" ? { type: "text", text: piece } : { type: "thinking", thinking: piece, signature: "" });
+    if (!this.stream) return;
+    this.start();
+    this.switchTo(kind);
+    this.write(sse("content_block_delta", { type: "content_block_delta", index: this.index,
+      delta: kind === "text" ? { type: "text_delta", text: piece } : { type: "thinking_delta", thinking: piece } }));
+  }
+
+  /** Progress lines go into a thinking block, one per line, never into the answer text. */
   line(...lines: string[]): void {
-    if (this.text && !this.text.endsWith("\n\n")) this.push(this.text.endsWith("\n") ? "\n" : "\n\n");
-    this.push(`${lines.map((line) => `> ${line}`).join("\n")}\n\n`);
+    const continuing = this.blocks.at(-1)?.type === "thinking";
+    this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
   }
 
   stop(): void {
@@ -298,18 +328,15 @@ class Reply {
     const out = { input_tokens: usage?.input ?? 0, output_tokens: usage?.output ?? 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 };
     if (this.stream) {
       this.start();
-      if (!this.block) {
-        this.block = true;
-        this.write(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
-      }
-      this.write(sse("content_block_stop", { type: "content_block_stop", index: 0 }));
+      if (!this.blocks.length) this.switchTo("text");
+      this.closeBlock();
       this.write(sse("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: out }));
       this.write(sse("message_stop", { type: "message_stop" }));
       if (!this.res.writableEnded) this.res.end();
       return;
     }
     const body = JSON.stringify({
-      id: this.messageId, type: "message", role: "assistant", model: this.model, content: [{ type: "text", text: this.text }],
+      id: this.messageId, type: "message", role: "assistant", model: this.model, content: this.blocks.length ? this.blocks : [{ type: "text", text: "" }],
       stop_reason: "end_turn", stop_sequence: null, usage: out,
     });
     if (!this.res.headersSent && !this.res.destroyed) this.res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);

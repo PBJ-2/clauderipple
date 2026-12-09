@@ -2773,9 +2773,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (its summary prompt and any `/compact` argument); the answer is streamed back and the session closed.
   The binding is untouched; the next turn's history starts with the summary, no longer matches, and
   replays into a fresh session that starts small, so Claude Code's gauge and agy agree.
-- **Rendering.** One Anthropic text block (streamed or buffered), `stop_reason: end_turn`, no
-  `tool_use` ever; `max_tokens` is ignored. agy's message chunks are appended as they come. A tool call's
-  first sighting is a quoted progress line between paragraphs — `✎` edit, `📖` read, `▶` execute,
+- **Rendering.** Anthropic content blocks (streamed or buffered), `stop_reason: end_turn`, no
+  `tool_use` ever; `max_tokens` is ignored. agy's message chunks are appended as text as they come
+  (`reply.text`, and so the history digest, holds only these). Progress goes into **unsigned `thinking`
+  blocks** (empty `signature_delta` before the stop, as the ChatGPT translator; `thinking.ts` drops them
+  once a session moves to Claude), which the Claude app folds into its thinking section; consecutive
+  lines share one block, one per line, and a switch between text and thinking closes the open block and
+  opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
   ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
   Thoughts, usage, command, config and mode updates are not rendered. Usage: `input_tokens` =
