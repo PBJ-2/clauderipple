@@ -2790,7 +2790,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
   ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
-  Thoughts, usage, command, config and mode updates are not rendered. Usage: agy's PromptResponse
+  Thoughts, usage, command, config and mode updates are not rendered. **Live step (2026-12-09).** The
+  Claude app shows a thinking block only as "thinking…", so a 2.5-minute turn looked idle. A main-session
+  turn (not a worker's, not a compaction) also keeps its current step — the last progress line, a plan's
+  first open entry — in memory by `X-Claude-Code-Session-Id` (`progress.ts`); the answer's own text
+  clears it (the app shows that text) and the turn's end removes it, only its own (a later turn's line
+  stays). `/api/requests?session=<id>` — the mod band's existing 3 s poll — carries it as
+  `live: {line, at}`; no other query does, so no other session's band sees it. The band
+  (`band.tsx` route slot) shows it in the last route's place while the chat works (the router's notice
+  still outranks it), cut to the room like the route, written to its atom only when it changes (each
+  write redraws the band). Usage: agy's PromptResponse
   `usage` is the **sum over all of agy's internal model calls in the turn** (measured 2026-12-09: one
   question, `in=195140 cached=3522262 out=29732`; sent as-is, Claude Code saw a 3.7M-token conversation
   and compacted), so the client is **not** given it. The final `message_delta` (and a buffered body)

@@ -272,6 +272,8 @@ export function routeFact(frame: Frame, view: DashboardView, room: number, onPre
   // The notice is the router's state now; a route is a record of an earlier request, and it must
   // not stand for a router that has stopped answering (2026-10-25).
   if (view.notice) return { key: 'route', width: room, ...(rich ? { grow: true as const } : {}), value: { text: clip(view.notice.replace(/^ClaudeRipple:\s*/, ''), room), dim: true } }
+  // What the chat's running turn does now outranks the last finished request, and goes when the turn does.
+  if (view.progress) return { key: 'route', width: room, ...(rich ? { grow: true as const } : {}), value: { text: clip(view.progress, room) } }
   const r = view.route
   if (!r) return null
   const glyph: Run = r.resent ? { text: '↻', dim: true } : r.ok ? { text: rich ? '→' : '↳', dim: true } : { text: '✕', color: BAD }
@@ -847,6 +849,16 @@ function routeDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAct
       </Box>
     )
   }
+  // The running turn's current step (the Antigravity agent's, read with the request poll), one line
+  // that the next step replaces, cut to what the row leaves. Not a button: the turn is not in the log
+  // yet. It goes when the turn ends, and the last route is back.
+  if (view.progress) {
+    return (
+      <Box key="fact-route" position="relative" flexShrink={1} minWidth={0} overflow="hidden" paddingX={0.5}>
+        <Text {...lookOf(frame).sub} wrap="truncate">{view.progress}</Text>
+      </Box>
+    )
+  }
   const r = view.route
   if (!r) return ''
   const tone = r.cachePct !== undefined ? cacheTone(r.cachePct) : 'ok'
@@ -1316,6 +1328,7 @@ function bandDisplay(view: DashboardView): DashboardView {
     ...view,
     model: view.model === null ? null : displayText(view.model, DISPLAY.name),
     notice: view.notice === null ? null : displayText(view.notice),
+    ...(view.progress ? { progress: displayText(view.progress) } : {}),
     effort: { ...view.effort, ...(view.effort.why ? { why: displayText(view.effort.why) } : {}) },
     warm: { ...view.warm, ...(view.warm.stopped ? { stopped: displayText(view.warm.stopped) } : {}) },
     ...(view.mode ? { mode: displayText(view.mode, DISPLAY.name) } : {}),

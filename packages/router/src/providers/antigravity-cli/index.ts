@@ -27,6 +27,7 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { bindingKey, type Binding } from "./bindings.ts";
 import { AgyPool } from "./pool.ts";
+import { stepLine, type AgentProgress } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactionPrompt, digestTurns, extractTask, failedLine, failureText, historyOf, newestUserIndex,
@@ -37,6 +38,7 @@ import { agyModelId } from "./models.ts";
 
 export { answersToolCalls, extractTask, sessionFolder, workingDirectory } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
+export { AgentProgress, stepLine, type LiveStep } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
@@ -236,6 +238,8 @@ class Reply {
   readonly messageId = `msg_${crypto.randomBytes(12).toString("hex")}`;
   private readonly timings: { holdMs: number; pingMs: number };
   private readonly onOpen: () => void;
+  /** Told the turn's current step as each progress line goes out, and null once agy writes its answer. */
+  onStep: ((line: string | null) => void) | undefined;
 
   constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void) {
     this.res = res;
@@ -296,6 +300,7 @@ class Reply {
   push(piece: string): void {
     if (!piece) return;
     this.text += piece;
+    this.onStep?.(null);
     this.append("text", piece);
   }
 
@@ -316,6 +321,8 @@ class Reply {
   line(...lines: string[]): void {
     const continuing = this.blocks.at(-1)?.type === "thinking";
     this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
+    const step = stepLine(lines);
+    if (step) this.onStep?.(step);
   }
 
   stop(): void {
@@ -501,13 +508,16 @@ export class AntigravityAgentAdapter {
   private readonly pool: AgyPool;
   private readonly timings: AgentTimings;
   private readonly routerPort: number | undefined;
+  /** Where a main-session turn's current step is kept for the mod's band (progress.ts). */
+  private readonly progress: AgentProgress | undefined;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings> } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
     this.routerPort = options.routerPort;
+    this.progress = options.progress;
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -613,6 +623,10 @@ export class AntigravityAgentAdapter {
     const signal = disconnected.signal;
     const reply = new Reply(res, json.stream === true, model, this.timings, () =>
       this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`));
+    // The main session's turn tells the session's band what it is doing now; a worker's and a
+    // compaction's do not (the band is the main chat's, and its workers have cards of their own).
+    const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
+    if (live) reply.onStep = (line) => line ? live.progress.set(live.session, line, reply) : live.progress.clear(live.session, reply);
     let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
     let session: AgySession | undefined;
     let acted = false;
@@ -752,6 +766,7 @@ export class AntigravityAgentAdapter {
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope };
     } finally {
       reply.stop();
+      live?.progress.clear(live.session, reply);
       lock?.release();
       res.off("close", onClose);
     }

@@ -9,12 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  AgentProgress,
   AgyPool,
   AntigravityAgentAdapter,
   agyEnvironment,
   classifyAgyFailure,
   extractTask,
   sessionFolder,
+  stepLine,
   workingDirectory,
   type AgentRequest,
   type AgentTimings,
@@ -857,6 +859,67 @@ test("what agy does is shown as progress lines between its text, never as output
   } finally {
     await pool.close();
   }
+});
+
+test("a main turn's current step is one live line for its session, replaced as agy moves on and gone when the turn ends", async () => {
+  // What the mod's band reads (`/api/requests?session=` `live`): the step now, never a list.
+  class Recorder extends AgentProgress {
+    readonly seen: { session: string; line: string | null }[] = [];
+    override set(session: string, line: string, owner: object): void {
+      super.set(session, line, owner);
+      this.seen.push({ session, line: this.get(session)?.line ?? null });
+    }
+    /** Logged only when a line actually goes. */
+    override clear(session: string, owner: object): void {
+      const had = this.get(session);
+      super.clear(session, owner);
+      if (had && !this.get(session)) this.seen.push({ session, line: null });
+    }
+  }
+  const recorder = new Recorder();
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: recorder });
+  const cwd = workdir();
+  try {
+    // Another session's running turn keeps its own line throughout.
+    const other = {};
+    recorder.set("s-other", "▶ Run make", other);
+    recorder.seen.length = 0;
+    const mixed = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-live" } });
+    assert.equal(answer(mixed.text), "First.Second.");
+    const lines = recorder.seen.filter((s) => s.session === "s-live").map((s) => s.line);
+    // Each tool replaces the last; the answer's own text takes the line away (the app shows that text).
+    assert.deepEqual(lines, ["📖 Read a.ts", "▶ Run ls", null, "✎ Edit a.ts", null]);
+    assert.equal(recorder.get("s-live"), undefined, "gone when the turn ends");
+    assert.equal(recorder.get("s-other")?.line, "▶ Run make", "another session's line is untouched");
+    // A plan stands for its first unfinished entry.
+    recorder.seen.length = 0;
+    await serve(adapter, request(cwd, [user("plan steps")]), { who: { session: "s-plan" } });
+    assert.deepEqual(recorder.seen.filter((s) => s.session === "s-plan").map((s) => s.line), ["☐ Write the fix", null]);
+    // A worker's turn and a compaction leave the band's line alone.
+    recorder.seen.length = 0;
+    await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-live", agentId: "a-1", conversation: "s-live:a-1" } });
+    await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-live", compaction: true } });
+    assert.deepEqual(recorder.seen, []);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a step line is a plan's first open entry, else the batch's last line", () => {
+  assert.equal(stepLine(["▶ Run ls"]), "▶ Run ls");
+  assert.equal(stepLine(["Plan:", "☑ Read", "☐ Fix", "☐ Test"]), "☐ Fix");
+  assert.equal(stepLine(["Plan:", "☑ Read", "☑ Fix"]), "☑ Fix");
+  assert.equal(stepLine([]), undefined);
+  const progress = new AgentProgress();
+  const a = {}, b = {};
+  progress.set("s", "▶ one", a);
+  progress.set("s", "▶ two", b);
+  progress.clear("s", a);
+  assert.equal(progress.get("s")?.line, "▶ two", "an earlier turn's end does not clear a later turn's line");
+  progress.clear("s", b);
+  assert.equal(progress.get("s"), undefined);
 });
 
 test("usage is agy's own; message_start carries the session's last known context use (R10b)", async () => {

@@ -94,6 +94,11 @@ export type DashboardView = {
   notice: string | null
   /** Which state the notice is: the router not answering (`down`) or restarted (`restart`); the glyph reads this, not the words. */
   noticeKind?: 'down' | 'restart' | null
+  /**
+   * What this chat's running Antigravity agent turn is doing now ("▶ npm test"), shown in the route's
+   * place while the chat works and replaced as the agent moves on; absent at rest (liveStep).
+   */
+  progress?: string
   auto: boolean
   agents: { live: number; total: number }
   /** Times this chat was compacted (manual, automatic or by the band), shown on the Compact icon. */
@@ -406,6 +411,23 @@ export function routeOf(record: StatusRequest): RouteView {
   if (rate !== undefined) route.rate = rate
   if (record.note) route.note = record.note
   return route
+}
+
+/** The most of a live step the band keeps; it is cut to the band's room when drawn. */
+const LIVE_STEP_MAX = 200
+
+/**
+ * The live step in the router's answer to this chat's request poll (`/api/requests?session=`, its
+ * `live.line`): the Antigravity agent's current step in the chat's running turn, on one line. Null
+ * when there is none, or from a router that sends none.
+ */
+export function liveStep(body: unknown): string | null {
+  const live = body && typeof body === 'object' ? (body as { live?: unknown }).live : undefined
+  const text = live && typeof live === 'object' ? (live as { line?: unknown }).line : undefined
+  if (typeof text !== 'string') return null
+  const line = text.replace(/\s+/g, ' ').trim()
+  // By character, not code unit: a step starts with an emoji, which must never be cut in half.
+  return line ? [...line].slice(0, LIVE_STEP_MAX).join('') : null
 }
 
 /** 1234 → "1.2k", 1_200_000 → "1.2M". */

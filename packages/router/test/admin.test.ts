@@ -16,6 +16,7 @@ import type { QuotaGroup } from "../src/providers/google/usage.ts";
 import { OpenCodeUsage, type OpenCodeWindow } from "../src/providers/opencode-usage.ts";
 import { MiniMaxUsage } from "../src/providers/minimax-usage.ts";
 import { RequestLog } from "../src/requestlog.ts";
+import { AgentProgress } from "../src/providers/antigravity-cli/progress.ts";
 import { PRESETS } from "../src/presets.ts";
 import { saveClaudeAuthFile, saveClaudeOAuthFile } from "../src/providers/anthropic-token-file.ts";
 import { listClaudeAccounts, markClaudeAccountNeedsReauth, readClaudeAccountsFile, readClaudeOAuthAccounts, saveClaudeOAuthAccount, setCurrentClaudeAccountPaused, setPreferredClaudeAccount, subjectHash, updateClaudeAccount } from "../src/providers/anthropic-accounts.ts";
@@ -2582,6 +2583,27 @@ test("GET /api/requests takes a comma-separated kind list", async () => {
       const result = await (await fetch(`${base()}:${extra.port}/api/requests?n=1&kind=messages,image&provider=chatgpt&includeFailed=1`)).json() as { requests: { id: string }[]; failedRequests: { id: string }[] };
       assert.deepEqual(result.requests.map((r) => r.id), ["success"]);
       assert.deepEqual(result.failedRequests.map((r) => r.id), ["failure"]);
+    } finally {
+      extra.close();
+    }
+  });
+});
+
+test("GET /api/requests?session= carries that session's live Antigravity agent step, and no other query does", async () => {
+  await withAdmin(makeCfg(), async ({ home }) => {
+    const requests = new RequestLog(path.join(home, "logs", "requests.jsonl"));
+    const cfg = makeCfg({ admin: { port: 0 } });
+    const progress = new AgentProgress();
+    progress.set("s-a", "▶ npm test", {});
+    const extra = await startAdmin({ config: () => cfg, configFile: path.join(home, "extra-config.json"), log: new Logger(null, 1_000_000, 1, false), stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test", requests,
+      agentProgress: (session) => progress.get(session) });
+    try {
+      const live = async (query: string): Promise<unknown> => ((await (await fetch(`${base()}:${extra.port}/api/requests?kind=messages&${query}`)).json()) as { live?: unknown }).live;
+      const own = await live("session=s-a") as { line: string; at: number };
+      assert.equal(own.line, "▶ npm test");
+      assert.equal(typeof own.at, "number");
+      assert.equal(await live("session=s-b"), undefined, "another session's band never sees it");
+      assert.equal(await live("n=60"), undefined, "nor does the log of every session");
     } finally {
       extra.close();
     }

@@ -151,6 +151,8 @@ export type AdminDeps = {
   requests: RequestLog;
   /** Registers a main conversation's RAM-only, one-shot compaction model; null forgets it. */
   compactPick?: (session: string, model: string | null) => void;
+  /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
+  agentProgress?: (session: string) => { line: string; at: number } | undefined;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */
   chatgpt?: () => {
     quota: Record<string, Record<string, unknown> | null>;
@@ -3686,9 +3688,14 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const name = nameOf(record) ?? (record.account && record.account !== "current" ? record.account.slice(0, 8) : undefined);
           return name ? { ...record, accountLabel: name } : record;
         };
+        // A session's own query also carries what its running Antigravity agent turn is doing now: the
+        // mod's band polls this already and shows it while the turn runs. Only that session's line,
+        // only to a query naming the session.
+        const live = session ? deps.agentProgress?.(session) : undefined;
         sendJson(res, 200, {
           requests: deps.requests.list(n, filter).map(labelAccount),
           ...(query.get("includeFailed") === "1" ? { failedRequests: deps.requests.list(n, { ...filter, failedOnly: true }).map(labelAccount) } : {}),
+          ...(live ? { live } : {}),
         });
         return;
       }

@@ -54,7 +54,7 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { AGENT_TIMINGS, AgyPool, AntigravityAgentAdapter, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -379,6 +379,8 @@ export class Proxy {
   readonly providerHealth = new ProviderHealth();
   readonly modelHealth = new ModelHealth();
   readonly compactPicks = new CompactPicks();
+  /** The Antigravity agent's current step in each session's main turn, for the mod's band (`/api/requests?session=`). */
+  readonly agentProgress = new AgentProgress();
   /** Phone photos an upstream refused as images (a small file of the data dir): they stay text from then on. */
   private photoBlocked: PhotoBlocklist | undefined;
   /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
@@ -594,7 +596,7 @@ export class Proxy {
     this.agyBindings ??= new BindingStore(bindingsFile(this.deps.home), warn);
     let pool = this.agyPools.get(name);
     if (!pool) this.agyPools.set(name, pool = new AgyPool(this.agyBindings, { idleMs: timings.idleMs, maxIdle: timings.maxIdle }, warn));
-    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings });
+    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress });
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }
