@@ -187,6 +187,18 @@ test("the task is the newest user turn's text, without reminders, the routing ma
   assert.equal(extractTask([{ role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "y" }] }]), undefined);
 });
 
+test("Claude Code's echo of a local slash command is not part of the task (the first turn after /model)", () => {
+  // As Claude Code 2.1.335 sends it after `/model agy-gemini-4-neon` (transcript measured 2026-12-09).
+  const messages = [{ role: "user", content: [
+    { type: "text", text: "<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>" },
+    { type: "text", text: "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>agy-gemini-4-neon</command-args>" },
+    { type: "text", text: "<local-command-stdout>Set model to `agy-gemini-4-neon`</local-command-stdout>" },
+    { type: "text", text: "네온 너는 어케생각함\n이전대화는 페이블임" },
+  ] }];
+  assert.equal(extractTask(messages), "네온 너는 어케생각함\n이전대화는 페이블임");
+  assert.equal(extractTask([messages[0]!].map((m) => ({ ...m, content: m.content.slice(0, 3) }))), undefined, "a message that is only the echo is no task");
+});
+
 test("a worker's first turn and its SendMessage follow-up digest the same history (R9)", () => {
   // The brief carries the ladder line, the marker and reminders; the follow-up's copy of it carries other reminders.
   const brief = { role: "user", content: [{ type: "text", text: "<system-reminder>skills v1</system-reminder>" }, { type: "text", text: "<!-- clauderipple-ladder %7B%7D -->\n[[ripple: agy-gemini-4-neon]]\nFix a.ts.  " }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] };

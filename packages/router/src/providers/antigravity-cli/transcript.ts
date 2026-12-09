@@ -15,6 +15,10 @@ export const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 // The routing marker and the mod's ladder line are ClaudeRipple's own; Antigravity is not told them.
 export const MARKER_LINE = /^\s*\[\[\s*(?:ripple|gpt)\s*:[^\]\n]*\]\][ \t]*/gm;
 export const LADDER_LINE = /^\s*<!-- clauderipple-ladder \S+ -->[ \t]*\r?\n?/gm;
+// Claude Code's echo of a slash command the person ran locally (`/model agy-gemini-4-neon` and its
+// "Set model to …" output) rides in the next user message. It was handed to agy as part of the task
+// on the first turn after a switch (2026-12-09); it is the app's bookkeeping, not the person's words.
+export const LOCAL_COMMAND = /<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
 
 /** One normalised message: a role and its text, the way both a digest and a replay see it. */
 export type Turn = { role: "user" | "assistant"; text: string };
@@ -34,7 +38,7 @@ export function userText(content: unknown, images = false): string {
   const parts: string[] = [];
   for (const block of blocksOf(content)) {
     if (block.type === "text" && typeof block.text === "string") {
-      const text = block.text.replace(REMINDER, "").trim();
+      const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
       if (text) parts.push(text);
     } else if (images && block.type === "image") parts.push("[image]");
   }
