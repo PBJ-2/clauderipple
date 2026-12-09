@@ -889,8 +889,8 @@ test("a main turn's current step is one live line for its session, replaced as a
     const mixed = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-live" } });
     assert.equal(answer(mixed.text), "First.Second.");
     const lines = recorder.seen.filter((s) => s.session === "s-live").map((s) => s.line);
-    // Each tool replaces the last and goes when it completes; the answer's own text takes any line away (the app shows that text).
-    assert.deepEqual(lines, ["📖 Read a.ts", null, "▶ Run ls", null, "✎ Edit a.ts", null]);
+    // Each tool replaces the last and is marked done when it completes; the answer's own text takes any line away (the app shows that text).
+    assert.deepEqual(lines, ["📖 Read a.ts", "✓ 📖 Read a.ts", "▶ Run ls", "✓ ▶ Run ls", null, "✎ Edit a.ts", "✓ ✎ Edit a.ts", null]);
     assert.equal(recorder.get("s-live"), undefined, "gone when the turn ends");
     assert.equal(recorder.get("s-other")?.line, "▶ Run make", "another session's line is untouched");
     // A plan stands for its first unfinished entry.
@@ -930,10 +930,12 @@ test("a step line goes when its tool completes or fails, not when agy next write
       times.length = 0;
       await serve(adapter, request(cwd, [user(scenario)], { stream: true }), { who: { session: `s-${scenario}` } });
       const shown = times.find((t) => t.line?.startsWith("▶ Run npm test"));
-      const gone = times.find((t) => t.line === null);
-      assert.ok(shown && gone, `${scenario}: the step is shown and then cleared`);
-      if (scenario === "tool then think") assert.ok(Date.now() - gone.at >= 300, "cleared when the tool completed, 600 ms before agy's answer");
-      else assert.equal(times.filter((t) => t.line === null).length, 1);
+      // Shown as done ("✓ …") once its tool settles, not left as if still running nor emptied.
+      // A failure stands as its own "✗ …" line instead.
+      const gone = times.find((t) => scenario === "tool fail" ? t.line?.startsWith("✗ ") : t.line?.startsWith("✓ ▶ Run npm test"));
+      assert.ok(shown && gone, `${scenario}: the step is shown and then marked done or failed`);
+      if (scenario === "tool then think") assert.ok(Date.now() - gone.at >= 300, "marked done when the tool completed, 600 ms before agy's answer");
+      else assert.equal(times.filter((t) => t.line?.startsWith("✓ ")).length, 0, "a failed tool is never marked done");
     }
   } finally {
     await pool.close();

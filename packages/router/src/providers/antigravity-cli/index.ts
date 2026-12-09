@@ -240,6 +240,8 @@ class Reply {
   private readonly onOpen: () => void;
   /** Told the turn's current step as each progress line goes out, and null once agy writes its answer. */
   onStep: ((line: string | null) => void) | undefined;
+  /** The last step published, for `endStep`'s "done" form. */
+  private step: string | undefined;
 
   constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void) {
     this.res = res;
@@ -322,12 +324,19 @@ class Reply {
     const continuing = this.blocks.at(-1)?.type === "thinking";
     this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
     const step = stepLine(lines);
-    if (step) this.onStep?.(step);
+    if (step) {
+      this.step = step;
+      this.onStep?.(step);
+    }
   }
 
-  /** The step the last progress line named is over (its tool finished): the turn has no current step until the next line. */
+  /**
+   * The step the last progress line named is over (its tool finished). The band shows it as done
+   * ("✓ …") rather than nothing: the band polls every 3 s and most of agy's reads finish well inside
+   * that, so clearing it left the band showing no work at all while agy went on (2026-12-09).
+   */
   endStep(): void {
-    this.onStep?.(null);
+    this.onStep?.(this.step ? `✓ ${this.step}` : null);
   }
 
   stop(): void {
@@ -827,7 +836,8 @@ export class AntigravityAgentAdapter {
     const settled = (update: { toolCallId: string; status?: string | null }): void => {
       if (shown === update.toolCallId && (update.status === "completed" || update.status === "failed")) {
         shown = undefined;
-        reply.endStep();
+        // A failure has already put its own "✗ …" line up as the step; that line stays.
+        if (update.status === "completed") reply.endStep();
       }
     };
     try {
