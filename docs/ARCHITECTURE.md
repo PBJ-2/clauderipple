@@ -2782,10 +2782,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
   ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
-  Thoughts, usage, command, config and mode updates are not rendered. Usage: `input_tokens` =
-  `inputTokens`, `cache_read_input_tokens` = `cachedReadTokens`, `output_tokens` = `outputTokens` (which
-  already includes thoughts), in the final `message_delta`; `message_start` carries the binding's last
-  known `usage_update.used` (0 for a fresh session), so the context gauge tracks agy's real context.
+  Thoughts, usage, command, config and mode updates are not rendered. Usage: agy's PromptResponse
+  `usage` is the **sum over all of agy's internal model calls in the turn** (measured 2026-12-09: one
+  question, `in=195140 cached=3522262 out=29732`; sent as-is, Claude Code saw a 3.7M-token conversation
+  and compacted), so the client is **not** given it. The final `message_delta` (and a buffered body)
+  carries the conversation's size: `output_tokens` = ceil(answer chars / 4), `input_tokens` = the
+  session's `usage_update.used` less that (floor 0), no cache fields; with no report (`used` unknown or
+  0) the request's own `estimateTokens` stands in for `used`. The real totals stay in the outcome
+  (stats) and the log note (`in= cached= out= ctx=`). `message_start` carries the binding's last known
+  `used` (0 for a fresh session), so the context gauge tracks agy's real context.
 - **Hold and keepalive.** A stream opens on its first rendered byte; before that it stays unwritten for
   up to 170 s (under the ~180 s Claude Code waits, as §4d-iv), then opens with `message_start` and 15 s
   pings, with a logged warning.

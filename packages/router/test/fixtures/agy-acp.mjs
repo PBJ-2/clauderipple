@@ -438,6 +438,14 @@ async function plainAgent() {
             chunk("planned");
             done();
             break;
+          case "big turn":
+          case "big turn no report":
+            // A long turn: agy's own calls add up to millions of tokens, the context itself is small.
+            update({ sessionUpdate: "tool_call", toolCallId: "t11", title: "Run grep", kind: "execute", status: "completed" });
+            if (scenario === "big turn") update({ sessionUpdate: "usage_update", used: 12000, size: sizes[current.model] });
+            chunk("twelve chars");
+            done({ inputTokens: 195140, cachedReadTokens: 3522262, outputTokens: 29732 });
+            break;
           case "usage":
             update({ sessionUpdate: "usage_update", used: 5000, size: sizes[current.model] });
             chunk(info());

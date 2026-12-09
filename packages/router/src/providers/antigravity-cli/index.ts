@@ -323,9 +323,10 @@ class Reply {
     clearInterval(this.ping);
   }
 
-  done(usage: RequestUsage | undefined): void {
+  /** `usage` is what the client is told: the conversation's size, not the turn's spend (`contextUsage`). */
+  done(usage: { input: number; output: number }): void {
     this.stop();
-    const out = { input_tokens: usage?.input ?? 0, output_tokens: usage?.output ?? 0, cache_read_input_tokens: usage?.cached ?? 0, cache_creation_input_tokens: 0 };
+    const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
     if (this.stream) {
       this.start();
       if (!this.blocks.length) this.switchTo("text");
@@ -460,6 +461,20 @@ function usageOf(answer: PromptResponse): RequestUsage | undefined {
   const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
   // agy's own split (measured 2026-12-09): `outputTokens` already includes thoughts.
   return { input: n(u.inputTokens), cached: n(u.cachedReadTokens), output: n(u.outputTokens) };
+}
+
+/**
+ * What Claude Code is told a turn used. agy's PromptResponse `usage` sums every model call of the
+ * turn (one question measured 195k input + 3.5M cached), which Claude Code would read as the size
+ * of the conversation. The client gets the conversation's size instead: agy's own context use
+ * (`usage_update.used`, which counts the answer) less the answer's estimate as input, the answer's
+ * estimate as output, nothing cached. Without a report (`used` unknown or 0) the request's own
+ * estimate stands in.
+ */
+export function contextUsage(used: number | undefined, answer: string, requestTokens: number): { input: number; output: number; ctx: number } {
+  const output = Math.ceil(answer.length / 4);
+  const input = used !== undefined && used > 0 ? Math.max(0, used - output) : requestTokens;
+  return { input, output, ctx: input + output };
 }
 
 export class AntigravityAgentAdapter {
@@ -662,12 +677,14 @@ export class AntigravityAgentAdapter {
         const after = [...work.history, ...(newest ? [newest] : []), ...(reply.text.trim() ? [{ role: "assistant" as const, text: reply.text.trim() }] : [])];
         store.update(key, session.sessionId!, { historyDigest: digestTurns(after), ...(session.used !== undefined ? { used: session.used } : {}) });
       }
-      reply.done(usage);
+      // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
+      const shown = contextUsage(session.used, reply.text, estimateTokens(json as unknown as AnthropicRequest));
+      reply.done(shown);
       this.pool.done(key, session);
       const seconds = Math.round((Date.now() - t0) / 1000);
       return {
         status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...(usage ? { usage } : {}),
-        note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}`,
+        note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"} ctx=${shown.ctx}`,
       };
     } catch (error) {
       if (session) {

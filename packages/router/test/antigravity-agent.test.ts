@@ -23,6 +23,7 @@ import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/pro
 import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
+import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
 import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
 import { probeAntigravityCli } from "../src/admin.ts";
 import { decide, resolve } from "../src/routing.ts";
@@ -854,11 +855,39 @@ test("usage is agy's own; message_start carries the session's last known context
     const start1 = frames(first.text).find((f) => f.event === "message_start")!.data.message as { usage: { input_tokens: number } };
     assert.equal(start1.usage.input_tokens, 0, "a fresh session starts small");
     const delta = frames(first.text).find((f) => f.event === "message_delta")!.data.usage;
-    assert.deepEqual(delta, { input_tokens: 4000, output_tokens: 30, cache_read_input_tokens: 900, cache_creation_input_tokens: 0 });
-    assert.deepEqual(first.outcome.usage, { input: 4000, cached: 900, output: 30 });
+    const out = Math.ceil(answer(first.text).length / 4);
+    assert.deepEqual(delta, { input_tokens: 5000 - out, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "the client is told the context size (agy's used), not the turn's spend");
+    assert.deepEqual(first.outcome.usage, { input: 4000, cached: 900, output: 30 }, "the proxy keeps agy's real totals");
+    assert.match(first.outcome.note, /in=4000 cached=900 out=30 ctx=5000$/);
     const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
     const start2 = frames(second.text).find((f) => f.event === "message_start")!.data.message as { usage: { input_tokens: number } };
     assert.equal(start2.usage.input_tokens, 5000);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a turn whose agy calls add up to millions of tokens tells the client the context size, streamed and buffered", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const real = { input: 195140, cached: 3522262, output: 29732 };
+    const streamed = await serve(adapter, request(cwd, [user("big turn")], { stream: true }));
+    // "twelve chars" is 12 characters: 3 output tokens; the context agy reported is 12000.
+    const expected = { input_tokens: 11997, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    assert.deepEqual(frames(streamed.text).find((f) => f.event === "message_delta")!.data.usage, expected);
+    assert.deepEqual(streamed.outcome.usage, real, "stats keep the real totals");
+    assert.match(streamed.outcome.note, /in=195140 cached=3522262 out=29732 ctx=12000$/);
+    assert.deepEqual(assertBlocksWellFormed(streamed.text), ["thinking", "text"]);
+    const buffered = JSON.parse((await serve(adapter, request(cwd, [user("big turn")]), { who: { session: "s-2" } })).text) as { usage: unknown };
+    assert.deepEqual(buffered.usage, expected);
+    // No usage_update (an older agy): the request's own estimate plus the answer's.
+    const json = request(cwd, [user("big turn no report")]);
+    const silent = await serve(adapter, json, { who: { session: "s-3" } });
+    const usage = (JSON.parse(silent.text) as { usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number } }).usage;
+    assert.equal(usage.output_tokens, 3);
+    assert.equal(usage.input_tokens, estimateTokens(json as never));
+    assert.ok(usage.input_tokens < 5000 && usage.cache_read_input_tokens === 0);
   } finally {
     await pool.close();
   }
