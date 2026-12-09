@@ -394,8 +394,10 @@ export function callRecord(turn: Pick<RequestRecord, "kind" | "source" | "provid
     id,
     at: new Date(call.startMs).toISOString(),
     ms: Math.max(0, call.endMs - call.startMs),
-    status: 200,
-    ok: true,
+    // An interrupted call (agy's status 6, a cancelled turn) is no success: recorded as a cancelled
+    // request is elsewhere (status 0, failed), its tokens kept, since they were spent.
+    status: call.interrupted ? 0 : 200,
+    ok: !call.interrupted,
     kind: turn.kind,
     source: turn.source,
     target: `${AGY_MODEL_PREFIX}${call.model}`,
