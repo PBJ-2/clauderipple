@@ -94,11 +94,6 @@ export type DashboardView = {
   notice: string | null
   /** Which state the notice is: the router not answering (`down`) or restarted (`restart`); the glyph reads this, not the words. */
   noticeKind?: 'down' | 'restart' | null
-  /**
-   * What this chat's running Antigravity agent turn is doing now ("▶ npm test"), shown in the route's
-   * place while the chat works and replaced as the agent moves on; absent at rest (liveStep).
-   */
-  progress?: string
   auto: boolean
   agents: { live: number; total: number }
   /** Times this chat was compacted (manual, automatic or by the band), shown on the Compact icon. */

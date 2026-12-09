@@ -73,27 +73,11 @@ test('the live step is read from the router\'s answer as one line, and is nothin
   assert.equal(liveStep({ live: { line: '📖'.repeat(300) } }), '📖'.repeat(200))
 })
 
-test('while the chat works the band shows the live step in the route\'s place; the route is back without one', () => {
+// The step is drawn under the chat by the Spinner hook (register.tsx), never in the band: the band's
+// route slot is the request log's place (the owner, 2026-12-09).
+test('the band\'s route slot stays the last route, the log\'s button, while a step runs', () => {
   for (const surface of ['desktop', 'terminal'] as const) {
-    const working = treeText(byKey(renderBand(EL, frameOf(surface), { ...DASH, progress: '▶ npm test' }, ACTIONS), 'fact-route'))
-    assert.equal(working.trim(), '▶ npm test', surface + ': the step alone, the last route steps aside')
-    const rest = treeText(byKey(renderBand(EL, frameOf(surface), DASH, ACTIONS), 'fact-route'))
-    assert.ok(!rest.includes('▶ npm test'), surface)
-    assert.ok(rest.includes('gemini-4-neon'), surface + ': the last route as before')
+    const slot = treeText(byKey(renderBand(EL, frameOf(surface), DASH, ACTIONS), 'fact-route'))
+    assert.ok(slot.includes('gemini-4-neon'), surface + ': the last route')
   }
-  // On the desktop the step is one line the host cuts to the room left, not a button into the log.
-  const desktop = renderBand(EL, frameOf('desktop'), { ...DASH, progress: '▶ npm test' }, ACTIONS)
-  const slot = byKey(desktop, 'fact-route')!
-  assert.equal(treeNodes(slot).find(n => n.type === 'Text')?.props.wrap, 'truncate')
-  assert.equal(treeNodes(slot).some(n => n.type === 'Button'), false)
-})
-
-test('the router\'s own notice outranks the live step, and a long step is cut to the terminal\'s room', () => {
-  const notice = renderBand(EL, frameOf('desktop'), { ...DASH, progress: '▶ npm test', notice: 'Router not answering', noticeKind: 'down' }, ACTIONS)
-  assert.ok(treeText(notice).includes('Router not answering'))
-  assert.ok(!treeText(notice).includes('▶ npm test'))
-  const fact = routeFact(frameOf('terminal'), { ...DASH, progress: '▶ ' + 'long command '.repeat(10) }, 20, noop)!
-  assert.ok(fact.value.text.endsWith('…'))
-  assert.ok(fact.value.text.startsWith('▶ long'))
-  assert.equal(fact.onPress, undefined)
 })

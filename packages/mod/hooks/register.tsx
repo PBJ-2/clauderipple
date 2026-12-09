@@ -2697,8 +2697,6 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
   const l = await read($, limit)
   const w = await read($, warm)
   const pinned = await read($, delegationPin)
-  // Only while the chat works: the poll that clears it after the turn may be seconds behind the engine.
-  const step = working ? await read($, progress) : null
   // A save-mode cap on a requested level lifts when save mode ends; prepareStep then sends the asked level, so show it.
   const lifted = p?.asked && p.asked !== 'auto' && !saving && s.effortAuto && p.by !== 'manual' && p.asked !== p.effort ? p.asked : undefined
   return {
@@ -2708,7 +2706,6 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
     limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line), noticeKind: await read($, lineKind),
-    ...(step ? { progress: step } : {}),
     limits: await read($, limits) ?? [],
     claudeProviders: await read($, limitsClaude),
     auto: s.effortAuto,
@@ -3190,6 +3187,13 @@ export const register: Register = on => {
   // The desktop's own words for what the turn does, and its tool rows' end flags: read as drawn, the drawing passed on unchanged.
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
     try { if (e.surface === 'desktop') activityOf($).spinner(e.props) } catch (error) { await report($, 'spinner activity', error) }
+    // The Antigravity agent's current step, under the chat where the turn says what it is doing (the
+    // owner, 2026-12-09: "채팅밑에 나와야"). Its tools are agy's own, so the app has no tool rows and
+    // its spinner only said "thinking"; the band's route slot is the log's place and keeps it.
+    try {
+      const step = await read($, progress)
+      if (step) return next({ ...e, props: { ...e.props, message: step } })
+    } catch (error) { await report($, 'spinner step', error) }
     return next(e)
   })
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
