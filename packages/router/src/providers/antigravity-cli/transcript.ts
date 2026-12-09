@@ -498,6 +498,61 @@ export function workingDirectory(system: unknown, messages?: unknown): string | 
   return sessionFolder(system, messages).dir;
 }
 
+// ---- Plan mode -----------------------------------------------------------------------------------
+
+/** What agy's tool calls said of a call so far, for a permission request that does not repeat it. */
+export type KnownCall = { kind?: unknown; locations?: unknown; rawInput?: unknown };
+
+/** agy's own folder for a session's artifacts (its plan among them): `~/.gemini/antigravity-cli/brain`. */
+export function agyBrainDir(home = os.homedir()): string {
+  return path.join(home, ".gemini", "antigravity-cli", "brain");
+}
+
+/** Kinds that only look: allowed in plan mode. */
+const LOOKING = new Set(["read", "search", "fetch"]);
+
+/** Every file a call names: its locations and the path fields of its arguments. */
+function callPaths(call: KnownCall): string[] {
+  const out: string[] = [];
+  if (Array.isArray(call.locations)) {
+    for (const location of call.locations as { path?: unknown }[]) if (typeof location?.path === "string") out.push(location.path);
+  }
+  const input = call.rawInput && typeof call.rawInput === "object" ? call.rawInput as Record<string, unknown> : {};
+  for (const field of ["TargetFile", "AbsolutePath", "FilePath", "file_path", "path"]) if (typeof input[field] === "string") out.push(input[field] as string);
+  return out;
+}
+
+/**
+ * Whether agy may do `call` while Claude Code is in plan mode: looking (read, search, fetch) is
+ * allowed, and so is an edit whose every file is inside agy's own brain folder (where it writes its
+ * plan, `implementation_plan.md`). An edit anywhere else, a command or any other kind is refused.
+ * The kind and files are the request's own, else what agy's tool calls said of the same call.
+ */
+export function planModeAllows(call: KnownCall, brain: string): boolean {
+  const kind = typeof call.kind === "string" ? call.kind : undefined;
+  if (kind && LOOKING.has(kind)) return true;
+  if (kind !== "edit") return false;
+  const paths = callPaths(call);
+  const root = path.resolve(brain);
+  return paths.length > 0 && paths.every((file) => path.isAbsolute(file) && path.resolve(file).startsWith(root + path.sep));
+}
+
+/**
+ * The plan agy wrote for the person to read: a `write_file` of `implementation_plan.md` that it marks
+ * user-facing (`ArtifactMetadata.UserFacing`), its text in `rawInput.Content` (agy 1.5.27). agy's
+ * reply only links it (`file://…/brain/…`), a file the person cannot open from Claude Code, so its
+ * text goes into the reply instead. Undefined for any other call.
+ */
+export function userFacingPlan(rawInput: unknown): string | undefined {
+  if (!rawInput || typeof rawInput !== "object") return undefined;
+  const input = rawInput as { TargetFile?: unknown; Content?: unknown; CodeContent?: unknown; ArtifactMetadata?: { UserFacing?: unknown } };
+  const file = typeof input.TargetFile === "string" ? input.TargetFile : undefined;
+  const content = typeof input.Content === "string" ? input.Content : typeof input.CodeContent === "string" ? input.CodeContent : undefined;
+  if (!file || !content?.trim() || path.basename(file) !== "implementation_plan.md") return undefined;
+  if (input.ArtifactMetadata && input.ArtifactMetadata.UserFacing === false) return undefined;
+  return content.trim();
+}
+
 // ---- Rendering agy's steps -----------------------------------------------------------------------
 
 const ICONS: Record<string, string> = { edit: "✎", read: "📖", execute: "▶", search: "🔍", fetch: "🌐" };

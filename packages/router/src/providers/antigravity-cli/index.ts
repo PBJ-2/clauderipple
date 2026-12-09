@@ -32,7 +32,7 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactedHistory, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, replayPrompt, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  agyBrainDir, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
 
@@ -593,8 +593,10 @@ export class AntigravityAgentAdapter {
   private readonly workers: WorkerBridge | undefined;
   /** agy's conversations folder, where each session's model calls are read (generations.ts). */
   private readonly conversations: string;
+  /** agy's artifact folder, the one place it may write while Claude Code is in plan mode. */
+  private readonly brain: string;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
@@ -603,6 +605,7 @@ export class AntigravityAgentAdapter {
     this.progress = options.progress;
     this.workers = options.workers;
     this.conversations = options.conversations ?? agyConversationsDir();
+    this.brain = options.brain ?? agyBrainDir();
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -739,9 +742,18 @@ export class AntigravityAgentAdapter {
     const mode: AgyMode = compaction ? "default" : plan ? "plan" : "auto";
     // In `auto` mode everything is allowed. In `plan` mode, ClaudeRipple's own worker MCP tool is
     // allowed because the spawned subagent runs inside Claude Code's session and inherits its Plan
-    // mode permission rules; all other agy tool permissions remain denied. Compactions attach no MCP.
-    const decidePermission = (request: RequestPermissionRequest): PermissionDecision =>
-      mode === "auto" ? "allow" : mode === "plan" && isWorkerMcpPermission(request) ? "allow" : "deny";
+    // mode permission rules; so is looking (read, search, fetch) and agy writing its own plan into its
+    // brain folder (`planModeAllows`); an edit elsewhere, a command or anything else is denied.
+    // Compactions attach no MCP and are denied everything.
+    const decidePermission = (request: RequestPermissionRequest, known: KnownCall): PermissionDecision => {
+      if (mode === "auto") return "allow";
+      if (mode !== "plan") return "deny";
+      if (isWorkerMcpPermission(request)) return "allow";
+      // The request's own words and what agy's tool calls said of the same call, every file of both.
+      const call = request.toolCall;
+      const locations = [...(Array.isArray(call?.locations) ? call.locations : []), ...(Array.isArray(known.locations) ? known.locations : [])];
+      return planModeAllows({ kind: call?.kind ?? known.kind, locations, rawInput: call?.rawInput ?? known.rawInput }, this.brain) ? "allow" : "deny";
+    };
     const wantsWorkers = !compaction && !work.who.agentId && !!work.who.session && !!this.workers;
     const ensureMcp = async (target: AgySession): Promise<AgyMcpServer[]> => {
       if (!wantsWorkers) return [];
@@ -986,10 +998,26 @@ export class AntigravityAgentAdapter {
    * Run one prompt, rendering what agy reports: its text as it comes, each tool it starts as one
    * progress line, a failed tool's first error line, a plan as a checklist; never output dumps.
    */
-  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest) => PermissionDecision, onAct: () => void): Promise<TurnEnd> {
+  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision, onAct: () => void): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
+    // What agy's tool calls said of each call, recorded as they arrive (before the queue is read), so
+    // a permission request that does not repeat the kind or files is judged by them.
+    const known = new Map<string, KnownCall>();
+    const remember = (update: SessionNotification["update"]): void => {
+      if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+      const was = known.get(update.toolCallId) ?? {};
+      known.set(update.toolCallId, {
+        kind: update.kind ?? was.kind,
+        locations: update.locations?.length ? update.locations : was.locations,
+        rawInput: update.rawInput ?? was.rawInput,
+      });
+    };
+    // agy's user-facing plan by its write's call id, shown once that write completes.
+    const plans = new Map<string, string>();
+    /** The plan texts already shown. */
+    const shownPlans = new Set<string>();
     // agy's give-up notice (AGY_NOTICE), held while it may be the turn's last words: as its whole
     // output (nothing ran, so the ladder may take the turn), or after agy acted (the turn is a final
     // failure: agy may have changed files and then given up). It may come in more than one chunk, so
@@ -1007,9 +1035,12 @@ export class AntigravityAgentAdapter {
     };
     const mayBeNotice = (text: string): boolean => AGY_NOTICE.test(text) || /^\s*(?:⚠[^\r\n]*)?$/.test(text);
     session.hooks = {
-      update: (update) => events.push({ update }),
+      update: (update) => {
+        remember(update);
+        events.push({ update });
+      },
       permission: (request) => {
-        const decision = decidePermission(request);
+        const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {});
         events.push({ permission: request, decision });
         return decision;
       },
@@ -1047,6 +1078,16 @@ export class AntigravityAgentAdapter {
       // The thinking block keeps the failure's line; the live step is over.
       reply.stepped(failedLine(title, error), null);
       shown = undefined;
+    };
+    // agy's plan, once its write went through, is answer text: its reply only links the file in agy's
+    // own folder, which the person cannot open from Claude Code. The same text is not shown twice.
+    const showPlan = (id: string): void => {
+      const plan = plans.get(id);
+      if (!plan || shownPlans.has(plan)) return;
+      shownPlans.add(plan);
+      flush();
+      const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
+      reply.push(`${gap}${plan}\n\n`);
     };
     // A tool that completes or fails while it is the live step ends it: agy may now reason silently,
     // and the band must not keep showing a finished command.
@@ -1131,21 +1172,18 @@ export class AntigravityAgentAdapter {
             break;
           }
           case "tool_call":
+          case "tool_call_update": {
             sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
+            const plan = userFacingPlan(update.rawInput);
+            if (plan) plans.set(update.toolCallId, plan);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               failure(update);
             }
+            if (update.status === "completed") showPlan(update.toolCallId);
             settled(update);
             break;
-          case "tool_call_update":
-            sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
-            if (update.status === "failed" && !failed.has(update.toolCallId)) {
-              failed.add(update.toolCallId);
-              failure(update);
-            }
-            settled(update);
-            break;
+          }
           case "plan": {
             const lines = planLines(update.entries);
             if (lines.length) {

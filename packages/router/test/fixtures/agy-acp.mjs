@@ -614,6 +614,37 @@ async function plainAgent() {
             }, 20);
             break;
           }
+          case "plan artifact": {
+            // agy in plan mode (agy 1.5.27): it asks before reading, writes its plan as a user-facing
+            // artifact into its own brain folder, and is refused an edit in the project or a command.
+            const brain = process.env.RIPPLE_TEST_AGY_BRAIN;
+            const plan = "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug";
+            const ask = (toolCall) => new Promise((resolve) => {
+              const reqId = nextRequest++;
+              permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+              send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall,
+                options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
+            });
+            void (async () => {
+              const outcomes = {};
+              update({ sessionUpdate: "tool_call", toolCallId: "p1", title: "File a.ts", kind: "read", status: "pending", locations: [{ path: path.join(current.cwd, "a.ts") }] });
+              outcomes.read = await ask({ toolCallId: "p1", title: "File a.ts" });
+              update({ sessionUpdate: "tool_call_update", toolCallId: "p1", status: outcomes.read === "yes" ? "completed" : "failed" });
+              const target = path.join(brain, current.id, "implementation_plan.md");
+              const rawInput = { TargetFile: target, Content: plan, ArtifactMetadata: { UserFacing: true, ArtifactType: "implementation_plan" }, toolSummary: "Write the plan" };
+              update({ sessionUpdate: "tool_call", toolCallId: "p2", title: `Write ${target}`, kind: "edit", status: "pending", rawInput, locations: [{ path: target }] });
+              outcomes.artifact = await ask({ toolCallId: "p2", title: `Write ${target}`, kind: "edit", rawInput, locations: [{ path: target }] });
+              update({ sessionUpdate: "tool_call_update", toolCallId: "p2", status: outcomes.artifact === "yes" ? "completed" : "failed" });
+              const escape = path.join(brain, "..", "elsewhere.md");
+              outcomes.escape = await ask({ toolCallId: "p3", title: `Write ${escape}`, kind: "edit", rawInput: { TargetFile: escape, Content: "x" }, locations: [{ path: escape }] });
+              outcomes.project = await ask({ toolCallId: "p4", title: "Edit a.ts", kind: "edit", locations: [{ path: path.join(current.cwd, "a.ts") }] });
+              outcomes.command = await ask({ toolCallId: "p5", title: "rm -rf build", kind: "execute", rawInput: { CommandLine: "rm -rf build" } });
+              log({ planOutcomes: outcomes });
+              chunk(`Plan ready: file://${target}`);
+              done();
+            })();
+            break;
+          }
           case "delegate worker":
           case "delegate workers":
           case "delegate plan": {

@@ -2803,8 +2803,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   "always"), logs, and shows as a `✓ allowed:` line — nobody can answer inside Claude Code, Paseo's
   default is full access, and the user routed the session to agy on purpose. When Claude Code is in
   **plan mode** (its system prompt or a `<system-reminder>` of the newest message says "Plan mode is
-  active" / "Plan mode still active"), the turn runs in agy's `plan` mode and every permission request is
-  denied (`✗ denied:`). Claude Code's other permission modes are not visible to the router: agy acts like
+  active" / "Plan mode still active"), the turn runs in agy's `plan` mode. There (2026-12-10; before,
+  every request was denied, reads included) a permission request is allowed when it only looks (kind
+  `read`, `search`, `fetch`) or is an edit whose every file (the request's locations and path
+  arguments, and those agy's tool calls gave for the same call id) resolves inside agy's own
+  `~/.gemini/antigravity-cli/brain/` (where agy writes its plan), plus ClaudeRipple's worker MCP tool;
+  an edit elsewhere, a command or any other kind is denied (`✗ denied:`). **The plan in the reply:**
+  agy writes its plan as `write_file` of `implementation_plan.md` with `ArtifactMetadata.UserFacing`
+  and the text in `rawInput.Content`, and its answer only links the file (`file://…/brain/…`), which the
+  person cannot open from Claude Code; once that write completes, its text goes into the answer (and so
+  the history digest), each distinct text once, in any mode. Claude Code's other permission modes are not visible to the router: agy acts like
   Paseo's full access except in plan mode. Claude Code's permission prompts and `PreToolUse` hooks never
   see agy's tools.
 - **Compaction.** Never asked of the bound session. A compaction reaching this provider runs in a

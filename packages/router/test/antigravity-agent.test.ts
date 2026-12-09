@@ -1015,6 +1015,31 @@ test("plan mode runs agy in plan mode and denies its permission requests; otherw
   }
 });
 
+test("plan mode lets agy look and write its own plan in its brain folder, refuses edits elsewhere and commands, and shows the plan's text", async () => {
+  const brain = path.join(root, `brain-${++counter}`);
+  process.env.RIPPLE_TEST_AGY_BRAIN = brain;
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, brain });
+  const cwd = workdir();
+  try {
+    const planReminder = "<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet</system-reminder>";
+    const planned = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: planReminder }, { type: "text", text: "plan artifact" }] }], { stream: true }));
+    assert.equal(planned.status, 200, planned.text);
+    const outcomes = (agyLog().find((e) => "planOutcomes" in e) as unknown as { planOutcomes: Record<string, string> }).planOutcomes;
+    assert.deepEqual(outcomes, { read: "yes", artifact: "yes", escape: "no", project: "no", command: "no" });
+    assert.equal(answer(planned.text).split("Plan ready:")[0], "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug\n\n", "the plan's own text is in the reply, before agy's link");
+    assert.match(progress(planned.text), /✗ denied: Edit a\.ts/);
+    // The same scenario outside plan mode: every request is allowed, and the plan is shown all the same.
+    const auto = await serve(adapter, request(cwd, [user("plan artifact")]), { who: { session: "s-2" } });
+    assert.deepEqual((agyLog().filter((e) => "planOutcomes" in e).at(-1) as unknown as { planOutcomes: Record<string, string> }).planOutcomes, { read: "yes", artifact: "yes", escape: "yes", project: "yes", command: "yes" });
+    assert.match(answer(auto.text), /^# Implementation Plan/);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("agy refusing auto mode (no terminal sandbox) runs the turn in accept-edits instead of failing it, and is not asked again", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
