@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { homeDir } from "../../router/src/config.ts";
 import { type AgentRemove, type AgentRestart, type AgentStart, type AgentStop, type Ownership, ownerOf, unitEnvironment } from "./ownership.ts";
-import { type IdentityWait, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
+import { type IdentityWait, type RestartOptions, type RestartState, type RouterIdentity, awaitIdentity, readRestartState, routerIdentity } from "./router-state.ts";
 import { withServiceFile } from "./service-definition.ts";
 
 /** Whose router answers this installation's admin port. Injected in tests that must not probe. */
@@ -216,7 +216,7 @@ export function stopAgent(home: string = homeDir(), opts: Record<string, never> 
  * systemd sends the SIGTERM, waits for the process to exit (up to TimeoutStopSec) and then starts
  * a new one, so the drain is never cut the way `launchctl kickstart -k` cut it.
  */
-export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; onProgress?: (msg: string) => void; identityWait?: IdentityWait } = {}, run: Systemctl = realSystemctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
+export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}, run: Systemctl = realSystemctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
   return withServiceFile(unitPath(), run, guard => {
     run = guard.run;
     const owner = unitOwnership(home);
@@ -229,6 +229,9 @@ export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; 
       if (who === "other") return "other-installation";
       if (who !== "ours") return "identity-unknown";
     }
+    // systemd SIGKILLs a stop that outlasts TimeoutStopSec (120 s), so the router does not wait for
+    // Antigravity agent turns on its SIGTERM here: the restart waits for them before asking systemd.
+    if (pid !== null && !opts.force) waitForAgyTurns(opts.restartState ?? (() => readRestartState(home)), opts.onProgress);
     opts.onProgress?.("waiting for in-flight model calls to finish (up to 120s)…");
     if (!run(["restart", unitName()]).ok) return "failed";
     // The restart command returned; the successor still has to appear. A unit that cannot start
@@ -244,6 +247,33 @@ export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; 
     const answer = awaitIdentity(identity, successor, () => agentPid(run), opts.identityWait);
     return answer.state === "ours" ? "drained" : answer.state === "other" ? "other-installation" : "identity-unknown";
   });
+}
+
+/** The longest a restart waits for Antigravity agent turns before it restarts anyway (the router's own cap). */
+const AGY_WAIT_MS = 30 * 60_000;
+
+/**
+ * Before a systemd restart: while the router reports Antigravity agent turns in progress, wait (up to
+ * AGY_WAIT_MS), saying how many. A turn that starts after the last look is cut after the drain.
+ */
+export function waitForAgyTurns(readState: () => RestartState | null, onProgress?: (msg: string) => void, waitMs = AGY_WAIT_MS, pollMs = 2_000): void {
+  const t0 = Date.now();
+  let lastTick = -1;
+  for (;;) {
+    const turns = readState()?.agyTurns ?? 0;
+    if (turns <= 0) return;
+    const elapsed = Date.now() - t0;
+    if (elapsed >= waitMs) {
+      onProgress?.(`${turns} Antigravity agent turn(s) still running after ${Math.round(waitMs / 60_000)} min; restarting now, which cuts them`);
+      return;
+    }
+    const s = Math.floor(elapsed / 1000);
+    if (lastTick < 0 || s - lastTick >= 5) {
+      lastTick = s;
+      onProgress?.(`waiting for ${turns} Antigravity agent turn(s) to finish before restarting… ${s}s (up to ${Math.round(waitMs / 60_000)} min; \`clauderipple restart --force\` restarts now)`);
+    }
+    sleepSync(Math.min(pollMs, waitMs - elapsed));
+  }
 }
 
 /** How long a unit systemd accepted is given to produce a process before it counts as a failure. */

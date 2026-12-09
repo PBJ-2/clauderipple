@@ -332,6 +332,21 @@ test("Claude Code's title request for a session agy has named is answered with a
   }
 });
 
+test("the proxy knows which agy turns are running, main and worker alike, for a graceful restart to wait for", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    assert.deepEqual(r.proxy.agyTurns(), []);
+    const main = r.send("agy-gemini-4-neon", { task: "titled slow" });
+    const worker = r.send("agy-gemini-4-neon", { task: "titled slow", agentId: "agent-1" });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(r.proxy.agyTurns().map((t) => [t.kind, t.session, t.provider]).sort(), [["main", "s1", "agy"], ["worker", "s1", "agy"]]);
+    await Promise.all([main, worker]);
+    assert.deepEqual(r.proxy.agyTurns(), [], "gone when they end");
+  } finally {
+    await r.stop();
+  }
+});
+
 test("a side request on the agent's own model with no fallback goes to the small/fast slot's model as a fallback, not an error", async () => {
   // Claude Code asks the session's model for titles, suggestions and summaries after each turn
   // (class side_reply / auxiliary). With a slot chosen, the slot answers them; agy never runs.

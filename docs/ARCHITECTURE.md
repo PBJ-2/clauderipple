@@ -2918,6 +2918,27 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   counted twice; with no readable call at all the turn is one row with agy's totals as before. Only
   the router's own agy sessions are read (the id agy returned over ACP; the file name must be
   `[A-Za-z0-9_-]{1,128}`). A turn that fails or is cancelled keeps the rows of the calls agy finished.
+- **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
+  closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
+  on 2026-12-09. A shutdown request (SIGTERM/SIGINT, `POST /api/shutdown`) that finds agy turns in
+  progress (main or worker, any provider: `Proxy.agyTurns()`, kept by each provider's pool) now
+  **waits for them first, up to 30 minutes** (`restart-wait.ts`), logging what it waits for ("waiting
+  for N Antigravity agent turn(s) before draining … main a1b2c3d4 3m12s, worker …", again when the count
+  changes, and how it ended), then runs the ordinary drain. **During the wait the router serves
+  everything as usual** — no 503s: the drain's 503 makes Claude Code retry for a few minutes and then
+  fail, so refusing new turns for up to half an hour would turn a restart into errors in every other
+  session; new agy turns that start meanwhile are served and waited for, the cap bounding the whole
+  wait. A **forced** restart — a second signal or request during the wait, `POST /api/shutdown?force=1`,
+  or `clauderipple restart --force` (a second SIGTERM a second later on launchd; `?force=1` on Windows) —
+  drains at once and cuts them, as every restart did before. With no agy turn running nothing changes.
+  Under systemd (`INVOCATION_ID` set) a signal drains at once as before, because systemd SIGKILLs a stop
+  after `TimeoutStopSec` (120 s); there `clauderipple restart` itself waits (polling `GET /api/restart`,
+  up to 30 min) until no agy turn runs before it asks systemd to restart, so a turn that starts after
+  its last look is still cut. `GET /api/restart` gives `{agyTurns, waiting: {since, until, agyTurns} |
+  null}`; `clauderipple restart` (launchd, Windows) reads it, reports "waiting for N Antigravity agent
+  turn(s) to finish before draining… (up to M min more; `clauderipple restart --force` drains now)" and
+  moves its own 120 s budget to the router's wait plus 120 s. A restart still ends agy's background
+  commands (they go with its processes).
 - **Hold and keepalive.** A stream opens on its first rendered byte; before that it stays unwritten for
   up to 170 s (under the ~180 s Claude Code waits, as §4d-iv), then opens with `message_start` and 15 s
   pings, with a logged warning.
@@ -3303,6 +3324,7 @@ provider:
 | A `restart` (SIGTERM) killed 5 in-flight requests; a streaming answer died mid-response and Claude Desktop showed a connection error (2026-09-11 17:00) | SIGTERM drains: stop accepting, wait for `/v1/messages` calls (up to 90s), then exit. Long-poll worker streams are not waited for (the CLI reconnects them). Never restart the live router casually. |
 | `launchctl kickstart -k` SIGKILLed the router ~5s after its SIGTERM; the drain was cut with 2 model calls open (2026-09-13 13:35) | `clauderipple restart` sends SIGTERM itself, waits for the process to exit (up to 120s), and lets launchd KeepAlive relaunch it. `kickstart -k` is only the fallback. |
 | Drain ran the full budget and still had 2 calls open: `server.close()` stops new TCP connections only, and the CLI kept sending new requests down its existing tunnels (in-flight went 2→1→2; 2026-09-13 13:38) | While draining, new `/v1/messages` requests get `503` + `retry-after: 3` + `connection: close` before the body is read (the SDK retries 5xx and reconnects to the relaunched router). The in-flight count can then only fall. Verified: a 47s stream finished, the next call got 503, exit 1s later. |
+| A restart's 90 s drain cut two live Antigravity agent turns (agy turns run minutes to tens of minutes; 2026-12-09) | Before the drain, a shutdown request waits for agy turns in progress (up to 30 min) while the router keeps serving; `--force` or a second request drains now (§4d-iii "Restarts", `restart-wait.ts`). |
 | Every GPT request failed with 400 after a Claude Code update added a lookahead regex to the `Artifact` tool schema (2026-09-13; proxenos too) | Tool-schema scrub in the translator (§4). Upstream error bodies are logged, never just the status. |
 | Tool names over 64 characters were forwarded to the Responses API unchanged, so a single connected MCP server — the product's own use case (§2) — failed every request of that turn (found by reading the source, issue #1, 2026-09-17) | Any name a translated provider sends is mangled into the provider's constraint deterministically and restored on the way back (§4). A translator must validate what it forwards against the wire it forwards to, not only what it builds itself. |
 | Unknown-model context window defaulted to 200K, compaction fired at 151K; fixed via `CLAUDE_CODE_MAX_CONTEXT_TOKENS=272000` (applies only to models not in the CLI's built-in table; Claude models unaffected) | Installer sets this env for mapped models; document that it does not affect Claude models. |

@@ -158,6 +158,52 @@ export function routerIdentity(home: string = homeDir(), opts: { probe?: StatusP
   return probeRouter(home, opts).state;
 }
 
+/**
+ * What a draining router says of the Antigravity agent turns it waits for before its drain
+ * (`GET /api/restart`, ARCHITECTURE §4d-iii "Restarts"): how many are running, and while it waits,
+ * until when at most. Null when nothing answers or an older router has no such endpoint.
+ */
+export type RestartState = { agyTurns: number; waiting: { since: number; until: number; agyTurns: number } | null };
+
+export function readRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartState | null {
+  const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
+  if (!state || typeof state.agyTurns !== "number") return null;
+  const waiting = state.waiting as RestartState["waiting"] | undefined;
+  return { agyTurns: state.agyTurns, waiting: waiting && typeof waiting.until === "number" ? waiting : null };
+}
+
+/** What every supervisor's restart takes. `force`: drain now, cutting Antigravity agent turns. */
+export type RestartOptions = {
+  waitMs?: number;
+  onProgress?: (msg: string) => void;
+  identityWait?: IdentityWait;
+  force?: boolean;
+  /** The router's word on the agy turns it waits for; injected in tests. */
+  restartState?: () => RestartState | null;
+};
+
+/** After the router's wait for agy turns it still drains (90 s) and flushes: this much more is waited. */
+export const DRAIN_AFTER_AGY_WAIT_MS = 120_000;
+/** The longest any restart waits: the router's 30-minute wait for agy turns, then its drain. */
+export const MAX_RESTART_WAIT_MS = 30 * 60_000 + DRAIN_AFTER_AGY_WAIT_MS;
+/** When `--force` sends its second request: after the first has surely been handled. */
+export const FORCE_AFTER_MS = 1_000;
+
+/**
+ * One progress report of a restart that waits for the router to exit, at `s` seconds: while the
+ * router waits for Antigravity agent turns it says how many, and the restart's deadline moves to the
+ * end of that wait plus the drain (bounded by MAX_RESTART_WAIT_MS from `t0`). Returns the deadline.
+ */
+export function restartProgress(s: number, t0: number, deadline: number, state: RestartState | null, onProgress?: (msg: string) => void, now = Date.now()): number {
+  if (state?.waiting && state.waiting.agyTurns > 0) {
+    const left = Math.max(1, Math.ceil((state.waiting.until - now) / 60_000));
+    onProgress?.(`waiting for ${state.waiting.agyTurns} Antigravity agent turn(s) to finish before draining… ${s}s (up to ${left} min more; \`clauderipple restart --force\` drains now)`);
+    return Math.max(deadline, Math.min(state.waiting.until + DRAIN_AFTER_AGY_WAIT_MS, t0 + MAX_RESTART_WAIT_MS));
+  }
+  if (s >= 5) onProgress?.(`draining… ${s}s (waiting for in-flight model calls)`);
+  return deadline;
+}
+
 /** How long a just-started process is given to answer before its "absent" stands. */
 const IDENTITY_BUDGET_MS = 15_000;
 

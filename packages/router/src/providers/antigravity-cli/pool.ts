@@ -5,6 +5,7 @@
 
 import type { AgySession } from "./session.ts";
 import type { BindingStore } from "./bindings.ts";
+import type { AgyTurnInfo } from "../../restart-wait.ts";
 
 export type PoolTimings = { idleMs: number; maxIdle: number };
 
@@ -30,6 +31,8 @@ export class AgyPool {
   private readonly loose = new Set<AgySession>();
   private readonly locks = new Map<string, Promise<void>>();
   private closed = false;
+  /** The turns running now, from their lock to their end: what a graceful restart waits for (restart-wait.ts). */
+  readonly turns = new Set<AgyTurnInfo>();
 
   constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
     this.store = store;

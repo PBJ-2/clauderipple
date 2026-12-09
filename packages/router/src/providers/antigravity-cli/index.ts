@@ -19,6 +19,7 @@ import type { AntigravityCliProvider } from "../../config.ts";
 import { providerExhaustion, type ModelUnavailable, type ProviderExhaustion } from "../../health.ts";
 import type { Logger } from "../../log.ts";
 import type { RequestUsage } from "../../requestlog.ts";
+import type { AgyTurnInfo } from "../../restart-wait.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { estimateTokens, type AnthropicRequest } from "../chatgpt/translate.ts";
 import { AGY_NOTICE } from "../google/acp.ts";
@@ -626,6 +627,11 @@ export class AntigravityAgentAdapter {
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
+  /** The agy turns in progress on this provider (kept by its pool, which outlives an adapter rebuilt by a config save). */
+  activeTurns(): AgyTurnInfo[] {
+    return [...this.pool.turns];
+  }
+
   /** Title requests waiting for agy's title of a conversation whose turn is running, by binding key. */
   private readonly titleWaiters = new Map<string, (() => void)[]>();
 
@@ -848,6 +854,10 @@ export class AntigravityAgentAdapter {
       return { calls: { n: calls.n, total: total ?? calls.sum }, ...(rest ? { usage: rest } : {}) };
     };
     let label = compaction ? "compaction" : "new session";
+    const turn: AgyTurnInfo = {
+      kind: compaction ? "compaction" : work.who.agentId ? "worker" : "main", provider: this.name, since: Date.now(),
+      ...(!compaction && work.who.session ? { session: work.who.session } : {}),
+    };
     /**
      * A prompted turn was cut: its record (still claimed, no digest) remembers the conversation it had
      * up to its own message, so Claude Code's resume note can continue the session that holds its work.
@@ -862,6 +872,7 @@ export class AntigravityAgentAdapter {
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
       if (key) lock = await this.pool.lock(key, signal, this.timings.lockWaitMs);
+      this.pool.turns.add(turn);
       const env = agyEnvironment(process.env, this.routerPort);
       let replay = true;
       let digest: string | undefined;
@@ -1043,6 +1054,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
     } finally {
+      this.pool.turns.delete(turn);
       watch?.stop();
       signal.removeEventListener("abort", onTurnDisconnect);
       if (!turnWorkers.signal.aborted) turnWorkers.abort(new Error("turn ended"));

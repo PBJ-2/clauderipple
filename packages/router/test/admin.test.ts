@@ -47,7 +47,8 @@ async function withAdmin(
     providerHealth?: NonNullable<AdminDeps["providerHealth"]>;
     modelHealth?: NonNullable<AdminDeps["modelHealth"]>;
     processPriority?: NonNullable<AdminDeps["processPriority"]>;
-    shutdown?: () => void;
+    shutdown?: NonNullable<AdminDeps["shutdown"]>;
+    restartState?: NonNullable<AdminDeps["restartState"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
     runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
     startCliDetached?: (args: string[], log: string) => void;
@@ -2734,6 +2735,25 @@ test("POST /api/shutdown accepts, then drains", async () => {
     },
     { shutdown: () => void called++ },
   );
+});
+
+test("POST /api/shutdown?force=1 asks for a drain now; GET /api/restart reports the agy turns a restart waits for", async () => {
+  const forced: (boolean | undefined)[] = [];
+  const waiting = { since: 1, until: 2, agyTurns: 2 };
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      assert.equal((await fetch(`${base()}:${port}/api/shutdown`, { method: "POST" })).status, 202);
+      assert.equal((await fetch(`${base()}:${port}/api/shutdown?force=1`, { method: "POST" })).status, 202);
+      assert.deepEqual(forced, [false, true]);
+      const state = await fetch(`${base()}:${port}/api/restart`);
+      assert.deepEqual(await state.json(), { agyTurns: 2, waiting });
+    },
+    { shutdown: (force?: boolean) => void forced.push(force), restartState: () => ({ agyTurns: 2, waiting }) },
+  );
+  await withAdmin(makeCfg(), async ({ port }) => {
+    assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), { agyTurns: 0, waiting: null }, "a router without the hook reports nothing to wait for");
+  });
 });
 
 test("POST /api/shutdown reports 501 when the router supplied no drain hook", async () => {

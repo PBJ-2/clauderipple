@@ -37,6 +37,7 @@ import { syncContextWindows } from "./context-windows.ts";
 import { reconcileIdleCompaction } from "./mod-settings.ts";
 import { applyProcessPriority } from "./process-priority.ts";
 import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
+import { describeTurns, RestartWait } from "./restart-wait.ts";
 
 // Startup timing. Claude Desktop routes *all* its traffic through us in picker mode, so every
 // second before the socket is open is a second the app cannot reach anything (ERR_PROXY_-
@@ -191,6 +192,45 @@ process.on("uncaughtException", (e) => log!.error(`uncaught ${(e as Error).stack
 process.on("unhandledRejection", (e) => log!.error(`unhandled ${(e as Error)?.stack ?? e}`));
 const DRAIN_MS = 90_000; // new model calls are refused during drain, so this is the longest single call we wait for; `clauderipple restart` waits 120s
 let draining = false;
+/** How long a graceful restart waits for Antigravity agent turns before it drains anyway (restart-wait.ts). */
+const AGY_RESTART_WAIT_MS = 30 * 60_000;
+/**
+ * Under systemd a stop waits only TimeoutStopSec (120 s) before its SIGKILL, so a signal there drains
+ * at once as before; `clauderipple restart` waits for the agy turns itself before it asks systemd.
+ */
+const agyWaitOnSignal = !(process.platform === "linux" && !!process.env.INVOCATION_ID);
+let shutdownRequested = false;
+let restartWait: RestartWait | undefined;
+
+/**
+ * A shutdown request (a signal, `POST /api/shutdown`): when Antigravity agent turns are in progress it
+ * waits for them first, up to AGY_RESTART_WAIT_MS, while the router serves as usual (restart-wait.ts),
+ * then drains. `force` (the CLI's `--force`, or a second request during the wait) drains at once,
+ * cutting them as every restart did before. Idempotent otherwise.
+ */
+function requestShutdown(reason: string, opts: { force?: boolean; signal?: boolean } = {}): void {
+  if (draining) return;
+  if (restartWait) {
+    // A second request during the wait is the forced restart.
+    restartWait.force(opts.force ? `${reason} (forced)` : `${reason} again`);
+    return;
+  }
+  if (shutdownRequested) return;
+  shutdownRequested = true;
+  autoUpdater.stop();
+  const turns = proxy.agyTurns();
+  if (opts.force || !turns.length || (opts.signal && !agyWaitOnSignal)) {
+    if (turns.length) log!.warn(`${reason}: draining now; ${turns.length} Antigravity agent turn(s) in progress will be cut after the drain: ${describeTurns(turns, Date.now())}`);
+    beginDrain(reason);
+    return;
+  }
+  const wait = new RestartWait({ turns: () => proxy.agyTurns(), capMs: AGY_RESTART_WAIT_MS, log: log! });
+  restartWait = wait;
+  void wait.run(reason).then(() => {
+    restartWait = undefined;
+    beginDrain(reason);
+  });
+}
 
 /**
  * Re-derive the worker files after a stored account was added, removed, relabelled or reauthorized
@@ -211,6 +251,7 @@ const regenerateAgents = (): void => agentSync.regenerate();
 function beginDrain(reason: string): void {
   if (draining) return;
   draining = true;
+  shutdownRequested = true;
   autoUpdater.stop();
   log!.info(`${reason}: draining, proxy=${proxy.stats.messagesInFlight} ingress=${ingress.stats.messagesInFlight} model calls`);
   let lastReported = -1;
@@ -239,7 +280,7 @@ function beginDrain(reason: string): void {
     });
 }
 
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => beginDrain(sig));
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => requestShutdown(sig, { signal: true }));
 // Tunnels go with the process, not with the start of a drain: a remote session's in-flight model
 // call travels through one, and the drain exists to let it finish. Every exit path ends here
 // (drain, the health self-exit, a fatal startup error); a SIGKILL is covered by the pid record.
@@ -379,7 +420,8 @@ proxy
       agyUsage: (name: string) => proxy.agyLimits(name),
       image: (req, signal, meta) => proxy.generateImage(req, signal, meta),
       modelCatalog: () => loadModelCatalog(),
-      shutdown: () => beginDrain("shutdown requested"),
+      shutdown: (force) => requestShutdown("shutdown requested", { force: force === true }),
+      restartState: () => ({ agyTurns: proxy.agyTurns().length, waiting: restartWait?.state() ?? null }),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {
@@ -401,7 +443,7 @@ proxy
     // The first awake tick is the reconcile: a bit a previous process set is kept or cleared now.
     void awake.start().catch((e: Error) => log!.warn(`awake: ${e.message}`));
     tether.start();
-    if (!draining) autoUpdater.start();
+    if (!shutdownRequested) autoUpdater.start();
     setImmediate(premintLeaves);
     // A minute in, once start-up traffic has settled: first the catalogue's context windows are
     // written into models already saved without one (a one-shot pass), then a few one-token requests

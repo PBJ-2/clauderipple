@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { type IdentityCheck, type Launchctl, installTrayAgent, plistPath, removeTrayAgent, renderPlist, renderTrayPlist, restartAgent, trayLaunchdLabel, trayPlistPath } from "../src/launchd.ts";
-import type { RouterIdentity } from "../src/router-state.ts";
+import type { RestartOptions, RouterIdentity } from "../src/router-state.ts";
 import { BUNDLE_ID, launcherPath } from "../src/bundle.ts";
 import { plistProgramArguments } from "../src/registration.ts";
 
@@ -90,15 +90,15 @@ test("tray toggle only writes/removes the plist in the overridden directory and 
 // Every path here stays inside a temp LaunchAgents dir with an injected launchctl and identity.
 
 /** The pid of a router the test may signal: its own process, reparented so its exit is observed. */
-function shortLivedRouter(): number {
-  const script = 'const c = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { detached: true, stdio: "ignore" }); c.unref(); console.log(c.pid)';
+function shortLivedRouter(code = "setTimeout(() => {}, 60_000)"): number {
+  const script = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(code)}], { detached: true, stdio: "ignore" }); c.unref(); console.log(c.pid)`;
   return Number(execFileSync(process.execPath, ["-e", script], { encoding: "utf8" }).trim());
 }
 
 /** The pid launchd reports after the drain. Never signalled: only its identity is asked. */
 const RELAUNCHED_PID = 4_194_303;
 
-async function relaunched(t: TestContext, answers: RouterIdentity[], budgetMs: number): Promise<{ result: string; asked: Array<number | null> }> {
+async function relaunched(t: TestContext, answers: RouterIdentity[], budgetMs: number, extra: { code?: string; opts?: Partial<RestartOptions> } = {}): Promise<{ result: string; asked: Array<number | null> }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-relaunch-"));
   const keys = ["CLAUDERIPPLE_LAUNCH_AGENTS_DIR", "CLAUDERIPPLE_LAUNCHD_LABEL"] as const;
   const saved = keys.map((key) => [key, process.env[key]] as const);
@@ -107,7 +107,9 @@ async function relaunched(t: TestContext, answers: RouterIdentity[], budgetMs: n
   const home = path.join(dir, "home");
   fs.mkdirSync(path.dirname(plistPath()), { recursive: true });
   fs.writeFileSync(plistPath(), renderPlist({ program: process.execPath, home, stdoutLog: path.join(home, "launchd.log") }));
-  const draining = shortLivedRouter();
+  const draining = shortLivedRouter(extra.code);
+  // A router with SIGTERM handlers must have installed them before the restart signals it.
+  if (extra.code) await new Promise((resolve) => setTimeout(resolve, 400));
   t.after(() => {
     try { process.kill(draining, "SIGKILL"); } catch { /* already exited */ }
     for (const [key, value] of saved) {
@@ -134,9 +136,36 @@ async function relaunched(t: TestContext, answers: RouterIdentity[], budgetMs: n
     return pending.length > 1 ? pending.shift()! : pending[0]!;
   };
   // A virtual clock: the budget is spent by the sleeps, never by the test.
-  const result = restartAgent(home, { waitMs: 5_000, identityWait: { budgetMs, pollMs: 10, now: () => clock, sleep: (ms) => { clock += ms; } } }, run, identity);
+  const result = restartAgent(home, { waitMs: 5_000, restartState: () => null, identityWait: { budgetMs, pollMs: 10, now: () => clock, sleep: (ms) => { clock += ms; } }, ...extra.opts }, run, identity);
   return { result, asked };
 }
+
+// ---- restart: a router waiting for Antigravity agent turns before its drain (2026-12-10) -----
+//
+// The router waits up to 30 min for agy turns before draining; the restart's own 120 s budget would
+// call such a restart failed while the router still serves. These routers ignore their first SIGTERM.
+
+/** A router that ignores the first SIGTERM (it waits for agy turns), drains on a second, and ends by itself after `ms`. */
+const waitingRouter = (ms: number): string => `let n = 0; process.on("SIGTERM", () => { if (++n >= 2) process.exit(0); }); setTimeout(() => process.exit(0), ${ms});`;
+
+test("a restart follows the router's wait for agy turns past its own budget, and says what it waits for", async (t) => {
+  const said: string[] = [];
+  const { result } = await relaunched(t, ["ours"], 1_000, { code: waitingRouter(2_500), opts: {
+    waitMs: 1_000, onProgress: (m) => said.push(m),
+    restartState: () => ({ agyTurns: 1, waiting: { since: Date.now(), until: Date.now() + 60_000, agyTurns: 1 } }),
+  } });
+  assert.equal(result, "drained", "not failed at its 1 s budget while the router waited");
+  assert.match(said[0] ?? "", /^waiting for 1 Antigravity agent turn\(s\) to finish before draining… \d+s \(up to 1 min more; `clauderipple restart --force` drains now\)$/);
+});
+
+test("restart --force makes a waiting router drain now", async (t) => {
+  const t0 = Date.now();
+  const { result } = await relaunched(t, ["ours"], 1_000, { code: waitingRouter(60_000), opts: {
+    waitMs: 4_000, force: true, restartState: () => ({ agyTurns: 1, waiting: { since: Date.now(), until: Date.now() + 60_000, agyTurns: 1 } }),
+  } });
+  assert.equal(result, "drained");
+  assert.ok(Date.now() - t0 < 3_500, "its second SIGTERM ended the wait");
+});
 
 const askedAboutRelaunched = (asked: Array<number | null>): number => asked.filter((pid) => pid === RELAUNCHED_PID).length;
 

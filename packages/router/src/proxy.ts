@@ -56,6 +56,7 @@ import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
+import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
@@ -682,6 +683,11 @@ export class Proxy {
     const cfg = this.deps.config().providers[name];
     if (!cfg || cfg.type !== "grok") return Promise.resolve([]);
     return this.grok(name, cfg).usage();
+  }
+
+  /** Every Antigravity agent turn in progress, main and worker alike: what a graceful restart waits for. */
+  agyTurns(): AgyTurnInfo[] {
+    return [...this.agyPools.values()].flatMap((pool) => [...pool.turns]);
   }
 
   /** An Antigravity agent provider's Gemini quota (`agy usage`), for the limits rows. Empty otherwise. */
