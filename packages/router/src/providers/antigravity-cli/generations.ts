@@ -5,7 +5,8 @@
 // of its own agent loop. Each call ("generation") is a row of agy's conversation database (measured
 // 2026-12-09, agy 1.5.27; an undocumented format, read-only here):
 //   ~/.gemini/antigravity-cli/conversations/<agy session id>.db   SQLite, WAL, written as agy works
-//   steps(idx, step_type, status, metadata, …)   step_type 15 = one model call, status 3 = finished
+//   steps(idx, step_type, status, metadata, …)   step_type 15 = one model call, status 3 = finished,
+//     6 = interrupted (5 of 321 calls in 50 real databases, 2026-12-09, all with usage; 2 = running)
 //     metadata (protobuf): 1 = start {1: seconds, 2: nanos}, 7 = end (same shape),
 //       9 = usage {2: input (uncached), 5: cache read, 3: output (= 9 thinking-less output + 10 thoughts)},
 //       20 = {2: this step's idx, 3: its gen_metadata idx}
@@ -39,6 +40,8 @@ export type AgyGeneration = {
   output: number;
   startMs: number;
   endMs: number;
+  /** The call was interrupted (status 6) rather than finished (status 3). */
+  interrupted?: true;
 };
 
 /** Where agy keeps its conversations for this user. */
@@ -124,7 +127,7 @@ function timestampMs(fields: Fields, field: number): number | null {
 }
 
 /** A finished call's step metadata without its model; null when it is not the measured shape. */
-export type StepUsage = Omit<AgyGeneration, "model">;
+export type StepUsage = Omit<AgyGeneration, "model" | "interrupted">;
 
 export function decodeStepMetadata(step: number, bytes: Uint8Array): StepUsage | null {
   const top = protoFields(bytes);
@@ -231,15 +234,27 @@ function readCalls(file: string, floor: number, seen: ReadonlySet<number>): Read
     const model = db.prepare("SELECT data FROM gen_metadata WHERE idx = ?");
     for (const row of rows) {
       if (typeof row.idx !== "number" || seen.has(row.idx)) continue;
-      if (row.status !== 3) continue;
-      if (!(row.metadata instanceof Uint8Array)) return { generations, unusable: `step ${row.idx} has no metadata` };
+      // 3 = finished; 6 = interrupted (a cancelled or failed call): terminal too, and agy still
+      // measured what it spent. Anything else (running, not started) is left for a later read.
+      if (row.status !== 3 && row.status !== 6) continue;
+      const interrupted = row.status === 6;
+      // An interrupted call may have been cut before its usage or end time was written: that is no
+      // token count to account for, not a sign the format changed, so it is skipped without
+      // stopping the turn's reading (what it spent, if anything, stays on the turn's own row).
+      if (!(row.metadata instanceof Uint8Array)) {
+        if (interrupted) continue;
+        return { generations, unusable: `step ${row.idx} has no metadata` };
+      }
       const usage = decodeStepMetadata(row.idx, row.metadata);
-      if (!usage) return { generations, unusable: `step ${row.idx} is not the measured shape` };
+      if (!usage) {
+        if (interrupted) continue;
+        return { generations, unusable: `step ${row.idx} is not the measured shape` };
+      }
       const data = (model.get(usage.gen) as { data?: unknown } | undefined)?.data;
       if (data === undefined) continue;
       const name = data instanceof Uint8Array ? decodeGenModel(data) : null;
       if (!name) return { generations, unusable: `gen_metadata ${usage.gen} names no model` };
-      generations.push({ ...usage, model: name });
+      generations.push({ ...usage, model: name, ...(interrupted ? { interrupted: true as const } : {}) });
     }
     return { generations };
   } catch (error) {
@@ -392,7 +407,7 @@ export function callRecord(turn: Pick<RequestRecord, "kind" | "source" | "provid
     ...(turn.conversation !== undefined ? { conversation: turn.conversation } : {}),
     ...(turn.subagent ? { subagent: true as const } : {}),
     usage: { input: call.input, cached: call.cached, output: call.output },
-    note: `agy call ${call.n} (step ${call.step})`,
+    note: `agy call ${call.n} (step ${call.step}${call.interrupted ? ", interrupted" : ""})`,
   };
 }
 

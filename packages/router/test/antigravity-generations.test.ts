@@ -183,6 +183,27 @@ test("a call still running, or whose model row is not written yet, is reported o
   assert.equal(calls[2]!.model, "gemini-4-hydrogen");
 });
 
+test("an interrupted call (status 6) with usage is a call of its own, marked in its row; one without usable metadata is skipped without stopping the turn", async () => {
+  const db = conversation();
+  db.create();
+  const { w, calls, warnings } = watch(db.file, true);
+  db.call(100);
+  db.call(21202, { status: 6 });
+  db.call(7, { status: 6, bytes: Uint8Array.from([0xff, 0xff]) });
+  db.call(30);
+  assert.equal(w.poll(), true);
+  assert.deepEqual(calls.map((c) => [c.n, c.input, c.interrupted === true]), [[1, 100, false], [2, 21202, true], [3, 30, false]]);
+  assert.equal(warnings.length, 0);
+  assert.equal(w.poll(), true);
+  assert.equal(calls.length, 3, "an interrupted call is terminal: read once");
+  const summary = await w.finish();
+  assert.deepEqual(summary.sum, { input: 21332, cached: 0, output: 12 });
+  const turn = { kind: "messages", source: "agy-gemini-4-neon", provider: "agy", stream: true } as const;
+  assert.equal(callRecord(turn, calls[1]!, "x").note, "agy call 2 (step 1, interrupted)");
+  assert.equal(callRecord(turn, calls[0]!, "y").note, "agy call 1 (step 0)");
+  assert.deepEqual(callRecord(turn, calls[1]!, "x").usage, { input: 21202, cached: 0, output: 4 });
+});
+
 test("a row that is not the measured shape stops the watch for the turn; the calls before it stand", () => {
   const db = conversation();
   db.create();

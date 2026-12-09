@@ -1091,6 +1091,20 @@ test("a turn whose calls cannot all be read keeps what they missed on its own ro
   }
 });
 
+test("a cancelled turn keeps the tokens of its interrupted call: it is reported with the finished one and the turn's row totals both", async () => {
+  const r = callRig();
+  const cwd = workdir();
+  try {
+    const gone = await serve(r.adapter, request(cwd, [user("calls cancelled")], { stream: true }), { who: r.who("s-c"), abortAfterMs: 600 });
+    assert.equal(gone.outcome.status, 0);
+    assert.deepEqual(r.calls.map((c) => [c.n, c.input, c.output, c.interrupted === true]), [[1, 100, 7, false], [2, 21202, 546, true]]);
+    assert.deepEqual(gone.outcome.calls, { n: 2, total: { input: 21302, cached: 0, output: 553 } });
+    assert.equal(gone.outcome.usage, undefined, "agy reports no totals for a cancelled prompt, so nothing is left over");
+  } finally {
+    await r.close();
+  }
+});
+
 test("a warm turn agy does not report is not shown as the previous turn's size; images and Claude Code's own request do not inflate the estimate", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

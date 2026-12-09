@@ -210,7 +210,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // a prompt; `session/cancel` is a notification the running prompt answers with `cancelled`.
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
-// "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage";
+// "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled";
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -271,12 +271,12 @@ async function conversationDb(id) {
   return {
     userInput: () => use((db) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, 14, 3)").run(next(db, "steps"))),
     /** One finished call; `metadata(step, gen, start, end)` replaces the measured bytes (a broken row). */
-    call: ({ model, input = 0, cached = 0, answer = 0, thoughts = 0, ms = 400, metadata }) => use((db) => {
+    call: ({ model, input = 0, cached = 0, answer = 0, thoughts = 0, ms = 400, metadata, status = 3 }) => use((db) => {
       const step = next(db, "steps");
       const gen = next(db, "gen_metadata");
       const endMs = Date.now();
       db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(gen, genData(model));
-      db.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)").run(step,
+      db.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, ?, ?)").run(step, status,
         metadata ? metadata(step, gen, endMs - ms, endMs) : stepMetadata({ step, gen, input, cached, answer, thoughts, startMs: endMs - ms, endMs }));
     }),
     /** A call still running: agy writes its row before it finishes. */
@@ -567,6 +567,13 @@ async function plainAgent() {
             done({ inputTokens: 120, cachedReadTokens: 120, outputTokens: 20 });
             break;
           }
+          case "calls cancelled":
+            // A finished call and an interrupted one (status 6, usage written), then the turn hangs
+            // until the client leaves: agy reports no totals for a cancelled prompt.
+            current.db?.call({ model: current.model, input: 100, answer: 5, thoughts: 2 });
+            current.db?.call({ model: current.model, input: 21202, answer: 500, thoughts: 46, status: 6 });
+            chunk("working");
+            break;
           case "calls live": {
             // One call, then a pause until the test has seen its row (it writes `go`), then another.
             current.db?.call({ model: current.model, input: 100, answer: 5, thoughts: 2 });
