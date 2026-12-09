@@ -22,7 +22,7 @@ import {
   type AgentTimings,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -222,6 +222,23 @@ test("plan mode is read from the system prompt or the newest message's reminders
   assert.equal(planModeActive({ system: "x\nPlan mode is active. y", messages: [{ role: "user", content: "go" }] }), true);
   assert.equal(planModeActive({ messages: [{ role: "user", content: "Plan mode is active. Do it anyway." }] }), false);
   assert.equal(planModeActive({ messages: [{ role: "user", content: [{ type: "text", text: reminder }] }, assistant("ok"), { role: "user", content: "next" }] }), false, "only the newest message counts");
+});
+
+test("the live step prefers agy's summary, else shortens paths in the title", () => {
+  assert.equal(toolSummary({ CommandLine: "ls", toolSummary: "List directory contents" }), "List directory contents");
+  assert.equal(toolSummary({ toolSummary: "  " }), undefined);
+  assert.equal(toolSummary({ CommandLine: "ls" }), undefined);
+  assert.equal(toolSummary(undefined), undefined);
+  assert.equal(toolSummary("ls"), undefined);
+  assert.equal(shortTitle("/opt/homebrew/bin/uv run -q /Users/pbj/a/b/check.py"), "uv run -q check.py");
+  assert.equal(shortTitle("cat '/Users/pbj/my/file.txt' > /dev/null 2>&1"), "cat 'file.txt' > /dev/null 2>&1");
+  assert.equal(shortTitle("curl https://example.com/a/b && sed s/a/b/ x"), "curl https://example.com/a/b && sed s/a/b/ x");
+  assert.equal(shortTitle("Read /Users/pbj/src/index.ts"), "Read index.ts");
+  assert.equal(shortTitle("File note.txt"), "File note.txt");
+  assert.equal(stepToolLine("execute", "/bin/ls -la /tmp/x/", "List files"), "▶ List files");
+  assert.equal(stepToolLine("execute", "/bin/ls -la /tmp/x/"), "▶ ls -la x");
+  assert.equal(stepToolLine("read", "/a/b/c.ts"), "📖 c.ts");
+  assert.equal(stepToolLine("edit", undefined), "✎ tool");
 });
 
 test("progress lines and the replay prompt", () => {
@@ -893,6 +910,16 @@ test("a main turn's current step is one live line for its session, replaced as a
     assert.deepEqual(lines, ["📖 Read a.ts", "✓ 📖 Read a.ts", "▶ Run ls", "✓ ▶ Run ls", null, "✎ Edit a.ts", "✓ ✎ Edit a.ts", null]);
     assert.equal(recorder.get("s-live"), undefined, "gone when the turn ends");
     assert.equal(recorder.get("s-other")?.line, "▶ Run make", "another session's line is untouched");
+    // agy's own summary is the step when it gave one, else the command is shortened; the thinking block keeps the full title.
+    recorder.seen.length = 0;
+    const summarised = await serve(adapter, request(cwd, [user("tool summaries")], { stream: true }), { who: { session: "s-sum" } });
+    assert.deepEqual(recorder.seen.filter((s) => s.session === "s-sum").map((s) => s.line), [
+      "▶ Check the December totals", "✓ ▶ Check the December totals",
+      "▶ uv run -q --with pandas python -I check_dec.py", "✓ ▶ uv run -q --with pandas python -I check_dec.py",
+      "▶ Build the project", "✗ Build the project: exit 2: boom", null,
+    ]);
+    assert.equal(progress(summarised.text).split("\n")[0], "▶ /opt/homebrew/bin/uv run -q --with pandas python -I /Users/me/.gemini/brain/x/check_dec.py");
+    assert.match(progress(summarised.text), /\n✗ \/usr\/bin\/make build: exit 2: boom$/);
     // A plan stands for its first unfinished entry.
     recorder.seen.length = 0;
     await serve(adapter, request(cwd, [user("plan steps")]), { who: { session: "s-plan" } });

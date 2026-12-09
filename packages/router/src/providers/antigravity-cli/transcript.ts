@@ -322,6 +322,32 @@ export function toolLine(kind: unknown, title: unknown): string {
   return `${icon} ${oneLine(typeof title === "string" && title ? title : "tool")}`;
 }
 
+/**
+ * agy's own short description of a tool call: `rawInput.toolSummary` (measured with agy 1.5.x: every
+ * tool's arguments carry it, e.g. "List directory contents" for a `run_command`), else undefined.
+ */
+export function toolSummary(rawInput: unknown): string | undefined {
+  const summary = rawInput && typeof rawInput === "object" ? (rawInput as { toolSummary?: unknown }).toolSummary : undefined;
+  return typeof summary === "string" && summary.trim() ? summary : undefined;
+}
+
+/**
+ * A title with every absolute path inside it cut to its last segment, so a command's executable
+ * (`/opt/homebrew/bin/uv run …` becomes `uv run …`) and its file arguments read at a glance. URLs,
+ * `/dev/…` and the middle of a word (`s/a/b/`) are left alone.
+ */
+export function shortTitle(title: string): string {
+  return title.replace(/(?<![\w.~:/\\-])\/(?!dev\/)[\w.@+~-][^\s'"`;|&<>()]*/g, (path) => {
+    const name = path.split("/").filter(Boolean).at(-1);
+    return name ?? path;
+  });
+}
+
+/** The live step for a tool call: agy's summary when it gave one, else the shortened title; icon kept. */
+export function stepToolLine(kind: unknown, title: unknown, summary?: string): string {
+  return toolLine(kind, summary ?? (typeof title === "string" ? shortTitle(title) : title));
+}
+
 /** A tool call that failed: its title and the first line of the error agy reported. */
 export function failedLine(title: string, error: string): string {
   const first = error.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";

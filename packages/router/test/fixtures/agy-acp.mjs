@@ -357,6 +357,21 @@ async function plainAgent() {
             chunk("Tests failed.");
             done();
             break;
+          case "tool summaries": {
+            // agy 1.5.x puts its own short description in `rawInput.toolSummary` (measured, real agy);
+            // the title of a command is the raw command line.
+            const long = "/opt/homebrew/bin/uv run -q --with pandas python -I /Users/me/.gemini/brain/x/check_dec.py";
+            update({ sessionUpdate: "tool_call", toolCallId: "t13", title: long, kind: "execute", status: "in_progress",
+              rawInput: { CommandLine: long, WaitMsBeforeAsync: 5000, toolSummary: "Check the December totals" } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t13", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "t14", title: long, kind: "execute", status: "completed", rawInput: { CommandLine: long } });
+            update({ sessionUpdate: "tool_call", toolCallId: "t15", title: "/usr/bin/make build", kind: "execute", status: "in_progress",
+              rawInput: { CommandLine: "/usr/bin/make build", toolSummary: "Build the project" } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t15", status: "failed", content: [{ type: "content", content: { type: "text", text: "exit 2: boom" } }] });
+            chunk("Done.");
+            done();
+            break;
+          }
           case "text tool text":
             chunk("First.");
             update({ sessionUpdate: "tool_call", toolCallId: "t8", title: "Read a.ts", kind: "read", status: "completed" });

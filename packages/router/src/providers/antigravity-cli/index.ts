@@ -31,7 +31,7 @@ import { stepLine, type AgentProgress } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactionPrompt, digestTurns, extractTask, failedLine, failureText, historyOf, newestUserIndex,
-  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, taskImages, toolLine, type Turn,
+  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, shortTitle, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -323,9 +323,17 @@ class Reply {
 
   /** Progress lines go into a thinking block, one per line, never into the answer text. */
   line(...lines: string[]): void {
+    this.report(lines, stepLine(lines));
+  }
+
+  /** A progress line whose live step is `step` (a shorter form of it) while the thinking block keeps `line`. */
+  stepped(line: string, step: string): void {
+    this.report([line], step);
+  }
+
+  private report(lines: string[], step: string | undefined): void {
     const continuing = this.blocks.at(-1)?.type === "thinking";
     this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
-    const step = stepLine(lines);
     if (step) {
       this.step = step;
       this.onStep?.(step);
@@ -822,7 +830,15 @@ export class AntigravityAgentAdapter {
     session.prompt(blocks).then((answer) => events.push({ answer }), (error) => events.push({ error }));
     // The tool whose line the band's live step currently shows; any other step replaces it.
     let shown: string | undefined;
-    const sighted = (id: string, kind: unknown, title: unknown): void => {
+    // What the live step says of a tool: agy's own short summary when it gave one, else its title
+    // shortened; the thinking block keeps the full title.
+    const kinds = new Map<string, unknown>();
+    const summaries = new Map<string, string>();
+    const stepOf = (id: string): string => stepToolLine(kinds.get(id), seen.get(id), summaries.get(id));
+    const sighted = (id: string, kind: unknown, title: unknown, rawInput?: unknown): void => {
+      const summary = toolSummary(rawInput);
+      if (summary) summaries.set(id, summary);
+      if (kind !== undefined && kind !== null) kinds.set(id, kind);
       if (seen.has(id)) {
         if (typeof title === "string" && title) seen.set(id, title);
         return;
@@ -830,8 +846,15 @@ export class AntigravityAgentAdapter {
       seen.set(id, typeof title === "string" && title ? title : "tool");
       act();
       flush();
-      reply.line(toolLine(kind, title));
+      reply.stepped(toolLine(kind, title), stepOf(id));
       shown = id;
+    };
+    const failure = (update: { toolCallId: string }): void => {
+      const error = failureText(update as { content?: unknown; rawOutput?: unknown });
+      const title = seen.get(update.toolCallId)!;
+      const summary = summaries.get(update.toolCallId);
+      reply.stepped(failedLine(title, error), failedLine(summary ?? shortTitle(title), error));
+      shown = update.toolCallId;
     };
     // A tool that completes or fails while it is the live step ends it: agy may now reason silently,
     // and the band must not keep showing a finished command.
@@ -886,10 +909,10 @@ export class AntigravityAgentAdapter {
           if (event.decision === "allow") {
             act();
             this.log.info(`agy ${this.name}: allowed ${title}`);
-            reply.line(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`);
+            reply.stepped(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, `✓ allowed: ${shortTitle(String(title)).replace(/\s+/g, " ").slice(0, 200)}`);
           } else {
             this.log.info(`agy ${this.name}: denied ${title} (${session.currentMode} mode)`);
-            reply.line(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`);
+            reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, `✗ denied: ${shortTitle(String(title)).replace(/\s+/g, " ").slice(0, 200)}`);
           }
           shown = event.permission.toolCall?.toolCallId;
           continue;
@@ -911,20 +934,18 @@ export class AntigravityAgentAdapter {
             break;
           }
           case "tool_call":
-            sighted(update.toolCallId, update.kind, update.title);
+            sighted(update.toolCallId, update.kind, update.title, update.rawInput);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
-              reply.line(failedLine(seen.get(update.toolCallId)!, failureText(update)));
-              shown = update.toolCallId;
+              failure(update);
             }
             settled(update);
             break;
           case "tool_call_update":
-            sighted(update.toolCallId, update.kind, update.title);
+            sighted(update.toolCallId, update.kind, update.title, update.rawInput);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
-              reply.line(failedLine(seen.get(update.toolCallId)!, failureText(update)));
-              shown = update.toolCallId;
+              failure(update);
             }
             settled(update);
             break;
