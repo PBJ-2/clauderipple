@@ -463,6 +463,23 @@ function usageOf(answer: PromptResponse): RequestUsage | undefined {
   return { input: n(u.inputTokens), cached: n(u.cachedReadTokens), output: n(u.outputTokens) };
 }
 
+/** A flat figure for one image handed to agy (a screenshot's pixels cost about this, whatever its bytes). */
+const IMAGE_TOKENS = 1500;
+
+/**
+ * Rough tokens of what a prompt hands agy: its text (4 characters a token) plus `IMAGE_TOKENS` per
+ * image. Claude Code's system prompt, tool schemas and the images' base64 never reach agy, so none of
+ * it counts.
+ */
+export function handedTokens(blocks: ContentBlock[]): number {
+  let tokens = 0;
+  for (const block of blocks) {
+    if (block.type === "text") tokens += Math.ceil(block.text.length / 4);
+    else if (block.type === "image") tokens += IMAGE_TOKENS;
+  }
+  return tokens;
+}
+
 /**
  * What Claude Code is told a turn used. agy's PromptResponse `usage` sums every model call of the
  * turn (one question measured 195k input + 3.5M cached), which Claude Code would read as the size
@@ -659,6 +676,14 @@ export class AntigravityAgentAdapter {
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);
 
+      // agy reports `usage_update.used` once per prompt, when the prompt ends (measured 2026-12-09, agy
+      // 1.5.x, Gemini 4 Hydrogen: 14180 after the first prompt, 14291 after the second; `used` is the
+      // conversation's current context, equal to the PromptResponse's totalTokens). Between prompts the
+      // session keeps the last figure, so it is cleared here: a turn agy does not report must not show the
+      // previous turn's size as its own. Such a turn falls back to what the conversation held before
+      // (nothing after a replay) plus an estimate of what this prompt hands agy.
+      const before = replay ? 0 : session.used ?? reply.startInput;
+      session.used = undefined;
       prompting = true;
       const end = await this.prompt(session, blocks, reply, signal, decision, () => { acted = true; });
       if (end.kind === "cancelled") {
@@ -678,7 +703,7 @@ export class AntigravityAgentAdapter {
         store.update(key, session.sessionId!, { historyDigest: digestTurns(after), ...(session.used !== undefined ? { used: session.used } : {}) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
-      const shown = contextUsage(session.used, reply.text, estimateTokens(json as unknown as AnthropicRequest));
+      const shown = contextUsage(session.used, reply.text, before + handedTokens(blocks));
       reply.done(shown);
       this.pool.done(key, session);
       const seconds = Math.round((Date.now() - t0) / 1000);

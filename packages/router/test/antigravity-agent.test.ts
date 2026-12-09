@@ -881,13 +881,38 @@ test("a turn whose agy calls add up to millions of tokens tells the client the c
     assert.deepEqual(assertBlocksWellFormed(streamed.text), ["thinking", "text"]);
     const buffered = JSON.parse((await serve(adapter, request(cwd, [user("big turn")]), { who: { session: "s-2" } })).text) as { usage: unknown };
     assert.deepEqual(buffered.usage, expected);
-    // No usage_update (an older agy): the request's own estimate plus the answer's.
+    // No usage_update (an older agy): an estimate of the text agy is handed (18 characters: 5 tokens) plus the answer's.
     const json = request(cwd, [user("big turn no report")]);
     const silent = await serve(adapter, json, { who: { session: "s-3" } });
     const usage = (JSON.parse(silent.text) as { usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number } }).usage;
     assert.equal(usage.output_tokens, 3);
-    assert.equal(usage.input_tokens, estimateTokens(json as never));
-    assert.ok(usage.input_tokens < 5000 && usage.cache_read_input_tokens === 0);
+    assert.equal(usage.input_tokens, 5);
+    assert.ok(usage.cache_read_input_tokens === 0);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a warm turn agy does not report is not shown as the previous turn's size; images and Claude Code's own request do not inflate the estimate", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("usage")], { stream: true }));
+    const out1 = Math.ceil(answer(first.text).length / 4);
+    assert.equal((frames(first.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number }).input_tokens + out1, 5000);
+    // The second turn is warm and agy sends no usage_update: the 5000 agy reported last turn plus the
+    // 4 characters handed now (1 token), never 5000 again as this turn's own figure.
+    const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
+    assert.match(second.outcome.note, /warm session/);
+    const delta = frames(second.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number; output_tokens: number };
+    assert.equal(delta.input_tokens, 5001);
+    assert.ok(delta.input_tokens + delta.output_tokens > 5000, "the conversation grew; the old figure is not repeated");
+    // A screenshot turn: 4 MB of base64 and a large system prompt are Claude Code's, not agy's. One image is 1500 tokens.
+    const shot = request(cwd, [{ role: "user", content: [{ type: "text", text: "big turn no report" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(4_000_000) } }] }], { system: [...(request(cwd, []).system as unknown[]), { type: "text", text: "s".repeat(400_000) }] });
+    const imaged = await serve(adapter, shot, { who: { session: "s-img" } });
+    const usage = (JSON.parse(imaged.text) as { usage: { input_tokens: number } }).usage;
+    assert.equal(usage.input_tokens, 5 + 1500);
+    assert.ok(estimateTokens(shot as never) > 1_000_000, "the old estimate counted the base64");
   } finally {
     await pool.close();
   }
