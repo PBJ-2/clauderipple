@@ -9,7 +9,7 @@ import * as launchd from "./launchd.ts";
 import * as schtasks from "./schtasks.ts";
 import * as systemd from "./systemd.ts";
 import type { AgentRemove, AgentRestart, AgentStart, AgentStop, Ownership } from "./ownership.ts";
-import { type RestartState, type RouterIdentity, adminUrl, awaitIdentity, probeRouter, readRestartState, restartProgress, routerIdentity } from "./router-state.ts";
+import { type AgyWaitOptions, type RestartState, type RouterIdentity, adminUrl, awaitIdentity, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
 import { runtime } from "./runtime.ts";
 import { windowsPowerShellEnv } from "./windows-powershell.ts";
 
@@ -204,10 +204,8 @@ export type WindowsRouterOps = {
   alive?(pid: number): boolean;
   /** Whether the registered task has a running instance. */
   running(): boolean;
-  /** POST /api/shutdown on this installation's admin port; `force` drains without waiting for agy turns. */
-  shutdown(force?: boolean): boolean;
-  /** The router's word on the Antigravity agent turns it waits for before draining (`GET /api/restart`). */
-  restartState?(): RestartState | null;
+  /** POST /api/shutdown on this installation's admin port. */
+  shutdown(): boolean;
   stopTask(): StopResult;
   /** This home's launcher PowerShell, the one process the #131 bridge may end; null if not proven. */
   launcherPid(): number | null;
@@ -218,20 +216,16 @@ export type WindowsRouterOps = {
   sleep(ms: number): void;
 };
 
-/**
- * Waits until the identity of the instance we asked to drain satisfies `done`. While that router
- * waits for Antigravity agent turns before its drain, the budget follows its wait (restartProgress).
- */
-function waitForRouter(ops: Pick<WindowsRouterOps, "identity" | "now" | "sleep" | "restartState">, expectedPid: number | null, done: (id: RouterIdentity) => boolean, budgetMs: number, onProgress?: (msg: string) => void): boolean {
+/** Waits until the identity of the instance we asked to drain satisfies `done`. */
+function waitForRouter(ops: Pick<WindowsRouterOps, "identity" | "now" | "sleep">, expectedPid: number | null, done: (id: RouterIdentity) => boolean, budgetMs: number, onProgress?: (msg: string) => void): boolean {
   const t0 = ops.now();
-  let deadline = t0 + budgetMs;
   let lastTick = 0;
-  while (ops.now() < deadline) {
+  while (ops.now() - t0 < budgetMs) {
     if (done(ops.identity(expectedPid))) return true;
     const s = Math.floor((ops.now() - t0) / 1000);
     if (s >= 5 && s !== lastTick && s % 5 === 0) {
       lastTick = s;
-      deadline = restartProgress(s, t0, deadline, ops.restartState?.() ?? null, onProgress, ops.now());
+      onProgress?.(`draining… ${s}s (waiting for in-flight model calls)`);
     }
     ops.sleep(1_000);
   }
@@ -243,10 +237,10 @@ function waitForRouter(ops: Pick<WindowsRouterOps, "identity" | "now" | "sleep" 
  * exited: one status that times out reads as "absent" while the router is still serving, and a
  * start then finds it running and does nothing, leaving no router once it finishes draining.
  */
-function drainUnsupervised(ops: WindowsRouterOps, waitMs: number, onProgress?: (msg: string) => void, force?: boolean): boolean {
+function drainUnsupervised(ops: WindowsRouterOps, waitMs: number, onProgress?: (msg: string) => void): boolean {
   const pid = ops.unsupervisedPid?.() ?? null;
   if (pid === null) return false;
-  if (!(force ? ops.shutdown(true) : ops.shutdown())) return false;
+  if (!ops.shutdown()) return false;
   const gone = (id: RouterIdentity) => id !== "unsupervised" && !(ops.alive?.(pid) ?? false);
   return waitForRouter(ops, null, gone, waitMs, onProgress);
 }
@@ -303,7 +297,7 @@ export function stopWindowsRouter(ops: WindowsRouterOps, waitMs = 120_000): Stop
 /** How long a replacement router is given to answer before its identity stands as unknown. */
 const SUCCESSOR_BUDGET_MS = 15_000;
 
-export function restartWindowsRouter(ops: WindowsRouterOps, opts: { waitMs?: number; onProgress?: (msg: string) => void; force?: boolean } = {}): RestartResult {
+export function restartWindowsRouter(ops: WindowsRouterOps, opts: { waitMs?: number; onProgress?: (msg: string) => void } = {}): RestartResult {
   const owner = ops.owner();
   if (owner.state === "other") return "other-installation";
   if (owner.state === "unknown") return "ownership-unknown";
@@ -329,10 +323,10 @@ export function restartWindowsRouter(ops: WindowsRouterOps, opts: { waitMs?: num
   if (targetPid === null && !unsupervised) return "identity-unknown";
   // Still draining: a second router would only fight it for the port, so this is a failure.
   if (unsupervised) {
-    if (!drainUnsupervised(ops, opts.waitMs ?? 120_000, opts.onProgress, opts.force)) return "failed";
+    if (!drainUnsupervised(ops, opts.waitMs ?? 120_000, opts.onProgress)) return "failed";
     if (ops.identity(targetPid) === "other") return "other-installation";
   } else {
-    if (!(opts.force ? ops.shutdown(true) : ops.shutdown())) return "failed";
+    if (!ops.shutdown()) return "failed";
     if (!waitForRouter(ops, targetPid, (id) => id !== "ours", opts.waitMs ?? 120_000, opts.onProgress)) return "failed";
   }
   const again = ops.owner();
@@ -374,8 +368,7 @@ function windowsOps(home: string): WindowsRouterOps {
     unsupervisedPid: () => probeRouter(home, { expectedPid: null }).pid,
     alive: isAlive,
     running: () => schtasks.agentState(schtasks.taskName()) === "running",
-    shutdown: (force) => askShutdown(home, force === true),
-    restartState: () => readRestartState(home),
+    shutdown: () => askShutdown(home),
     stopTask: () => schtasks.stopAgent(schtasks.taskName(), { home }),
     launcherPid: () => schtasks.launcherProcessPid(home),
     stopLauncher: pid => schtasks.stopLauncherProcess(pid, home),
@@ -385,14 +378,14 @@ function windowsOps(home: string): WindowsRouterOps {
   };
 }
 
-/** Blocking POST to the router's shutdown endpoint, naming this installation; `force` skips its wait for agy turns. */
-function askShutdown(home: string, force = false): boolean {
+/** Blocking POST to the router's shutdown endpoint, naming this installation. */
+function askShutdown(home: string): boolean {
   const id = readInstallationId(home);
   const headers = id ? ` -Headers @{ 'x-clauderipple-install-id' = '${id}' }` : "";
   try {
     execFileSync(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", `Invoke-RestMethod -Method Post -Uri '${adminUrl(home)}/api/shutdown${force ? "?force=1" : ""}'${headers} -TimeoutSec 10 | Out-Null`],
+      ["-NoProfile", "-NonInteractive", "-Command", `Invoke-RestMethod -Method Post -Uri '${adminUrl(home)}/api/shutdown'${headers} -TimeoutSec 10 | Out-Null`],
       { env: windowsPowerShellEnv(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     );
     return true;
@@ -405,12 +398,35 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function restartAgent(opts: { waitMs?: number; onProgress?: (msg: string) => void; home?: string; force?: boolean } = {}): RestartResult {
+export function restartAgent(opts: { waitMs?: number; onProgress?: (msg: string) => void; home?: string } = {}): RestartResult {
   const home = opts.home ?? homeDir();
   // launchd and systemd relaunch the router themselves, so a failure there is reported as one: a
   // router started beside them would fight their next relaunch for the port.
   if (isWindows) return restartWindowsRouter(windowsOps(home), opts);
   return isLinux ? systemd.restartAgent(home, opts) : launchd.restartAgent(home, opts);
+}
+
+/** A restart's result, or "replaced": another restart replaced the router while this one waited. */
+export type RestartRouterResult = RestartResult | "replaced";
+
+/**
+ * `clauderipple restart`: first wait for the Antigravity agent turns in progress (up to 30 min,
+ * router-state.waitForAgyTurns), then the ordinary restart. The router drains at once on any
+ * shutdown request (installers stop it on a deadline of their own), so this command is where the
+ * wait lives, on every platform. It runs before restartAgent takes the service lock, so a second
+ * `restart --force`, or an install, is never refused while it waits. `force` skips the wait.
+ */
+export function restartRouter(
+  opts: { waitMs?: number; onProgress?: (msg: string) => void; home?: string; force?: boolean } = {},
+  deps: { readState?: () => RestartState | null; restart?: () => RestartResult; agyWait?: AgyWaitOptions } = {},
+): RestartRouterResult {
+  const { force, ...restartOpts } = opts;
+  const home = opts.home ?? homeDir();
+  if (!force) {
+    const end = waitForAgyTurns(deps.readState ?? (() => readRestartState(home)), { ...(opts.onProgress ? { onProgress: opts.onProgress } : {}), ...deps.agyWait });
+    if (end === "replaced") return "replaced";
+  }
+  return (deps.restart ?? (() => restartAgent(restartOpts)))();
 }
 
 /** Path to the supervisor's own definition, for status output. */

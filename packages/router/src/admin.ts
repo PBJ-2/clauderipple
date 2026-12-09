@@ -239,13 +239,14 @@ export type AdminDeps = {
   /** Test seams for the Claude subscription sign-in: the token endpoint and the browser. */
   claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
   openBrowser?: (url: string) => boolean | Promise<boolean>;
+  /** Begin a graceful drain and exit. Supplied by the router; absent in tests. */
+  shutdown?: () => void;
   /**
-   * Begin a graceful drain and exit, after any Antigravity agent turns in progress (restart-wait.ts).
-   * `force` (`?force=1`): drain now, also ending such a wait. Supplied by the router; absent in tests.
+   * The Antigravity agent turns in progress, for `GET /api/restart`: `clauderipple restart` waits
+   * until there are none before it asks for the drain. `pid` names the process answering, so a
+   * restart that waits notices when another one replaced it; `turns` is one phrase for its progress.
    */
-  shutdown?: (force?: boolean) => void;
-  /** Agy turns in progress and the restart's wait for them, for `GET /api/restart` (the CLI's progress). */
-  restartState?: () => { agyTurns: number; waiting: { since: number; until: number; agyTurns: number } | null };
+  restartState?: () => { agyTurns: number; pid: number | null; turns: string };
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -2687,15 +2688,15 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           }
         }
         // Answer before draining: the caller needs to know the request was accepted, and the
-        // drain can outlive the connection (it waits for in-flight model calls, up to 90s, and
-        // before that for Antigravity agent turns, up to 30 min, unless `force=1`).
-        const force = new URL(url, "http://127.0.0.1").searchParams.get("force") === "1";
+        // drain can outlive the connection (it waits for in-flight model calls, up to 90s).
+        // It never waits for Antigravity agent turns: `clauderipple restart` does that before it
+        // asks, because installers stop the router on a deadline of their own (§4d-iii "Restarts").
         sendJson(res, 202, { draining: true });
-        deps.shutdown(force);
+        deps.shutdown();
         return;
       }
       if (pathname === "/api/restart" && method === "GET") {
-        sendJson(res, 200, deps.restartState?.() ?? { agyTurns: 0, waiting: null });
+        sendJson(res, 200, deps.restartState?.() ?? { agyTurns: 0, pid: null, turns: "" });
         return;
       }
       if (pathname === "/api/remote" && method === "GET") {

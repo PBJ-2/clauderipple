@@ -9,7 +9,7 @@ import path from "node:path";
 import { homeDir } from "../../router/src/config.ts";
 import { BUNDLE_ID, launcherPath } from "./bundle.ts";
 import { type AgentRemove, type AgentRestart, type AgentStart, type AgentStop, type Ownership, ownerOf, plistEnvironment } from "./ownership.ts";
-import { FORCE_AFTER_MS, type IdentityWait, type RestartOptions, type RouterIdentity, awaitIdentity, readRestartState, restartProgress, routerIdentity } from "./router-state.ts";
+import { type RestartOptions, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
 import { withServiceFile } from "./service-definition.ts";
 
 /** Whose router answers this installation's admin port. Injected in tests that must not probe. */
@@ -358,9 +358,8 @@ function waitForPid(run: Launchctl, budgetMs: number, pollMs = 250): boolean {
  * launchd's KeepAlive relaunch it. Falls back to kickstart only if there is no pid or the
  * process ignores SIGTERM for longer than the drain budget.
  *
- * A router with Antigravity agent turns in progress waits for them before it drains (up to 30
- * min, restart-wait.ts); it says so on `GET /api/restart`, and the wait here follows it and reports
- * it. `force` sends a second SIGTERM a second later, which makes such a router drain at once.
+ * Antigravity agent turns are not waited for here: `clauderipple restart` waits for them before it
+ * calls this (supervisor.restartRouter), outside the service lock this holds.
  */
 export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}, run: Launchctl = launchctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
   return withServiceFile(plistPath(), run, guard => {
@@ -397,13 +396,9 @@ export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}
       return startIdle();
     }
     const t0 = Date.now();
-    let deadline = t0 + (opts.waitMs ?? 120_000);
-    const readState = opts.restartState ?? (() => readRestartState(home));
-    // The router's word is read half a second in (it has entered any wait for agy turns by then),
-    // then every 5 s with the progress line.
-    let nextLook = t0 + 500;
+    const deadline = t0 + (opts.waitMs ?? 120_000);
+    let lastTick = 0;
     let exited = false;
-    let forced = false;
     while (Date.now() < deadline) {
       try {
         process.kill(pid, 0);
@@ -411,15 +406,10 @@ export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}
         exited = true;
         break;
       }
-      // `--force`: a second SIGTERM ends the router's wait for Antigravity agent turns (a router that
-      // is not waiting ignores it), so it drains now, as every restart did before.
-      if (opts.force && !forced && Date.now() - t0 >= FORCE_AFTER_MS) {
-        forced = true;
-        try { process.kill(pid, "SIGTERM"); } catch { /* exited meanwhile */ }
-      }
-      if (Date.now() >= nextLook) {
-        nextLook = Date.now() + 5_000;
-        deadline = restartProgress(Math.floor((Date.now() - t0) / 1000), t0, deadline, forced ? null : readState(), opts.onProgress);
+      const s = Math.floor((Date.now() - t0) / 1000);
+      if (s >= 5 && s !== lastTick && s % 5 === 0) {
+        lastTick = s;
+        opts.onProgress?.(`draining… ${s}s (waiting for in-flight model calls)`);
       }
       sleepSync(250);
     }

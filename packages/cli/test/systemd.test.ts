@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import { renderUnit, unitName, unitPath, unitOwnership, installAgent, startAgent, restartAgent, stopAgent, removeAgent, agentState } from "../src/systemd.ts";
 import { desktopClaudeCodeDirs, latestDesktopClaude } from "../src/claude-auth.ts";
 import { configLibraryDir } from "../src/picker.ts";
+import { waitForAgyTurns } from "../src/router-state.ts";
+import { restartRouter } from "../src/supervisor.ts";
 
 const cli = path.resolve(import.meta.dirname, "../src/index.ts");
 // A parent can spoof process.platform for cross-platform tests, but execFile starts a native
@@ -98,7 +100,7 @@ test("per-user lifecycle: start is idempotent, restart is one systemctl restart,
     assert.equal(startAgent("/tmp/home"), "already-running");
     // A running unit is only stopped when its own id proves it is this installation's.
     const ours = () => "ours" as const;
-    assert.equal(restartAgent("/tmp/home", { restartState: () => null }, undefined, ours), "drained");
+    assert.equal(restartAgent("/tmp/home", {}, undefined, ours), "drained");
     assert.equal(stopAgent("/tmp/home", {}, undefined, ours), "stopped");
     assert.equal(removeAgent("/tmp/home", undefined, ours), "removed");
     assert.equal(fs.existsSync(file), false);
@@ -141,7 +143,7 @@ test("the replacement is waited for before its identity is judged", { skip: onWi
     const restartWith = (answers: Array<"ours" | "other" | "absent">, budgetMs: number) => {
       const pending = [...answers];
       let clock = 0;
-      return restartAgent("/tmp/home", { restartState: () => null, identityWait: { budgetMs, pollMs: 10, now: () => clock, sleep: (ms) => { clock += ms; } } }, undefined, () => (pending.length > 1 ? pending.shift()! : pending[0]!));
+      return restartAgent("/tmp/home", { identityWait: { budgetMs, pollMs: 10, now: () => clock, sleep: (ms) => { clock += ms; } } }, undefined, () => (pending.length > 1 ? pending.shift()! : pending[0]!));
     };
     // "ours" before the drain, then the successor is still starting, then it answers.
     assert.equal(restartWith(["ours", "absent", "absent", "ours"], 1_000), "drained");
@@ -149,30 +151,62 @@ test("the replacement is waited for before its identity is judged", { skip: onWi
     assert.equal(restartWith(["ours", "other", "ours"], 1_000), "other-installation");
   }));
 
-test("a restart waits for the router's Antigravity agent turns before systemd's stop (which would SIGKILL them at 120 s); --force does not", { skip: onWindows }, () =>
+// ---- `clauderipple restart` waits for Antigravity agent turns itself (2026-12-10) -------------
+//
+// The router drains at once on any shutdown request (installers stop it on their own deadline), so the
+// restart command waits for agy turns before it asks, and without holding the service lock: a
+// waiting restart once held it and a `restart --force` meanwhile failed with ELOCKED.
+
+/** A virtual clock for the wait: its sleeps advance time, the test never sleeps. */
+const virtualWait = () => {
+  let clock = 0;
+  return { now: () => clock, sleep: (ms: number) => { clock += ms; } };
+};
+
+test("restart waits for agy turns before systemd restarts the unit, and a restart --force during that wait is not locked out", { skip: onWindows }, () =>
   withFakeSystemd(WORKING_SYSTEMCTL, ({ calls }) => {
     installAgent({ program: process.execPath, args: ["/tmp/router.ts"], home: "/tmp/home" });
     assert.equal(startAgent("/tmp/home"), "started");
     const ours = () => "ours" as const;
+    const restarts = () => calls().filter((a) => a[1] === "restart").length;
     const turns = [2, 1, 0];
-    const looked: number[] = [];
     const said: string[] = [];
-    const before = calls().length;
+    let forced: string | undefined;
     const state = () => {
-      // Nothing was restarted while turns ran.
-      assert.ok(!calls().slice(before).some((a) => a[1] === "restart"));
       const n = turns.length > 1 ? turns.shift()! : turns[0]!;
-      looked.push(n);
-      return { agyTurns: n, waiting: null };
+      if (n === 2) {
+        // Nothing restarted while turns ran; and a `restart --force` from another terminal now gets the lock.
+        assert.equal(restarts(), 0);
+        forced = restartRouter({ force: true }, { restart: () => restartAgent("/tmp/home", {}, undefined, ours) });
+      }
+      return { agyTurns: n, pid: null, turns: n ? "main a1b2c3d4 3m12s" : "" };
     };
-    assert.equal(restartAgent("/tmp/home", { restartState: state, onProgress: (m) => said.push(m) }, undefined, ours), "drained");
-    assert.deepEqual(looked, [2, 1, 0]);
-    assert.match(said[0]!, /^waiting for 2 Antigravity agent turn\(s\) to finish before restarting… 0s/);
-    assert.ok(calls().slice(before).some((a) => a[1] === "restart"));
-    const forcedLooks: number[] = [];
-    assert.equal(restartAgent("/tmp/home", { force: true, restartState: () => { forcedLooks.push(1); return { agyTurns: 3, waiting: null }; } }, undefined, ours), "drained");
-    assert.deepEqual(forcedLooks, [], "--force restarts at once");
+    const result = restartRouter({ onProgress: (m) => said.push(m) }, { readState: state, restart: () => restartAgent("/tmp/home", {}, undefined, ours), agyWait: virtualWait() });
+    assert.equal(forced, "drained", "the forced restart ran during the wait");
+    assert.equal(result, "drained");
+    assert.equal(restarts(), 2);
+    assert.match(said[0]!, /^waiting for 2 Antigravity agent turn\(s\) to finish before restarting… 0s \(up to 30 min: main a1b2c3d4 3m12s; `clauderipple restart --force` restarts now\)$/);
   }));
+
+test("a restart whose router was replaced while it waited does not restart again; --force never waits", () => {
+  let restarted = 0;
+  const restart = () => { restarted++; return "drained" as const; };
+  const pids = [111, 111, 222];
+  const said: string[] = [];
+  const replaced = restartRouter({ onProgress: (m) => said.push(m) }, { readState: () => ({ agyTurns: 1, pid: pids.shift() ?? 222, turns: "" }), restart, agyWait: virtualWait() });
+  assert.equal(replaced, "replaced");
+  assert.equal(restarted, 0);
+  assert.match(said.at(-1)!, /replaced meanwhile/);
+  let looked = 0;
+  assert.equal(restartRouter({ force: true }, { readState: () => { looked++; return { agyTurns: 3, pid: 1, turns: "" }; }, restart }), "drained");
+  assert.equal(looked, 0, "--force restarts at once");
+});
+
+test("the wait for agy turns ends at its cap and then restarts, saying it cuts them", () => {
+  const said: string[] = [];
+  assert.equal(waitForAgyTurns(() => ({ agyTurns: 1, pid: 7, turns: "" }), { onProgress: (m) => said.push(m), waitMs: 60_000, ...virtualWait() }), "cap");
+  assert.match(said.at(-1)!, /^1 Antigravity agent turn\(s\) still running after 1 min; restarting now, which cuts them$/);
+});
 
 test("Linux finds the Desktop-cached CLI and the Config Library under XDG_CONFIG_HOME", { skip: notLinux }, () =>
   withFakeSystemd(WORKING_SYSTEMCTL, ({ root }) => {

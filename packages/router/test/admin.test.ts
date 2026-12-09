@@ -2737,22 +2737,22 @@ test("POST /api/shutdown accepts, then drains", async () => {
   );
 });
 
-test("POST /api/shutdown?force=1 asks for a drain now; GET /api/restart reports the agy turns a restart waits for", async () => {
-  const forced: (boolean | undefined)[] = [];
-  const waiting = { since: 1, until: 2, agyTurns: 2 };
+test("GET /api/restart reports the agy turns `clauderipple restart` waits for; the shutdown itself never waits", async () => {
+  let drains = 0;
+  const state = { agyTurns: 2, pid: 4321, turns: "main a1b2c3d4 3m12s, worker a1b2c3d4 40s" };
   await withAdmin(
     makeCfg(),
     async ({ port }) => {
+      assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), state);
+      // Agy turns running or not, a shutdown request drains at once: an installer stops the router
+      // on its own deadline and would kill a router still waiting for them.
       assert.equal((await fetch(`${base()}:${port}/api/shutdown`, { method: "POST" })).status, 202);
-      assert.equal((await fetch(`${base()}:${port}/api/shutdown?force=1`, { method: "POST" })).status, 202);
-      assert.deepEqual(forced, [false, true]);
-      const state = await fetch(`${base()}:${port}/api/restart`);
-      assert.deepEqual(await state.json(), { agyTurns: 2, waiting });
+      assert.equal(drains, 1);
     },
-    { shutdown: (force?: boolean) => void forced.push(force), restartState: () => ({ agyTurns: 2, waiting }) },
+    { shutdown: () => void drains++, restartState: () => state },
   );
   await withAdmin(makeCfg(), async ({ port }) => {
-    assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), { agyTurns: 0, waiting: null }, "a router without the hook reports nothing to wait for");
+    assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), { agyTurns: 0, pid: null, turns: "" }, "a router without the hook reports nothing to wait for");
   });
 });
 

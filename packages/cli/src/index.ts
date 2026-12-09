@@ -16,7 +16,7 @@ import { adminPort } from "../../router/src/admin.ts";
 import { CLI_WINDOW_MAX } from "../../router/src/bootstrap.ts";
 import { certsExist, certPaths, generateCerts } from "./certs.ts";
 import { applyProxyEnv, checkProxyEnv, currentProxyEnv, removeProxyEnv, settingsPath } from "./settings.ts";
-import { agentDefinitionPath, agentState, installAgent, isLinux, isSupported, isWindows, removeAgent, restartAgent, serviceOwnership, startAgent, stopAgent, supervisorName } from "./supervisor.ts";
+import { agentDefinitionPath, agentState, installAgent, isLinux, isSupported, isWindows, removeAgent, restartAgent, restartRouter, serviceOwnership, startAgent, stopAgent, supervisorName } from "./supervisor.ts";
 import { removeBundle, writeBundle } from "./bundle.ts";
 import { installTrayAgent, removeTrayAgent, trayLoginItemDecision, trayPlistPath } from "./launchd.ts";
 import { nativeSupervisor, registration, writePaths } from "./registration.ts";
@@ -741,8 +741,8 @@ function help(): void {
   app --install|--uninstall [--json]
                     a double-clickable launcher for the menu-bar app (~/Applications, Start Menu, app menu)
   start | stop | restart [--force]
-                    restart waits for Antigravity agent turns in progress (up to 30 min) before the router
-                    drains; --force drains now and cuts them
+                    restart first waits for Antigravity agent turns in progress (up to 30 min), then the
+                    router drains; --force restarts now and cuts them
   logs [-n N] [-f]
   remote [install|uninstall|status|pair]  run or manage the phone host (macOS, Windows, Linux systemd)
   remote add <ssh-host> [--port N] [--force]
@@ -841,9 +841,9 @@ async function dispatchCommand(): Promise<void> {
       break;
     }
     case "restart": {
-      // `--force`: drain now, cutting Antigravity agent turns the router would otherwise wait for (up to 30 min).
-      const r = restartAgent({ onProgress: (m) => console.log(`  ${m}`), force: flag("force") });
-      console.log(describeRestart(r));
+      // Waits for Antigravity agent turns first (up to 30 min, no service lock held); `--force` does not.
+      const r = restartRouter({ onProgress: (m) => console.log(`  ${m}`), force: flag("force") });
+      console.log(r === "replaced" ? "✓ router already restarted by another restart while this one waited" : describeRestart(r));
       if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown") process.exitCode = 1;
       break;
     }

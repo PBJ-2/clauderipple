@@ -1129,7 +1129,9 @@ async function reconcileRouter(s: Status): Promise<void> {
   if (Notification.isSupported()) new Notification({ title: L.updatedTitle(trayVersion()), body: L.updatedRestarting(from), icon: notifyIcon() }).show();
   const outputs: string[] = [];
   if (installedElsewhere || runningElsewhere) outputs.push(await runCli(["install"]));
-  outputs.push(await runCli(["restart"]));
+  // `--force`: an update does not wait (up to 30 min, with nothing on screen) for Antigravity agent
+  // turns, as the installer's own restart does not; only the `clauderipple restart` command waits.
+  outputs.push(await runCli(["restart", "--force"]));
   const out = outputs.join("\n\n");
   if (failedOutput(out)) await showFailure(L.updatedFailed, out);
   void poll();
@@ -1708,7 +1710,8 @@ async function showOutput(output: string): Promise<void> {
 }
 
 async function restartAfterFailure(): Promise<void> {
-  const out = await runCli(["restart"]);
+  // A recovery step after a failed update or start: not held up by Antigravity agent turns (see reconcileRouter).
+  const out = await runCli(["restart", "--force"]);
   void poll();
   if (failedOutput(out)) await showFailure(L.updatedFailed, out);
   else await dialog.showMessageBox({ type: "info", title: DIALOG_TITLE, message: L.routerRestarted });
@@ -1821,7 +1824,9 @@ function render(): void {
       : [
           {
             label: s ? L.restartRouter : L.startRouter,
-            click: async () => void dialog.showMessageBox({ message: s ? await runCli(["restart"]) : await startRouter() }),
+            // `--force`: the answer appears only when the CLI ends, so a wait for Antigravity agent turns
+            // (up to 30 min) would leave the click without any reaction; the menu restarts now.
+            click: async () => void dialog.showMessageBox({ message: s ? await runCli(["restart", "--force"]) : await startRouter() }),
           } as Electron.MenuItemConstructorOptions,
         ]),
     // Only offered while a ChatGPT provider has no usable credentials (own login or a reused Codex CLI login).

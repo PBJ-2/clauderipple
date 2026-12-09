@@ -158,50 +158,76 @@ export function routerIdentity(home: string = homeDir(), opts: { probe?: StatusP
   return probeRouter(home, opts).state;
 }
 
-/**
- * What a draining router says of the Antigravity agent turns it waits for before its drain
- * (`GET /api/restart`, ARCHITECTURE §4d-iii "Restarts"): how many are running, and while it waits,
- * until when at most. Null when nothing answers or an older router has no such endpoint.
- */
-export type RestartState = { agyTurns: number; waiting: { since: number; until: number; agyTurns: number } | null };
-
-export function readRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartState | null {
-  const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
-  if (!state || typeof state.agyTurns !== "number") return null;
-  const waiting = state.waiting as RestartState["waiting"] | undefined;
-  return { agyTurns: state.agyTurns, waiting: waiting && typeof waiting.until === "number" ? waiting : null };
-}
-
-/** What every supervisor's restart takes. `force`: drain now, cutting Antigravity agent turns. */
+/** What every supervisor's restart takes. */
 export type RestartOptions = {
   waitMs?: number;
   onProgress?: (msg: string) => void;
   identityWait?: IdentityWait;
-  force?: boolean;
-  /** The router's word on the agy turns it waits for; injected in tests. */
-  restartState?: () => RestartState | null;
 };
 
-/** After the router's wait for agy turns it still drains (90 s) and flushes: this much more is waited. */
-export const DRAIN_AFTER_AGY_WAIT_MS = 120_000;
-/** The longest any restart waits: the router's 30-minute wait for agy turns, then its drain. */
-export const MAX_RESTART_WAIT_MS = 30 * 60_000 + DRAIN_AFTER_AGY_WAIT_MS;
-/** When `--force` sends its second request: after the first has surely been handled. */
-export const FORCE_AFTER_MS = 1_000;
+/**
+ * What the router says of its Antigravity agent turns (`GET /api/restart`, ARCHITECTURE §4d-iii
+ * "Restarts"): how many run, which process answers (null when it does not say), and the turns as
+ * one phrase. Null when nothing answers or an older router has no such endpoint.
+ */
+export type RestartState = { agyTurns: number; pid: number | null; turns: string };
+
+export function readRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartState | null {
+  const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
+  if (!state || typeof state.agyTurns !== "number") return null;
+  const pid = Number(state.pid);
+  return { agyTurns: state.agyTurns, pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
+}
+
+/** The longest `clauderipple restart` waits for Antigravity agent turns before it restarts anyway. */
+export const AGY_WAIT_MS = 30 * 60_000;
 
 /**
- * One progress report of a restart that waits for the router to exit, at `s` seconds: while the
- * router waits for Antigravity agent turns it says how many, and the restart's deadline moves to the
- * end of that wait plus the drain (bounded by MAX_RESTART_WAIT_MS from `t0`). Returns the deadline.
+ * How a wait for Antigravity agent turns ended. "clear": none runs; "cap": AGY_WAIT_MS passed with
+ * turns still running; "replaced": the router that had them is no longer the one answering (another
+ * restart replaced it meanwhile).
  */
-export function restartProgress(s: number, t0: number, deadline: number, state: RestartState | null, onProgress?: (msg: string) => void, now = Date.now()): number {
-  if (state?.waiting && state.waiting.agyTurns > 0) {
-    const left = Math.max(1, Math.ceil((state.waiting.until - now) / 60_000));
-    onProgress?.(`waiting for ${state.waiting.agyTurns} Antigravity agent turn(s) to finish before draining… ${s}s (up to ${left} min more; \`clauderipple restart --force\` drains now)`);
-    return Math.max(deadline, Math.min(state.waiting.until + DRAIN_AFTER_AGY_WAIT_MS, t0 + MAX_RESTART_WAIT_MS));
+export type AgyWaitEnd = "clear" | "cap" | "replaced";
+
+export type AgyWaitOptions = { onProgress?: (msg: string) => void; waitMs?: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => void };
+
+/**
+ * Before a restart asks the router to drain: while the router reports Antigravity agent turns in
+ * progress, wait (up to AGY_WAIT_MS), saying how many every few seconds. The router itself drains at
+ * once on any shutdown request, because installers stop it on a deadline of their own; this wait is
+ * the restart command's alone, and it holds no service lock, so a `restart --force` (or any other
+ * service operation) runs meanwhile. A turn that starts after the last look is cut by the drain.
+ */
+export function waitForAgyTurns(readState: () => RestartState | null, opts: AgyWaitOptions = {}): AgyWaitEnd {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
+  const waitMs = opts.waitMs ?? AGY_WAIT_MS;
+  const pollMs = opts.pollMs ?? 2_000;
+  const minutes = Math.round(waitMs / 60_000);
+  const t0 = now();
+  let lastTick = -1;
+  let firstPid: number | null | undefined;
+  for (;;) {
+    const state = readState();
+    const turns = state?.agyTurns ?? 0;
+    if (state && firstPid === undefined) firstPid = state.pid;
+    if (state && firstPid && state.pid && state.pid !== firstPid) {
+      opts.onProgress?.("the router was replaced meanwhile (another restart); not restarting it again");
+      return "replaced";
+    }
+    if (turns <= 0) return "clear";
+    const elapsed = now() - t0;
+    if (elapsed >= waitMs) {
+      opts.onProgress?.(`${turns} Antigravity agent turn(s) still running after ${minutes} min; restarting now, which cuts them`);
+      return "cap";
+    }
+    const s = Math.floor(elapsed / 1000);
+    if (lastTick < 0 || s - lastTick >= 5) {
+      lastTick = s;
+      opts.onProgress?.(`waiting for ${turns} Antigravity agent turn(s) to finish before restarting… ${s}s (up to ${minutes} min${state?.turns ? `: ${state.turns}` : ""}; \`clauderipple restart --force\` restarts now)`);
+    }
+    sleep(Math.min(pollMs, waitMs - elapsed));
   }
-  if (s >= 5) onProgress?.(`draining… ${s}s (waiting for in-flight model calls)`);
-  return deadline;
 }
 
 /** How long a just-started process is given to answer before its "absent" stands. */
