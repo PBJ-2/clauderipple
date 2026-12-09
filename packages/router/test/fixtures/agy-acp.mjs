@@ -614,6 +614,12 @@ async function plainAgent() {
             }, 20);
             break;
           }
+          case "titled slow":
+            // agy names the session a little into its first prompt (agy 1.5.27: about a second).
+            chunk("naming");
+            setTimeout(() => update({ sessionUpdate: "session_info_update", title: "Login bug in auth.ts" }), 400);
+            setTimeout(() => done({ inputTokens: 12, outputTokens: 2 }), 700);
+            break;
           case "command output":
             // run_command's completion and failure carry the command's output and exit code in rawOutput.
             update({ sessionUpdate: "tool_call", toolCallId: "o1", title: "npm test", kind: "execute", status: "in_progress", rawInput: { CommandLine: "npm test", WaitMsBeforeAsync: 5000 } });

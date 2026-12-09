@@ -256,6 +256,16 @@ function textOfSystem(system: unknown): string {
   return Array.isArray(system) ? system.map((block: Block) => (typeof block?.text === "string" ? block.text : "")).join("\n") : "";
 }
 
+// Claude Code 2.1.339's session-title request: its system prompt opens "You are naming a coding session
+// so the user can pick it out of a long list of sessions." and asks for JSON with one "title" field
+// (read from its binary, 2026-12-10).
+const TITLE_REQUEST = /\bYou are naming a coding session\b/;
+
+/** Whether a request is Claude Code's session-title request. */
+export function isTitleRequest(json: { system?: unknown }): boolean {
+  return TITLE_REQUEST.test(textOfSystem(json.system));
+}
+
 // Claude Code 2.1.339's plan-mode reminders: "Plan mode is active. The user indicated that they do
 // not want you to execute yet …" and the sparse "Plan mode still active (see full instructions …)".
 const PLAN_MODE = /\bPlan mode (?:is |still )?active\b/;

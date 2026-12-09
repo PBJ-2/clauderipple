@@ -39,7 +39,7 @@ import {
 import { agyModelId } from "./models.ts";
 import { isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
 
-export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
+export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep, type StepInfo } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
@@ -624,6 +624,35 @@ export class AntigravityAgentAdapter {
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
+  /** Title requests waiting for agy's title of a conversation whose turn is running, by binding key. */
+  private readonly titleWaiters = new Map<string, (() => void)[]>();
+
+  /**
+   * agy's own title for a main session's conversation on `model`, for Claude Code's title request.
+   * While that conversation's turn is running and agy has not named it yet (agy does about a second
+   * into the first prompt), waits up to `waitMs` for it. Undefined when agy gave none.
+   */
+  async titleFor(model: string, session: string, waitMs: number): Promise<string | undefined> {
+    const key = bindingKey(this.name, model, `main\0${session}`);
+    const known = this.pool.store.get(key)?.title;
+    if (known || waitMs <= 0 || !this.pool.locked(key)) return known;
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        // Given up on: this waiter leaves the list (the title's arrival clears the rest).
+        const left = (this.titleWaiters.get(key) ?? []).filter((other) => other !== wake);
+        if (left.length) this.titleWaiters.set(key, left);
+        else this.titleWaiters.delete(key);
+        resolve();
+      }, waitMs);
+      this.titleWaiters.set(key, [...(this.titleWaiters.get(key) ?? []), wake]);
+    });
+    return this.pool.store.get(key)?.title;
+  }
+
   /** Nothing ran and nothing is written: the caller may offer the turn to a fallback, or write `body`. */
   private decline(status: number, type: string, message: string, note: string): AgyOutcome {
     const body = errorBody(type, message);
@@ -783,7 +812,9 @@ export class AntigravityAgentAdapter {
     const store = this.pool.store;
     /** Claim the conversation (`historyDigest: null`) on disk; one that cannot be saved is never continued again. */
     const claim = (record: Binding): boolean => {
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(scope ? { scope } : {}), lastUsed: Date.now() })) return true;
+      // agy's title names the conversation, whichever agy session holds it now.
+      const title = record.title ?? store.get(key!)?.title;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(scope ? { scope } : {}), ...(title ? { title } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -918,6 +949,18 @@ export class AntigravityAgentAdapter {
       session.used = undefined;
       // A session agy opened for this turn (no continue) has no calls of earlier turns to skip.
       watch = this.watchCalls(session, replay, onCall);
+      // agy names the main session's conversation about a second into its first prompt (or later):
+      // kept on the record, it answers Claude Code's own title request (`titleFor`).
+      if (key && !compaction && !work.who.agentId && work.who.session) {
+        const titled = session;
+        const titleKey = key;
+        titled.onTitle = (title) => {
+          if (titled.sessionId) store.update(titleKey, titled.sessionId, { title });
+          for (const wake of this.titleWaiters.get(titleKey) ?? []) wake();
+          this.titleWaiters.delete(titleKey);
+        };
+        if (titled.title && store.get(titleKey)?.title !== titled.title) titled.onTitle(titled.title);
+      }
       prompting = true;
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,

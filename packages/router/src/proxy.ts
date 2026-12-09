@@ -54,7 +54,7 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
@@ -105,6 +105,32 @@ const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS"]);
  */
 function providerKey(cfg: object): string {
   return fingerprint(cfg);
+}
+
+/** How long Claude Code's title request waits for agy to name a session whose first turn is running. */
+const AGY_TITLE_WAIT_MS = 3_000;
+
+/** One text answer the router writes itself, streamed or buffered; the bytes written. */
+function writeLocalAnswer(res: http.ServerResponse, model: unknown, text: string, stream: boolean, stopReason = "end_turn"): number {
+  const id = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
+  const output = Math.max(1, Math.ceil(text.length / 4));
+  const usage = { input_tokens: 1, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  const message = { id, type: "message", role: "assistant", model, content: [{ type: "text", text }], stop_reason: stopReason, stop_sequence: null, usage };
+  let out: string;
+  if (stream) {
+    const ev = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    out = ev("message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null } })
+      + ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
+      + ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })
+      + ev("content_block_stop", { type: "content_block_stop", index: 0 })
+      + ev("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: output } })
+      + ev("message_stop", { type: "message_stop" });
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" }).end(out);
+  } else {
+    out = JSON.stringify(message);
+    res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(out)) }).end(out);
+  }
+  return Buffer.byteLength(out);
 }
 
 /** What a native answer went out as, so a `continue` of its thread can go out the same way. */
@@ -1949,6 +1975,19 @@ export class Proxy {
             }
             const side = !counting && route.kind === "turn" &&
               (requestClass === "auxiliary" || requestClass === "side_reply" || isSmallFastSideRequest(cfg, model, json, kind, requestClass, subagent));
+            // Claude Code's title request for a main session agy has already named (agy sends its own
+            // title about a second into the first prompt): answered with that title, as the JSON the
+            // request asks for, instead of a side model naming the session from its transcript. With no
+            // title from agy (yet), it goes on as any side request.
+            if (side && !subagent && record.session && isTitleRequest(json)) {
+              const title = await this.antigravityAgent(route.provider, provider).titleFor(route.model, record.session, AGY_TITLE_WAIT_MS);
+              if (title && !res.headersSent && !res.destroyed) {
+                const bytes = writeLocalAnswer(res, model, JSON.stringify({ title }), json.stream === true);
+                tag = `AGY ${route.tag} effort=-`;
+                finish("200", bytes, "session title answered with Antigravity's own title; agy not asked", false, { upstreamCalled: false as const });
+                return;
+              }
+            }
             const refusal = counting ? undefined
               : route.kind !== "turn" && route.kind !== "compaction" ? `ClaudeRipple: ${route.provider} (Antigravity agent) is an agent, not a completion model, and does not answer Claude Code's ${route.kind} requests. Point that slot at another model.`
               : side ? `ClaudeRipple: ${route.provider} (Antigravity agent) is an agent, not a completion model, and does not answer Claude Code's side requests (titles, summaries, suggestions). Point the small/fast slot at another model.`

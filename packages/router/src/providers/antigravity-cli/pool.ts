@@ -80,6 +80,11 @@ export class AgyPool {
     };
   }
 
+  /** Whether a turn of the conversation holds its lock now. */
+  locked(key: string): boolean {
+    return this.locks.has(key);
+  }
+
   /** The conversation's live session for a turn, when it has one that is still running. */
   take(key: string): AgySession | undefined {
     const session = this.lives.get(key);

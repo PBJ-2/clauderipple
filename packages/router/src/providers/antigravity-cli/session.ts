@@ -95,6 +95,12 @@ export class AgySession {
   workerMcp: WorkerMcpHandle | undefined;
   /** The context use agy last reported. */
   used: number | undefined;
+  /**
+   * agy's own title for the session (`session_info_update`, about a second after the first prompt,
+   * agy 1.5.27), and who is told when it arrives or changes: it may come after the turn has ended.
+   */
+  title: string | undefined;
+  onTitle: ((title: string) => void) | undefined;
   stderr = "";
   exited = false;
   readonly exit: Promise<void>;
@@ -194,6 +200,10 @@ export class AgySession {
     if (update.sessionUpdate === "usage_update" && Number.isFinite(update.used)) this.used = Math.max(0, Math.floor(update.used));
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.remember(update.configOptions);
     if (update.sessionUpdate === "current_mode_update") this.mode = update.currentModeId;
+    if (update.sessionUpdate === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+      this.title = update.title.trim();
+      this.onTitle?.(this.title);
+    }
     this.hooks?.update(update);
   }
 

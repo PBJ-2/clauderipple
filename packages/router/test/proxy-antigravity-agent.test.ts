@@ -54,7 +54,7 @@ function freePort(): Promise<number> {
 
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
-type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string };
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string; system?: string };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; requests: RequestLog; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
 
 /** `deadUpstream`: Claude's upstream is a closed local port, so a request that wrongly reaches it never leaves the machine. */
@@ -92,7 +92,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     await new Promise<void>((r) => secure.once("secureConnect", () => r()));
     const body = JSON.stringify({
       model, max_tokens: opts.maxTokens ?? 100,
-      system: [{ type: "text", text: `You are Claude Code.${(opts.environment ?? "system") === "system" ? `\n# Environment\n - Primary working directory: ${work}` : ""}` }],
+      system: [{ type: "text", text: `${opts.system ?? "You are Claude Code."}${(opts.environment ?? "system") === "system" ? `\n# Environment\n - Primary working directory: ${work}` : ""}` }],
       ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }] }),
       messages: [
         ...(opts.messages ?? [{ role: "user", content: `[[ripple: ${model}]]\n${opts.task ?? "Do the task."}` }]),
@@ -305,6 +305,30 @@ test("Claude Code's side requests are declined unwritten: the slot's fallback an
   } finally {
     await r.stop();
     up.close();
+  }
+});
+
+test("Claude Code's title request for a session agy has named is answered with agy's own title; agy is not asked again", async () => {
+  const r = await rig({ agy: agy() });
+  const titleSystem = "You are naming a coding session so the user can pick it out of a long list of sessions. Return JSON with a single \"title\" field.";
+  try {
+    // The title request arrives while the first turn runs, before agy has named the session: it waits for agy's title.
+    const turn = r.send("agy-gemini-4-neon", { task: "titled slow" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const title = await r.send("agy-gemini-4-neon", { requestClass: "auxiliary", tools: false, system: titleSystem, messages: [{ role: "user", content: "<session>titled slow</session>" }] });
+    assert.equal(title.status, 200, title.body);
+    assert.deepEqual(JSON.parse((JSON.parse(title.body) as { content: { text: string }[] }).content[0]!.text), { title: "Login bug in auth.ts" });
+    assert.equal((await turn).status, 200);
+    // Later, the title is known at once.
+    const again = await r.send("agy-gemini-4-neon", { requestClass: "auxiliary", tools: false, system: titleSystem, messages: [{ role: "user", content: "<session>more</session>" }] });
+    assert.match(again.body, /Login bug in auth\.ts/);
+    assert.deepEqual(prompts(), ["titled slow"], "agy was asked only for the turn");
+    assert.ok(r.records().some((row) => row.note?.includes("Antigravity's own title")));
+    // A session agy never named keeps today's path (no slot here: the side request's 400).
+    const unnamed = await r.send("agy-gemini-4-neon", { session: "s-unnamed", requestClass: "auxiliary", tools: false, system: titleSystem, messages: [{ role: "user", content: "<session>x</session>" }] });
+    assert.equal(unnamed.status, 400);
+  } finally {
+    await r.stop();
   }
 });
 

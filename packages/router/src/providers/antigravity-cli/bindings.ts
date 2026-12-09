@@ -27,6 +27,8 @@ export type Binding = {
    * its own message, without replies. Only Claude Code's resume note continues the session from it.
    */
   interrupted?: string;
+  /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
+  title?: string;
   lastUsed: number;
 };
 

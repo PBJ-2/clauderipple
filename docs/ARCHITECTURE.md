@@ -2682,7 +2682,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   success when the slot answers. Claude Code asks the session's own model for titles, suggestions and
   summaries after every turn (~4 per turn, measured 2026-12-09), and each 400 turned the mod band's
   logo red. The 400 stays only with no slot, a slot that is itself an Antigravity agent model, one
-  already tried, or one whose (non-Claude) provider cannot answer now. count_tokens is answered locally (`estimateTokens`).
+  already tried, or one whose (non-Claude) provider cannot answer now. **Session title (2026-12-10):**
+  agy names its session itself (`session_info_update {title}`, about a second into the first prompt,
+  agy 1.5.27); a main session's title is kept on its conversation's binding (`title`, carried across
+  replays). Claude Code's own title request (a side request whose system prompt opens "You are naming a
+  coding session…", Claude Code 2.1.339) for that session is answered by the router with
+  `{"title": <agy's title>}` as the text, logged `session title answered with Antigravity's own title`;
+  while the conversation's turn is running and agy has not named it yet it waits up to 3 s. With no
+  title from agy it goes on as any side request. count_tokens is answered locally (`estimateTokens`).
   `thread: continue` is refused (THREAD_UNSUPPORTED) as on the translated providers. A newest user
   message carrying `tool_result`s is another model's loop on a ladder and is declined unwritten.
 - **Task.** The newest user message's text with `<system-reminder>` sections, the `[[ripple: …]]`
