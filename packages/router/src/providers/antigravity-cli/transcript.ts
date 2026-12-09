@@ -605,6 +605,24 @@ export function stepInfo(kind: unknown, title: unknown, locations: unknown, summ
   return { kind: typeof kind === "string" && kind ? kind : "other", ...(target ? { target } : {}), ...(summary ? { summary: oneLine(summary) } : {}) };
 }
 
+/** How many of a finished command's last output lines the thinking block keeps. */
+const OUTPUT_TAIL = 5;
+
+/**
+ * What a finished command leaves in the thinking block (agy's `run_command`: `rawOutput.output`, and its
+ * exit code where agy gives one): "↳ exit N: <command>" and the last few non-empty output lines,
+ * trimmed and indented. Nothing when agy reported neither.
+ */
+export function commandDetail(title: unknown, rawOutput: unknown): string[] {
+  if (!rawOutput || typeof rawOutput !== "object") return [];
+  const raw = rawOutput as { output?: unknown; exitCode?: unknown; ExitCode?: unknown; exit_code?: unknown };
+  const code = [raw.exitCode, raw.ExitCode, raw.exit_code].find((value) => typeof value === "number" && Number.isFinite(value)) as number | undefined;
+  const tail = typeof raw.output === "string" ? raw.output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-OUTPUT_TAIL) : [];
+  if (code === undefined && !tail.length) return [];
+  const command = oneLine(shortTitle(typeof title === "string" && title ? title : "command"), 80);
+  return [`↳ ${code === undefined ? "" : `exit ${code}: `}${command}`, ...tail.map((line) => `  ${oneLine(line)}`)];
+}
+
 /** A tool call that failed: its title and the first line of the error agy reported. */
 export function failedLine(title: string, error: string): string {
   const first = error.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";

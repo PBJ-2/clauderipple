@@ -2829,7 +2829,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   lines share one block, one per line, and a switch between text and thinking closes the open block and
   opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
-  ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
+  ≤200 chars>`; completed updates add nothing (no output dumps) except for a command: **a finished
+  command (2026-12-10)** — an `execute` call whose completion or failure carries `rawOutput.output`
+  and/or an exit code (`exitCode`) — adds `↳ exit N: <command, paths shortened>` and its last ≤5
+  non-empty output lines, trimmed and indented, to the thinking block (never the live step); a `plan`
+  update is a short checklist.
   **agy's task list (2026-12-10):** agy's `update_steps` arrives as an ordinary tool call ("Run
   update_steps", `rawInput.steps: [{title, status: in_progress|pending|done}]`) and showed only as
   "• Run update_steps"; it is rendered like a plan (`Plan:` then `☑`/`☐` lines, once per changed list),

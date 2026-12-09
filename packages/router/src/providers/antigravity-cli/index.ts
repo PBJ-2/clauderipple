@@ -32,7 +32,7 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, compactedHistory, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  agyBrainDir, agySteps, commandDetail, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
 
@@ -339,6 +339,11 @@ class Reply {
     // A plan's entry is the structured step "plan", worded as the entry's own text.
     const target = lines[0] === "Plan:" && text ? text.replace(/^[☐☑]\s*/u, "") : undefined;
     this.report(lines, text, target ? { kind: "plan", target } : undefined);
+  }
+
+  /** Detail lines in the thinking block that leave the live step as it is (a finished command's output). */
+  detail(lines: string[]): void {
+    if (lines.length) this.report(lines, undefined);
   }
 
   /**
@@ -1031,6 +1036,8 @@ export class AntigravityAgentAdapter {
     /** agy's `update_steps` calls, and the checklist last shown for them. */
     const stepCalls = new Set<string>();
     let lastChecklist: string | undefined;
+    /** Commands whose output lines were shown. */
+    const detailed = new Set<string>();
     // agy's give-up notice (AGY_NOTICE), held while it may be the turn's last words: as its whole
     // output (nothing ran, so the ladder may take the turn), or after agy acted (the turn is a final
     // failure: agy may have changed files and then given up). It may come in more than one chunk, so
@@ -1206,6 +1213,15 @@ export class AntigravityAgentAdapter {
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               failure(update);
+            }
+            // A command that finished: its exit code and last output lines go into the thinking block
+            // (never the live step), once.
+            if ((update.status === "completed" || update.status === "failed") && known.get(update.toolCallId)?.kind === "execute" && !detailed.has(update.toolCallId)) {
+              const lines = commandDetail(seen.get(update.toolCallId), update.rawOutput);
+              if (lines.length) {
+                detailed.add(update.toolCallId);
+                reply.detail(lines);
+              }
             }
             if (update.status === "completed") showPlan(update.toolCallId);
             settled(update);

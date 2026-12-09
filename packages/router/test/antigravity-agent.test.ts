@@ -1183,6 +1183,32 @@ test("a step line goes when its tool completes or fails, not when agy next write
   }
 });
 
+test("a finished command leaves its exit code and last few output lines in the thinking block, never in the live step", async () => {
+  const steps: (string | null)[] = [];
+  class Recorder extends AgentProgress {
+    override set(session: string, line: string, owner: object, step?: StepInfo): void {
+      super.set(session, line, owner, step);
+      steps.push(line);
+    }
+  }
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: new Recorder() });
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("command output")], { stream: true }));
+    assert.equal(progress(served.text), [
+      "▶ npm test", "↳ exit 0: npm test", "  line3", "  line4", "  line5", "  line6", "  # pass 12",
+      "▶ /usr/bin/make build", "✗ /usr/bin/make build", "↳ exit 2: make build", "  compiling", "  error: boom",
+      "📖 Read a.ts",
+    ].join("\n"), "the last five non-empty lines, trimmed; a read's output is not shown");
+    assert.deepEqual(steps, ["▶ npm test", "▶ make build", "📖 Read a.ts"]);
+    assert.equal(answer(served.text), "ran");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("agy's update_steps task list is a checklist whose live step is the entry in progress, never a tool line", async () => {
   const lines: { line: string | null; step?: StepInfo }[] = [];
   class Recorder extends AgentProgress {

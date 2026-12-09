@@ -614,6 +614,16 @@ async function plainAgent() {
             }, 20);
             break;
           }
+          case "command output":
+            // run_command's completion and failure carry the command's output and exit code in rawOutput.
+            update({ sessionUpdate: "tool_call", toolCallId: "o1", title: "npm test", kind: "execute", status: "in_progress", rawInput: { CommandLine: "npm test", WaitMsBeforeAsync: 5000 } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "o1", status: "completed", rawOutput: { output: "line1\nline2\n\n   line3   \nline4\nline5\nline6\n# pass 12\n", exitCode: 0 } });
+            update({ sessionUpdate: "tool_call", toolCallId: "o2", title: "/usr/bin/make build", kind: "execute", status: "in_progress", rawInput: { CommandLine: "/usr/bin/make build" } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "o2", status: "failed", rawOutput: { output: "compiling\nerror: boom", exitCode: 2 } });
+            update({ sessionUpdate: "tool_call", toolCallId: "o3", title: "Read a.ts", kind: "read", status: "completed", rawOutput: { output: "file text" } });
+            chunk("ran");
+            done();
+            break;
           case "update steps": {
             // agy 1.5.27's task list: its update_steps tool as an ordinary tool call, then progress on it.
             const steps = (statuses) => ({ steps: [["Read the files", statuses[0]], ["Write the fix", statuses[1]], ["Run the tests", statuses[2]]].map(([title, status]) => ({ title, status })), toolSummary: "Update the task list" });
