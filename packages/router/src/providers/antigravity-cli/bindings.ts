@@ -87,6 +87,20 @@ export class BindingStore {
     return this.persist();
   }
 
+  /**
+   * Write `key`'s record back as it is (only `lastUsed` moves): whether a claim could be saved now,
+   * asked before a bound session is continued without clearing its digest. A turn whose setup then
+   * fails before its prompt leaves the conversation continuable (2026-12-09 review). False when the
+   * file could not be written.
+   */
+  touch(key: string): boolean {
+    const entries = this.load();
+    const current = entries.get(key);
+    if (!current) return false;
+    entries.set(key, { ...current, lastUsed: Date.now() });
+    return this.persist();
+  }
+
   /** Change an existing record only while it still names `agySessionId` (a newer session may have taken the key). */
   update(key: string, agySessionId: string, change: Partial<Binding>): boolean {
     if (this.unusable.has(key)) return false;

@@ -622,6 +622,29 @@ test("a second request for the same conversation waits; a client that leaves can
   }
 });
 
+test("a request whose conversation is still running after the wait fails busy; it never runs the conversation a second time beside it", async () => {
+  const { adapter, store, pool } = rig({ lockWaitMs: 300 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const history = [user("hello"), assistant(answer(first.text))];
+    const digest = binding(store, "main\0s-1")!.historyDigest;
+    const slow = serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 1_500 });
+    await new Promise((r) => setTimeout(r, 100));
+    const busy = await serve(adapter, request(cwd, [...history, user("again")]));
+    assert.equal(busy.status, 409, busy.text);
+    assert.equal(busy.headers["x-should-retry"], "false");
+    assert.equal(busy.outcome.unwritten, undefined, "never handed to another model either");
+    assert.match(busy.text, /still running/);
+    assert.deepEqual(agyLog().filter((e) => e.prompt !== undefined).map((e) => e.prompt), ["hello", "slow"], "no second run, no replay");
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1);
+    await slow;
+    assert.notEqual(digest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a turn that does not settle within the bound after a cancel has its agy killed", async () => {
   const { adapter, pool } = rig({ settleMs: 300 });
   const cwd = workdir();
@@ -670,7 +693,7 @@ test("a stalled session/new is bounded: agy is stopped and the turn fails unwrit
   }
 });
 
-test("a stalled session/resume stops agy and fails unwritten, never trying session/load on the same process; the next turn replays", async () => {
+test("a stalled session/resume stops agy and fails unwritten, never trying session/load on the same process; the next turn still continues", async () => {
   const cwd = workdir();
   const first = rig();
   const opened = await serve(first.adapter, request(cwd, [user("hello")]));
@@ -693,12 +716,13 @@ test("a stalled session/resume stops agy and fails unwritten, never trying sessi
     const pid = calls.find((e) => e.event === "start")!.pid;
     await new Promise((r) => setTimeout(r, 100));
     assert.throws(() => process.kill(pid, 0), "the stalled agy was stopped");
-    // The claim stays on disk: the same history replays into a fresh session.
+    // Nothing was prompted, so the digest was never cleared: the same history continues the bound session.
+    assert.equal(typeof new BindingStore(bindingsFile(home)).get(bindingKey("agy", "agy-gemini-4-neon", "main\0s-1"))?.historyDigest, "string", "setup never clears the digest");
     fs.rmSync(path.join(state, "stall-resume"));
     const again = await serve(adapter, request(cwd, [...history, user("next")]));
     assert.equal(again.status, 200, again.text);
     const two = info(again.text);
-    assert.deepEqual([two.opened, two.replay], ["new", true]);
+    assert.deepEqual([two.sessionId, two.opened, two.replay], [info(opened.text).sessionId, "resumed", false]);
     assert.notEqual(two.pid, pid);
   } finally {
     await pool.close();

@@ -2740,10 +2740,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
   only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
   a crash, cancel or failure mid-turn replays the next turn and never resumes past an unacknowledged
-  reply (a worker's first turn and its follow-up digest equal, measured in tests). The bound session is
-  claimed before it is touched; **a claim that cannot be written** (a read-only home) leaves the old
-  digest on disk, so that turn replays into a fresh session instead, the key is marked unusable in
-  memory (never continued again by this process) and the router logs it.
+  reply (a worker's first turn and its follow-up digest equal, measured in tests). The digest is
+  cleared only right before the prompt goes out (2026-12-10; it used to be cleared before a bound
+  session was reopened, so a stalled resume or a sign-in refusal lost a conversation that nothing had
+  touched and the next turn replayed). Before a bound session is continued the record is written back
+  unchanged (`touch`) to ask whether a claim can be saved; **a claim that cannot be written** (a
+  read-only home) leaves the old digest on disk, so that turn replays into a fresh session instead, the
+  key is marked unusable in memory (never continued again by this process) and the router logs it. A
+  continued session whose claim fails right before the prompt is not prompted (503, unwritten).
 - **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
   process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
   `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy
@@ -2764,8 +2768,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   while the first settles). A client that disconnects gets `session/cancel` (a notification); the prompt
   must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live
   binding dropped (the record stays, with its digest cleared). A turn on which agy reports nothing at all
-  for 10 minutes is cancelled the same way and failed (529). A waiting request goes ahead after those
-  same 10 minutes, in a fresh session with replay, and never takes the busy session. **Every setup
+  for 10 minutes is cancelled the same way and failed (529). **One owner per conversation
+  (2026-12-10):** a request still waiting after 10 minutes fails busy (409, `x-should-retry: false`,
+  never handed to a fallback) and runs nothing. It used to go ahead in a fresh session with replay
+  while the first agy could still be working in the same folder: two side-effecting runs. **Every setup
   request** (`initialize`, `session/new`, `resume`/`load`, a model, thought-level or mode change) is
   bounded at 30 s and follows the client's disconnect until the prompt goes out: a stalled one, or a
   client that leaves while it waits, stops that agy process and drops the live binding (the record

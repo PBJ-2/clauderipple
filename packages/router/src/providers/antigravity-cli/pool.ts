@@ -8,7 +8,13 @@ import type { BindingStore } from "./bindings.ts";
 
 export type PoolTimings = { idleMs: number; maxIdle: number };
 
-export type Lock = { forced: boolean; release(): void };
+export type Lock = { release(): void };
+
+/**
+ * The conversation's previous turn still holds it after the wait: its agy may still be working, so
+ * no second run of the conversation is started beside it (two side-effecting runs in one folder).
+ */
+export class AgyBusy extends Error {}
 
 export class AgyPool {
   readonly store: BindingStore;
@@ -33,20 +39,17 @@ export class AgyPool {
 
   /**
    * One turn at a time per conversation. A second request waits for the first (a client's retry
-   * after a disconnect, while the first settles); after `waitMs` it goes ahead `forced`, and takes
-   * a fresh session of its own rather than the busy one.
+   * after a disconnect, while the first settles); after `waitMs` it fails with `AgyBusy`. It used to
+   * go ahead in a fresh session with replay, which ran the conversation twice at once while the
+   * first agy was still working (2026-12-09 review).
    */
   async lock(key: string, signal: AbortSignal, waitMs: number): Promise<Lock> {
     const started = Date.now();
-    let forced = false;
     for (;;) {
       const held = this.locks.get(key);
       if (!held) break;
       const remaining = waitMs - (Date.now() - started);
-      if (remaining <= 0) {
-        forced = true;
-        break;
-      }
+      if (remaining <= 0) throw new AgyBusy(`The previous turn of this conversation is still running on Antigravity after ${Math.round(waitMs / 1000)} s.`);
       let timer: NodeJS.Timeout | undefined;
       let onAbort: (() => void) | undefined;
       try {
@@ -68,7 +71,6 @@ export class AgyPool {
     this.locks.set(key, promise);
     let released = false;
     return {
-      forced,
       release: () => {
         if (released) return;
         released = true;

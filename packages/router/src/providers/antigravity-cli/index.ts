@@ -27,7 +27,7 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { bindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
-import { AgyPool } from "./pool.ts";
+import { AgyBusy, AgyPool } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
@@ -151,6 +151,8 @@ class AgyGaveUp extends Error {
 }
 class AgyStalled extends Error {}
 class AgyStopped extends Error {}
+/** A continued session's claim could not be saved right before its prompt: nothing was sent. */
+class AgyBindingUnsaved extends Error {}
 
 function detailOf(error: unknown): string {
   return redactErrorText(redactTokenLike(error instanceof Error ? error.message : String(error)), [], 300);
@@ -172,6 +174,12 @@ export function classifyAgyFailure(error: unknown, stderr: string, watchdogMs: n
       message: `Antigravity reported nothing for ${Math.round(watchdogMs / 60_000)} minutes, so the turn was stopped.` };
   }
   if (error instanceof AgyModelMissing) return { status: 400, type: "invalid_request_error", unavailable: true, note: "model not offered", message: error.message };
+  if (error instanceof AgyBusy) {
+    // Never another model either: the conversation's agy may still be changing the same folder.
+    return { status: 409, type: "invalid_request_error", unavailable: false, final: true, note: "conversation busy; not run beside its running turn",
+      message: `${error.message} This request was not run beside it, so nothing was run for it. Wait for that turn to finish or stop it, then ask again.` };
+  }
+  if (error instanceof AgyBindingUnsaved) return { status: 503, type: "api_error", unavailable: true, note: "binding not saved; not sent", message: error.message };
   if (error instanceof AgySetupStalled) {
     // Nothing was prompted: the turn may still go elsewhere.
     return { status: 504, type: "api_error", unavailable: true, note: "agy setup stalled; stopped", message: `${error.message} The Antigravity agent was stopped before the task was sent; nothing was run.` };
@@ -451,8 +459,10 @@ export type AgentTimings = {
   pingMs: number;
   /** After a cancel, how long the prompt has to end before its process is killed. */
   settleMs: number;
-  /** A turn on which agy reports nothing for this long is cancelled and failed; a waiting request goes ahead after it. */
+  /** A turn on which agy reports nothing for this long is cancelled and failed. */
   watchdogMs: number;
+  /** How long a request waits for its conversation's previous turn before it fails busy (`AgyBusy`). */
+  lockWaitMs: number;
   /** How long one setup request (`initialize`, `session/new`, a config or mode change) may take before agy is stopped. */
   setupMs: number;
   idleMs: number;
@@ -461,7 +471,7 @@ export type AgentTimings = {
   callPollMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, callPollMs: 2_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, callPollMs: 2_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -751,18 +761,22 @@ export class AntigravityAgentAdapter {
     let label = compaction ? "compaction" : "new session";
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
-      if (key) lock = await this.pool.lock(key, signal, this.timings.watchdogMs);
+      if (key) lock = await this.pool.lock(key, signal, this.timings.lockWaitMs);
       const env = agyEnvironment(process.env, this.routerPort);
       let replay = true;
       let digest: string | undefined;
       if (!compaction) {
         digest = digestTurns(work.history);
         const binding = key ? store.get(key) : undefined;
-        let continuing = !!binding && !lock?.forced && binding.cwd === cwd && binding.model === model && binding.historyDigest === digest;
-        // The bound session is claimed on disk before it is touched. A claim that cannot be written
-        // leaves the old digest there, which would let a crash mid-turn resume past this turn: the
-        // conversation is never continued again in this process and this turn replays instead.
-        if (continuing && !claim(binding!)) {
+        let continuing = !!binding && binding.cwd === cwd && binding.model === model && binding.historyDigest === digest;
+        // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
+        // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation
+        // continuable. Whether a claim can be saved is asked now, without clearing anything: one that
+        // cannot be written would leave the old digest there, which would let a crash mid-turn resume
+        // past this turn, so the conversation is never continued again in this process and this turn
+        // replays instead.
+        if (continuing && !store.touch(key!)) {
+          if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
           continuing = false;
           label = "binding not saved; replaying";
         }
@@ -792,7 +806,7 @@ export class AntigravityAgentAdapter {
           const mcpServers = await ensureMcp(session);
           await session.create(signal, mcpServers);
           if (key) this.pool.adopt(key, session);
-          if (binding && label === "new session") label = lock?.forced ? "previous turn still running; replaying" : "history changed; replaying";
+          if (binding && label === "new session") label = "history changed; replaying";
         }
       } else {
         session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
@@ -802,9 +816,12 @@ export class AntigravityAgentAdapter {
       const configured = await session.configure(agyModel, effort, mode, signal);
       if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);
       // Claimed before the prompt goes out: a crash from here on leaves a record that never matches.
-      // Unsaved, this session is not continued later (`claim`); it is a fresh one with replay, or the
-      // one claimed above.
-      if (key) claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() });
+      // Unsaved, this session is not continued later (`claim`). A continued session whose claim
+      // cannot be saved now (the home turned read-only since `touch`) is not prompted at all: its old
+      // digest stands on disk.
+      if (key && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() }) && !replay) {
+        throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
+      }
       const eager = wantsWorkers ? eagerDelegation(json) : undefined;
       const eagerLine = eager ? eagerDelegationPrompt(eager) : undefined;
       const promptTask = compaction ? work.compaction : eagerLine ? (work.task ? `${eagerLine}\n\n${work.task}` : eagerLine) : work.task;
