@@ -73,6 +73,37 @@ test('the live step is read from the router\'s answer as one line, and is nothin
   assert.equal(liveStep({ live: { line: '📖'.repeat(300) } }), '📖'.repeat(200))
 })
 
+test('a structured step is worded in the app language, per kind; agy\'s summary and a plan entry are shown as given', () => {
+  const step = (kind: string, extra: Record<string, string> = {}) => ({ live: { line: '▶ raw', at: NOW, step: { kind, ...extra } } })
+  const cases: [string, Record<string, string>, string, string][] = [
+    ['read', { target: 'a.ts' }, 'a.ts 읽는 중', 'Reading a.ts'],
+    ['edit', { target: 'a.ts' }, 'a.ts 수정하는 중', 'Editing a.ts'],
+    ['execute', {}, '터미널 명령 실행 중', 'Running a terminal command'],
+    ['execute', { target: 'ls -la', summary: 'List the folder' }, 'List the folder', 'List the folder'],
+    ['search', { target: 'foo' }, '코드 검색 중', 'Searching code'],
+    ['fetch', { target: 'x' }, '웹 페이지 불러오는 중', 'Loading a web page'],
+    ['other', {}, '작업 중', 'Working'],
+    ['think', {}, '작업 중', 'Working'],
+    ['read', {}, '작업 중', 'Working'],
+    ['plan', { target: 'Write the fix' }, 'Write the fix', 'Write the fix'],
+  ]
+  for (const [kind, extra, ko, en] of cases) {
+    assert.equal(liveStep(step(kind, extra), 'ko'), ko, `ko ${kind}`)
+    assert.equal(liveStep(step(kind, extra), 'en'), en, `en ${kind}`)
+    assert.equal(liveStep(step(kind, extra)), en, `default language is English: ${kind}`)
+  }
+  // The other languages word every kind too, never leaving the key or another language's text.
+  for (const lang of ['zh', 'ja', 'es', 'pt'] as const) {
+    for (const kind of ['read', 'edit', 'execute', 'search', 'fetch', 'other']) {
+      const text = liveStep(step(kind, { target: 'a.ts' }), lang)!
+      assert.ok(text && !text.startsWith('step.') && text !== liveStep(step(kind, { target: 'a.ts' }), 'en'), `${lang} ${kind}: ${text}`)
+      if (kind === 'read' || kind === 'edit') assert.ok(text.includes('a.ts'), `${lang} ${kind} names the file`)
+    }
+  }
+  // Without a structured step (an older router) the line stands as today.
+  assert.equal(liveStep({ live: { line: '📖 File a.ts', at: NOW } }, 'ko'), '📖 File a.ts')
+})
+
 // The step is drawn under the chat by the Spinner hook (register.tsx), never in the band: the band's
 // route slot is the request log's place (the owner, 2026-12-09).
 test('the band\'s route slot stays the last route, the log\'s button, while a step runs', () => {

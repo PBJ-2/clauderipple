@@ -414,18 +414,34 @@ export function routeOf(request: StatusRequest): RouteView {
 /** The most of a live step the band keeps; it is cut to the band's room when drawn. */
 const LIVE_STEP_MAX = 200
 
+const oneLine = (value: unknown): string => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+// By character, not code unit: a step may carry an emoji, which must never be cut in half.
+const cutStep = (text: string): string => [...text].slice(0, LIVE_STEP_MAX).join('')
+
 /**
  * The live step in the router's answer to this chat's request poll (`/api/requests?session=`, its
- * `live.line`): the Antigravity agent's current step in the chat's running turn, on one line. Null
- * when there is none, or from a router that sends none.
+ * `live`): the Antigravity agent's current step in the chat's running turn, on one line. The router's
+ * structured `step` is worded in the app's language; a router that sends only `line` (an older one) has
+ * that line shown as it is. Null when there is no step.
  */
-export function liveStep(body: unknown): string | null {
+export function liveStep(body: unknown, lang: Lang = 'en'): string | null {
   const live = body && typeof body === 'object' ? (body as { live?: unknown }).live : undefined
-  const text = live && typeof live === 'object' ? (live as { line?: unknown }).line : undefined
-  if (typeof text !== 'string') return null
-  const line = text.replace(/\s+/g, ' ').trim()
-  // By character, not code unit: a step starts with an emoji, which must never be cut in half.
-  return line ? [...line].slice(0, LIVE_STEP_MAX).join('') : null
+  if (!live || typeof live !== 'object') return null
+  const { step, line } = live as { step?: unknown; line?: unknown }
+  if (step && typeof step === 'object') {
+    const { kind, target, summary } = step as { kind?: unknown; target?: unknown; summary?: unknown }
+    const object = oneLine(target)
+    // The plan's entry and agy's own summary of a command are the router's words, shown as given.
+    if (kind === 'plan' && object) return cutStep(object)
+    if (kind === 'execute') return cutStep(oneLine(summary) || t(lang, 'step.execute'))
+    if (kind === 'read' && object) return cutStep(t(lang, 'step.read', { file: object }))
+    if (kind === 'edit' && object) return cutStep(t(lang, 'step.edit', { file: object }))
+    if (kind === 'search') return t(lang, 'step.search')
+    if (kind === 'fetch') return t(lang, 'step.fetch')
+    return t(lang, 'step.other')
+  }
+  const text = oneLine(line)
+  return text ? cutStep(text) : null
 }
 
 /** 1234 → "1.2k", 1_200_000 → "1.2M". */

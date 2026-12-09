@@ -682,7 +682,7 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     const mine = (object(answer).requests ?? []) as StatusRequest[]
     // The Antigravity agent's current step in this chat's running turn, written only when it changes:
     // each write redraws the band.
-    const step = liveStep(answer)
+    const step = liveStep(answer, language)
     if (step !== await read($, progress)) await update($, progress, () => step)
     const newest = mine[0] ?? null
     const notice = newest && newest.session === undefined ? 'restart' : null
