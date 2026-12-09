@@ -25,14 +25,14 @@ import { AGY_NOTICE } from "../google/acp.ts";
 import { isAcpAuthError, rateLimitEvidence } from "../google/acp-session.ts";
 import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
-import { bindingKey, type Binding } from "./bindings.ts";
+import { bindingKey, bindingScope, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyOf, newestUserIndex,
-  normaliseMessage, planLines, planModeActive, replayPrompt, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
+  answersToolCalls, compactedHistory, compactionPrompt, digestTurns, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, replayPrompt, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, toolSummary, type Turn,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -689,6 +689,30 @@ export class AntigravityAgentAdapter {
     return summary.n > 0 ? summary : undefined;
   }
 
+  /**
+   * Why a bound conversation cannot continue its agy session (logged as "<reason>; replaying"), or
+   * undefined when it can. Reasons, first match: the working directory changed; the model changed;
+   * the previous turn was interrupted (claimed, never acknowledged: no digest); the record was made
+   * under another normaliser whose rules are no longer kept; Claude Code compacted the conversation;
+   * anything else (a rewind, an edit) is a genuine mismatch. A record made under an older normaliser
+   * that is still kept is re-verified under those rules and continues when it matches.
+   */
+  private replayReason(binding: Binding, cwd: string, model: string, digest: string, messages: unknown, history: readonly Turn[]): string | undefined {
+    if (binding.cwd !== cwd) return "working directory changed";
+    if (binding.model !== model) return "model changed";
+    if (binding.historyDigest === null) return "previous turn interrupted";
+    const version = binding.normaliser ?? 1;
+    if (version === NORMALISER_VERSION) {
+      if (binding.historyDigest === digest) return undefined;
+    } else {
+      const old = historyDigestUnder(version, messages);
+      if (old === undefined) return `normalisation changed (v${version} → v${NORMALISER_VERSION})`;
+      if (old === binding.historyDigest) return undefined;
+    }
+    if (compactedHistory(history)) return "compacted";
+    return "history changed";
+  }
+
   private conversationOf(who: AgentRequest): string | undefined {
     // A subagent: its session and agent id (stable across SendMessage follow-ups). The main session:
     // its session id alone, which survives compaction (the first user message does not).
@@ -724,10 +748,11 @@ export class AntigravityAgentAdapter {
     };
     const conversation = compaction ? undefined : this.conversationOf(work.who);
     const key = conversation ? bindingKey(this.name, model, conversation) : undefined;
+    const scope = conversation ? bindingScope(this.name, conversation) : undefined;
     const store = this.pool.store;
     /** Claim the conversation (`historyDigest: null`) on disk; one that cannot be saved is never continued again. */
     const claim = (record: Binding): boolean => {
-      if (store.set(key!, { ...record, historyDigest: null, lastUsed: Date.now() })) return true;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(scope ? { scope } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -768,7 +793,14 @@ export class AntigravityAgentAdapter {
       if (!compaction) {
         digest = digestTurns(work.history);
         const binding = key ? store.get(key) : undefined;
-        let continuing = !!binding && binding.cwd === cwd && binding.model === model && binding.historyDigest === digest;
+        const why = binding ? this.replayReason(binding, cwd, model, digest, json.messages, work.history) : undefined;
+        let continuing = !!binding && !why;
+        if (why) label = `${why}; replaying`;
+        else if (!binding && key && scope) {
+          // No record for this model: one for another model of the same conversation is a model switch.
+          const other = store.otherModel(scope, key);
+          if (other && other.model !== model && work.history.length) label = `model changed (${agyModelId(other.model)} → ${agyModel}); replaying`;
+        }
         // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
         // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation
         // continuable. Whether a claim can be saved is asked now, without clearing anything: one that
@@ -806,7 +838,6 @@ export class AntigravityAgentAdapter {
           const mcpServers = await ensureMcp(session);
           await session.create(signal, mcpServers);
           if (key) this.pool.adopt(key, session);
-          if (binding && label === "new session") label = "history changed; replaying";
         }
       } else {
         session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
@@ -860,7 +891,7 @@ export class AntigravityAgentAdapter {
         // message and exactly the text streamed (no tool blocks ever), normalised the same way.
         const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
         const after = [...work.history, ...(newest ? [newest] : []), ...(reply.text.trim() ? [{ role: "assistant" as const, text: reply.text.trim() }] : [])];
-        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), ...(session.used !== undefined ? { used: session.used } : {}) });
+        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, ...(session.used !== undefined ? { used: session.used } : {}) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
       const handed = handedTokens(blocks);

@@ -2736,7 +2736,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters,
   filled back from the newest; the message that does not fit whole keeps its tail, marked
   `[…truncated]`, so an oversized one never leaves only "[Earlier messages omitted.]") and
-  "Now: <task>". The old session is closed, not deleted. **Crash safety:** the record's `historyDigest`
+  "Now: <task>". The old session is closed, not deleted. **Why it replays (2026-12-10)** is logged as
+  `start <reason>; replaying` and kept in the row's note, first match: `working directory changed`;
+  `model changed (<old> → <new>)` (no record for this model, one for another model of the same
+  conversation — each record carries `scope`, the conversation without its model); `previous turn
+  interrupted` (claimed, never acknowledged); `normalisation changed (vN → vM)` (each digest is stored
+  with the normaliser version it was made under, `NORMALISER_VERSION` in transcript.ts; a record made
+  under an older version whose rules are still kept in `NORMALISERS` is re-verified under them and
+  continues when it matches); `compacted` (the history starts with Claude Code's "This session is being
+  continued from a previous conversation that ran out of context." summary); else `history changed`
+  (a rewind or an edit). A conversation with no record at all is `new session`. **Crash safety:** the record's `historyDigest`
   is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
   only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
   a crash, cancel or failure mid-turn replays the next turn and never resumes past an unacknowledged

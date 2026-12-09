@@ -18,8 +18,17 @@ export type Binding = {
   historyDigest: string | null;
   /** agy's last reported context use (`usage_update.used`), for the next turn's opening estimate. */
   used?: number;
+  /** The normaliser version `historyDigest` was made under (transcript.ts `NORMALISER_VERSION`); absent = 1. */
+  normaliser?: number;
+  /** The conversation without its model (`bindingScope`): finds the record a model switch left behind. */
+  scope?: string;
   lastUsed: number;
 };
+
+/** A conversation's identity across models: the provider and Claude Code's own identity of it. */
+export function bindingScope(provider: string, conversation: string): string {
+  return crypto.createHash("sha256").update(JSON.stringify([provider, conversation])).digest("hex").slice(0, 40);
+}
 
 /** A binding nobody used for this long is forgotten; its conversation replays into a fresh session. */
 export const BINDING_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
@@ -85,6 +94,15 @@ export class BindingStore {
     const entries = this.load();
     entries.set(key, binding);
     return this.persist();
+  }
+
+  /** The newest record of conversation `scope` under a key other than `key` (another model's), for the log. */
+  otherModel(scope: string, key: string): Binding | undefined {
+    let found: Binding | undefined;
+    for (const [other, binding] of this.load()) {
+      if (other !== key && binding.scope === scope && (!found || binding.lastUsed > found.lastUsed)) found = binding;
+    }
+    return found;
   }
 
   /**

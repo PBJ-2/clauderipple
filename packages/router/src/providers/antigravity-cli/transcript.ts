@@ -115,6 +115,35 @@ export function digestTurns(turns: readonly Turn[]): string {
   return crypto.createHash("sha256").update(JSON.stringify(turns.map((turn) => [turn.role, turn.text]))).digest("hex");
 }
 
+/**
+ * The version of the rules `historyOf` normalises a history by. A binding stores the version its
+ * digest was made under; a record without one was written by version 1. Change the rules → raise the
+ * version and keep the old rules here under their number, so a conversation recorded under them is
+ * still recognised (re-verified under the rules it was recorded with) instead of replaying.
+ */
+export const NORMALISER_VERSION = 1;
+
+/** Each kept version's history rules (`historyOf` for the current one). Tests may add their own. */
+export const NORMALISERS: Record<number, (messages: unknown) => Turn[]> = { 1: historyOf };
+
+/** The digest of `messages`' history under normaliser `version`; undefined when its rules are not kept. */
+export function historyDigestUnder(version: number, messages: unknown): string | undefined {
+  const rules = NORMALISERS[version];
+  return rules ? digestTurns(rules(messages)) : undefined;
+}
+
+/**
+ * Claude Code's compacted conversation starts with this summary message (read from Claude Code
+ * 2.1.339's binary: "This session is being continued from a previous conversation that ran out of
+ * context. The summary below covers the earlier portion of the conversation.").
+ */
+const COMPACTED = /\bThis session is being continued from a previous conversation that ran out of context\b/;
+
+/** Whether a history begins after a Claude Code compaction (its summary is one of the first user turns). */
+export function compactedHistory(history: readonly Turn[]): boolean {
+  return history.slice(0, 3).some((turn) => turn.role === "user" && COMPACTED.test(turn.text));
+}
+
 /** The task: the newest user message's text, stripped as `userText` strips it. */
 export function extractTask(messages: unknown): string | undefined {
   const at = newestUserIndex(messages);

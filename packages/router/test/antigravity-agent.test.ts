@@ -24,7 +24,7 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -442,6 +442,52 @@ test("the main session's turns continue one agy session; a rewound history repla
     assert.doesNotMatch(all, /SECRET-SYSTEM-PROMPT|SECRET_TOOL_DEFINITION|CLAUDE\.md here/);
     assert.equal(agyLog().filter((e) => e.violation).length, 0, JSON.stringify(agyLog().filter((e) => e.violation)));
     assert.ok(agyLog().filter((e) => e.event === "start").every((e) => JSON.stringify(e.argv) === '["acp"]' && fs.realpathSync(e.cwd!) === fs.realpathSync(cwd)));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a replay says why: working directory, model, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  const why = (served: Served): string => /^agy \d+s (.+?); replaying session=/.exec(served.outcome.note)?.[1] ?? served.outcome.note;
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const history = [user("hello"), assistant(answer(first.text))];
+    assert.equal(why(await serve(adapter, request(workdir(), [...history, user("x")]))), "working directory changed");
+    // The cwd turn rebound the conversation; start over in a conversation of its own for each case.
+    const fresh = async (session: string) => {
+      const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session } });
+      return [user("hello"), assistant(answer(opened.text))];
+    };
+    const h2 = await fresh("s-crash");
+    await serve(adapter, request(cwd, [...h2, user("crash")]), { who: { session: "s-crash" } });
+    assert.equal(why(await serve(adapter, request(cwd, [...h2, user("retry")]), { who: { session: "s-crash" } })), "previous turn interrupted");
+    const h3 = await fresh("s-compact");
+    const summary = user("This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: hello");
+    assert.equal(why(await serve(adapter, request(cwd, [summary, assistant("ok"), user("go on")]), { who: { session: "s-compact" } })), "compacted");
+    const h4 = await fresh("s-edit");
+    assert.equal(why(await serve(adapter, request(cwd, [h4[0], assistant("edited"), user("go on")]), { who: { session: "s-edit" } })), "history changed");
+    const h5 = await fresh("s-model");
+    const switched = await serve(adapter, request(cwd, [...h5, user("x")]), { who: { session: "s-model" }, model: "agy-claude-opus-5-5" });
+    assert.match(switched.outcome.note, /model changed \(gemini-4-neon → claude-opus-5-5\); replaying/);
+    // A record made under a normaliser whose rules are gone replays and says so; one whose rules are kept is re-verified and continues.
+    const h6 = await fresh("s-norm");
+    const key = bindingKey("agy", "agy-gemini-4-neon", "main\0s-norm");
+    store.set(key, { ...store.get(key)!, normaliser: 0 });
+    assert.equal(why(await serve(adapter, request(cwd, [...h6, user("x")]), { who: { session: "s-norm" } })), "normalisation changed (v0 → v1)");
+    const h7 = await fresh("s-old");
+    const oldKey = bindingKey("agy", "agy-gemini-4-neon", "main\0s-old");
+    NORMALISERS[99] = (messages) => historyOf(messages).map((turn) => ({ ...turn, text: turn.text.toUpperCase() }));
+    try {
+      const messages = [...h7, user("x")];
+      store.set(oldKey, { ...store.get(oldKey)!, normaliser: 99, historyDigest: historyDigestUnder(99, messages)! });
+      const kept = await serve(adapter, request(cwd, messages), { who: { session: "s-old" } });
+      assert.deepEqual([info(kept.text).replay, info(kept.text).turns], [false, 2], "re-verified under its own rules, so continued");
+      assert.equal(store.get(oldKey)?.normaliser, 1, "recorded under the current rules from then on");
+    } finally {
+      delete NORMALISERS[99];
+    }
   } finally {
     await pool.close();
   }
