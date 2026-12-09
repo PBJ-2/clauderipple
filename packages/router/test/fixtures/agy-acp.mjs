@@ -345,6 +345,12 @@ async function plainAgent() {
             update({ sessionUpdate: "usage_update", used: 140, size: sizes[current.model] });
             done({ inputTokens: 100, cachedReadTokens: 40, outputTokens: 7, totalTokens: 147 });
             break;
+          case "tool then think":
+            // A command runs to completion, then agy reasons silently before it answers.
+            update({ sessionUpdate: "tool_call", toolCallId: "t12", title: "Run npm test", kind: "execute", status: "in_progress" });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t12", status: "completed" });
+            setTimeout(() => { chunk("Tests pass."); done(); }, 600);
+            break;
           case "tool fail":
             update({ sessionUpdate: "tool_call", toolCallId: "t2", title: "Run npm test", kind: "execute", status: "in_progress" });
             update({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed", content: [{ type: "content", content: { type: "text", text: "exit 1: boom\nat stack line" } }] });

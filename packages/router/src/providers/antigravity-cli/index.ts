@@ -325,6 +325,11 @@ class Reply {
     if (step) this.onStep?.(step);
   }
 
+  /** The step the last progress line named is over (its tool finished): the turn has no current step until the next line. */
+  endStep(): void {
+    this.onStep?.(null);
+  }
+
   stop(): void {
     clearTimeout(this.hold);
     clearInterval(this.ping);
@@ -804,6 +809,8 @@ export class AntigravityAgentAdapter {
       },
     };
     session.prompt(blocks).then((answer) => events.push({ answer }), (error) => events.push({ error }));
+    // The tool whose line the band's live step currently shows; any other step replaces it.
+    let shown: string | undefined;
     const sighted = (id: string, kind: unknown, title: unknown): void => {
       if (seen.has(id)) {
         if (typeof title === "string" && title) seen.set(id, title);
@@ -813,6 +820,15 @@ export class AntigravityAgentAdapter {
       act();
       flush();
       reply.line(toolLine(kind, title));
+      shown = id;
+    };
+    // A tool that completes or fails while it is the live step ends it: agy may now reason silently,
+    // and the band must not keep showing a finished command.
+    const settled = (update: { toolCallId: string; status?: string | null }): void => {
+      if (shown === update.toolCallId && (update.status === "completed" || update.status === "failed")) {
+        shown = undefined;
+        reply.endStep();
+      }
     };
     try {
       for (;;) {
@@ -863,6 +879,7 @@ export class AntigravityAgentAdapter {
             this.log.info(`agy ${this.name}: denied ${title} (${session.currentMode} mode)`);
             reply.line(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`);
           }
+          shown = event.permission.toolCall?.toolCallId;
           continue;
         }
         const update = event.update;
@@ -886,20 +903,25 @@ export class AntigravityAgentAdapter {
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               reply.line(failedLine(seen.get(update.toolCallId)!, failureText(update)));
+              shown = update.toolCallId;
             }
+            settled(update);
             break;
           case "tool_call_update":
             sighted(update.toolCallId, update.kind, update.title);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {
               failed.add(update.toolCallId);
               reply.line(failedLine(seen.get(update.toolCallId)!, failureText(update)));
+              shown = update.toolCallId;
             }
+            settled(update);
             break;
           case "plan": {
             const lines = planLines(update.entries);
             if (lines.length) {
               flush();
               reply.line("Plan:", ...lines);
+              shown = undefined;
             }
             break;
           }

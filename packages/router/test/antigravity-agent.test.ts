@@ -889,8 +889,8 @@ test("a main turn's current step is one live line for its session, replaced as a
     const mixed = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-live" } });
     assert.equal(answer(mixed.text), "First.Second.");
     const lines = recorder.seen.filter((s) => s.session === "s-live").map((s) => s.line);
-    // Each tool replaces the last; the answer's own text takes the line away (the app shows that text).
-    assert.deepEqual(lines, ["📖 Read a.ts", "▶ Run ls", null, "✎ Edit a.ts", null]);
+    // Each tool replaces the last and goes when it completes; the answer's own text takes any line away (the app shows that text).
+    assert.deepEqual(lines, ["📖 Read a.ts", null, "▶ Run ls", null, "✎ Edit a.ts", null]);
     assert.equal(recorder.get("s-live"), undefined, "gone when the turn ends");
     assert.equal(recorder.get("s-other")?.line, "▶ Run make", "another session's line is untouched");
     // A plan stands for its first unfinished entry.
@@ -902,6 +902,39 @@ test("a main turn's current step is one live line for its session, replaced as a
     await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-live", agentId: "a-1", conversation: "s-live:a-1" } });
     await serve(adapter, request(cwd, [user("tool")]), { who: { session: "s-live", compaction: true } });
     assert.deepEqual(recorder.seen, []);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a step line goes when its tool completes or fails, not when agy next writes", async () => {
+  // `npm test` finishes, then agy reasons silently: the band must not keep showing the command.
+  const times: { line: string | null; at: number }[] = [];
+  class Recorder extends AgentProgress {
+    override set(session: string, line: string, owner: object): void {
+      super.set(session, line, owner);
+      times.push({ line, at: Date.now() });
+    }
+    override clear(session: string, owner: object): void {
+      const had = this.get(session);
+      super.clear(session, owner);
+      if (had && !this.get(session)) times.push({ line: null, at: Date.now() });
+    }
+  }
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: new Recorder() });
+  const cwd = workdir();
+  try {
+    for (const scenario of ["tool then think", "tool fail"]) {
+      times.length = 0;
+      await serve(adapter, request(cwd, [user(scenario)], { stream: true }), { who: { session: `s-${scenario}` } });
+      const shown = times.find((t) => t.line?.startsWith("▶ Run npm test"));
+      const gone = times.find((t) => t.line === null);
+      assert.ok(shown && gone, `${scenario}: the step is shown and then cleared`);
+      if (scenario === "tool then think") assert.ok(Date.now() - gone.at >= 300, "cleared when the tool completed, 600 ms before agy's answer");
+      else assert.equal(times.filter((t) => t.line === null).length, 1);
+    }
   } finally {
     await pool.close();
   }
