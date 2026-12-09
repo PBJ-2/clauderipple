@@ -993,7 +993,10 @@ test("usage is agy's own; message_start carries the session's last known context
     assert.equal(start1.usage.input_tokens, 0, "a fresh session starts small");
     const delta = frames(first.text).find((f) => f.event === "message_delta")!.data.usage;
     const out = Math.ceil(answer(first.text).length / 4);
-    assert.deepEqual(delta, { input_tokens: 5000 - out, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "the client is told the context size (agy's used), not the turn's spend");
+    // The context size (agy's used), not the turn's spend: what this turn handed agy ("usage", 2 tokens)
+    // as fresh input, the rest as a cache read, so Claude Code's cost record does not bill the whole
+    // conversation as new input every turn.
+    assert.deepEqual(delta, { input_tokens: 2, output_tokens: out, cache_read_input_tokens: 5000 - out - 2, cache_creation_input_tokens: 0 });
     assert.deepEqual(first.outcome.usage, { input: 4000, cached: 900, output: 30 }, "the proxy keeps agy's real totals");
     assert.match(first.outcome.note, /in=4000 cached=900 out=30 ctx=5000$/);
     const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
@@ -1011,7 +1014,8 @@ test("a turn whose agy calls add up to millions of tokens tells the client the c
     const real = { input: 195140, cached: 3522262, output: 29732 };
     const streamed = await serve(adapter, request(cwd, [user("big turn")], { stream: true }));
     // "twelve chars" is 12 characters: 3 output tokens; the context agy reported is 12000.
-    const expected = { input_tokens: 11997, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    // "big turn" handed (2 tokens) is fresh input; the rest of the 11997 is the conversation agy holds.
+    const expected = { input_tokens: 2, output_tokens: 3, cache_read_input_tokens: 11995, cache_creation_input_tokens: 0 };
     assert.deepEqual(frames(streamed.text).find((f) => f.event === "message_delta")!.data.usage, expected);
     assert.deepEqual(streamed.outcome.usage, real, "stats keep the real totals");
     assert.match(streamed.outcome.note, /in=195140 cached=3522262 out=29732 ctx=12000$/);
@@ -1036,14 +1040,16 @@ test("a warm turn agy does not report is not shown as the previous turn's size; 
   try {
     const first = await serve(adapter, request(cwd, [user("usage")], { stream: true }));
     const out1 = Math.ceil(answer(first.text).length / 4);
-    assert.equal((frames(first.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number }).input_tokens + out1, 5000);
+    const u1 = frames(first.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number; cache_read_input_tokens: number };
+    assert.equal(u1.input_tokens + u1.cache_read_input_tokens + out1, 5000);
     // The second turn is warm and agy sends no usage_update: the 5000 agy reported last turn plus the
     // 4 characters handed now (1 token), never 5000 again as this turn's own figure.
     const second = await serve(adapter, request(cwd, [user("usage"), assistant(answer(first.text)), user("next")], { stream: true }));
     assert.match(second.outcome.note, /warm session/);
-    const delta = frames(second.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number; output_tokens: number };
-    assert.equal(delta.input_tokens, 5001);
-    assert.ok(delta.input_tokens + delta.output_tokens > 5000, "the conversation grew; the old figure is not repeated");
+    const delta = frames(second.text).find((f) => f.event === "message_delta")!.data.usage as { input_tokens: number; output_tokens: number; cache_read_input_tokens: number };
+    assert.equal(delta.input_tokens + delta.cache_read_input_tokens, 5001);
+    assert.equal(delta.input_tokens, 1, "only what was handed now is fresh");
+    assert.ok(delta.input_tokens + delta.cache_read_input_tokens + delta.output_tokens > 5000, "the conversation grew; the old figure is not repeated");
     // A screenshot turn: 4 MB of base64 and a large system prompt are Claude Code's, not agy's. One image is 1500 tokens.
     const shot = request(cwd, [{ role: "user", content: [{ type: "text", text: "big turn no report" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(4_000_000) } }] }], { system: [...(request(cwd, []).system as unknown[]), { type: "text", text: "s".repeat(400_000) }] });
     const imaged = await serve(adapter, shot, { who: { session: "s-img" } });

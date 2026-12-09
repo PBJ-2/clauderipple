@@ -355,9 +355,9 @@ class Reply {
   }
 
   /** `usage` is what the client is told: the conversation's size, not the turn's spend (`contextUsage`). */
-  done(usage: { input: number; output: number }): void {
+  done(usage: { input: number; output: number; cached?: number }): void {
     this.stop();
-    const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: usage.cached ?? 0, cache_creation_input_tokens: 0 };
     if (this.stream) {
       this.start();
       if (!this.blocks.length) this.switchTo("text");
@@ -519,10 +519,15 @@ export function handedTokens(blocks: ContentBlock[]): number {
  * estimate as output, nothing cached. Without a report (`used` unknown or 0) the request's own
  * estimate stands in.
  */
-export function contextUsage(used: number | undefined, answer: string, requestTokens: number): { input: number; output: number; ctx: number } {
+export function contextUsage(used: number | undefined, answer: string, requestTokens: number, handed?: number): { input: number; output: number; cached: number; ctx: number } {
   const output = Math.ceil(answer.length / 4);
-  const input = used !== undefined && used > 0 ? Math.max(0, used - output) : requestTokens;
-  return { input, output, ctx: input + output };
+  const context = used !== undefined && used > 0 ? Math.max(0, used - output) : requestTokens;
+  // Claude Code also adds a turn's usage to its cost record: all of the context as fresh input billed
+  // every turn at an input price (a Neon session showed $7.29, 2026-12-09). Only what this turn handed
+  // agy is new; the rest is the conversation agy already holds, told as a cache read. The sum, which
+  // Claude Code reads as the conversation's size, is unchanged.
+  const input = handed === undefined ? context : Math.min(context, Math.max(0, Math.ceil(handed)));
+  return { input, output, cached: context - input, ctx: context + output };
 }
 
 export class AntigravityAgentAdapter {
@@ -741,7 +746,8 @@ export class AntigravityAgentAdapter {
         store.update(key, session.sessionId!, { historyDigest: digestTurns(after), ...(session.used !== undefined ? { used: session.used } : {}) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
-      const shown = contextUsage(session.used, reply.text, before + handedTokens(blocks));
+      const handed = handedTokens(blocks);
+      const shown = contextUsage(session.used, reply.text, before + handed, handed);
       reply.done(shown);
       this.pool.done(key, session);
       const seconds = Math.round((Date.now() - t0) / 1000);
