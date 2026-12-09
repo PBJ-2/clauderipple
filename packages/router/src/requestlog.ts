@@ -54,6 +54,13 @@ export type RequestRecord = {
   servedTier?: string;
   stopReason?: string;
   usage?: RequestUsage;
+  /**
+   * An Antigravity agent turn whose model calls were logged as rows of their own (one per call agy
+   * made, same session and conversation; ARCHITECTURE §4d-iii): how many, and the turn's totals, for
+   * display only. Those rows carry the tokens; this row's `usage` is only what they did not account
+   * for (usually absent), and a finished turn is not counted as a request of its own (`recordTotals`).
+   */
+  agentCalls?: { n: number; total: RequestUsage };
   note?: string;
   stream: boolean;
   /**

@@ -26,6 +26,7 @@ import { isAcpAuthError, rateLimitEvidence } from "../google/acp-session.ts";
 import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { bindingKey, type Binding } from "./bindings.ts";
+import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyPool } from "./pool.ts";
 import { stepLine, type AgentProgress } from "./progress.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
@@ -41,6 +42,7 @@ export { answersToolCalls, extractTask, sessionFolder, workingDirectory } from "
 export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
+export { agyConversationsDir, type AgyCall } from "./generations.ts";
 export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions } from "./workers.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
@@ -413,6 +415,12 @@ export type AgyOutcome = {
   unwritten?: { status: number; body: string; headers: Record<string, string> };
   /** Unwritten because this provider cannot take the turn at all (a tool loop, no task text): agy never ran. */
   declined?: true;
+  /**
+   * The turn's model calls were each reported through `onCall` (agy's conversation database,
+   * generations.ts): how many, and the turn's totals for display. `usage` then holds only what those
+   * calls did not account for (usually nothing), so no token is counted twice.
+   */
+  calls?: { n: number; total: RequestUsage };
 };
 
 export type AgentTimings = {
@@ -427,9 +435,11 @@ export type AgentTimings = {
   setupMs: number;
   idleMs: number;
   maxIdle: number;
+  /** How often agy's conversation database is read for the turn's finished model calls. */
+  callPollMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, callPollMs: 2_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -447,6 +457,11 @@ export type AgentRequest = {
    * the fallback for a client that does not.
    */
   sessionCwd?: string;
+  /**
+   * Told each of the turn's model calls as agy finishes it (read from agy's conversation database):
+   * the caller logs it as a row of its own. Without it, the turn is one row with agy's totals.
+   */
+  onCall?: (call: AgyCall) => void;
 };
 
 type TurnEvent =
@@ -543,8 +558,10 @@ export class AntigravityAgentAdapter {
   private readonly progress: AgentProgress | undefined;
   /** Optional worker bridge letting main-session `agy` delegate to ClaudeRipple workers via the mod. */
   private readonly workers: WorkerBridge | undefined;
+  /** agy's conversations folder, where each session's model calls are read (generations.ts). */
+  private readonly conversations: string;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
@@ -552,6 +569,7 @@ export class AntigravityAgentAdapter {
     this.routerPort = options.routerPort;
     this.progress = options.progress;
     this.workers = options.workers;
+    this.conversations = options.conversations ?? agyConversationsDir();
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -616,9 +634,27 @@ export class AntigravityAgentAdapter {
       // Claude Code's own summary request (its prompt and any /compact argument) after the
       // conversation as text, in a throwaway session: the conversation's own agy session is never
       // asked, and the next turn, whose history now starts with the summary, replays.
-      return this.run(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? "") });
+      return this.run(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? "") }, who.onCall);
     }
-    return this.run(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who });
+    return this.run(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who }, who.onCall);
+  }
+
+  /** The turn's model-call watch, from just before its prompt; none without a listener or a usable session id. */
+  private watchCalls(session: AgySession, fresh: boolean, onCall: ((call: AgyCall) => void) | undefined): AgyCallWatch | undefined {
+    if (!onCall || !session.sessionId) return undefined;
+    const file = agyConversationDb(this.conversations, session.sessionId);
+    if (!file) return undefined;
+    const watch = new AgyCallWatch({ file, fresh, startedAt: Date.now(), pollMs: this.timings.callPollMs, onCall, warn: (message) => this.log.warn(`agy ${this.name}: ${message}`) });
+    if (watch.unusable) this.log.warn(`agy ${this.name}: agy calls: ${watch.unusable}; this turn is logged as one row`);
+    watch.start();
+    return watch;
+  }
+
+  /** The turn's calls once it is over, for its own row; nothing when none were reported. */
+  private async callsOf(watch: AgyCallWatch | undefined, total?: RequestUsage): Promise<CallSummary | undefined> {
+    if (!watch) return undefined;
+    const summary = await watch.finish(total);
+    return summary.n > 0 ? summary : undefined;
   }
 
   private conversationOf(who: AgentRequest): string | undefined {
@@ -632,6 +668,7 @@ export class AntigravityAgentAdapter {
   private async run(
     res: http.ServerResponse, json: Record<string, unknown>, model: string, effort: string | undefined, cwd: string, cli: string | null,
     work: { compaction: string } | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest },
+    onCall?: (call: AgyCall) => void,
   ): Promise<AgyOutcome> {
     const t0 = Date.now();
     const agyModel = agyModelId(model);
@@ -678,6 +715,14 @@ export class AntigravityAgentAdapter {
     let acted = false;
     /** The prompt went out; before that, every request was a bounded setup request (`AgySetupStalled`). */
     let prompting = false;
+    /** The turn's model calls in agy's conversation database, read from just before the prompt. */
+    let watch: AgyCallWatch | undefined;
+    /** Agy's calls as the turn's own row reports them: the count and totals, and an unaccounted rest as its usage. */
+    const reported = (calls: CallSummary | undefined, total?: RequestUsage): Pick<AgyOutcome, "calls" | "usage"> => {
+      if (!calls) return total ? { usage: total } : {};
+      const rest = remainder(total, calls.sum);
+      return { calls: { n: calls.n, total: total ?? calls.sum }, ...(rest ? { usage: rest } : {}) };
+    };
     let label = compaction ? "compaction" : "new session";
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
@@ -746,6 +791,8 @@ export class AntigravityAgentAdapter {
       // (nothing after a replay) plus an estimate of what this prompt hands agy.
       const before = replay ? 0 : session.used ?? reply.startInput;
       session.used = undefined;
+      // A session agy opened for this turn (no continue) has no calls of earlier turns to skip.
+      watch = this.watchCalls(session, replay, onCall);
       prompting = true;
       session.workerMcp?.setTurn({
         signal,
@@ -758,7 +805,7 @@ export class AntigravityAgentAdapter {
         else this.pool.kill(key, session);
         this.log.info(`agy ${this.name}: client left after ${Math.round((Date.now() - t0) / 1000)} s; turn cancelled${end.settled ? "" : ", agy did not settle and was stopped"}`);
         reply.stop();
-        return { status: 0, bytes: reply.bytes, note: "client closed; agy cancelled" };
+        return { status: 0, bytes: reply.bytes, note: "client closed; agy cancelled", ...reported(await this.callsOf(watch)) };
       }
       if (end.kind === "failed") throw end.error;
       const usage = usageOf(end.answer);
@@ -775,9 +822,12 @@ export class AntigravityAgentAdapter {
       reply.done(shown);
       this.pool.done(key, session);
       const seconds = Math.round((Date.now() - t0) / 1000);
+      // The answer is out; the last of agy's calls are read before the turn's own row is written, so
+      // that row comes after them and carries only what they missed.
+      const calls = await this.callsOf(watch, usage);
       return {
-        status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...(usage ? { usage } : {}),
-        note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"} ctx=${shown.ctx}`,
+        status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...reported(calls, usage),
+        note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {
       if (session) {
@@ -788,9 +838,11 @@ export class AntigravityAgentAdapter {
         if (session.alive && !abandoned) this.pool.done(key, session);
         else this.pool.kill(key, session);
       }
+      // Calls agy finished before the failure were spent all the same: they keep their rows.
+      const spent = reported(await this.callsOf(watch));
       if (signal.aborted || res.destroyed) {
         reply.stop();
-        return { status: 0, bytes: reply.bytes, note: "client closed" };
+        return { status: 0, bytes: reply.bytes, note: "client closed", ...spent };
       }
       const failure = classifyAgyFailure(error, session?.stderr ?? "", this.timings.watchdogMs, model);
       this.log.warn(`agy ${this.name}: ${failure.note}${acted ? " after agy acted" : ""}: ${failure.message}`);
@@ -810,15 +862,16 @@ export class AntigravityAgentAdapter {
       if (!acted && failure.unavailable && !reply.committed) {
         reply.stop();
         const body = errorBody(failure.type, failure.message);
-        const outcome: AgyOutcome = { status: failure.status, bytes: 0, note: failure.note, ...scope, unwritten: { status: failure.status, body, headers: { "content-type": "application/json", ...headers } } };
+        const outcome: AgyOutcome = { status: failure.status, bytes: 0, note: failure.note, ...scope, ...spent, unwritten: { status: failure.status, body, headers: { "content-type": "application/json", ...headers } } };
         return failure.status === 400 ? { ...outcome, declined: true } : outcome;
       }
       const message = acted
         ? `${failure.message} Antigravity had already started working on this turn, so it may have partly run and changed files in ${cwd}. It is not retried and not handed to another model: check the working directory before asking again.`
         : failure.message;
       reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
-      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope };
+      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
     } finally {
+      watch?.stop();
       session?.workerMcp?.setTurn(undefined);
       reply.stop();
       live?.progress.clear(live.session, reply);

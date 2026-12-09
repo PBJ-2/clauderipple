@@ -54,7 +54,8 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
@@ -310,6 +311,8 @@ export type ProxyDeps = {
   modPhotosRoot?: string;
   /** Test seam for the Antigravity agent's hold, ping, settle, watchdog and idle timings. */
   antigravityAgent?: Partial<AgentTimings>;
+  /** Where agy keeps its conversation databases (each turn's model calls are read there); tests inject a tmp dir. */
+  agyConversations?: string;
 };
 
 export type Stats = {
@@ -602,7 +605,7 @@ export class Proxy {
     this.agyBindings ??= new BindingStore(bindingsFile(this.deps.home), warn);
     let pool = this.agyPools.get(name);
     if (!pool) this.agyPools.set(name, pool = new AgyPool(this.agyBindings, { idleMs: timings.idleMs, maxIdle: timings.maxIdle }, warn));
-    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge });
+    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }
@@ -1114,7 +1117,7 @@ export class Proxy {
     const triedKey = (r: Pick<Resolved, "provider" | "model">): string => `${r.provider}\0${r.model}`;
     // `failed` counts requests that did not get a proper response (vanished, upstream error,
     // provider error). A note alone is not a failure: adapters attach usage notes on success.
-    const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"] }): void => {
+    const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"]; agentCalls?: RequestRecord["agentCalls"] }): void => {
       if (finished) return;
       finished = true;
       // A translated adapter may have sent 200 before the client left. That is not a
@@ -1158,6 +1161,7 @@ export class Proxy {
         if (extra?.servedTier !== undefined) completed.servedTier = extra.servedTier;
         if (extra?.upstreamCalled === false && !unwrittenSeen) completed.upstreamCalled = false;
         if (extra?.refusal !== undefined) completed.refusal = extra.refusal;
+        if (extra?.agentCalls !== undefined) completed.agentCalls = extra.agentCalls;
         const provider = cfg.providers[completed.provider];
         if (completed.ok && completed.kind === "messages" && completed.messageId && provider && provider.type !== "anthropic") {
           this.routedMessageIds.delete(completed.messageId);
@@ -1983,6 +1987,9 @@ export class Proxy {
                   }
                   return dir ? { sessionCwd: dir } : {};
                 })() : {}),
+                // Each model call agy finishes is a row of its own as it happens, like a Claude or GPT
+                // session's requests; the turn's row (written by `finish`) then carries no tokens of them.
+                ...(isLoggedRequest ? { onCall: (call: AgyCall) => this.deps.requests.add(callRecord(record, call, crypto.randomUUID())) } : {}),
               });
               // 400 is a request this provider cannot take (no task text, no working directory): not
               // the provider's health; nor is agy's give-up notice, which is this request's content.
@@ -2051,7 +2058,7 @@ export class Proxy {
                 finish(String(o.status), Buffer.byteLength(o.unwritten.body), o.note, true, refusal ? { ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "unroutable" } : undefined);
                 return;
               }
-              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}) });
+              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}), ...(o.calls ? { agentCalls: o.calls } : {}) });
             } catch (e) {
               this.recordOutcome(agyProvider, 0);
               finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);

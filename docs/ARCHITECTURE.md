@@ -2647,7 +2647,8 @@ official Antigravity CLI's **own agent**, for the main session and for workers a
 user adds it (dashboard: "Antigravity agent"). Code: `packages/router/src/providers/antigravity-cli/`
 (`index.ts` the adapter, `session.ts` one `agy acp` process, `pool.ts` the live processes and
 per-conversation lock, `bindings.ts` the on-disk bindings, `transcript.ts` what agy is told and how a
-conversation is recognised, `probe.ts` the dashboard check), dispatched from `proxy.ts`. The type name,
+conversation is recognised, `probe.ts` the dashboard check, `generations.ts` agy's model calls for the
+request log), dispatched from `proxy.ts`. The type name,
 the `agy-` model ids, worker files and the dashboard tile survived the change; no config migration.
 
 **Basis.** Google's Antigravity FAQ permits third-party UIs to connect to the *unmodified* Antigravity
@@ -2805,9 +2806,47 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   and compacted), so the client is **not** given it. The final `message_delta` (and a buffered body)
   carries the conversation's size: `output_tokens` = ceil(answer chars / 4), `input_tokens` = the
   session's `usage_update.used` less that (floor 0), no cache fields; with no report (`used` unknown or
-  0) the request's own `estimateTokens` stands in for `used`. The real totals stay in the outcome
-  (stats) and the log note (`in= cached= out= ctx=`). `message_start` carries the binding's last known
-  `used` (0 for a fresh session), so the context gauge tracks agy's real context.
+  0) the request's own `estimateTokens` stands in for `used`. The real totals stay in the log note
+  (`in= cached= out= calls= ctx=`) and in the stats — split into one row per model call where agy's
+  database can be read (next item), else on the turn's own row. `message_start` carries the binding's
+  last known `used` (0 for a fresh session), so the context gauge tracks agy's real context.
+- **Model calls (2026-12-09).** The request log has one row per model call for Claude and GPT sessions;
+  an agy turn was one row (one turn measured 28.1M input over 2,294 s). Each of agy's own calls is now
+  a row of its own, read from **agy's conversation database** (`generations.ts`). Source, measured on
+  agy 1.5.27 and **undocumented** (read-only; may change with any agy release):
+  `~/.gemini/antigravity-cli/conversations/<agy session id>.db` (SQLite, WAL, written as agy works);
+  table `steps`, rows with `step_type` 15 and `status` 3 are finished calls, their `metadata` protobuf
+  holding 1 = start `{1: seconds, 2: nanos}`, 7 = end, 9.2 input (uncached), 9.5 cache read, 9.3 output
+  (= 9.9 + 9.10 on every row checked), 20.2 the step's own idx, 20.3 its `gen_metadata` idx;
+  `gen_metadata.data` 1.19 is the model id. For all 29 turns of one session (and every finished call
+  of 15 recent databases) the calls of a turn summed exactly to its PromptResponse usage. proto3 leaves
+  zeros out, so an absent count is 0. **Turn logic:** just before the prompt the watch takes the
+  database's highest step as its floor (a session agy opened for this turn may have no database yet:
+  floor −1; a continued session's database must already exist, else the source is unusable for the
+  turn, since one appearing later would hold its whole history); every `callPollMs` (2 s) and once at
+  the end it reads finished calls above the floor not reported yet, opening the file read-only and
+  closing it each time (SQLite busy, locked, can't-open or a corrupt-looking page is retried on the
+  next read). **Nothing is created in agy's folder:** a read-only SQLite connection to a WAL database
+  creates the missing `-wal`/`-shm` and leaves them (measured), so the file is opened that way only
+  while both exist (agy has it open; the reader joins their shared locks like any reader), read as
+  `immutable=1` when neither does (nobody writing), and skipped for that read when only one does.
+  A call still running or whose `gen_metadata` row is not written yet
+  waits for a later read; when the turn ends short of agy's totals with calls already seen, the last
+  read is repeated up to 4 times 150 ms apart. Each call is written at once by the proxy as a row:
+  the turn's session, conversation, agent flag, source, effort, purpose and stream; target
+  `agy-<model of that call>`; status 200; its own tokens and duration; note `agy call N (step S)`.
+  The turn's own row is written after them (so the band's last route is still the turn, its status
+  and time) with `agentCalls: {n, total}` (agy's totals, display only: the band's cache share and rate
+  are read from it) and as `usage` only **agy's totals less the calls' sum** — nothing when they agree.
+  `recordTotals` does not count a finished turn with `agentCalls` as a request (no count, no time): its
+  calls are the model's requests; a failed one still counts as the failure. **Fallback:** a row that is
+  not the measured shape (a missing timestamp or usage message, output ≠ 9.9 + 9.10, 20.2 ≠ its step,
+  an undecodable blob or model id, a schema without these tables), or a call that started more than
+  5 s before the prompt, stops the watch for the rest of the turn (logged once): the calls already
+  written stand and the turn's row keeps the rest of agy's totals, so tokens are neither lost nor
+  counted twice; with no readable call at all the turn is one row with agy's totals as before. Only
+  the router's own agy sessions are read (the id agy returned over ACP; the file name must be
+  `[A-Za-z0-9_-]{1,128}`). A turn that fails or is cancelled keeps the rows of the calls agy finished.
 - **Hold and keepalive.** A stream opens on its first rendered byte; before that it stays unwritten for
   up to 170 s (under the ~180 s Claude Code waits, as §4d-iv), then opens with `message_start` and 15 s
   pings, with a logged warning.

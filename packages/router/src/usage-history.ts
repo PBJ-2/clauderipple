@@ -248,13 +248,23 @@ function totalsOf(bucket: HourBucket): BucketTotals {
   return { ...bucket, cost: Math.max(0, corrected) };
 }
 
-/** The same counting rules as `RequestLog.summary`, for one record. */
+/**
+ * The same counting rules as `RequestLog.summary`, for one record.
+ *
+ * A finished Antigravity agent turn whose model calls have rows of their own (`agentCalls`) is not a
+ * request beside them: its calls are the model's requests, as a Claude or GPT session's are, and its
+ * time spans theirs. It adds only the tokens its calls did not account for. A turn that failed still
+ * counts as the failure it is.
+ */
 export function recordTotals(record: RequestRecord): BucketTotals {
   const totals = emptyTotals();
-  totals.count = 1;
-  if (record.ok) totals.ok = 1;
-  else if (!record.resent) totals.failed = 1;
-  totals.ms = record.ms;
+  const envelope = record.ok && (record.agentCalls?.n ?? 0) > 0;
+  if (!envelope) {
+    totals.count = 1;
+    if (record.ok) totals.ok = 1;
+    else if (!record.resent) totals.failed = 1;
+    totals.ms = record.ms;
+  }
   if (record.usage) {
     totals.input = record.usage.input;
     totals.cached = record.usage.cached;

@@ -20,6 +20,7 @@ import {
   workingDirectory,
   type AgentRequest,
   type AgentTimings,
+  type AgyCall,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingKey, bindingsFile, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { digestTurns, historyOf, normaliseMessage, planModeActive, replayPrompt, toolLine, failedLine, shortTitle, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -1031,6 +1032,62 @@ test("a turn whose agy calls add up to millions of tokens tells the client the c
     assert.ok(usage.cache_read_input_tokens === 0);
   } finally {
     await pool.close();
+  }
+});
+
+/** A rig whose agy keeps conversation databases (the fixture writes them as agy 1.5.27 does), with the turn's calls collected. */
+function callRig() {
+  const conversations = path.join(root, `conversations-${++counter}`);
+  process.env.RIPPLE_TEST_AGY_CONVERSATIONS = conversations;
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: { ...FAST, callPollMs: 30 }, conversations });
+  const calls: AgyCall[] = [];
+  const who = (session = "s-1", extra: AgentRequest = {}): AgentRequest => ({ session, ...extra, onCall: (call) => calls.push(call) });
+  return { adapter, pool, calls, who, close: async () => { delete process.env.RIPPLE_TEST_AGY_CONVERSATIONS; await pool.close(); } };
+}
+
+test("each model call agy made in a turn is reported once; the turn keeps agy's totals for display and no usage of its own", async () => {
+  const r = callRig();
+  const cwd = workdir();
+  try {
+    const first = await serve(r.adapter, request(cwd, [user("calls")], { stream: true }), { who: r.who() });
+    assert.equal(first.status, 200);
+    assert.deepEqual(r.calls.map((c) => [c.n, c.model, c.input, c.cached, c.output]), [[1, "gemini-4-neon", 100, 0, 7], [2, "gemini-4-neon", 20, 120, 13]]);
+    assert.deepEqual(first.outcome.calls, { n: 2, total: { input: 120, cached: 120, output: 20 } });
+    assert.equal(first.outcome.usage, undefined, "nothing left over for the turn's own row");
+    assert.match(first.outcome.note, /in=120 cached=120 out=20 calls=2 ctx=260$/);
+    // The warm second turn reports only its own calls, not the first turn's again.
+    const second = await serve(r.adapter, request(cwd, [user("calls"), assistant(answer(first.text)), user("calls two models")], { stream: true }), { who: r.who() });
+    assert.match(second.outcome.note, /warm session/);
+    assert.deepEqual(r.calls.slice(2).map((c) => [c.n, c.model, c.input]), [[1, "gemini-4-neon", 100], [2, "gemini-4-hydrogen", 20]]);
+    assert.ok(r.calls[2]!.step > r.calls[1]!.step);
+    // A worker's turn is reported the same way.
+    await serve(r.adapter, request(cwd, [user("calls")]), { who: r.who("s-1", { agentId: "agent-1", conversation: "c".repeat(32) }) });
+    assert.equal(r.calls.length, 6);
+  } finally {
+    await r.close();
+  }
+});
+
+test("a turn whose calls cannot all be read keeps what they missed on its own row; one with none readable keeps agy's totals", async () => {
+  const r = callRig();
+  const cwd = workdir();
+  try {
+    const partial = await serve(r.adapter, request(cwd, [user("calls partial")]), { who: r.who("s-p") });
+    assert.deepEqual(r.calls.map((c) => c.input), [100], "the call before the unreadable row stands");
+    assert.deepEqual(partial.outcome.calls, { n: 1, total: { input: 120, cached: 120, output: 20 } });
+    assert.deepEqual(partial.outcome.usage, { input: 20, cached: 120, output: 13 });
+    const garbage = await serve(r.adapter, request(cwd, [user("calls garbage")]), { who: r.who("s-g") });
+    assert.equal(r.calls.length, 1);
+    assert.equal(garbage.outcome.calls, undefined);
+    assert.deepEqual(garbage.outcome.usage, { input: 120, cached: 120, output: 20 }, "the fallback: the turn's row as before");
+    // No database at all for the session (agy keeps it elsewhere): the turn is one row with agy's totals.
+    delete process.env.RIPPLE_TEST_AGY_CONVERSATIONS;
+    const none = await serve(r.adapter, request(cwd, [user("calls")]), { who: r.who("s-n") });
+    assert.equal(none.outcome.calls, undefined);
+    assert.deepEqual(none.outcome.usage, { input: 120, cached: 120, output: 20 });
+  } finally {
+    await r.close();
   }
 });
 

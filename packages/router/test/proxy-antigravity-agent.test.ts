@@ -55,7 +55,7 @@ function freePort(): Promise<number> {
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
 type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string };
-type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
+type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; requests: RequestLog; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
 
 /** `deadUpstream`: Claude's upstream is a closed local port, so a request that wrongly reaches it never leaves the machine. */
 async function rig(providers: Config["providers"], routes: Config["routes"] = {}, cliModels?: Config["cli"]["models"], deadUpstream = false): Promise<Rig> {
@@ -77,7 +77,9 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     requests,
     agentDir: path.join(home, "agents"),
     claudeHome: home,
-    antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000 },
+    antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000, callPollMs: 40 },
+    // Read only when the scripted agy writes databases ($RIPPLE_TEST_AGY_CONVERSATIONS, `withCalls`).
+    agyConversations: path.join(home, "agy-conversations"),
     ...(deadUpstream ? { upstreamAgent: Object.assign(new https.Agent(), { createConnection: () => tls.connect({ host: "127.0.0.1", port: deadPort }) }) } : {}),
   });
   await proxy.listen();
@@ -111,7 +113,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const split = text.indexOf("\r\n\r\n");
     return { status, body: split >= 0 ? text.slice(split + 4) : "", head: split >= 0 ? text.slice(0, split) : text };
   };
-  return { send, records: () => requests.list(20), work, home, proxy, stop: () => proxy.close() };
+  return { send, records: () => requests.list(20), requests, work, home, proxy, stop: () => proxy.close() };
 }
 
 async function fallbackServer(): Promise<{ port: number; calls: () => number; close: () => void }> {
@@ -142,6 +144,78 @@ test("the main session's turn and a subagent's turn both run on the Antigravity 
     const rows = r.records().filter((row) => row.kind === "messages");
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && row.subagent));
     assert.ok(rows.some((row) => row.provider === "agy" && row.ok && !row.subagent));
+  } finally {
+    await r.stop();
+  }
+});
+
+/** Runs `body` with the scripted agy keeping conversation databases where this rig reads them. */
+async function withCalls(r: Rig, body: () => Promise<void>): Promise<void> {
+  process.env.RIPPLE_TEST_AGY_CONVERSATIONS = path.join(r.home, "agy-conversations");
+  try {
+    await body();
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_CONVERSATIONS;
+  }
+}
+
+test("each model call agy makes is a request-log row of its own, and the turn's row counts none of their tokens again", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    await withCalls(r, async () => {
+      const turn = await r.send("agy-gemini-4-neon", { task: "calls two models" });
+      assert.equal(turn.status, 200, turn.body);
+      const rows = r.records().filter((row) => row.kind === "messages");
+      assert.equal(rows.length, 3);
+      const [own, second, first] = rows;
+      // The turn's row is written last: the band's "last route" is the turn, with its status and time.
+      assert.deepEqual(own!.agentCalls, { n: 2, total: { input: 120, cached: 120, output: 20 } });
+      assert.equal(own!.usage, undefined);
+      assert.equal(own!.stopReason, "end_turn");
+      assert.match(own!.note ?? "", /in=120 cached=120 out=20 calls=2/);
+      assert.deepEqual([first!.target, first!.usage, first!.note], ["agy-gemini-4-neon", { input: 100, cached: 0, output: 7 }, "agy call 1 (step 1)"]);
+      assert.deepEqual([second!.target, second!.usage], ["agy-gemini-4-hydrogen", { input: 20, cached: 120, output: 13 }]);
+      for (const call of [first!, second!]) {
+        assert.equal(call.provider, "agy");
+        assert.equal(call.source, "agy-gemini-4-neon");
+        assert.equal(call.session, own!.session);
+        assert.equal(call.conversation, own!.conversation);
+        assert.equal(call.subagent, undefined);
+        assert.equal(call.stream, own!.stream);
+        assert.ok(call.ok && call.status === 200 && call.ms >= 0);
+      }
+      const summary = r.requests.summary(Date.now() - 60_000);
+      assert.deepEqual([summary.total.count, summary.total.input, summary.total.cached, summary.total.output], [2, 120, 120, 20], "counted once, as two model requests");
+      // A worker's turn: its calls carry the subagent flag like its own row.
+      await r.send("agy-gemini-4-neon", { agentId: "agent-1", task: "calls" });
+      const worker = r.records().filter((row) => row.kind === "messages").slice(0, 3);
+      assert.ok(worker.every((row) => row.subagent === true));
+      assert.equal(worker[0]!.agentCalls?.n, 2);
+    });
+  } finally {
+    await r.stop();
+  }
+});
+
+test("agy's calls appear in the log while the turn is still running", async () => {
+  const r = await rig({ agy: agy() });
+  try {
+    await withCalls(r, async () => {
+      const pending = r.send("agy-gemini-4-neon", { task: "calls live" });
+      const deadline = Date.now() + 4_000;
+      let seen: RequestRecord | undefined;
+      while (!seen && Date.now() < deadline) {
+        seen = r.records().find((row) => row.note === "agy call 1 (step 1)");
+        if (!seen) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(seen, "the first call's row is there before the turn ends");
+      assert.equal(r.records().some((row) => row.agentCalls !== undefined), false, "the turn's own row is not");
+      fs.writeFileSync(path.join(state, "go"), "");
+      const turn = await pending;
+      assert.equal(turn.status, 200, turn.body);
+      assert.ok(fs.readFileSync(path.join(state, "log.jsonl"), "utf8").includes('"live":true'), "agy waited for the test to see the row");
+      assert.equal(r.records()[0]!.agentCalls?.n, 2);
+    });
   } finally {
     await r.stop();
   }

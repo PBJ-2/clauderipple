@@ -210,7 +210,80 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // a prompt; `session/cancel` is a notification the running prompt answers with `cancelled`.
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
-// "plan steps", "usage"; anything else answers one JSON line describing the session (`info`).
+// "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage";
+// anything else answers one JSON line describing the session (`info`).
+//
+// With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
+// agy 1.5.27 does (`<session id>.db`: `steps` with a user-input row per prompt and one finished
+// step_type 15 row per model call, its usage in protobuf `metadata`; `gen_metadata` naming the model).
+// The bytes are synthesized here in the measured shape; no real conversation is copied.
+// (Function declarations: the agent above starts before this part of the module is evaluated.)
+
+function varint(n) {
+  const out = [];
+  let v = n;
+  while (v >= 128) { out.push((v % 128) | 128); v = Math.floor(v / 128); }
+  out.push(v);
+  return out;
+}
+function field(n, value) {
+  return typeof value === "number"
+    ? [...varint(n * 8), ...varint(value)]
+    : [...varint(n * 8 + 2), ...varint(value.length), ...value];
+}
+function proto(...fields) {
+  return Uint8Array.from(fields.flat());
+}
+function stamp(ms) {
+  return proto(field(1, Math.floor(ms / 1000)), field(2, (ms % 1000) * 1_000_000));
+}
+/** One finished model call's `steps.metadata`: start, end, usage (output = answer + thoughts) and its indexes. */
+function stepMetadata({ step, gen, input, cached, answer, thoughts, startMs, endMs, output = answer + thoughts }) {
+  return proto(
+    field(1, stamp(startMs)), field(7, stamp(endMs)),
+    field(9, proto(field(1, 1532), ...(input ? [field(2, input)] : []), field(3, output), ...(cached ? [field(5, cached)] : []), field(9, answer), field(10, thoughts))),
+    field(20, proto(field(2, step), ...(gen ? [field(3, gen)] : []))),
+  );
+}
+function genData(model) {
+  return proto(field(1, proto(field(3, 1532), field(19, Uint8Array.from(Buffer.from(model))))));
+}
+
+async function conversationDb(id) {
+  const dir = process.env.RIPPLE_TEST_AGY_CONVERSATIONS;
+  if (!dir) return undefined;
+  const { DatabaseSync } = await import("node:sqlite");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.db`);
+  const use = (work) => {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("PRAGMA journal_mode=WAL");
+      db.exec("CREATE TABLE IF NOT EXISTS steps (idx integer, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob, step_payload blob, PRIMARY KEY (idx))");
+      db.exec("CREATE TABLE IF NOT EXISTS gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx))");
+      return work(db);
+    } finally {
+      db.close();
+    }
+  };
+  use(() => {});
+  const next = (db, table) => (db.prepare(`SELECT MAX(idx) AS top FROM ${table}`).get().top ?? -1) + 1;
+  return {
+    userInput: () => use((db) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, 14, 3)").run(next(db, "steps"))),
+    /** One finished call; `metadata(step, gen, start, end)` replaces the measured bytes (a broken row). */
+    call: ({ model, input = 0, cached = 0, answer = 0, thoughts = 0, ms = 400, metadata }) => use((db) => {
+      const step = next(db, "steps");
+      const gen = next(db, "gen_metadata");
+      const endMs = Date.now();
+      db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(gen, genData(model));
+      db.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)").run(step,
+        metadata ? metadata(step, gen, endMs - ms, endMs) : stepMetadata({ step, gen, input, cached, answer, thoughts, startMs: endMs - ms, endMs }));
+    }),
+    /** A call still running: agy writes its row before it finishes. */
+    running: () => use((db) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, 15, 2)").run(next(db, "steps"))),
+  };
+}
+
 async function plainAgent() {
   const state = process.env.RIPPLE_TEST_AGY_STATE;
   if (!state) throw new Error("RIPPLE_TEST_AGY_STATE is not set");
@@ -265,6 +338,7 @@ async function plainAgent() {
         // A CLI that hangs while opening a session: never answers while the marker file exists.
         if (fs.existsSync(path.join(state, "stall-new"))) break;
         fresh(`s-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, params.cwd, "new", [], Array.isArray(params.mcpServers) ? params.mcpServers : []);
+        current.db = await conversationDb(current.id);
         save();
         answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });
         update({ sessionUpdate: "usage_update", used: 0, size: sizes[current.model] });
@@ -286,6 +360,7 @@ async function plainAgent() {
           break;
         }
         fresh(params.sessionId, params.cwd, method === "session/resume" ? "resumed" : "loaded", saved.prompts, Array.isArray(params.mcpServers) ? params.mcpServers : []);
+        current.db = await conversationDb(current.id);
         if (method === "session/load") for (const old of saved.prompts) chunk(`replayed: ${old}`);
         answer(id, { configOptions: options(), modes: modes() });
         break;
@@ -327,6 +402,7 @@ async function plainAgent() {
         log({ prompt: text, images, model: current.model, effort: current.effort, mode: current.mode, sessionId: current.id });
         const scenario = text.trim().split("\n").at(-1).trim();
         running = { id, scenario };
+        current.db?.userInput();
         const done = (usage) => {
           if (!running || running.id !== id) return;
           running = undefined;
@@ -472,6 +548,41 @@ async function plainAgent() {
             chunk(info());
             done({ inputTokens: 4000, cachedReadTokens: 900, outputTokens: 30 });
             break;
+          case "calls":
+          case "calls two models":
+          case "calls partial":
+          case "calls garbage": {
+            // Two model calls whose sum is the turn's usage, as agy reports it. "partial": the second
+            // call's row breaks the measured invariant (output ≠ answer + thoughts); "garbage": the
+            // first one's metadata is not protobuf at all.
+            const db = current.db;
+            const second = scenario === "calls two models" ? "gemini-4-hydrogen" : current.model;
+            db?.call({ model: current.model, input: 100, answer: 5, thoughts: 2, ...(scenario === "calls garbage" ? { metadata: () => Uint8Array.from([0xff, 0xff, 0xff]) } : {}) });
+            update({ sessionUpdate: "tool_call", toolCallId: "c1", title: "Read a.ts", kind: "read", status: "completed" });
+            db?.running();
+            db?.call({ model: second, input: 20, cached: 120, answer: 10, thoughts: 3,
+              ...(scenario === "calls partial" ? { metadata: (step, gen, startMs, endMs) => stepMetadata({ step, gen, input: 20, cached: 120, answer: 10, thoughts: 3, output: 99, startMs, endMs }) } : {}) });
+            chunk("two calls");
+            update({ sessionUpdate: "usage_update", used: 260, size: sizes[current.model] });
+            done({ inputTokens: 120, cachedReadTokens: 120, outputTokens: 20 });
+            break;
+          }
+          case "calls live": {
+            // One call, then a pause until the test has seen its row (it writes `go`), then another.
+            current.db?.call({ model: current.model, input: 100, answer: 5, thoughts: 2 });
+            chunk("first call done. ");
+            const go = path.join(state, "go");
+            const started = Date.now();
+            const timer = setInterval(() => {
+              if (!fs.existsSync(go) && Date.now() - started < 5_000) return;
+              clearInterval(timer);
+              log({ live: fs.existsSync(go) });
+              current.db?.call({ model: current.model, input: 20, cached: 120, answer: 10, thoughts: 3 });
+              chunk("second call done");
+              done({ inputTokens: 120, cachedReadTokens: 120, outputTokens: 20 });
+            }, 20);
+            break;
+          }
           case "delegate worker":
           case "delegate workers":
           case "delegate plan": {
