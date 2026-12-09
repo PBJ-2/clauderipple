@@ -308,6 +308,7 @@ async function plainAgent() {
   const modes = () => ({ currentModeId: current.mode, availableModes: ["default", "accept-edits", "auto", "plan"].map((id) => ({ id, name: id })) });
   const update = (body) => send({ method: "session/update", params: { sessionId: current.id, update: body } });
   const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const thought = (text) => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
   const fresh = (id, cwd, opened, prompts = [], mcpServers = []) => {
     current = { id, cwd, model: "gemini-4-neon", effort: "high", mode: "default", prompts, opened, mcpServers };
   };
@@ -426,6 +427,24 @@ async function plainAgent() {
             update({ sessionUpdate: "tool_call", toolCallId: "t12", title: "Run npm test", kind: "execute", status: "in_progress" });
             update({ sessionUpdate: "tool_call_update", toolCallId: "t12", status: "completed" });
             setTimeout(() => { chunk("Tests pass."); done(); }, 600);
+            break;
+          case "think tool think text":
+            // agy reasons (in chunks) before its first tool, again after it, and once more before the answer.
+            thought("Let me ");
+            thought("look at a.ts first.");
+            update({ sessionUpdate: "tool_call", toolCallId: "t16", title: "Read a.ts", kind: "read", status: "completed" });
+            thought("\n  The file is small.");
+            thought("");
+            chunk("It is small.");
+            thought("Nothing more to say.");
+            chunk(" Done.");
+            done();
+            break;
+          case "think then gave up":
+            // Only thoughts, then agy's give-up notice: nothing ran, but a thought was already shown.
+            thought("Weighing the request.");
+            chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+            done();
             break;
           case "tool fail":
             update({ sessionUpdate: "tool_call", toolCallId: "t2", title: "Run npm test", kind: "execute", status: "in_progress" });

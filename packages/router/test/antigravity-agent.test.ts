@@ -767,6 +767,48 @@ test("a failure after agy started a tool is final, buffered or streamed; before 
   }
 });
 
+test("agy's thoughts stream into the thinking blocks in arrival order with the progress lines, never into the answer", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const streamed = await serve(adapter, request(cwd, [user("think tool think text")], { stream: true }));
+    assert.equal(streamed.status, 200);
+    assert.deepEqual(assertBlocksWellFormed(streamed.text), ["thinking", "text", "thinking", "text"]);
+    assert.equal(answer(streamed.text), "It is small. Done.", "the answer holds no thought");
+    assert.equal(progress(streamed.text), "Let me look at a.ts first.\n📖 Read a.ts\nThe file is small.\nNothing more to say.", "chunks run together; a line and a thought never run together");
+    assert.equal(frames(streamed.text).find((f) => f.event === "content_block_start")!.data.index, 0, "the stream opens on the first thought");
+    const first = frames(streamed.text).filter((f) => f.event === "content_block_delta").map((f) => f.data.delta as { type: string; thinking?: string })[0]!;
+    assert.deepEqual(first, { type: "thinking_delta", thinking: "Let me " }, "the first thought goes out as it arrives");
+    assert.equal(binding(store, "main\0s-1")?.historyDigest?.includes("Let me"), false, "thoughts stay out of the history digest");
+    const buffered = JSON.parse((await serve(adapter, request(cwd, [user("think tool think text")]), { who: { session: "s-2" } })).text) as { content: unknown[] };
+    assert.deepEqual(buffered.content, [
+      { type: "thinking", thinking: "Let me look at a.ts first.\n📖 Read a.ts\nThe file is small.", signature: "" },
+      { type: "text", text: "It is small." },
+      { type: "thinking", thinking: "Nothing more to say.", signature: "" },
+      { type: "text", text: " Done." },
+    ]);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a turn on which agy only thought before giving up: buffered it is still the ladder's, streamed the thought had already opened the stream", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const buffered = await serve(adapter, request(cwd, [user("think then gave up")]));
+    assert.ok(buffered.outcome.unwritten, "nothing was written: a fallback may take it");
+    const streamed = await serve(adapter, request(cwd, [user("think then gave up")], { stream: true }), { who: { session: "s-2" } });
+    assert.equal(streamed.outcome.unwritten, undefined, "the stream was open (the thought was the first byte)");
+    assert.equal(progress(streamed.text), "Weighing the request.");
+    assert.equal(answer(streamed.text), "");
+    assert.ok(frames(streamed.text).some((f) => f.event === "error"), "an in-stream error, not a finished reply");
+    assert.equal(frames(streamed.text).some((f) => f.event === "message_stop"), false);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("agy's give-up notice as the last words after it acted is a final failure, not a reply; the text so far stays", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();

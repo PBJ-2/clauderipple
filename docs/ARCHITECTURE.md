@@ -2791,7 +2791,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   opens the next index. A tool call's first sighting is one such line — `✎` edit, `📖` read, `▶` execute,
   `🔍` search, `🌐` fetch, `•` other, then its title; a failed one adds `✗ <title>: <first error line,
   ≤200 chars>`; completed updates add nothing (no output dumps); a `plan` update is a short checklist.
-  Thoughts, usage, command, config and mode updates are not rendered. **Live step (2026-12-09).** The
+  **Thoughts (2026-12-09).** agy's `agent_thought_chunk` text streams into the same thinking block, in
+  arrival order with the progress lines (chunks of one thought run together; a thought after a line, or a
+  line after a thought, starts a new line; blank space leading a thought is dropped), so the app's
+  thinking indicator and token count move from agy's first thought (agy's first model call thinks for
+  seconds before its first tool, which the Antigravity app shows live). A thought is never answer text,
+  never in `reply.text` (the history digest) and never signed (`thinking.ts` drops it before Anthropic);
+  the live step line is unchanged. The first thought opens the stream, so it counts as the first written
+  byte: a streamed turn whose agy only thought before a refusal (quota, give-up notice) ends in an
+  in-stream error instead of an unwritten failure for the ladder (a buffered turn still goes to the
+  ladder). Quota and sign-in refusals arrive before any model output, so in practice no thought has
+  preceded them. Usage, command, config and mode updates are not rendered. **Live step (2026-12-09).** The
   Claude app shows a thinking block only as "thinking…", so a 2.5-minute turn looked idle. A main-session
   turn (not a worker's, not a compaction) also keeps its current step — the last progress line, a plan's
   first open entry — in memory by `X-Claude-Code-Session-Id` (`progress.ts`); the answer's own text

@@ -232,6 +232,8 @@ class Reply {
   private kind: "text" | "thinking" | null = null;
   private index = -1;
   private readonly blocks: ({ type: "text"; text: string } | { type: "thinking"; thinking: string; signature: string })[] = [];
+  /** Whether the thinking block's last piece was a thought (its chunks run together) rather than a progress line. */
+  private inThought = false;
   private hold: NodeJS.Timeout | undefined;
   private ping: NodeJS.Timeout | undefined;
   /** `message_start`'s input estimate: the session's last known context use (0 for a fresh one). */
@@ -335,8 +337,27 @@ class Reply {
     this.report([line], step);
   }
 
+  /**
+   * agy's own thought, as it streams. It joins the same thinking block as the progress lines, in arrival
+   * order: chunks of one thought run together as agy wrote them, and a thought that follows a progress
+   * line starts on a new line. Never answer text (`text`, the history digest, stays the answer's).
+   */
+  thought(piece: string): void {
+    const last = this.blocks.at(-1);
+    const continuing = last?.type === "thinking";
+    // A thought that opens a block, or follows a progress line, has no use for the blank space agy leads with.
+    const text = continuing && this.inThought ? piece : piece.trimStart();
+    if (!text) return;
+    const joined = continuing && !this.inThought && !last.thinking.endsWith("\n");
+    this.inThought = true;
+    this.append("thinking", `${joined ? "\n" : ""}${text}`);
+  }
+
   private report(lines: string[], step: string | undefined): void {
-    const continuing = this.blocks.at(-1)?.type === "thinking";
+    const last = this.blocks.at(-1);
+    // A thought may already end on a line break; a progress line never leaves a blank one.
+    const continuing = last?.type === "thinking" && !last.thinking.endsWith("\n");
+    this.inThought = false;
     this.append("thinking", `${continuing ? "\n" : ""}${lines.join("\n")}`);
     if (step) {
       this.step = step;
@@ -1049,8 +1070,13 @@ export class AntigravityAgentAdapter {
             }
             break;
           }
+          case "agent_thought_chunk":
+            // agy's reasoning streams into the thinking block, so the app's indicator moves as agy thinks.
+            // It is not the answer: it neither holds nor releases a notice, and `reply.text` ignores it.
+            if (update.content.type === "text") reply.thought(update.content.text);
+            break;
           default:
-            // Thoughts, usage, commands, config and mode updates are not part of the answer.
+            // Usage, commands, config and mode updates are not part of the answer.
             break;
         }
       }
