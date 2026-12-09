@@ -1089,3 +1089,36 @@ test('a stored Claude account the app logs into is found on the login\'s row, wh
   const odd = routerLimitItems({ providers: [{ ...IDS.providers[0]!, accounts: [{ ...login!, sameAs: ['', 3, null] }] }] }, NOW)
   assert.ok(odd.every(item => !('accountAliases' in item)))
 })
+
+// 2026-12-09: the live body with the agy Gemini row (two windows). Four groups at compact came out a
+// few cells over what they take, because every group counted " / " after its last figure where "%"
+// stands, so Gemini dropped on a band that had room for it.
+const LIVE_NOW = 1796805000 * 1000
+const LIVE = { providers: [
+  { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', accounts: [{ account: 0, id: 'legacy', label: 'a@example.com', inUse: true, windows: [{ kind: 'seven_day', used_percent: 25, window_minutes: 10080, reset_at: 1796888347, projected_percent: 29 }] }] },
+  { provider: 'anthropic', type: 'anthropic', title: 'Claude', accounts: [{ account: 1, id: 'b', label: 'b@example.com', inUse: true, windows: [
+    { kind: 'five_hour', used_percent: 24, window_minutes: 300, reset_at: 1796812200, projected_percent: 39 },
+    { kind: 'seven_day', used_percent: 43, window_minutes: 10080, reset_at: 1796889600, projected_percent: 50 },
+    { kind: 'scoped', label: 'Fable', used_percent: 28, window_minutes: 10080, reset_at: 1796889600, projected_percent: 33 },
+  ] }] },
+  { provider: 'opencode-go', type: 'opencode-go', title: 'Go', accounts: [{ account: 0, windows: [
+    { kind: 'five_hour', used_percent: 0, window_minutes: 300, reset_at: 1796819769 },
+    { kind: 'seven_day', used_percent: 0, window_minutes: 10080, reset_at: 1797206400 },
+    { kind: 'window', used_percent: 0, window_minutes: 43200, reset_at: 1797572610 },
+  ] }] },
+  { provider: 'antigravity', type: 'antigravity-cli', title: 'Gemini', accounts: [{ account: 0, windows: [
+    { kind: 'five_hour', used_percent: 18.7, window_minutes: 300, reset_at: 1796814260, projected_percent: 39 },
+    { kind: 'seven_day', used_percent: 56.5, window_minutes: 10080, reset_at: 1797134574, exhaust_at: 1797016720, projected_percent: 124 },
+  ] }] },
+] }
+
+test('the limits row keeps the fourth provider (Gemini, two windows) wherever it truly fits', () => {
+  const view: DashboardView = { ...DASH, limit: null, limits: routerLimitItems(LIVE, LIVE_NOW), bandLimits: [] }
+  const drawn = (columns: number) => treeText(byKey(renderBand(EL, { ...frameOf('desktop', columns), now: LIVE_NOW }, view, ACTIONS), 'band-limits'))
+  for (const columns of [86, 90, 100, 120]) assert.ok(drawn(columns).includes('Gemini'), 'columns ' + columns)
+  // Narrower, the last provider still goes whole: the first three stay.
+  for (const columns of [75, 80]) {
+    const text = drawn(columns)
+    assert.ok(!text.includes('Gemini') && text.includes('Go'), 'columns ' + columns)
+  }
+})

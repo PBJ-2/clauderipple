@@ -648,6 +648,17 @@ export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lan
   return name + (density === 'gauge' ? Math.ceil(BAR_W / CELL_PX) + 1 : 0) + figureCells() + (exhaustLeft(item, now) === null ? 0 : exhaustCells(lang))
 }
 
+/**
+ * Cells a group's windows take together, rounded up. Compact counts each window as a figure and its
+ * " / ", but the last has "%" after it, which is narrower: counting " / " there over-measured every
+ * group, and a few cells decided whether the row's last provider drew (2026-12-09, Gemini's two windows).
+ */
+function groupItemCells(items: readonly LimitItem[], density: LimitDensity, lang: Lang, now: number): number {
+  const sum = items.reduce((n, item) => n + limitItemCells(item, density, lang, now), 0)
+  const lastSlack = density === 'compact' && items.length ? (textPx('00 / ') - textPx('00%')) / CELL_PX : 0
+  return Math.ceil(sum - lastSlack)
+}
+
 function limitItemDrawn(el: Els, frame: Frame, item: LimitItem, key: string, tip: string, density: Exclude<LimitDensity, 'compact'>): DrawnFact {
   const { Text } = el
   const tone = limitItemTone(item, frame.now)
@@ -675,7 +686,7 @@ function compactDrawn(el: Els, frame: Frame, group: LimitGroup, key: string, tip
     runs.push(<Text key={'n' + i} {...figure(frame, limitItemTone(item, frame.now))}>{String(Math.round(item.percent))}</Text>)
     runs.push(<Text key={'s' + i} {...lookOf(frame).mute}>{i < group.items.length - 1 ? ' / ' : '%'}</Text>)
   })
-  const cells = Math.ceil(group.items.reduce((n, item) => n + limitItemCells(item, 'compact', lang, frame.now), 0))
+  const cells = groupItemCells(group.items, 'compact', lang, frame.now)
   return drawnFact(el, key, cells, [<Text key="limit-figures">{runs}</Text>], tip)
 }
 
@@ -687,7 +698,7 @@ function saveWord(group: LimitGroup, save: boolean, lang: Lang): string {
 /** Cells a group takes at a density: its head (the provider's dot and short name), its windows, save's word. */
 function limitGroupCells(group: LimitGroup, name: string, lang: Lang, now: number, density: LimitDensity, save = false): number {
   const head = Math.ceil(textPx('•') / CELL_PX) + 1 + Math.ceil(textPx(name) / CELL_PX)
-  const items = Math.ceil(group.items.reduce((n, item) => n + limitItemCells(item, density, lang, now), 0))
+  const items = groupItemCells(group.items, density, lang, now)
   const gaps = density === 'compact' ? 0 : Math.max(0, group.items.length - 1)
   const word = saveWord(group, save, lang)
   return head + 1 + items + gaps + (word ? 1 + Math.ceil(textPx(word) / CELL_PX) : 0)
