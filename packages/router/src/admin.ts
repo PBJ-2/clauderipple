@@ -99,6 +99,7 @@ import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from ".
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
 import { findAgy } from "./providers/antigravity-cli/index.ts";
 import { probeAgyAgent } from "./providers/antigravity-cli/probe.ts";
+import type { AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import type { TunnelStatus } from "./remote-tunnel.ts";
 import { parsePowerChange, persistPowerChange, type PowerApi } from "./power.ts";
 import { processPriorityState, type ProcessPriorityState } from "./process-priority.ts";
@@ -269,6 +270,8 @@ export type AdminDeps = {
   minimaxUsage?: (name: string, credentialId?: string) => Promise<MiniMaxWindow[]>;
   /** A Command Code provider's plan windows (five-hour, weekly, monthly). */
   commandCodeUsage?: (name: string) => Promise<UsageWindow[]>;
+  /** An Antigravity agent provider's Gemini quota windows (`agy usage`), for the limits rows (`/api/limits`). Absent in tests. */
+  agyUsage?: (name: string) => Promise<AgyUsageReading>;
   /** A Grok provider's usage pool, for the status bar's limits row (`/api/limits`). Absent in tests. */
   grokUsage?: (name: string) => Promise<GrokWindow[]>;
   /**
@@ -644,7 +647,14 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
   const chatgpt = deps.chatgpt?.();
   const accounts = chatgpt?.accounts?.() ?? {};
   for (const [name, p] of Object.entries(deps.config().providers)) {
-    if (p.type === "antigravity-cli" || p.limits === false) continue;
+    if (p.type === "antigravity-cli") {
+      // The agent's Gemini quota, read with `agy usage` (antigravity-cli/usage.ts); a failed read keeps the last one, marked stale.
+      // The agent provider has no `limits` opt-out: a read costs no tokens and only runs while a limits reader asks.
+      const reading = await deps.agyUsage?.(name);
+      if (reading?.windows.length) providers.push({ provider: name, type: "antigravity-cli", title: "Gemini", accounts: [{ account: 0, ...(reading.stale ? { stale: true as const } : {}), windows: withoutReadAt(reading.windows), at: readingTime(reading.windows) }] });
+      continue;
+    }
+    if (p.limits === false) continue;
     if (p.type === "anthropic" && p.auth === "claude-code") {
       const rows = await anthropicLimitAccounts(deps, name);
       if (rows.length) providers.push({ provider: name, type: "anthropic", title: "Claude", accounts: rows });

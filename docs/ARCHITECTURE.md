@@ -2843,8 +2843,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
 - **Limits.** agy reads AGENTS.md / GEMINI.md, not CLAUDE.md. Claude-app-only tools (artifacts, the
   simulator panel, the sidebar, approvals) are not available to agy. Edits land directly in the session's
   folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
-  lines and the working state, but no tool rows, file chips, plan or approval cards. Out of scope: agy's
-  own usage/limits display (`agy usage`).
+  lines and the working state, but no tool rows, file chips, plan or approval cards.
+- **Quota (2026-12-09).** `/api/limits` lists each agent provider as "Gemini" (type `antigravity-cli`) with
+  the five-hour and weekly windows, read with the CLI's own `agy usage --output-format json` (no session,
+  ~3.4 s, no tokens; `antigravity-cli/usage.ts`). Never agy's credential files or a Google API. The quota is
+  per group: "Gemini Models" is the plan's windows, "Claude and GPT models" appears (scoped "3P") only
+  once some of it is used; a reset at the epoch is no reset. One read per provider at most every 5
+  minutes (never under 60 s, one in flight); a failed read keeps the last good one, marked `stale`.
 
 ### 4d-iv. Google `auth: "antigravity-acp"` (retired 2026-12-09)
 

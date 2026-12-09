@@ -56,6 +56,7 @@ import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, type AgentTimings, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
+import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
@@ -356,6 +357,7 @@ export class Proxy {
   readonly claudeIdentity: ClaudeCurrentIdentity;
   /** Each OpenCode Go provider's usage windows, for the status bar's limits row (never a key). */
   private readonly opencodeUsage: OpenCodeUsage;
+  private readonly agyUsage: AgyUsage;
   /** Each MiniMax plan provider's usage windows, for the status bar's limits row (never a key). */
   private readonly minimaxUsage: MiniMaxUsage;
   /** Each Command Code provider's plan windows, for the status bar's limits row (never a key). */
@@ -649,6 +651,13 @@ export class Proxy {
     return this.grok(name, cfg).usage();
   }
 
+  /** An Antigravity agent provider's Gemini quota (`agy usage`), for the limits rows. Empty otherwise. */
+  agyLimits(name: string): Promise<AgyUsageReading> {
+    const cfg = this.deps.config().providers[name];
+    if (!cfg || cfg.type !== "antigravity-cli") return Promise.resolve({ windows: [], stale: false });
+    return this.agyUsage.read(name, cfg.cli);
+  }
+
   /** An OpenCode Go provider's usage windows, for the status bar's limits row. Empty otherwise. */
   opencodeLimits(name: string, credentialId?: string): Promise<OpenCodeWindow[]> {
     const cfg = this.deps.config().providers[name];
@@ -789,6 +798,7 @@ export class Proxy {
       ...(deps.claudeProfileFetch ? { fetch: deps.claudeProfileFetch } : {}),
       warn: (message) => deps.log.warn(message),
     });
+    this.agyUsage = new AgyUsage({ routerPort: () => this.deps.config().listen.port, warn: (message) => deps.log.warn(message) });
     this.opencodeUsage = new OpenCodeUsage({ warn: (message) => deps.log.warn(message) });
     this.minimaxUsage = new MiniMaxUsage({ warn: (message) => deps.log.warn(message) });
     this.commandCodeUsage = new CommandCodeUsage({ warn: (message) => deps.log.warn(message) });

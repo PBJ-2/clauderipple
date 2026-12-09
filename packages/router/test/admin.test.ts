@@ -63,6 +63,7 @@ async function withAdmin(
     chatgpt?: NonNullable<AdminDeps["chatgpt"]>;
     google?: NonNullable<AdminDeps["google"]>;
     opencodeUsage?: NonNullable<AdminDeps["opencodeUsage"]>;
+    agyUsage?: NonNullable<AdminDeps["agyUsage"]>;
     minimaxUsage?: NonNullable<AdminDeps["minimaxUsage"]>;
     claudeUsage?: NonNullable<AdminDeps["claudeUsage"]>;
     claudeIdentity?: NonNullable<AdminDeps["claudeIdentity"]>;
@@ -4311,6 +4312,33 @@ test("GET /api/limits assembles every readable provider and honours limits:false
       { kind: "seven_day", used_percent: 52, window_minutes: 10080, reset_at: future },
       { kind: "window", used_percent: 92, window_minutes: 43200, reset_at: future },
     ] : [],
+  });
+});
+
+test("GET /api/limits lists the Antigravity agent's Gemini quota and marks a kept reading stale", async () => {
+  const future = Math.floor((Date.now() + 3_600_000) / 1000);
+  const cfg = makeCfg({ providers: {
+    agent: { type: "antigravity-cli" },
+    unread: { type: "antigravity-cli" },
+  } });
+  let stale = false;
+  await withAdmin(cfg, async ({ port }) => {
+    const read = async () => (await (await fetch(`${base()}:${port}/api/limits`)).json() as { providers: LimitsProvider[] }).providers;
+    const first = await read();
+    assert.deepEqual(first.map((p) => p.provider), ["agent"], "a provider with no reading has no row");
+    assert.equal(first[0]!.type, "antigravity-cli");
+    assert.equal(first[0]!.title, "Gemini");
+    const account = first[0]!.accounts[0]!;
+    assert.equal(account.stale, undefined);
+    assert.deepEqual(account.windows.map((w) => [w.kind, w.used_percent, w.window_minutes, w.reset_at]), [["five_hour", 12.4, 300, future], ["seven_day", 40.2, 10080, future]]);
+    assert.ok(!("read_at" in account.windows[0]!), "the internal read time is stripped");
+    stale = true;
+    assert.equal((await read())[0]!.accounts[0]!.stale, true);
+  }, {
+    agyUsage: async (name: string) => name === "agent" ? { stale, windows: [
+      { kind: "five_hour", used_percent: 12.4, window_minutes: 300, reset_at: future, read_at: Date.now() },
+      { kind: "seven_day", used_percent: 40.2, window_minutes: 10080, reset_at: future, read_at: Date.now() },
+    ] } : { windows: [], stale: false },
   });
 });
 

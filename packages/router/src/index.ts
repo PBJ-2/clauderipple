@@ -375,6 +375,7 @@ proxy
       minimaxUsage: (name, credentialId) => proxy.minimaxLimits(name, credentialId),
       commandCodeUsage: (name: string) => proxy.commandCodeLimits(name),
       grokUsage: (name: string) => proxy.grokLimits(name),
+      agyUsage: (name: string) => proxy.agyLimits(name),
       image: (req, signal, meta) => proxy.generateImage(req, signal, meta),
       modelCatalog: () => loadModelCatalog(),
       shutdown: () => beginDrain("shutdown requested"),
