@@ -110,7 +110,60 @@ test("a worker's own stream and a thinking block are not drawn as the turn's wor
   f.emitEphemeral(stream({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "속생각" } }));
   f.emitEphemeral(words(1, "일꾼의 말", "toolu_worker"));
   await wait(80);
-  assert.deepEqual(deltas(appended), []);
+  assert.deepEqual(deltas(appended), [], "thinking is not a text delta, and a worker's words are left out");
+  assert.deepEqual(thinking(appended), ["msg_1:0/0=속생각"], "the thinking goes out as thinking");
+});
+
+const thinkingBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } });
+const thought = (index: number, text: string) => stream({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: text } });
+const thinking = (events: SessionEvent[]) => events.flatMap(e => e.kind === "thinking" && e.delta ? [`${e.msg}/${e.block}=${typeof e.text === "string" ? e.text : e.text.preview}`] : []);
+
+test("thinking streams live to a phone watching a Claude app turn, and its transcript line replaces that row instead of repeating it", async t => {
+  const { f, appended } = await opened(t);
+  // An agy turn: progress lines arrive as thinking, then the answer.
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "▶ Run ls\n"));
+  await wait(80);
+  f.emitEphemeral(thought(0, "📖 Read a.ts\n"));
+  await wait(80);
+  const live = appended.filter(e => e.kind === "thinking");
+  assert.deepEqual(live.map(e => e.kind === "thinking" && [e.msg, e.block, e.delta]), [["msg_1:0", 0, true], ["msg_1:0", 0, true]], "each frame's progress goes out under the block's stream key");
+  assert.deepEqual(reduce(appended).items.flatMap(item => item.type === "thinking" ? [item.text] : []), ["▶ Run ls\n📖 Read a.ts\n"], "the phone has one thinking row, growing");
+  f.emit(durable("think-line", "msg_1", [{ type: "thinking", thinking: "▶ Run ls\n📖 Read a.ts\n", signature: "" }]));
+  f.emitEphemeral(stop(0));
+  await tick();
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "think-line", sessionId: bridgeId, message: { id: "msg_1", model: "m", content: [{ type: "thinking", thinking: "▶ Run ls\n📖 Read a.ts\n", signature: "" }] } }));
+  await f.sessions.pollDesktop();
+  const finals = appended.filter(e => e.kind === "thinking" && !e.delta);
+  assert.deepEqual(finals.map(e => e.kind === "thinking" && [e.msg, e.block]), [["msg_1:0", 0]], "the transcript line takes the streamed key");
+  // A frame after the line is not drawn again.
+  f.emitEphemeral(thought(0, "late"));
+  await wait(80);
+  assert.equal(appended.filter(e => e.kind === "thinking" && e.delta).length, 2, "no thinking delta follows the block's transcript line");
+  const thoughts = reduce(appended).items.flatMap(item => item.type === "thinking" ? [[item.text, item.streaming]] : []);
+  assert.deepEqual(thoughts, [["▶ Run ls\n📖 Read a.ts\n", false]], "one thinking row for the streamed progress and its line, no longer live");
+  assert.equal(appended.filter(e => e.kind === "thinking" && !e.delta).length, 1, "the line was written once");
+});
+
+test("thinking and the answer after it each keep their own row and key", async t => {
+  const { f, appended } = await opened(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(thinkingBlock(0));
+  f.emitEphemeral(thought(0, "working"));
+  f.emitEphemeral(textBlock(1));
+  f.emitEphemeral(words(1, "done"));
+  await wait(80);
+  assert.deepEqual(thinking(appended), ["msg_1:0/0=working"]);
+  assert.deepEqual(deltas(appended), ["msg_1:1=done"]);
+  f.emit(durable("think-line", "msg_1", [{ type: "thinking", thinking: "working", signature: "" }]));
+  f.emit(durable("text-line", "msg_1", [{ type: "text", text: "done" }]));
+  await tick();
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "think-line", sessionId: bridgeId, message: { id: "msg_1", model: "m", content: [{ type: "thinking", thinking: "working", signature: "" }] } }) + transcript("text-line", "msg_1", { type: "text", text: "done" }));
+  await f.sessions.pollDesktop();
+  const answer = appended.find(e => e.kind === "assistant");
+  assert.equal(answer?.kind === "assistant" && answer.msg, "msg_1:1", "the text line did not take the thinking block's key");
+  assert.deepEqual(appended.filter(e => e.kind === "thinking" && !e.delta).map(e => e.kind === "thinking" && e.msg), ["msg_1:0"]);
 });
 
 test("a text line the stream did not name keeps its place in its message as its key, as the stream counts blocks", async t => {

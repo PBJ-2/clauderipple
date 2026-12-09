@@ -506,9 +506,11 @@ const STREAM_ORDER_WAIT_MS = 2500;
  * draws deltas, as for its own sessions.
  */
 interface DesktopStream {
-  /** The top-level message streaming now (its API id), and its text blocks by block index. */
+  /** The top-level message streaming now (its API id), and its text and thinking blocks by block index.
+   * A thinking block streams as `thinking` events (an agy turn's progress arrives as unsigned thinking,
+   * and a phone watching would see nothing for minutes otherwise); its transcript line takes its key too. */
   message: string | null;
-  blocks: Map<number, { key: string; text: string; sent: number; uuid?: string }>;
+  blocks: Map<number, { kind: "text" | "thinking"; key: string; text: string; sent: number; uuid?: string }>;
   /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
    * A message's words go out only after the earlier messages' lines, or they would stand above them. */
   awaiting: Map<string, string>;
@@ -1499,7 +1501,7 @@ export class Sessions {
     const stream = this.desktopStreams.get(r.id);
     r.transcriptOffset = this.desktop.tail(desktopId, before, body => {
       if (stream) {
-        if (body.kind === "assistant") {
+        if (body.kind === "assistant" || body.kind === "thinking" || body.kind === "narration") {
           stream.written.add(body.msg);
           if (stream.written.size > 256) stream.written.delete(stream.written.values().next().value!);
         }
@@ -4901,7 +4903,7 @@ export class Sessions {
         // What the last message could not send yet comes with its transcript line instead.
         this.flushDesktopStream(id);
         for (const [, block] of abandoned) {
-          try { this.append(id, { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "" } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
@@ -4911,16 +4913,19 @@ export class Sessions {
       }
       case "content_block_start": {
         const block = object(event.content_block);
-        if (stream.message && typeof event.index === "number" && block?.type === "text") {
-          stream.blocks.set(event.index, { key: streamKey(stream.message, event.index), text: typeof block.text === "string" ? block.text : "", sent: 0 });
+        if (stream.message && typeof event.index === "number" && (block?.type === "text" || block?.type === "thinking")) {
+          const thinking = block.type === "thinking";
+          const first = thinking ? block.thinking : block.text;
+          stream.blocks.set(event.index, { kind: thinking ? "thinking" : "text", key: streamKey(stream.message, event.index), text: typeof first === "string" ? first : "", sent: 0 });
         }
         return;
       }
       case "content_block_delta": {
         const delta = object(event.delta);
         const block = typeof event.index === "number" ? stream.blocks.get(event.index) : undefined;
-        if (!block || delta?.type !== "text_delta" || typeof delta.text !== "string" || !delta.text) return;
-        block.text += delta.text;
+        const added = delta?.type === "text_delta" && block?.kind === "text" ? delta.text : delta?.type === "thinking_delta" && block?.kind === "thinking" ? delta.thinking : undefined;
+        if (!block || typeof added !== "string" || !added) return;
+        block.text += added;
         // The CLI sends a frame about every 420 ms; a short window only gathers frames that came together.
         stream.timer ??= setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 40);
         return;
@@ -4949,8 +4954,10 @@ export class Sessions {
       if (stream.awaiting.size > 256) stream.awaiting.delete(stream.awaiting.keys().next().value!);
     }
     const content = Array.isArray(message.content) ? message.content : [];
-    if (message.id !== stream.message || !content.some(value => object(value)?.type === "text")) return;
-    const block = [...stream.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block).find(block => block.uuid === undefined);
+    // A line holds one block: the first streamed block of its kind that no line has claimed is its own.
+    const kind = content.some(value => object(value)?.type === "text") ? "text" : content.some(value => object(value)?.type === "thinking") ? "thinking" : null;
+    if (message.id !== stream.message || !kind) return;
+    const block = [...stream.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block).find(block => block.uuid === undefined && block.kind === kind);
     if (!block) return;
     block.uuid = uuid;
     this.desktop?.nameStreamedLine(r.sdkSessionId ?? r.id, uuid, block.key);
@@ -4990,7 +4997,7 @@ export class Sessions {
       const text = block.text.slice(block.sent);
       block.sent = block.text.length;
       // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
-      try { this.append(id, { kind: "delta", msg: block.key, text }); }
+      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true } : { kind: "delta", msg: block.key, text }); }
       catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
     }
   }

@@ -586,9 +586,12 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   } else if (r.type === "assistant" && message && Array.isArray(message.content)) {
     const tools: ToolCall[] = [];
     const msg = str(r.uuid) || str(message.id);
+    // A thinking line takes the key its words streamed under, as a text line does (sessions.ts DesktopStream
+    // streams thinking blocks live), so it replaces that row in place and the phone shows the block once.
+    const thinkingMsg = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "thinking") ? subs.keys.key(messageId, src) : msg;
     message.content.forEach((value, index) => {
       const block = object(value);
-      if (block?.type === "thinking" && typeof block.thinking === "string") bodies.push(narrationBody(block, msg, index) ?? { kind: "thinking", msg, block: index, text: block.thinking });
+      if (block?.type === "thinking" && typeof block.thinking === "string") bodies.push(narrationBody(block, thinkingMsg, index) ?? { kind: "thinking", msg: thinkingMsg, block: index, text: block.thinking });
     });
     for (const value of message.content) {
       const b = object(value);
