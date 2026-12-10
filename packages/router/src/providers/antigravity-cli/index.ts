@@ -3990,9 +3990,19 @@ export class AntigravityAgentAdapter {
             // the allow below): a watchdog failure after it may have changed something and is never retried
             // (red-team round 2, 2026-12-11: the drain ignored them, and Claude Code's retry repeated an edit).
             if ("permission" in next && next.decision === "allow") act(next.permission.toolCall?.kind ?? kinds.get(next.permission.toolCall?.toolCallId ?? ""));
-            if ("update" in next && (next.update.sessionUpdate === "tool_call" || next.update.sessionUpdate === "tool_call_update") && !seen.has(next.update.toolCallId) && !stepCalls.has(next.update.toolCallId) && !agySteps(next.update as { title?: unknown; rawInput?: unknown; name?: unknown })) {
-              seen.set(next.update.toolCallId, typeof next.update.title === "string" && next.update.title ? next.update.title : "tool");
-              act(next.update.kind);
+            // Call ids and kinds are recorded as the main loop records them (`stepCalls`, `kinds`): agy's task list
+            // call is no tool, and its later completion, which names neither tool nor list, is not an unknown one
+            // (red-team round 3, 2026-12-11: a list call in the drain made its completion count as a change).
+            if ("update" in next && (next.update.sessionUpdate === "tool_call" || next.update.sessionUpdate === "tool_call_update")) {
+              const id = next.update.toolCallId;
+              if (agySteps(next.update as { title?: unknown; rawInput?: unknown; name?: unknown }) || stepCalls.has(id)) stepCalls.add(id);
+              else {
+                if (next.update.kind !== undefined && next.update.kind !== null) kinds.set(id, next.update.kind);
+                if (!seen.has(id)) {
+                  seen.set(id, typeof next.update.title === "string" && next.update.title ? next.update.title : "tool");
+                  act(kinds.get(id));
+                }
+              }
             }
             // Settled once every prompt of the turn has ended (a steer's and the one it followed).
             if (("answer" in next || "error" in next) && next.rest === 0) {

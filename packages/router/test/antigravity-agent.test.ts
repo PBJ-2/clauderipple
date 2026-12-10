@@ -1960,6 +1960,19 @@ test("an edit agy starts while the watchdog cancels its turn counts: the failure
   }
 });
 
+test("agy's task list call and a read while the watchdog cancels its turn change nothing: the failure stays retryable (red-team round 3, 2026-12-11)", async () => {
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 400 });
+  const cwd = workdir();
+  try {
+    const failed = await serve(adapter, request(cwd, [user("steps on cancel")]));
+    assert.notEqual(failed.status, 200);
+    assert.notEqual(failed.headers["x-should-retry"], "false", "nothing changed: Claude Code may retry");
+    assert.doesNotMatch(failed.outcome.note!, /agy had acted, not retried/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a silent turn whose finished answer is in agy's transcript ends normally with the unsent part, not as silent", async () => {
   const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();

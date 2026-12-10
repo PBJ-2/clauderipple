@@ -438,6 +438,14 @@ async function plainAgent() {
           update({ sessionUpdate: "tool_call", toolCallId: "ec1", title: "Edit a.ts", kind: "edit", status: "in_progress" });
           update({ sessionUpdate: "tool_call_update", toolCallId: "ec1", kind: "edit", status: "completed" });
         }
+        // "steps on cancel": silent until the cancel, then agy's task list call starts and completes (its
+        // completion naming no tool and no list, as agy 1.5.27's does), and a read: nothing that changes things.
+        if (running?.scenario === "steps on cancel") {
+          update({ sessionUpdate: "tool_call", toolCallId: "sc1", title: "Run update_steps", kind: "other", status: "pending", rawInput: { steps: [{ title: "Read the files", status: "in_progress" }], toolSummary: "Update the task list" } });
+          update({ sessionUpdate: "tool_call_update", toolCallId: "sc1", status: "completed" });
+          update({ sessionUpdate: "tool_call", toolCallId: "sc2", title: "Read a.ts", kind: "read", status: "in_progress" });
+          update({ sessionUpdate: "tool_call_update", toolCallId: "sc2", status: "completed" });
+        }
         if (running && running.scenario !== "stuck") {
           running.cancelled = true;
           answer(running.id, { stopReason: "cancelled" });
@@ -823,6 +831,7 @@ async function plainAgent() {
             break;
           case "silent":
           case "edit on cancel":
+          case "steps on cancel":
             break;
           case "crash":
             chunk("partial");
