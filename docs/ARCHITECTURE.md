@@ -2976,10 +2976,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   again, and after 3 failures in a row the restart goes ahead only when nothing answers the router's
   `/api/status` either (it is down); a router that answers but whose turns cannot be read is **not**
   restarted ("! not restarted: … `clauderipple restart --force` restarts anyway", exit 1). A router
-  from before the endpoint is restarted without waiting, saying so: a 404, or a 200 that is not its
-  report (2026-12-10: 0.12.75 answers any unknown GET with its dashboard page, and the CLI of that day
-  took it for three failed looks and refused to restart; non-JSON → `probeRestart` "missing", JSON
-  without a numeric `agyTurns` → `readRestartState` "unsupported"). **A restart agy runs (2026-12-10)**
+  from before the endpoint (0.12.75 and earlier) answers a 404, or a 200 that is not its report
+  (0.12.75 answers any unknown GET with its dashboard page; non-JSON → `probeRestart` "missing", JSON
+  without a numeric `agyTurns` → the same). It is asked what it can say instead
+  (`legacyRestartState`, 2026-12-10): its `/api/status` `stats.messagesInFlight`, every `/v1/messages`
+  call its proxy serves. An agy turn is one such call from start to end and OpenAI ingress refuses the
+  agent, so waiting for 0 never cuts an agy turn, though it waits for other models' calls too (same
+  30-minute cap, "waiting for N model call(s) in progress…"); a status listing no `antigravity-cli`
+  provider (nor the retired `agy acp` route) counts 0. A status without the count is **not** restarted
+  ("the running router … cannot report its Antigravity agent turns … Run `clauderipple restart --force`
+  when no Antigravity agent turn is running", exit 1). The CLI of that morning restarted such a router at
+  once and so cut a live turn in the drain. Only `clauderipple restart` waits or refuses: the installer's
+  and the app's restarts are unchanged (below). **A restart agy runs (2026-12-10)**
   — the person asks agy to run `clauderipple restart` — used to wait for its own turn, which cannot
   end while its command waits, until the 30-minute cap. Every `agy acp` process the router starts
   carries `CLAUDERIPPLE_AGY_TURN=<uuid>` (`AGY_TURN_ENV`, set after `agyEnvironment`'s deny-list, so the

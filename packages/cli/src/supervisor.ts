@@ -409,9 +409,10 @@ export function restartAgent(opts: { waitMs?: number; onProgress?: (msg: string)
 /**
  * A restart's result; "replaced": another restart replaced the router while this one waited;
  * "agy-unreadable": the router answers but its Antigravity agent turns could not be read, so it was
- * not restarted (a restart could cut a live turn).
+ * not restarted (a restart could cut a live turn); "agy-unsupported": an older router that reports
+ * neither its turns nor its model calls in progress, not restarted for the same reason.
  */
-export type RestartRouterResult = RestartResult | "replaced" | "agy-unreadable";
+export type RestartRouterResult = RestartResult | "replaced" | "agy-unreadable" | "agy-unsupported";
 
 /**
  * `clauderipple restart`: first wait for the Antigravity agent turns in progress (up to 30 min,
@@ -434,6 +435,7 @@ export function restartRouter(
     });
     if (end === "replaced") return "replaced";
     if (end === "unreadable") return "agy-unreadable";
+    if (end === "unsupported") return "agy-unsupported";
   }
   return (deps.restart ?? (() => restartAgent(restartOpts)))();
 }

@@ -228,15 +228,15 @@ test("looks that keep failing while the router answers end the wait without a re
   assert.match(said.at(-1)!, /^could not read the router's Antigravity agent turns 4 times in a row \(2 were running\); not restarting, so as not to cut them\. `clauderipple restart --force` restarts anyway$/);
 });
 
-test("a router that is truly down, or too old to report agy turns, is restarted without waiting", () => {
+test("a router that is truly down is restarted without waiting; one that cannot report agy turns is not restarted", () => {
   let restarted = 0;
   const restart = () => { restarted++; return "drained" as const; };
   const said: string[] = [];
   assert.equal(restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq([null]), restart, agyWait: { ...virtualWait(), answers: () => false } }), "drained");
   assert.match(said.at(-1)!, /^the router does not answer; restarting$/);
-  assert.equal(restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq(["unsupported"]), restart, agyWait: virtualWait() }), "drained");
-  assert.match(said.at(-1)!, /does not report Antigravity agent turns \(an older version\); restarting without waiting/);
-  assert.equal(restarted, 2);
+  assert.equal(restartRouter({ onProgress: (m) => said.push(m) }, { readState: turnsSeq(["unsupported"]), restart, agyWait: virtualWait() }), "agy-unsupported");
+  assert.match(said.at(-1)!, /^the running router \(an older version\) cannot report its Antigravity agent turns; not restarting, so as not to cut one\. Run `clauderipple restart --force` when no Antigravity agent turn is running$/);
+  assert.equal(restarted, 1, "the router that cannot say was left running");
 });
 
 test("a look at /api/restart tells an older router (404) from a failed look", async () => {
@@ -307,25 +307,47 @@ test("a restart agy runs asks the router to leave its own turn out, waits only f
   }
 });
 
-test("an older router's 404 or unrecognised 200 restarts without waiting, saying why; only a failed look is retried", () => {
+test("an older router's 404 or unrecognised 200 is asked its model calls in progress instead; only a failed look is retried", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-look-"));
   try {
-    assert.equal(readRestartState(home, () => "missing"), "unsupported");
-    assert.equal(readRestartState(home, () => ({ ok: true })), "unsupported", "JSON that is not the report");
-    assert.equal(readRestartState(home, () => ({ agyTurns: "2" })), "unsupported");
-    assert.equal(readRestartState(home, () => null), null, "no answer stays a failed look");
-    assert.deepEqual(readRestartState(home, () => ({ agyTurns: 0, pid: 5, turns: "" })), { agyTurns: 0, pid: 5, turns: "" });
-    // The whole restart against a router that answers the dashboard page: restarted at once, with a message.
+    // /api/status of a 0.12.75 router: an Antigravity agent provider, and its proxy's calls in progress.
+    const status = (inFlight: unknown, providers: Record<string, unknown> = { agy: { type: "antigravity-cli", url: "/usr/local/bin/agy" } }) =>
+      (url: string) => { assert.match(url, /\/api\/status$/); return { version: "0.12.75", pid: 41, providers, stats: { inFlight: 3, messagesInFlight: inFlight, started: 9 } }; };
+    const legacy = { agyTurns: 2, pid: 41, turns: "", legacy: true };
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(2)), legacy);
+    assert.deepEqual(readRestartState(home, () => ({ ok: true }), undefined, status(2)), legacy, "JSON that is not the report");
+    assert.deepEqual(readRestartState(home, () => ({ agyTurns: "2" }), undefined, status(2)), legacy);
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(5, { claude: { type: "anthropic" }, gpt: { type: "chatgpt" } })), { agyTurns: 0, pid: 41, turns: "", legacy: true },
+      "no Antigravity agent provider: no agy turn to wait for");
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(1, { acp: { type: "google", url: "agy acp" } })), { agyTurns: 1, pid: 41, turns: "", legacy: true }, "the retired agy acp route ran turns too");
+    assert.equal(readRestartState(home, () => "missing", undefined, status(undefined)), "unsupported", "a status without the count cannot say");
+    assert.equal(readRestartState(home, () => "missing", undefined, () => null), null, "a status that does not answer is a failed look");
+    assert.equal(readRestartState(home, () => null, undefined, () => { throw new Error("not asked"); }), null, "no answer stays a failed look");
+    assert.deepEqual(readRestartState(home, () => ({ agyTurns: 0, pid: 5, turns: "" }), undefined, () => { throw new Error("not asked"); }), { agyTurns: 0, pid: 5, turns: "" });
+    // The whole restart against a router that answers the dashboard page: it waits for the calls, then restarts.
     const said: string[] = [];
     let restarted = 0;
+    const counts = [2, 1, 0];
     const result = restartRouter({ onProgress: (m) => said.push(m), home }, {
-      readState: () => readRestartState(home, () => "missing"),
+      readState: () => readRestartState(home, () => "missing", undefined, status(counts.shift())),
       restart: () => { restarted++; return "drained"; },
-      agyWait: { now: () => 0, sleep: () => { throw new Error("must not wait"); } },
+      agyWait: virtualWait(),
     });
-    assert.deepEqual([result, restarted], ["drained", 1]);
-    assert.match(said.join("\n"), /does not report Antigravity agent turns \(an older version\); restarting without waiting/);
+    assert.deepEqual([result, restarted, counts.length], ["drained", 1, 0]);
+    assert.equal(said[0], "the running router (an older version) does not report its Antigravity agent turns on their own; waiting for every model call it is serving instead");
+    assert.match(said[1]!, /^waiting for 2 model call\(s\) in progress to finish before restarting… 0s \(up to 30 min; `clauderipple restart --force` restarts now\)$/);
     assert.doesNotMatch(said.join("\n"), /could not read/);
+    // Calls that never end: the cap restarts, saying what it may cut.
+    const capped: string[] = [];
+    assert.equal(waitForAgyTurns(() => readRestartState(home, () => "missing", undefined, status(1)), { onProgress: (m) => capped.push(m), waitMs: 60_000, ...virtualWait() }), "cap");
+    assert.equal(capped.at(-1), "1 model call(s) still in progress after 1 min; restarting now, which cuts any Antigravity agent turn among them");
+    // A status without the count: not restarted.
+    const refused = restartRouter({ onProgress: (m) => said.push(m), home }, {
+      readState: () => readRestartState(home, () => "missing", undefined, status(undefined)),
+      restart: () => { restarted++; return "drained"; },
+      agyWait: virtualWait(),
+    });
+    assert.deepEqual([refused, restarted], ["agy-unsupported", 1]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

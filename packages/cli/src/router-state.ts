@@ -178,12 +178,17 @@ export type RestartState = {
    * of `agyTurns`, and the restart will cut it.
    */
   self?: true;
+  /**
+   * A router from before `GET /api/restart` (0.12.75 and earlier): `agyTurns` is every model call it is
+   * serving (`legacyRestartState`), which holds each of its agy turns and may hold others.
+   */
+  legacy?: true;
 };
 
 /**
- * One look at `GET /api/restart`: the state; "unsupported" when the router does not report turns (a
- * version from before the endpoint: a 404, or a 200 that is not its report); null when the look failed
- * (no answer, a timeout, an error status).
+ * One look at the router's turns: the state; "unsupported" when the router reports neither its turns
+ * (`GET /api/restart`) nor the model calls in progress that hold them (`legacyRestartState`); null when
+ * the look failed (no answer, a timeout, an error status).
  */
 export type RestartLook = RestartState | "unsupported" | null;
 
@@ -214,14 +219,40 @@ export const probeRestart: RestartProbe = (url, timeoutMs) => {
  * `exclude`: the agy turn this restart runs in, when agy runs it (`AGY_TURN_ENV`, set by the router on
  * every agy process): the router leaves that turn out, since the restart cuts it.
  */
-export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart, exclude: string | undefined = process.env[AGY_TURN_ENV] || undefined): RestartLook {
+export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart, exclude: string | undefined = process.env[AGY_TURN_ENV] || undefined, status: StatusProbe = probeStatus): RestartLook {
   const state = probe(`${adminUrl(home)}/api/restart${exclude ? `?exclude=${encodeURIComponent(exclude)}` : ""}`, 3_000);
   if (!state) return null;
-  // A 200 that is not the router's report of its turns: a router that does not report them.
-  if (state === "missing" || typeof state.agyTurns !== "number") return "unsupported";
+  // A 200 that is not the router's report of its turns: a router from before the endpoint, asked what
+  // it can say instead.
+  if (state === "missing" || typeof state.agyTurns !== "number") return legacyRestartState(home, status);
   const pid = Number(state.pid);
   const base = { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
   return { agyTurns: state.agyTurns, ...base, ...(typeof state.excluded === "number" && state.excluded > 0 ? { self: true as const } : {}) };
+}
+
+/**
+ * What a router from before `GET /api/restart` (0.12.75 and earlier) says that a restart can wait on:
+ * its `/api/status` `stats.messagesInFlight`, the `/v1/messages` calls its proxy is serving. An agy turn
+ * is one such call from its start to its end, and OpenAI ingress refuses the Antigravity agent, so the
+ * count holds every agy turn: waiting for it to reach 0 never cuts one, though it also waits for other
+ * models' calls. A router whose status lists no Antigravity agent provider (`antigravity-cli`, or the
+ * retired `agy acp` route) runs no agy turn: 0. "unsupported" when it answers without the count; null
+ * when the look failed.
+ */
+export function legacyRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartLook {
+  const status = probe(`${adminUrl(home)}/api/status`, 3_000);
+  if (!status) return null;
+  const pidNumber = Number(status.pid);
+  const pid = Number.isSafeInteger(pidNumber) && pidNumber > 0 ? pidNumber : null;
+  const providers = status.providers !== null && typeof status.providers === "object" ? Object.values(status.providers as Record<string, unknown>) : undefined;
+  const agy = providers === undefined || providers.some((p) => {
+    const provider = p as { type?: unknown; url?: unknown } | null;
+    return provider?.type === "antigravity-cli" || provider?.url === "agy acp";
+  });
+  if (!agy) return { agyTurns: 0, pid, turns: "", legacy: true };
+  const inFlight = (status.stats as { messagesInFlight?: unknown } | undefined)?.messagesInFlight;
+  if (typeof inFlight !== "number" || !Number.isFinite(inFlight)) return "unsupported";
+  return { agyTurns: Math.max(0, inFlight), pid, turns: "", legacy: true };
 }
 
 /** The longest `clauderipple restart` waits for Antigravity agent turns before it restarts anyway. */
@@ -232,9 +263,10 @@ export const AGY_LOOK_FAILURES = 3;
 /**
  * How a wait for Antigravity agent turns ended. "clear": none runs; "cap": AGY_WAIT_MS passed with
  * turns still running; "replaced": the router that had them is no longer the one answering (another
- * restart replaced it meanwhile); "unsupported": an older router that does not report them; "down":
- * the looks kept failing and nothing answers the router's status either; "unreadable": the looks
- * kept failing while the router still answers, so a restart could cut a live turn.
+ * restart replaced it meanwhile); "unsupported": a router that reports neither its turns nor the model
+ * calls that hold them, so a restart could cut a live turn (the caller does not restart; `--force`
+ * does); "down": the looks kept failing and nothing answers the router's status either; "unreadable":
+ * the looks kept failing while the router still answers, so a restart could cut a live turn.
  */
 export type AgyWaitEnd = "clear" | "cap" | "replaced" | "unsupported" | "down" | "unreadable";
 
@@ -271,12 +303,14 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
   let failures = 0;
   let seen = 0;
   let toldSelf = false;
+  let toldLegacy = false;
   let next: RestartLook | undefined;
   for (;;) {
     const state = next !== undefined ? next : readState();
     next = undefined;
     if (state === "unsupported") {
-      opts.onProgress?.("the running router does not report Antigravity agent turns (an older version); restarting without waiting");
+      // The previous behaviour, restarting at once, cut whatever agy turn ran (the drain gives it 90 s).
+      opts.onProgress?.("the running router (an older version) cannot report its Antigravity agent turns; not restarting, so as not to cut one. Run `clauderipple restart --force` when no Antigravity agent turn is running");
       return "unsupported";
     }
     if (state === null) {
@@ -310,15 +344,23 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
     }
     if (turns <= 0) return "clear";
     seen = turns;
+    if (state.legacy && !toldLegacy) {
+      toldLegacy = true;
+      opts.onProgress?.("the running router (an older version) does not report its Antigravity agent turns on their own; waiting for every model call it is serving instead");
+    }
     const elapsed = now() - t0;
     if (elapsed >= waitMs) {
-      opts.onProgress?.(`${turns} Antigravity agent turn(s) still running after ${minutes} min; restarting now, which cuts them`);
+      opts.onProgress?.(state.legacy
+        ? `${turns} model call(s) still in progress after ${minutes} min; restarting now, which cuts any Antigravity agent turn among them`
+        : `${turns} Antigravity agent turn(s) still running after ${minutes} min; restarting now, which cuts them`);
       return "cap";
     }
     const s = Math.floor(elapsed / 1000);
     if (lastTick < 0 || s - lastTick >= 5) {
       lastTick = s;
-      opts.onProgress?.(`waiting for ${turns} Antigravity agent turn(s) to finish before restarting… ${s}s (up to ${minutes} min${state?.turns ? `: ${state.turns}` : ""}; \`clauderipple restart --force\` restarts now)`);
+      opts.onProgress?.(state.legacy
+        ? `waiting for ${turns} model call(s) in progress to finish before restarting… ${s}s (up to ${minutes} min; \`clauderipple restart --force\` restarts now)`
+        : `waiting for ${turns} Antigravity agent turn(s) to finish before restarting… ${s}s (up to ${minutes} min${state?.turns ? `: ${state.turns}` : ""}; \`clauderipple restart --force\` restarts now)`);
     }
     sleep(Math.min(pollMs, waitMs - elapsed));
   }
