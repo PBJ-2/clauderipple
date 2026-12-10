@@ -1206,7 +1206,7 @@ export class Proxy {
     const triedKey = (r: Pick<Resolved, "provider" | "model">): string => `${r.provider}\0${r.model}`;
     // `failed` counts requests that did not get a proper response (vanished, upstream error,
     // provider error). A note alone is not a failure: adapters attach usage notes on success.
-    const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"]; agentCalls?: RequestRecord["agentCalls"] }): void => {
+    const finish = (status: string, bytes: number, note?: string, failed: boolean = note !== undefined, extra?: { usage?: RequestUsage; stopReason?: string; resent?: boolean; account?: string; borrowedLabel?: string; messageId?: string; requestedTier?: string; servedTier?: string; upstreamCalled?: false | undefined; refusal?: RequestRecord["refusal"]; agentCalls?: RequestRecord["agentCalls"]; context?: number }): void => {
       if (finished) return;
       finished = true;
       // A translated adapter may have sent 200 before the client left. That is not a
@@ -1251,6 +1251,7 @@ export class Proxy {
         if (extra?.upstreamCalled === false && !unwrittenSeen) completed.upstreamCalled = false;
         if (extra?.refusal !== undefined) completed.refusal = extra.refusal;
         if (extra?.agentCalls !== undefined) completed.agentCalls = extra.agentCalls;
+        if (extra?.context !== undefined) completed.context = extra.context;
         const provider = cfg.providers[completed.provider];
         if (completed.ok && completed.kind === "messages" && completed.messageId && provider && provider.type !== "anthropic") {
           this.routedMessageIds.delete(completed.messageId);
@@ -2171,7 +2172,7 @@ export class Proxy {
                 finish(String(o.status), Buffer.byteLength(o.unwritten.body), o.note, true, refusal ? { ...(!searchAttempted ? { upstreamCalled: false as const } : {}), refusal: "unroutable" } : undefined);
                 return;
               }
-              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}), ...(o.calls ? { agentCalls: o.calls } : {}) });
+              finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}), ...(o.calls ? { agentCalls: o.calls } : {}), ...(o.context !== undefined ? { context: o.context } : {}) });
             } catch (e) {
               this.recordOutcome(agyProvider, 0);
               finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);

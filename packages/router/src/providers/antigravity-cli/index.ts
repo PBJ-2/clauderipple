@@ -555,6 +555,8 @@ export type AgyOutcome = {
   usage?: RequestUsage;
   stopReason?: string;
   messageId?: string;
+  /** agy's context after the response, as its usage told Claude Code (`RequestRecord.context`). */
+  context?: number;
   exhaustion?: ProviderExhaustion;
   /** This model's own quota is spent; the caller rests the model, not the connection. */
   modelUnavailable?: ModelUnavailable;
@@ -2699,7 +2701,7 @@ export class AntigravityAgentAdapter {
           status: 0, bytes: reply.bytes, ...reported(cardCalls),
           note: `client closed with a message of the person's queued; agy works on for up to ${Math.round(this.timings.sendNowMs / 1000)} s, waiting for Claude Code's "send now" resend`,
         } : {
-          status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls, promptTotal),
+          status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls, promptTotal), context: cardUsage.ctx,
           note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${asked.steerPoint ? `${what} sent, waiting for its result` : auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : asked.relay ? `${what} sent to Claude Code, waiting for its result` : `agy asked ${asks} question(s), waiting for the person's answer`}`,
         };
         if (!heldFor && (signal.aborted || res.destroyed)) {
@@ -3143,7 +3145,7 @@ export class AntigravityAgentAdapter {
       // that row comes after them and carries only what they missed.
       const calls = await this.callsOf(watch, usage);
       return {
-        status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...reported(calls, usage),
+        status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...reported(calls, usage), context: shown.ctx,
         note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {

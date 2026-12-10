@@ -293,6 +293,11 @@ test("each model call agy makes is a request-log row of its own, and the turn's 
       // The turn's row is written last: the band's "last route" is the turn, with its status and time.
       assert.deepEqual(own!.agentCalls, { n: 2, total: { input: 120, cached: 120, output: 20 } });
       assert.equal(own!.usage, undefined);
+      // agy's context after the turn, as the response told Claude Code: the phone's gauge reads it.
+      assert.equal(typeof own!.context, "number");
+      const told = JSON.parse(turn.body) as { usage: { input_tokens: number; cache_read_input_tokens: number; output_tokens: number } };
+      assert.equal(own!.context, told.usage.input_tokens + told.usage.cache_read_input_tokens + told.usage.output_tokens);
+      assert.equal(first!.context, undefined, "a call's row carries no context");
       assert.equal(own!.stopReason, "end_turn");
       assert.match(own!.note ?? "", /in=120 cached=120 out=20 calls=2/);
       assert.deepEqual([first!.target, first!.usage, first!.note], ["agy-gemini-4-neon", { input: 100, cached: 0, output: 7 }, "agy call 1 (step 1)"]);

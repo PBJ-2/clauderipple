@@ -136,6 +136,23 @@ test("the five-hour figure is never a paused account's, even when that account i
   assert.equal(computeFigures([], "m", null, status, NOW).fiveHourPct, 15);
 });
 
+test("an Antigravity agent session's gauge is agy's context from the turn's row, never what its calls spent (audit 2026-12-11)", () => {
+  const row = (at: string, extra: Record<string, unknown>) => ({ source: "agy-gemini-4-neon", target: "agy-gemini-4-neon", provider: "agy", ok: true, at, ...extra });
+  const f = computeFigures([
+    row("2026-10-19T03:00:00Z", { usage: { input: 195140, cached: 3522262 } }),
+    row("2026-10-19T03:00:01Z", { context: 12345 }),
+    // The next turn's call, before its turn's row: the gauge stays at the last context.
+    row("2026-10-19T03:00:05Z", { usage: { input: 900000, cached: 100 } }),
+  ], "agy-gemini-4-neon", 1_000_000, {}, NOW);
+  assert.deepEqual([f.contextTokens, f.contextPct], [12345, 1.2]);
+  // A Claude route in the same session counts as before.
+  const claude = computeFigures([
+    row("2026-10-19T03:00:01Z", { context: 12345 }),
+    { source: "agy-gemini-4-neon", target: "claude-opus-5-5", provider: "anthropic", ok: true, at: "2026-10-19T03:00:09Z", usage: { input: 10, cached: 40000 } },
+  ], "agy-gemini-4-neon", 1_000_000, {}, NOW);
+  assert.equal(claude.contextTokens, 40010);
+});
+
 test("without a known window the tokens are still reported and the window and percent are null", () => {
   const f = computeFigures([{ source: "m", target: "m", provider: "p", ok: true, at: "2026-10-19T03:00:00Z", usage: { input: 5, cached: 5 } }], "m", null, {}, NOW);
   assert.deepEqual([f.contextTokens, f.contextWindow, f.contextPct], [10, null, null]);

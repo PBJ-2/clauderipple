@@ -61,6 +61,13 @@ export type RequestRecord = {
    * for (usually absent), and a finished turn is not counted as a request of its own (`recordTotals`).
    */
   agentCalls?: { n: number; total: RequestUsage };
+  /**
+   * The conversation's context after this response, in tokens, where the provider keeps the
+   * conversation itself (an Antigravity agent turn: agy's own count, the figure the response's usage
+   * gave Claude Code, so its band shows it). The phone's gauge reads this instead of adding up the
+   * row's usage, which is what agy's calls spent (audit 2026-12-11).
+   */
+  context?: number;
   note?: string;
   stream: boolean;
   /**
