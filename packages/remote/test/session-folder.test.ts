@@ -20,7 +20,7 @@ function fixture(t: import("node:test").TestContext): { root: string; outside: s
   fs.writeFileSync(path.join(root, "big.bin"), Buffer.alloc(FOLDER_READ_CAP + 1));
   fs.unlinkSync(path.join(outside, "private.txt")); // keep the escape target existing but empty
   fs.writeFileSync(path.join(outside, "private.txt"), "not for the phone\n");
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return { root, outside };
 }
 

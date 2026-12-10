@@ -98,7 +98,7 @@ for (const kind of ["chatgpt", "claude", "google", "api-key"]) {
       assert.equal(owner(pool.pick(kind, f.credentials(), "newer")), a);
       assert.equal(f.update(a, { preferred: false }), true);
       assert.equal(owner(pool.pick(kind, f.credentials(), "no-flags")), a);
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
 
   test(`${kind}: clearing the preferred account moves held conversations back to the configured order`, () => {
@@ -117,7 +117,7 @@ for (const kind of ["chatgpt", "claude", "google", "api-key"]) {
       assert.equal(f.update(b, { preferred: false }), true);
       assert.equal(owner(pool.pick(kind, f.credentials(), "held")), a);
       assert.equal(owner(pool.pick(kind, f.credentials(), "held")), a, "and stays there");
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
 
   test(`${kind}: pause overrides affinity, all-cooling selection excludes paused accounts, and clear restores readiness`, () => {
@@ -145,7 +145,7 @@ for (const kind of ["chatgpt", "claude", "google", "api-key"]) {
       assert.equal(pool.report(kind, f.credentials()).some((row) => row.inUse), false);
       f.update(a, { paused: false });
       assert.equal(owner(pool.pick(kind, f.credentials(), "resumed")), a);
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
 
   test(`${kind}: re-login preserves operator flags`, () => {
@@ -157,7 +157,7 @@ for (const kind of ["chatgpt", "claude", "google", "api-key"]) {
       assert.equal(f.add("a"), id);
       assert.equal(f.flags()[0]?.preferred, true);
       assert.equal(f.flags()[0]?.paused, true);
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
 }
 
@@ -194,7 +194,7 @@ test("login adapters expose exactly one inUse and clear a cooldown while its acc
       f.update(b, { paused: false });
       assert.deepEqual(adapter.accountStatus().filter((row) => row.inUse).map((row) => row.id), [b]);
     }
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("Claude legacy current-token projection cannot bypass a stored pause", () => {
@@ -214,7 +214,7 @@ test("Claude legacy current-token projection cannot bypass a stored pause", () =
     for (const ownerId of pool.cooldownOwners("legacy")) health.clearOwner("claude", ownerId);
     updateClaudeAccount(home, "legacy", { paused: false });
     assert.equal(health.report("claude", pool.peekCredentials())[0]?.inUse, true);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("clearOwner releases all Claude token generations without clearing another account", () => {

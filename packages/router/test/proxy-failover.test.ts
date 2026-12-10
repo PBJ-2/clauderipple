@@ -210,7 +210,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"], nat
     send,
     sendDetailed,
     sendRaw,
-    stop: async () => { proxy.close(); fs.rmSync(home, { recursive: true, force: true }); },
+    stop: async () => { proxy.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); },
   };
 }
 
@@ -1074,7 +1074,7 @@ async function frig(opts: {
       globalThis.fetch = realFetch;
       proxy.close();
       await Promise.all([google, compat, openai, chatgpt, native].map((s) => s.close()));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

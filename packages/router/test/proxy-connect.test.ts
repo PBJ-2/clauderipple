@@ -58,7 +58,7 @@ for (const host of ["127.0.0.1", "api.anthropic.com"]) {
       } finally {
         socket.destroy();
         proxy.close();
-        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     });
   }

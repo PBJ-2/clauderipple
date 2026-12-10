@@ -13,7 +13,7 @@ import {
 import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-gen-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 // ---- A protobuf writer for fixtures -------------------------------------------------------------

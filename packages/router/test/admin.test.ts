@@ -111,7 +111,7 @@ async function withAdmin(
     else process.env.CLAUDERIPPLE_HOME = prevHome;
     if (prevSettings === undefined) delete process.env.CLAUDE_SETTINGS_PATH;
     else process.env.CLAUDE_SETTINGS_PATH = prevSettings;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -251,7 +251,7 @@ test("mod-options: a ChatGPT account over its usage cap is out only while the re
 test("the retired ACP provider is never eligible, its probe still reads as checking while it runs", { skip: process.platform === "win32" && "POSIX shell fake agy" }, async (t) => {
   // A fake agy that says nothing while the marker exists: the first probe after a start is pending.
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cr-admin-agy-"));
-  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const marker = path.join(bin, "hold");
   fs.writeFileSync(marker, "");
   fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\nwhile [ -e '${marker}' ]; do sleep 0.05; done\n`, { mode: 0o700 });
@@ -336,7 +336,7 @@ test("mod-options lists a pinned Claude worker with the account it runs on", asy
       assert.equal(options.providers.find((provider) => provider.name === "anthropic")?.usable, true, "a stored account keeps the Claude provider usable");
     }, { agentDir });
   } finally {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -380,7 +380,7 @@ test("mod-options numbers a pinned worker's account as the limits do", async () 
       assert.deepEqual([noCurrent.accounts?.[0]?.name, noCurrent.accounts?.[0]?.current], ["second", undefined], "a stored account in first place is not the app login");
     }, { agentDir, claudeIdentity: async () => ({ email: "current@example.test", subjectHash: subjectHash("current")! }) });
   } finally {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -979,7 +979,7 @@ test("admin mod-settings renames a rung and an allow-list entry saved under the 
       assert.deepEqual(settings.allowKnown, [now, "gpt-6-1-sol"]);
     }, { agentDir: agents });
   } finally {
-    fs.rmSync(agents, { recursive: true, force: true });
+    fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1013,7 +1013,7 @@ test("admin mod-settings leaves a hand-written worker at a 0.12.18 name, and eve
       assert.equal(fs.readFileSync(path.join(agents, `${legacy}.md`), "utf8"), hand, "the hand file is untouched");
     }, { agentDir: agents });
   } finally {
-    fs.rmSync(agents, { recursive: true, force: true });
+    fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1083,7 +1083,7 @@ test("admin mod-options offers owned workers, every provider model, judge candid
       ] }) }),
       modelScoresFetch: async () => Response.json({ source: "https://artificialanalysis.ai", attribution: "Data: Artificial Analysis (artificialanalysis.ai)", generatedAt: "2026-10-10T00:00:00Z", models: [{ slug: "gpt-6-1-sol-high", base: "gpt-6-1-sol", effort: "high", intelligence: 50.24, costPerTask: 0.3191 }] }),
     });
-  } finally { fs.rmSync(agents, { recursive: true, force: true }); }
+  } finally { fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("admin config saves isolate client settings and restore the caller environment on failure", async () => {
@@ -1117,7 +1117,7 @@ test("admin config saves isolate client settings and restore the caller environm
   } finally {
     if (prevSettings === undefined) delete process.env.CLAUDE_SETTINGS_PATH;
     else process.env.CLAUDE_SETTINGS_PATH = prevSettings;
-    fs.rmSync(outer, { recursive: true, force: true });
+    fs.rmSync(outer, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1560,7 +1560,7 @@ test("GET /api/claude-models uses named entries from code and ccd picker surface
     assert.deepEqual(await res.json(), { source: "picker", models: [{ id: "claude-opus-5", name: "Opus 5" }] });
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1591,7 +1591,7 @@ test("GET /api/ping answers from memory, and /api/status in picker mode does not
   } finally {
     admin.close();
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME; else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1634,7 +1634,7 @@ test("POST /api/image answers with the image bytes, and refuses a bad request be
     assert.equal(asked.length, 1, "nothing generated for a refused request");
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1893,7 +1893,7 @@ test("POST /api/providers/probe sends Anthropic API-key headers and treats a mod
     assert.equal(seen.headers?.get("x-api-key"), "secret-key");
     assert.equal(seen.headers?.get("anthropic-version"), "2023-06-01");
     assert.equal(JSON.parse(seen.body ?? "{}")?.max_tokens, 1);
-  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("POST /api/providers/probe keeps the key's own max_tokens as the model's maxOutputTokens (issue #191)", async () => {
@@ -1914,7 +1914,7 @@ test("POST /api/providers/probe keeps the key's own max_tokens as the model's ma
     const body = await res.json() as { models: { id: string; maxOutputTokens?: number }[] };
     assert.equal(body.models[0]?.id, "claude-haiku-4-5");
     assert.equal(body.models[0]?.maxOutputTokens, 64000);
-  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("POST /api/providers/probe rejects an incomplete native Anthropic request", async () => {
@@ -2313,7 +2313,7 @@ test("Codex and Claude subscription endpoints invoke the matching CLI command", 
     assert.deepEqual(calls, [{ args: ["codex", "on"] }, { args: ["claude-login"], timeout: 200_000 }, { args: ["claude-logout"] }]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2986,7 +2986,7 @@ test("GET /api/claude-models de-duplicates surfaces and drops our own injected i
     assert.deepEqual(body.models.map((m) => m.id), ["claude-opus-5", "claude-sonnet-5"]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3021,7 +3021,7 @@ test("GET /api/claude-models keeps a Claude model ticked for the picker: only wh
     assert.deepEqual(body.models.map((m) => m.id), ["claude-opus-5", "claude-sonnet-5"]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3689,7 +3689,7 @@ test("backfillContextWindows fills only models without a window, leaving a set o
     assert.ok(lines.some((line) => line === "admin: opencode-go/muse-spark-1.3-contributor context window 1048576 (catalogue)"), `expected the catalogue log line, got ${JSON.stringify(lines)}`);
     assert.deepEqual(await backfillContextWindows(deps), [], "a second pass finds nothing left to fill");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3729,7 +3729,7 @@ test("backfillContextWindows fills a provider with no catalogue block from the s
     assert.equal("contextWindow" in (models.find((m) => m.id === "jev-1.13") ?? {}), false, "a model the catalogue does not list stays blank");
     assert.ok(lines.some((line) => line === "admin: hive/deepseek-ai/deepseek-v4.1-flash-1017 context window 256000 (catalogue)"), `expected the catalogue log line, got ${JSON.stringify(lines)}`);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3774,7 +3774,7 @@ test("adoptNewClaudeModels writes no window, so a route to the native pool keeps
   } finally {
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3800,10 +3800,10 @@ test("adoptNewClaudeModels takes the config lock before changing the file", asyn
     await assert.rejects(adoptNewClaudeModels(deps), (error: NodeJS.ErrnoException) => error.code === "ELOCKED");
     assert.deepEqual(fs.readFileSync(configFile), before);
   } finally {
-    fs.rmSync(`${configFile}.lock`, { recursive: true, force: true });
+    fs.rmSync(`${configFile}.lock`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -4098,7 +4098,7 @@ test("measureUnsettledModels: discovers effort for a ladderless provider's unset
     assert.deepEqual(onDisk?.providers.groq?.models?.[0]?.effortLevels, [], "a field the endpoint ignores is no effort");
     assert.deepEqual([...asked].sort(), ["kimi-k3", "llama-4"], "not the settled model, DeepSeek or the pass-through relay");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -4186,7 +4186,7 @@ test("measureUnsettledModels re-measures Ollama's empty ladders, and leaves an e
     assert.ok(!asked.includes("settled"), `a settled model is not measured: ${JSON.stringify(asked)}`);
     assert.ok(!asked.includes("llama-4"), `a non-Ollama empty ladder is not measured: ${JSON.stringify(asked)}`);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

@@ -10,7 +10,7 @@ const JPEG = Buffer.from([255, 216, 255, 224, 1, 2, 3]).toString("base64");
 
 function root(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mod-photos-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return path.join(dir, "mod-photos");
 }
 

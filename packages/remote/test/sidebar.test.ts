@@ -23,7 +23,7 @@ function summary(sessionId: string, origin: "host" | "desktop" = "desktop"): Ses
 }
 function fixture(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sidebar-test-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dir = path.join(root, "claude-code-sessions", account, org), storage = path.join(root, "Local Storage", "leveldb");
   fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(storage, { recursive: true });
   const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
@@ -69,7 +69,7 @@ test("a session cleared in the Code tab, its row naming no CLI id until the next
 test("Windows sidebar discovers only one complete, verified packaged-app layout", t => {
   const f = fixture(t);
   const appData = fs.mkdtempSync(path.join(os.tmpdir(), "sidebar-appdata-"));
-  t.after(() => fs.rmSync(appData, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(appData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   assert.equal(windowsSidebarRoot(appData), undefined);
   const root = path.join(appData, "Claude-Data", "claude_package");
   fs.cpSync(f.root, root, { recursive: true });

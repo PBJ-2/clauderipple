@@ -39,7 +39,7 @@ async function fixture(t: import("node:test").TestContext, relay?: string, liste
     pushDevices: () => push.devices(), clearPush: () => { for (const id of push.devices()) push.unsubscribe(id); },
   });
   await host.listen();
-  t.after(async () => { await host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await host.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const secret = localSecret(dir);
   const base = `http://127.0.0.1:${host.address().port}`;
   const call = (route: string, body?: unknown) => fetch(`${base}/local/${route}`, { headers: { "x-ripple-local": secret }, ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });

@@ -24,11 +24,11 @@ const blocked = (name: string): SessionFile => ({ id: `id-${name}`, name, mediaT
 function fixture(t: TestContext, fill = 0) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-repair-"));
   const base = path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
-  if (!fs.existsSync(base)) { fs.mkdirSync(base, { mode: 0o700 }); t.after(() => fs.rmSync(base, { recursive: true, force: true })); }
+  if (!fs.existsSync(base)) { fs.mkdirSync(base, { mode: 0o700 }); t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })); }
   const spare = path.join(base, `-ripple-repair-spare-${process.pid}-${fill}`);
   const cwd = path.join(root, "project");
   const projects = path.join(root, "projects");
-  t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(spare, { recursive: true, force: true }); });
+  t.after(() => { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); fs.rmSync(spare, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const ok = path.join(spare, SID, "scratchpad", "01-side.png");
   const shot = path.join(spare, SID, "scratchpad", "02-shot.png");
   const foreign = path.join(spare, OTHER, "scratchpad", "x.png");
@@ -291,9 +291,9 @@ test("an event without a transcript line id is found again by its call's id", { 
 // when its log was written, and is there now.
 test("a session's attach starts the repair and returns; the fixed event reaches the phone later, as a live event", { skip: process.platform === "win32" }, async t => {
   const base = path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
-  if (!fs.existsSync(base)) { fs.mkdirSync(base, { mode: 0o700 }); t.after(() => fs.rmSync(base, { recursive: true, force: true })); }
+  if (!fs.existsSync(base)) { fs.mkdirSync(base, { mode: 0o700 }); t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })); }
   const spare = path.join(base, `-ripple-repair-host-${process.pid}`);
-  t.after(() => fs.rmSync(spare, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(spare, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const shot = path.join(spare, bridgeId, "scratchpad", "late.png");
   const seen: SessionEvent[] = [];
   const f = bridgeFixture(t, { onEvent: (_id, event) => { if (event) seen.push(event); } });
@@ -321,7 +321,7 @@ async function releasedReduce(t: TestContext): Promise<typeof reduce | null> {
   try { source = execFileSync("git", ["show", "8315becc:packages/remote/web/timeline.ts"], { cwd: import.meta.dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
   catch { return null; }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-released-reducer-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const src = pathToFileURL(path.join(import.meta.dirname, "..", "src") + path.sep).href;
   const file = path.join(dir, "timeline.ts");
   fs.writeFileSync(file, source.replaceAll('"../src/', `"${src}`));

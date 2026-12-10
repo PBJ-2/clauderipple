@@ -40,7 +40,7 @@ test('native payload contains only fixed lines and session id; persists per clie
     assert.equal(expoBody(failed, 'en'), 'Work failed');
     restored.unsubscribe('device');
     assert.deepEqual(new ExpoNotifier(options).devices(), []);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('DeviceNotRegistered removes a token but never its concurrent replacement; errors retain tokens', async () => {
@@ -60,7 +60,7 @@ test('DeviceNotRegistered removes a token but never its concurrent replacement; 
     const failing = new ExpoNotifier({ dir, seenRecently: () => false, log: () => { errors++; }, send: async () => { throw new Error('network'); } });
     failing.subscribe('device', token, 'ko'); await failing.onEvent('session', done);
     assert.deepEqual(failing.devices(), ['device']); assert.equal(errors, 1);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 function decrypt(e: string, key: string): unknown {
@@ -112,7 +112,7 @@ test('keyed iOS/Android encrypt localized private content, authenticate it, pers
     restored.unsubscribe('ios'); restored.unsubscribe('android');
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
     assert.ok(!fs.readFileSync(file, 'utf8').includes(key));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('private copy clips unicode, flattens markdown, uses folder and fixed-copy fallbacks', () => {
@@ -146,7 +146,7 @@ test('resubscribe replaces key; context errors send generic notification, not si
     assert.equal(sent[1]!.body, 'Work finished'); assert.equal(sent[1]!.data.e, undefined);
     notifier.subscribe('d', token, 'en');
     assert.ok(!fs.readFileSync(path.join(dir, 'expo-push.json'), 'utf8').includes(key));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('Expo HTTP boundary handles ticket and receipt invalidation and transient errors', async () => {
@@ -172,5 +172,5 @@ test('the payload names the host identity when one is configured', async () => {
     assert.deepEqual(sent[0]!.data, { session: 'session', host: 'host-key' });
     // The cleartext body stays fixed; the host is an identifier, not conversation content.
     assert.ok(!JSON.stringify(sent[0]).includes(secret));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

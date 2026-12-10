@@ -19,7 +19,7 @@ function withLauncher(script: string, run: () => Promise<void>): Promise<void> {
   process.env.PATH = `${dir}${path.delimiter}${before ?? ""}`;
   return run().finally(() => {
     process.env.PATH = before;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 }
 

@@ -14,7 +14,7 @@ const onWindows = process.platform === "win32";
 
 test("missing CA requires explicit trust removal confirmation, unlike unreadable certificates", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ca-missing-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const missing = path.join(root, "missing.pem");
   const malformed = path.join(root, "malformed.pem");
   fs.writeFileSync(malformed, "not a certificate");
@@ -40,7 +40,7 @@ test("an unreadable CA fingerprint is a failed removal, never confirmed absence"
     assert.equal(untrustCa(path.join(root, "missing.pem")), "missing");
     assert.equal(untrustCa(root), "failed");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -86,7 +86,7 @@ test("macOS and Windows trust checks reject an old CA with the same subject", ()
       }
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -153,7 +153,7 @@ async function withNss(script: string | null, fn: (ctx: { root: string; calls: (
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -218,7 +218,7 @@ test("CA removal never turns store query failures into absence", () => {
       return `${nssNickname(pem)} C,,\n`;
     } }), "failed");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -262,7 +262,7 @@ test("the desktop app counts as present from its data folder, and not from an em
     // An explicit CLAUDE_APP_SUPPORT is the user saying where the app lives.
     assert.equal(claudeDesktopPresent({ home, env: { ...env, CLAUDE_APP_SUPPORT: path.join(root, "anywhere") }, exists: insideOnly(root) }), true);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -287,7 +287,7 @@ test("a Claude-3p folder holding only what ClaudeRipple makes is not the app; an
     fs.mkdirSync(path.join(own, "Local Storage"));
     assert.equal(present(), true, "a folder of the app's own");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -339,7 +339,7 @@ test("applying the app's proxy entry on a computer without the desktop app works
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -435,6 +435,6 @@ test("a failed certutil run reports its own reason; a missing one tells how to i
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -60,7 +60,7 @@ function fixture(t: TestContext, opts: { status?: DesktopProcess["status"]; tail
   t.after(async () => {
     sessions.shutdown();
     await new Promise(resolve => setImmediate(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
     registry, alerts,

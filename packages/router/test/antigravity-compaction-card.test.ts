@@ -19,7 +19,7 @@ import { compactionContinuation } from "../src/providers/antigravity-cli/transcr
 import { Logger } from "../src/log.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-compact-card-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 const bin = path.join(root, "bin");

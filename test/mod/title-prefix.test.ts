@@ -23,7 +23,7 @@ const grant = { accessToken: 'tok', refreshToken: 'rt', expiresAt: Date.now() + 
 
 test('every prefix the generator writes is stripped, with and without account and effort', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-title-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
   const dir = path.join(home, 'agents')
   const claude = saveClaudeOAuthAccount(home, { ...grant, accountId: 'claude-upstream', email: 'mambo20211@example.test' })
   const chatgpt = saveChatGptAccount(home, { ...grant, accountId: 'chatgpt-account' })

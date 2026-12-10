@@ -18,7 +18,7 @@ test("status, hot config and manual POST share the router's automatic-update coo
   t.after(() => {
     if (oldHome === undefined) delete process.env.CLAUDERIPPLE_HOME; else process.env.CLAUDERIPPLE_HOME = oldHome;
     if (oldSettings === undefined) delete process.env.CLAUDE_SETTINGS_PATH; else process.env.CLAUDE_SETTINGS_PATH = oldSettings;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const configFile = path.join(home, "config.json");
   fs.writeFileSync(configFile, JSON.stringify({ ...DEFAULTS, admin: { port: 0 } }));

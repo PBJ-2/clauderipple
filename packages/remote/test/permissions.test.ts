@@ -11,7 +11,7 @@ import { posixModes } from "../../../test/capabilities.ts";
 
 function file(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "ripple-permissions-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return join(dir, "private", "permissions.json");
 }
 const request = { session: "s1", tool: "Bash", title: "Run command", summary: "pwd", input: { command: "pwd" } };

@@ -90,7 +90,7 @@ test("a backwards clock rechecks borrowed credentials rather than extending a ca
 
 test("auth store passes its clock to borrowed source caching and preserves source precedence", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-provider-cache-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let now = 0;
   let raw: string | null = null;
   let keychainReads = 0;
@@ -125,7 +125,7 @@ test("auth store passes its clock to borrowed source caching and preserves sourc
 for (const source of ["keychain", "credentials-file", null] as const) {
   test(`source descriptions share the borrowed credential cache (${source})`, t => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-source-cache-"));
-    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     let now = 0;
     let keychainReads = 0;
     let fileReads = 0;
@@ -154,7 +154,7 @@ for (const source of ["keychain", "credentials-file", null] as const) {
 
 test("source metadata follows expiry, precedence and explicit login invalidation", t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-source-invalidation-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let now = 0;
   let keychain: string | null = credential("fake-keychain", 100);
   let file: string | null = credential("fake-file");
@@ -195,7 +195,7 @@ test("source metadata follows expiry, precedence and explicit login invalidation
 
 test("a negative borrowed cache does not mask observed login invalidation or a new sign-in", t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-provider-login-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const observed = new ObservedClaudeCodeAuth();
   let reads = 0;
   const store = new ClaudeCodeAuthStore(undefined, {

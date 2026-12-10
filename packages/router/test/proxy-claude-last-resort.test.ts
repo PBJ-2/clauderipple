@@ -163,7 +163,7 @@ async function rig(options: Options) {
       proxy.close();
       agent.destroy();
       await Promise.all([chatgpt, claude].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

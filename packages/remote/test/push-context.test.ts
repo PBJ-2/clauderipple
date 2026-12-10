@@ -30,7 +30,7 @@ test('host push context reads this turn before its result, not tools, thinking o
     log.append({ kind: 'turn', model: 'm', effort: null });
     const empty = log.append(done);
     assert.equal((await sessions.pushContext('s', empty)).text, '');
-  } finally { sessions?.shutdown(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { sessions?.shutdown(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('large host answers use their preview and never expose a previous turn', () => {
@@ -43,7 +43,7 @@ test('large host answers use their preview and never expose a previous turn', ()
     assert.ok(log.lastAssistantText(event.seq).startsWith('Answer '));
     log.append({ kind: 'turn', model: 'm', effort: null });
     assert.equal(log.lastAssistantText(), '');
-  } finally { log.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { log.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('Mac push context reads top-level final text and failure reason without importing a log', () => {
@@ -65,5 +65,5 @@ test('Mac push context reads top-level final text and failure reason without imp
     assert.equal(desktop.list().length, 1);
     assert.deepEqual(desktop.pushContext(id), { text: 'Fixed push end to end', error: 'Timed out' });
     assert.deepEqual(fs.readdirSync(dir), ['project']);
-  } finally { desktop.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { desktop.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

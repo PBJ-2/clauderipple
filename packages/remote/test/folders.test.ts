@@ -34,7 +34,7 @@ test("a path that does not exist is an error, not an empty folder", async () => 
     await assert.rejects(() => browse(path.join(root, "gone"), false, root, async () => []), /ENOENT/);
     await assert.rejects(() => browse(root, false, root, async () => []).then(() => browse(path.join(root, "gone", "deeper"), false, root, async () => [])), /ENOENT/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

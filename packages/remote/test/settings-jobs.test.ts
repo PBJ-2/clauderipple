@@ -50,7 +50,7 @@ test("unclaimed jobs expire as no-helper and a claimed timeout fails without app
 
 test("desktop session records map current CLI ids, refresh, and refuse ambiguous or damaged records", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-app-settings-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dir = path.join(root, "claude-code-sessions", "account", "org"); fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "local_target.json");
   fs.writeFileSync(file, JSON.stringify({ sessionId: "local_target", cliSessionId: "cli-1", model: "opus", effort: "high" }));
@@ -82,7 +82,7 @@ test("Sessions reads the app's records from its default folder when the sidebar 
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const scope = path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions", "account", "org"); fs.mkdirSync(scope, { recursive: true });
   fs.writeFileSync(path.join(scope, "local_target.json"), JSON.stringify({ cliSessionId: "cli-1", model: "old" }));
@@ -96,7 +96,7 @@ test("Sessions reads the app's records from its default folder when the sidebar 
 
 test("Sessions only queues explicitly requested fields for a mapped app record", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-settings-session-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const scope = path.join(dir, "app", "claude-code-sessions", "account", "org"); fs.mkdirSync(scope, { recursive: true });
   fs.writeFileSync(path.join(scope, "local_target.json"), JSON.stringify({ cliSessionId: "cli-1", model: "old", effort: "low" }));
   const sessions = new Sessions({ dir, desktopSidebar: { root: path.join(dir, "app") }, permissions: PermissionQueue.open(path.join(dir, "permissions.json")),
@@ -140,7 +140,7 @@ function syncFixture(t: import("node:test").TestContext, kind: "env" | "handoff"
     now: () => now, settingsJobExpiryMs: 40, log() {}, permissions: PermissionQueue.open(path.join(root, "permissions.json")),
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: () => { throw new Error("must not launch"); }, onEvent: (_id, event) => events.push(event), onSessions() {} });
-  t.after(async () => { sessions.shutdown(); await delay(5); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { sessions.shutdown(); await delay(5); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { sessions, id, registry, appFile, writeApp, events, transcript, host, advance: () => { now += 4000; } };
 }
 
@@ -259,7 +259,7 @@ for (const outcome of ["failed", "no-helper"] as const) test(`${outcome} produce
 
 test("desktop session records are cached per file: edits, removals and new records show up, symlinks never do", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-app-settings-cache-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dir = path.join(root, "claude-code-sessions", "account", "org"); fs.mkdirSync(dir, { recursive: true });
   const write = (name: string, value: unknown) => fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(value));
   write("local_a", { cliSessionId: "cli-a", model: "opus" });

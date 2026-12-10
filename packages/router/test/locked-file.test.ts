@@ -48,7 +48,7 @@ test("other platforms and non-transient errors are never retried", () => {
 
 test("writeJsonAtomic still replaces the file through the retrying rename", (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-locked-file-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(home, "state.json");
   writeJsonAtomic(file, { first: 1 });
   writeJsonAtomic(file, { second: 2 });

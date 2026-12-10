@@ -267,6 +267,6 @@ test("the AA dataset a ModelScoreCatalog loads or refreshes is the one prices fo
     assert.ok(await fromDisk.get());
     assert.equal(priceOf("opencode-go", "nova-pro", 10)?.input, 2.5);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

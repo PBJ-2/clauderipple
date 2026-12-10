@@ -184,5 +184,5 @@ test("a row records the effort that went on the wire, not the route's", async ()
 test("cleanup", async () => {
   await ingress.drain(1);
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

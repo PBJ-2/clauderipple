@@ -8,7 +8,7 @@ import type { SessionEvent } from "../src/protocol.ts";
 
 function dir(t: test.TestContext): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-queue-"));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return d;
 }
 const event = (seq: number, body: Record<string, unknown>): SessionEvent => ({ seq, at: seq, ...body }) as SessionEvent;

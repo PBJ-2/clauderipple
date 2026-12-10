@@ -141,7 +141,7 @@ function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {
     for (const instance of instances) for (const session of instance.list()) instance.stop(session.id);
     await nextTick();
     for (const instance of instances) instance.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const create = (clientMsgId = "create-1", model = "claude-test", effort: Effort | null = "high") =>
     sessions.create({ clientMsgId, cwd, model, effort, text: "ping" });
@@ -1161,7 +1161,7 @@ test("desktop handoff waits for idle, holds new input, persists once and names t
 
 for (const owner of ["new", "open", "bridge"] as const) test(`desktop handoff preserves active background work with ${owner} ownership`, async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-background-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -1343,7 +1343,7 @@ test("handoff closes an idle SDK writer and waits for real process exit before i
 
 for (const reachable of [true, false]) test(`input accepted during handoff ${reachable ? "uses the new app bridge" : "resumes through the SDK once the app is idle"}, never a second concurrent writer`, async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-app-projects-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const posts: string[] = [];
@@ -1399,7 +1399,7 @@ for (const reachable of [true, false]) test(`input accepted during handoff ${rea
 
 test("a handed-off session waits while the app runs a turn, across a host restart, then resumes once", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-busy-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -1451,7 +1451,7 @@ test("a successful later handoff clears the durable failure and is not attempted
 
 test("handoff does not reopen a conversation already owned by Desktop with RC off", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-existing-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>();
   let calls = 0;
   const f = fixture(t, { permission: true }, { desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "",
@@ -1968,7 +1968,7 @@ test("one message id keeps one content: a reused id with other words is refused,
 test("environment creation attaches once, sends once, and adopts the desktop CLI identity without duplicate rows", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>();
   const calls: string[] = [];
   let reads = 0, handoffs = 0;
@@ -2008,7 +2008,7 @@ test("environment creation attaches once, sends once, and adopts the desktop CLI
 for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} the first message`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let sends = 0;
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
     const target = String(url);
@@ -2034,7 +2034,7 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
 test("a withheld first message is held to its mode on every retry, and a refused Send Now leaves the rest of the queue held", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let sends = 0, applied = false;
   const modes: string[] = [];
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
@@ -2079,7 +2079,7 @@ test("a withheld first message is held to its mode on every retry, and a refused
 for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} a photo-first message`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let sends = 0;
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
     const target = String(url);
@@ -2132,7 +2132,7 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let posts = 0, sends = 0, handoffs = 0;
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", ...(outcome === "account-mismatch" ? { accountUuid: "other" } : {}), expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
     const target = String(url);
@@ -2174,7 +2174,7 @@ for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "
 
 async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, waitForExit = false, appRoot?: string, now?: () => number) {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "mod-inbox-projects-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "dddddddd-dddd-dddd-dddd-dddddddddddd";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries(true, waitForExit);
@@ -2198,7 +2198,7 @@ function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pi
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>([[id, { sessionId: id, pid: 42, status: "idle" }]]);
   const boundary = controlledQueries();
   const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => registry,
@@ -2335,7 +2335,7 @@ for (const kind of ["attachment", "slash", "clear", "interrupt"] as const) test(
 test("a session a CLI outside the app holds is listed read-only and a phone message never resumes it (#171)", async t => {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "outside-cli-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const outside = new Map<string, DesktopProcess>([[id, { sessionId: id, pid: 42, status: "idle", external: true }]]);
   const boundary = controlledQueries();
   const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => new Map(), desktopExternalRegistry: () => outside, desktopProcesses: () => "", modOfferMs: 5, log() {} });
@@ -2397,7 +2397,7 @@ test("handoff stops reporting the SDK's stored permission mode, including after 
 
 test("adopting an already open desktop session discards SDK-confirmed permission settings", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "permission-adoption-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -3110,7 +3110,7 @@ test("without a mod, a /clear to a Claude app session stays blocked as before", 
 // Red team 2026-12-08, round 3: a terminal's transcript is listed like the app's, but no mod will ever run a /clear in it.
 test("a queued /clear of a stopped terminal session on a host without the Claude app starts a fresh session, as before, and never waits for a mod", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-clear-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const term = "f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f0f0";
   const boundary = controlledQueries();
   const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", log() {} });

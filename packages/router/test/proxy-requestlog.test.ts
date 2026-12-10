@@ -145,7 +145,7 @@ async function rig(options: { respond?: (res: http.ServerResponse, req: http.Inc
   return { cfg, seen, seenAuth, home, requests, proxy, observed, profiles, send, health, trips, failBackend: () => { responseStatus = 400; }, failImage: () => { imageStatus = 500; }, stop: async () => {
     proxy.close(); agent.destroy();
     await Promise.all([backend, native].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } };
 }
 

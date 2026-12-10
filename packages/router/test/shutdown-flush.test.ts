@@ -49,7 +49,7 @@ test("a finished turn's row queued by the ingress is in the file when its drain 
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     assert.match(text, /"id":"id-1"/, "the row is on disk, not only queued");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -88,7 +88,7 @@ test("a proxy drain whose log write stalls still returns within its flush bound"
     assert.ok(Date.now() - started < 2_000, "the drain did not wait on a write that never finishes");
   } finally {
     proxy.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -102,6 +102,6 @@ test("an ingress drain whose history write stalls still returns within its flush
     await ingress.drain(0, undefined, 80);
     assert.ok(Date.now() - started < 2_000);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

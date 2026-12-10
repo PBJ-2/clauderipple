@@ -149,7 +149,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router,
     hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => diagnostics.push(line), ...extra,
@@ -314,7 +314,7 @@ async function memoryHost(t: TestContext, queryFn: QueryFn = scriptedQuery().que
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const id = await sessions.create({ clientMsgId: "empty", cwd: dir, model: "test", effort: null, text: "" });
   server.connected(peer);
@@ -572,7 +572,7 @@ test("Stop holds the queue before the result arrives and its late control reply 
 
 test("worker text and images use the existing session-scoped blob operation for host and desktop logs", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "worker-blob-wire-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   const desktopId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const workers = path.join(project, desktopId, "subagents");
@@ -833,7 +833,7 @@ test("a mode change for a Claude app session with Remote Control off is refused 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "settings-blocked-wire-"));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab";
   fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "user", cwd: project, message: { content: "From the app" } }) + "\n");
   // The app holds the session (its CLI is open) and Remote Control is off: no bridge, no way for the change in.
@@ -1016,7 +1016,7 @@ test("desktop polling runs on its own timer with no phone connected, so completi
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-live-wire-"));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const file = path.join(project, `${id}.jsonl`);
   let now = Date.now();
@@ -1044,7 +1044,7 @@ test("desktop polling runs on its own timer with no phone connected, so completi
 
 test("desktop sessions use ready, history, blobs and continue through a same-session ACK", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-wire-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -1398,7 +1398,7 @@ for (const { textSize, count, poll } of [{ textSize: 20, count: 120, poll: false
     onEvent: session => server.onEvent(session), onSessions: () => server.onSessions() });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router, hostName: "test", version: "test", recentCli: async () => [] });
   const peers = [new MemoryPeer(), new MemoryPeer()];
-  t.after(async () => { await server.close(); sessions.shutdown(); await nextTick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await server.close(); sessions.shutdown(); await nextTick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const oldLog = sessions.log(id);
   for (let i = 0; i < 100; i++) oldLog.append({ kind: "user", text: `old-${i}`, clientMsgId: `old-${i}` });
   for (const peer of peers) {
@@ -1445,7 +1445,7 @@ for (const { textSize, count, poll } of [{ textSize: 20, count: 120, poll: false
 
 test("history rebuild reports its epoch and sends the replacement tail to every attached reader", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-epoch-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -1809,7 +1809,7 @@ test("session lists wait for a backed-up connection to drain and only the newest
 
 test("desktop snapshot updates wait for drain and send what the phone has not seen, in one frame", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-tail-pressure-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -1856,7 +1856,7 @@ test("a session list that shows more events than an attached phone holds sends i
 
 test("a history read that finds an attached snapshot grown under the same epoch sends the attached phone the rest", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-history-growth-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
@@ -1992,7 +1992,7 @@ test("a send orphaned by a host restart answers outcome_unknown over the socket 
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const id = await sessions.create({ clientMsgId: "restart-1", cwd, model: "claude-test", effort: "high", text: "ping" });
   await waitFor(() => sessions.list()[0]?.state === "idle");

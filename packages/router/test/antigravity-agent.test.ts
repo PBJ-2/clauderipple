@@ -53,7 +53,7 @@ import { syncAgentFiles } from "../src/agents.ts";
 import { ensureGuard, guardDir, guardHooks, NATIVE_SUBAGENT_REFUSAL, NATIVE_SUBAGENT_TOOL } from "../src/providers/antigravity-cli/guard.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 // The scripted agent, as an executable `agy`.
@@ -2538,7 +2538,7 @@ test("plan mode judges an edit by the real path: a link inside the brain folder 
     assert.equal(edit(path.join(brain, "s1", "dangling.ts")), false, "a dangling link that would write into the project");
     assert.equal(edit(path.join(brain, "s1", "..", "..", "project", "a.ts")), false);
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3240,7 +3240,7 @@ test("a staged document's name already taken by a link or another file gets a ne
     saveDocuments([{ mediaType: "application/pdf", data }], "resting", root);
     assert.equal(sweepAttachments(root), 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

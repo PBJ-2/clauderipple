@@ -129,7 +129,7 @@ test("a config that still carries tether.returnEverySec loads without error and 
     assert.deepEqual(s, { enabled: true, hotspotSsid: "PBJ", probeEverySec: 10 });
     assert.equal("returnEverySec" in s, false, "the key is dropped, not carried");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -585,7 +585,7 @@ test("tether.json: what was written is read back; anything else is forgotten", (
       assert.equal(readLearnedHotspot(file), null, bad);
     }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -606,7 +606,7 @@ function withDir(fn: (file: string) => Promise<void>): () => Promise<void> {
     try {
       await fn(path.join(dir, "tether.json"));
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   };
 }

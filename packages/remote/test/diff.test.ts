@@ -29,7 +29,7 @@ function gitIn(cwd: string, ...args: string[]): string {
 /** A repository with one commit holding `files`; the temp folder goes away with the test. */
 function repo(t: TestContext, files: Record<string, string | Buffer>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-diff-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   gitIn(dir, "init", "-q", "-b", "main");
   write(dir, files);
   gitIn(dir, "add", "-A");
@@ -186,7 +186,7 @@ test("a file says it was cut, while a file beside it that fits does not", async 
 
 test("a folder that is not a git repository is refused", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-plain-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
   await assert.rejects(diffView(dir), /not a git repository/);
 });
@@ -282,7 +282,7 @@ test("more files than the listing allows are dropped, and the counts are still c
 
 test("an untracked symlink's target is never read, only the link's own text", async t => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-outside-"));
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const secret = path.join(outside, "secret.txt");
   fs.writeFileSync(secret, "TOP-SECRET-CONTENT\n");
   const dir = repo(t, { "a.txt": "one\n" });
@@ -298,7 +298,7 @@ test("an untracked symlink's target is never read, only the link's own text", as
 
 test("a repository with no commit yet reports its files as new work", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fresh-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   gitIn(dir, "init", "-q", "-b", "main");
   write(dir, { "staged.txt": "one\n", "loose.txt": "two\n" });
   gitIn(dir, "add", "staged.txt");
@@ -386,7 +386,7 @@ test("the diff op answers through the server for the session's own folder", asyn
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   await server.listen();
   const id = await sessions.create({ clientMsgId: "diff-1", cwd, model: "claude-test", effort: "high", text: "ping" });

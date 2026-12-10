@@ -134,7 +134,7 @@ test("AA cache coalesces requests, persists the full dataset, honors 24h across 
     clock += 24 * HOUR;
     await catalog.get();
     assert.equal(calls, 2);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("AA failure uses stale disk offline, retries after 1h, rejects malformed refresh and preserves disk", async () => {
@@ -164,7 +164,7 @@ test("AA failure uses stale disk offline, retries after 1h, rejects malformed re
     await catalog.get();
     assert.equal(calls, 3);
     assert.equal(warnings.length, 2);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("AA missing/corrupt disk plus HTTP failure returns null with an hourly retry", async () => {
@@ -178,5 +178,5 @@ test("AA missing/corrupt disk plus HTTP failure returns null with an hourly retr
     assert.equal(await catalog.get(), null);
     assert.equal(calls, 1);
     assert.equal(warnings.length, 2);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

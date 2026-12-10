@@ -82,7 +82,7 @@ test("only visible words travel, terminal escapes and credentials removed, cut t
 
 test("a known record whose shape breaks the conversion is a diagnostic, and the rest of the transcript still converts", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "generic-items-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "projects", "project");
   fs.mkdirSync(project, { recursive: true });
   const broken = (tool: string, input: Record<string, unknown>, cwd: string): string => { if (tool === "Explode") throw new TypeError("boom: secret-in-message"); return summarize(tool, input, cwd); };

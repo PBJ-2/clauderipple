@@ -32,7 +32,7 @@ const launcher = (recorded: string): string => `﻿# Ripple Remote host\r\n$env:
 
 test("macOS host removal propagates lookup and bootout failures without deleting the definition", async t => {
   const userHome = fs.mkdtempSync(path.join(os.tmpdir(), "cr-host-remove-"));
-  t.after(() => fs.rmSync(userHome, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(userHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = servicePaths("darwin", userHome).definition;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   for (const failure of ["print", "bootout"]) {
@@ -50,7 +50,7 @@ test("host removal never treats a supervisor refusal string as success", async (
 
 test("Windows host start stop and remove consistently use the task runtime home and reject refusals", async t => {
   const userHome = fs.mkdtempSync(path.join(os.tmpdir(), "cr-host-windows-"));
-  t.after(() => fs.rmSync(userHome, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(userHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const p = servicePaths("win32", userHome);
   const spec = { node: "/node", script: "/host.ts", args: [], workingDir: userHome, log: p.log, env: { CLAUDERIPPLE_HOME: home } };
   let installed = false;

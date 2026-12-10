@@ -105,7 +105,7 @@ async function rig(t: TestContext, apiKey = false, initialQuota: unknown = quota
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
     adapter, seen,

@@ -34,7 +34,7 @@ function rig(t: TestContext) {
       if (previous[i] === undefined) delete process.env[key];
       else process.env[key] = previous[i];
     });
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   saveChatGptAccount(home, { accessToken: "fixture-token", refreshToken: "fixture-refresh", accountId: "fixture-workspace", expiresAt: Date.now() + 86_400_000 });

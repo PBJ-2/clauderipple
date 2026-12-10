@@ -47,7 +47,7 @@ async function withLogs(fn: (file: string, read: (n?: string | number) => Promis
     admin?.close();
     if (previousHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = previousHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

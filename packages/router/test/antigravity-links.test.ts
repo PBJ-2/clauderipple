@@ -181,7 +181,7 @@ test("a folder's real path counts as the folder", async () => {
     assert.equal(whole(`[a](${alias}/docs/a.md)`, alias), "[a](docs/a.md)");
   } finally {
     fs.rmSync(alias, { force: true });
-    fs.rmSync(real, { recursive: true, force: true });
+    fs.rmSync(real, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -210,7 +210,7 @@ function deliverableRig() {
   const cwd = path.join(root, "proj");
   const scratch = path.join(root, "scratchpad");
   for (const dir of [conv, cwd, scratch]) fs.mkdirSync(dir, { recursive: true });
-  return { root, brain, conv, cwd, scratch, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { root, brain, conv, cwd, scratch, done: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) };
 }
 
 test("a link to a local file outside the session's folders links its copy in the scratchpad; one inside the folder is unchanged", () => {

@@ -61,7 +61,7 @@ test("desktop registry liveness is off on Linux and reads the Windows registry",
   assert.equal(liveDesktopProcesses("/not/a/registry", 0, "linux").size, 0);
   // Windows reads the registry now: the process snapshot behind it decides who is live.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-win-registry-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(dir, "42.json"), JSON.stringify({ sessionId: id, pid: 42, entrypoint: "claude-desktop", status: "idle", procStart: "134370764816580794" }));
   const snapshot = new ProcessSnapshot({ platform: "win32", execAsync: async () => JSON.stringify([{ ProcessId: 42, CommandLine: "claude.exe", CreationDate: "2026-10-21T17:14:41.6580790Z" }]) });
   await snapshot.prime();
@@ -80,7 +80,7 @@ test("a stale Claude Desktop cache directory on PATH no longer wins findClaude (
 
   // The same on this machine's real files in temp directories.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-stale-path-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const name = process.platform === "win32" ? "claude.exe" : "claude";
   const root = path.join(dir, "claude-code");
   const old = path.join(root, "2.1.304", "0123456789ab");
@@ -160,7 +160,7 @@ test("recent folders exclude Windows temp, worktrees and node_modules with eithe
 const router = { status: async () => ({ ok: true, proxyEnv: {} }), models: async () => [], figures: async () => ({ effort: null, cachePct: null, contextPct: null, fiveHourPct: null, fiveHourResetAt: null, workers: [], at: 0 }) };
 function temp(t: import("node:test").TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-platform-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 test("onSessions timer logs listing failure, stays reachable and retries the next change", async t => {

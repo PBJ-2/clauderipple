@@ -24,7 +24,7 @@ import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-proxy-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 // The scripted ACP agent (plain mode), as an executable `agy`.
 const bin = path.join(root, "bin");

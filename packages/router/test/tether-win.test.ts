@@ -358,7 +358,7 @@ test("Windows, Android hotspot: our connect lands on a new subnet, it is remembe
     await home.ticks(5);
     assert.equal(home.c.status().state, "watching");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -479,7 +479,7 @@ function withDir(fn: (file: string) => Promise<void>): () => Promise<void> {
     try {
       await fn(path.join(dir, "tether.json"));
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   };
 }

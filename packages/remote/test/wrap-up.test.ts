@@ -65,7 +65,7 @@ function fixture(t: TestContext, opts: { tail?: unknown[]; status?: DesktopProce
   t.after(async () => {
     sessions.shutdown();
     await new Promise(resolve => setImmediate(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const listed = () => sessions.list().find(s => s.id === id)!;
   return {

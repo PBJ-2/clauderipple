@@ -145,7 +145,7 @@ async function rig() {
     fail: (status: number) => { failure = status; }, failNative: (status: number) => { nativeFailure = status; }, disconnect: () => { disconnect = true; },
     breakStream: () => { brokenStream = true; },
     settings: (compactModel?: string) => fs.writeFileSync(path.join(home, "mod-settings.json"), JSON.stringify({ settings: { compactModel }, revision: 1, stored: true })),
-    stop: async () => { admin.close(); proxy.close(); agent.destroy(); await Promise.all([backend, origin].map(server => new Promise<void>(resolve => server.close(() => resolve())))); fs.rmSync(home, { recursive: true, force: true }); },
+    stop: async () => { admin.close(); proxy.close(); agent.destroy(); await Promise.all([backend, origin].map(server => new Promise<void>(resolve => server.close(() => resolve())))); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); },
   };
 }
 

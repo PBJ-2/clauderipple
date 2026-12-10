@@ -55,7 +55,7 @@ function fixture(t: import("node:test").TestContext, rejected = false, resumed: 
   const sessions = new Sessions({ modOfferMs: 20, now: () => now, log() {}, dir: path.join(root, "host"), desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient: client, permissions,
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: () => { queries++; return { async *[Symbol.asyncIterator]() {}, interrupt: async () => {}, setModel: async () => {}, setPermissionMode: async () => {}, close() {} }; }, onEvent() {}, onSessions() {} });
-  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   let sequence = 0;
   const emit = (payload: unknown, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: client_event\ndata: ${JSON.stringify({ source, event_id: `e${++sequence}`, sequence_num: sequence, payload })}\n\n`));
   return { root, file, registry, sessions, posts, permissions, emit, history, queries: () => queries,
@@ -162,7 +162,7 @@ test("background counts reach listed and opened bridge summaries independently o
 
 test("live registry verifies pid and procStart and ignores stale/non-desktop entries", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "registry-test-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(root, `${process.pid}.json`);
   const value = { sessionId: id, pid: process.pid, entrypoint: "claude-desktop", status: "idle", bridgeSessionId: "bridge", cwd: "/moved/folder" };
   fs.writeFileSync(file, JSON.stringify(value));

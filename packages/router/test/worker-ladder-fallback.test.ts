@@ -108,7 +108,7 @@ for (const type of ['anthropic-compatible', 'openai-compatible', 'google'] as co
       } finally {
         proxy.close();
         await new Promise<void>(r => up.close(() => r()));
-        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     });
   }

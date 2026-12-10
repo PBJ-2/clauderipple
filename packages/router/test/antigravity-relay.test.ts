@@ -18,7 +18,7 @@ import { restartReport } from "../src/restart-wait.ts";
 import type { ProviderModel } from "../src/config.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-relay-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 const bin = path.join(root, "bin");

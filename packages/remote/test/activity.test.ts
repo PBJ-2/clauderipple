@@ -268,7 +268,7 @@ async function fixture(t: import("node:test").TestContext, opts: { listed?: stri
     hostName: "test", version: "test", recentCli: async () => [], local, activity: activityStore,
   });
   await host.listen();
-  t.after(async () => { await host!.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await host!.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const port = host.address().port;
   return { base: `http://127.0.0.1:${port}`, port, token: cfg.token, secret: localSecret(dir), dir, store: activityStore, host, log };
 }

@@ -44,7 +44,7 @@ test("a pinned worker is generated for every stored account of every kind, and r
   const home = tempHome();
   const dir = path.join(home, "agents");
   const manifest = path.join(home, "generated-agents.json");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const claude = saveClaudeOAuthAccount(home, { ...grant, accountId: "claude-upstream", email: "mambo@example.test" });
   const chatgpt = saveChatGptAccount(home, { ...grant, accountId: "chatgpt-account" });
@@ -123,7 +123,7 @@ test("a paused account gets no pinned worker until it is resumed; the numbering 
   const home = tempHome();
   const dir = path.join(home, "agents");
   const manifest = path.join(home, "generated-agents.json");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const claude = saveClaudeOAuthAccount(home, { ...grant, accountId: "claude-upstream", email: "mambo@example.test" });
   const chatgpt = saveChatGptAccount(home, { ...grant, accountId: "chatgpt-account" });

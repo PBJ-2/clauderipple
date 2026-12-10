@@ -197,7 +197,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     stop: async () => {
       await proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }
@@ -667,7 +667,7 @@ test("an ACP success past its TTL reads as checking, not usable, while it is che
 test("ACP system instructions are written owner-only", { skip: process.platform === "win32" && "POSIX modes" }, async t => {
   const { createWorkspace, removeWorkspace } = await import("../src/providers/google/acp-session.ts");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-mode-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const cwd = await createWorkspace("secret system instructions", root);
   t.after(() => removeWorkspace(cwd));
   const dir = path.join(cwd, ".agents", "agents", "clauderipple");
@@ -678,7 +678,7 @@ test("ACP system instructions are written owner-only", { skip: process.platform 
 test("ACP checkpoints expire after their bounded lifetime", async t => {
   const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-ttl-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const store = new AcpCheckpoints(root);
   const save = (name: string, at: number) => {
     const cwd = path.join(root, `workspace-${name}`);

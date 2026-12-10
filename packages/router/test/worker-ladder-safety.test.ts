@@ -89,7 +89,7 @@ async function fixture(run: (f: {
     proxy.close();
     up.closeAllConnections();
     await new Promise<void>(r => up.close(() => r()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

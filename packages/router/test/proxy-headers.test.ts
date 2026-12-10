@@ -129,7 +129,7 @@ async function roundTrip(
   proxy.close();
   await new Promise<void>((r) => provider.close(() => r()));
   const records = requests.list(10);
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   return { seen, seenBody, records, clientStatus, clientBody, clientHeaders, providerCalls, health: proxy.providerHealth.snapshot(), models: proxy.modelHealth.snapshot() };
 }
 
@@ -356,5 +356,5 @@ test("a photo line routed to a provider that is not native Claude stays text, an
   try {
     const { seenBody } = await roundTrip({}, OK_REPLY, { modPhotosRoot: root, body: { messages: [{ role: "user", content: [{ type: "text", text: `What is this?\n\n📷 Photo: ${file}` }] }] } });
     assert.deepEqual((seenBody.messages as { content: unknown[] }[])[0]!.content, [{ type: "text", text: `What is this?\n\n📷 Photo (open with Read): ${file}` }]);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

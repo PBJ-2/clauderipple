@@ -157,7 +157,7 @@ test("a prod-only model is sent to prod, a shared model to daily, through the ad
     }
   } finally {
     globalThis.fetch = original;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -194,7 +194,7 @@ test("quota is read from the hosts the selected models live on, and a pinned url
     await pinned.usageSnapshot();
     assert.deepEqual(quotas, ["https://example.test/v1internal:retrieveUserQuotaSummary"], "a pinned host is the only host");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

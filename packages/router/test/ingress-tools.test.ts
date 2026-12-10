@@ -355,7 +355,7 @@ async function listen(server: http.Server): Promise<number> {
 for (const native of [false, true]) {
   test(`server tool-result images follow provider type (${native ? "native" : "compatible"})`, async (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-images-"));
-    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const seen: Json[] = [];
     const upstream = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -399,7 +399,7 @@ for (const native of [false, true]) {
 for (const oauth of [false, true]) for (const stream of [false, true]) for (const upstreamSse of [false, true]) {
   test(`tool definition → response → history round trip (${oauth ? "OAuth" : "API key"}, client ${stream ? "SSE" : "JSON"}, upstream ${upstreamSse ? "SSE" : "JSON"})`, async (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-tools-"));
-    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const seen: Json[] = [];
     const upstream = http.createServer((req, res) => {
       const chunks: Buffer[] = [];

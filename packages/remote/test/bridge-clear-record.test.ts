@@ -35,7 +35,7 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 /** A Remote Control app session whose mod answers, with the app's sidebar row and a host record for it. */
 function recordFixture(t: TestContext, record = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-clear-record-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const app = claudeAppData(t, APP);
   const projects = path.join(root, "projects");
   const cwd = path.join(root, "work");

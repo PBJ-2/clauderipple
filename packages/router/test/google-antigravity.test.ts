@@ -641,7 +641,7 @@ test("a pinned Google worker runs on its stored account, falling back in the ord
     } }),
   }));
   const home = tempHome();
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const a = saveGoogleAccount(home, grant("a@example.test", "proj-a", "tok-a"));
   const b = saveGoogleAccount(home, grant("b@example.test", "proj-b", "tok-b"));
   const pinnedLog = new Logger(path.join(home, "router.log"), 1_000_000, 1, false);

@@ -19,7 +19,7 @@ function fixture(t: { after(fn: () => void): void }) {
   process.env.XDG_CONFIG_HOME = path.join(root, "xdg");
   t.after(() => {
     for (const [key, value] of before) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return { root, a: path.join(root, "a"), b: path.join(root, "b") };
 }

@@ -10,7 +10,7 @@ import { buildModelScores } from "../src/model-scores.ts";
 
 function readConfigFixture(t: { after: (fn: () => void) => void }, input: unknown): { cfg: Config; errors: string[]; file: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-config-validation-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(dir, "config.json");
   fs.writeFileSync(file, JSON.stringify(input));
   let errors: string[] = ["not called"];

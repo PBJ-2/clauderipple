@@ -10,7 +10,7 @@ import { createCa } from "../../router/src/x509.ts";
 
 function caFile(t: import("node:test").TestContext): { pem: string; fingerprint: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ca-async-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const certPem = createCa({ cn: "ClaudeRipple local CA" }).certPem;
   const pem = path.join(root, "ca.pem");
   fs.writeFileSync(pem, certPem);

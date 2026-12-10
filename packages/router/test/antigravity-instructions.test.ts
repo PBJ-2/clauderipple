@@ -15,7 +15,7 @@ import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-instr-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 const bin = path.join(root, "bin");
 fs.mkdirSync(bin);
 const cli = path.join(bin, "agy");

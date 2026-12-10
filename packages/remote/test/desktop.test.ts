@@ -33,7 +33,7 @@ function fixture(t: import("node:test").TestContext) {
   const registry = new Map<string, DesktopProcess>();
   const options: ConstructorParameters<typeof DesktopSessions>[0] = { projects, summarize, excluded: () => excluded, now: () => now, processes: () => "" };
   const desktop = new DesktopSessions(options);
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   /** The Claude app holds the conversation: what it started may still run. Until called, the registry is read from disk. */
   const live = (sessionId = id) => { options.registry = () => registry; registry.set(sessionId, { sessionId, pid: 42, status: "idle" }); };
   return { root, projects, project, desktop, excluded, registry, live, advance: () => { now += 6000; } };
@@ -1027,7 +1027,7 @@ test("the id a /clear left behind is not listed: only the id a live process hold
 
 test("the registry reader sorts live CLIs outside the app from the app's own writers", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "registry-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dead = spawnSync(process.execPath, ["-e", "0"]).pid!;
   const entry = (pid: number, sessionId: string, over: Record<string, unknown>) =>
     fs.writeFileSync(path.join(dir, `${pid}.json`), JSON.stringify({ pid, sessionId, cwd: "/synthetic", status: "idle", kind: "interactive", ...over }));
@@ -1081,7 +1081,7 @@ test("a background task begun before the live process started is no longer runni
   fs.mkdirSync(project, { recursive: true });
   const registry = new Map<string, DesktopProcess>();
   const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: Date.now, processes: () => "", registry: () => registry });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const processStart = Date.parse("2026-11-18T09:00:00.000Z");
   const launch = (tool: string, tid: string, taskId: string, when: string, input: Record<string, unknown>, result: Record<string, unknown>): string => [
     line({ type: "assistant", timestamp: when, message: { id: `m-${tid}`, model: "test-model", content: [{ type: "tool_use", id: tid, name: tool, input }] } }),
@@ -1111,7 +1111,7 @@ test("the history keeps the real outcomes ahead of the work the app lost, howeve
   fs.mkdirSync(project, { recursive: true });
   const registry = new Map<string, DesktopProcess>();
   const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: Date.now, processes: () => "", registry: () => registry });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const processStart = Date.parse("2026-11-18T09:00:00.000Z");
   const launch = (tid: string, taskId: string, when: string): string => [
     line({ type: "assistant", timestamp: when, message: { id: `m-${tid}`, model: "test-model", content: [{ type: "tool_use", id: tid, name: "Bash", input: { command: `job ${taskId}`, run_in_background: true } }] } }),
@@ -1149,7 +1149,7 @@ test("a busy the registry set before the main turn ended is background work: the
   fs.mkdirSync(project, { recursive: true });
   const registry = new Map<string, DesktopProcess>();
   const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: Date.now, processes: () => "", registry: () => registry });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const file = path.join(project, `${id}.jsonl`);
   const prompt = (at: string, text: string) => line({ type: "user", timestamp: at, origin: { kind: "human" }, message: { content: text } });
   const answer = (at: string) => line({ type: "assistant", timestamp: at, message: { id: `m-${at}`, model: "test-model", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } })
@@ -1183,7 +1183,7 @@ test("an assistant's final reply is not the turn's end until its Stop hook repor
   const registry = new Map<string, DesktopProcess>();
   let now = Date.parse("2026-11-19T12:40:10.000Z");
   const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: () => now, processes: () => "", registry: () => registry });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const file = path.join(project, `${id}.jsonl`);
   fs.writeFileSync(file, line(user) + line({ type: "assistant", timestamp: "2026-11-19T12:40:00.000Z", message: { id: "m-1", model: "test-model", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } }));
   desktop.list();
@@ -1205,7 +1205,7 @@ test("an interrupted turn has ended: a registry busy from before the interruptio
   const registry = new Map<string, DesktopProcess>();
   const now = Date.parse("2026-11-19T12:45:00.000Z");
   const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), now: () => now, processes: () => "", registry: () => registry });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const file = path.join(project, `${id}.jsonl`);
   fs.writeFileSync(file, line({ ...user, timestamp: "2026-11-19T12:30:00.000Z", origin: { kind: "human" } })
     + line({ type: "assistant", timestamp: "2026-11-19T12:30:05.000Z", message: { id: "m-1", model: "test-model", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t-1", name: "Bash", input: { command: "sleep 600" } }] } })

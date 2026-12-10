@@ -78,7 +78,7 @@ async function rig(): Promise<Rig> {
   return {
     send,
     records: () => requests.list(20),
-    stop: () => { proxy.close(); fs.rmSync(home, { recursive: true, force: true }); },
+    stop: () => { proxy.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); },
   };
 }
 

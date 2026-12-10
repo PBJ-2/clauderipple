@@ -20,7 +20,7 @@ import { Logger } from "../src/log.ts";
 import { RequestLog } from "../src/requestlog.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-native-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 const bin = path.join(root, "bin");

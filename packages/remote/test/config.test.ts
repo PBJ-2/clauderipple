@@ -7,7 +7,7 @@ import { loadConfig, routerAdminUrl } from "../src/config.ts";
 
 function tempDir(t: import("node:test").TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-config-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 

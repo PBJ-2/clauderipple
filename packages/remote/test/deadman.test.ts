@@ -366,7 +366,7 @@ test("a reported outage survives a host restart, so the same notice is not sent 
     second.watch.hello(1_000_000);
     assert.deepEqual(second.recovered, [], "the new process remembers it already reported this outage");
     assert.ok(second.sent.some((m) => m.t === "cleared"));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("a fired frame is handled after the watch was taken away, so the recovery notice is not lost", () => {

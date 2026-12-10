@@ -138,7 +138,7 @@ test("a turn answered by an expired Keychain snapshot waits for the refreshed lo
     assert.equal(credentials.length, 1, "the reread is waited for: no `login expired`");
     assert.equal(credentials[0]!.headers.authorization, "Bearer tok-refreshed");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -169,7 +169,7 @@ test("a turn waits for the due Keychain reread even when stored accounts could a
     assert.ok(!second.some((credential) => credential.headers.authorization === "Bearer tok-old"), "the replaced token is not sent");
     assert.equal(reads, before + 1, "one shared read for the period");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

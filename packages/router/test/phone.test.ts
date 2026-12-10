@@ -22,7 +22,7 @@ async function admin(t: import("node:test").TestContext, phone: PhoneDeps) {
     stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }),
     requests: new RequestLog(path.join(home, "requests.jsonl")), phone: { home, ...phone },
   });
-  t.after(() => { server.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => { server.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { base: `http://127.0.0.1:${server.port}`, home };
 }
 

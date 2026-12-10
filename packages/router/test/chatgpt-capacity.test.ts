@@ -271,7 +271,7 @@ test("proxy failover: a Codex capacity 429 cools the account briefly so the next
     proxy.close();
     await codex.close();
     await fallback.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -363,7 +363,7 @@ test("capacity 429 cooldown respects Retry-After (10s default, 60s cap), skips w
   } finally {
     await front.close();
     await backend.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -414,7 +414,7 @@ test("multi-account rotation steps aside on the first Codex capacity 429 without
   } finally {
     await front.close();
     await backend.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -527,7 +527,7 @@ test("/api/mod-options usability stays aligned with adapter ready/cooling state 
       await backend.close();
     }
   }).finally(() => {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 });
 
@@ -640,6 +640,6 @@ test("a dashboard poll's quota refresh does not end a Codex capacity cooldown ea
       await backend.close();
     }
   }).finally(() => {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 });

@@ -113,7 +113,7 @@ async function rig(webSearch: Config["webSearch"] | undefined) {
   return { cfg, routed, native, send, log: () => readLogged(logPath), stop: async () => {
     proxy.close(); agent.destroy();
     await Promise.all([backend, origin].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } };
 }
 

@@ -12,7 +12,7 @@ import { posixModes } from "../../../test/capabilities.ts";
 
 function directory(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "ripple-eventlog-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 function open(t: TestContext, dir: string, segmentBytes?: number): EventLog {
@@ -319,7 +319,7 @@ test("file snapshots are session-and-epoch scoped, persist on reopen and expire 
   assert.equal(reopened.image(data), id);
   assert.equal(reopened.blob(id), data);
   reopened.close();
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   const rebased = open(t, dir);
   assert.notEqual(rebased.epoch, first.epoch);
   assert.notEqual(rebased.image(data), id);

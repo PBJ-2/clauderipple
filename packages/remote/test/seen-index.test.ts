@@ -46,7 +46,7 @@ async function waitIdle(sessions: Sessions, id: string): Promise<void> {
 
 test("resend checks use a bounded in-memory index, scanning only when cold", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seen-index-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const counter = { queries: 0 };
   const { sessions, cwd } = host(t, dir, counter);
   t.after(() => sessions.shutdown());
@@ -82,7 +82,7 @@ test("resend checks use a bounded in-memory index, scanning only when cold", asy
 
 test("the duplicate index is bounded per session", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seen-index-cap-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const { sessions, cwd } = host(t, dir, { queries: 0 });
   t.after(() => sessions.shutdown());
   const id = await sessions.create({ clientMsgId: "c1", cwd, model: "m", effort: null, text: "do stuff" });

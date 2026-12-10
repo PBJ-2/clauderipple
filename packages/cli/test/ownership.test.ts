@@ -33,7 +33,7 @@ delete process.env.CLAUDERIPPLE_TASK_NAME;
 delete process.env.CLAUDERIPPLE_SYSTEMD_UNIT;
 process.on("exit", () => {
   const tripped = fs.existsSync(path.join(root, "tripwire.log"));
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   if (tripped) {
     console.error("the default service runner was used by a test");
     process.exitCode = 1;

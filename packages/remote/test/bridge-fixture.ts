@@ -56,7 +56,7 @@ export function bridgeFixture(t: import("node:test").TestContext, opts: { stream
   const sessions = new Sessions({ now: () => now, log() {}, dir: path.join(root, "host"), desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient: client, permissions,
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: opts.query ?? (() => { throw new Error("must not spawn SDK"); }), ...(opts.watchTranscript ? { watchTranscript: opts.watchTranscript } : {}), onEvent: opts.onEvent ?? (() => {}), onSessions: () => { sessionsCalls++; } });
-  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   let sequence = 0;
   return { root, file, registry, sessions, posts, permissions, history,
     emit: (payload, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: client_event\ndata: ${JSON.stringify({ source, event_id: `e${++sequence}`, sequence_num: sequence, payload })}\n\n`)),

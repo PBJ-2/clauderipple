@@ -75,7 +75,7 @@ test("qualified ingress-only declarations are refused, not passed through as nat
 
 test("explicit and agent-file marker aliases support qualified ids and effort precedence", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-qualified-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   syncAgentFiles(cfg, dir, undefined, { manifestPath: path.join(dir, "manifest.json") });
   const derived = withAgentAliases(cfg, dir);
   const configured = { ...derived, aliases: { ...derived.aliases, relay: `opencode-go:${id}@medium` } };
@@ -118,7 +118,7 @@ test("mod-options and context API retain each worker's real provider and origina
     else process.env.CLAUDE_SETTINGS_PATH = previousSettings;
     if (previousHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = previousHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const agentDir = path.join(home, "agents");
   syncAgentFiles(cfg, agentDir, undefined, { manifestPath: path.join(home, "generated-agents.json") });

@@ -60,7 +60,7 @@ for (const auth of ["antigravity", "api-key"] as const) {
         }
       } finally {
         for (const server of [front, upstream]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
-        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     });
   }

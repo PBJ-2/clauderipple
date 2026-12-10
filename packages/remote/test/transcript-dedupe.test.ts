@@ -45,7 +45,7 @@ function fixture(t: import("node:test").TestContext) {
   t.after(async () => {
     for (const sessions of hosts.splice(0)) sessions.shutdown();
     await new Promise(resolve => setImmediate(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
     file, registry, posts,
@@ -163,7 +163,7 @@ test("both versions of one line replayed after a reconnect are copies, and a new
 
 test("a line is marked seen only by its last event, so a crash between them re-emits it", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-partial-line-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const uuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   // One assistant line contributing two events: a thinking block and then the answer text.
   const converted = line({ type: "assistant", uuid, timestamp: "2026-11-05T01:00:01Z", message: { id: "m1", model: "model", content: [{ type: "thinking", thinking: "pondering" }, { type: "text", text: "answer" }] } });
@@ -188,7 +188,7 @@ test("a line is marked seen only by its last event, so a crash between them re-e
 
 test("a re-appended worker launch line does not disturb the running worker", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-seen-worker-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const log = EventLog.open({ dir });
   t.after(() => log.close());
   const resolve = () => ({ model: "worker-model", steps: 2, description: "worker", terminal: null });
@@ -269,7 +269,7 @@ test("a re-appended older prompt does not start a turn or clear the running plan
 
 test("the transcript line record is bounded and rebuilt from the log on open", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-lines-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const log = EventLog.open({ dir, lineCap: 3 });
   for (const src of ["a", "b", "c", "d"]) log.append({ kind: "result", ok: true, ms: 1, turns: 1, src, srcHash: 1 });
   assert.equal(log.lineSeen("a", 1), false, "the oldest line is evicted");

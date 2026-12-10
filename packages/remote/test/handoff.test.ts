@@ -38,7 +38,7 @@ test("an app without the handoffUnavailableNotice feature reads the notice as a 
 for (const mode of ["success", "failure", "timeout"] as const) {
   test(`PTY handoff ${mode} uses a fake CLI, never a user's session`, { skip: process.platform !== "darwin" }, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-handoff-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const cli = path.join(dir, "fake-claude");
     fs.writeFileSync(cli, `#!/bin/sh\n${mode === "timeout" ? "exec /bin/sleep 60" : 'printf "%s\\n" "$@"; exit ' + (mode === "failure" ? "7" : "0")}\n`, { mode: 0o700 });
     const run = desktopHandoff(cli, mode === "timeout" ? 100 : 5000);
@@ -55,7 +55,7 @@ for (const mode of ["success", "failure", "timeout"] as const) {
 for (const mode of ["success", "failure", "silent", "timeout"] as const) {
   test(`Windows headless handoff ${mode} uses an isolated CLI and reaps its process tree`, { skip: process.platform !== "win32", timeout: 15_000 }, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-handoff-space "));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const cli = path.join(dir, "fake-claude.cmd"), data = path.join(dir, "received.json");
     const script = path.join(dir, "fake.cjs");
     fs.writeFileSync(cli, `@"${process.execPath}" "${script}" %*\r\n`);
@@ -91,7 +91,7 @@ ${mode === "success" ? "console.log('Opening session fake-session in Claude Desk
 
 test("the SDK launcher exposes actual child exit, not just close() completion", { timeout: 10_000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sdk-exit-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const started = Promise.withResolvers<void>();
   let childExited = false;
   const q = sdkQuery({ prompt: (async function* () { await new Promise<void>(() => {}); yield { type: "user" as const, session_id: "", parent_tool_use_id: null, message: { role: "user" as const, content: "unused" } }; })(), options: {

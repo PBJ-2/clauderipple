@@ -17,7 +17,7 @@ import { posixModes, posixPaths } from "../../../test/capabilities.ts";
 
 const tmp = (t: { after(fn: () => void): void }): string => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-host-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 };
 

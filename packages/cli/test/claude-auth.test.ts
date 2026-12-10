@@ -39,7 +39,7 @@ function withDesktopCache(fn: (dir: string, place: (...parts: string[]) => strin
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

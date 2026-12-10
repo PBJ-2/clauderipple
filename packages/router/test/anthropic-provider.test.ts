@@ -46,7 +46,7 @@ test("expired Claude Code credential returns a clear client-safe error", () => {
 
 test("describeSource checks injected keychain, credentials file, token file, then nothing", t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-claude-source-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const now = 10_000;
   const credential = (accessToken: string, expiresAt = now + 1_000) => JSON.stringify({ claudeAiOauth: { accessToken, expiresAt } });
 
@@ -87,7 +87,7 @@ test("describeSource checks injected keychain, credentials file, token file, the
 
 test("get reads the injected keychain before the credentials file", t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-claude-get-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let keychainReads = 0;
   let credentialsFileReads = 0;
   const store = new ClaudeCodeAuthStore(undefined, {
@@ -205,7 +205,7 @@ test("an observation hands its CLI version to fallback headers only inside the s
 
 test("the installed CLI version is the newest cached version directory", t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cr-claude-cli-versions-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.mkdirSync(path.join(directory, "2.1.280"));
   fs.mkdirSync(path.join(directory, "2.1.310"));
   fs.mkdirSync(path.join(directory, "not-a-version"));

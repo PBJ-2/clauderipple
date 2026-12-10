@@ -627,7 +627,7 @@ test("a refusal naming the replayed reasoning is retried once without it", async
 // order, fall back when it cannot, and keep honouring it first on an in-turn retry.
 test("a pinned ChatGPT worker runs on its stored account, falling back in the ordinary order", async (t) => {
   const pinnedHome = fs.mkdtempSync(path.join(os.tmpdir(), "cr-gpt-pinned-"));
-  t.after(() => fs.rmSync(pinnedHome, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(pinnedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const grant = (token: string, accountId: string) => ({ accessToken: token, refreshToken: `rt-${token}`, accountId, expiresAt: Date.now() + 3_600_000 });
   const a = saveChatGptAccount(pinnedHome, grant("tok-a", "acct-a"));
   const b = saveChatGptAccount(pinnedHome, grant("tok-b", "acct-b"));

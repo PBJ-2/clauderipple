@@ -84,7 +84,7 @@ test("a tray process that exits at once is reported with its output; one that st
       assert.deepEqual(await earlyExit(alive, log, 300), { ok: true, message: "✓ tray started" });
     } finally { alive.kill(); }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -127,7 +127,7 @@ test("a fetched runtime is refreshed only when it is not the one this version as
     assert.equal(trayRuntimeRange(dir), "^38.1.0");
     assert.equal(trayRuntimeMatches("^38.1.0", dir), true);
     assert.equal(trayRuntimeMatches("^39.0.0", dir), false, "a newer version's range refreshes the old copy");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("a staged runtime replaces the working one, and a locked one is left whole", () => {
@@ -161,7 +161,7 @@ test("a staged runtime replaces the working one, and a locked one is left whole"
     assert.match(failed.ok ? "" : failed.message, /still holds/);
     assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), JSON.stringify({ dependencies: { electron: "^39.0.0" } }));
     assert.equal(fs.existsSync(blocked), true, "the staged copy is the caller's to clean up");
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 // The Dock shows a bundle's own icon while its app is not running, and npm's Electron.app is the
@@ -205,7 +205,7 @@ test("a built tray bundle carries the patched plist and icon, and is signed afte
     // The source bundle is ClaudeRipple's copy to change, not Electron's.
     assert.match(fs.readFileSync(path.join(source, "Contents", "Info.plist"), "utf8"), /com\.github\.Electron/);
     assert.equal(fs.readFileSync(path.join(source, "Contents", "Resources", "electron.icns"), "utf8"), "electron-icon");
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("a bundle that could not be signed is removed instead of being left to fail at launch", () => {
@@ -220,7 +220,7 @@ test("a bundle that could not be signed is removed instead of being left to fail
     );
     assert.deepEqual(built, { ok: false, message: "codesign: not signed" });
     assert.equal(fs.existsSync(app), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("the tray uses its own bundle once made, builds one for an older runtime, and only on macOS", () => {
@@ -240,7 +240,7 @@ test("the tray uses its own bundle once made, builds one for an older runtime, a
     assert.equal(builds, 0, "a bundle that is already there is not copied again");
 
     // A runtime fetched before this change has no bundle: one is built in place.
-    fs.rmSync(app, { recursive: true, force: true });
+    fs.rmSync(app, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     const calls: Array<{ electron: string; app: string; icon: string | null }> = [];
     const made = ensureTrayBundle(electron, {
       platform: "darwin", runtimeDir, icon: "/icons/icon.icns",
@@ -253,7 +253,7 @@ test("the tray uses its own bundle once made, builds one for an older runtime, a
     assert.equal(ensureTrayBundle(electron, { platform: "win32", runtimeDir }), null);
     assert.equal(ensureTrayBundle(electron, { platform: "linux", runtimeDir }), null);
     assert.equal(ensureTrayBundle("/checkout/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron", { platform: "darwin", runtimeDir }), null);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("an install builds the tray's bundle inside the staging folder before the swap", () => {
@@ -275,7 +275,7 @@ test("an install builds the tray's bundle inside the staging folder before the s
     // The staging folder became the runtime, so the bundle goes with it; nothing is left beside it.
     assert.equal(fs.existsSync(path.join(target, "node_modules", "electron", "package.json")), true);
     assert.deepEqual(fs.readdirSync(root), ["tray-runtime"]);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("an install that fails in staging leaves the working runtime exactly as it was", () => {
@@ -294,7 +294,7 @@ test("an install that fails in staging leaves the working runtime exactly as it 
     assert.match(result.message, /npm could not install Electron/);
     assert.equal(fs.readFileSync(path.join(target, "still-here"), "utf8"), "old");
     assert.deepEqual(fs.readdirSync(root), ["tray-runtime"]);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("a bundle that cannot be built leaves the tray on the plain Electron, still installed", () => {
@@ -314,7 +314,7 @@ test("a bundle that cannot be built leaves the tray on the plain Electron, still
     assert.equal(fs.existsSync(path.join(target, "node_modules", "electron", "package.json")), true);
   } finally {
     console.warn = warn;
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -330,7 +330,7 @@ test("Windows and Linux installs build no bundle at all", () => {
       });
       assert.equal(result.ok, true, result.message);
     }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 // The real command on a real Electron copy: the plist and icon change break Electron's signature,
@@ -351,5 +351,5 @@ test("a real Electron.app copy signs ad-hoc and passes codesign --verify", (t) =
     const details = spawnSync("/usr/bin/codesign", ["-dv", app], { encoding: "utf8" });
     assert.match(details.stderr, new RegExp(`Identifier=${TRAY_BUNDLE_ID}`));
     assert.equal(fs.existsSync(path.join(app, "Contents", "Resources", "icon.icns")), true);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

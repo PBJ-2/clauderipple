@@ -64,7 +64,7 @@ function deliveryFixture(t: import("node:test").TestContext, extra: Partial<Desk
   let now = Date.parse("2026-12-08T02:00:00Z");
   const desktop = new DesktopSessions({ projects: path.join(root, "projects"), summarize, excluded: () => new Set(), processes: () => "", now: () => now,
     appRecords: { appIdFor: cli => cli === id ? PARENT : undefined, senderFor: app => senders.get(app), publicIdFor: app => listed.get(app) }, ...extra });
-  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const file = path.join(project, `${id}.jsonl`);
   fs.writeFileSync(file, line({ type: "user", uuid: uuid(60), cwd, timestamp: "2026-12-08T00:59:00Z", message: { content: "Start" } }) + "\n");
   return { root, file, desktop, senders, listed, append: (value: unknown) => fs.appendFileSync(file, line(value) + "\n"), advance: (ms: number) => { now += ms; } };
@@ -170,7 +170,7 @@ test("a live tail tells a settled delivery once, as an update without a transcri
 
 test("a delivered message is plain text: a quoted image reference reads no file and no phone id or mod photo is taken", t => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-workspace-"));
-  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(workspace, "secret.png"), Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"));
   const asked: string[] = [];
   const f = deliveryFixture(t, {

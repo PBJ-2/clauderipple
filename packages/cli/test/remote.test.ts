@@ -197,7 +197,7 @@ test("updateHosts takes the config lock before changing the file", () => {
     assert.throws(() => updateHosts(file, (hosts) => [...hosts, { host: "box", port: 18791 }]), (error: NodeJS.ErrnoException) => error.code === "ELOCKED");
     assert.deepEqual(fs.readFileSync(file), before);
   } finally {
-    fs.rmSync(`${file}.lock`, { recursive: true, force: true });
+    fs.rmSync(`${file}.lock`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

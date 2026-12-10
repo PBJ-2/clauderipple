@@ -30,7 +30,7 @@ export function updateHarness(sourceText: string, home: string, trayVersion = "1
 
 test("a replacement tray shows the dashboard only when it was already open", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tray-visible-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const { handle, boundary } = updateHarness(source, home);
   boundary.fail = false;
   boundary.visible = true;
@@ -43,7 +43,7 @@ test("a replacement tray shows the dashboard only when it was already open", asy
 test("real tray polling retries failed replacement without duplicating notification or completing before launch", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tray-retry-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const { handle, boundary } = updateHarness(source, home);
   const status = { version: "1.1.0", autoUpdate: { kind: "script", lastUpdatedFrom: "1.0.0", lastUpdatedTo: "1.1.0", lastUpdatedAt: 1000 } };
   await assert.rejects(handle(status), /launch refused/);
@@ -67,7 +67,7 @@ test("real tray polling retries failed replacement without duplicating notificat
 test("a tray that comes back reporting the old version stops being replaced instead of looping", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tray-loop-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const status = { version: "1.1.0", autoUpdate: { kind: "npm", lastUpdatedFrom: "1.0.0", lastUpdatedTo: "1.1.0", lastUpdatedAt: 1000 } };
   // Every launch is a new process that reports the same 1.0.0 tray: the 0.12.14 loop, where the
   // tray's own version never matched the router's.
@@ -93,7 +93,7 @@ test("a tray that comes back reporting the old version stops being replaced inst
 
 test("the updated notice comes from the tray that stays, and opens that version's release notes", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tray-notes-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const status = { version: "1.1.0", autoUpdate: { kind: "npm", lastUpdatedFrom: "1.0.0", lastUpdatedTo: "1.1.0", lastUpdatedAt: 1000 } };
   const old = updateHarness(source, home, "1.0.0");
   old.boundary.fail = false;
@@ -113,7 +113,7 @@ test("the updated notice comes from the tray that stays, and opens that version'
 test("a notice posted by a tray whose replacement failed is posted again by the tray that replaces it", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tray-repost-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const status = { version: "1.1.0", autoUpdate: { kind: "npm", lastUpdatedFrom: "1.0.0", lastUpdatedTo: "1.1.0", lastUpdatedAt: 1000 } };
   const old = updateHarness(source, home, "1.0.0");
   await assert.rejects(old.handle(status), /launch refused/);

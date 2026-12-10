@@ -192,8 +192,8 @@ test("persistPowerChange takes the config lock before changing the file", () => 
     assert.throws(() => persistPowerChange(file, { awake: { mode: "on" } }), (error: NodeJS.ErrnoException) => error.code === "ELOCKED");
     assert.deepEqual(fs.readFileSync(file), before);
   } finally {
-    fs.rmSync(`${file}.lock`, { recursive: true, force: true });
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(`${file}.lock`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

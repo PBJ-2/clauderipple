@@ -83,7 +83,7 @@ function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () =>
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   /** The session as a phone that announces appStateV1 gets it, and as one that does not. */
   const row = (): SessionSummary => clientSessions(sessions.list(), APP_STATE).find(s => s.id === CLI)!;
@@ -164,7 +164,7 @@ test("without a fresh row the files' projection stands whole: stale, absent, cap
 
 test("a row cached before a restart, and one under a previous lease, never reach the phone", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-state-cache-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(dir, "app-directory.json");
   const before = reporter(file);
   before.send([appRow({ title: "cached title", state: "working" })]);

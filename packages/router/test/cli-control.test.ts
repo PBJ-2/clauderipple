@@ -12,7 +12,7 @@ test("shared CLI boundary uses isolated runtime, pinned env, detached log and ex
   t.after(() => {
     if (previous === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = previous;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const cli = path.join(home, "fake-cli.cjs");
   // This fixture never imports the installer or invokes a supervisor.

@@ -39,7 +39,7 @@ function withSettingsFile(initial?: unknown): { dir: string; file: string; resto
     restore: () => {
       if (previous === undefined) delete process.env.CLAUDE_SETTINGS_PATH;
       else process.env.CLAUDE_SETTINGS_PATH = previous;
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

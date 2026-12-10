@@ -216,7 +216,7 @@ async function nativeRig(reply: (seen: Seen, attempt: number) => Reply, claude: 
       for (const socket of open) socket.destroy();
       proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

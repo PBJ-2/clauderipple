@@ -9,7 +9,7 @@ import { PermissionQueue } from "../src/permissions.ts";
 
 test("sessions.decide rejects decision strings outside allow / allow_always / deny", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "decide-validation-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const queryFn: QueryFn = () => { throw new Error("must not spawn SDK"); };
   const sessions = new Sessions({ dir,
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },

@@ -60,7 +60,7 @@ async function rig(t: TestContext, refuse: (body: string) => boolean = () => fal
     certs: new CertStore(home), agentDir: path.join(home, "agents"), health: new UpstreamHealth(() => 100, () => {}), upstreamPort: (origin.address() as net.AddressInfo).port,
     upstreamAgent: agent, claudeProfileFetch: async () => new Response("{}", { status: 404 }), modPhotosRoot: root });
   await proxy.listen();
-  t.after(async () => { proxy.close(); agent.destroy(); for (const server of [origin, relay]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } if (process.env.KEEP) console.log(home); else fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { proxy.close(); agent.destroy(); for (const server of [origin, relay]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } if (process.env.KEEP) console.log(home); else fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 
   const clients: tls.TLSSocket[] = [];
   async function send(body: Record<string, unknown>, session: string | null = SESSION): Promise<{ status: number }> {

@@ -83,7 +83,7 @@ for (const split of [false, true]) {
       router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
       onEvent: (_session, event) => emitted.push(event), onSessions() {},
     });
-    t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
+    t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
     const id = await sessions.create({ clientMsgId: "create-question", cwd: root, model: "claude-test", effort: null, text: "Change screen mode" });
     await waiting.promise;
     assertPreamble(emitted);

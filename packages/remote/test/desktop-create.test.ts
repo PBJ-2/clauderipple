@@ -62,7 +62,7 @@ interface FixtureOptions { parentModel?: string; parentEffort?: string; dir?: st
 /** One Claude app session (PARENT) with the mod, in an app data folder the host only reads. */
 function fixture(t: TestContext, options: FixtureOptions = {}) {
   const root = options.root ?? fs.mkdtempSync(path.join(os.tmpdir(), "desktop-create-"));
-  if (!options.root) t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (!options.root) t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const app = claudeAppData(t, PARENT);
   const scopeDir = (() => {
     const base = path.join(app.root, "claude-code-sessions");
@@ -353,7 +353,7 @@ test("a message sent while the child starts waits for it and goes to the child's
 
 test("a host restart: an unclaimed offer was never called (failed, not retried); a claimed one is unknown until the mod's result", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-create-restart-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const now = { value: 5_000_000 };
   const dir = path.join(root, "host");
   const before = fixture(t, { root, dir, now });

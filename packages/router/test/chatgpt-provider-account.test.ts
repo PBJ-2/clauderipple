@@ -23,7 +23,7 @@ function fixture(t: TestContext) {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const add = (name: string) => saveChatGptAccount(home, {
     accessToken: `token-${name}`, accountId: `workspace-${name}`, expiresAt: Date.now() + 3_600_000,

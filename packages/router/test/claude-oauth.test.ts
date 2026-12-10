@@ -86,7 +86,7 @@ test("the authorize URL carries a PKCE challenge, and the loopback callback comp
     s.listen(port, "127.0.0.1", () => s.close(() => r(true)));
   });
   assert.equal(again, true);
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("a cancel that arrives while the callback's code is being exchanged does not lose the sign-in", async () => {
@@ -106,7 +106,7 @@ test("a cancel that arrives while the callback's code is being exchanged does no
   await session.result;
   assert.equal(session.snapshot.ok, true);
   assert.equal(readClaudeAccountsFile(home).length, 1, "the account is saved");
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("a taken preferred port falls back to a random loopback port before manual mode", async () => {
@@ -122,7 +122,7 @@ test("a taken preferred port falls back to a random loopback port before manual 
   session.cancel();
   await assert.rejects(session.result, /cancelled/);
   await new Promise<void>((r) => taken.close(() => r()));
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("manual mode uses the paste-the-code page and accepts code#state or the redirect URL", async () => {
@@ -149,7 +149,7 @@ test("manual mode uses the paste-the-code page and accepts code#state or the red
   await wrong.submitCode("code#not-my-state");
   await assert.rejects(wrong.result, /different sign-in attempt/);
   assert.equal(wrong.snapshot.ok, false);
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("overlapping code submissions exchange and store exactly once", async () => {
@@ -171,7 +171,7 @@ test("overlapping code submissions exchange and store exactly once", async () =>
   release();
   await Promise.all([first, second, session.result]);
   assert.equal(readClaudeAccountsFile(home).length, 1);
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("a refused exchange fails the attempt with the endpoint's reason", async () => {
@@ -182,7 +182,7 @@ test("a refused exchange fails the attempt with the endpoint's reason", async ()
   await session.submitCode("x");
   await assert.rejects(session.result, /code already used/);
   assert.equal(readClaudeAuthFile(home), null);
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("malformed successful token exchanges reject and finish the attempt instead of leaving it pending", { timeout: 5000 }, async () => {
@@ -209,12 +209,12 @@ test("malformed successful token exchanges reject and finish the attempt instead
         });
       } finally { session.cancel(); }
     }
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("a successful exchange whose account save fails finishes the attempt as failed", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-claude-oauth-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   // A corrupt disposable store deterministically refuses the write without touching any real login.
   fs.writeFileSync(claudeAccountsPath(home), "not JSON");
   const session = new ClaudeOAuthSession({ home, manual: true, fetch: tokenEndpoint().fetchImpl });
@@ -280,7 +280,7 @@ test("the auth store refreshes our OAuth grant before it expires, once, and repo
   assert.match(store2.get() instanceof Error ? (store2.get() as Error).message : "", /expired/);
   assert.ok(lines.some((l) => /refresh failed/.test(l)));
   assert.ok(!lines.some((l) => /rt-|at-|new|old/.test(l.replace(/refreshed|failed/g, ""))), "no token value in the log");
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("refreshClaudeOAuth keeps the previous refresh token when the reply omits one", async () => {

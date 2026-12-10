@@ -136,7 +136,7 @@ function fixture(t: import("node:test").TestContext) {
     permissions: PermissionQueue.open(path.join(root, "permissions.json")),
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: () => { throw new Error("must not spawn SDK"); }, onEvent() {}, onSessions() {}, onDesktopProblem: p => problems.push(p) });
-  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { sessions, logs, problems, advance: (ms: number) => { now += ms; }, refresh: () => { expired = false; } };
 }
 
@@ -176,5 +176,5 @@ test("the Claude app's login the router observed stands in for the CLI's, while 
   assert.equal(loadObservedAuth(now, home), null, "not a bearer token");
   fs.writeFileSync(path.join(home, "claude-auth-observed.json"), "{ not json");
   assert.equal(loadObservedAuth(now, home), null, "unreadable");
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

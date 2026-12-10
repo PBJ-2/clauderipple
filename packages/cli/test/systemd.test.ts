@@ -42,7 +42,7 @@ async function withFakeSystemd(script: string, fn: (ctx: { root: string; calls: 
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -303,7 +303,7 @@ test("a restart agy runs asks the router to leave its own turn out, waits only f
     assert.match(said[0]!, /^this restart runs inside an Antigravity agent turn: it does not wait for that turn, which the restart cuts; it waits for the others$/);
     assert.ok(said.some((m) => /waiting for 1 Antigravity agent turn\(s\).*worker 40s/.test(m)));
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -352,7 +352,7 @@ test("an older router's 404 or unrecognised 200 is asked its model calls in prog
     });
     assert.deepEqual([refused, restarted], ["agy-unsupported", 1]);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -394,7 +394,7 @@ test("an older router whose model calls cannot be read is looked at again until 
     assert.equal(restartRouter({ home }, { readState: legacyLook([1, null]), restart, agyWait: { ...virtualWait(), answers: () => false } }), "drained");
     assert.equal(restarted, 3);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -423,7 +423,7 @@ test("whether the router still answers: a status that times out still does, only
     assert.deepEqual([result, restarted], ["agy-unreadable", 0]);
   } finally {
     router.kill();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -476,7 +476,7 @@ test("a service that is not the router on the admin port is named at once, not w
     assert.deepEqual(readRestartState(home, () => "missing", undefined, () => ({ version: "0.12.75", pid: 41, providers: {}, stats: { messagesInFlight: 2 } })), { agyTurns: 2, pid: 41, turns: "", legacy: true });
   } finally {
     router.kill();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

@@ -184,7 +184,7 @@ test("a file marked in its description, as before 2026-10-24, is still ours: ado
 });
 
 test("(d) duplicate declarations keep the first worker and add a qualified worker per provider", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const a: Provider = { type: "anthropic-compatible", url: "http://127.0.0.1:9", models: [{ id: "shared-model" }, { id: "single-model" }], caps: { effortLevels: ["high"] } };
   syncAgentFiles(cfgWith({ a }), dir, undefined, { manifestPath: manifest });
@@ -207,7 +207,7 @@ test("(d) duplicate declarations keep the first worker and add a qualified worke
 });
 
 test("a metered key's workers are its own, by name: a Claude API key always, the OpenAI API beside a plan", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   // The key listed first: the bare name still goes to the plan, which a bare id routes to.
   const cfg = cfgWith({
@@ -228,7 +228,7 @@ test("a metered key's workers are its own, by name: a Claude API key always, the
 });
 
 test("two providers' ids that sanitise alike each keep a worker; the later one is provider-suffixed", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const warnings: string[] = [];
   const cfg = cfgWith({ "opencode-go": p(["minimax-m3.1-flash"]), minimax: p(["MiniMax-M3.1-Flash", "MiniMax-M3"]) });
@@ -244,7 +244,7 @@ test("two providers' ids that sanitise alike each keep a worker; the later one i
 });
 
 test("an exact duplicate's bare owner, beaten to the name by an id that sanitises alike, takes its suffix", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const warnings: string[] = [];
   const cfg = cfgWith({ a: p(["model.x"]), b: p(["Model-x"]), c: p(["Model-x"]) });
   syncAgentFiles(cfg, dir, { warn: s => warnings.push(s) }, { manifestPath: path.join(dir, "m.json") });
@@ -255,7 +255,7 @@ test("an exact duplicate's bare owner, beaten to the name by an id that sanitise
 });
 
 test("the fallback suffix never takes a name another declared model is called", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const warnings: string[] = [];
   syncAgentFiles(cfgWith({ a: p(["model.x"]), b: p(["Model-x", "Model-x-b"]) }), dir, { warn: s => warnings.push(s) }, { manifestPath: path.join(dir, "m.json") });
   assert.match(fs.readFileSync(path.join(dir, "model-x-b.md"), "utf8"), /\nmodel: Model-x-b\n/, "the model called that keeps its worker");
@@ -263,7 +263,7 @@ test("the fallback suffix never takes a name another declared model is called", 
 });
 
 test("ids alike within one provider still clash: the second is skipped with a warning", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const warnings: string[] = [];
   syncAgentFiles(cfgWith({ a: p(["model.x", "model-x"]) }), dir, { warn: s => warnings.push(s) }, { manifestPath: path.join(dir, "m.json") });
   assert.ok(fs.existsSync(path.join(dir, "model-x.md")));
@@ -272,7 +272,7 @@ test("ids alike within one provider still clash: the second is skipped with a wa
 });
 
 test("duplicate workers keep manual-file and sanitised-name collision priority", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "manifest.json");
   const hand = "---\nname: shared-model-b\nmodel: personal\n---\nhand body\n";
   fs.writeFileSync(path.join(dir, "shared-model-b.md"), hand);
@@ -315,7 +315,7 @@ test("(f) agentFiles:false writes nothing and removes nothing", () => {
 });
 
 test("uninstall removes only manifest-owned generated files, preserving renamed and manual definitions", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   syncAgentFiles(cfgWith({ p: p(["owned", "replaced"]) }), dir, undefined, { manifestPath: manifest });
   fs.copyFileSync(path.join(dir, "owned.md"), path.join(dir, "my-copy.md"));
@@ -329,7 +329,7 @@ test("uninstall removes only manifest-owned generated files, preserving renamed 
 });
 
 test("uninstall refuses corrupt manifests and path traversal before removing any worker", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   syncAgentFiles(cfgWith({ p: p(["owned"]) }), dir, undefined, { manifestPath: manifest });
   for (const content of ["{", JSON.stringify({ agents: ["owned", "../other"] }), JSON.stringify({ agents: [5] })]) {
@@ -341,7 +341,7 @@ test("uninstall refuses corrupt manifests and path traversal before removing any
 });
 
 test("uninstall preserves all workers and its manifest when another installation's manifest is unreadable or invalid", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "ours.json");
   const shared = path.join(dir, "theirs.json");
   syncAgentFiles(cfgWith({ p: p(["owned"]) }), dir, undefined, { manifestPath: manifest });
@@ -408,7 +408,7 @@ test("a duplicate model's provider-suffixed worker is renamed too, suffix and al
 });
 
 test("a hand file at the 0.12.18 name keeps it: no alias, no rename to the generated worker", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const cfg = cfgWith({ p: p(["Vendor/Model"]) });
   const legacy = "-endor--odel";
   // The name 0.12.18 gave Vendor/Model is what this person's own file happens to be called.
@@ -420,7 +420,7 @@ test("a hand file at the 0.12.18 name keeps it: no alias, no rename to the gener
   assert.equal(fs.readFileSync(path.join(dir, `${legacy}.md`), "utf8"), hand);
 
   // Our own generated file at the same name is the duplicate the rename replaces: it is not a hand file.
-  const gen = tmp(); t.after(() => fs.rmSync(gen, { recursive: true, force: true }));
+  const gen = tmp(); t.after(() => fs.rmSync(gen, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(gen, `${legacy}.md`), `---\nname: ${legacy}\ndescription: Vendor/Model via p. Generated by ClaudeRipple from config.json — edits are overwritten\nmodel: Vendor/Model\n---\nold body\n`);
   assert.deepEqual(agentRenames(cfg, gen), { [legacy]: "vendor-model" });
   assert.deepEqual(legacyAgentAliases(cfg, gen), { [legacy]: "Vendor/Model" });
@@ -441,7 +441,7 @@ test("a 0.12.18 alias neither shadows a declared model nor an explicit alias (#1
 });
 
 test("(g) a sync writes the readable name and leaves the 0.12.18-name file no longer there", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const cfg = cfgWith({ deepseek: p(["deepseek-ai/DeepSeek-V4.1-Flash-1017"]) });
   const model = "deepseek-ai/DeepSeek-V4.1-Flash-1017@high";
@@ -480,7 +480,7 @@ const claudePool = (models: { id: string; name?: string; effortLevels?: string[]
 const stored = (id: string, label: string, email?: string) => ({ id, label, ...(email ? { email } : {}) });
 
 test("(p1) each stored Claude account gets a pinned worker per model, named and pinned from the account", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const accounts = [stored("3f2a9c1b-1111-4111-8111-111111111111", "mambo20211@example.test", "mambo20211@example.test")];
   const cfg = cfgWith({ anthropic: claudePool([{ id: "claude-opus-5-5", name: "Claude Opus 5.5" }]) });
@@ -502,7 +502,7 @@ test("(p1) each stored Claude account gets a pinned worker per model, named and 
 });
 
 test("(p2) same-label accounts keep distinct id-prefix names; a hand file at the name is skipped with a warning", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const first = stored("aaaaaaaa-1111-4111-8111-111111111111", "mambo");
   const second = stored("bbbbbbbb-2222-4222-8222-222222222222", "mambo");
@@ -519,7 +519,7 @@ test("(p2) same-label accounts keep distinct id-prefix names; a hand file at the
     ["claude-opus-5-5", "claude-opus-5-5-aaaaaaaa", "claude-opus-5-5-bbbbbbbb", "claude-opus-5-5-cccccccc"]);
 
   // A person's own file holding the pinned name wins: that account gets no generated worker.
-  const dir2 = tmp(); t.after(() => fs.rmSync(dir2, { recursive: true, force: true }));
+  const dir2 = tmp(); t.after(() => fs.rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest2 = path.join(dir2, "generated-agents.json");
   const hand = "---\nname: claude-opus-5-5-aaaaaaaa\nmodel: mine\n---\nhand body\n";
   fs.writeFileSync(path.join(dir2, "claude-opus-5-5-aaaaaaaa.md"), hand);
@@ -531,7 +531,7 @@ test("(p2) same-label accounts keep distinct id-prefix names; a hand file at the
 });
 
 test("(p3) removing a stored account removes exactly its pinned workers", t => {
-  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifest = path.join(dir, "generated-agents.json");
   const a = stored("aaaaaaaa-1111-4111-8111-111111111111", "mambo");
   const b = stored("bbbbbbbb-2222-4222-8222-222222222222", "work");
@@ -558,7 +558,7 @@ test("(p4) a relabel, or removing an account that shares its label, never rename
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
 
   // Dir A: one account, relabelled. Its worker keeps its name and gains the new label in prose.
-  const dirA = tmp(); t.after(() => fs.rmSync(dirA, { recursive: true, force: true }));
+  const dirA = tmp(); t.after(() => fs.rmSync(dirA, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifestA = path.join(dirA, "generated-agents.json");
   const syncA = (label: string) => syncAgentFiles(cfg, dirA, undefined, { manifestPath: manifestA, pinnedAccounts: () => [stored(id, label)] });
   syncA("mambo");
@@ -573,7 +573,7 @@ test("(p4) a relabel, or removing an account that shares its label, never rename
   assert.match(relabelled, /Start the Agent description with "claude-opus-5-5·mambo20211 · "/, "the title prefix follows the label");
 
   // Dir B: two accounts sharing a label. Removing one leaves the survivor byte-identical.
-  const dirB = tmp(); t.after(() => fs.rmSync(dirB, { recursive: true, force: true }));
+  const dirB = tmp(); t.after(() => fs.rmSync(dirB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const manifestB = path.join(dirB, "generated-agents.json");
   const a = stored("aaaaaaaa-1111-4111-8111-111111111111", "mambo");
   const b = stored("bbbbbbbb-2222-4222-8222-222222222222", "mambo");
@@ -588,7 +588,7 @@ test("(p4) a relabel, or removing an account that shares its label, never rename
 });
 
 test("(p5) a CLI account change is picked up on the next check and tells the tunnels; a token refresh is not a change", t => {
-  const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dir = path.join(home, "agents");
   const cfg = cfgWith({
     anthropic: claudePool([{ id: "claude-opus-5-5" }]),
@@ -646,7 +646,7 @@ const READ_ONLY_IGNORED = "Windows writes through a read-only folder";
 test("(p6) a pass that could not write keeps the old account signature, so the next check retries", t => {
   if (process.getuid?.() === 0) { t.skip("root writes through a read-only folder"); return; }
   if (process.platform === "win32") { t.skip(READ_ONLY_IGNORED); return; }
-  const home = tmp(); t.after(() => { fs.chmodSync(path.join(home, "agents"), 0o755); fs.rmSync(home, { recursive: true, force: true }); });
+  const home = tmp(); t.after(() => { fs.chmodSync(path.join(home, "agents"), 0o755); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const dir = path.join(home, "agents");
   const cfg = cfgWith({ chatgpt: { type: "chatgpt", auth: "own", models: [{ id: "gpt-6.1-sol" }] } });
   const sync = new PinnedAgentSync({ config: () => cfg, home, dir, log: { warn: () => {} }, manifestPath: path.join(home, "generated-agents.json") });
@@ -669,7 +669,7 @@ test("(p7) a worker that could not be removed stays owned, and a manifest that c
   const home = tmp();
   const dir = path.join(home, "agents");
   const manifest = path.join(home, "generated-agents.json");
-  t.after(() => { for (const p of [dir, manifest]) try { fs.chmodSync(p, 0o755); } catch {} fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => { for (const p of [dir, manifest]) try { fs.chmodSync(p, 0o755); } catch {} fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const cfg = cfgWith({ chatgpt: { type: "chatgpt", auth: "own", models: [{ id: "gpt-6.1-sol" }] } });
   const sync = new PinnedAgentSync({ config: () => cfg, home, dir, log: { warn: () => {} }, manifestPath: manifest });
   const saved = saveChatGptAccount(home, { accessToken: "tok", refreshToken: "rt", expiresAt: Date.now() + 3_600_000, accountId: "chatgpt-account" });
@@ -704,7 +704,7 @@ test("(p8) a failed rewrite keeps the old worker owned; a failed config-only pas
   if (process.platform === "win32") { t.skip(READ_ONLY_IGNORED); return; }
   const home = tmp();
   const dir = path.join(home, "agents");
-  t.after(() => { try { fs.chmodSync(dir, 0o755); } catch {} fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => { try { fs.chmodSync(dir, 0o755); } catch {} fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   let cfg = cfgWith({ chatgpt: { type: "chatgpt", auth: "own", models: [{ id: "gpt-6.1-sol" }] } });
   const sync = new PinnedAgentSync({ config: () => cfg, home, dir, log: { warn: () => {} }, manifestPath: path.join(home, "generated-agents.json") });
   const saved = saveChatGptAccount(home, { accessToken: "tok", refreshToken: "rt", expiresAt: Date.now() + 3_600_000, accountId: "chatgpt-account" });

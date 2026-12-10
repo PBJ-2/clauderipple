@@ -39,7 +39,7 @@ test("RequestLog keeps a bounded ring and reloads persisted JSONL", () => {
     assert.deepEqual(reloaded.list(10).map((r) => r.id), ["four", "three"]);
     assert.equal(reloaded.list(1)[0]!.session, "s-1");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -70,7 +70,7 @@ test("an image record persists, reloads and counts under the image target", () =
     assert.equal(usage.providers.gpt?.count, 1);
     assert.deepEqual(usage.models.map((m) => [m.provider, m.model, m.input]), [["gpt", "image", 2249]]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -90,7 +90,7 @@ test("RequestLog computes success, usage, cache and latency summaries", () => {
     assert.deepEqual(summary.providers.moonshot, { count: 1, ok: 0, failed: 1, input: 50, cached: 0, cacheWrite: 0, output: 0, cacheHitPercent: 0, avgMs: 300, conversationTokens: 50, ungroupedRequests: 1, costUsd: 0, unpricedRequests: 1, estimatedRequests: 0 });
     assert.deepEqual(summary.providers.anthropic, { count: 1, ok: 1, failed: 0, input: 2, cached: 98, cacheWrite: 100, output: 1, cacheHitPercent: 49, avgMs: 200, conversationTokens: 201, ungroupedRequests: 1, costUsd: 0, unpricedRequests: 1, estimatedRequests: 0 });
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -124,7 +124,7 @@ test("a web search is its own model row, and a record from before the flag reads
     assert.equal(rowOf("zai-org/glm-5.3-flash")?.count, 1);
     assert.equal(rowOf("zai-org/glm-5.3-flash")?.purpose, undefined);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -139,7 +139,7 @@ test("a resent request is counted, but neither as a success nor as a failure", (
     assert.equal(summary.total.ok, 1);
     assert.equal(summary.total.failed, 0);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -156,7 +156,7 @@ test("RequestLog rotates once at its configured size and keeps one previous file
     assert.match(fs.readFileSync(`${file}.1`, "utf8"), /"id":"one"/);
     assert.match(fs.readFileSync(file, "utf8"), /"id":"two"/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -368,7 +368,7 @@ test("a restart replays the unflushed hours priced from the AA cache on disk, no
     assert.equal(total.unpricedRequests, 0);
   } finally {
     setAaPriceDataset(null);
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

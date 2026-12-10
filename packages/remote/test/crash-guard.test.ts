@@ -99,7 +99,7 @@ test("when the synchronous write throws, the ordinary log is tried, and the exit
 
 test("syncLineWriter puts a stamped line in the file before it returns", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-crash-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(dir, "log.txt");
   const fd = fs.openSync(file, "w");
   t.after(() => { try { fs.closeSync(fd); } catch { /* already closed */ } });

@@ -104,7 +104,7 @@ async function rig(wire: Wire = "chatgpt") {
   return { cfg, seen, native, requests, proxy, send, fail: () => { failure = true; }, disconnect: () => { disconnect = true; }, breakStream: () => { brokenStream = true; }, stop: async () => {
     proxy.close(); agent.destroy();
     await Promise.all([backend, origin].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } };
 }
 

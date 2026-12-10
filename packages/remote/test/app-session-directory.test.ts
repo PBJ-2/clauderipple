@@ -142,7 +142,7 @@ test("freshness needs the lease and a recent report: a silent reporter's rows go
 
 function tempFile(t: import("node:test").TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-directory-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return path.join(dir, "app-directory.json");
 }
 

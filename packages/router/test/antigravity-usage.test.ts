@@ -11,7 +11,7 @@ import { AgyUsage, agyWindowsFromOutput } from "../src/providers/antigravity-cli
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-usage-"));
 after(() => {
   delete process.env.RIPPLE_TEST_AGY_STATE;
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 const cli = path.join(root, "agy");
 fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-usage.mjs", import.meta.url)), cli);

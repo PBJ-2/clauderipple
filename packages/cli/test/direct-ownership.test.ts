@@ -21,7 +21,7 @@ after(() => {
   for (const [key, value] of previous) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 let serial = 0;
 function setup() {

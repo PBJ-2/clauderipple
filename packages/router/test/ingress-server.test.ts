@@ -392,7 +392,7 @@ test("a native Claude turn without a ceiling gets the model's own maximum, else 
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -483,7 +483,7 @@ test("an ingress turn on the current Claude login snapshots that login's email",
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -520,7 +520,7 @@ test("an ingress turn looks up the email of the login it was answered with", asy
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -555,7 +555,7 @@ test("an ingress turn on the current Claude login is on disk when the ingress dr
     assert.equal(row.accountEmail, undefined, "an unanswered lookup names nobody");
   } finally {
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -590,7 +590,7 @@ test("native ingress uses one added Claude account without enabling failover", a
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -630,12 +630,12 @@ test("an ingress turn whose client leaves during the Keychain read is not sent u
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
 test("cleanup", async () => {
   await ingress.drain(1);
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

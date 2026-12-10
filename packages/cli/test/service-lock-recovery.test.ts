@@ -8,7 +8,7 @@ import { withServiceLock } from "../src/service-definition.ts";
 
 function fixture(t: { after(fn: () => void): void }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-lock-recovery-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return { root, key: path.join(root, "service") };
 }
 

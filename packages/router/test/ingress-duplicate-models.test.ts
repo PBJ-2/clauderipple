@@ -120,7 +120,7 @@ test("a request for provider:model reaches that provider with the unqualified mo
   } finally {
     await ingress.drain(1);
     for (const server of Object.values(servers)) await new Promise<void>((r) => server.close(() => r()));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -158,7 +158,7 @@ test("a native login that only serves the ingress is reachable by its qualified 
   } finally {
     await ingress.drain(1);
     await new Promise<void>((r) => upstream.close(() => r()));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -184,7 +184,7 @@ test("a provider:model whose provider was removed is refused, not sent to the fi
   } finally {
     await ingress.drain(1);
     await new Promise<void>((r) => upstream.close(() => r()));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

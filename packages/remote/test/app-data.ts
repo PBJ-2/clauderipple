@@ -20,7 +20,7 @@ function unreadWal(ids: string[]): Buffer {
 /** A Claude app data root for one Mac session. `row(at)` rewrites its last activity; `unread(ids)` the app's unread set. */
 export function claudeAppData(t: TestContext, cliSessionId: string, activity = 2_000_000): { root: string; row: (activity: number, cli?: string, prior?: string[]) => void; unread: (ids: string[]) => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-app-data-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const scope = `${account}/${org}`, dir = path.join(root, "claude-code-sessions", scope), storage = path.join(root, "Local Storage", "leveldb");
   fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(storage, { recursive: true });
   const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));

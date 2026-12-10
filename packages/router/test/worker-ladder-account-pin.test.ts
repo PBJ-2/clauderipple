@@ -210,7 +210,7 @@ async function fixture() {
       await new Promise<void>((resolve) => native.close(() => resolve()));
       await new Promise<void>((resolve) => primary.close(() => resolve()));
       await new Promise<void>((resolve) => google.close(() => resolve()));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

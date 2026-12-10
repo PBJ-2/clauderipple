@@ -13,7 +13,7 @@ const previous = process.env.CLAUDERIPPLE_LAUNCHER_DIR;
 after(() => {
   if (previous === undefined) delete process.env.CLAUDERIPPLE_LAUNCHER_DIR;
   else process.env.CLAUDERIPPLE_LAUNCHER_DIR = previous;
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 let sequence = 0;
 function context(windows = false) {

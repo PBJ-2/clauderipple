@@ -24,7 +24,7 @@ test("a failed installer download fails the update and never starts a shell", ()
   } finally {
     if (original === undefined) delete process.env.CLAUDERIPPLE_INSTALLER;
     else process.env.CLAUDERIPPLE_INSTALLER = original;
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -49,7 +49,7 @@ test("a one-off script prefix is remembered without its original environment", {
     } });
     assert.deepEqual(calls, ["curl"], "takes the installer path, never npm");
   } finally {
-    fs.rmSync(prefix, { recursive: true, force: true });
+    fs.rmSync(prefix, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -123,6 +123,6 @@ test("install removes npm's PowerShell shim on Windows, and only there", () => {
     assert.equal(dropPowerShellShim({ kind: "script", prefix }, "win32"), null);
     assert.equal(fs.existsSync(ps1), true);
   } finally {
-    fs.rmSync(prefix, { recursive: true, force: true });
+    fs.rmSync(prefix, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
