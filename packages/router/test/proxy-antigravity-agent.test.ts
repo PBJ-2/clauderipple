@@ -194,7 +194,10 @@ test("the permission mode the mod reported for a session makes agy ask before a 
     assert.equal(card.status, 200, card.body);
     const message = JSON.parse(card.body) as { stop_reason: string; content: { type: string; name?: string; input?: { questions: { question: string }[] } }[] };
     assert.equal(message.stop_reason, "tool_use");
-    assert.deepEqual(message.content.filter((block) => block.type === "tool_use").map((block) => [block.name, block.input?.questions[0]?.question]), [["AskUserQuestion", "Allow Antigravity to run: ls -la?"]]);
+    const uses = message.content.filter((block) => block.type === "tool_use");
+    assert.deepEqual(uses.map((block) => block.name), ["AskUserQuestion"]);
+    // The folder agy's tool call named is part of what is allowed.
+    assert.match(uses[0]!.input!.questions[0]!.question, /^Allow Antigravity to run in \/.+: ls -la\?$/);
     // A session the mod said nothing of runs as before: allowed, no card.
     const other = await r.send("agy-gemini-4-neon", { messages: [{ role: "user", content: "run ls" }], extraTools: [ask], session: "s-other" });
     const plain = JSON.parse(other.body) as { stop_reason: string; content: { type: string; text?: string }[] };
