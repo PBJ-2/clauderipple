@@ -31,7 +31,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { editDetail, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -2225,6 +2225,22 @@ test("a failure after agy started a tool is final, buffered or streamed; before 
     assert.ok(notice.outcome.unwritten);
     assert.equal(notice.outcome.requestSpecific, true, "agy's give-up notice rests nothing");
     assert.equal(notice.outcome.unwritten!.headers["x-should-retry"], "false");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an edit agy finished shows its diff in the thinking block, the changed lines only; a new file its line count (audit 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("edits shown")]), { who: { session: "s-1" } });
+    assert.equal(progress(served.text), "✎ File notes.txt\n↳ notes.txt: 1 added, 1 removed\n  - one\n  + two\n✎ File new.txt\n↳ new.txt: new file, 1 line\n  + hello");
+    assert.equal(answer(served.text), "edited");
+    assert.deepEqual(toolUses(served.text), [], "no tool call of Claude Code's is made up for it");
+    const many = editDetail([{ type: "diff", path: "/w/big.txt", oldText: "", newText: Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n") }]);
+    assert.equal(many.length, 1 + 12 + 1);
+    assert.equal(many.at(-1), "  … 8 more");
   } finally {
     await pool.close();
   }

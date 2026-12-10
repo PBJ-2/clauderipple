@@ -815,6 +815,15 @@ async function plainAgent() {
             chunk("partial");
             process.stdout.write("", () => process.exit(1));
             break;
+          case "edits shown":
+            // As agy 1.5 with Gemini 4 Hydrogen ends an edit (measured 2026-12-11): the diff on the completed update.
+            update({ sessionUpdate: "tool_call", toolCallId: "df1", title: "File notes.txt", kind: "edit", status: "in_progress", locations: [{ path: "/w/notes.txt" }], rawInput: { Path: "/w/notes.txt", Target: "one", Replacement: "two" } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "df1", kind: "edit", status: "completed", content: [{ type: "diff", path: "/w/notes.txt", oldText: "a\nb\none\nc\n", newText: "a\nb\ntwo\nc\n" }] });
+            update({ sessionUpdate: "tool_call", toolCallId: "df2", title: "File new.txt", kind: "edit", status: "in_progress", locations: [{ path: "/w/new.txt" }] });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "df2", kind: "edit", status: "completed", content: [{ type: "diff", path: "/w/new.txt", newText: "hello\n" }] });
+            chunk("edited");
+            done();
+            break;
           case "plan steps":
             update({ sessionUpdate: "plan", entries: [{ content: "Read the files", status: "completed", priority: "high" }, { content: "Write the fix", status: "pending", priority: "high" }] });
             chunk("planned");

@@ -43,7 +43,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, commandDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
+  agyBrainDir, agySteps, commandDetail, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -4121,6 +4121,15 @@ export class AntigravityAgentAdapter {
             // (never the live step), once.
             if ((update.status === "completed" || update.status === "failed") && known.get(update.toolCallId)?.kind === "execute" && !detailed.has(update.toolCallId)) {
               const lines = commandDetail(seen.get(update.toolCallId), update.rawOutput);
+              if (lines.length) {
+                detailed.add(update.toolCallId);
+                reply.detail(lines);
+              }
+            }
+            // An edit that went through: its diff goes into the thinking block, once (agy writes files
+            // itself; advertising the client `fs` capability does not route its writes here, measured 2026-12-11).
+            if (update.status === "completed" && known.get(update.toolCallId)?.kind === "edit" && !plans.has(update.toolCallId) && !detailed.has(update.toolCallId)) {
+              const lines = editDetail(update.content);
               if (lines.length) {
                 detailed.add(update.toolCallId);
                 reply.detail(lines);

@@ -2029,6 +2029,44 @@ export function commandDetail(title: unknown, rawOutput: unknown): string[] {
   return [`↳ ${code === undefined ? "" : `exit ${code}: `}${command}`, ...tail.map((line) => `  ${oneLine(line)}`)];
 }
 
+/** How many changed lines of one file an edit's detail shows before "… N more". */
+const DIFF_LINES = 12;
+
+/**
+ * An edit agy finished, as its diff in the thinking block, the way Claude's own Edit row reads: the
+ * file, how many lines were added and removed, and the changed lines (`-`/`+`), at most `DIFF_LINES`
+ * a file. From the ACP `diff` content of agy's completed edit call (measured 2026-12-11, agy with
+ * Gemini 4 Hydrogen: `write_file` and `edit_file` both end with `{type: "diff", path, oldText?,
+ * newText}`, `oldText` absent for a new file). Lines the two texts share at either end are not shown.
+ */
+export function editDetail(content: unknown): string[] {
+  const out: string[] = [];
+  for (const item of Array.isArray(content) ? content as { type?: unknown; path?: unknown; oldText?: unknown; newText?: unknown }[] : []) {
+    if (item?.type !== "diff" || typeof item.newText !== "string") continue;
+    const before = typeof item.oldText === "string" ? splitLines(item.oldText) : [];
+    const after = splitLines(item.newText);
+    let head = 0;
+    while (head < before.length && head < after.length && before[head] === after[head]) head++;
+    let tail = 0;
+    while (tail < before.length - head && tail < after.length - head && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+    const removed = before.slice(head, before.length - tail);
+    const added = after.slice(head, after.length - tail);
+    const name = typeof item.path === "string" && item.path ? path.basename(item.path) : "file";
+    const counts = typeof item.oldText === "string" ? `${added.length} added, ${removed.length} removed` : `new file, ${added.length} line${added.length === 1 ? "" : "s"}`;
+    out.push(`↳ ${name}: ${counts}`);
+    const lines = [...removed.map((line) => `  - ${oneLine(line, 160)}`), ...added.map((line) => `  + ${oneLine(line, 160)}`)];
+    out.push(...lines.slice(0, DIFF_LINES));
+    if (lines.length > DIFF_LINES) out.push(`  … ${lines.length - DIFF_LINES} more`);
+  }
+  return out;
+}
+
+function splitLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
 /** A tool call that failed: its title and the first line of the error agy reported. */
 export function failedLine(title: string, error: string): string {
   const first = error.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
