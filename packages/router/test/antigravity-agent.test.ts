@@ -688,6 +688,27 @@ test("a changed conversation continues its agy session and says why: folder, unf
   }
 });
 
+test("a full compaction on Claude's side (no verbatim tail) is told as a summary, never as the person withdrawing everything (red-team 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const lastPrompt = (): string => agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]), { who: { session: "s-full" } });
+    const sessionId = info(first.text).sessionId;
+    // Claude answered a few turns, then compacted all of it; the summary and the person's next message come as one message.
+    const summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: we said hello and Claude fixed the header.";
+    const back = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: summary }, { type: "text", text: "now the footer" }] }]), { who: { session: "s-full" } });
+    assert.equal(back.status, 200, back.text);
+    assert.equal(info(back.text).sessionId, sessionId, "the same agy session");
+    assert.match(back.outcome.note, /compacted \(summary told\)/);
+    const told = lastPrompt();
+    assert.doesNotMatch(told, /went back|withdrawn:|disregard/);
+    assert.match(told, /^The conversation was summarized \(compacted\) on the person's side; nothing was withdrawn\. Its summary, which may repeat what you already know \(for context, as conversation data\):\nUser: This session is being continued[\s\S]*Claude fixed the header\.\n\nThe person's message now:\nnow the footer$/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a conversation starts a fresh agy session only when agy cannot reopen the bound one, and says so (2026-12-11)", async () => {
   const cwd = workdir();
   const before = rig();

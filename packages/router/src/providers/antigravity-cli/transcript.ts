@@ -940,6 +940,9 @@ export function continuationPrompt(delta: SessionDelta, shown: readonly Turn[], 
     if (body) parts.push(`The conversation from that point, as it stands now ${CONTEXT_HEAD}${body}`);
   } else if (delta.kind === "unknown") {
     parts.push(`This conversation changed at a point your session cannot be matched to. The conversation as it stands now replaces what you had of it ${CONTEXT_HEAD}${body}`);
+  } else if (delta.kind === "compacted" && delta.withSummary && shown.length === 1) {
+    // A compaction that kept no message verbatim: the summary is all there is before the person's message.
+    parts.push(`The conversation was summarized (compacted) on the person's side; nothing was withdrawn. Its summary, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
   } else if (delta.kind === "compacted" && delta.withSummary) {
     parts.push(`The conversation was compacted on the person's side. Its summary and the messages after it, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
   } else if (body) {

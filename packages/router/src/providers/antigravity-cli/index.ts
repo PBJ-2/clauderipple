@@ -44,7 +44,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
-  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1684,7 +1684,7 @@ export class AntigravityAgentAdapter {
    * an older normaliser that is still kept is re-verified under those rules; one whose rules are gone
    * just continues. A model or effort change is no reason: the same session is switched (`configure`).
    */
-  private continuation(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[]): Continuation | undefined {
+  private continuation(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[], opening?: { summary: Turn; task: string }): Continuation | undefined {
     const why: string[] = [];
     const folder = binding.cwd !== cwd ? { from: binding.cwd, to: cwd } : undefined;
     if (folder) why.push("working directory changed");
@@ -1704,6 +1704,23 @@ export class AntigravityAgentAdapter {
     if (same && folder) return { why: why.join(", "), note: (task) => continuationPrompt({ kind: "extended", from: history.length }, [], task, { acknowledged, folder }), images: [], bundled: false, told: true };
     // A record whose normaliser's rules are gone just continues: the task alone, the reason logged.
     if (same) return why.length ? { why: why.join(", "), note: (task) => task, images: [], bundled: false, told: false } : undefined;
+    if (opening) {
+      // Claude Code compacted the whole conversation, keeping no message verbatim (on Claude's side, or
+      // agy's own compaction the record no longer marks): its summary and the person's next message came
+      // as one message (`compactedOpening`). The session is told it was summarised, then the summary; the
+      // person's message is the task. Read as history it had no turn in common with the session, and agy
+      // was told the person withdrew everything (red-team 2026-12-11).
+      if (!acknowledged) why.push("previous turn not recorded as finished");
+      why.push("compacted (summary told)");
+      const delta: SessionDelta = { kind: "compacted", from: 0, withSummary: true };
+      return {
+        why: why.join(", "),
+        note: (task) => continuationPrompt(delta, [opening.summary], task, { acknowledged, ...(folder ? { folder } : {}) }),
+        images: [],
+        bundled: true,
+        told: true,
+      };
+    }
     const delta = sessionDelta(history, binding.chain);
     const shown = shownFrom(messages, delta.withSummary ? 0 : delta.from);
     if (!acknowledged) why.push("previous turn not recorded as finished");
@@ -2340,8 +2357,9 @@ export class AntigravityAgentAdapter {
         }
         // After agy compacted its own session for Claude Code's compaction, the compacted conversation
         // (that summary, then the turns it left out) is the one the session holds. A summary that kept
-        // no earlier turn arrives joined with the person's message: agy is told only theirs.
-        const opening = binding?.compacted && !work.history.length ? compactedOpening(json.messages) : undefined;
+        // no earlier turn arrives joined with the person's message: agy is told only theirs. The same
+        // shape after a compaction agy did not write (Claude compacted) is told as a summary below.
+        const opening = !work.history.length ? compactedOpening(json.messages) : undefined;
         if (binding && !resuming && binding.compacted && binding.cwd === cwd && binding.historyDigest !== null && continuesCompaction(opening ? [opening.summary] : work.history, binding.compacted, binding.chain)) {
           afterCompaction = " after agy's compaction";
           openingTask = opening?.task;
@@ -2349,7 +2367,9 @@ export class AntigravityAgentAdapter {
         // Anything else that differs from what the bound session holds (a rewind or an edit, another
         // model's turns, a cut turn, a compaction on Claude Code's side, another folder) continues the
         // same session with the router's note of what changed (`continuation`); it never replays.
-        changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history) : undefined;
+        changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history, opening) : undefined;
+        // Told the summary, agy is handed the person's message alone as the task.
+        if (changed && opening) openingTask = opening.task;
         continuing = !!binding;
         // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
         // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation
