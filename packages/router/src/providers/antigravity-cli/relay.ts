@@ -79,6 +79,8 @@ const PANES = ["diff", "file", "preview", "artifact", "terminal", "plan", "tasks
 const SHARED = ["users", "org", "public"] as const;
 
 const str = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+/** A message body as agy wrote it (indentation and line breaks are content); trimmed only to see whether it is empty. */
+const body = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value : undefined);
 const int = (value: unknown, max: number): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.min(Math.floor(value), max) : undefined);
 const first = (real: readonly string[], offers: (name: string) => boolean): string | undefined => real.find(offers);
 const cut = (text: string, max = MAX_RESULT): string => (text.length > max ? `${text.slice(0, max)}\n[… ${text.length - max} more characters not shown]` : text);
@@ -188,9 +190,9 @@ const TOOLS: readonly RelayTool[] = [
       const real = first(this.real, offers);
       if (!real) return { error: "" };
       const id = str(args.session_id);
-      const message = str(args.message);
+      const message = body(args.message);
       if (!id || !message) return { error: "`session_id` and `message` are required." };
-      if (real === SEND_MESSAGE) return { real, input: { to: id, message, summary: message.split("\n")[0]!.slice(0, 80) } };
+      if (real === SEND_MESSAGE) return { real, input: { to: id, message, summary: message.trim().split("\n")[0]!.slice(0, 80) } };
       return { real, input: { session_id: id, message } };
     },
     shape(real, text) {
@@ -269,8 +271,8 @@ const TOOLS: readonly RelayTool[] = [
       const real = first(this.real, offers);
       if (!real) return { error: "" };
       const title = str(args.title);
-      const task = str(args.task);
-      const background = str(args.background);
+      const task = body(args.task);
+      const background = body(args.background);
       if (!title || !task || !background) return { error: "`title`, `task` and `background` are required." };
       if (background.length < 80) return { error: "`background` must be at least 80 characters." };
       const folder = str(args.folder);

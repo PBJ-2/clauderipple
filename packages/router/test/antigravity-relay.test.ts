@@ -344,6 +344,23 @@ test("result shaping keeps the tool's content and drops the app's sentences to i
   assert.deepEqual(leadingJson("[1,{\"a\":\"]\"}] tail"), { value: [1, { a: "]" }], rest: "tail" });
 });
 
+test("message bodies reach the real tool as agy wrote them: indentation and line breaks kept", () => {
+  const body = "  - step one\n    - nested\n\n```\n  code\n```\n";
+  const send = relayToolOf("mcp__ccd_session_mgmt__send_message")!;
+  assert.deepEqual(send.plan({ session_id: " local_t ", message: body }, (name) => name === "mcp__ccd_session_mgmt__send_message"), { real: "mcp__ccd_session_mgmt__send_message", input: { session_id: "local_t", message: body } });
+  const viaAgents = send.plan({ session_id: "local_t", message: body }, (name) => name === "SendMessage");
+  assert.equal(("input" in viaAgents ? viaAgents.input : {}).message, body);
+  assert.equal(("input" in viaAgents ? viaAgents.input : {}).summary, "- step one");
+  assert.deepEqual(send.plan({ session_id: "local_t", message: "  \n " }, () => true), { error: "`session_id` and `message` are required." });
+  const start = relayToolOf("mcp__ccd_session__start_session")!;
+  const background = `  Indented background line one.\n    Indented line two, long enough to pass the eighty character minimum.\n`;
+  const planned = start.plan({ title: " Fix ", task: "  1. do it\n  2. check\n", background }, () => true);
+  assert.ok("input" in planned);
+  assert.equal(planned.input.prompt, "  1. do it\n  2. check\n");
+  assert.equal(planned.input.background, background);
+  assert.equal(planned.input.title, "Fix");
+});
+
 test("start_session reports only the id of the app's own success sentence, never one a title quotes", () => {
   const start = relayToolOf("mcp__ccd_session__start_session")!;
   const shaped = (text: string): string => relayAnswer(start, "mcp__ccd_session__start_session", { toolUseId: "x", isError: false, text }).text;
