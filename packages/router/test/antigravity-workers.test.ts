@@ -195,6 +195,56 @@ test("a worker that keeps making progress runs past 30 minutes; one silent for 3
   }
 });
 
+test("a worker routed to the Antigravity agent counts its router-side activity as progress: busy for an hour with no tool call in Claude Code, it is not stopped", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const bridge = new WorkerBridge({ claimTimeoutMs: 15_000 });
+  try {
+    const minute = 60_000;
+    bridge.poll("s-agy");
+    const ended: { outcome?: { status: string } } = {};
+    void bridge.run("s-agy", { description: "Long agy work", task: "Build it" }, new AbortController().signal).then((o) => { ended.outcome = o; });
+    const job = bridge.poll("s-agy").jobs[0]!;
+    assert.equal(bridge.claim(job.jobId, "s-agy"), "claimed");
+    // The mod names the agent once it spawned it; its tool count stays 0 (agy's tools never reach Claude Code).
+    for (let m = 0; m < 60; m += 5) {
+      bridge.poll("s-agy", [job.jobId], new Map([[job.jobId, "0"]]), new Map([[job.jobId, "ag-agy"]]));
+      bridge.activity("s-agy", "ag-agy");
+      // Another session's agent of the same id is not this worker's.
+      bridge.activity("s-other", "ag-agy");
+      t.mock.timers.tick(5 * minute);
+      await Promise.resolve();
+    }
+    assert.equal(ended.outcome, undefined, "an hour of agy activity is progress");
+    // Then agy goes quiet: stopped 30 minutes after its last activity.
+    t.mock.timers.tick(31 * minute);
+    for (let k = 0; k < 5; k++) await Promise.resolve();
+    assert.equal((ended.outcome as { status: string } | undefined)?.status, "stopped");
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a worker turn on the Antigravity agent reports its activity to the bridge, by its session and agent id", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const seen: string[] = [];
+  bridge.activity = (session: string, agentId: string) => { seen.push(`${session}/${agentId}`); };
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+  try {
+    const sub = await serve(adapter, makeRequest(dir, "hello"), { who: { session: "s-act", agentId: "ag-7", conversation: "c-sub" } });
+    assert.equal(sub.outcome.status, 200);
+    assert.ok(seen.length > 0 && seen.every((one) => one === "s-act/ag-7"), JSON.stringify(seen));
+    // A main turn is no worker's.
+    seen.length = 0;
+    await serve(adapter, makeRequest(dir, "hello"), { who: { session: "s-act" } });
+    assert.deepEqual(seen, []);
+  } finally {
+    await pool.close();
+    bridge.close();
+  }
+});
+
 test("openWorkerMcp rejects cross-origin/GET, validates schema, and executes single + parallel calls", async () => {
   const bridge = new WorkerBridge({ noModGraceMs: 200 });
   const mcp = await openWorkerMcp({ bridge, session: "s-mcp", cwd: "/work" });
@@ -505,6 +555,13 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
     assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&active=${jobId}&progress=${jobId}:12`)).status, 200);
     assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&progress=${jobId}:x`)).status, 400);
     assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&progress=nope:1`)).status, 400);
+    // A newer mod's agents (`<jobId>:<agent id>`) are read into the bridge; an unreadable item is skipped, never refused.
+    const polls: unknown[] = [];
+    const poll = bridge.poll.bind(bridge);
+    bridge.poll = (...args: Parameters<WorkerBridge["poll"]>) => { polls.push([...(args[3] ?? new Map())]); return poll(...args); };
+    assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&active=${jobId}&agents=${jobId}:ag-9,bad:item`)).status, 200);
+    bridge.poll = poll;
+    assert.deepEqual(polls, [[[jobId, "ag-9"]]]);
     const claim2 = await fetch(`${base}/api/mod/worker-jobs/claim`, {
       method: "POST",
       headers: { "content-type": "application/json" },

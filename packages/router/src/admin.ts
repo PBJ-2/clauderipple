@@ -2693,7 +2693,15 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
             if (!match || marks.size >= 32) { sendJson(res, 400, { error: "invalid progress list" }); return; }
             marks.set(match[1]!, match[2]!);
           }
-          const polled = bridge.poll(session, activeIds, marks);
+          // Which Claude Code agent runs each job (`<jobId>:<agent id>`), a newer mod's: a worker routed to
+          // the Antigravity agent shows its progress in the router, not in a tool-call count. Unreadable
+          // items are skipped, never a refused poll.
+          const agents = new Map<string, string>();
+          for (const item of (params.get("agents") ?? "").split(",").filter(Boolean)) {
+            const match = /^(wk_[a-f0-9]{16}):([A-Za-z0-9_-]{1,100})$/.exec(item);
+            if (match && agents.size < 32) agents.set(match[1]!, match[2]!);
+          }
+          const polled = bridge.poll(session, activeIds, marks, agents);
           // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
           sendJson(res, 200, bridge.native.has(session) ? { ...polled, native: bridge.native.list(session) } : polled);
           return;

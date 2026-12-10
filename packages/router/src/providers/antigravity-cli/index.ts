@@ -2582,6 +2582,8 @@ export class AntigravityAgentAdapter {
       session.owner = work.who.session;
       const holder = session;
       const onDelivered = (): void => {
+        // A delegated worker running here: agy's activity is its progress (its Claude Code agent counts no tool call).
+        if (work.who.agentId && work.who.session) this.workers?.activity(work.who.session, work.who.agentId);
         if (!delivered && key && heldChain && holder.sessionId && store.get(key)?.historyDigest === null) store.update(key, holder.sessionId, { chain: heldChain });
         // A notification turn's reports are agy's now: not offered or steered again.
         const notified = "notified" in work ? work.notified : undefined;

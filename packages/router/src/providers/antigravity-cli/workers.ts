@@ -217,9 +217,10 @@ export class WorkerBridge {
    * once the session is idle, the notification of the workers that ended unseen (`deliver`), which the
    * mod submits as a turn; `waiting` while such reports wait for the running turn.
    */
-  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true } {
+  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map(), agents: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true } {
     const now = Date.now();
     this.touch(session, now);
+    this.noteAgents(session, agents);
     this.noteProgress(session, marks, now);
     this.pruneCancelled(session, now);
     const offers: WorkerJobOffer[] = [];
@@ -519,6 +520,28 @@ export class WorkerBridge {
       });
     }, Math.max(0, due));
     entry.runTimer.unref();
+  }
+
+  /** The mod's word of which Claude Code agent runs each job (`jobId` → its agent id), for `activity`. */
+  private noteAgents(session: string, agents: ReadonlyMap<string, string>): void {
+    for (const [jobId, agentId] of agents) {
+      const entry = this.jobs.get(jobId);
+      if (!entry || entry.offer.session !== session || entry.state !== "running") continue;
+      entry.agentId = agentId;
+    }
+  }
+
+  /**
+   * The router saw a worker's own model at work: a worker routed to the Antigravity agent streams its
+   * activity here (its ACP updates), and its Claude Code agent counts no tool call, since agy's tools never
+   * reach Claude Code. That is progress too (red-team round 2, 2026-12-11: such a worker read as stalled
+   * however busy it was, and was stopped after 30 minutes).
+   */
+  activity(session: string, agentId: string): void {
+    const now = Date.now();
+    for (const entry of this.jobs.values()) {
+      if (entry.state === "running" && entry.offer.session === session && entry.agentId === agentId) entry.progressAt = now;
+    }
   }
 
   /** The mod's progress marks for running jobs (`jobId` → its tool-call count): a changed mark is progress. */
