@@ -3237,12 +3237,22 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   same text whether or not the person chose to auto-accept edits**, so the result cannot say which mode
   they picked; refused, an `is_error` result, empty or with their message (or Claude Code's own "The
   user doesn't want to proceed with this tool use. …", the message after "the user said:"). *Card:*
-  in a main plan-mode turn whose request offers ExitPlanMode and names the plan file, the plan is not
-  put into the answer; when agy's prompt ends after writing it, the plan (re-read from agy's file,
-  under its brain folder only, else as written) goes out as those two calls (ids `toolu_agyp_<24
-  hex>`), the response ends `stop_reason: tool_use`, its row carries the plan prompt's usage, and the
-  turn waits as for a question (lock held, `questionMs`, `turn.waiting`; agy's prompt is already over,
-  so its end does not withdraw the card). *Verdict:* approved → agy's mode set for after plan mode
+  in a main plan-mode turn whose request offers ExitPlanMode and names the plan file **in Claude Code's
+  own plan-mode reminder** (its system prompt, a `system` message, or a `<system-reminder>` block that
+  opens a user text block — never a path the person's words quote; the newest such reminder), the plan
+  is not put into the answer; when agy's prompt ends after writing it, the plan (re-read from agy's
+  file, under its brain folder only, else as written) goes out in **two steps** (ids `toolu_agyp_<24
+  hex>`): first the `Write` alone, run at once like a task card (`auto`, `taskCardMs`, not waiting on
+  the person); then, **only once Claude Code's result says that Write succeeded**, `ExitPlanMode {}`
+  in the next response, whose row carries the plan prompt's usage, and the turn waits as for a question
+  (lock held, `questionMs`, `turn.waiting`; agy's prompt is already over, so its end does not withdraw
+  the card). A Write that failed would leave an older plan in the file, which ExitPlanMode would show
+  for approval as agy's: instead the plan is shown as text under a line saying it could not be saved
+  (`PLAN_NOT_SAVED`) and the turn ends (red-team 2026-12-10: both calls went out together, and the plan
+  path could come from a quoted message). A Write result after a router restart is a task card's
+  (`CARRY_ON`). Measured with a scripted endpoint and Claude Code 2.1.339: for `ExitPlanMode {}` both
+  the `can_use_tool` request and the `PermissionRequest` hook carry `{plan, planFilePath}` read from
+  the plan file, so the phone's approval card (host, Remote Control and mod paths) shows the plan. *Verdict:* approved → agy's mode set for after plan mode
   (`auto`, as any turn outside plan mode runs) and agy prompted, in the router's words, "I approved your
   plan. Go ahead and implement it." (with the person's edited plan when they changed it), streaming into
   the result's response; sent back with feedback → agy prompted in plan mode "I'm not approving the plan

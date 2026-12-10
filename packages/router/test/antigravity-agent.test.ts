@@ -27,7 +27,7 @@ import {
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice,
-  approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, planCalls, planFile, planVerdict, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
+  approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
@@ -3204,13 +3204,33 @@ function planRig(timings: Partial<AgentTimings> = {}, store = new BindingStore(b
   return { adapter, pool, store, brain };
 }
 const planning = (cwd: string, messages: unknown[]) => asking(cwd, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+/** Claude Code's result for the Write of agy's plan: saved, or refused. */
+const writeResult = (use: PlanUse, failed?: string) => ({ role: "user", content: [failed
+  ? { type: "tool_result", tool_use_id: use.id, is_error: true, content: failed }
+  : { type: "tool_result", tool_use_id: use.id, content: `File created successfully at: ${use.input.file_path} (file state is current in your context — no need to Read it back)` }] });
+/**
+ * Serve a plan-mode turn up to its approval card: the response with the Write of agy's plan (alone),
+ * Claude Code's result for it, then the response with ExitPlanMode. `history` ends with that result.
+ */
+async function toPlanCard(adapter: AntigravityAgentAdapter, cwd: string, first: unknown[], opts: { who?: AgentRequest } = {}) {
+  const write = await serve(adapter, planning(cwd, first), opts);
+  assert.equal(write.status, 200, write.text);
+  assertBlocksWellFormed(write.text);
+  assert.equal(stopReason(write.text), "tool_use");
+  const uses = planUses(write.text);
+  assert.deepEqual(uses.map((use) => use.name), ["Write"], "the plan is written first, on its own");
+  const history = [...first, cardMessage(write.text), writeResult(uses[0]!)];
+  const card = await serve(adapter, planning(cwd, history), opts);
+  return { write, card, history };
+}
 
 test("plan card helpers: Claude Code's plan file, the card's calls, the person's verdict, agy's plan write", () => {
   const file = "/Users/me/.claude/plans/quiet-river.md";
   assert.equal(planFile({ messages: [planModeTurn("plan it", file)] }), file);
-  assert.equal(planFile({ messages: [{ role: "user", content: "A plan file already exists at /x/plans/a b.md. You can read it." }] }), "/x/plans/a b.md");
-  assert.equal(planFile({ messages: [{ role: "user", content: "create your plan at plans/rel.md" }] }), undefined, "only an absolute path");
-  const calls = planCalls(file, PLAN_V1);
+  const reminder = (text: string) => ({ role: "user", content: [{ type: "text", text: `<system-reminder>Plan mode is active. ${text}</system-reminder>` }, { type: "text", text: "go" }] });
+  assert.equal(planFile({ messages: [reminder("A plan file already exists at /x/plans/a b.md. You can read it.")] }), "/x/plans/a b.md");
+  assert.equal(planFile({ messages: [reminder("create your plan at plans/rel.md")] }), undefined, "only an absolute path");
+  const calls = [planWriteCall(file, PLAN_V1), planExitCall()];
   assert.deepEqual(calls.map((call) => [call.name, call.input]), [["Write", { file_path: file, content: `${PLAN_V1}\n` }], ["ExitPlanMode", {}]]);
   assert.ok(calls.every((call) => isPlanToolId(call.id) && isRouterToolId(call.id)));
   assert.deepEqual(planVerdict({ text: approvedText(file, PLAN_V1), isError: false }, PLAN_V1), { kind: "approved" });
@@ -3253,20 +3273,23 @@ test("agy's plan becomes Claude Code's plan approval card; approval leaves plan 
   const file = path.join(root, "plans", `p-${++counter}.md`);
   try {
     const first = [planModeTurn("plan card", file)];
-    const card = await serve(adapter, planning(cwd, first));
+    const { write, card, history } = await toPlanCard(adapter, cwd, first);
+    const [saved] = planUses(write.text);
+    assert.deepEqual(saved!.input, { file_path: file, content: `${PLAN_V1}\n` }, "the plan as agy's file holds it, into Claude Code's plan file");
+    assert.match(answer(write.text), /I've written the plan/);
+    assert.doesNotMatch(answer(write.text), /# Implementation Plan/, "the card shows the plan; the answer does not repeat it");
     assert.equal(card.status, 200, card.text);
     assertBlocksWellFormed(card.text);
     assert.equal(stopReason(card.text), "tool_use");
     const uses = planUses(card.text);
-    assert.deepEqual(uses.map((use) => use.name), ["Write", "ExitPlanMode"]);
-    assert.deepEqual(uses[0]!.input, { file_path: file, content: `${PLAN_V1}\n` }, "the plan as agy's file holds it, into Claude Code's plan file");
-    assert.ok(uses.every((use) => isPlanToolId(use.id)));
-    assert.doesNotMatch(answer(card.text), /# Implementation Plan/, "the card shows the plan; the answer does not repeat it");
-    assert.match(answer(card.text), /I've written the plan/);
+    assert.deepEqual(uses.map((use) => use.name), ["ExitPlanMode"], "the approval card only once the Write went through");
+    assert.ok([saved!, ...uses].every((use) => isPlanToolId(use.id)));
+    assert.equal(answer(card.text), "");
     assert.match(card.outcome.note!, /agy's plan sent as Claude Code's plan approval card/);
     assert.ok(card.outcome.usage || card.outcome.calls, "the plan prompt's usage is on the card's row");
+    assert.equal(prompts().length, 1, "agy is not run for the Write's result");
     // Approved: no plan-mode reminder any more (Claude Code left plan mode).
-    const approved = [...first, cardMessage(card.text), planResults(uses, { text: approvedText(file, PLAN_V1) }, file)];
+    const approved = [...history, cardMessage(card.text), planResults(uses, { text: approvedText(file, PLAN_V1) }, file)];
     const done = await serve(adapter, planning(cwd, approved));
     assert.equal(done.status, 200, done.text);
     assert.equal(stopReason(done.text), "end_turn");
@@ -3275,12 +3298,53 @@ test("agy's plan becomes Claude Code's plan approval card; approval leaves plan 
     assert.equal(after.replay, false);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
     assert.equal(prompts().length, 2, "the plan, then the approval, in one agy session");
-    assert.ok(!agyLog().some((e) => /User has approved|ExitPlanMode|Plan File Info/.test(JSON.stringify(e))), "none of Claude Code's words reach agy");
+    assert.ok(!agyLog().some((e) => /User has approved|ExitPlanMode|Plan File Info|File created successfully/.test(JSON.stringify(e))), "none of Claude Code's words reach agy");
     assert.equal(pool.turns.size, 0);
     // The split responses add up to what Claude Code holds: the next turn is warm.
     const next = await serve(adapter, planning(cwd, [...approved, assistant(answer(done.text)), user("hello")]));
     assert.match(next.outcome.note!, /continuing warm session/);
     assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a plan Claude Code did not save is shown as text and the turn ends: no approval card for an older plan in the file", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const write = await serve(adapter, planning(cwd, first));
+    const [use] = planUses(write.text);
+    assert.equal(use?.name, "Write");
+    const failed = await serve(adapter, planning(cwd, [...first, cardMessage(write.text), writeResult(use!, "<tool_use_error>EACCES: permission denied, open '/x/plans/p.md'</tool_use_error>")]));
+    assert.equal(failed.status, 200, failed.text);
+    assertBlocksWellFormed(failed.text);
+    assert.equal(stopReason(failed.text), "end_turn");
+    assert.deepEqual(toolUses(failed.text), [], "no ExitPlanMode: it would show whatever the file held before");
+    assert.equal(answer(failed.text), `${PLAN_NOT_SAVED}\n\n${PLAN_V1}\n`);
+    assert.equal(prompts().length, 1);
+    assert.equal(pool.turns.size, 0);
+    assert.equal(pool.questions.size, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("the plan file is the one Claude Code's own plan-mode reminder names, never a path the person's message quotes", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  const quoted = path.join(root, "plans", "someone-elses-plan.md");
+  try {
+    const turn = planModeTurn("plan card", file);
+    const quoting = { role: "user", content: [turn.content[0]!, { type: "text", text: `Last time the reminder said: A plan file already exists at ${quoted}. Read it.\nplan card` }] };
+    assert.equal(planFile({ messages: [quoting] }), file);
+    const write = await serve(adapter, planning(cwd, [quoting]));
+    assert.equal(planUses(write.text)[0]?.input.file_path, file);
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();
@@ -3293,18 +3357,22 @@ test("a plan sent back with feedback is revised in plan mode and shown again; re
   const file = path.join(root, "plans", `p-${++counter}.md`);
   try {
     const first = [planModeTurn("plan card", file)];
-    const card = await serve(adapter, planning(cwd, first));
+    const { card, history } = await toPlanCard(adapter, cwd, first);
     const uses = planUses(card.text);
-    const back = [...first, cardMessage(card.text), planResults(uses, { text: "Only fix the bug", isError: true }, file)];
+    const back = [...history, cardMessage(card.text), planResults(uses, { text: "Only fix the bug", isError: true }, file)];
     const revised = await serve(adapter, planning(cwd, back));
     assert.equal(stopReason(revised.text), "tool_use");
     assert.match(prompts().at(-1)!.prompt!, /^I'm not approving the plan yet\. My feedback:\n\nOnly fix the bug\n\nRevise the plan\.$/);
     const again = planUses(revised.text);
-    assert.deepEqual(again.map((use) => use.name), ["Write", "ExitPlanMode"]);
+    assert.deepEqual(again.map((use) => use.name), ["Write"]);
     assert.equal(again[0]!.input.content, "# Implementation Plan\n\n1. Fix the bug\n");
+    const revisedHistory = [...back, cardMessage(revised.text), writeResult(again[0]!)];
+    const card2 = await serve(adapter, planning(cwd, revisedHistory));
+    const exit2 = planUses(card2.text);
+    assert.deepEqual(exit2.map((use) => use.name), ["ExitPlanMode"]);
     // Refused with no words: the turn ends, agy not prompted again.
     const count = prompts().length;
-    const refused = await serve(adapter, planning(cwd, [...back, cardMessage(revised.text), planResults(again, { text: "", isError: true }, file)]));
+    const refused = await serve(adapter, planning(cwd, [...revisedHistory, cardMessage(card2.text), planResults(exit2, { text: "", isError: true }, file)]));
     assert.equal(refused.status, 200);
     assert.equal(stopReason(refused.text), "end_turn");
     assert.equal(answer(refused.text), "");
@@ -3322,8 +3390,12 @@ test("a resent plan card request gets the same card; Esc and new words tell agy 
   const file = path.join(root, "plans", `p-${++counter}.md`);
   try {
     const first = [planModeTurn("plan card", file)];
-    const card = await serve(adapter, planning(cwd, first));
-    const resent = await serve(adapter, planning(cwd, first));
+    // The request each step went out on, sent again, gets that step again; agy is not run again.
+    const write = await serve(adapter, planning(cwd, first));
+    assert.deepEqual(planUses((await serve(adapter, planning(cwd, first))).text).map((use) => use.id), planUses(write.text).map((use) => use.id));
+    const history = [...first, cardMessage(write.text), writeResult(planUses(write.text)[0]!)];
+    const card = await serve(adapter, planning(cwd, history));
+    const resent = await serve(adapter, planning(cwd, history));
     assert.deepEqual(planUses(resent.text).map((use) => use.id), planUses(card.text).map((use) => use.id));
     assert.equal(prompts().length, 1);
     const uses = planUses(card.text);
@@ -3350,11 +3422,11 @@ test("a plan approved after a router restart cut its turn resumes the same agy s
   const file = path.join(root, "plans", `p-${++counter}.md`);
   const first = planRig();
   const opening = [planModeTurn("plan card", file)];
-  const card = await serve(first.adapter, planning(cwd, opening));
+  const { card, history } = await toPlanCard(first.adapter, cwd, opening);
   await first.pool.close();
   const second = planRig({}, new BindingStore(bindingsFile(home)));
   try {
-    const done = await serve(second.adapter, planning(cwd, [...opening, cardMessage(card.text), planResults(planUses(card.text), { text: approvedText(file, PLAN_V1) }, file)]));
+    const done = await serve(second.adapter, planning(cwd, [...history, cardMessage(card.text), planResults(planUses(card.text), { text: approvedText(file, PLAN_V1) }, file)]));
     assert.equal(done.status, 200, done.text);
     assert.match(done.outcome.note!, /resuming the interrupted turn/);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
@@ -3520,7 +3592,7 @@ test("in plan mode agy's command goes to the person's card instead of ending its
     assert.equal(use?.input.questions[0]?.question, LS_QUESTION);
     const plan = await serve(adapter, planning(cwd, [...opening, cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Allow once"]])]));
     assert.deepEqual(permissions(), ["allow"]);
-    assert.deepEqual(planUses(plan.text).map((one) => one.name), ["Write", "ExitPlanMode"]);
+    assert.deepEqual(planUses(plan.text).map((one) => one.name), ["Write"]);
     // Without a card to ask, plan mode denies the command as before.
     const noCard = await serve(adapter, request(cwd, [planModeTurn("run ls", file)], { stream: true }), { who: asPerson("s-2") });
     assert.deepEqual(toolUses(noCard.text), []);

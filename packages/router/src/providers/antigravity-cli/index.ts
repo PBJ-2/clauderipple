@@ -33,8 +33,8 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, planCalls, planFile, planReply,
-  planVerdict, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
+  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -670,8 +670,10 @@ type Asked = {
   calls: ToolCall[];
   /** A question's mapping back onto agy's schema; none for a task card. */
   mapping?: QuestionMapping;
-  /** A card Claude Code runs at once, with no one to answer it (a task card). */
+  /** A card Claude Code runs at once, with no one to answer it (a task card, or the Write of agy's plan before its approval card). */
   auto?: true;
+  /** The auto card is the Write of agy's plan into Claude Code's plan file; its approval card follows only once that succeeded. */
+  saving?: true;
   /**
    * A plan card: agy's prompt ended on its plan, which the card shows for approval; `answer` is that
    * prompt's end. `resume` then prompts agy again — to implement it, to revise it — or ends the turn.
@@ -1041,7 +1043,9 @@ export class AntigravityAgentAdapter {
     const answered = replies.length ? answeredTask(replies, personText(json.messages), cardQuestions(json.messages)) : undefined;
     // A task card's result whose turn is gone (the router restarted, the card was withdrawn): nothing of
     // the person's to tell agy, so it is told, in the router's words, to carry on where it was cut.
-    const taskResults = who.compaction ? [] : cardReplies(json.messages, isTaskToolId).filter((reply) => !consumed(reply.toolUseId));
+    // The Write of agy's plan before its approval card is one such card too (`isPlanToolId`; the
+    // approval card's own result is the person's verdict, `planReply` below).
+    const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id)).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
     const own = resume ? undefined : answered ?? extractTask(json.messages);
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
@@ -1109,7 +1113,7 @@ export class AntigravityAgentAdapter {
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
     const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...replies, ...taskResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []) } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
   }
 
   /**
@@ -1794,7 +1798,7 @@ export class AntigravityAgentAdapter {
         const ids = asked.calls.map((call) => call.id);
         const toolUseId = ids.at(-1)!;
         const asks = asked.mapping?.questions.length ?? 0;
-        const what = auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : "agy's open question";
+        const what = asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : "agy's open question";
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
@@ -1932,8 +1936,12 @@ export class AntigravityAgentAdapter {
         if (auto) {
           // Claude Code ran the task card; an error result (a tool it refused) changes nothing for agy.
           asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
-          if (!label.endsWith("; after a task card")) label = `${label}; after a task card`;
-          this.log.info(`agy ${this.name}: the task card's result came${woke.replies.some((one) => one.isError) ? " (an error, ignored)" : ""}; the turn goes on`);
+          if (asked.saving) {
+            this.log.info(`agy ${this.name}: Claude Code's result for the Write of agy's plan came${woke.replies.some((one) => one.isError) ? " (an error: the plan is shown as text)" : "; the plan approval card follows"}`);
+          } else {
+            if (!label.endsWith("; after a task card")) label = `${label}; after a task card`;
+            this.log.info(`agy ${this.name}: the task card's result came${woke.replies.some((one) => one.isError) ? " (an error, ignored)" : ""}; the turn goes on`);
+          }
         } else if (asked.plan) {
           // The person's verdict on the plan: `resume` prompts agy to implement or revise it, or ends the turn.
           const results = new Map(woke.replies.map((one) => [one.toolUseId, one]));
@@ -2371,30 +2379,58 @@ export class AntigravityAgentAdapter {
           }
           // agy's plan step ends with its plan written and its prompt over (measured, agy 1.5.27): the plan
           // goes out as Claude Code's approval card, and the person's verdict decides the next prompt.
+          // ExitPlanMode shows Claude Code's plan file, so the card is two steps: Claude Code writes agy's
+          // plan into that file (run at once, as a task card), and only once that Write succeeded does
+          // ExitPlanMode go out. A Write that failed would leave an older plan in the file for the person
+          // to approve as agy's: the plan is shown as text instead and the turn ends.
           const host = planned ? planCard() : undefined;
           if (host && planned) {
             const text = planText(planned);
             planned = undefined;
-            const calls = planCalls(host.file, text);
-            const exitId = calls.at(-1)!.id;
-            let verdict: PlanVerdict = { kind: "rejected" };
+            const write = planWriteCall(host.file, text);
+            const answer = event.answer;
+            let saved = false;
             shown = undefined;
             reply.endStep();
             return {
-              kind: "question", calls, plan: { text, answer: event.answer }, respond: () => {}, ended: ended.promise,
-              results: (results) => { verdict = planVerdict(results.get(exitId), text); },
+              kind: "question", calls: [write], auto: true, saving: true, respond: () => {}, ended: ended.promise,
+              results: (results) => {
+                const result = results.get(write.id);
+                saved = !!result && !result.isError;
+              },
               resume: async (next, nextSignal) => {
-                end();
-                if (nextSignal.aborted) return { kind: "cancelled", settled: true };
-                const again = (words: string): Promise<TurnEnd> =>
-                  this.prompt(session, [{ type: "text", text: words }], next, nextSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard);
-                if (verdict.kind === "approved") {
-                  await host.approve(nextSignal);
-                  return again(approvedPrompt(verdict.edited));
+                reply = next;
+                signal = nextSignal;
+                if (nextSignal.aborted) {
+                  end();
+                  return { kind: "cancelled", settled: true };
                 }
-                if (verdict.feedback) return again(revisePrompt(verdict.feedback));
-                // Refused with nothing to say: the turn ends here, agy not prompted.
-                return { kind: "done", answer: { stopReason: "end_turn" } };
+                if (!saved) {
+                  end();
+                  this.log.warn(`agy ${this.name}: Claude Code did not save agy's plan into its plan file; the plan is shown as text, not on the approval card`);
+                  const gap = !next.text ? "" : next.text.endsWith("\n\n") ? "" : next.text.endsWith("\n") ? "\n" : "\n\n";
+                  next.push(`${gap}${PLAN_NOT_SAVED}\n\n${text}\n`);
+                  return { kind: "done", answer };
+                }
+                const exit = planExitCall();
+                let verdict: PlanVerdict = { kind: "rejected" };
+                return {
+                  kind: "question", calls: [exit], plan: { text, answer }, respond: () => {}, ended: ended.promise,
+                  results: (results) => { verdict = planVerdict(results.get(exit.id), text); },
+                  resume: async (after, afterSignal) => {
+                    end();
+                    if (afterSignal.aborted) return { kind: "cancelled", settled: true };
+                    const again = (words: string): Promise<TurnEnd> =>
+                      this.prompt(session, [{ type: "text", text: words }], after, afterSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard);
+                    if (verdict.kind === "approved") {
+                      await host.approve(afterSignal);
+                      return again(approvedPrompt(verdict.edited));
+                    }
+                    if (verdict.feedback) return again(revisePrompt(verdict.feedback));
+                    // Refused with nothing to say: the turn ends here, agy not prompted.
+                    return { kind: "done", answer: { stopReason: "end_turn" } };
+                  },
+                };
               },
             };
           }

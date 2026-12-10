@@ -182,38 +182,65 @@ export function isPlanToolId(id: unknown): boolean {
 }
 
 const PLAN_FILE = /(?:create your plan at|A plan file (?:already )?exists at)\s+(.+?\.md)(?=[\s.,;:)]*(?:\s|$))/gm;
+const PLAN_REMINDER = /\bPlan mode (?:is |still )?active\b|## Plan File Info:/;
 
-/** Every text Claude Code put in the request: its system prompt and each message's text. */
-function requestTexts(json: { system?: unknown; messages?: unknown }): string[] {
-  const texts: string[] = [];
-  const collect = (content: unknown): void => {
-    if (typeof content === "string") texts.push(content);
-    else if (Array.isArray(content)) for (const block of content as Block[]) if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
-  };
-  collect(json.system);
-  if (Array.isArray(json.messages)) for (const message of json.messages as Message[]) collect(message?.content);
-  return texts;
+/**
+ * Claude Code's own plan-mode reminders in the request, oldest first: in its system prompt, its `system`
+ * messages, and the `<system-reminder>` blocks that open a user message's text block (where Claude Code
+ * puts them; the person's words are a block of their own). A text that only quotes a reminder or a plan
+ * path is not one.
+ */
+function planReminders(json: { system?: unknown; messages?: unknown }): string[] {
+  const out: string[] = [];
+  const texts = (content: unknown): string[] => typeof content === "string" ? [content]
+    : Array.isArray(content) ? (content as Block[]).filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string) : [];
+  for (const text of texts(json.system)) if (PLAN_REMINDER.test(text)) out.push(text);
+  if (Array.isArray(json.messages)) {
+    for (const message of json.messages as Message[]) {
+      if (message?.role === "system") {
+        for (const text of texts(message.content)) if (PLAN_REMINDER.test(text)) out.push(text);
+      } else if (message?.role === "user") {
+        for (const text of texts(message.content)) {
+          // Only reminders at the very start of the block, one after another.
+          let rest = text;
+          for (;;) {
+            const opening = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>/.exec(rest);
+            if (!opening) break;
+            if (PLAN_REMINDER.test(opening[0])) out.push(opening[0]);
+            rest = rest.slice(opening[0].length);
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**
  * Claude Code's plan file for this session, named in its plan-mode reminder ("## Plan File Info: No
  * plan file exists yet. You should create your plan at <path> using the Write tool.", or "A plan file
- * already exists at <path>"; measured on 2.1.339): the newest such mention. ExitPlanMode shows that
- * file. Undefined unless it is an absolute path.
+ * already exists at <path>"; measured on 2.1.339): the newest reminder that names one. ExitPlanMode
+ * shows that file. A path in any other text (the person's message quoting another plan) is never taken.
+ * Undefined unless it is an absolute path.
  */
 export function planFile(json: { system?: unknown; messages?: unknown }): string | undefined {
   let found: string | undefined;
-  for (const text of requestTexts(json)) for (const match of text.matchAll(PLAN_FILE)) found = match[1];
+  for (const text of planReminders(json)) for (const match of text.matchAll(PLAN_FILE)) found = match[1];
   return found && (found.startsWith("/") || /^[A-Za-z]:[\\/]/.test(found)) ? found : undefined;
 }
 
-/** The plan card: Claude Code writes agy's plan into its plan file, then shows it for approval (ExitPlanMode reads that file). */
-export function planCalls(file: string, plan: string): ToolCall[] {
-  return [
-    { id: planToolId(), name: "Write", input: { file_path: file, content: plan.endsWith("\n") ? plan : `${plan}\n` } },
-    { id: planToolId(), name: "ExitPlanMode", input: {} },
-  ];
+/** The plan card's first step: Claude Code writes agy's plan into its plan file (ExitPlanMode shows that file). */
+export function planWriteCall(file: string, plan: string): ToolCall {
+  return { id: planToolId(), name: "Write", input: { file_path: file, content: plan.endsWith("\n") ? plan : `${plan}\n` } };
 }
+
+/** The plan card's second step, only once that Write succeeded: ExitPlanMode, the approval card. */
+export function planExitCall(): ToolCall {
+  return { id: planToolId(), name: "ExitPlanMode", input: {} };
+}
+
+/** What the person reads above agy's plan when Claude Code did not save it into its plan file, so no approval card can show it. */
+export const PLAN_NOT_SAVED = "Claude Code could not save this plan into its plan file, so it is shown here instead of on the plan approval card. To go ahead, leave plan mode and ask for it to be implemented; to change it, reply with what to change.";
 
 /** What the person decided on the plan card. */
 export type PlanVerdict =
@@ -298,21 +325,24 @@ export function planReply(messages: unknown): { exitId: string; result: { text: 
   type Use = { type?: unknown; id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown };
   const results = (list[at]!.content as Use[]).filter((block) => block?.type === "tool_result" && isPlanToolId(block.tool_use_id));
   if (!results.length) return undefined;
+  // ExitPlanMode in the newest assistant message before; the plan it shows is the newest Write of the
+  // card's own before it (the response before, since the Write goes out first on its own).
   let exitId: string | undefined;
-  let written = "";
-  for (let i = at - 1; i >= 0 && !exitId; i--) {
+  let written: string | undefined;
+  for (let i = at - 1; i >= 0 && written === undefined; i--) {
     if (list[i]?.role !== "assistant" || !Array.isArray(list[i]!.content)) continue;
-    for (const block of list[i]!.content as Use[]) {
+    for (const block of (list[i]!.content as Use[]).slice().reverse()) {
       if (block?.type !== "tool_use" || !isPlanToolId(block.id)) continue;
-      if (block.name === "ExitPlanMode") exitId = block.id as string;
-      if (block.name === "Write") written = String((block.input as { content?: unknown } | undefined)?.content ?? "");
+      if (block.name === "ExitPlanMode" && !exitId) exitId = block.id as string;
+      if (block.name === "Write" && exitId && written === undefined) written = String((block.input as { content?: unknown } | undefined)?.content ?? "");
     }
+    if (!exitId) break;
   }
   const exit = results.find((block) => block.tool_use_id === exitId);
   if (!exitId || !exit) return undefined;
   const text = typeof exit.content === "string" ? exit.content
     : Array.isArray(exit.content) ? (exit.content as Block[]).map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
-  return { exitId, result: { text, isError: exit.is_error === true }, written };
+  return { exitId, result: { text, isError: exit.is_error === true }, written: written ?? "" };
 }
 
 // ---- The person's permission mode ------------------------------------------------------------
