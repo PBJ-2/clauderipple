@@ -211,7 +211,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
-// "ask", "ask twice", "ask many" (agy's question: `elicitation/create` when the client advertises it);
+// "ask", "ask twice", "ask many", "ask generic" (agy's question: `elicitation/create` when the client advertises it);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -739,7 +739,8 @@ async function plainAgent() {
           }
           case "ask":
           case "ask twice":
-          case "ask many": {
+          case "ask many":
+          case "ask generic": {
             // agy's ask_question (agy 1.5.27, measured 2026-12-09): with elicitation advertised it is an
             // `elicitation/create` request in form mode, one `q1` per question as a titled single choice
             // beside a free-text `q1_other`; without it, the question as chat text and the turn ends.
@@ -752,6 +753,11 @@ async function plainAgent() {
               q1_other: { type: "string", title: "Other" },
             } };
             const many = { type: "object", properties: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`q${n}`, { type: "string", title: `Question ${n}?`, oneOf: [{ const: "1", title: "yes" }, { const: "2", title: "no" }] }])) };
+            // agy's own message only counts the questions; the field's title is the question (agy 1.5.27).
+            const target = { type: "object", properties: {
+              q1: { type: "string", title: "Choose a deployment target", oneOf: [{ const: "1", title: "staging" }, { const: "2", title: "production" }] },
+              q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Choose a deployment target" },
+            } };
             const elicit = (message, requestedSchema) => new Promise((resolve) => {
               const reqId = nextRequest++;
               permissions.set(reqId, resolve);
@@ -765,7 +771,9 @@ async function plainAgent() {
               break;
             }
             void (async () => {
-              const first = await elicit("Which color should I use?", scenario === "ask many" ? many : color);
+              const first = scenario === "ask generic"
+                ? await elicit("The agent has 1 question.", target)
+                : await elicit("Which color should I use?", scenario === "ask many" ? many : color);
               log({ elicitation: first ?? null });
               if (!running || running.id !== id) return;
               let second;

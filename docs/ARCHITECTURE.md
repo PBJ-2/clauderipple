@@ -3018,7 +3018,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   offers AskUserQuestion and the schema fits (1–4 questions, 2–4 distinct options each), the open block
   is closed, a `tool_use` AskUserQuestion (id `toolu_agyq_<24 hex>`) is streamed and the response ends
   `stop_reason: tool_use`; the request's row carries agy's calls so far. Each `qN` is a question (its
-  `description`, else a question-like `title`, else agy's message; a duplicate gets " (n)"), its header
+  `description`, else a question-like `title`, else agy's message — never agy's bare count "The agent
+  has 1 question." over a field's `title`; a duplicate gets " (n)"), its header
   the title if ≤12 characters, else the question cut at a word to 11 + "…"; a `qN_other` rides with its
   choice (Claude Code's own "Other" box); an `array` of choices is `multiSelect`; a boolean is Yes/No;
   a bare string or number field is a `kind: "text"` question where the host's schema has `kind`, else

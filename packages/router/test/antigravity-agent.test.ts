@@ -2349,3 +2349,19 @@ test("a compaction while agy's question waits does not wait for it, and the answ
     await pool.close();
   }
 });
+
+test("a single question whose agy message only counts the questions is asked by its field's title", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const TARGET = "Choose a deployment target";
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask generic")]));
+    const [use] = toolUses(card.text);
+    assert.deepEqual(use!.input.questions.map((q) => [q.question, q.options?.map((o) => o.label)]), [[TARGET, ["staging", "production"]]]);
+    const answered = await serve(adapter, asking(cwd, [user("ask generic"), cardMessage(card.text), answeredResult(use!.id, [[TARGET, "production"]])]));
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+    assert.equal(stopReason(answered.text), "end_turn");
+  } finally {
+    await pool.close();
+  }
+});
