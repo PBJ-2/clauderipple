@@ -257,8 +257,11 @@ export class WorkerBridge {
       }
     }
     const now = Date.now();
+    // Read, not taken: the response carrying a report can be lost (agy's MCP call timed out or its
+    // connection dropped before the write), and agy's retry must find the report again. A report stays
+    // readable by its job id for `resultRetentionMs` after the worker finished.
     return unique.map((jobId): WorkerWaitResult => {
-      const done = this.takeCompleted(session, jobId);
+      const done = this.completed.get(session)?.get(jobId);
       if (done) return { kind: "done", jobId, spec: done.spec, outcome: done.outcome };
       const entry = this.jobs.get(jobId);
       if (entry && entry.offer.session === session) {

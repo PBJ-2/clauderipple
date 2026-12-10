@@ -401,6 +401,41 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
   }
 });
 
+test("a wait_workers response lost on its way to agy does not use up the report: the retry gets it", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 200 });
+  const mcp = await openWorkerMcp({ bridge, session: "s-lost", cwd: "/work", waitMs: 2_000 });
+  const turn = new AbortController();
+  mcp.setTurn({ signal: turn.signal });
+  let finish!: () => void;
+  const finished = new Promise<void>((r) => { finish = r; });
+  const stopMod = startFakeMod(bridge, "s-lost", async (job) => {
+    await finished;
+    return { ok: true, status: "completed", text: `REPORT:${job.description}` };
+  });
+  const rpc = async (params: Record<string, unknown>, signal?: AbortSignal) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }), ...(signal ? { signal } : {}) });
+    return r.json() as Promise<{ result?: { content?: { text: string }[]; isError?: boolean } }>;
+  };
+  try {
+    const started = bridge.start("s-lost", { description: "Audit", task: "Audit it" }, turn.signal);
+    // agy's wait call goes away just as the worker finishes: its response is never read.
+    const lost = new AbortController();
+    const first = rpc({ name: "wait_workers", arguments: { job_ids: [started.jobId] } }, lost.signal).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 50));
+    finish();
+    await started.promise;
+    lost.abort();
+    await first;
+    const retried = await rpc({ name: "wait_workers", arguments: { job_ids: [started.jobId] } });
+    assert.equal(retried.result?.isError, false);
+    assert.match(retried.result?.content?.[0]?.text ?? "", /REPORT:Audit/);
+  } finally {
+    stopMod();
+    mcp.close();
+    bridge.close();
+  }
+});
+
 test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
   assert.equal(isWorkerMcpPermission({
     sessionId: "s",
@@ -471,8 +506,12 @@ test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes w
     assert.match(waitedText, /done:Slow/);
     assert.equal(bridge.hasInflight("s-long"), false);
 
-    // 3. Re-querying an already-collected or unknown job_id reports missing cleanly
-    const missing = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    // 3. A retried wait for an already-reported job gets its report again (the first response may have
+    // been lost on its way to agy); an unknown job_id reports missing cleanly.
+    const again = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    assert.equal(again.result?.isError, false);
+    assert.match(again.result?.content?.[0]?.text ?? "", /done:Slow/);
+    const missing = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: ["wk_0000000000000000"] } });
     assert.equal(missing.result?.isError, true);
     assert.match(missing.result?.content?.[0]?.text ?? "", /status: missing/);
 
