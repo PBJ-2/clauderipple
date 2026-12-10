@@ -2713,7 +2713,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   that may never have reached agy's conversation, and continuing it with only "resume" would lose the
   task, so its record stays unmarked and the resume note replays the whole conversation, original task
   included ("turn cut before agy acknowledged its prompt" in the log). Any other resume note replays
-  with the note as the task.
+  with the note as the task. **A new message after Esc (2026-12-11)** continues the cut session the same
+  way: when the record is marked `interrupted` and the request's history, its partial reply and Claude
+  Code's "[Request interrupted by user]" notes dropped (`withoutStoppedReply`), matches it, agy gets
+  "(The person stopped your previous turn before it finished. Check what already ran before repeating
+  any step.)" and the person's message (`afterStopTask`; Claude Code's stop note is not passed on), warm
+  or reopened after a restart (`new message after the person stopped the turn (…)` in the log). Before,
+  every Esc then a message replayed 200k–770k tokens uncached into a fresh session (router.log 12-11
+  00:56:08, saju-app). A turn cut before agy took it in still replays.
 - **Instruction files (2026-12-10, owner decision).** agy follows the person's CLAUDE.md files as Claude
   does: that is the reason to use it in the Claude Code app. *Measured* (Claude Code 2.1.339 `claude -p`,
   clean environment, a temp home and project, a local recording endpoint): the files ride in the first
@@ -2874,7 +2881,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   anyway is logged (`agy started a subagent of its own …`). **Workers through the bridge** (`ripple`
   MCP → `/api/mod/worker-jobs` → the mod's `$.agent.spawn`) are real Claude Code subagents: the mod
   records each in its `agents` list when it spawns it (register.tsx `runBridgedWorkerJob`) and ends
-  it on `turn.complete`, so they are listed in the Agents pane like any subagent.
+  it on `turn.complete`, so they are listed in the Agents pane like any subagent. **No wall-clock cap
+  (2026-12-11):** a claimed worker is given up only after `stallMs` (30 min) with no progress, measured
+  from its last progress: the mod's poll carries each running worker's tool-call count
+  (`progress=<jobId>:<n>`), and a changed count is progress (an older mod sends none: measured from the
+  claim). The result then says "Worker stopped after 30 minutes with no progress …", status `stopped`.
+  Before, every job was cancelled 30 min after its claim: an Opus worker failed at 29m59s after 225
+  tool calls while still working (saju-app, 2026-12-11). A stopped turn or session cancels its jobs at
+  once, as before.
   **Allowed (`nativeSubagents: true`, off unless exactly `true`; config validation rejects a
   non-boolean).** The owner (2026-12-10): a blanket block is wrong — agy has orchestration of its own
   (its picker offers `gemini-pro-orchestrator`, `-neon`, `-argon`) and the person may want it; when
@@ -2887,7 +2901,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   them" (workers.ts `workerMcpInstructions`/`workerMcpTools`, transcript.ts `eagerDelegationPrompt`).
   All three follow the process, not the config at the moment: a warm process started under the other
   setting is killed at the next turn and the conversation's agy session restored in a new one
-  (resume, no replay). *Measured* (agy 1.5.28, Gemini 4 Hydrogen low, two runs 2026-12-10, temp
+  (resume, no replay). Killing it also ends the background commands agy left running in that process;
+  left as is, since the setting is changed rarely and on purpose (red-team 2026-12-11). *Measured* (agy 1.5.28, Gemini 4 Hydrogen low, two runs 2026-12-10, temp
   folder): `brain/<parent>/.system_generated/subagents/<child>.json` appears 0.1–0.3 s after the
   call: `{conversationId, subagentDescriptor: {typeName ("self"), role}, state, spawnStepIndex,
   workspaceUris}`; its `state` stays `SUBAGENT_STATE_ALIVE` after the child goes idle and after a
@@ -2908,11 +2923,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   then carries `native: [...]` (absent for a session with none noted): per child its id, parent,
   provider, role, typeName, model and effort (split from agy's id), state (`running`; `done` on the
   idle step; `stopped` when the cancel notice or the process end comes after its last step, 2 s
-  slack), startedAt/endedAt (spawn record mtime or first step; transcript mtime), tool calls, its
+  slack, **and after its spawn record appeared** — an earlier notice was another turn's: red-team
+  2026-12-11, a child spawned within 2 s of the person's Stop showed as stopped while it ran),
+  startedAt/endedAt (spawn record mtime or first step; transcript mtime), tool calls, its
   latest `toolSummary` while running, the prompt and the report (its last message to the parent, else
   the idle notice, else its last words; 4,000 characters each), newest 24. Nothing watches between
-  polls: each poll reads the folder, the transcript incrementally from its last offset (1 MiB per
-  poll at most). The mod (worker-bridge.ts `parseBridgeNative`/`withNativeAgents`) keeps each as an
+  polls: each poll lists the spawn records, orders them by when they appeared (mtime, taken once) and
+  reads only the newest 24 (each record's JSON once), each transcript incrementally from its last
+  offset (1 MiB per poll at most), and the parent's messages only while one of its listed children
+  runs. A finished child (done or stopped) keeps its record, read again only when its transcript grows
+  (agy woke it) or its parent's session is reopened (2026-12-11: every finished child was read again
+  every second). The mod (worker-bridge.ts `parseBridgeNative`/`withNativeAgents`) keeps each as an
   agent record `agy:<child>` (type `antigravity:<typeName>`, stopped → `killed`, `native: {prompt,
   report}`), polls on past the turn while one runs, and settles a running one the router no longer
   lists as killed (a router restart takes agy's processes with it). Opened in the pane it is not
@@ -2942,24 +2963,38 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     client left just as agy finished), and is refused after a cut or a router restart (409,
     `x-should-retry: false`, "this request was already handed to agy, and …"). A prompt agy never took in
     leaves the retry free. Before, a retry after a finished turn replayed ("history changed") and one
-    after a cut replayed as "previous turn interrupted": agy ran its commands and edits again.
+    after a cut replayed as "previous turn interrupted": agy ran its commands and edits again. A retry
+    is an identical request within `retryWindowMs` (120 s) of agy taking it in or of its turn's end
+    (`answeredAt` on the record, `at` in `pool.answered`): requests.jsonl 2026-12-08..12-11 shows Claude
+    Code's retries 0–1 s after a 529/502/drop and 9–17 s after a 429 (n=15, none later). The same
+    request later is the person's rerun after a rewind, and runs.
   - *Stop.* `steerStop` withdraws whatever card agy's turn waits behind (task list, `update_plan`,
     question, plan, permission, relayed call, steer point), as at its deadline: agy is told the card was
     cancelled, its prompt cancelled, its workers stopped, and the conversation as Claude Code holds it
     continues the session. Before, only a held turn and a steer point were let go; behind a list-only
-    card agy worked on for up to 30 min after the person's Esc. A plain socket close is unchanged.
+    card agy worked on for up to 30 min after the person's Esc. A plain socket close is unchanged. The
+    mod names the Claude Code turn it stops (`turnId`, also reported with the permission mode and kept
+    on each card): a stop for an earlier turn arriving late never withdraws the next turn's card.
   - *Replay of Claude's tool work.* `shownHistory` tells every native tool call (any id that is not
     the router's) in the router's words: "The assistant ran the tool Bash (command: …)." and "Bash
     returned: …", inputs bounded to 300 characters, results to 2,000, reminders removed; and Claude
     Code's `<task-notification>` (a `system` message of its own) only as "A background agent (summary)
     ended: status. Its report: …" (4,000). Nothing becomes a call, and the digest (`historyOf`) is
     unchanged. Evidence: Claude session 64e1fabb handed to agy session 714e3a9b on 2026-12-09 with 13
-    tool results; agy's 8,343-character opening prompt had none.
+    tool results; agy's 8,343-character opening prompt had none. A result is reduced to the tool's own
+    output (red-team 2026-12-11: Claude Code's sentences around results reached agy): a card's
+    (AskUserQuestion, ExitPlanMode) is the person's answers or plan verdict only; bookkeeping tools
+    (TodoWrite, TaskCreate, TaskUpdate, EnterPlanMode) and Agent/Task calls tell no result text; any
+    other result drops Claude Code's harness wrappers (file-state notes, Edit's `cat -n` preface,
+    `<persisted-output>`, `<tool_use_error>`, refusal, interruption, rule and hook notices).
   - *A finished answer whose prompt never ended.* At the watchdog, before failing the turn as silent,
     `finishedAnswer` reads agy's own transcript (`<brain>/<session>/.system_generated/logs/
-    transcript_full.jsonl`): when the newest prompt's (a USER_INPUT no earlier than the prompt, to the
-    second) last PLANNER_RESPONSE is the model's, DONE, with text and no tool call, its unsent part
-    (`unstreamed`) goes out and the turn ends `end_turn`; agy's prompt is still cancelled. Evidence:
+    transcript_full.jsonl`): when the newest prompt's last PLANNER_RESPONSE is the model's, DONE, with
+    text and no tool call, its unsent part (`unstreamed`) goes out and the turn ends `end_turn` (its
+    images card first, as at a normal end); agy's prompt is still cancelled. The prompt's steps are
+    those past `transcriptMark`, the file's length when the prompt was sent (red-team 2026-12-11: a
+    to-the-second time bound let the previous turn's answer through); the unsent part is found by
+    comparing agy's raw text (`Reply.rawText`) with the transcript's, both before link rewriting. Evidence:
     brain ac87b8e7 step 144 (DONE, 1,687 chars) at 18:28:20 KST on 2026-12-09 with background tasks still
     RUNNING; the turn failed as "agy silent 600s" at 18:38. Not checked earlier than the watchdog: in the
     same transcript a mid-turn response without a tool call was followed by more work 65 s later.
@@ -3152,7 +3187,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   task card agy works on past, its workers running), so neither `/compact` nor a summary request can go
   to agy's prompt: the summary is written from the transcript in a throwaway session as before (label
   `… works on past its task list card` for a task card, `… waits for the person's answer` for the
-  others), and agy's own `/compact` is **owed** (`pool.compactOwed`, memory only). Until it runs, every
+  others), and agy's own `/compact` is **owed** (`pool.compactOwed`, memory only) — only once that
+  summary reached Claude Code (red-team 2026-12-11: a failed summary left agy's context to be compacted
+  for a compaction Claude Code never made). Until it runs, every
   response of that conversation tells Claude Code the size of the request it sent (`estimateTokens`),
   not agy's `used`: agy's context is still the whole conversation, which Claude Code no longer holds,
   and telling it made Claude Code compact again at once (incident 2026-12-10, session 23f5de54: 145 s
@@ -3229,6 +3266,30 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   end comes (an unfinished link is then plain text). **`reply.text` is the rewritten text** (plus the
   raw held tail until settled; `flush` runs before the digest is taken), because that is what Claude
   Code sends back as the assistant turn, so the warm-continuation digest matches.
+  **Deliverables (2026-12-11).** agy saves what it makes (images, notes) in its brain folder
+  (`~/.gemini/antigravity-cli/brain/<conversation>/…`) and links there; the desktop app's file pane
+  opens only the session's folders and showed "outside the working directory". A link (markdown link or
+  image, `file://` URL or autolink, a path alone in backticks) to a local regular file outside the
+  session's openable folders (cwd, added folders, `~/.claude/plans`, the scratchpad) — wherever it is,
+  not keyed on agy's brain path — is copied into `<scratchpad>/agy-deliverables/` (`deliverables.ts`;
+  the scratchpad as Claude Code's environment text names it, read on the router's side only) and points
+  at the copy, titled with the original path (the scratchpad is cleared on reboot). A changed source is
+  copied again; another file of the same name gets `-<hash8>`. Never copied: links, files over 50 MB,
+  `~/.ssh`, `~/Library/Keychains`, `~/Documents/앱 키 보관`, `~/.clauderipple`, any `.env` path,
+  `*.pem|p8|p12|jks|key`. Without a scratchpad the copy goes to `<cwd>/.agy-artifacts/` only if git
+  ignores it; else the link stays. A replay tells agy only the copy's name. **Images in the conversation
+  (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
+  and the phone reads from the transcript (packages/remote `sessionFileTool`). At the end of agy's answer
+  (also one recovered from agy's transcript) the router issues one real `SendUserFile` tool_use
+  (`toolu_agyf_…`, `{files, status: "normal", display: "render", caption}`) with the images the answer
+  linked (png/jpg/jpeg/gif/webp, at most 8; svgs beside them), copies or files in the folder alike, when
+  the request offers the tool and the mode is not plan. Claude Code runs and records it as Claude's own;
+  its result ends the turn and never reaches agy (a late one ends the turn, agy not run); a new message,
+  a Stop or no result in `taskCardMs` drops it quietly, agy's session untouched; an image goes again in
+  the same conversation only once it changed. Not verified: whether the phone host accepts the current
+  scratchpad layout (`<tmp>/claude-<uid>/s/<12 digits>/scratchpad`); it serves only cwd, added folders
+  and `<tmp>/claude-<uid>/<slug>/<session id>`, so a scratchpad copy may show there as a refused file
+  card, as Claude's own scratchpad files do.
   **Live step (2026-12-09).** The
   Claude app shows a thinking block only as "thinking…", so a 2.5-minute turn looked idle. A main-session
   turn (not a worker's, not a compaction) also keeps its current step — the last progress line, a plan's
@@ -3897,8 +3958,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     newest message begins with the cut message's blocks and adds more (`addedAfter`; the last text block
     may go on past the cut one's text; an interrupt note is not a resend) continues the turn as its
     response, the added words and images steering the running prompt. Anything else, the wait's end, or
-    the mod's stop (`{session, stop: true}` at `session.stop` and at the phone's Stop, which raises no
-    `session.stop`) cancels agy as before, the record left interrupted. `handle` gives a resend that
+    the mod's stop (`{session, stop: true, turnId}` at `session.stop` and at the phone's Stop, which raises no
+    `session.stop`; a stop naming another turn than the one running, a late Stop, is ignored; an older
+    mod's stop without `turnId` acts as before) cancels agy as before, the record left interrupted. `handle` gives a resend that
     arrives before the router saw the old request leave up to 2 s to be held. After a cut (no signal: an
     older mod, the wait over), the record keeps the cut message's blocks (`Binding.cut`), and a merged
     resend with the same history continues the session warm with only the added words, told in the
@@ -4468,6 +4530,16 @@ provider:
 | A refused restore (rate limit, sign-in) left the process pooled as the conversation's warm session; the next turn's prompt failed (2026-12-11 audit) | §4d-iii "Claude parity" (*A refused restore*): the session id is cleared on refusal and the process stopped; the disk binding stays. |
 | A /model switch at the plan's approval ran the implementation on the old model (2026-12-11 audit) | §4d-iii "Claude parity" (*A model switch at the plan's approval*): the verdict's request sets agy's model and effort first. |
 | A router restart forgot the task book: the next list created every task again and the app's list restarted as `first_task` (2026-12-11 audit) | §4d-iii "Claude parity" (*The task list across a restart*): the book is rebuilt from the history's task cards and results. |
+| A replay of Claude's tool work handed agy Claude Code's own sentences around tool results (AskUserQuestion's "Your questions have been answered…", ExitPlanMode's, TodoWrite's, Edit's `cat -n` preface, file-state notes; red-team 2026-12-11) | §4d-iii "Claude parity" (*Replay of Claude's tool work*): a card's result is the person's answers or verdict only, bookkeeping and agent tools tell no result text, other results drop the harness wrappers. |
+| The watchdog's recovery could deliver the previous turn's finished answer when the new prompt went out within a second or two of it (red-team 2026-12-11) | §4d-iii (*A finished answer whose prompt never ended*): only transcript steps past the length recorded when the prompt was sent (`transcriptMark`) count. |
+| A recovered answer whose file link had been rewritten while streaming was delivered whole a second time (the rewritten text never matched agy's raw transcript; red-team 2026-12-11) | Same entry: the unsent part is found by comparing agy's raw text (`Reply.rawText`) with the transcript's. |
+| A late Stop for a finished turn withdrew the next turn's card (red-team 2026-12-11) | §4d-iii "Steering", *Stop*: the mod names the turn it stops (`turnId`); a stop for another turn is ignored. |
+| An identical request long after a turn (the person rerunning after a rewind) was refused as a retry (red-team 2026-12-11) | *Retries*: a retry is an identical request within `retryWindowMs` (120 s), from requests.jsonl's retry gaps. |
+| agy's own `/compact` was owed even when the throwaway summary failed, compacting agy's context for a compaction Claude Code never made (red-team 2026-12-11) | "Compaction", *While a card is out*: owed only once the summary reached Claude Code. |
+| A native child spawned within 2 s after an older stop notice showed as stopped while it ran; every finished native child was read again every second (red-team 2026-12-11) | "Native subagents": a notice applies only to children spawned before it; only the newest 24 spawn records are read, finished ones cached. |
+| agy's deliverables (images in its brain folder) could not be opened from its answer in the Claude app, and were not shown inline as Claude's images are (owner, 2026-12-11) | "Rendering", *Deliverables* and *Images in the conversation*: links outside the session folders are copied into the scratchpad (secret places never), and the answer ends with a router-made `SendUserFile` of its images. |
+| A delegated Opus worker was cancelled as failed at 29m59s after 225 tool calls while still working (saju-app, 2026-12-11) | "Workers through the bridge": no wall-clock cap; a worker is stopped only after 30 min without progress, and its result says so. |
+| Each Esc followed by a new message replayed the whole conversation (200k–770k tokens, uncached) into a fresh agy session (router.log 12-11 00:56:08) | "resuming the interrupted turn", *A new message after Esc*: the cut session continues with a note of the stop and the message. |
 
 ### Router-owned automatic updates (2026-10-21)
 
