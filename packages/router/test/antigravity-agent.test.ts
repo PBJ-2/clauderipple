@@ -2357,6 +2357,29 @@ test("a failure after agy only read and searched says nothing was changed and ma
   }
 });
 
+test("the retry a read-only failure advertises runs: it is not refused as already handed to agy (red-team 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const json = request(cwd, [user("read then break")]);
+    const first = await serve(adapter, json, { who: { session: "s-retry" } });
+    assert.notEqual(first.status, 200);
+    assert.match(first.text, /Send your message again to retry\./);
+    // Claude Code's retry (or the person's resend) of the identical request.
+    const again = await serve(adapter, json, { who: { session: "s-retry" } });
+    assert.notEqual(again.status, 409, again.text);
+    assert.doesNotMatch(again.outcome.note ?? "", /resent request/);
+    assert.match(again.text, /had only read and searched before this/, "agy ran it again");
+    // A failure after agy changed something still refuses the identical request.
+    const changed = request(cwd, [user("tool then warning then error")]);
+    await serve(adapter, changed, { who: { session: "s-retry-2" } });
+    const refused = await serve(adapter, changed, { who: { session: "s-retry-2" } });
+    assert.equal(refused.status, 409, refused.text);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("held warning text goes out before the error when the prompt then fails", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

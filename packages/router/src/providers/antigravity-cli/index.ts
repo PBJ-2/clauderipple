@@ -2128,18 +2128,32 @@ export class AntigravityAgentAdapter {
       mine.record = undefined;
       record();
     };
-    const settleTaken = (state: Exclude<AnsweredCard, { kind: "running" }>): void => {
+    /**
+     * `released`: the turn failed after agy only looked (read, searched), and the person was told to send
+     * the message again: the request and its cards are forgotten, on the record too, so that retry runs
+     * rather than getting a 409 (red-team 2026-12-11).
+     */
+    const settleTaken = (state: Exclude<AnsweredCard, { kind: "running" }>, released = false): void => {
       if (!taking) return;
       // A late answer agy never took in stays answerable: its resend is handed to agy, not refused.
-      const untaken = !!taking.record;
+      const untaken = !!taking.record || released;
       for (const id of [...taking.ids, requestKey(taking.hash)]) {
         if (taken().get(id)?.kind !== "running") continue;
         if (untaken) taken().delete(id);
         else taken().set(id, { ...state, at: Date.now() });
       }
-      // Its retry window runs from the turn's end too, also across a restart.
-      const now = untaken || !lockKey ? undefined : store.get(lockKey);
-      if (now?.answeredBy?.includes(taking.hash)) store.update(lockKey!, taking.sessionId, { answeredAt: stamped(now.answeredBy, now.answeredAt, taking.hash) });
+      const now = !lockKey ? undefined : store.get(lockKey);
+      if (released && now && !taking.record) {
+        const ids = taking.ids;
+        const hash = taking.hash;
+        const answered = now.answered?.filter((id) => !ids.includes(id));
+        const answeredBy = now.answeredBy?.filter((one) => one !== hash);
+        const answeredAt = now.answeredAt ? Object.fromEntries(Object.entries(now.answeredAt).filter(([one]) => one !== hash)) : undefined;
+        store.update(lockKey!, now.agySessionId, { answered: answered?.length ? answered : undefined, answeredBy: answeredBy?.length ? answeredBy : undefined, answeredAt: answeredAt && Object.keys(answeredAt).length ? answeredAt : undefined });
+      } else if (!untaken && now?.answeredBy?.includes(taking.hash)) {
+        // Its retry window runs from the turn's end too, also across a restart.
+        store.update(lockKey!, taking.sessionId, { answeredAt: stamped(now.answeredBy, now.answeredAt, taking.hash) });
+      }
       taking.changed.resolve();
       taking = undefined;
     };
@@ -2154,6 +2168,8 @@ export class AntigravityAgentAdapter {
      * means it only looked). Audit 2026-12-11: a failure after reads alone said files may have changed.
      */
     let mayHaveChanged = false;
+    /** The turn failed with nothing changed and the response says so: its request is not kept as taken (`settleTaken`). */
+    let released = false;
     /** The prompt went out; before that, every request was a bounded setup request (`AgySetupStalled`). */
     let prompting = false;
     /** The turn's model calls in agy's conversation database, read from just before the prompt. */
@@ -3178,6 +3194,8 @@ export class AntigravityAgentAdapter {
       }
       const failure = classifyAgyFailure(error, session?.stderr ?? "", this.timings.watchdogMs, model);
       this.log.warn(`agy ${this.name}: ${failure.note}${acted ? " after agy acted" : ""}: ${failure.message}`);
+      // agy changed nothing: the same request may run again (Claude Code's retry, the person's resend).
+      released = !mayHaveChanged;
       const scope = {
         ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}),
         ...(failure.modelUnavailable ? { modelUnavailable: failure.modelUnavailable } : {}),
@@ -3206,7 +3224,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, mayHaveChanged ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${mayHaveChanged ? "; agy had acted, not retried" : acted ? "; agy had only read" : ""}`, ...scope, ...spent };
     } finally {
-      settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" });
+      settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" }, released);
       this.pool.turns.delete(turn);
       watch?.stop();
       signal.removeEventListener("abort", onTurnDisconnect);
