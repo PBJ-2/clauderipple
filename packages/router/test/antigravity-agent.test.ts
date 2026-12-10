@@ -25,7 +25,10 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
-import { isRouterToolId, isTaskToolId, noteCreated, offeredTools, taskCalls, taskChanges, taskStatus, taskTools, todoCall } from "../src/providers/antigravity-cli/cards.ts";
+import {
+  approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteCreated, offeredTools, planCalls, planFile, planVerdict, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
+} from "../src/providers/antigravity-cli/cards.ts";
+import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -3152,6 +3155,193 @@ test("a question after a task card is its own card; both resume the one agy prom
     assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "1" } }]);
     assert.equal(prompts().length, 1);
   } finally {
+    await pool.close();
+  }
+});
+
+// ---- agy's plan as Claude Code's plan approval card (§4d-iii "Plan approval") --------------------
+
+const PLAN_V1 = "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug";
+/** Claude Code 2.1.339's plan-mode reminder, naming its plan file (measured; shortened). */
+const planModeTurn = (text: string, file: string) => ({ role: "user", content: [
+  { type: "text", text: `<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits.\n\n## Plan File Info:\nNo plan file exists yet. You should create your plan at ${file} using the Write tool.\nYou should build your plan incrementally.</system-reminder>` },
+  { type: "text", text },
+] });
+/** Claude Code's results for a plan card: the plan file written, then ExitPlanMode's own. */
+const planResults = (uses: { id: string; name: string }[], exit: { text: string; isError?: boolean }, file: string) => ({ role: "user", content: uses.map((use) => use.name === "Write"
+  ? { type: "tool_result", tool_use_id: use.id, content: `File created successfully at: ${file}` }
+  : { type: "tool_result", tool_use_id: use.id, content: exit.text, ...(exit.isError ? { is_error: true } : {}) }) });
+const approvedText = (file: string, plan: string) => `User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: ${file}\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n${plan}\n`;
+type PlanUse = { id: string; name: string; input: { file_path?: string; content?: string } };
+const planUses = (text: string): PlanUse[] => toolUses(text) as unknown as PlanUse[];
+
+/** A rig whose agy writes its plans into a brain folder of its own; a request in plan mode offering ExitPlanMode. */
+function planRig(timings: Partial<AgentTimings> = {}, store = new BindingStore(bindingsFile(home))) {
+  const brain = path.join(root, `brain-${++counter}`);
+  process.env.RIPPLE_TEST_AGY_BRAIN = brain;
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: { ...FAST, ...timings }, brain });
+  return { adapter, pool, store, brain };
+}
+const planning = (cwd: string, messages: unknown[]) => asking(cwd, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+
+test("plan card helpers: Claude Code's plan file, the card's calls, the person's verdict, agy's plan write", () => {
+  const file = "/Users/me/.claude/plans/quiet-river.md";
+  assert.equal(planFile({ messages: [planModeTurn("plan it", file)] }), file);
+  assert.equal(planFile({ messages: [{ role: "user", content: "A plan file already exists at /x/plans/a b.md. You can read it." }] }), "/x/plans/a b.md");
+  assert.equal(planFile({ messages: [{ role: "user", content: "create your plan at plans/rel.md" }] }), undefined, "only an absolute path");
+  const calls = planCalls(file, PLAN_V1);
+  assert.deepEqual(calls.map((call) => [call.name, call.input]), [["Write", { file_path: file, content: `${PLAN_V1}\n` }], ["ExitPlanMode", {}]]);
+  assert.ok(calls.every((call) => isPlanToolId(call.id) && isRouterToolId(call.id)));
+  assert.deepEqual(planVerdict({ text: approvedText(file, PLAN_V1), isError: false }, PLAN_V1), { kind: "approved" });
+  assert.deepEqual(planVerdict({ text: approvedText(file, `${PLAN_V1}\n3. Test it`), isError: false }, PLAN_V1), { kind: "approved", edited: `${PLAN_V1}\n3. Test it` });
+  assert.deepEqual(planVerdict({ text: "", isError: true }, PLAN_V1), { kind: "rejected" });
+  assert.deepEqual(planVerdict({ text: "Make it shorter", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Make it shorter" });
+  assert.deepEqual(planVerdict({ text: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nKeep the old API", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Keep the old API" });
+  assert.deepEqual(planVerdict({ text: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.", isError: true }, PLAN_V1), { kind: "rejected" });
+  assert.equal(approvedPrompt(), "I approved your plan. Go ahead and implement it.");
+  assert.match(revisePrompt("shorter"), /^I'm not approving the plan yet\. My feedback:\n\nshorter\n\nRevise the plan\.$/);
+  // agy 1.5.27 names the file `Path`; the older `TargetFile` still reads.
+  const brainFile = "/h/.gemini/antigravity-cli/brain/s1/implementation_plan.md";
+  assert.deepEqual(userFacingPlanFile({ Path: brainFile, Content: ` ${PLAN_V1} `, ArtifactMetadata: { UserFacing: true, RequestFeedback: true } }), { file: brainFile, content: PLAN_V1 });
+  assert.equal(userFacingPlan({ TargetFile: brainFile, Content: PLAN_V1 }), PLAN_V1);
+  assert.equal(userFacingPlan({ Path: brainFile.replace("implementation_plan", "walkthrough"), Content: PLAN_V1 }), undefined);
+});
+
+test("agy's plan becomes Claude Code's plan approval card; approval leaves plan mode and the same agy session implements it", async () => {
+  const { adapter, pool, store } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const card = await serve(adapter, planning(cwd, first));
+    assert.equal(card.status, 200, card.text);
+    assertBlocksWellFormed(card.text);
+    assert.equal(stopReason(card.text), "tool_use");
+    const uses = planUses(card.text);
+    assert.deepEqual(uses.map((use) => use.name), ["Write", "ExitPlanMode"]);
+    assert.deepEqual(uses[0]!.input, { file_path: file, content: `${PLAN_V1}\n` }, "the plan as agy's file holds it, into Claude Code's plan file");
+    assert.ok(uses.every((use) => isPlanToolId(use.id)));
+    assert.doesNotMatch(answer(card.text), /# Implementation Plan/, "the card shows the plan; the answer does not repeat it");
+    assert.match(answer(card.text), /I've written the plan/);
+    assert.match(card.outcome.note!, /agy's plan sent as Claude Code's plan approval card/);
+    assert.ok(card.outcome.usage || card.outcome.calls, "the plan prompt's usage is on the card's row");
+    // Approved: no plan-mode reminder any more (Claude Code left plan mode).
+    const approved = [...first, cardMessage(card.text), planResults(uses, { text: approvedText(file, PLAN_V1) }, file)];
+    const done = await serve(adapter, planning(cwd, approved));
+    assert.equal(done.status, 200, done.text);
+    assert.equal(stopReason(done.text), "end_turn");
+    const after = info(done.text);
+    assert.equal(after.mode, "auto", "out of plan mode");
+    assert.equal(after.replay, false);
+    assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
+    assert.equal(prompts().length, 2, "the plan, then the approval, in one agy session");
+    assert.ok(!agyLog().some((e) => /User has approved|ExitPlanMode|Plan File Info/.test(JSON.stringify(e))), "none of Claude Code's words reach agy");
+    assert.equal(pool.turns.size, 0);
+    // The split responses add up to what Claude Code holds: the next turn is warm.
+    const next = await serve(adapter, planning(cwd, [...approved, assistant(answer(done.text)), user("hello")]));
+    assert.match(next.outcome.note!, /continuing warm session/);
+    assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a plan sent back with feedback is revised in plan mode and shown again; refused with nothing to say, the turn ends", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const card = await serve(adapter, planning(cwd, first));
+    const uses = planUses(card.text);
+    const back = [...first, cardMessage(card.text), planResults(uses, { text: "Only fix the bug", isError: true }, file)];
+    const revised = await serve(adapter, planning(cwd, back));
+    assert.equal(stopReason(revised.text), "tool_use");
+    assert.match(prompts().at(-1)!.prompt!, /^I'm not approving the plan yet\. My feedback:\n\nOnly fix the bug\n\nRevise the plan\.$/);
+    const again = planUses(revised.text);
+    assert.deepEqual(again.map((use) => use.name), ["Write", "ExitPlanMode"]);
+    assert.equal(again[0]!.input.content, "# Implementation Plan\n\n1. Fix the bug\n");
+    // Refused with no words: the turn ends, agy not prompted again.
+    const count = prompts().length;
+    const refused = await serve(adapter, planning(cwd, [...back, cardMessage(revised.text), planResults(again, { text: "", isError: true }, file)]));
+    assert.equal(refused.status, 200);
+    assert.equal(stopReason(refused.text), "end_turn");
+    assert.equal(answer(refused.text), "");
+    assert.equal(prompts().length, count);
+    assert.equal(pool.turns.size, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a resent plan card request gets the same card; Esc and new words tell agy the plan was not approved", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const card = await serve(adapter, planning(cwd, first));
+    const resent = await serve(adapter, planning(cwd, first));
+    assert.deepEqual(planUses(resent.text).map((use) => use.id), planUses(card.text).map((use) => use.id));
+    assert.equal(prompts().length, 1);
+    const uses = planUses(card.text);
+    const interrupted = { role: "user", content: [
+      ...planResults(uses, { text: "The user doesn't want to proceed with this tool use. The tool use was rejected.", isError: true }, file).content,
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet</system-reminder>" },
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, planning(cwd, [...first, cardMessage(card.text), interrupted]));
+    assert.equal(next.status, 200);
+    assert.equal(prompts().at(-1)!.prompt, "I didn't approve your plan.\n\nhello");
+    assert.equal(info(next.text).mode, "plan");
+    assert.equal(info(next.text).replay, false);
+    assert.equal(pool.questions.size, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a plan approved after a router restart cut its turn resumes the same agy session, told to implement it", async () => {
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  const first = planRig();
+  const opening = [planModeTurn("plan card", file)];
+  const card = await serve(first.adapter, planning(cwd, opening));
+  await first.pool.close();
+  const second = planRig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const done = await serve(second.adapter, planning(cwd, [...opening, cardMessage(card.text), planResults(planUses(card.text), { text: approvedText(file, PLAN_V1) }, file)]));
+    assert.equal(done.status, 200, done.text);
+    assert.match(done.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
+    assert.equal(info(done.text).mode, "auto");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await second.pool.close();
+  }
+});
+
+test("no plan card for a worker, a request without ExitPlanMode, or one that names no plan file: the plan as answer text", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const worker = await serve(adapter, planning(cwd, [planModeTurn("plan card", file)]), { who: { session: "s-1", agentId: "a-1" } });
+    assert.equal(stopReason(worker.text), "end_turn");
+    assert.match(answer(worker.text), /^# Implementation Plan/);
+    const noExit = await serve(adapter, asking(cwd, [planModeTurn("plan card", file)]), { who: { session: "s-2" } });
+    assert.equal(stopReason(noExit.text), "end_turn");
+    assert.match(answer(noExit.text), /^# Implementation Plan/);
+    const noFile = await serve(adapter, planning(cwd, [{ role: "user", content: [{ type: "text", text: "<system-reminder>Plan mode is active.</system-reminder>" }, { type: "text", text: "plan card" }] }]), { who: { session: "s-3" } });
+    assert.equal(stopReason(noFile.text), "end_turn");
+    assert.deepEqual(toolUses(noFile.text), []);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();
   }
 });

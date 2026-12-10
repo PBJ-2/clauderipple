@@ -884,7 +884,7 @@ function callPaths(call: KnownCall): string[] {
     for (const location of call.locations as { path?: unknown }[]) if (typeof location?.path === "string") out.push(location.path);
   }
   const input = call.rawInput && typeof call.rawInput === "object" ? call.rawInput as Record<string, unknown> : {};
-  for (const field of ["TargetFile", "AbsolutePath", "FilePath", "file_path", "path"]) if (typeof input[field] === "string") out.push(input[field] as string);
+  for (const field of ["TargetFile", "Path", "AbsolutePath", "FilePath", "file_path", "path"]) if (typeof input[field] === "string") out.push(input[field] as string);
   return out;
 }
 
@@ -943,13 +943,22 @@ export function planModeAllows(call: KnownCall, brain: string): boolean {
  * text goes into the reply instead. Undefined for any other call.
  */
 export function userFacingPlan(rawInput: unknown): string | undefined {
+  return userFacingPlanFile(rawInput)?.content;
+}
+
+/**
+ * agy's user-facing plan write: the file and the content it wrote. agy 1.5.27's `write_file` names the
+ * file `Path` (measured 2026-12-10, `plan-probe.md`: `{Path, Content, Overwrite, ArtifactMetadata:
+ * {RequestFeedback, Summary, UserFacing}}`); `TargetFile` is the older name.
+ */
+export function userFacingPlanFile(rawInput: unknown): { file: string; content: string } | undefined {
   if (!rawInput || typeof rawInput !== "object") return undefined;
-  const input = rawInput as { TargetFile?: unknown; Content?: unknown; CodeContent?: unknown; ArtifactMetadata?: { UserFacing?: unknown } };
-  const file = typeof input.TargetFile === "string" ? input.TargetFile : undefined;
+  const input = rawInput as { TargetFile?: unknown; Path?: unknown; Content?: unknown; CodeContent?: unknown; ArtifactMetadata?: { UserFacing?: unknown } };
+  const file = typeof input.TargetFile === "string" ? input.TargetFile : typeof input.Path === "string" ? input.Path : undefined;
   const content = typeof input.Content === "string" ? input.Content : typeof input.CodeContent === "string" ? input.CodeContent : undefined;
   if (!file || !content?.trim() || path.basename(file) !== "implementation_plan.md") return undefined;
   if (input.ArtifactMetadata && input.ArtifactMetadata.UserFacing === false) return undefined;
-  return content.trim();
+  return { file, content: content.trim() };
 }
 
 // ---- Rendering agy's steps -----------------------------------------------------------------------

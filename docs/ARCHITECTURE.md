@@ -2839,7 +2839,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   agy writes its plan as `write_file` of `implementation_plan.md` with `ArtifactMetadata.UserFacing`
   and the text in `rawInput.Content`, and its answer only links the file (`file://…/brain/…`), which the
   person cannot open from Claude Code; once that write completes, its text goes into the answer (and so
-  the history digest), each distinct text once, in any mode. Claude Code's other permission modes are not visible to the router: agy acts like
+  the history digest), each distinct text once, in any mode — unless it goes on Claude Code's plan
+  approval card ("Plan approval" below). agy 1.5.27 names the file `rawInput.Path` (measured
+  2026-12-10; `TargetFile` before): until then the plan's text was never shown, and `Path` was not
+  among the paths the plan-mode rule checks (agy's locations carried it). **A denied command ends a
+  plan-mode turn (measured 2026-12-10, 3 of 3 runs):** agy's first action in plan mode was a command
+  (`ls -la && python3 --version`); denied, agy ended its prompt at once with no text and no plan.
+  Claude Code's other permission modes are not visible to the router: agy acts like
   Paseo's full access except in plan mode. Claude Code's permission prompts and `PreToolUse` hooks never
   see agy's tools.
 - **Compaction in the conversation's own session (2026-12-10).** Claude Code 2.1.339 summarises only
@@ -3210,6 +3216,35 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   while the card is out does not (that end is read after the result). A result after a router restart
   (no turn waits) resumes the interrupted agy session told, in the router's words, "Carry on with your
   task where you left off. …" (`CARRY_ON`). The replay transcript ignores these cards.
+- **Plan approval (2026-12-10, `cards.ts`).** agy's plan goes out as **Claude Code's own plan approval
+  card**. *Measured* (`plan-probe.md`): agy's plan step ends with its user-facing
+  `implementation_plan.md` write into its brain folder (`Path`, `ArtifactMetadata {RequestFeedback:
+  true, UserFacing: true}`), a message linking it and listing what to confirm, then `end_turn` — no
+  tool, notification or mode update marks it; given `accept-edits` and "approved, go ahead" it
+  implemented the plan in the same session. Claude Code 2.1.339: ExitPlanMode is a deferred tool that
+  runs when called; its schema has **no `plan`** — it shows Claude Code's plan file, whose path the
+  plan-mode reminder names ("## Plan File Info: … create your plan at <path> using the Write tool", or
+  "A plan file already exists at <path>"); a response `[Write(<that path>, plan), ExitPlanMode {}]`
+  is run without a prompt for the Write (plan mode allows its own plan file) and shows the plan for
+  approval. Approved, the result is `User has approved your plan. … ## Approved Plan:\n<plan>` — **the
+  same text whether or not the person chose to auto-accept edits**, so the result cannot say which mode
+  they picked; refused, an `is_error` result, empty or with their message (or Claude Code's own "The
+  user doesn't want to proceed with this tool use. …", the message after "the user said:"). *Card:*
+  in a main plan-mode turn whose request offers ExitPlanMode and names the plan file, the plan is not
+  put into the answer; when agy's prompt ends after writing it, the plan (re-read from agy's file,
+  under its brain folder only, else as written) goes out as those two calls (ids `toolu_agyp_<24
+  hex>`), the response ends `stop_reason: tool_use`, its row carries the plan prompt's usage, and the
+  turn waits as for a question (lock held, `questionMs`, `turn.waiting`; agy's prompt is already over,
+  so its end does not withdraw the card). *Verdict:* approved → agy's mode set for after plan mode
+  (`auto`, as any turn outside plan mode runs) and agy prompted, in the router's words, "I approved your
+  plan. Go ahead and implement it." (with the person's edited plan when they changed it), streaming into
+  the result's response; sent back with feedback → agy prompted in plan mode "I'm not approving the plan
+  yet. My feedback: … Revise the plan.", whose new plan is a new card; refused with nothing to say → the
+  turn ends with an empty `end_turn`, agy not prompted. Esc and new words (or any other message) withdraw
+  it as a question; the new message tells agy "I didn't approve your plan." before the person's words.
+  A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
+  or answers the empty end without running agy. Resends, digest and the replay transcript work as for
+  the other cards.
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform

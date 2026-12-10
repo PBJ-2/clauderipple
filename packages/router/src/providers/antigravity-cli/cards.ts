@@ -1,7 +1,9 @@
-// agy's task list as Claude Code's own task card (ARCHITECTURE §4d-iii "Task list").
+// agy's task list and its plan as Claude Code's own cards (ARCHITECTURE §4d-iii "Task list", "Plan
+// approval").
 //
 // As with agy's questions (question.ts), the router only translates agy's own protocol messages into a
-// `tool_use` Claude Code runs itself. No Claude Code text or tool definition ever reaches agy.
+// `tool_use` Claude Code runs itself, and the person's verdict back into a short prompt in the router's
+// own words. No Claude Code text or tool definition ever reaches agy.
 //
 // Measured on Claude Code 2.1.339 and the Claude app's 2.1.335 (`plan-probe.md` in the QA data
 // folder): no task tool is offered by default (TodoWrite is "disabled for this session"; TaskCreate,
@@ -23,9 +25,9 @@ export function isTaskToolId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(`toolu_${TASK_MARK}`);
 }
 
-/** Any of the router's own tool_use ids: a question card (`toolu_agyq_`) or a task card (`toolu_agyt_`). */
+/** Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a plan card (`toolu_agyp_`). */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qt]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtp]_/.test(id);
 }
 
 /** One tool call the router hands Claude Code to run. */
@@ -150,5 +152,128 @@ export function noteCreated(calls: readonly ToolCall[], results: ReadonlyMap<str
     if (!match?.[1]) book.delete(subject);
     else if (entry) entry.id = match[1];
   }
+}
+
+// ---- Plan → Claude Code's plan approval card ----------------------------------------------------
+
+const PLAN_MARK = "agyp_";
+
+export function planToolId(): string {
+  return `toolu_${PLAN_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isPlanToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${PLAN_MARK}`);
+}
+
+const PLAN_FILE = /(?:create your plan at|A plan file (?:already )?exists at)\s+(.+?\.md)(?=[\s.,;:)]*(?:\s|$))/gm;
+
+/** Every text Claude Code put in the request: its system prompt and each message's text. */
+function requestTexts(json: { system?: unknown; messages?: unknown }): string[] {
+  const texts: string[] = [];
+  const collect = (content: unknown): void => {
+    if (typeof content === "string") texts.push(content);
+    else if (Array.isArray(content)) for (const block of content as Block[]) if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+  };
+  collect(json.system);
+  if (Array.isArray(json.messages)) for (const message of json.messages as Message[]) collect(message?.content);
+  return texts;
+}
+
+/**
+ * Claude Code's plan file for this session, named in its plan-mode reminder ("## Plan File Info: No
+ * plan file exists yet. You should create your plan at <path> using the Write tool.", or "A plan file
+ * already exists at <path>"; measured on 2.1.339): the newest such mention. ExitPlanMode shows that
+ * file. Undefined unless it is an absolute path.
+ */
+export function planFile(json: { system?: unknown; messages?: unknown }): string | undefined {
+  let found: string | undefined;
+  for (const text of requestTexts(json)) for (const match of text.matchAll(PLAN_FILE)) found = match[1];
+  return found && (found.startsWith("/") || /^[A-Za-z]:[\\/]/.test(found)) ? found : undefined;
+}
+
+/** The plan card: Claude Code writes agy's plan into its plan file, then shows it for approval (ExitPlanMode reads that file). */
+export function planCalls(file: string, plan: string): ToolCall[] {
+  return [
+    { id: planToolId(), name: "Write", input: { file_path: file, content: plan.endsWith("\n") ? plan : `${plan}\n` } },
+    { id: planToolId(), name: "ExitPlanMode", input: {} },
+  ];
+}
+
+/** What the person decided on the plan card. */
+export type PlanVerdict =
+  | { kind: "approved"; edited?: string }
+  | { kind: "rejected"; feedback?: string };
+
+const APPROVED = /^User has approved your plan\b/;
+const APPROVED_PLAN = /\n## Approved Plan:\n([\s\S]*)$/;
+const SAID = /the user said:\s*\n?([\s\S]*)$/;
+const REJECTED = /^The user doesn't want to (?:proceed with this tool use|take this action right now)\b/;
+
+/**
+ * ExitPlanMode's result as the person's verdict. Approved (measured on 2.1.339): "User has approved
+ * your plan. …\n\n## Approved Plan:\n<plan>", the plan as approved, which the person may have edited;
+ * the same text whether or not they chose to auto-accept edits. Refused: an error result, empty or
+ * with the person's message (measured through the permission-prompt tool), or Claude Code's own
+ * refusal ("The user doesn't want to proceed with this tool use. …", feedback after "the user said:").
+ * `written` is the plan the card showed.
+ */
+export function planVerdict(result: { text: string; isError: boolean } | undefined, written: string): PlanVerdict {
+  if (!result) return { kind: "rejected" };
+  const text = result.text.trim();
+  if (!result.isError && APPROVED.test(text)) {
+    const approved = APPROVED_PLAN.exec(result.text)?.[1]?.trim();
+    return approved && approved !== written.trim() ? { kind: "approved", edited: approved } : { kind: "approved" };
+  }
+  const said = SAID.exec(text)?.[1]?.trim();
+  if (said) return { kind: "rejected", feedback: said };
+  if (!text || REJECTED.test(text) || /^\[Request interrupted/.test(text)) return { kind: "rejected" };
+  return { kind: "rejected", feedback: text };
+}
+
+/** What agy is told after the person approved its plan, in the router's own words. */
+export function approvedPrompt(edited?: string): string {
+  return edited
+    ? `I approved your plan with my own changes. Implement this version of it:\n\n${edited}`
+    : "I approved your plan. Go ahead and implement it.";
+}
+
+/** What agy is told after the person sent its plan back with feedback, in the router's own words. */
+export function revisePrompt(feedback: string): string {
+  return `I'm not approving the plan yet. My feedback:\n\n${feedback}\n\nRevise the plan.`;
+}
+
+/** What agy is told before the person's new words after they closed its plan without approving it. */
+export const PLAN_CLOSED = "I didn't approve your plan.";
+
+/**
+ * The plan card whose results the newest user message holds: ExitPlanMode's result and the plan the
+ * card's Write showed (both read from the request: the card's calls are in the assistant message
+ * before it). Undefined when it holds none.
+ */
+export function planReply(messages: unknown): { exitId: string; result: { text: string; isError: boolean }; written: string } | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  const list = messages as Message[];
+  let at = list.length - 1;
+  while (at >= 0 && list[at]?.role !== "user") at--;
+  if (at < 0 || !Array.isArray(list[at]!.content)) return undefined;
+  type Use = { type?: unknown; id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown };
+  const results = (list[at]!.content as Use[]).filter((block) => block?.type === "tool_result" && isPlanToolId(block.tool_use_id));
+  if (!results.length) return undefined;
+  let exitId: string | undefined;
+  let written = "";
+  for (let i = at - 1; i >= 0 && !exitId; i--) {
+    if (list[i]?.role !== "assistant" || !Array.isArray(list[i]!.content)) continue;
+    for (const block of list[i]!.content as Use[]) {
+      if (block?.type !== "tool_use" || !isPlanToolId(block.id)) continue;
+      if (block.name === "ExitPlanMode") exitId = block.id as string;
+      if (block.name === "Write") written = String((block.input as { content?: unknown } | undefined)?.content ?? "");
+    }
+  }
+  const exit = results.find((block) => block.tool_use_id === exitId);
+  if (!exitId || !exit) return undefined;
+  const text = typeof exit.content === "string" ? exit.content
+    : Array.isArray(exit.content) ? (exit.content as Block[]).map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
+  return { exitId, result: { text, isError: exit.is_error === true }, written };
 }
 

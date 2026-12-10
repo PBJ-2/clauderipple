@@ -213,6 +213,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
 // "ask", "ask twice", "ask many", "ask generic", "ask then crash", "ask slowly" (agy's question: `elicitation/create` when the client advertises it);
 // "task list", "task list then ask" (agy's `update_steps` list as it works, paced);
+// "plan card", "Revise the plan." (agy's plan step: its plan written into $RIPPLE_TEST_AGY_BRAIN, then end_turn);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -799,6 +800,23 @@ async function plainAgent() {
             update({ sessionUpdate: "tool_call", toolCallId: "m2", title: "Run update_steps", kind: "other", status: "completed", rawInput: steps(["done", "in_progress", "pending"]) });
             chunk("moved");
             done();
+            break;
+          }
+          case "plan card":
+          case "Revise the plan.": {
+            // agy 1.5.27 ending its plan step (measured 2026-12-10, `plan-probe.md`): `write_file` of its
+            // user-facing implementation_plan.md into its brain folder (`Path`, not `TargetFile`), a message
+            // linking it, then `end_turn`. Asked to revise, it writes the plan again.
+            const brain = process.env.RIPPLE_TEST_AGY_BRAIN;
+            const target = path.join(brain, current.id, "implementation_plan.md");
+            const plan = scenario === "plan card" ? "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug" : "# Implementation Plan\n\n1. Fix the bug";
+            const rawInput = { ArtifactMetadata: { RequestFeedback: true, Summary: "The plan", UserFacing: true }, Content: plan, Overwrite: true, Path: target };
+            update({ sessionUpdate: "tool_call", toolCallId: "pw1", title: `File ${target}`, name: "write_file", kind: "edit", status: "in_progress", rawInput, locations: [{ path: target }] });
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, `${plan}\n`);
+            update({ sessionUpdate: "tool_call_update", toolCallId: "pw1", title: `File ${target}`, name: "write_file", kind: "edit", status: "completed", rawInput, locations: [{ path: target }] });
+            chunk(`I've written the plan: [implementation_plan.md](file://${target}). Please review it.`);
+            done({ inputTokens: 50, outputTokens: 12 });
             break;
           }
           case "plan artifact": {
