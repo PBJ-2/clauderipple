@@ -2901,8 +2901,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `<analysis>` tag inside the kept requests or agy's summary text (a request quoting one) is made plain
   (`[summary]`, `[/summary]`), so the answer is exactly one well-formed block whatever rule reads it:
   `summaryHead` reads to the first `</summary>`, and Claude Code 2.1.339's own extraction rule was not
-  found in its binary (only its "has no <summary> block" failure), so it is not relied on. No summary request goes to
-  agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
+  found in its binary (only its "has no <summary> block" failure), so it is not relied on. No summary
+  request goes to agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
   head}` — the chain digest of the summarised part, of all the session held, and the summary's opening
   (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). On a
   15-turn, 30k-token conversation `/compact` took 9.7 s with 2,768 output tokens; Claude Code's prompt
@@ -2912,14 +2912,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the summary is written from the transcript in a throwaway session (below; label `compaction; agy's own
   /compact in the conversation's session gave no summary (…)`; that `/compact`'s calls keep the rows
   its watch gave them, read to the end first, and only what they missed is added to the throwaway's
-  row — before, review 2026-12-10, its whole usage was added again); a session whose `/compact` was answered
-  still holds the conversation, so its record gets the `compacted` mark with that summary's opening and
+  row — before, review 2026-12-10, its whole usage was added again); a session whose `/compact` was
+  answered still holds the conversation, so its record gets the `compacted` mark with that summary's opening and
   the next turn continues it. A client that leaves during `/compact` (the person stopped the
   compaction) gets nothing: `/compact` is cancelled at once (`compactSession`'s signal; before, review
   2026-12-10, it ran on up to `compactMs` plus `settleMs` while the person's next message waited for
   the lock), and when agy settles the record stands (the session holds the same conversation,
-  compacted or not); agy that does not settle is stopped and the record cleared, as below. **For an older part only**, the answer
-  goes to Claude Code (`reply.done`); **then**, still under the lock, the router sends `/compact` and
+  compacted or not); agy that does not settle is stopped and the record cleared, as below. **For an
+  older part only**, the answer goes to Claude Code (`reply.done`); **then**, still under the lock, the router sends `/compact` and
   records `compacted` the same way: the summary is written with agy's full memory, and agy's compacted
   context includes the summary it gave.
   **`/compact` is bounded at 180 s (`compactMs`; 60 s before it wrote the summary)**, not by the turn's
@@ -3119,17 +3119,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   while the card waited replayed it into a fresh session before. *Resent requests:* Claude Code resends
   a request whose response it lost, and agy never gets an answer twice. The request a card went out on,
   resent exactly (`messagesHash`), gets the same card again (same id, text and questions). A card's
-  answer is recorded as taken the moment agy is given it — a late answer, which goes as a prompt, is
-  marked running at once (a resend waits) but recorded only once agy shows it took the prompt in
-  (`onDelivered`, or its answer or next question), and its claim keeps the card's `question` id until
-  then: agy exiting before that leaves the answer answerable and the session findable, where it had
-  been recorded at once and every resend got a final 409 (review, 2026-12-10) — (`pool.answered`, per conversation, cleared
+  answer is recorded as taken the moment agy is given it (`pool.answered`, per conversation, cleared
   when the next turn starts; the ids also on the record, `answered`, the conversation's last 64 kept
-  through later claims); the
-  same answer sent again waits while that turn runs, then gets what it got — the next card while that
-  one is still open, or the turn's recorded reply — and otherwise (the turn was cut, the next card is
-  gone, the router restarted since) a 409 `x-should-retry: false` that says it was already handed to
-  agy and is not again. Before, it withdrew the open card or replayed the answer into agy. **Only a
+  through later claims). A late answer, which goes as a prompt, is marked running at once (a resend
+  waits) but recorded only once agy shows it took the prompt in (`onDelivered`, or its answer or next
+  question), and its claim keeps the card's `question` id until then: agy exiting before that leaves
+  the answer answerable and the session findable (before, review 2026-12-10, it was recorded at once
+  and every resend got a final 409). The same answer sent again waits while that turn runs, then gets
+  what it got — the next card while that one is still open, or the turn's recorded reply — and
+  otherwise (the turn was cut, the next card is gone, the router restarted since) a 409
+  `x-should-retry: false` that says it was already handed to agy and is not again. Before, it withdrew
+  the open card or replayed the answer into agy. **Only a
   request with nothing new is a resend:** one whose newest user message also holds the person's words
   or an image is a new turn in the same conversation. After the person stops the turn an answer
   started, before agy wrote anything, Claude Code joins the answer's message, its interrupt note and
