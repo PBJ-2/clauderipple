@@ -2584,6 +2584,32 @@ test('keep-warm does not ping an Antigravity agent session', async ($, on) => {
   expect(forks).toBe(0)
 })
 
+// Gemini's implicit cache is best effort with no lifetime (2026-12-10 probe: hit at 20-45 min, missed at 60+; real chats
+// missed at 27), so the band counts nothing down and offers no keep-warm for an agy chat, and no cold card comes after an hour.
+for (const [model, agy] of [['claude-opus-5-5', false], ['agy-gemini-4-neon@high', true]] as const) for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${agy ? 'an Antigravity agent' : 'a Claude'} chat ${agy ? 'shows no' : 'keeps its'} cache timer, keep-warm control and cold card on the ${surface}`, async ($, on) => {
+    const b = boundaries(on, { keepWarm: true }, { tokens: 220000 })
+    http(on)
+    judgeStub(on)
+    stepStub(on)
+    await start($)
+    b.setModel(model)
+    await step($, model)
+    await complete($)
+    const before = await band($, surface)
+    expect((await before.find({ key: 'warm' })) !== undefined, 'keep-warm control').toBe(!agy)
+    expect(await before.find({ key: 'auto' }), 'the band itself').toBeDefined()
+    expect((await before.find({ key: 'fact-cache' })) !== undefined, 'cache timer').toBe(!agy)
+    await before.unmount()
+    for (let i = 0; i < 13; i++) await b.clock.advance(5 * 60000)
+    const after = await band($, surface)
+    expect(JSON.stringify(await after.drawn()).includes('The cache went cold'), 'cold card').toBe(!agy)
+    await after.unmount()
+    // The person's keep-warm choice stays stored; only its display and effect are off on agy.
+    expect(b.router().settings).toMatchObject({ keepWarm: true })
+  })
+}
+
 test('the flame turns keep-warm on for one chat while Settings keep it off: its idle precompute is skipped',async ($, on) => {
   const b = boundaries(on, { keepWarm: false }, { tokens: 220000 })
   http(on)

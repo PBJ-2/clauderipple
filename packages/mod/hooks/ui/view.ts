@@ -77,6 +77,13 @@ export type DashboardView = {
   cache: { expiresAt: number; ttlMs: number } | null
   /** `here`: this chat differs from Settings, set by the band's flame. */
   warm: { on: boolean; pings: number; cost: number; stopped?: string; here?: boolean }
+  /**
+   * The chat runs on an Antigravity agent (Gemini): its implicit cache is best effort with no
+   * lifetime to count down or keep warm (a probe hit at 20-45 min and missed at 60+, real chats
+   * missed at 27, 2026-12-10), so the band shows no cache timer and no keep-warm control. Set only
+   * while true; the stored keep-warm choice is untouched.
+   */
+  agy?: boolean
   /** The hottest plan window, shown when present. */
   limit: { kind: string; percent: number; resetsAt?: string; save: boolean } | null
   /** Every plan window for the second row, Claude's own first. Absent until read. */

@@ -2988,6 +2988,7 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
   const saving = (await read($, saveUntil) ?? 0) > await $.clock.now()
   const l = await read($, limit)
   const w = await read($, warm)
+  const agy = await onAgyModel($)
   const pinned = await read($, delegationPin)
   // A save-mode cap on a requested level lifts when save mode ends; prepareStep then sends the asked level, so show it.
   const lifted = p?.asked && p.asked !== 'auto' && !saving && s.effortAuto && p.by !== 'manual' && p.asked !== p.effort ? p.asked : undefined
@@ -2997,6 +2998,7 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
       ...(p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p.why, by: p.by } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
+    ...(agy ? { agy: true } : {}),
     limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line), noticeKind: await read($, lineKind),
     limits: await read($, limits) ?? [],
     claudeProviders: await read($, limitsClaude),
@@ -3029,17 +3031,20 @@ async function alertView($: EngineInterface, now: number): Promise<AlertView | n
   const result = await read($, resultCard)
   const downReason = await read($, judgeDown)
   const d = await read($, demo)
+  // An Antigravity agent has no cache lifetime to expire or keep warm: no cold or kept card for it
+  // (the demo cards, asked for by name, still show).
+  const agy = await onAgyModel($)
   const which = bandPriority({ panel: await read($, panel), judgeDown: d === 'down' || (!!downReason && downReason !== await read($, judgeDownHidden)),
     hot: d === 'hot' || hotAlert(h, await read($, hotHidden)), result: !!writing || !!result,
-    cold: d === 'cold' || coldAlert(m, c?.tokens ?? 0, now, await read($, coldHidden)),
-    kept: d === 'kept' || keptAlert(await read($, kept), m, now),
+    cold: d === 'cold' || (!agy && coldAlert(m, c?.tokens ?? 0, now, await read($, coldHidden))),
+    kept: d === 'kept' || (!agy && keptAlert(await read($, kept), m, now)),
     swamp: d === 'swamp' || (s.swampAlert && !await read($, busy) && swampAlert(swamped(c), await read($, swampHidden))) })
   if (which === 'compact') {
     const selected = await read($, compactPick) || s.compactModel
     const catalogue = await read($, routerModels)
     const labels: Record<string, string> = { session: t(language, 'settings.sessionCompactor'), 'claude-haiku-5-5': 'Claude Haiku', 'claude-sonnet-5-5': 'Claude Sonnet', 'claude-opus-5-5': 'Claude Opus' }
     const models = [...new Set([s.compactModel, ...s.compactModels, selected])].map(value => ({ value, label: labels[value] ?? catalogue.find(item => item.value === value)?.label ?? value }))
-    return { kind: 'compactNote', draft: await read($, compactNote), tidy: await read($, compactTidy), pick: selected, models, cold: !!m && m.expiresAt <= now }
+    return { kind: 'compactNote', draft: await read($, compactNote), tidy: await read($, compactTidy), pick: selected, models, cold: !agy && !!m && m.expiresAt <= now }
   }
   if (which === 'clear') return { kind: 'clear' }
   if (which === 'judgeDown') return { kind: 'judgeDown', judge: s.judge, reason: d === 'down' ? t(language, 'alerts.demoDown') : downReason!, network: d !== 'down' && await read($, judgeDownNetwork) }

@@ -85,7 +85,8 @@ export function bandMood(frame: Frame, view: DashboardView, pressable = true): B
   const hottest = shown.length ? Math.max(...shown) : null
   if (hottest !== null && limitTone(hottest) !== 'ink') return { signal: limitTone(hottest) === 'bad' ? 'alarm' : 'warning', dim: false, percent: gaugeStep(hottest) }
   const cache = view.cache
-  if (cache && !view.hide.includes('timer')) {
+  // An Antigravity agent's cache has no lifetime to count: never asleep or fading for it.
+  if (cache && !view.agy && !view.hide.includes('timer')) {
     const left = cache.expiresAt - frame.now
     if (left <= 0) return { signal: 'asleep', dim: quiet }
     const shown = Math.ceil(left / 60_000) * 60_000
@@ -202,7 +203,8 @@ function pie(frac: number): string {
 }
 
 export function cacheFact(frame: Frame, view: DashboardView): Fact | null {
-  if (view.hide.includes('timer')) return null
+  // No countdown for an Antigravity agent: Gemini's cache is best effort, with no lifetime to show.
+  if (view.agy || view.hide.includes('timer')) return null
   const accent = textTone(frame.appearance).accent
   const cache = view.cache
   const left = cache ? cache.expiresAt - frame.now : 0
@@ -317,7 +319,8 @@ function controls(frame: Frame, view: DashboardView, actions: BandActions): Cont
   out.push({ key: 'handoff', label: t(L, 'band.handoff'), hotkey: 'h', onPress: actions.handoff, on: false })
   out.push(
     { key: 'auto', label: t(L, 'band.auto') + mark(view.auto), hotkey: 'a', onPress: actions.toggleAuto, on: view.auto },
-    { key: 'warm', label: t(L, 'band.warm') + mark(view.warm.on), hotkey: 'w', onPress: actions.toggleWarm, on: view.warm.on },
+    // Keep-warm has nothing to keep on an Antigravity agent (no cache lifetime): no control there.
+    ...(view.agy ? [] : [{ key: 'warm', label: t(L, 'band.warm') + mark(view.warm.on), hotkey: 'w', onPress: actions.toggleWarm, on: view.warm.on }]),
     // The desktop opens the log from the route itself (its value is that button), so it has no Log of its own.
     ...(!isRich(frame) ? [{ key: 'log', label: t(L, 'band.log') + mark(view.logOpen), hotkey: 'l', onPress: actions.toggleLog, on: view.logOpen }] : []),
     // The count has a slot of its own (desktop) or is always a number (terminal): no width change.
@@ -513,7 +516,7 @@ function contextDrawn(el: Els, frame: Frame, view: DashboardView, onPress?: () =
 }
 
 function cacheDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | null {
-  if (view.hide.includes('timer')) return null
+  if (view.agy || view.hide.includes('timer')) return null
   const { Text } = el
   const cache = view.cache
   const left = cache ? cache.expiresAt - frame.now : 0
@@ -1003,7 +1006,8 @@ function controlsDrawn(el: Els, frame: Frame, view: DashboardView, actions: Band
   const autoTip = t(L, 'band.effortAutoAlt', { state: state(view.auto) }) + ' · ' + t(L, 'settings.autoLine')
   out.push({ key: 'auto', cells: wordCells(frame, autoLabel), node: word(el, frame, 'auto', view.auto, autoLabel, actions.toggleAuto, view.effort.mode === 'deciding', tipScope('auto')), tip: autoTip })
   const warmLabel = t(L, 'band.warm')
-  out.push(iconControl(el, frame, 'warm', k.art.icon('flame', view.warm.on, 'amber'), ICON_PX, warmLabel, t(L, 'band.warmAlt', { state: state(view.warm.on) }) + ' · ' + t(L, view.warm.here ? 'band.warmHere' : 'settings.warmLine'), actions.toggleWarm, words.includes('warm') ? warmLabel : undefined, view.warm.on ? { color: k.tone('amber') } : k.sub))
+  // Keep-warm has nothing to keep on an Antigravity agent (no cache lifetime): no flame there.
+  if (!view.agy) out.push(iconControl(el, frame, 'warm', k.art.icon('flame', view.warm.on, 'amber'), ICON_PX, warmLabel, t(L, 'band.warmAlt', { state: state(view.warm.on) }) + ' · ' + t(L, view.warm.here ? 'band.warmHere' : 'settings.warmLine'), actions.toggleWarm, words.includes('warm') ? warmLabel : undefined, view.warm.on ? { color: k.tone('amber') } : k.sub))
   const agentsLabel = t(L, 'band.agents')
   const live = view.agents.live
   // The live count sits on the icon's shoulder, which is drawn only while there is a count: kept
@@ -1374,7 +1378,7 @@ export function renderFooter(el: Els, frame: Frame, view: DashboardView, actions
           {t(frame.lang, 'band.footerContext', { percent: Math.round(view.context.percent) })}
         </Text>
       ) : null}
-      {view.cache && !view.hide.includes('timer') ? <Text dimColor>{'⧗ ' + minutesLeft(left, frame.lang) + (view.warm.on ? ' ≈' : '')}</Text> : null}
+      {view.cache && !view.agy && !view.hide.includes('timer') ?<Text dimColor>{'⧗ ' + minutesLeft(left, frame.lang) + (view.warm.on ? ' ≈' : '')}</Text> : null}
       {limit && view.extras.includes('limits') ? <Text dimColor>{limitName(limit.kind, frame.lang) + ' ' + Math.round(limit.percent) + '%'}</Text> : null}
       {textButton(el, 'auto', t(frame.lang, 'band.auto') + (view.auto ? ' ●' : ' ○'), actions.toggleAuto)}
       {textButton(el, 'settings', '⚙', actions.openSettings)}
