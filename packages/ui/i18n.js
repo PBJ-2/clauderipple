@@ -99,6 +99,9 @@ const I18N = {
     "providers.agyAgent": "Antigravity 에이전트",
     "providers.agyAgentHelp": "공식 Antigravity CLI(agy)로 Gemini와 Claude 모델을 세션이나 워커에서 사용합니다. 사용하려면 이 컴퓨터에서 agy로 로그인해 주세요.",
     "providers.agyFormHelp": "세션이나 워커의 각 턴을 작업 폴더에서 Antigravity 자체 에이전트(`agy acp`)로 실행합니다. Antigravity는 자체 프롬프트와 도구로 작업하며, CLAUDE.md 대신 AGENTS.md나 GEMINI.md를 읽습니다. 작업 단계는 답변에 한 줄씩 간략히 표시됩니다. 아티팩트, 사이드바, 승인 같은 Claude 앱 도구는 사용할 수 없으며, 수정한 내용은 작업 폴더에 바로 반영됩니다. 라우터를 실행하는 컴퓨터에서 `agy`로 로그인해 주세요.",
+    // DRAFT (not final): Korean copy pending the owner's review, see ClaudeRipple-QA-data/briefs/agy-native-subagents-copy.md
+    "providers.agyNativeSubagents": "Antigravity 자체 서브에이전트 허용",
+    "providers.agyNativeSubagentsHelp": "기본값은 꺼짐입니다. 켜면 Antigravity가 오케스트레이터 모델처럼 자체 서브에이전트를 실행할 수 있습니다. 이 서브에이전트는 워커 규칙이 아니라 Antigravity가 고른 모델로 실행됩니다. 실행된 서브에이전트는 리플 에이전트 패널에서 역할, 모델, 상태, 경과 시간, 보고 내용을 확인할 수 있으며, Claude 앱의 에이전트 목록에는 표시되지 않습니다. 위임 모드가 켜져 있으면 워커에 먼저 맡기도록 안내합니다.",
     "providers.agySignInFirst": "이 컴퓨터에 agy가 설치되어 있지 않거나 agy에 로그인되어 있지 않습니다. agy를 설치하고 `agy`를 한 번 실행해 로그인한 뒤 다시 확인해 주세요.",
     "providers.googleKeyHelp": "aistudio.google.com/apikey에서 발급받을 수 있습니다. 무료 등급은 입력한 내용이 제품 개선에 활용될 수 있으므로 민감한 코드에는 유료 키 사용을 권장합니다.",
     "providers.googleAntigravity": "Antigravity 로그인",
@@ -422,6 +425,8 @@ const I18N = {
     "providers.agyAgent": "Antigravity agent",
     "providers.agyAgentHelp": "Use Antigravity's Gemini and Claude models as the session model or a worker through the official Antigravity CLI (agy). Sign in with agy on this computer.",
     "providers.agyFormHelp": "Each turn of the session or a worker is handed to Antigravity's own agent (`agy acp`) in the session's working folder. Antigravity works with its own prompt and tools, and reads AGENTS.md or GEMINI.md rather than CLAUDE.md. Its steps appear as short lines in the reply. Claude app tools such as artifacts, the sidebar and approvals are not available, and edits land directly in the working folder. Run `agy` on the router host to sign in.",
+    "providers.agyNativeSubagents": "Allow Antigravity's own subagents",
+    "providers.agyNativeSubagentsHelp": "Off by default. When on, Antigravity may start subagents of its own, as its orchestrator models do, on models it picks rather than your worker rules. Each one shows in the ClaudeRipple Agents panel with its role, model, status, time and report; the Claude app's own Agents list cannot show them. When delegation is on, Antigravity is still told to hand work to your workers first.",
     "providers.agySignInFirst": "agy is not installed or not signed in on this computer. Install it, run `agy` once to sign in, then check again.",
     "providers.googleKeyHelp": "You can create one at aistudio.google.com/apikey. On the free tier, your inputs may be used to improve Google's products, so a paid key is recommended for sensitive code.",
     "providers.googleAntigravity": "Antigravity sign-in",
@@ -1048,6 +1053,9 @@ const I18N = {
     "providers.agyAgent": "Antigravity 代理",
     "providers.agyAgentHelp": "通过官方 Antigravity CLI（agy）把 Antigravity 的 Gemini 和 Claude 模型用作会话模型或 worker。请在这台电脑上用 agy 登录。",
     "providers.agyFormHelp": "会话或 worker 的每一轮都交给会话工作目录中的 Antigravity 自有代理（`agy acp`）处理。Antigravity 使用自己的提示词和工具，读取 AGENTS.md 或 GEMINI.md，而不是 CLAUDE.md。它的操作步骤会以简短的行显示在回复中。工件、侧边栏、审批等 Claude 应用工具不可用，修改会直接写入工作目录。请在运行路由器的电脑上运行 `agy` 登录。",
+    // PLACEHOLDER (English): translation pending with the Korean copy review.
+    "providers.agyNativeSubagents": "Allow Antigravity's own subagents",
+    "providers.agyNativeSubagentsHelp": "Off by default. When on, Antigravity may start subagents of its own, as its orchestrator models do, on models it picks rather than your worker rules. Each one shows in the ClaudeRipple Agents panel with its role, model, status, time and report; the Claude app's own Agents list cannot show them. When delegation is on, Antigravity is still told to hand work to your workers first.",
     "providers.agySignInFirst": "这台电脑上没有安装 agy 或尚未登录。请安装后运行一次 `agy` 登录，然后再检查。",
     "providers.googleKeyHelp": "可在 aistudio.google.com/apikey 获取。使用免费层级时，你输入的内容可能会被用于改进产品，因此处理敏感代码时建议使用付费密钥。",
     "providers.googleAntigravity": "Antigravity 登录",
@@ -1674,6 +1682,9 @@ const I18N = {
     "providers.agyAgent": "Antigravityエージェント",
     "providers.agyAgentHelp": "公式のAntigravity CLI（agy）で、AntigravityのGeminiとClaudeモデルをセッションのモデルやワーカーとして使います。このコンピュータでagyにログインしてください。",
     "providers.agyFormHelp": "セッションやワーカーの各ターンを、セッションの作業フォルダでAntigravity独自のエージェント（`agy acp`）に任せます。Antigravityは独自のプロンプトとツールで作業し、CLAUDE.mdではなくAGENTS.mdやGEMINI.mdを読みます。作業の手順は回答に短い行で表示されます。アーティファクト、サイドバー、承認などのClaudeアプリのツールは使えず、変更は作業フォルダに直接反映されます。ルーターを実行する端末で`agy`を実行してログインしてください。",
+    // PLACEHOLDER (English): translation pending with the Korean copy review.
+    "providers.agyNativeSubagents": "Allow Antigravity's own subagents",
+    "providers.agyNativeSubagentsHelp": "Off by default. When on, Antigravity may start subagents of its own, as its orchestrator models do, on models it picks rather than your worker rules. Each one shows in the ClaudeRipple Agents panel with its role, model, status, time and report; the Claude app's own Agents list cannot show them. When delegation is on, Antigravity is still told to hand work to your workers first.",
     "providers.agySignInFirst": "このコンピュータにagyがインストールされていないか、ログインしていません。インストールして`agy`を一度実行してログインしてから、もう一度確認してください。",
     "providers.googleKeyHelp": "aistudio.google.com/apikeyで発行できます。無料枠では入力内容が製品の改善に使われる場合があるため、機密性の高いコードには有料のキーをおすすめします。",
     "providers.googleAntigravity": "Antigravityログイン",
@@ -2300,6 +2311,9 @@ const I18N = {
     "providers.agyAgent": "Agente de Antigravity",
     "providers.agyAgentHelp": "Usa los modelos Gemini y Claude de Antigravity como modelo de sesión o como worker mediante la CLI oficial de Antigravity (agy). Inicia sesión con agy en este ordenador.",
     "providers.agyFormHelp": "Cada turno de la sesión o de un worker se entrega al agente propio de Antigravity (`agy acp`) en la carpeta de trabajo de la sesión. Antigravity trabaja con su propio prompt y sus herramientas, y lee AGENTS.md o GEMINI.md en lugar de CLAUDE.md. Sus pasos aparecen como líneas breves en la respuesta. Las herramientas de la app de Claude, como los artefactos, la barra lateral y las aprobaciones, no están disponibles, y los cambios se aplican directamente en la carpeta de trabajo. Ejecuta `agy` en el equipo del router para iniciar sesión.",
+    // PLACEHOLDER (English): translation pending with the Korean copy review.
+    "providers.agyNativeSubagents": "Allow Antigravity's own subagents",
+    "providers.agyNativeSubagentsHelp": "Off by default. When on, Antigravity may start subagents of its own, as its orchestrator models do, on models it picks rather than your worker rules. Each one shows in the ClaudeRipple Agents panel with its role, model, status, time and report; the Claude app's own Agents list cannot show them. When delegation is on, Antigravity is still told to hand work to your workers first.",
     "providers.agySignInFirst": "agy no está instalado o no tiene la sesión iniciada en este ordenador. Instálalo, ejecuta `agy` una vez para iniciar sesión y vuelve a comprobarlo.",
     "providers.googleKeyHelp": "Puedes crear una en aistudio.google.com/apikey. En el nivel gratuito, tus entradas pueden usarse para mejorar los productos de Google, así que se recomienda una clave de pago para código sensible.",
     "providers.googleAntigravity": "Inicio de sesión de Antigravity",
@@ -2926,6 +2940,9 @@ const I18N = {
     "providers.agyAgent": "Agente do Antigravity",
     "providers.agyAgentHelp": "Use os modelos Gemini e Claude do Antigravity como modelo da sessão ou como worker pela CLI oficial do Antigravity (agy). Entre com o agy neste computador.",
     "providers.agyFormHelp": "Cada turno da sessão ou de um worker é entregue ao agente do próprio Antigravity (`agy acp`) na pasta de trabalho da sessão. O Antigravity trabalha com o próprio prompt e as próprias ferramentas, e lê AGENTS.md ou GEMINI.md em vez de CLAUDE.md. Os passos dele aparecem como linhas curtas na resposta. As ferramentas do app do Claude, como artefatos, barra lateral e aprovações, não ficam disponíveis, e as alterações vão direto para a pasta de trabalho. Execute `agy` no computador do roteador para entrar.",
+    // PLACEHOLDER (English): translation pending with the Korean copy review.
+    "providers.agyNativeSubagents": "Allow Antigravity's own subagents",
+    "providers.agyNativeSubagentsHelp": "Off by default. When on, Antigravity may start subagents of its own, as its orchestrator models do, on models it picks rather than your worker rules. Each one shows in the ClaudeRipple Agents panel with its role, model, status, time and report; the Claude app's own Agents list cannot show them. When delegation is on, Antigravity is still told to hand work to your workers first.",
     "providers.agySignInFirst": "O agy não está instalado ou não está conectado neste computador. Instale-o, rode `agy` uma vez para entrar e verifique de novo.",
     "providers.googleKeyHelp": "Você pode criar uma em aistudio.google.com/apikey. No nível gratuito, suas entradas podem ser usadas para melhorar os produtos do Google, então recomendamos uma chave paga para código sensível.",
     "providers.googleAntigravity": "Login do Antigravity",
