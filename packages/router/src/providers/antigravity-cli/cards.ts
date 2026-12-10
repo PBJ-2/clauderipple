@@ -252,10 +252,16 @@ const APPROVED_PLAN = /\n## Approved Plan:\n([\s\S]*)$/;
 const SAID = /the user said:\s*\n?([\s\S]*)$/;
 const REJECTED = /^The user doesn't want to (?:proceed with this tool use|take this action right now)\b/;
 const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+/** The phone's own whole sentences (packages/remote: its denial when the person left the feedback blank, and its expiry). */
+const HOST_SENTENCES = [
+  /^The user denied this from their phone\.$/,
+  /^This permission request expired before anyone answered\.$/,
+];
 /**
  * Error texts that are not the person's words: Claude Code's own (tool errors in tags, refusals by rule,
- * mode or hook, its interrupt note) and the phone's (packages/remote: the denial it sends when the person
- * left the feedback blank, and its expiry). None of them may reach agy.
+ * mode or hook, its interrupt note) and the phone's (`HOST_SENTENCES`). A bare result reading as one of
+ * them is no feedback, so none of them reaches agy; words Claude Code labels as the person's ("the user
+ * said:") are judged by `HOST_SENTENCES` alone.
  */
 const NOT_THE_PERSON = [
   /^<[a-z_][\w-]*>/i,
@@ -264,8 +270,7 @@ const NOT_THE_PERSON = [
   /^Error\b/i,
   /^Permission to use \S+ has been denied\b/,
   /^Hook \S+ /,
-  /^The user denied this from their phone\.$/,
-  /^This permission request expired before anyone answered\.$/,
+  ...HOST_SENTENCES,
 ];
 
 /**
@@ -289,8 +294,10 @@ export function planVerdict(result: { text: string; isError: boolean } | undefin
     return approved && approved !== written.trim() ? { kind: "approved", edited: approved } : { kind: "approved" };
   }
   if (REJECTED.test(text)) {
+    // Words Claude Code labels as the person's are theirs, whatever they start with ("Error handling
+    // needs …"; red-team 2026-12-10): only the hosts' own fixed sentences are not.
     const said = SAID.exec(text)?.[1]?.trim();
-    return said && !NOT_THE_PERSON.some((pattern) => pattern.test(said)) ? { kind: "rejected", feedback: said } : { kind: "rejected" };
+    return said && !HOST_SENTENCES.some((pattern) => pattern.test(said)) ? { kind: "rejected", feedback: said } : { kind: "rejected" };
   }
   if (!text || NOT_THE_PERSON.some((pattern) => pattern.test(text))) return { kind: "rejected" };
   return { kind: "rejected", feedback: text };

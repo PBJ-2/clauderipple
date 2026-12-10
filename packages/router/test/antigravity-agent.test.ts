@@ -3265,6 +3265,14 @@ test("a plan refusal forwards only the person's own words: the phone's blank den
   // The person's message, as the app's and the phone's cards send it (the whole result), and after "the user said:".
   assert.deepEqual(planVerdict({ text: "Keep the old API", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Keep the old API" });
   assert.deepEqual(planVerdict({ text: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nUse SQLite", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Use SQLite" });
+  // Words Claude Code labels as the person's are theirs even when they start like an error text
+  // (red-team 2026-12-10); its own wrapper never goes with them, and the phone's fixed sentences stay none.
+  const labelled = (said: string) => `The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n${said}`;
+  assert.deepEqual(planVerdict({ text: labelled("Error handling needs to cover timeouts"), isError: true }, PLAN_V1), { kind: "rejected", feedback: "Error handling needs to cover timeouts" });
+  assert.deepEqual(planVerdict({ text: labelled("Hook it into the scheduler instead"), isError: true }, PLAN_V1), { kind: "rejected", feedback: "Hook it into the scheduler instead" });
+  assert.deepEqual(planVerdict({ text: labelled("The user denied this from their phone."), isError: true }, PLAN_V1), none);
+  // Unlabelled, an error-like text is still Claude Code's own.
+  assert.deepEqual(planVerdict({ text: "Error handling needs to cover timeouts", isError: true }, PLAN_V1), none);
 });
 
 test("agy's plan becomes Claude Code's plan approval card; approval leaves plan mode and the same agy session implements it", async () => {
