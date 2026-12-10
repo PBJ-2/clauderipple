@@ -24,6 +24,17 @@ export class AgyBusy extends Error {}
  */
 export type QuestionWait = { readonly toolUseId: string; abandon(reason: string, acknowledge: boolean): Promise<void> };
 
+/**
+ * What became of a question card's answer once agy took it (the adapter's turn records it): still
+ * running, answered by another card (`next`), done with the reply it got, or cut. A retry of the
+ * request that brought the answer is answered from this, never handed to agy again.
+ */
+export type AnsweredCard =
+  | { kind: "running"; changed: Promise<void> }
+  | { kind: "asked"; next: string }
+  | { kind: "done"; text: string; usage: { input: number; output: number; cached: number } }
+  | { kind: "cut"; reason: string };
+
 export class AgyPool {
   readonly store: BindingStore;
   private readonly timings: PoolTimings;
@@ -42,6 +53,8 @@ export class AgyPool {
   readonly turns = new Set<AgyTurnInfo>();
   /** Turns waiting for the person's answer to agy's question, by conversation key. */
   readonly questions = new Map<string, QuestionWait>();
+  /** The question cards agy took an answer for in each conversation's current or last turn, by conversation key, then card id. */
+  readonly answered = new Map<string, Map<string, AnsweredCard>>();
 
   constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
     this.store = store;

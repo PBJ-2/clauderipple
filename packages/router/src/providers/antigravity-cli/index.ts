@@ -28,7 +28,7 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
-import { AgyBusy, AgyPool, type QuestionWait } from "./pool.ts";
+import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
@@ -630,8 +630,17 @@ type Wake =
  */
 type PendingQuestion = QuestionWait & {
   readonly mapping: QuestionMapping;
+  /** `messagesHash` of the request whose response carried the card: the same request again is a retry. */
+  readonly askedBy: string;
   answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, response: ElicitResponse): Promise<AgyOutcome> | undefined;
+  /** The card's response written again (the same id, text and questions) for a retry whose first response was lost. */
+  reissue(res: http.ServerResponse, json: Record<string, unknown>): AgyOutcome;
 };
+
+/** A request's messages, hashed exactly: a client's retry of a request sends them unchanged. */
+function messagesHash(messages: unknown): string {
+  return crypto.createHash("sha256").update(JSON.stringify(messages ?? null)).digest("hex");
+}
 
 /** What a turn does: Claude Code's compaction, or the person's task with its history. */
 type TurnWork =
@@ -792,6 +801,66 @@ export class AntigravityAgentAdapter {
     return { status, bytes: Buffer.byteLength(body), note };
   }
 
+  /**
+   * A request that was answered before and is sent again (Claude Code retries a request whose response
+   * it lost): the request a card went out on, or one carrying the answer to a card agy already took.
+   * It gets what the first one got — the card again, the turn's recorded reply — or, where that cannot
+   * be given again (the turn was cut, the router restarted), an honest refusal. agy never gets the
+   * answer twice: what it did with it is not run again. Undefined for any other request.
+   */
+  private async sentBefore(res: http.ServerResponse, json: Record<string, unknown>, model: string, key: string): Promise<AgyOutcome | undefined> {
+    const replies = questionReplies(json.messages);
+    const started = Date.now();
+    for (;;) {
+      const waiting = this.pool.questions.get(key) as PendingQuestion | undefined;
+      // The open card's own answer is the turn's to take.
+      if (waiting && replies.some((reply) => reply.toolUseId === waiting.toolUseId)) return undefined;
+      if (waiting && waiting.askedBy === messagesHash(json.messages)) return waiting.reissue(res, json);
+      const taken = replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean);
+      if (!taken) {
+        const record = this.pool.store.get(key);
+        if (replies.some((reply) => record?.answered?.includes(reply.toolUseId))) {
+          return this.answeredBefore(res, "the router restarted since, so the reply it got cannot be sent again");
+        }
+        return undefined;
+      }
+      if (taken.kind === "running") {
+        // The turn that took the answer is still going: its outcome is this request's too.
+        const left = this.timings.lockWaitMs - (Date.now() - started);
+        let timer: NodeJS.Timeout | undefined;
+        let onClose: (() => void) | undefined;
+        const outcome = await Promise.race([
+          taken.changed.then(() => "changed" as const),
+          new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), Math.max(0, left)); }),
+          new Promise<"gone">((resolve) => { onClose = () => resolve("gone"); res.once("close", onClose); }),
+        ]);
+        clearTimeout(timer);
+        res.off("close", onClose!);
+        if (outcome === "gone") return { status: 0, bytes: 0, note: "client closed; it resent an answer agy already took, whose turn was still running" };
+        if (outcome === "timeout") return this.answeredBefore(res, "the turn that took it is still running", 409);
+        continue;
+      }
+      if (taken.kind === "asked") {
+        if (waiting?.toolUseId === taken.next) return waiting.reissue(res, json);
+        return this.answeredBefore(res, "agy then asked another question, which is no longer open");
+      }
+      if (taken.kind === "cut") return this.answeredBefore(res, taken.reason);
+      const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
+      if (taken.text) reply.push(taken.text);
+      reply.done(taken.usage);
+      this.log.info(`agy ${this.name}: a resent answer to agy's question got the turn's recorded reply again; agy not run`);
+      return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "resent answer to agy's question: the turn's recorded reply sent again; agy not run" };
+    }
+  }
+
+  /** A resent answer to agy's question whose turn's reply cannot be sent again: refused, not retried, and nothing run. */
+  private answeredBefore(res: http.ServerResponse, why: string, status = 409): AgyOutcome {
+    const body = errorBody("invalid_request_error", `Antigravity agent: this answer to agy's question was already handed to agy, and ${why}. It is not handed to agy again, so nothing agy did with it is repeated. Send a new message to go on.`);
+    if (!res.headersSent && !res.destroyed) res.writeHead(status, { "content-type": "application/json", "x-should-retry": "false", "content-length": String(Buffer.byteLength(body)) }).end(body);
+    this.log.info(`agy ${this.name}: a resent answer to agy's question was refused (${why})`);
+    return { status, bytes: Buffer.byteLength(body), note: `resent answer to agy's question; not run again: ${why}` };
+  }
+
   async handle(res: http.ServerResponse, requestPath: string, json: Record<string, unknown>, model: string, effort: string | undefined, who: AgentRequest = {}): Promise<AgyOutcome> {
     if (requestPath.startsWith("/v1/messages/count_tokens")) {
       // agy holds its own context; a rough count of what Claude Code sent is honest enough.
@@ -805,6 +874,12 @@ export class AntigravityAgentAdapter {
     // with the card still open — withdraws the question: agy's turn is cancelled and settles, and this
     // message then runs in the same agy session.
     const conversation = who.compaction ? undefined : this.conversationOf(who);
+    // A retry of a request whose response was lost — the one that brought a card's answer, or the one
+    // a card went out on — is answered from what that request got, never handed to agy again.
+    if (conversation) {
+      const again = await this.sentBefore(res, json, model, this.keyOf(conversation));
+      if (again) return again;
+    }
     const waiting = conversation ? this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined : undefined;
     if (waiting) {
       const result = questionReplies(json.messages).find((reply) => reply.toolUseId === waiting.toolUseId);
@@ -1101,6 +1176,30 @@ export class AntigravityAgentAdapter {
     let earlier: RequestUsage | undefined;
     /** Resolved when the turn is over (its lock released): what withdrawing its question waits for. */
     const over = Promise.withResolvers<void>();
+    /**
+     * The question cards whose answers the turn's current part carries (`pool.answered`), from the moment
+     * agy is given them until the part ends with another card, its reply, or a cut. Kept on the record
+     * as well (`answered`), so a resend after a restart is not handed to agy again either.
+     */
+    let taking: { ids: string[]; changed: PromiseWithResolvers<void> } | undefined;
+    const taken = (): Map<string, AnsweredCard> => {
+      let cards = this.pool.answered.get(lockKey!);
+      if (!cards) this.pool.answered.set(lockKey!, cards = new Map());
+      return cards;
+    };
+    const take = (ids: string[], sessionId: string): void => {
+      if (!lockKey) return;
+      const changed = Promise.withResolvers<void>();
+      taking = { ids, changed };
+      for (const id of ids) taken().set(id, { kind: "running", changed: changed.promise });
+      store.update(lockKey, sessionId, { answered: [...new Set([...(store.get(lockKey)?.answered ?? []), ...ids])] });
+    };
+    const settleTaken = (state: Exclude<AnsweredCard, { kind: "running" }>): void => {
+      if (!taking) return;
+      for (const id of taking.ids) if (taken().get(id)?.kind === "running") taken().set(id, state);
+      taking.changed.resolve();
+      taking = undefined;
+    };
     let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
     let session: AgySession | undefined;
     let acted = false;
@@ -1174,7 +1273,11 @@ export class AntigravityAgentAdapter {
           if (!(error instanceof AgyBusy)) throw error;
           label = "compaction; the conversation's agy session is busy";
         }
-      } else if (lockKey) lock = await this.pool.lock(lockKey, signal, this.timings.lockWaitMs);
+      } else if (lockKey) {
+        lock = await this.pool.lock(lockKey, signal, this.timings.lockWaitMs);
+        // A new turn: the cards an earlier one took answers for are no longer resent.
+        this.pool.answered.delete(lockKey);
+      }
       this.pool.turns.add(turn);
       const env = agyEnvironment(process.env, this.routerPort);
       let replay = true;
@@ -1342,6 +1445,9 @@ export class AntigravityAgentAdapter {
         };
         if (titled.title && store.get(titleKey)?.title !== titled.title) titled.onTitle(titled.title);
       }
+      // A late answer to agy's question (its card's turn is gone) is taken as it is handed over: sent
+      // again, it is not handed over twice.
+      if (key && !("compaction" in work) && work.cards?.length) take(work.cards, session.sessionId!);
       prompting = true;
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,
@@ -1360,7 +1466,10 @@ export class AntigravityAgentAdapter {
         acted = true;
         reply.toolUse(toolUseId, ASK_TOOL, { questions: asked.mapping.questions });
         const handedNow = handedTokens(blocks);
-        reply.done(contextUsage(current.used, reply.text, before + handedNow, handedNow), "tool_use");
+        const cardText = reply.text;
+        const cardUsage = contextUsage(current.used, reply.text, before + handedNow, handedNow);
+        const askedBy = messagesHash(json.messages);
+        reply.done(cardUsage, "tool_use");
         live?.progress.clear(live.session, reply);
         res.off("close", onClose);
         signal.removeEventListener("abort", onTurnDisconnect);
@@ -1402,9 +1511,21 @@ export class AntigravityAgentAdapter {
         const pending: PendingQuestion = {
           toolUseId,
           mapping: asked.mapping,
+          askedBy,
           answer: (answerRes, answerJson, who, response) => {
             const next = Promise.withResolvers<AgyOutcome>();
-            return wake({ kind: "answer", res: answerRes, json: answerJson, who, response, segment: { deliver: next.resolve, fail: next.reject } }) ? next.promise : undefined;
+            if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, response, segment: { deliver: next.resolve, fail: next.reject } })) return undefined;
+            // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`).
+            take([toolUseId], current.sessionId!);
+            return next.promise;
+          },
+          reissue: (againRes, againJson) => {
+            const again = new Reply(againRes, againJson.stream === true, model, this.timings, () => {});
+            if (cardText) again.push(cardText);
+            again.toolUse(toolUseId, ASK_TOOL, { questions: asked.mapping.questions });
+            again.done(cardUsage, "tool_use");
+            this.log.info(`agy ${this.name}: agy's open question (card ${toolUseId}) sent again for a resent request; agy not run`);
+            return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `agy's open question (card ${toolUseId}) sent again for a resent request; agy not run` };
           },
           abandon: (reason, acknowledge) => {
             wake({ kind: "abandon", reason, acknowledge });
@@ -1419,6 +1540,8 @@ export class AntigravityAgentAdapter {
         // interrupted, and the answer, when it comes, resumes this agy session as a late one.
         void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
         this.log.info(`agy ${this.name}: agy asked the person ${asked.mapping.questions.length} question(s) (card ${toolUseId}); the turn waits for the answer`);
+        // An answer this part of the turn carried got this card in reply.
+        settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
         const woke = await wait.promise;
         clearTimeout(deadline);
@@ -1495,6 +1618,8 @@ export class AntigravityAgentAdapter {
       if (signal.aborted) forgetCompaction();
       else summaryOut = true;
       reply.done(shown);
+      // A resent answer gets this reply again (`sentBefore`); one whose client left does not.
+      if (!signal.aborted) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached } });
       if (inSession && key && compactFrom && summaryOut) {
         // Claude Code has its summary; now agy compacts its own context (`/compact`, measured on agy
         // 1.5.27: no text, the session goes on and remembers). The conversation's next turn, whose
@@ -1573,6 +1698,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
     } finally {
+      settleTaken({ kind: "cut", reason: "the turn it continued did not finish" });
       this.pool.turns.delete(turn);
       watch?.stop();
       signal.removeEventListener("abort", onTurnDisconnect);

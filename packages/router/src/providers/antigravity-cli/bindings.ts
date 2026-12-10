@@ -50,6 +50,11 @@ export type Binding = {
    * Code's history no longer matches (it compacted meanwhile) and the router restarted.
    */
   question?: string;
+  /**
+   * The question cards whose answers this session's last turn took: a retry of the request that
+   * brought one (its response was lost) is never handed to agy again, also after a router restart.
+   */
+  answered?: string[];
   lastUsed: number;
 };
 

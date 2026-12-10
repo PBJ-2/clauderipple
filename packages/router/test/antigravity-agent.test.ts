@@ -2219,6 +2219,79 @@ test("two questions in one turn are two cards, each answer going back into the s
   }
 });
 
+test("a request resent after its response was lost gets the same card or reply again; agy never gets an answer twice", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const r1 = asking(cwd, [user("ask twice")]);
+  let r3: Record<string, unknown> | undefined;
+  let final = "";
+  try {
+    const first = await serve(adapter, r1);
+    const [one] = toolUses(first.text);
+    // The request the card went out on, resent: the same card, the question still open.
+    const again1 = await serve(adapter, structuredClone(r1));
+    assert.deepEqual(toolUses(again1.text).map((use) => use.id), [one!.id]);
+    assert.equal(answer(again1.text), "Let me ask.");
+    assert.equal(pool.questions.size, 1);
+    const r2 = asking(cwd, [user("ask twice"), cardMessage(first.text), answeredResult(one!.id, [[COLOR, "blue"]])]);
+    const second = await serve(adapter, r2);
+    const [two] = toolUses(second.text);
+    // The answer to card A resent after the response carrying card B was lost: card B again, not cancelled.
+    const again2 = await serve(adapter, structuredClone(r2));
+    assert.equal(again2.status, 200);
+    assert.deepEqual(toolUses(again2.text).map((use) => use.id), [two!.id]);
+    assert.equal(stopReason(again2.text), "tool_use");
+    assert.equal(pool.questions.size, 1, "card B still waits");
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }], "agy got A's answer once");
+    r3 = asking(cwd, [...(r2.messages as unknown[]), cardMessage(second.text), answeredResult(two!.id, [["Which extras do you want?", "bold"]])]);
+    const last = await serve(adapter, r3);
+    final = answer(last.text);
+    // The last answer resent after the turn finished: its recorded reply, agy not run.
+    const again3 = await serve(adapter, structuredClone(r3));
+    assert.equal(again3.status, 200);
+    assert.equal(answer(again3.text), final);
+    assert.equal(stopReason(again3.text), "end_turn");
+    assert.match(again3.outcome.note!, /recorded reply sent again; agy not run/);
+    assert.equal(elicitations().length, 2);
+    assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
+  } finally {
+    await pool.close();
+  }
+  // After a router restart the reply is gone: refused, not retried, and still not handed to agy.
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const starts = agyLog().filter((e) => e.event === "start").length;
+    const again4 = await serve(second.adapter, structuredClone(r3!));
+    assert.equal(again4.status, 409);
+    assert.equal(again4.headers["x-should-retry"], "false");
+    assert.match(again4.text, /already handed to agy/);
+    assert.equal(agyLog().filter((e) => e.event === "start").length, starts, "agy not started");
+    assert.equal(prompts().length, 1);
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("the same answer sent twice at once is handed to agy once, and both requests get the turn's reply", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    // agy works on the answer a while, so the second copy arrives while the turn is still running.
+    const card = await serve(adapter, asking(cwd, [user("ask slowly")]));
+    const [use] = toolUses(card.text);
+    const r2 = asking(cwd, [user("ask slowly"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]);
+    const [a, b] = await Promise.all([serve(adapter, r2), new Promise<Served>((resolve) => setTimeout(() => resolve(serve(adapter, structuredClone(r2))), 50))]);
+    assert.deepEqual([a.status, b.status], [200, 200]);
+    assert.equal(answer(a.text), ` answers: {"action":"accept","content":{"q1":"2"}}`);
+    assert.equal(answer(b.text), answer(a.text));
+    assert.match(b.outcome.note!, /recorded reply sent again/);
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+    assert.equal(prompts().length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("Esc on the card and a new message cancels agy's question and runs the message in the same agy session", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

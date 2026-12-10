@@ -211,7 +211,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
-// "ask", "ask twice", "ask many", "ask generic", "ask then crash" (agy's question: `elicitation/create` when the client advertises it);
+// "ask", "ask twice", "ask many", "ask generic", "ask then crash", "ask slowly" (agy's question: `elicitation/create` when the client advertises it);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -741,7 +741,8 @@ async function plainAgent() {
           case "ask twice":
           case "ask many":
           case "ask generic":
-          case "ask then crash": {
+          case "ask then crash":
+          case "ask slowly": {
             // agy's ask_question (agy 1.5.27, measured 2026-12-09): with elicitation advertised it is an
             // `elicitation/create` request in form mode, one `q1` per question as a titled single choice
             // beside a free-text `q1_other`; without it, the question as chat text and the turn ends.
@@ -786,6 +787,9 @@ async function plainAgent() {
                 log({ elicitation: second ?? null });
                 if (!running || running.id !== id) return;
               }
+              // agy works a while on the answer.
+              if (scenario === "ask slowly") await new Promise((r) => setTimeout(r, 400));
+              if (!running || running.id !== id) return;
               update({ sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed" });
               chunk(` answers: ${JSON.stringify(second ? [first, second] : first)}`);
               done({ inputTokens: 30, outputTokens: 5 });

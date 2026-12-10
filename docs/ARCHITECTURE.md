@@ -3058,7 +3058,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   summary); the answer after it still continues the turn. The open card's id is kept on the record
   (`question`, cleared when it is answered or another turn claims the session), so its answer resumes
   that agy session even when the history no longer matches — a compaction and then a router restart
-  while the card waited replayed it into a fresh session before. *No card* — a worker, a request without
+  while the card waited replayed it into a fresh session before. *Resent requests:* Claude Code resends
+  a request whose response it lost, and agy never gets an answer twice. The request a card went out on,
+  resent exactly (`messagesHash`), gets the same card again (same id, text and questions). A card's
+  answer is recorded as taken the moment agy is given it (`pool.answered`, per conversation, cleared
+  when the next turn starts; the ids also on the record, `answered`, dropped by the next claim); the
+  same answer sent again waits while that turn runs, then gets what it got — the next card while that
+  one is still open, or the turn's recorded reply — and otherwise (the turn was cut, the next card is
+  gone, the router restarted since) a 409 `x-should-retry: false` that says it was already handed to
+  agy and is not again. Before, it withdrew the open card or replayed the answer into agy. *No card* — a worker, a request without
   AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
   the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339
