@@ -55,6 +55,12 @@ export type Binding = {
    * brought one (its response was lost) is never handed to agy again, also after a router restart.
    */
   answered?: string[];
+  /**
+   * `messagesHash` of each request whose answer this session's last turn took, beside `answered`: the
+   * same request resent unchanged is a resend even when it carries the person's words too (those make
+   * a request with other messages a new turn, never this one).
+   */
+  answeredBy?: string[];
   lastUsed: number;
 };
 

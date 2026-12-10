@@ -642,6 +642,9 @@ type PendingQuestion = QuestionWait & {
 /** How many answered cards' ids a conversation's record keeps (`Binding.answered`). */
 const ANSWERED_KEEP = 64;
 
+/** `pool.answered`'s key for a request whose answer was taken, by its messages' hash (card ids never look like it). */
+const requestKey = (hash: string): string => `request:${hash}`;
+
 /** A request's messages, hashed exactly: a client's retry of a request sends them unchanged. */
 function messagesHash(messages: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(messages ?? null)).digest("hex");
@@ -830,11 +833,14 @@ export class AntigravityAgentAdapter {
       // The open card's own answer is the turn's to take.
       if (waiting && replies.some((reply) => reply.toolUseId === waiting.toolUseId)) return undefined;
       if (waiting && waiting.askedBy === messagesHash(json.messages)) return waiting.reissue(res, json);
-      if (fresh) return undefined;
-      const taken = replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean);
+      // The same messages again are a resend however much of the person's own they carry. Other messages
+      // that carry the person's words beside a taken answer are a new turn, and the answer is history.
+      const hash = messagesHash(json.messages);
+      const taken = this.pool.answered.get(key)?.get(requestKey(hash))
+        ?? (fresh ? undefined : replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean));
       if (!taken) {
         const record = this.pool.store.get(key);
-        if (replies.some((reply) => record?.answered?.includes(reply.toolUseId))) {
+        if (record?.answeredBy?.includes(hash) || (!fresh && replies.some((reply) => record?.answered?.includes(reply.toolUseId)))) {
           return this.answeredBefore(res, "the router restarted since, so the reply it got cannot be sent again");
         }
         return undefined;
@@ -1188,11 +1194,12 @@ export class AntigravityAgentAdapter {
       // The cards whose answers agy took stay known for the conversation: an old answer riding beside
       // a later message is history, and one resent alone is never handed over again.
       const answered = (record.answered ?? store.get(key!)?.answered)?.slice(-ANSWERED_KEEP);
+      const answeredBy = (record.answeredBy ?? store.get(key!)?.answeredBy)?.slice(-ANSWERED_KEEP);
       // A late answer to the card still open on the record keeps that card's id until agy has the
       // prompt (`take`), so the answer still finds this session if agy exits before.
       const open = store.get(key!)?.question;
       const question = open && "cards" in work && work.cards?.includes(open) ? open : undefined;
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(question ? { question } : {}), lastUsed: Date.now() })) return true;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(answeredBy?.length ? { answeredBy } : {}), ...(question ? { question } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -1230,9 +1237,11 @@ export class AntigravityAgentAdapter {
     /**
      * The question cards whose answers the turn's current part carries (`pool.answered`), from the moment
      * agy is given them until the part ends with another card, its reply, or a cut. Kept on the record
-     * as well (`answered`), so a resend after a restart is not handed to agy again either.
+     * as well (`answered`), so a resend after a restart is not handed to agy again either. The request
+     * that brought them is remembered by its exact messages (`hash`, `answeredBy`): sent again unchanged
+     * it is a resend even with the person's words beside the answer.
      */
-    let taking: { ids: string[]; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined } | undefined;
+    let taking: { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined } | undefined;
     const taken = (): Map<string, AnsweredCard> => {
       let cards = this.pool.answered.get(lockKey!);
       if (!cards) this.pool.answered.set(lockKey!, cards = new Map());
@@ -1244,18 +1253,20 @@ export class AntigravityAgentAdapter {
      * but recorded as taken — on the record, the open card's `question` cleared — only once agy shows
      * it took the prompt (`recordTaken`, from `onDelivered`). Until then a cut leaves them answerable.
      */
-    const take = (ids: string[], sessionId: string, late = false): void => {
+    const take = (ids: string[], sessionId: string, messages: unknown, late = false): void => {
       if (!lockKey) return;
+      const hash = messagesHash(messages);
       const changed = Promise.withResolvers<void>();
       const record = (): void => {
         const open = store.get(lockKey)?.question;
         store.update(lockKey, sessionId, {
           answered: [...new Set([...(store.get(lockKey)?.answered ?? []), ...ids])].slice(-ANSWERED_KEEP),
+          answeredBy: [...new Set([...(store.get(lockKey)?.answeredBy ?? []), hash])].slice(-ANSWERED_KEEP),
           ...(late && open && ids.includes(open) ? { question: undefined } : {}),
         });
       };
-      taking = { ids, changed, ...(late ? { record } : {}) };
-      for (const id of ids) taken().set(id, { kind: "running", changed: changed.promise });
+      taking = { ids, hash, changed, ...(late ? { record } : {}) };
+      for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise });
       if (!late) record();
     };
     /** A late answer's prompt reached agy: its cards are taken from now on, also after a restart. */
@@ -1269,7 +1280,7 @@ export class AntigravityAgentAdapter {
       if (!taking) return;
       // A late answer agy never took in stays answerable: its resend is handed to agy, not refused.
       const untaken = !!taking.record;
-      for (const id of taking.ids) {
+      for (const id of [...taking.ids, requestKey(taking.hash)]) {
         if (taken().get(id)?.kind !== "running") continue;
         if (untaken) taken().delete(id);
         else taken().set(id, state);
@@ -1593,7 +1604,7 @@ export class AntigravityAgentAdapter {
       // A late answer to agy's question (its card's turn is gone) is taken as it is handed over: sent
       // again meanwhile, it waits for this turn. It is recorded as taken once agy shows it has the
       // prompt; agy exiting before that leaves it answerable, its card's id still on the record.
-      if (key && !("compaction" in work) && work.cards?.length) take(work.cards, session.sessionId!, true);
+      if (key && !("compaction" in work) && work.cards?.length) take(work.cards, session.sessionId!, json.messages, true);
       prompting = true;
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,
@@ -1664,7 +1675,7 @@ export class AntigravityAgentAdapter {
             const next = Promise.withResolvers<AgyOutcome>();
             if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, response, segment: { deliver: next.resolve, fail: next.reject } })) return undefined;
             // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`).
-            take([toolUseId], current.sessionId!);
+            take([toolUseId], current.sessionId!, answerJson.messages);
             return next.promise;
           },
           reissue: (againRes, againJson) => {

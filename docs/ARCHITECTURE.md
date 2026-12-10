@@ -3135,7 +3135,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   started, before agy wrote anything, Claude Code joins the answer's message, its interrupt note and
   the next message into one user message, so the taken answer rides along; it is history then — agy
   is not told it again, and a replay tells it as `The person answered: …` (`newestCardsShown`). Before
-  (review, 2026-12-10) the new message got the old reply or a 409 and never reached agy.
+  (review, 2026-12-10) the new message got the old reply or a 409 and never reached agy. The same
+  messages sent again are a resend even when they carry the person's words beside the answer: each
+  request whose answer was taken is also remembered by its exact `messagesHash` (`pool.answered`
+  under `request:<hash>`, and on the record as `answeredBy`, 64 kept), and gets the recorded reply, waits
+  for the running turn or gets the 409 like a bare resend. Before (review, 2026-12-10) an answer
+  with words beside it, resent, ran the words a second time. Only different messages with words or an
+  image are a new turn.
   *No card* — a worker, a request without AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
   the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339

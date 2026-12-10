@@ -2503,6 +2503,65 @@ test("a new message riding beside an answer agy already took is a new turn, not 
   }
 });
 
+test("a request that carries an answer and the person's words, resent unchanged, is a resend: agy is not run twice", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  await first.pool.close();
+  // A late answer (its card's turn is gone) with the person's words beside it.
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  const withWords = (id: string) => ({ role: "user", content: [...answeredResult(id, [[COLOR, "blue"]]).content, { type: "text", text: "Append a line to the log" }] });
+  try {
+    const late = asking(cwd, [user("ask"), cardMessage(card.text), withWords(use!.id)]);
+    const ran = await serve(second.adapter, late);
+    assert.equal(ran.status, 200);
+    const told = prompts().length;
+    assert.match(prompts().at(-1)!.prompt!, /Append a line to the log$/);
+    // Its response was lost: the identical request again gets the recorded reply.
+    const again = await serve(second.adapter, structuredClone(late));
+    assert.equal(again.status, 200);
+    assert.match(again.outcome.note!, /resent answer/);
+    assert.equal(answer(again.text), answer(ran.text));
+    assert.equal(prompts().length, told, "agy not run again");
+    // After a restart the recorded reply is gone: refused, still not run.
+    await second.pool.close();
+    const third = rig({}, new BindingStore(bindingsFile(home)));
+    try {
+      const refused = await serve(third.adapter, structuredClone(late));
+      assert.equal(refused.status, 409);
+      assert.equal(prompts().length, told);
+      // Another message that rides beside the same answer is still a new turn.
+      const other = asking(cwd, [user("ask"), cardMessage(card.text), { role: "user", content: [...answeredResult(use!.id, [[COLOR, "blue"]]).content, { type: "text", text: "Something else" }] }]);
+      const next = await serve(third.adapter, other);
+      assert.equal(next.status, 200);
+      assert.equal(prompts().length, told + 1);
+    } finally {
+      await third.pool.close();
+    }
+  } finally {
+    await second.pool.close();
+  }
+  // The same on the live card: the answer and the person's words, resent while the turn runs and after it.
+  const live = rig();
+  try {
+    const open = await serve(live.adapter, asking(cwd, [user("ask")]));
+    const [card2] = toolUses(open.text);
+    const request = asking(cwd, [user("ask"), cardMessage(open.text), withWords(card2!.id)]);
+    const done = await serve(live.adapter, request);
+    assert.equal(done.status, 200);
+    const count = prompts().length;
+    const resent = await serve(live.adapter, structuredClone(request));
+    assert.equal(resent.status, 200);
+    assert.match(resent.outcome.note!, /resent answer/);
+    assert.equal(answer(resent.text), answer(done.text));
+    assert.equal(prompts().length, count);
+    assert.equal(elicitations().filter((e) => e?.action === "accept").length, 1, "agy got the answer once");
+  } finally {
+    await live.pool.close();
+  }
+});
+
 test("Esc on the card and a new message cancels agy's question and runs the message in the same agy session", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
