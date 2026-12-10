@@ -3621,8 +3621,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     with typed words (`typed`). A steer point's result after the turn is gone is a task card's: its words,
     or `CARRY_ON`. A replay tells such words as "The person added while you were working: …".
   - *"Send now".* A client that leaves while the person queued a message this turn (`AgyPool.steered`)
-    on a plain-message request does not cancel agy at once: the turn is held (`Asked.held`, a
-    `QuestionWait` with `held`, no card) for `sendNowMs` (5 s). A request with the same history whose
+    on a request a resend can match does not cancel agy at once: the turn is held (`Asked.held`, a
+    `QuestionWait` with `held`, no card) for `sendNowMs` (5 s). That is a plain message, or one that
+    returns the results of the router's own cards, a steer point's above all (`cutOf` keys each such
+    result by id and content): a second "send now" after a steer resends the steer's result request with
+    the new words joined on (red-team round 1, 2026-12-10: that shape was not recognised, the turn was
+    cancelled and the resend replayed into a fresh session). Another tool's result never is. A "send now"
+    that reaches a steer point still waiting (its result request aborted before the router had it) is
+    the result with the words joined on and no interrupt note: the result is the point's, and the queued
+    words, then the joined ones, steer agy (`steerWords`), never a new message. A request with the same history whose
     newest message begins with the cut message's blocks and adds more (`addedAfter`; the last text block
     may go on past the cut one's text; an interrupt note is not a resend) continues the turn as its
     response, the added words and images steering the running prompt. Anything else, the wait's end, or

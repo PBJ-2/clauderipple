@@ -41,7 +41,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, cutOf, addedAfter,
+  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -858,6 +858,19 @@ export function sendNowTask(words: string): string {
   return words ? `${words}\n\n${note}` : note;
 }
 
+/**
+ * The person's words and images a card's result request hands agy as a steer: the messages Claude Code
+ * handed over mid-turn (`queuedWords`), then, beside a steer point's result (`typed`), the words a "send
+ * now" joined on (no interrupt note: that is an Esc). An unreadable note's images stay out with it.
+ */
+function steerWords(messages: unknown, typed: boolean): { text: string; images: ContentBlock[] } | undefined {
+  const queued = queuedWords(messages);
+  const own = typed && !interruptNoted(messages) ? personText(messages) : "";
+  const images: ContentBlock[] = queued?.images ?? (own && !carriesQueued(messages) ? taskImages(messages) : []);
+  const text = [queued?.text ?? "", own].filter(Boolean).join("\n\n");
+  return text || images.length ? { text, images } : undefined;
+}
+
 /** `pool.answered`'s key for a request whose answer was taken, by its messages' hash (card ids never look like it). */
 const requestKey = (hash: string): string => `request:${hash}`;
 
@@ -1227,7 +1240,11 @@ export class AntigravityAgentAdapter {
       // words go to agy's prompt as a steer. Beside a refusal or the plan's cards (agy's prompt is over)
       // they are the person's new message, as typed words are.
       const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId));
-      const closes = !!result && ((sent && (result.isError || unattended)) || (!!queued && (result.isError || isPlanToolId(result.toolUseId))));
+      // Claude Code's "send now" while the steer point waits: its result request, aborted before the router
+      // had it, comes again with the person's new words joined on and no interrupt note. The result is the
+      // point's, and the words steer agy as the queued ones do (`steerWords`), never a new message.
+      const steerSendNow = !!result && isSteerToolId(result.toolUseId) && !result.isError && sent && !interruptNoted(json.messages);
+      const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && (result.isError || isPlanToolId(result.toolUseId))));
       if (result && !closes) {
         const answered = waiting.answer(res, json, who, mine);
         if (answered) return answered;
@@ -1260,8 +1277,9 @@ export class AntigravityAgentAdapter {
     const all = who.compaction ? [] : questionReplies(json.messages);
     const replies = all.filter((reply) => !consumed(reply.toolUseId));
     const took = all.filter((reply) => consumed(reply.toolUseId)).map((reply) => reply.toolUseId);
-    // The person's own words beside a card's result: typed ones, and those of messages Claude Code handed over mid-turn.
-    const typed = [personText(json.messages), queued?.text ?? ""].filter(Boolean).join("\n\n");
+    // The person's own words beside a card's result: those of messages Claude Code handed over mid-turn,
+    // then typed ones (joined on later: "send now", or a message after an Esc).
+    const typed = [queued?.text ?? "", personText(json.messages)].filter(Boolean).join("\n\n");
     const answered = replies.length ? answeredTask(replies, typed, cardQuestions(json.messages)) : undefined;
     // A task card's result whose turn is gone (the router restarted, the card was withdrawn): nothing of
     // the person's to tell agy, so it is told, in the router's words, to carry on where it was cut.
@@ -2468,9 +2486,10 @@ export class AntigravityAgentAdapter {
           if (!asked.permission) this.log.info(`agy ${this.name}: the person answered agy's question (${response.action}); the turn goes on`);
         }
         // The person's mid-turn words: what "send now" added, or what Claude Code handed over beside the
-        // card's result (`queuedWords`: only their words and images, never Claude Code's sentences). They
-        // go to agy's running prompt as a steer; words that cannot be read cleanly are not sent.
-        const words = woke.added ?? (compaction ? undefined : queuedWords(json.messages));
+        // card's result (`queuedWords`: only their words and images, never Claude Code's sentences), and
+        // beside a steer point's result what a "send now" joined on (`steerWords`). They go to agy's
+        // running prompt as a steer; words that cannot be read cleanly are not sent.
+        const words = woke.added ?? (compaction ? undefined : steerWords(json.messages, !!asked.steerPoint));
         if (asked.steer) {
           const said: ContentBlock[] = words ? [...(words.text ? [{ type: "text" as const, text: words.text }] : []), ...words.images] : [];
           if (said.length) this.log.info(`agy ${this.name}: the person's message sent mid-turn goes to agy's running prompt (${words!.text.length} chars, ${words!.images.length} image(s))`);

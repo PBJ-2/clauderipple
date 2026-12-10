@@ -821,11 +821,22 @@ export function queuedWords(messages: unknown): { text: string; images: AcpImage
 
 const shortHash = (value: string): string => crypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
 
-/** A plain user message's text and image blocks as a transcript reads them, in order; undefined for one with tool results. */
-function plainBlocks(content: unknown): ({ text: string } | { image: AcpImage })[] | undefined {
-  const out: ({ text: string } | { image: AcpImage })[] = [];
-  for (const block of blocksOf(content)) {
-    if (block.type === "tool_result") return undefined;
+type CutItem = { text: string } | { image: AcpImage } | { result: string };
+
+/**
+ * A user message's blocks as a transcript reads them, in order: its text and images, and the results it
+ * returns for the router's own cards (a steer point's above all: a "send now" after a steer resends the
+ * steer's result request with the new words joined on). Undefined for one that returns another tool's
+ * result (another model's tool loop, never a cut turn of agy's).
+ */
+function plainBlocks(content: unknown): CutItem[] | undefined {
+  const out: CutItem[] = [];
+  for (const block of blocksOf(content) as (Block & { tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+    if (block.type === "tool_result") {
+      if (!isRouterToolId(block.tool_use_id)) return undefined;
+      out.push({ result: `${String(block.tool_use_id)}:${block.is_error === true ? 1 : 0}:${shortHash(JSON.stringify(block.content ?? null))}` });
+      continue;
+    }
     if (block.type === "text" && typeof block.text === "string") {
       const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").replace(LADDER_LINE, "").replace(MARKER_LINE, "").trim();
       if (text) out.push({ text });
@@ -837,9 +848,12 @@ function plainBlocks(content: unknown): ({ text: string } | { image: AcpImage })
   return out;
 }
 
-const itemKey = (item: { text: string } | { image: AcpImage }): string => ("text" in item ? `t:${item.text.length}:${shortHash(item.text)}` : `i:${shortHash(item.image.data)}`);
+const itemKey = (item: CutItem): string => ("text" in item ? `t:${item.text.length}:${shortHash(item.text)}` : "image" in item ? `i:${shortHash(item.image.data)}` : `r:${item.result}`);
 
-/** The newest user message as `addedAfter` recognises it later: one short key per text or image block. Undefined for a card's result. */
+/**
+ * The newest user message as `addedAfter` recognises it later: one short key per text or image block
+ * and per result of a router card. Undefined for another tool's result, or a message with none of these.
+ */
 export function cutOf(messages: unknown): string[] | undefined {
   const at = newestUserIndex(messages);
   if (at < 0) return undefined;
@@ -849,15 +863,17 @@ export function cutOf(messages: unknown): string[] | undefined {
 
 /**
  * What the newest user message adds to the cut message `cut` (`cutOf`): it begins with the same blocks
- * (its last text block may go on past the cut one's text), and the rest is the person's. Undefined when
- * it does not begin so, adds nothing, or carries Claude Code's interrupt note (an Esc, not a resend).
+ * (its last text block may go on past the cut one's text), and the rest is the person's words and
+ * images. Undefined when it does not begin so, adds nothing or another result, or carries Claude Code's
+ * interrupt note (an Esc, not a resend).
  */
 export function addedAfter(cut: readonly string[], messages: unknown): { text: string; images: AcpImage[] } | undefined {
   const at = newestUserIndex(messages);
   if (at < 0 || !cut.length) return undefined;
   const blocks = plainBlocks((messages as Message[])[at]!.content);
   if (!blocks || blocks.length < cut.length) return undefined;
-  const added: ({ text: string } | { image: AcpImage })[] = [];
+  if (blocks.slice(cut.length).some((item) => "result" in item)) return undefined;
+  const added: CutItem[] = [];
   for (let i = 0; i < cut.length; i++) {
     const block = blocks[i]!;
     if (itemKey(block) === cut[i]) continue;
@@ -933,6 +949,11 @@ const INTERRUPTED = /\[Request interrupted by user(?: for tool use)?\]/g;
 /** The newest user turn's own text (`extractTask`), without Claude Code's interrupt notes: what the person typed. */
 export function personText(messages: unknown): string {
   return (extractTask(messages) ?? "").replace(INTERRUPTED, "").trim();
+}
+
+/** Whether the newest user turn carries Claude Code's interrupt note: the person stopped the turn (Esc), not a "send now". */
+export function interruptNoted(messages: unknown): boolean {
+  return new RegExp(INTERRUPTED.source).test(extractTask(messages) ?? "");
 }
 
 /** How much replayed history a prompt carries, counted from the end. */

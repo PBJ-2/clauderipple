@@ -247,7 +247,12 @@ test("a \"send now\" resend is the cut message with the queued words joined on: 
   assert.equal(addedAfter(cut, [user("fix the bug")]), undefined, "nothing added");
   assert.equal(addedAfter(cut, [user("fix the bus and more")]), undefined, "another message");
   assert.equal(addedAfter(cut, [{ role: "user", content: [...user("fix the bug").content, { type: "text", text: "[Request interrupted by user]" }, { type: "text", text: "b" }] }]), undefined, "an Esc, not a resend");
-  assert.equal(cutOf([steerResult("toolu_agys_1", "x")]), undefined, "a card's result is never a cut message");
+  assert.equal(cutOf([{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01abc", content: "x" }] }]), undefined, "another tool's result is never a cut message");
+  // A steer point's result request is one: a second "send now" resends it with the new words joined on.
+  const steered = cutOf([steerResult("toolu_agys_1", "x")])!;
+  assert.deepEqual(addedAfter(steered, [{ role: "user", content: [...steerResult("toolu_agys_1", "x").content, { type: "text", text: "and c" }] }]), { text: "and c", images: [] });
+  assert.equal(addedAfter(steered, [{ role: "user", content: [...steerResult("toolu_agys_1", "x").content, { type: "tool_result", tool_use_id: "toolu_agys_2", content: "ok" }] }]), undefined, "another result is no addition");
+  assert.equal(addedAfter(steered, [{ role: "user", content: [...steerResult("toolu_agys_2", "x").content, { type: "text", text: "and c" }] }]), undefined, "another point's result");
   assert.match(sendNowTask("also b"), /^also b\n\n\(I sent this while you were working/);
 });
 
@@ -592,6 +597,50 @@ test("\"send now\" keeps the turn's delegated workers: the hold does not cancel 
     clearInterval(mod);
     await pool.close();
     bridge.close();
+  }
+});
+
+test("a second \"send now\" after a steer: the resent result request continues the running prompt with only what it added", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResult(id, "still working");
+    // The person queues another message and presses "send now": Claude Code aborts the steer's result request...
+    const left = await serve(adapter, request(cwd, [...messages, result]), { abortAfterMs: 300 });
+    assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/, left.outcome.note);
+    // ...and sends it again with the new words joined on.
+    const merged = { role: "user", content: [...result.content, { type: "text", text: "and also c" }] };
+    const resent = await serve(adapter, request(cwd, [...messages, merged]));
+    assert.equal(stopReason(resent.text), "end_turn", resent.text);
+    assert.match(resent.outcome.note!, /after "send now"/);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working", "and also c"]);
+    assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1, "one agy session");
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was never cancelled");
+    assert.ok(!prompts().some((e) => /^Earlier in this conversation/.test(e.prompt ?? "")), "no replay");
+    assertNoClaudeText();
+    const next = await serve(adapter, request(cwd, [...messages, merged, assistant(answer(resent.text)), user("hello")]));
+    assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
+    assert.notEqual(store.get(MAIN)?.historyDigest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("\"send now\" while the steer point waits: the result with the new words joined on steers both, never a new message", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    // The result request was aborted before the router had it; it comes once, with the new words joined on.
+    const merged = { role: "user", content: [...steerResultBare(id, "w1").content, { type: "text", text: "and also c" }] };
+    const rest = await serve(adapter, request(cwd, [...messages, merged]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["w1\n\nand also c"]);
+    assert.equal(prompts().length, 2, "the task, then one steer: no withdrawal, no new message");
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
   }
 });
 
