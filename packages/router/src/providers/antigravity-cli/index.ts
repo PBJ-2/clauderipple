@@ -35,6 +35,7 @@ import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitatio
 import {
   agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
+  onlyCheckedOff, planListCall, PLAN_TOOL,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -693,7 +694,7 @@ type TurnEnd =
  */
 type Asked = {
   kind: "question";
-  /** The card's tool calls: one AskUserQuestion for a question; TodoWrite, or TaskCreate / TaskUpdate calls, for a task list. */
+  /** The card's tool calls: one AskUserQuestion for a question; TodoWrite, TaskCreate / TaskUpdate calls, or the app's update_plan, for a task list. */
   calls: ToolCall[];
   /** A question's mapping back onto agy's schema; none for a task card. */
   mapping?: QuestionMapping;
@@ -740,8 +741,12 @@ type Asked = {
 /** How a permission request is answered: at once, or (`ask`) on Claude Code's card, `ask` itself where no card can ask. */
 type Decision = PermissionDecision | { ask: PermissionDecision };
 
-/** A request that can show agy's task list as a task card: which task tools it offers, and the conversation's list (TaskCreate's ids). */
-type TaskHost = { tools: TaskTools; book: TaskBook };
+/**
+ * A request that can show agy's task list as a task card: which task tools it offers, the conversation's
+ * list (TaskCreate's ids), and for the desktop app's list (`update_plan`) whether the app took one in
+ * this conversation already (`shown`; `taken` records it).
+ */
+type TaskHost = { tools: TaskTools; book: TaskBook; shown: boolean; taken(): void };
 
 /**
  * A plan-mode request that can show agy's plan as Claude Code's plan approval card: Claude Code's plan
@@ -1684,14 +1689,16 @@ export class AntigravityAgentAdapter {
     // (never a worker's or a compaction's); the MCP server only offers a tool whose real one the request has.
     const relayHost = (): boolean => !compaction && !work.who.agentId && !!key;
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
-    // task tool (TodoWrite, or TaskCreate and TaskUpdate); elsewhere it stays the thinking block's checklist.
+    // task tool (TodoWrite, or TaskCreate and TaskUpdate, or the desktop app's `update_plan`); elsewhere it
+    // stays the thinking block's checklist.
     const taskCard = (): TaskHost | undefined => {
       if (compaction || work.who.agentId || !key) return undefined;
       const tools = taskTools(offeredTools(json));
       if (!tools) return undefined;
       let book = this.pool.taskBooks.get(key);
       if (!book) this.pool.taskBooks.set(key, book = new Map());
-      return { tools, book };
+      const conversation = key;
+      return { tools, book, shown: this.pool.planShown.has(conversation), taken: () => { this.pool.planShown.add(conversation); } };
     };
     // agy's plan is drawn as Claude Code's plan approval card (ExitPlanMode) in a main plan-mode turn
     // whose request offers ExitPlanMode and names Claude Code's plan file; elsewhere it stays answer text.
@@ -2979,10 +2986,15 @@ export class AntigravityAgentAdapter {
       const key = listKey(steps);
       const held = refused?.key === key ? refused.calls : undefined;
       const owed = host.tools === "tasks" ? taskCalls(steps, host.book).filter((call) => !held?.has(callKey(call))) : [];
-      const changed = host.tools === "todo" ? key !== cardedKey : owed.length > 0;
+      // The desktop app's list checks off its entry in progress itself when the turn ends: a finished
+      // list that only does that needs no card (one round trip less at the end of every turn).
+      const changed = host.tools === "tasks" ? owed.length > 0 : key !== cardedKey && !(host.tools === "plan" && onlyCheckedOff(cardedKey, steps));
       if (!changed) return undefined;
       if (final ? finalCards >= 3 : Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
-      const calls = host.tools === "todo" ? [todoCall(steps)] : owed;
+      // The whole list replaces the app's; a list it refused (`cardedKey`) is not sent again until agy's list changes.
+      const plan = host.tools === "plan" ? planListCall(steps, host.shown ? "continuation" : "first_task") : undefined;
+      if (host.tools === "plan" && !plan) return undefined;
+      const calls = host.tools === "todo" ? [todoCall(steps)] : plan ? [plan] : owed;
       cardedKey = key;
       cardedAt = Date.now();
       if (final) finalCards++;
@@ -2996,6 +3008,14 @@ export class AntigravityAgentAdapter {
             const failed = new Set(refused?.key === key ? refused.calls : []);
             noteResults(calls, results, host.book, failed);
             refused = failed.size ? { key, calls: failed } : undefined;
+          },
+        } : plan ? {
+          // Taken once by the app, the conversation's later lists are `continuation`; a refused one is
+          // not sent again until agy's list changes (`cardedKey`), and the next is still `first_task`.
+          results: (results: ReadonlyMap<string, QuestionReply>) => {
+            const result = results.get(plan.id);
+            if (result && !result.isError) host.taken();
+            else this.log.info(`agy ${this.name}: the app ${result ? "refused" : "gave no result for"} agy's task list (${PLAN_TOOL}); it goes out again when the list changes`);
           },
         } : {}),
       };

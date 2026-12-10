@@ -86,6 +86,11 @@ export class AgyPool {
   readonly answered = new Map<string, Map<string, AnsweredCard>>();
   /** Each conversation's Claude Code task list as TaskCreate / TaskUpdate set it, by conversation key (kept while the router runs). */
   readonly taskBooks = new Map<string, TaskBook>();
+  /**
+   * Conversations whose desktop-app task list (`update_plan`) the app has taken once, by conversation
+   * key (kept while the router runs): their next list's `scope` is `continuation`, not `first_task`.
+   */
+  readonly planShown = new Set<string>();
   /** The mod's steer signals for conversations whose turn runs, by conversation key. */
   private readonly steers = new Map<string, SteerSignal>();
 

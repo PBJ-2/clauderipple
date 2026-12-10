@@ -3058,7 +3058,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   its live step the first entry `in_progress`, else the first pending one, cleared when all are done.
   A list whose boxes read the same but whose entry in progress moved (`in_progress` and `pending` are
   both `☐`) is not shown again; only its live step follows. It does not count as agy acting. Where the
-  request offers a task tool the list is Claude Code's own task card instead (see "Task list" below).
+  request offers a task tool (Claude Code's own, or the desktop app's `update_plan`) the list is that
+  task card instead (see "Task list" below).
   **Thoughts (2026-12-09).** agy's `agent_thought_chunk` text streams into the same thinking block, in
   arrival order with the progress lines (chunks of one thought run together; a thought after a line, or a
   line after a thought, starts a new line; blank space leading a thought is dropped), so the app's
@@ -3250,17 +3251,29 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Gemini 4 Hydrogen, `plan-probe.md` in the QA data folder): the list is only `update_steps` tool calls
   (`name: "update_steps"`, the whole list each time, its `tool_call_update` repeating it), one before
   each step's tool call, agy's text between them ending before the next call; no ACP `plan` update was
-  sent. Claude Code 2.1.339 and the app's 2.1.335 (a recording endpoint, the app's own launch flags):
-  **no task tool is offered by default** — `tools` has none, the deferred-tools notice (a `system`
+  sent. Claude Code 2.1.339 `claude -p` (a recording endpoint): **none of Claude Code's own task tools
+  is offered by default** — `tools` has none, the deferred-tools notice (a `system`
   message, "The following deferred tools are now available via ToolSearch. …", one name per line) has
   none, and a `TodoWrite` or `TaskCreate` call is refused "No such tool available: … disabled for this
   session". Only `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` adds TaskCreate / TaskGet / TaskList / TaskUpdate to
   the notice (deferred tools run when called; TaskCreate answers `Task #N created successfully: <subject>`;
-  TodoWrite stays disabled). The running app sets no such variable, and none of the last 5 days' 1,094
-  local transcripts holds a task tool call: **for the owner today the card is inert** and the list stays
-  the checklist above. *Card:* in a main session (never a worker or a compaction) whose request offers
+  TodoWrite stays disabled). **The desktop app offers its own list instead** (corrected 2026-12-10; this
+  section said before that no task tool is offered in the app, and the card never went out there): its
+  2.1.335 request (the `api-request-shape` of a real app session, bodyripple f2fb5745, `tools[31]`) has
+  the MCP tool `mcp__ccd_turn__update_plan`, the task list the app pins under the latest message —
+  `items: [{content, status: pending|in_progress|completed}]` (1–12, replaces the whole list), `intro`
+  and `scope` (`first_task|continuation|new_task`) required with items, and `advance`/`done`/`start`
+  for partial updates; the app checks off the last `in_progress` entry itself when the turn ends
+  normally. *Card:* in a main session (never a worker or a compaction) whose request offers
   `TodoWrite` (in `tools` or the notice), the whole list as `TodoWrite {todos: [{content, status,
-  activeForm}]}` (agy's `done` → `completed`); offering only `TaskCreate` and `TaskUpdate`, a create per
+  activeForm}]}` (agy's `done` → `completed`); offering only the app's `update_plan` (Claude Code's own
+  tools come first, for the CLI), the whole list as `update_plan {intro, scope, items}` — `intro` agy's
+  own words (the title of the entry in progress, else of the first open one), never the router's;
+  `scope` `first_task` until the app took one list in the conversation (`pool.planShown`, memory only),
+  `continuation` after; past 12 entries the 12 around the first open one; a list that only checks off
+  what was in progress with every entry done goes out as no card (the app does that itself at the
+  turn's end); a refused one is not sent again until agy's list changes, as TodoWrite. This is agy's
+  protocol translated into a call the app runs: nothing of the app's goes to agy. Offering only `TaskCreate` and `TaskUpdate`, a create per
   new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
   entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). agy's steps carry no
   id, so the book's entries (keyed by title, a repeated title's later ones `title\0n`, made once and

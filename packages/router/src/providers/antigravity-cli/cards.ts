@@ -5,11 +5,12 @@
 // `tool_use` Claude Code runs itself, and the person's verdict back into a short prompt in the router's
 // own words. No Claude Code text or tool definition ever reaches agy.
 //
-// Measured on Claude Code 2.1.339 and the Claude app's 2.1.335 (`plan-probe.md` in the QA data
-// folder): no task tool is offered by default (TodoWrite is "disabled for this session"; TaskCreate,
-// TaskUpdate and TaskList only with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, as deferred tools). A deferred
-// tool runs when called with input its schema takes. So the card is drawn only where the request
-// offers one of them; otherwise the task list stays the thinking block's checklist.
+// Measured on Claude Code 2.1.339 (`plan-probe.md` in the QA data folder): no Claude Code task tool is
+// offered by default (TodoWrite is "disabled for this session"; TaskCreate, TaskUpdate and TaskList
+// only with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, as deferred tools). A deferred tool runs when called with
+// input its schema takes. The Claude desktop app (2.1.335) offers its own list instead, the MCP tool
+// `mcp__ccd_turn__update_plan` (`PLAN_TOOL`). So the card is drawn only where the request offers one of
+// them; otherwise the task list stays the thinking block's checklist.
 
 import crypto from "node:crypto";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
@@ -111,13 +112,51 @@ export function listKey(steps: readonly Step[]): string {
   return JSON.stringify(steps.map((step) => [step.title, taskStatus(step.status)]));
 }
 
-/** Which of Claude Code's task tools the request offers, if any. */
-export type TaskTools = "todo" | "tasks";
+/**
+ * The Claude desktop app's own task list (an MCP tool of its `ccd_turn` server, measured in the app's
+ * 2.1.335 request: the app offers neither TodoWrite nor TaskCreate there). `{items, intro, scope}`
+ * replaces the whole list (1–12 entries); the app checks off the last `in_progress` entry itself when
+ * the turn ends normally.
+ */
+export const PLAN_TOOL = "mcp__ccd_turn__update_plan";
+/** The most entries the app's list takes in one call. */
+export const PLAN_MAX_ITEMS = 12;
+
+/** Which of Claude Code's task tools the request offers, if any: Claude Code's own first (the CLI), then the desktop app's list. */
+export type TaskTools = "todo" | "tasks" | "plan";
 
 export function taskTools(offered: ReadonlySet<string>): TaskTools | undefined {
   if (offered.has("TodoWrite")) return "todo";
   if (offered.has("TaskCreate") && offered.has("TaskUpdate")) return "tasks";
+  if (offered.has(PLAN_TOOL)) return "plan";
   return undefined;
+}
+
+/**
+ * The desktop app's whole list as one `update_plan` call. `scope` is `first_task` for the conversation's
+ * first list and `continuation` after it (the caller keeps that per conversation). `intro` is agy's own
+ * words, never the router's: the title of the entry in progress, else of the first open one, else the
+ * first. A list past `PLAN_MAX_ITEMS` is shown as the window of that many around its first open entry.
+ * Undefined for an empty list (the tool takes 1–12 entries).
+ */
+export function planListCall(steps: readonly Step[], scope: "first_task" | "continuation"): ToolCall | undefined {
+  if (!steps.length) return undefined;
+  const open = steps.findIndex((step) => taskStatus(step.status) !== "completed");
+  const from = steps.length > PLAN_MAX_ITEMS ? Math.max(0, Math.min(open < 0 ? steps.length : open, steps.length - PLAN_MAX_ITEMS)) : 0;
+  const shown = steps.slice(from, from + PLAN_MAX_ITEMS);
+  const intro = (steps.find((step) => taskStatus(step.status) === "in_progress") ?? steps[open] ?? steps[0]!).title;
+  return { id: taskToolId(), name: PLAN_TOOL, input: { intro, scope, items: shown.map((step) => ({ content: step.title, status: taskStatus(step.status) })) } };
+}
+
+/**
+ * Whether `now` is only what the app does itself at the turn's end to the list it was last shown
+ * (`shown`, a `listKey`): every entry completed, and only those in progress there newly checked off.
+ * Such a list needs no card.
+ */
+export function onlyCheckedOff(shown: string | undefined, now: readonly Step[]): boolean {
+  if (shown === undefined || !now.every((step) => taskStatus(step.status) === "completed")) return false;
+  const before = JSON.parse(shown) as [string, string][];
+  return listKey(now) === JSON.stringify(before.map(([title, status]) => [title, status === "in_progress" ? "completed" : status]));
 }
 
 /** TodoWrite's whole list: every entry with Claude Code's status. */

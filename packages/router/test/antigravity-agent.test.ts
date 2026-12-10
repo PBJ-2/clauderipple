@@ -28,6 +28,7 @@ import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
+  onlyCheckedOff, planListCall, PLAN_TOOL,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
@@ -3124,6 +3125,83 @@ test("TaskCreate and TaskUpdate where Claude Code offers them: created once, sta
     assert.equal(stopReason(served.at(-1)!.text), "end_turn");
     assert.equal(prompts().length, 1);
     assert.ok(!agyLog().some((e) => /created successfully|TaskCreate/.test(JSON.stringify(e))));
+  } finally {
+    await pool.close();
+  }
+});
+
+/** The Claude desktop app's task list tool exactly as its 2.1.335 request offers it (bodyripple session f2fb5745, `api-request-shape` tools[31]). */
+const UPDATE_PLAN_TOOL_DEF = {"name": "mcp__ccd_turn__update_plan", "description": "Keep the task list the app shows under your latest message while you work. Every request that edits files or runs more than one command gets one (implement-and-test, investigate-then-fix, anything the user listed); only a single-command answer or pure conversation does not.\n\nNever spend a message on this tool alone: send it IN THE SAME MESSAGE as another tool call (in parallel), so it costs no extra round trip.\n- First call: with the VERY FIRST tool call of the turn, even one that only reads or lists files: {\"intro\": \"...\", \"items\": [...]}, the whole plan in order, short imperative phrases (at most ~7 words, no numbering), the step you are starting \"in_progress\", the rest \"pending\". If you must look around first, make \"Look at how X is set up\" step one and refine the list once you know.\n- Next step: {\"advance\": true} alongside the call that begins it (completes the in_progress step, starts the next pending one); leave the last step in_progress: the app checks it off when your turn ends normally.\n- Out of order: {\"done\": [2], \"start\": 4} (1-based).\n- Plan changed, including right after the user interrupts or sends a new instruction mid-task: {\"items\": [...]} again, the new whole list, so the pinned list never shows an abandoned plan.\n- Every {\"items\"} call says in \"scope\" what this request is to the session: \"first_task\" (nothing finished here yet); after that, \"new_task\" (unrelated work: it builds on nothing done, found or decided here) or \"continuation\" (everything else: anything a few tool calls settle, the next iteration, acting on what you just investigated or suggested, even if that work gets its own commit or PR; when unsure, this one). A \"new_task\" turn opens with a start_session offer and reaches this call only if the user chose Do it here.\nKeep exactly one step in_progress while working. Do not also write the plan as a numbered list in your message: the pinned list is the plan.", "input_schema": {"type": "object", "properties": {"intro": {"description": "Required with items: one short sentence telling the user what you are about to do. The app shows it above the list.", "type": "string"}, "scope": {"type": "string", "enum": ["first_task", "continuation", "new_task"], "description": "Required with items: \"first_task\", \"continuation\" or \"new_task\" (see the tool description). Omit on advance / done / start updates."}, "items": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}, "session": {"description": "When you delegated this step to a session you started: that session's short name (from start_session's result). The app shows its live state on the step.", "type": "string"}}, "required": ["content", "status"], "additionalProperties": {}}, "description": "The whole plan, in order (1–12 steps); replaces the previous list."}, "advance": {"type": "boolean"}, "done": {"type": "array", "items": {"type": "number"}}, "start": {"type": "number"}}, "$schema": "http://json-schema.org/draft-07/schema#"}, "eager_input_streaming": true};
+const appTasking = (cwd: string, messages: unknown[], extra: Record<string, unknown> = {}) => asking(cwd, messages, { tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }, ASK_TOOL_DEF, UPDATE_PLAN_TOOL_DEF], ...extra });
+type ListUse = { id: string; name: string; input: { intro: string; scope: string; items: { content: string; status: string }[] } };
+const planStatuses = (use: ListUse) => use.input.items.map((item) => `${item.content}:${item.status}`);
+
+test("the desktop app's update_plan: offered after Claude Code's own task tools, the whole list in its schema", () => {
+  const offered = offeredTools({ tools: [UPDATE_PLAN_TOOL_DEF] });
+  assert.equal(taskTools(offered), "plan");
+  assert.equal(taskTools(new Set([...offered, "TodoWrite"])), "todo", "the CLI's own tools come first");
+  assert.equal(taskTools(new Set([...offered, "TaskCreate", "TaskUpdate"])), "tasks");
+  const call = planListCall([{ title: "Read the files", status: "done" }, { title: "Write the fix", status: "in_progress" }, { title: "Run the tests", status: "pending" }], "first_task")!;
+  assert.equal(call.name, PLAN_TOOL);
+  assert.ok(isTaskToolId(call.id));
+  assert.deepEqual(call.input, { intro: "Write the fix", scope: "first_task", items: [
+    { content: "Read the files", status: "completed" }, { content: "Write the fix", status: "in_progress" }, { content: "Run the tests", status: "pending" },
+  ] });
+  // The input fits the real schema: required fields, the enums, 1–12 entries.
+  const schema = UPDATE_PLAN_TOOL_DEF.input_schema.properties;
+  const input = call.input as ListUse["input"];
+  assert.ok(schema.scope.enum.includes(input.scope));
+  assert.ok(input.items.every((item) => schema.items.items.properties.status.enum.includes(item.status) && typeof item.content === "string"));
+  // Nothing in progress: the first open entry is the intro; none open, the first.
+  assert.equal((planListCall([{ title: "A", status: "done" }, { title: "B", status: "pending" }], "continuation")!.input as ListUse["input"]).intro, "B");
+  assert.equal((planListCall([{ title: "A", status: "done" }], "continuation")!.input as ListUse["input"]).intro, "A");
+  assert.equal(planListCall([], "first_task"), undefined, "the tool takes 1–12 entries");
+  // Past 12 entries: the 12 around the first open one.
+  const long = Array.from({ length: 15 }, (_, at) => ({ title: `S${at + 1}`, status: at < 9 ? "done" : at === 9 ? "in_progress" : "pending" }));
+  assert.deepEqual((planListCall(long, "continuation")!.input as ListUse["input"]).items.map((item) => item.content), Array.from({ length: 12 }, (_, at) => `S${at + 4}`));
+  // A finished list that only checks off what was in progress is the app's own end of turn.
+  const shown = JSON.stringify([["A", "completed"], ["B", "in_progress"]]);
+  assert.equal(onlyCheckedOff(shown, [{ title: "A", status: "done" }, { title: "B", status: "done" }]), true);
+  assert.equal(onlyCheckedOff(shown, [{ title: "A", status: "done" }, { title: "B", status: "done" }, { title: "C", status: "done" }]), false);
+  assert.equal(onlyCheckedOff(JSON.stringify([["A", "in_progress"], ["B", "pending"]]), [{ title: "A", status: "done" }, { title: "B", status: "done" }]), false);
+});
+
+test("agy's task list becomes the desktop app's update_plan card: first_task once, then continuation; the app checks off the last step", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const { served, messages } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => resultsFor(uses, () => "Plan updated."));
+    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "tool_use", "end_turn"]);
+    const uses = served.slice(0, 3).map((one) => toolUses(one.text) as unknown as ListUse[]);
+    assert.ok(uses.every((list) => list.length === 1 && list[0]!.name === PLAN_TOOL && isTaskToolId(list[0]!.id)));
+    assert.deepEqual(uses.map((list) => planStatuses(list[0]!)), [
+      ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"],
+      ["Create a.txt:completed", "Create b.txt:in_progress", "Show both:pending"],
+      ["Create a.txt:completed", "Create b.txt:completed", "Show both:in_progress"],
+    ]);
+    assert.deepEqual(uses.map((list) => list[0]!.input.scope), ["first_task", "continuation", "continuation"]);
+    assert.deepEqual(uses.map((list) => list[0]!.input.intro), ["Create a.txt", "Create b.txt", "Show both"], "agy's own step titles");
+    assert.equal(answer(served.at(-1)!.text), " All done.");
+    assert.ok(served.every((one) => !/☐|☑/.test(progress(one.text))), "the list is the card, not the checklist too");
+    assert.equal(prompts().length, 1);
+    assert.ok(!agyLog().some((e) => /Plan updated|update_plan/.test(JSON.stringify(e))), "neither the tool nor the app's words reach agy");
+    // The conversation's next list is a continuation from its first card.
+    const next = await serve(adapter, appTasking(cwd, [...messages, assistant(answer(served.at(-1)!.text)), user("task list")]));
+    assert.equal((toolUses(next.text) as unknown as ListUse[])[0]?.input.scope, "continuation");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an update_plan the app refuses is not sent again until agy's list changes, and the next list is still first_task", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const { served } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => resultsFor(uses, () => "<tool_use_error>Error: No such tool available</tool_use_error>", true));
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    const scopes = served.flatMap((one) => (toolUses(one.text) as unknown as ListUse[]).map((use) => use.input.scope));
+    assert.deepEqual(scopes, ["first_task", "first_task", "first_task"]);
+    assert.equal(answer(served.at(-1)!.text), " All done.");
   } finally {
     await pool.close();
   }
