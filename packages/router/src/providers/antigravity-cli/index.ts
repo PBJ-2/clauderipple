@@ -28,11 +28,12 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
-import { AgyBusy, AgyPool } from "./pool.ts";
+import { AgyBusy, AgyPool, type QuestionWait } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
-import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type PermissionDecision } from "./session.ts";
+import { answerFor, ASK_TOOL, askTool, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
+import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, personText, questionReplies, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
@@ -241,7 +242,7 @@ class Reply {
   /** The open streamed block's kind and index; `blocks` is the whole reply in order (the buffered body). */
   private kind: "text" | "thinking" | null = null;
   private index = -1;
-  private readonly blocks: ({ type: "text"; text: string } | { type: "thinking"; thinking: string; signature: string })[] = [];
+  private readonly blocks: ({ type: "text"; text: string } | { type: "thinking"; thinking: string; signature: string } | { type: "tool_use"; id: string; name: string; input: unknown })[] = [];
   /** Whether the thinking block's last piece was a thought (its chunks run together) rather than a progress line. */
   private inThought = false;
   private hold: NodeJS.Timeout | undefined;
@@ -410,27 +411,46 @@ class Reply {
     this.onStep?.(null);
   }
 
+  /**
+   * A tool call for Claude Code to run itself: only the router's own question card (agy's
+   * `ask_question` as AskUserQuestion). The open block is closed first; the call is one whole block.
+   */
+  toolUse(id: string, name: string, input: unknown): void {
+    this.blocks.push({ type: "tool_use", id, name, input });
+    this.onStep?.(null);
+    if (!this.stream) return;
+    this.start();
+    this.closeBlock();
+    this.index++;
+    this.write(sse("content_block_start", { type: "content_block_start", index: this.index, content_block: { type: "tool_use", id, name, input: {} } }));
+    this.write(sse("content_block_delta", { type: "content_block_delta", index: this.index, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }));
+    this.write(sse("content_block_stop", { type: "content_block_stop", index: this.index }));
+  }
+
   stop(): void {
     clearTimeout(this.hold);
     clearInterval(this.ping);
   }
 
-  /** `usage` is what the client is told: the conversation's size, not the turn's spend (`contextUsage`). */
-  done(usage: { input: number; output: number; cached?: number }): void {
+  /**
+   * `usage` is what the client is told: the conversation's size, not the turn's spend (`contextUsage`).
+   * `stopReason` is `tool_use` when the reply ends on the router's question card.
+   */
+  done(usage: { input: number; output: number; cached?: number }, stopReason: "end_turn" | "tool_use" = "end_turn"): void {
     this.stop();
     const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: usage.cached ?? 0, cache_creation_input_tokens: 0 };
     if (this.stream) {
       this.start();
       if (!this.blocks.length) this.switchTo("text");
       this.closeBlock();
-      this.write(sse("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: out }));
+      this.write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: out }));
       this.write(sse("message_stop", { type: "message_stop" }));
       if (!this.res.writableEnded) this.res.end();
       return;
     }
     const body = JSON.stringify({
       id: this.messageId, type: "message", role: "assistant", model: this.model, content: this.blocks.length ? this.blocks : [{ type: "text", text: "" }],
-      stop_reason: "end_turn", stop_sequence: null, usage: out,
+      stop_reason: stopReason, stop_sequence: null, usage: out,
     });
     if (!this.res.headersSent && !this.res.destroyed) this.res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
     this.bytes = Buffer.byteLength(body);
@@ -508,9 +528,14 @@ export type AgentTimings = {
   backgroundMs: number;
   /** How often agy's conversation database is read for the turn's finished model calls. */
   callPollMs: number;
+  /**
+   * How long a turn waits for the person to answer agy's question in Claude Code's card before the
+   * question is withdrawn (agy itself sets no deadline: one held 240 s was still answered, 2026-12-09).
+   */
+  questionMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -538,6 +563,7 @@ export type AgentRequest = {
 type TurnEvent =
   | { update: SessionNotification["update"] }
   | { permission: RequestPermissionRequest; decision: PermissionDecision }
+  | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
   | { answer: PromptResponse }
   | { error: unknown };
 
@@ -572,7 +598,60 @@ class Events {
 type TurnEnd =
   | { kind: "done"; answer: PromptResponse }
   | { kind: "failed"; error: unknown }
-  | { kind: "cancelled"; settled: boolean };
+  | { kind: "cancelled"; settled: boolean }
+  | Asked;
+
+/**
+ * agy asked the person a question that Claude Code's card can show: the prompt is still running, agy
+ * waits for `respond`, and `resume` reads the rest of the turn into another reply (the response to the
+ * request that brings the answer).
+ */
+type Asked = {
+  kind: "question";
+  request: ElicitRequest;
+  mapping: QuestionMapping;
+  respond(answer: ElicitResponse): void;
+  resume(reply: Reply, signal: AbortSignal): Promise<TurnEnd>;
+};
+
+/** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
+type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void };
+
+/** What wakes a turn waiting on the person's answer. */
+type Wake =
+  | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; response: ElicitResponse; segment: Segment }
+  | { kind: "abandon"; reason: string; acknowledge: boolean };
+
+/**
+ * A turn suspended on agy's question (pool `questions`): its card's id, how the answers map back onto
+ * agy's schema, and how it is woken. `answer` is undefined once the turn was woken already.
+ */
+type PendingQuestion = QuestionWait & {
+  readonly mapping: QuestionMapping;
+  answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, response: ElicitResponse): Promise<AgyOutcome> | undefined;
+};
+
+/** What a turn does: Claude Code's compaction, or the person's task with its history. */
+type TurnWork =
+  | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string } }
+  | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest; resume?: true };
+
+/**
+ * What agy is told when the person's answer to its question arrives after the question's turn is
+ * gone (a router restart cut it, or it was withdrawn): Claude Code's result text for each card, and
+ * whatever the person wrote beside it.
+ */
+export function answeredTask(replies: readonly QuestionReply[], typed: string): string {
+  const parts = replies.map((reply) => reply.isError || !reply.text
+    ? "I closed your question without answering it."
+    : `My answer to your question: ${reply.text}`);
+  return [...parts, ...(typed ? [typed] : [])].join("\n\n");
+}
+
+/** The usage of two parts of a turn, added. */
+function addUsage(a: RequestUsage | undefined, b: RequestUsage): RequestUsage {
+  return a ? { input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output } : b;
+}
 
 /** Updates that only a prompt agy took in produces: its reply, thoughts, tool calls and plan. */
 const TURN_CONTENT = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
@@ -714,6 +793,24 @@ export class AntigravityAgentAdapter {
       res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
       return { status: 200, bytes: Buffer.byteLength(body), note: "estimated" };
     }
+    // The conversation's turn may be waiting for the person's answer to agy's question (its card went
+    // out as this conversation's last response). The card's result continues that turn, as the
+    // response to this request. Anything else — the person pressed Esc and wrote something, or wrote
+    // with the card still open — withdraws the question: agy's turn is cancelled and settles, and this
+    // message then runs in the same agy session.
+    const conversation = who.compaction ? undefined : this.conversationOf(who);
+    const waiting = conversation ? this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined : undefined;
+    if (waiting) {
+      const result = questionReplies(json.messages).find((reply) => reply.toolUseId === waiting.toolUseId);
+      const typed = personText(json.messages);
+      if (result && !(result.isError && typed)) {
+        // A refusal Claude Code returns on its own (a permission rule, no one to ask) is a decline; agy goes on.
+        const answered = waiting.answer(res, json, who, result.isError ? { action: "decline" } : answerFor(waiting.mapping, result.text));
+        if (answered) return answered;
+      } else {
+        await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
+      }
+    }
     // A turn that answers tool calls is another model's agent loop in progress — a conventional
     // worker whose own provider gave out mid-task, now on a ladder rung that is this provider. agy
     // never hands Claude Code a tool call, so it cannot take that loop up. Declined unwritten, like a
@@ -724,7 +821,12 @@ export class AntigravityAgentAdapter {
     // Claude Code's note after a cut reply has no text of its own once its reminder is removed: it is
     // a request to carry on, which agy is told in Claude Code's own words.
     const resume = who.compaction ? undefined : resumeNote(json.messages);
-    const task = resume ? resumeTask(resume) : extractTask(json.messages);
+    // The person's answer to a question of agy's whose turn is gone (the router restarted, the question
+    // was withdrawn) reaches agy as text, with anything they wrote beside it. A turn a restart cut left
+    // its record marked interrupted, so the same agy session is resumed for it (`resume`).
+    const replies = who.compaction ? [] : questionReplies(json.messages);
+    const answered = replies.length ? answeredTask(replies, personText(json.messages)) : undefined;
+    const task = resume ? resumeTask(resume) : answered ?? extractTask(json.messages);
     const images = taskImages(json.messages);
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
@@ -760,9 +862,21 @@ export class AntigravityAgentAdapter {
       // and then compacts it itself (`/compact`); otherwise the conversation goes as text to a
       // throwaway session, and the next turn, whose history now starts with the summary, replays.
       const parts = compactionParts(json.messages);
-      return this.run(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? ""), who, ...(parts ? { parts } : {}) }, who.onCall);
+      return this.turnOf(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? ""), who, ...(parts ? { parts } : {}) }, who.onCall);
     }
-    return this.run(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume ? { resume: true } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
+  }
+
+  /**
+   * One turn, whose outcome is delivered to the request that started it — or, when agy asks the
+   * person a question, the card's response is that request's outcome and the rest of the turn is
+   * delivered to the request that brings the answer (`Segment`).
+   */
+  private turnOf(res: http.ServerResponse, json: Record<string, unknown>, model: string, effort: string | undefined, cwd: string, cli: string | null, work: TurnWork, onCall?: (call: AgyCall) => void): Promise<AgyOutcome> {
+    const first = Promise.withResolvers<AgyOutcome>();
+    const segment: Segment = { deliver: first.resolve, fail: first.reject };
+    this.run(res, json, model, effort, cwd, cli, work, onCall, segment).then((outcome) => segment.deliver(outcome), (error: unknown) => segment.fail(error));
+    return first.promise;
   }
 
   /** The turn's model-call watch, from just before its prompt; none without a listener or a usable session id. */
@@ -883,10 +997,17 @@ export class AntigravityAgentAdapter {
     return who.conversation;
   }
 
+  /**
+   * One turn. Its outcome is returned for the request being answered when it ends (`segment`, which
+   * `turnOf` delivers it to); a question shown as Claude Code's card delivers the card's outcome to the
+   * request that started the turn, and the turn goes on as the response to the request that brings the
+   * answer. `res`, `json`, `work` and `onCall` are then that request's.
+   */
   private async run(
     res: http.ServerResponse, json: Record<string, unknown>, model: string, effort: string | undefined, cwd: string, cli: string | null,
-    work: { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string } } | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest; resume?: true },
-    onCall?: (call: AgyCall) => void,
+    work: TurnWork,
+    onCall: ((call: AgyCall) => void) | undefined,
+    segment: Segment,
   ): Promise<AgyOutcome> {
     const t0 = Date.now();
     const agyModel = agyModelId(model);
@@ -936,19 +1057,36 @@ export class AntigravityAgentAdapter {
       return false;
     };
 
-    const disconnected = new AbortController();
-    const onClose = (): void => { if (!res.writableEnded) disconnected.abort(new Error("client disconnected")); };
+    // The request being answered: its disconnect, and the reply written to it. A turn that waits for the
+    // person's answer to agy's question moves all three to the request that brings the answer.
+    let disconnected = new AbortController();
+    let onClose = (): void => { if (!res.writableEnded) disconnected.abort(new Error("client disconnected")); };
     res.on("close", onClose);
-    const signal = disconnected.signal;
+    let signal = disconnected.signal;
     const turnWorkers = new AbortController();
     const onTurnDisconnect = (): void => { turnWorkers.abort(signal.reason); };
     signal.addEventListener("abort", onTurnDisconnect, { once: true });
-    const reply = new Reply(res, json.stream === true, model, this.timings, () =>
-      this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`));
+    const opened = (): void => this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
+    let reply = new Reply(res, json.stream === true, model, this.timings, opened);
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
-    if (live) reply.onStep = (now) => now ? live.progress.set(live.session, now.line, reply, now.step) : live.progress.clear(live.session, reply);
+    const follow = (target: Reply): void => {
+      if (live) target.onStep = (now) => now ? live.progress.set(live.session, now.line, target, now.step) : live.progress.clear(live.session, target);
+    };
+    follow(reply);
+    // A main session's agy may ask the person (its `ask_question`), shown as Claude Code's own card
+    // when the request being answered offers AskUserQuestion; a worker or a compaction has no card.
+    const asksMain = !work.who.agentId;
+    const canAsk = (): { textQuestions: boolean } | undefined => {
+      if (compaction || work.who.agentId || !key) return undefined;
+      const tool = askTool(json.tools);
+      return tool ? { textQuestions: rendersTextQuestions(tool) } : undefined;
+    };
+    /** The calls already reported on the rows of earlier requests of this turn (a question's card). */
+    let earlier: RequestUsage | undefined;
+    /** Resolved when the turn is over (its lock released): what withdrawing its question waits for. */
+    const over = Promise.withResolvers<void>();
     let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
     let session: AgySession | undefined;
     let acted = false;
@@ -1007,7 +1145,12 @@ export class AntigravityAgentAdapter {
     };
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
-      if (lockKey && compaction) {
+      if (lockKey && compaction && this.pool.questions.has(lockKey)) {
+        // The conversation's turn waits for the person's answer to agy's question, which may come right
+        // after this compaction (Claude Code compacts before sending it): it is left waiting, and the
+        // summary is written from the transcript in a throwaway session.
+        label = "compaction; the conversation's agy turn waits for the person's answer";
+      } else if (lockKey && compaction) {
         // A compaction waits a short while for a turn still holding its conversation (usually that turn's
         // last moments); past that it writes the summary from the transcript in a throwaway session,
         // which acts on nothing, rather than failing Claude Code's compaction busy.
@@ -1089,7 +1232,7 @@ export class AntigravityAgentAdapter {
           label = "continuing warm session";
         } else {
           if (session) this.pool.kill(key, session);
-          session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+          session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { elicitation: asksMain });
           this.pool.adopt(key!, session);
           const mcpServers = await ensureMcp(session);
           try {
@@ -1115,7 +1258,7 @@ export class AntigravityAgentAdapter {
           }
         }
       } else if (!compaction) {
-        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { elicitation: asksMain && !!key });
         const mcpServers = await ensureMcp(session);
         await session.create(signal, mcpServers);
         if (key) this.pool.adopt(key, session);
@@ -1187,7 +1330,117 @@ export class AntigravityAgentAdapter {
         onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
       });
-      const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; });
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; }, canAsk);
+      // agy asked the person and Claude Code can show the card: it ends this request's response as a
+      // tool call, and the turn waits — its conversation still locked, agy's prompt still open — for the
+      // request that brings the answer, whose response the rest of the turn becomes.
+      while (end.kind === "question") {
+        const asked = end;
+        const current = session;
+        const toolUseId = questionToolId();
+        // The person has been asked: from here the turn is never handed to another model.
+        acted = true;
+        reply.toolUse(toolUseId, ASK_TOOL, { questions: asked.mapping.questions });
+        const handedNow = handedTokens(blocks);
+        reply.done(contextUsage(current.used, reply.text, before + handedNow, handedNow), "tool_use");
+        live?.progress.clear(live.session, reply);
+        res.off("close", onClose);
+        signal.removeEventListener("abort", onTurnDisconnect);
+        // What Claude Code holds of the conversation now: its history, the person's message and the text
+        // streamed so far (its tool call is dropped, as every history is read).
+        const newestAsked = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
+        const held = [...(compaction ? [] : work.history), ...(newestAsked ? [newestAsked] : []), ...(reply.text.trim() ? [{ role: "assistant" as const, text: reply.text.trim() }] : [])];
+        // This request's row carries the calls agy made for it; the next request's row the rest.
+        const cardCalls = await this.callsOf(watch);
+        watch = undefined;
+        if (cardCalls) earlier = addUsage(earlier, cardCalls.sum);
+        const card: AgyOutcome = {
+          status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls),
+          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; agy asked ${asked.mapping.questions.length} question(s), waiting for the person's answer`,
+        };
+        if (signal.aborted || res.destroyed) {
+          // The card did not reach Claude Code: the question is withdrawn and the turn ends as a cut one.
+          asked.respond({ action: "cancel" });
+          if (!signal.aborted) disconnected.abort(new Error("client disconnected"));
+          end = await asked.resume(reply, signal);
+          continue;
+        }
+        // A restart from here on loses agy's open prompt: the answer given after it continues this agy
+        // session as text (`answeredTask`, resumed as an interrupted turn).
+        markInterrupted();
+        const questionKey = key!;
+        const wait = Promise.withResolvers<Wake>();
+        let woken = false;
+        const wake = (why: Wake): boolean => {
+          if (woken) return false;
+          woken = true;
+          if (this.pool.questions.get(questionKey) === pending) this.pool.questions.delete(questionKey);
+          turn.waiting = false;
+          wait.resolve(why);
+          return true;
+        };
+        const pending: PendingQuestion = {
+          toolUseId,
+          mapping: asked.mapping,
+          answer: (answerRes, answerJson, who, response) => {
+            const next = Promise.withResolvers<AgyOutcome>();
+            return wake({ kind: "answer", res: answerRes, json: answerJson, who, response, segment: { deliver: next.resolve, fail: next.reject } }) ? next.promise : undefined;
+          },
+          abandon: (reason, acknowledge) => {
+            wake({ kind: "abandon", reason, acknowledge });
+            return over.promise;
+          },
+        };
+        this.pool.questions.set(questionKey, pending);
+        turn.waiting = true;
+        const deadline = setTimeout(() => void pending.abandon(`no answer in ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
+        this.log.info(`agy ${this.name}: agy asked the person ${asked.mapping.questions.length} question(s) (card ${toolUseId}); the turn waits for the answer`);
+        segment.deliver(card);
+        const woke = await wait.promise;
+        clearTimeout(deadline);
+        if (woke.kind === "abandon") {
+          // Withdrawn: agy is told the question was cancelled and its turn is cancelled too; what it does
+          // meanwhile is nobody's to read. A turn that settles leaves the conversation as Claude Code
+          // holds it (`acknowledge`), so the next message continues this agy session.
+          asked.respond({ action: "cancel" });
+          const stop = new AbortController();
+          stop.abort(new Error(woke.reason));
+          const after = await asked.resume(reply, stop.signal);
+          const kept = after.kind === "cancelled" && after.settled && current.alive;
+          if (kept && woke.acknowledge) {
+            store.update(questionKey, current.sessionId!, { historyDigest: digestTurns(held), normaliser: NORMALISER_VERSION, chain: chainTail(held), compacted: undefined, ...(current.used !== undefined ? { used: current.used } : {}) });
+          }
+          if (kept) this.pool.done(key, current);
+          else this.pool.kill(key, current);
+          this.log.info(`agy ${this.name}: agy's question withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
+          return { status: 0, bytes: 0, note: `agy's question withdrawn: ${woke.reason}` };
+        }
+        // The answer: the rest of the turn is this request's response.
+        res = woke.res;
+        json = woke.json;
+        // The turn's own work object (made for it by `handle`) now describes the answering request.
+        if (!("compaction" in work)) {
+          work.history = historyOf(json.messages);
+          work.who = woke.who;
+        }
+        onCall = woke.who.onCall;
+        segment.deliver = woke.segment.deliver;
+        segment.fail = woke.segment.fail;
+        const answering = new AbortController();
+        disconnected = answering;
+        onClose = (): void => { if (!woke.res.writableEnded) answering.abort(new Error("client disconnected")); };
+        res.on("close", onClose);
+        signal = answering.signal;
+        signal.addEventListener("abort", onTurnDisconnect, { once: true });
+        reply = new Reply(res, json.stream === true, model, this.timings, opened);
+        reply.startInput = current.used ?? before + handedNow;
+        follow(reply);
+        watch = this.watchCalls(current, false, onCall);
+        asked.respond(woke.response);
+        if (!label.endsWith("; after the person's answer")) label = `${label}; after the person's answer`;
+        this.log.info(`agy ${this.name}: the person answered agy's question (${woke.response.action}); the turn goes on`);
+        end = await asked.resume(reply, signal);
+      }
       if (end.kind !== "done") {
         markInterrupted();
         forgetCompaction();
@@ -1200,7 +1453,8 @@ export class AntigravityAgentAdapter {
         return { status: 0, bytes: reply.bytes, note: "client closed; agy cancelled", ...reported(await this.callsOf(watch)) };
       }
       if (end.kind === "failed") throw end.error;
-      let usage = usageOf(end.answer);
+      // agy's totals for the turn, less the calls a question card's request already carries on its row.
+      let usage = earlier ? remainder(usageOf(end.answer), earlier) : usageOf(end.answer);
       if (key && !compaction) {
         // What Claude Code will send back as the history of its next turn: this one's history, its
         // message and exactly the text streamed (no tool blocks ever), normalised the same way. Its
@@ -1303,6 +1557,7 @@ export class AntigravityAgentAdapter {
       live?.progress.clear(live.session, reply);
       lock?.release();
       res.off("close", onClose);
+      over.resolve();
     }
   }
 
@@ -1314,8 +1569,16 @@ export class AntigravityAgentAdapter {
    * One prompt. `onDelivered` is called once agy shows it took the prompt in: the first update of the
    * turn's own content (a message, thought, tool call or plan) or a permission request. Updates agy
    * sends of its own accord (commands, mode, config, usage, title) do not count.
+   *
+   * agy's question (`elicitation/create`) ends the prompt's reading with `question` when `canAsk` says
+   * Claude Code can show the card now and the question fits it: agy's prompt stays open, and `resume`
+   * reads the rest into another reply. Otherwise the question goes into the answer as text and agy is
+   * told it was declined, so its turn goes on.
    */
-  private async prompt(session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision, onAct: () => void, onDelivered: () => void = () => {}): Promise<TurnEnd> {
+  private async prompt(
+    session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision,
+    onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean } | undefined = () => undefined,
+  ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
@@ -1372,6 +1635,12 @@ export class AntigravityAgentAdapter {
         events.push({ permission: request, decision });
         return decision;
       },
+      elicit: (request) => {
+        onDelivered();
+        const answer = Promise.withResolvers<ElicitResponse>();
+        events.push({ question: request, respond: answer.resolve });
+        return answer.promise;
+      },
     };
     session.prompt(blocks).then((answer) => events.push({ answer }), (error) => events.push({ error }));
     // The tool whose line the band's live step currently shows; any other step replaces it.
@@ -1425,7 +1694,9 @@ export class AntigravityAgentAdapter {
         reply.endStep();
       }
     };
-    try {
+    // The reading of agy's reports, until the prompt ends or agy asks a question the card shows
+    // (`resume` goes on reading, into the reply and signal of the request that brings the answer).
+    const read = async (): Promise<TurnEnd> => {
       for (;;) {
         const event = await events.next(this.timings.watchdogMs, signal);
         // While a delegated worker is actively running through the mod bridge, agy is legitimately
@@ -1442,6 +1713,8 @@ export class AntigravityAgentAdapter {
             if (left <= 0) break;
             const next = await events.next(left, new AbortController().signal);
             if (next === "timeout" || next === "aborted") break;
+            // A question asked while the turn is being cancelled is cancelled with it.
+            if ("question" in next) next.respond({ action: "cancel" });
             if ("answer" in next || "error" in next) {
               settled = true;
               break;
@@ -1481,6 +1754,31 @@ export class AntigravityAgentAdapter {
             reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, null);
             shown = undefined;
           }
+          continue;
+        }
+        if ("question" in event) {
+          flush();
+          const host = canAsk();
+          const mapping = host ? mapElicitation(event.question, host.textQuestions) : undefined;
+          if (mapping && !("unfit" in mapping)) {
+            shown = undefined;
+            reply.endStep();
+            const respond = event.respond;
+            return {
+              kind: "question", request: event.question, mapping, respond,
+              resume: (next, nextSignal) => {
+                reply = next;
+                signal = nextSignal;
+                return reading();
+              },
+            };
+          }
+          // No card here (a worker, a request without AskUserQuestion, a question the card cannot
+          // hold): the question is shown as text and agy is told it was declined, so its turn goes on.
+          this.log.info(`agy ${this.name}: agy asked a question shown as text (${mapping ? mapping.unfit : "no question card on this request"}); declined`);
+          const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
+          reply.push(`${gap}${questionText(event.question)}\n\n`);
+          event.respond({ action: "decline" });
           continue;
         }
         const update = event.update;
@@ -1568,13 +1866,27 @@ export class AntigravityAgentAdapter {
             break;
         }
       }
-    } finally {
+    };
+    // The prompt's end, not a question's pause, lets go of the session's hooks.
+    const end = (): void => {
       session.hooks = undefined;
       // Commands still running in the background keep this process (bounded) after the turn.
       if (background || pendingAsync.size) {
         session.backgroundUntil = Math.max(session.backgroundUntil, Date.now() + this.timings.backgroundMs);
         this.log.info(`agy ${this.name}: commands left running in the background; the session is kept up to ${Math.round(this.timings.backgroundMs / 60_000)} min while idle`);
       }
-    }
+    };
+    const reading = async (): Promise<TurnEnd> => {
+      let outcome: TurnEnd;
+      try {
+        outcome = await read();
+      } catch (error) {
+        end();
+        throw error;
+      }
+      if (outcome.kind !== "question") end();
+      return outcome;
+    };
+    return reading();
   }
 }

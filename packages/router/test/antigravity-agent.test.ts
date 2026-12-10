@@ -13,6 +13,7 @@ import {
   AgyPool,
   AntigravityAgentAdapter,
   agyEnvironment,
+  answeredTask,
   classifyAgyFailure,
   extractTask,
   sessionFolder,
@@ -23,6 +24,7 @@ import {
   type AgyCall,
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
+import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
@@ -91,12 +93,13 @@ type Outcome = Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
 type Served = { status: number; headers: Record<string, string>; text: string; outcome: Outcome };
 
 /** One request through the adapter, over a real HTTP response. */
-async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { effort?: string; who?: AgentRequest; abortAfterMs?: number; model?: string } = {}): Promise<Served> {
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { effort?: string; who?: AgentRequest; abortAfterMs?: number; model?: string; onResponse?: (res: http.ServerResponse) => void } = {}): Promise<Served> {
   let outcome!: Outcome;
   let done!: () => void;
   const handled = new Promise<void>((r) => { done = r; });
   const server = http.createServer((req, res) => {
     req.resume();
+    opts.onResponse?.(res);
     void adapter.handle(res, "/v1/messages", json, opts.model ?? String(json.model), opts.effort, opts.who ?? { session: "s-1" }).then((o) => {
       // An unwritten answer is the caller's to write (the proxy may fall back first); here it is written as is.
       if (o.unwritten && !res.headersSent) res.writeHead(o.unwritten.status, o.unwritten.headers).end(o.unwritten.body);
@@ -1988,4 +1991,299 @@ test("a binding that ages past a week while the router runs is gone on lookup, w
   assert.equal(store.get("k")?.agySessionId, "s");
   t.mock.method(Date, "now", () => now + 7 * 24 * 60 * 60_000 + 1);
   assert.equal(store.get("k"), undefined);
+});
+
+// ---- agy's questions as Claude Code's question card (ARCHITECTURE §4d-iii "Questions") ----------
+
+/** Claude Code's AskUserQuestion as a request offers it (its plain schema: no `kind`). */
+const ASK_TOOL_DEF = { name: "AskUserQuestion", description: "Ask the user", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" }, header: { type: "string" }, options: { type: "array" }, multiSelect: { type: "boolean" } } } } } } };
+const asking = (cwd: string, messages: unknown[], extra: Record<string, unknown> = {}) => request(cwd, messages, { stream: true, tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }, ASK_TOOL_DEF], ...extra });
+
+type ToolUse = { id: string; name: string; input: { questions: { question: string; header: string; options?: { label: string }[]; multiSelect?: boolean }[] } };
+/** The tool_use blocks of an SSE answer (start + input_json_delta). */
+function toolUses(text: string): ToolUse[] {
+  const out: ToolUse[] = [];
+  let open: { id: string; name: string; json: string } | undefined;
+  for (const f of frames(text)) {
+    const block = f.data.content_block as { type: string; id?: string; name?: string } | undefined;
+    if (f.event === "content_block_start" && block?.type === "tool_use") open = { id: block.id!, name: block.name!, json: "" };
+    else if (f.event === "content_block_delta" && open && (f.data.delta as { type: string }).type === "input_json_delta") open.json += (f.data.delta as { partial_json: string }).partial_json;
+    else if (f.event === "content_block_stop" && open) {
+      out.push({ id: open.id, name: open.name, input: JSON.parse(open.json) as ToolUse["input"] });
+      open = undefined;
+    }
+  }
+  return out;
+}
+const stopReason = (text: string): unknown => (frames(text).find((f) => f.event === "message_delta")?.data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
+const messageIdOf = (text: string): unknown => (frames(text).find((f) => f.event === "message_start")?.data.message as { id?: unknown } | undefined)?.id;
+/** The assistant message Claude Code keeps for a card answer: its text and its tool call. */
+const cardMessage = (text: string) => ({ role: "assistant", content: [{ type: "text", text: answer(text) }, ...toolUses(text).map((use) => ({ type: "tool_use", ...use }))] });
+/** Claude Code 2.1.339's result for answered questions (measured; see question.ts). */
+const answeredResult = (id: string, pairs: [string, string][]) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: `Your questions have been answered: ${pairs.map(([q, a]) => `"${q}"="${a}"`).join(", ")}. You can now continue with these answers in mind.` }] });
+type Elicited = { elicitation?: { action: string; content?: Record<string, unknown> } | null; capabilities?: { elicitation?: unknown } | null };
+const elicitations = () => (agyLog() as (LogEntry & Elicited)[]).filter((e) => "elicitation" in e).map((e) => e.elicitation);
+const COLOR = "Which color should I use?";
+
+test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claude Code's answer back", () => {
+  const color = { message: COLOR, requestedSchema: { type: "object", properties: { q1: { type: "string", title: COLOR, oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] }, q1_other: { type: "string", title: "Other" } } } };
+  const one = mapElicitation(color, false);
+  assert.ok(!("unfit" in one));
+  assert.deepEqual(one.questions, [{ question: COLOR, header: "Which color…", options: [{ label: "red", description: "" }, { label: "blue", description: "" }], multiSelect: false }]);
+  // agy 1.5.27's own two-question request, as measured on 2026-12-10 (Gemini 4 Hydrogen).
+  const other = (q: string) => ({ title: "Other", description: `Optional free-form answer to: ${q}`, type: "string" });
+  const PROJECT = "What should the project be called? (Select Other to enter free text)";
+  const measured = { message: "The agent has 2 questions.", mode: "form", requestedSchema: { type: "object", properties: {
+    q1: { title: "Which color do you prefer?", oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }], type: "string" }, q1_other: other("Which color do you prefer?"),
+    q2: { title: PROJECT, oneOf: [{ const: "1", title: "my-project" }, { const: "2", title: "new-project" }], type: "string" }, q2_other: other(PROJECT),
+  } } };
+  const two = mapElicitation(measured, false);
+  assert.ok(!("unfit" in two));
+  assert.deepEqual(two.questions.map((q) => [q.question, q.header, q.options?.map((o) => o.label)]), [["Which color do you prefer?", "Which color…", ["red", "blue"]], [PROJECT, "What should…", ["my-project", "new-project"]]]);
+  assert.deepEqual(answerFor(two, `Your questions have been answered: "Which color do you prefer?"="red", "${PROJECT}"="ripple-notes". You can now continue with these answers in mind.`), { action: "accept", content: { q1: "1", q2_other: "ripple-notes" } });
+  assert.deepEqual(answerFor(one, `Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.`), { action: "accept", content: { q1: "2" } });
+  // "Other" is the typed text, into agy's free-text field; a note rides along.
+  assert.deepEqual(answerFor(one, `Your questions have been answered: "${COLOR}"="a "deep" green". You can now continue with these answers in mind.`), { action: "accept", content: { q1_other: 'a "deep" green' } });
+  assert.deepEqual(answerFor(one, `The user answered: "${COLOR}"="red" notes: darker please. Read the answers carefully — they may request clarification.`), { action: "accept", content: { q1: "1", q1_other: "darker please" } });
+  assert.deepEqual(answerFor(one, "something else entirely"), { action: "decline" });
+  // A multi-select is an array of agy's values, anything left over its "other".
+  const extras = { message: "Extras", requestedSchema: { properties: { q1: { type: "array", title: "Which extras do you want?", items: { anyOf: [{ const: "1", title: "bold" }, { const: "2", title: "bold, italic" }] } }, q1_other: { type: "string" } } } };
+  const multi = mapElicitation(extras, false);
+  assert.ok(!("unfit" in multi));
+  assert.equal(multi.questions[0]!.multiSelect, true);
+  assert.deepEqual(answerFor(multi, `Your questions have been answered: "Which extras do you want?"="bold, italic, bold, underline". You can now continue with these answers in mind.`), { action: "accept", content: { q1: ["1", "2"], q1_other: "underline" } });
+  // Free text: a text question where the host renders one, else two options beside "Other".
+  const free = { message: "Name it", requestedSchema: { properties: { name: { type: "string", description: "What should the file be called?" }, count: { type: "integer", title: "How many?" }, ok: { type: "boolean", title: "Overwrite the old one?" } } } };
+  const plain = mapElicitation(free, false);
+  assert.ok(!("unfit" in plain));
+  assert.deepEqual(plain.questions.map((q) => q.options?.map((o) => o.label) ?? q.kind), [[DECIDE_LABEL, SKIP_LABEL], [DECIDE_LABEL, SKIP_LABEL], ["Yes", "No"]]);
+  assert.ok(plain.questions.every((q) => [...q.header].length <= 12), "headers fit the card");
+  const typed = mapElicitation(free, true);
+  assert.ok(!("unfit" in typed));
+  assert.deepEqual(typed.questions.map((q) => q.kind ?? "choice"), ["text", "text", "choice"]);
+  assert.deepEqual(answerFor(plain, `Your questions have been answered: "What should the file be called?"="${DECIDE_LABEL}", "How many?"="3.6", "Overwrite the old one?"="No". You can now continue with these answers in mind.`),
+    { action: "accept", content: { name: "No preference; choose what you think is best.", count: 4, ok: false } });
+  assert.deepEqual(answerFor(plain, `The user answered: "What should the file be called?"="notes.md". Read the answers carefully — they may request clarification.`), { action: "accept", content: { name: "notes.md" } });
+  assert.deepEqual(answerFor(plain, `Your questions have been answered: "What should the file be called?"="${SKIP_LABEL}", "How many?"="2", "Overwrite the old one?"="Yes". You can now continue with these answers in mind.`), { action: "accept", content: { count: 2, ok: true } });
+  // What the card cannot hold goes out as text.
+  const five = { message: "m", requestedSchema: { properties: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`q${n}`, { type: "string", title: `Q${n}?`, enum: ["a", "b"] }])) } };
+  assert.match((mapElicitation(five, false) as { unfit: string }).unfit, /5 questions/);
+  const wide = { message: "m", requestedSchema: { properties: { q1: { type: "string", enum: ["a", "b", "c", "d", "e"] } } } };
+  assert.match((mapElicitation(wide, false) as { unfit: string }).unfit, /5 options/);
+  assert.match((mapElicitation({ message: "m", requestedSchema: { properties: { q1: { type: "object" } } } }, false) as { unfit: string }).unfit, /cannot ask/);
+  assert.equal(questionText(color), `${COLOR}\n1. red\n2. blue`);
+  // The answer that outlived its turn, as agy is told it.
+  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: "x" }], "also y"), "My answer to your question: x\n\nalso y");
+  assert.equal(answeredTask([{ toolUseId: "t", isError: true, text: "rejected" }], ""), "I closed your question without answering it.");
+});
+
+test("agy's question becomes Claude Code's own card, and the answer continues the same agy turn, then the conversation warm", async () => {
+  const { adapter, pool, store } = rig({ watchdogMs: 300 });
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    assert.equal(card.status, 200);
+    assertBlocksWellFormed(card.text);
+    const [use] = toolUses(card.text);
+    assert.ok(use && isQuestionToolId(use.id));
+    assert.equal(use.name, "AskUserQuestion");
+    assert.deepEqual(use.input.questions.map((q) => [q.question, q.options?.map((o) => o.label), q.multiSelect]), [[COLOR, ["red", "blue"], false]]);
+    assert.equal(stopReason(card.text), "tool_use");
+    assert.deepEqual([card.outcome.status, card.outcome.stopReason], [200, "tool_use"]);
+    assert.match(card.outcome.note!, /agy asked 1 question\(s\), waiting for the person's answer/);
+    assert.equal(answer(card.text), "Let me ask.");
+    assert.deepEqual((agyLog() as (LogEntry & Elicited)[]).find((e) => e.capabilities)?.capabilities?.elicitation, { form: {} }, "the main session advertises form elicitation");
+    assert.ok(!agyLog().some((e) => e.violation), "no system prompt or tool definition went to agy");
+    assert.ok(!agyLog().some((e) => JSON.stringify(e).includes("SECRET") || JSON.stringify(e).includes("AskUserQuestion")));
+    // Suspended: the turn waits for a person, which a restart does not wait for; no watchdog fires.
+    assert.deepEqual([...pool.turns].map((turn) => turn.waiting), [true]);
+    const report = restartReport([...pool.turns], null, Date.now());
+    assert.deepEqual([report.agyTurns, report.questions], [0, 1]);
+    await new Promise((r) => setTimeout(r, 700));
+    const history = [user("ask"), cardMessage(card.text)];
+    const answered = await serve(adapter, asking(cwd, [...history, answeredResult(use.id, [[COLOR, "blue"]])]));
+    assert.equal(answered.status, 200);
+    assertBlocksWellFormed(answered.text);
+    assert.equal(answer(answered.text), ` answers: {"action":"accept","content":{"q1":"2"}}`);
+    assert.equal(stopReason(answered.text), "end_turn");
+    assert.notEqual(messageIdOf(answered.text), messageIdOf(card.text), "the rest of the turn is a new message");
+    assert.equal(answered.outcome.stopReason, "end_turn");
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+    assert.equal(pool.turns.size, 0);
+    assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
+    // The next turn continues the same agy session: the card and its result are part of the turn.
+    const next = await serve(adapter, asking(cwd, [...history, answeredResult(use.id, [[COLOR, "blue"]]), assistant(answer(answered.text)), user("hello")]));
+    const two = info(next.text);
+    assert.deepEqual([two.replay, two.turns, two.opened], [false, 2, "new"]);
+    assert.match(next.outcome.note!, /continuing warm session/);
+    assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("two questions in one turn are two cards, each answer going back into the same prompt", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, asking(cwd, [user("ask twice")]));
+    const [one] = toolUses(first.text);
+    const h1 = [user("ask twice"), cardMessage(first.text), answeredResult(one!.id, [[COLOR, "blue"]])];
+    const second = await serve(adapter, asking(cwd, h1));
+    assertBlocksWellFormed(second.text);
+    const [two] = toolUses(second.text);
+    assert.ok(two && two.id !== one!.id);
+    assert.equal(stopReason(second.text), "tool_use");
+    assert.equal(answer(second.text), " One more.");
+    assert.deepEqual(two.input.questions.map((q) => [q.question, q.multiSelect]), [["Which extras do you want?", true]]);
+    const h2 = [...h1, cardMessage(second.text), answeredResult(two.id, [["Which extras do you want?", "bold, italic, underline"]])];
+    const last = await serve(adapter, asking(cwd, h2));
+    assert.equal(stopReason(last.text), "end_turn");
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }, { action: "accept", content: { q1: ["1", "2"], q1_other: "underline" } }]);
+    const next = await serve(adapter, asking(cwd, [...h2, assistant(answer(last.text)), user("hello")]));
+    assert.deepEqual([info(next.text).replay, info(next.text).turns], [false, 2]);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("Esc on the card and a new message cancels agy's question and runs the message in the same agy session", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const rejected = { role: "user", content: [
+      { type: "tool_result", tool_use_id: use!.id, is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected." },
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), rejected]));
+    assert.equal(next.status, 200);
+    assert.deepEqual(elicitations(), [{ action: "cancel" }]);
+    const two = info(next.text);
+    assert.deepEqual([two.replay, two.turns], [false, 2], "the same agy session, warm");
+    assert.equal(prompts().at(-1)!.prompt, "I closed your question without answering it.\n\nhello");
+    assert.equal(pool.questions.size, 0);
+    // A refusal Claude Code returns on its own (no new words) is agy's decline, and the turn goes on.
+    const again = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), rejected, assistant(answer(next.text)), user("ask")]));
+    const [use2] = toolUses(again.text);
+    const declined = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), rejected, assistant(answer(next.text)), user("ask"), cardMessage(again.text),
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use2!.id, is_error: true, content: "Permission to use AskUserQuestion has been denied." }] }]));
+    assert.equal(answer(declined.text), ` answers: {"action":"decline"}`);
+    assert.deepEqual(elicitations().at(-1), { action: "decline" });
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an unanswered question is withdrawn at its deadline, and a later answer still reaches the same agy session", async () => {
+  const { adapter, pool, store } = rig({ questionMs: 300 });
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    await new Promise((r) => setTimeout(r, 900));
+    assert.deepEqual(elicitations(), [{ action: "cancel" }]);
+    assert.deepEqual([pool.turns.size, pool.questions.size], [0, 0]);
+    assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null, "the conversation as Claude Code holds it");
+    const late = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]));
+    assert.equal(late.status, 200);
+    assert.match(late.outcome.note!, /continuing warm session/);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="red". You can now continue with these answers in mind.`);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an answer after a router restart cut the waiting turn resumes the same agy session with the answer as text", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  const one = agyLog().find((e) => e.method === "session/new");
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const answered = await serve(second.adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]));
+    assert.equal(answered.status, 200, "neither declined nor dropped");
+    assert.match(answered.outcome.note!, /resuming the interrupted turn/);
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.`);
+    assert.equal(info(answered.text).turns, 2);
+    assert.ok(one);
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("a client that leaves as the card goes out withdraws the question and cuts the turn", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]), {
+      onResponse: (res) => {
+        const write = res.write.bind(res) as (chunk: unknown, ...rest: unknown[]) => boolean;
+        res.write = ((chunk: unknown, ...rest: unknown[]) => {
+          if (String(chunk).includes('"tool_use"')) {
+            res.destroy();
+            return false;
+          }
+          return write(chunk, ...rest);
+        }) as typeof res.write;
+      },
+    });
+    assert.equal(card.outcome.status, 0);
+    assert.deepEqual(elicitations(), [{ action: "cancel" }]);
+    assert.deepEqual([pool.turns.size, pool.questions.size], [0, 0]);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("no card where Claude Code cannot show one: a worker, a request without AskUserQuestion, a question too big for the card", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    // A worker's agy is not told it may ask: it writes the question and ends its turn.
+    const worker = await serve(adapter, asking(cwd, [user("ask")]), { who: { session: "s-1", agentId: "a-1" } });
+    assert.equal(stopReason(worker.text), "end_turn");
+    assert.match(answer(worker.text), /Which color should I use\?/);
+    assert.equal((agyLog() as (LogEntry & Elicited)[]).find((e) => e.capabilities)?.capabilities?.elicitation, undefined);
+    assert.deepEqual(toolUses(worker.text), []);
+    // A main session whose request has no AskUserQuestion: the question as text, agy told it was declined.
+    const plain = await serve(adapter, request(cwd, [user("ask")], { stream: true }), { who: { session: "s-2" } });
+    assert.equal(stopReason(plain.text), "end_turn");
+    assert.equal(answer(plain.text), `Let me ask.\n\n${COLOR}\n1. red\n2. blue\n\n answers: {"action":"decline"}`);
+    // Five questions do not fit the card.
+    const many = await serve(adapter, asking(cwd, [user("ask many")]), { who: { session: "s-3" } });
+    assert.equal(stopReason(many.text), "end_turn");
+    assert.deepEqual(toolUses(many.text), []);
+    assert.match(answer(many.text), /Question 5\?/);
+    assert.deepEqual(elicitations(), [{ action: "decline" }, { action: "decline" }]);
+    // A tool result for any other tool call is still declined, untouched.
+    const other = await serve(adapter, asking(cwd, [user("x"), { role: "assistant", content: [{ type: "tool_use", id: "toolu_other", name: "Read", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_other", content: "ok" }] }]), { who: { session: "s-4" } });
+    assert.equal(other.outcome.declined, true);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a compaction while agy's question waits does not wait for it, and the answer after it still continues the turn", async () => {
+  const { adapter, pool } = rig({ compactionWaitMs: 5_000 });
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const started = Date.now();
+    const compact = await serve(adapter, request(cwd, [user("ask"), cardMessage(card.text), user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    assert.equal(compact.status, 200);
+    assert.ok(Date.now() - started < 4_000, "not held for the compaction wait");
+    assert.match(compact.outcome.note!, /waits for the person's answer/);
+    assert.equal(pool.questions.size, 1);
+    const answered = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]));
+    assert.equal(answer(answered.text), ` answers: {"action":"accept","content":{"q1":"1"}}`);
+  } finally {
+    await pool.close();
+  }
 });

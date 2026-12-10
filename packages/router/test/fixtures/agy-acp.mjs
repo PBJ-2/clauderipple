@@ -210,7 +210,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // a prompt; `session/cancel` is a notification the running prompt answers with `cancelled`.
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
-// "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled";
+// "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
+// "ask", "ask twice", "ask many" (agy's question: `elicitation/create` when the client advertises it);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -315,6 +316,8 @@ async function plainAgent() {
   let running; // { id, scenario, cancelled }
   const permissions = new Map();
   let nextRequest = 900;
+  /** The client advertised `elicitation.form`: `ask_question` goes out as `elicitation/create` (agy 1.5.27). */
+  let elicitation = false;
 
   for await (const line of readline.createInterface({ input: process.stdin })) {
     const message = JSON.parse(line);
@@ -329,6 +332,8 @@ async function plainAgent() {
     if (params?._meta !== undefined || params?.systemPrompt !== undefined) log({ violation: `${method} carried _meta or a system prompt` });
     switch (method) {
       case "initialize":
+        elicitation = !!params?.clientCapabilities?.elicitation?.form;
+        log({ capabilities: params?.clientCapabilities ?? null });
         answer(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {}, load: {} } } });
         break;
       case "session/new":
@@ -729,6 +734,50 @@ async function plainAgent() {
               log({ planOutcomes: outcomes });
               chunk(`Plan ready: file://${target}`);
               done();
+            })();
+            break;
+          }
+          case "ask":
+          case "ask twice":
+          case "ask many": {
+            // agy's ask_question (agy 1.5.27, measured 2026-12-09): with elicitation advertised it is an
+            // `elicitation/create` request in form mode, one `q1` per question as a titled single choice
+            // beside a free-text `q1_other`; without it, the question as chat text and the turn ends.
+            const color = { type: "object", properties: {
+              q1: { type: "string", title: "Which color should I use?", oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] },
+              q1_other: { type: "string", title: "Other" },
+            } };
+            const extras = { type: "object", properties: {
+              q1: { type: "array", title: "Which extras do you want?", items: { anyOf: [{ const: "1", title: "bold" }, { const: "2", title: "italic" }] } },
+              q1_other: { type: "string", title: "Other" },
+            } };
+            const many = { type: "object", properties: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`q${n}`, { type: "string", title: `Question ${n}?`, oneOf: [{ const: "1", title: "yes" }, { const: "2", title: "no" }] }])) };
+            const elicit = (message, requestedSchema) => new Promise((resolve) => {
+              const reqId = nextRequest++;
+              permissions.set(reqId, resolve);
+              send({ id: reqId, method: "elicitation/create", params: { sessionId: current.id, toolCallId: "ask1", mode: "form", message, requestedSchema } });
+            });
+            update({ sessionUpdate: "tool_call", toolCallId: "ask1", title: "Ask question", kind: "other", status: "pending" });
+            chunk("Let me ask.");
+            if (!elicitation) {
+              chunk("\nWhich color should I use?\n- [1] red\n- [2] blue");
+              done();
+              break;
+            }
+            void (async () => {
+              const first = await elicit("Which color should I use?", scenario === "ask many" ? many : color);
+              log({ elicitation: first ?? null });
+              if (!running || running.id !== id) return;
+              let second;
+              if (scenario === "ask twice" && first?.action === "accept") {
+                chunk(" One more.");
+                second = await elicit("Which extras do you want?", extras);
+                log({ elicitation: second ?? null });
+                if (!running || running.id !== id) return;
+              }
+              update({ sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed" });
+              chunk(` answers: ${JSON.stringify(second ? [first, second] : first)}`);
+              done({ inputTokens: 30, outputTokens: 5 });
             })();
             break;
           }

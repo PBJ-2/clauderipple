@@ -47,10 +47,27 @@ type Connection = {
 
 export type PermissionDecision = "allow" | "deny";
 
-/** Hooks a running turn sets: what agy reports, and how its permission requests are answered. */
+/** agy's question (`elicitation/create`, form mode) and the answer it is given. */
+export type ElicitRequest = { sessionId?: string; toolCallId?: string | null; mode?: string; message?: string; requestedSchema?: unknown };
+export type ElicitResponse = { action: "accept"; content: Record<string, string | number | boolean | string[]> } | { action: "decline" } | { action: "cancel" };
+
+/** Hooks a running turn sets: what agy reports, and how its permission requests and questions are answered. */
 export type TurnHooks = {
   update(update: SessionNotification["update"]): void;
   permission(request: RequestPermissionRequest): PermissionDecision;
+  /** agy asks the person (its `ask_question`); without this hook the question is cancelled. */
+  elicit?(request: ElicitRequest): Promise<ElicitResponse>;
+};
+
+/** Options for `AgySession.start`. */
+export type StartOptions = {
+  /**
+   * Advertise `clientCapabilities.elicitation.form`, so agy's `ask_question` arrives as an
+   * `elicitation/create` request the router can show as Claude Code's question card. Off, agy asks in
+   * chat text and ends its turn (measured 2026-12-09). Only a main session's process sets it: a worker
+   * has no card to show.
+   */
+  elicitation?: boolean;
 };
 
 /** What `nearestLevel` clamps against: agy's thought levels in order. */
@@ -147,7 +164,7 @@ export class AgySession {
    * takes its own signal (`create`, `restore`, `configure`, `setOption`). Each setup request, this
    * `initialize` included, is bounded by `setupMs`: past that it fails with `AgySetupStalled`.
    */
-  static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, setupMs = SETUP_TIMEOUT_MS): Promise<AgySession> {
+  static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, setupMs = SETUP_TIMEOUT_MS, options: StartOptions = {}): Promise<AgySession> {
     const { ClientApp, ndJsonStream, PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk");
     signal.throwIfAborted();
     // One process runs one turn at a time, so its id names the turn running in it (restart-wait.ts).
@@ -165,6 +182,13 @@ export class AgySession {
         const chosen = decision === "allow" ? option(["allow_once", "allow_always"]) : option(["reject_once", "reject_always"]);
         return { outcome: chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" } };
       })
+      // agy's question: the running turn shows it (and holds the answer back until the person gives
+      // one); a question outside a turn, or of another session, is cancelled.
+      .onRequest("elicitation/create", ({ params }) => {
+        const request = params as ElicitRequest;
+        const elicit = session?.hooks?.elicit;
+        return (elicit && request.sessionId === session!.sessionId ? elicit(request) : Promise.resolve({ action: "cancel" as const })) as never;
+      })
       .onNotification("session/update", ({ params }) => session?.notified(params));
     const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
     session = new AgySession(cwd, child, conn, setupMs, turnId);
@@ -177,7 +201,7 @@ export class AgySession {
     signal.addEventListener("abort", abort, { once: true });
     try {
       const init = await session.setup<{ protocolVersion?: number }>("initialize", {
-        protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "clauderipple", version: VERSION },
+        protocolVersion: PROTOCOL_VERSION, clientCapabilities: options.elicitation ? { elicitation: { form: {} } } : {}, clientInfo: { name: "clauderipple", version: VERSION },
       }, signal);
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error("Unsupported Antigravity ACP protocol version.");
       return session;

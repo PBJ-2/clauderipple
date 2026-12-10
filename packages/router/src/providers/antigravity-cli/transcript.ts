@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { StepInfo } from "./progress.ts";
+import { isQuestionToolId } from "./question.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -344,12 +345,43 @@ export function taskImages(messages: unknown): { type: "image"; mimeType: string
   return out;
 }
 
-/** Whether the newest user turn returns tool results: another model's agent loop in progress, not a task. */
+/**
+ * Whether the newest user turn returns tool results: another model's agent loop in progress, not a
+ * task. A result for one of the router's own question cards (an id `isQuestionToolId` names) is the
+ * person's answer to agy, not a tool loop.
+ */
 export function answersToolCalls(messages: unknown): boolean {
   const at = newestUserIndex(messages);
   if (at < 0) return false;
   const content = (messages as Message[])[at]!.content;
-  return Array.isArray(content) && content.some((block: Block) => block?.type === "tool_result");
+  return Array.isArray(content) && content.some((block: Block & { tool_use_id?: unknown }) => block?.type === "tool_result" && !isQuestionToolId(block.tool_use_id));
+}
+
+/** One result Claude Code returned for a router question card: its id, whether it is an error (a refusal), and its text. */
+export type QuestionReply = { toolUseId: string; isError: boolean; text: string };
+
+/** The newest user turn's results for the router's question cards (`isQuestionToolId`). */
+export function questionReplies(messages: unknown): QuestionReply[] {
+  const at = newestUserIndex(messages);
+  if (at < 0) return [];
+  const content = (messages as Message[])[at]!.content;
+  if (!Array.isArray(content)) return [];
+  const out: QuestionReply[] = [];
+  for (const block of content as (Block & { tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+    if (block?.type !== "tool_result" || !isQuestionToolId(block.tool_use_id)) continue;
+    const text = typeof block.content === "string" ? block.content
+      : Array.isArray(block.content) ? block.content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
+    out.push({ toolUseId: block.tool_use_id as string, isError: block.is_error === true, text: text.trim() });
+  }
+  return out;
+}
+
+/** Claude Code's own notes when the person stops a turn (Esc), which are not words of theirs. */
+const INTERRUPTED = /\[Request interrupted by user(?: for tool use)?\]/g;
+
+/** The newest user turn's own text (`extractTask`), without Claude Code's interrupt notes: what the person typed. */
+export function personText(messages: unknown): string {
+  return (extractTask(messages) ?? "").replace(INTERRUPTED, "").trim();
 }
 
 /** How much replayed history a prompt carries, counted from the end. */

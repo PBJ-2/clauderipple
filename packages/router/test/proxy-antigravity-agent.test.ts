@@ -54,7 +54,7 @@ function freePort(): Promise<number> {
 
 type Sent = { status: number; body: string; head: string };
 /** `environment`: where the request names its folder — the system prompt (default), a `system` message after the person's (Claude Code 2.1.339), or nowhere. */
-type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string; system?: string };
+type SendOptions = { agentId?: string; task?: string; requestClass?: string; messages?: unknown[]; tools?: boolean; extraTools?: unknown[]; environment?: "system" | "message" | "none"; maxTokens?: number; session?: string; system?: string };
 type Rig = { send: (model: string, opts?: SendOptions) => Promise<Sent>; records: () => RequestRecord[]; requests: RequestLog; work: string; home: string; proxy: Proxy; stop: () => Promise<void> };
 
 /** `deadUpstream`: Claude's upstream is a closed local port, so a request that wrongly reaches it never leaves the machine. */
@@ -93,7 +93,7 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     const body = JSON.stringify({
       model, max_tokens: opts.maxTokens ?? 100,
       system: [{ type: "text", text: `${opts.system ?? "You are Claude Code."}${(opts.environment ?? "system") === "system" ? `\n# Environment\n - Primary working directory: ${work}` : ""}` }],
-      ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }] }),
+      ...(opts.tools === false ? {} : { tools: [{ name: "Read", input_schema: { type: "object" } }, ...(opts.extraTools ?? [])] }),
       messages: [
         ...(opts.messages ?? [{ role: "user", content: `[[ripple: ${model}]]\n${opts.task ?? "Do the task."}` }]),
         ...(opts.environment === "message" ? [{ role: "system", content: [{ type: "text", text: `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${work}\n - Is a git repository: false` }] }] : []),
@@ -158,6 +158,32 @@ async function withCalls(r: Rig, body: () => Promise<void>): Promise<void> {
     delete process.env.RIPPLE_TEST_AGY_CONVERSATIONS;
   }
 }
+
+test("agy's question goes out as Claude Code's AskUserQuestion card through the proxy, and the answer request continues the turn", async () => {
+  const r = await rig({ agy: agy() });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  try {
+    const first = [{ role: "user", content: "ask" }];
+    const card = await r.send("agy-gemini-4-neon", { messages: first, extraTools: [ask] });
+    assert.equal(card.status, 200, card.body);
+    const message = JSON.parse(card.body) as { stop_reason: string; content: { type: string; id?: string; name?: string; input?: unknown; text?: string }[] };
+    assert.equal(message.stop_reason, "tool_use");
+    const use = message.content.find((block) => block.type === "tool_use")!;
+    assert.equal(use.name, "AskUserQuestion");
+    const answered = await r.send("agy-gemini-4-neon", { extraTools: [ask], messages: [...first,
+      { role: "assistant", content: message.content.filter((block) => block.type !== "thinking") },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content: 'Your questions have been answered: "Which color should I use?"="red". You can now continue with these answers in mind.' }] }] });
+    assert.equal(answered.status, 200, answered.body);
+    const rest = JSON.parse(answered.body) as { stop_reason: string; content: { type: string; text?: string }[] };
+    assert.equal(rest.stop_reason, "end_turn");
+    assert.equal(rest.content.filter((block) => block.type === "text").map((block) => block.text).join(""), ` answers: {"action":"accept","content":{"q1":"1"}}`);
+    assert.deepEqual(prompts(), ["ask"], "one agy prompt for both requests");
+    const rows = r.records().filter((row) => row.kind === "messages" && row.provider === "agy");
+    assert.deepEqual(rows.map((row) => [row.ok, row.stopReason]), [[true, "end_turn"], [true, "tool_use"]]);
+  } finally {
+    await r.stop();
+  }
+});
 
 test("each model call agy makes is a request-log row of its own, and the turn's row counts none of their tokens again", async () => {
   const r = await rig({ agy: agy() });

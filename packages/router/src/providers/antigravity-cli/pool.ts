@@ -17,6 +17,13 @@ export type Lock = { release(): void };
  */
 export class AgyBusy extends Error {}
 
+/**
+ * A turn suspended on agy's question, its conversation still locked, waiting for the person's answer
+ * in Claude Code's question card (the adapter's `PendingQuestion`). `abandon` withdraws the question
+ * and settles the turn: the person moved on, its deadline passed, or the router stops.
+ */
+export type QuestionWait = { readonly toolUseId: string; abandon(reason: string, acknowledge: boolean): Promise<void> };
+
 export class AgyPool {
   readonly store: BindingStore;
   private readonly timings: PoolTimings;
@@ -33,6 +40,8 @@ export class AgyPool {
   private closed = false;
   /** The turns running now, from their lock to their end: what a graceful restart waits for (restart-wait.ts). */
   readonly turns = new Set<AgyTurnInfo>();
+  /** Turns waiting for the person's answer to agy's question, by conversation key. */
+  readonly questions = new Map<string, QuestionWait>();
 
   constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
     this.store = store;
@@ -179,6 +188,8 @@ export class AgyPool {
   /** At shutdown: every process goes, a running turn's included. */
   async close(): Promise<void> {
     this.closed = true;
+    // A question nobody can answer now: its turn settles (its process goes below with the rest).
+    for (const question of [...this.questions.values()]) void question.abandon("the router is stopping", false);
     for (const timer of this.idle.values()) clearTimeout(timer);
     this.idle.clear();
     const all = new Set([...this.lives.values(), ...this.loose, ...this.busy]);
