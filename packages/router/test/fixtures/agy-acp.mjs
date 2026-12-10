@@ -421,6 +421,13 @@ async function plainAgent() {
         });
         switch (scenario) {
           case "/compact":
+            // A /compact that never ends while a marker file exists: "stall-compact" still answers a
+            // cancel, "stall-compact-hard" does not (as "stuck").
+            if (fs.existsSync(path.join(state, "stall-compact-hard"))) {
+              running.scenario = "stuck";
+              break;
+            }
+            if (fs.existsSync(path.join(state, "stall-compact"))) break;
             // agy's own compaction, as agy 1.5.27 answers it over ACP (measured 2026-12-10): no text, a
             // usage report, and the session goes on.
             update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });

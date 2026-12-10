@@ -495,6 +495,11 @@ export type AgentTimings = {
    * the transcript in a throwaway session instead of in the conversation's own agy session.
    */
   compactionWaitMs: number;
+  /**
+   * How long agy's own `/compact` may run after an in-session compaction's summary has gone out
+   * (measured in seconds); the conversation stays locked meanwhile, so the person's next message waits.
+   */
+  compactMs: number;
   /** How long one setup request (`initialize`, `session/new`, a config or mode change) may take before agy is stopped. */
   setupMs: number;
   idleMs: number;
@@ -505,7 +510,7 @@ export type AgentTimings = {
   callPollMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -818,19 +823,23 @@ export class AntigravityAgentAdapter {
   /**
    * agy's own compaction of a session (`/compact`, one of the commands agy advertises): measured on agy
    * 1.5.27 over ACP it streams no text, reports usage like a prompt, and the session goes on with its
-   * memory. Bounded like a turn by the watchdog; one that never ends is cancelled, then stopped.
+   * memory; it takes seconds. It runs while the conversation is locked, so it is bounded by `compactMs`
+   * (not the turn's ten-minute watchdog, which held the person's next message that long): past that it
+   * is cancelled, and a process that does not settle within `settleMs` is stopped (`stopped`).
    */
-  private async compactSession(session: AgySession): Promise<{ usage?: RequestUsage; error?: string }> {
+  private async compactSession(session: AgySession): Promise<{ usage?: RequestUsage; error?: string; stopped?: true }> {
     session.hooks = { update: () => {}, permission: () => "deny" };
     const answer = session.prompt([{ type: "text", text: "/compact" }]).then((response) => ({ response }), (error: unknown) => ({ error }));
     let timer: NodeJS.Timeout | undefined;
     try {
-      const first = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.watchdogMs); })]);
+      const first = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
       if (first === "timeout") {
         session.cancel();
         const settled = await Promise.race([answer.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.timings.settleMs); })]);
-        if (!settled) session.kill();
-        return { error: `no answer in ${Math.round(this.timings.watchdogMs / 1000)} s` };
+        const error = `no answer in ${Math.round(this.timings.compactMs / 1000)} s, cancelled`;
+        if (settled) return { error };
+        session.kill();
+        return { error: `${error}; agy did not settle and was stopped`, stopped: true };
       }
       if ("error" in first) return { error: detailOf(first.error) };
       if (first.response.stopReason !== "end_turn") return { error: `stopped: ${first.response.stopReason}` };
@@ -1158,12 +1167,21 @@ export class AntigravityAgentAdapter {
         // history is that summary and the turns it left out, continues this session (`compacted`).
         const compacted = await this.compactSession(session);
         if (compacted.usage) usage = usage ? { input: usage.input + compacted.usage.input, cached: usage.cached + compacted.usage.cached, output: usage.output + compacted.usage.output } : compacted.usage;
-        if (compacted.error) this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the session goes on uncompacted`);
         // agy's context after its compaction is unknown until it next reports one.
         session.used = undefined;
-        const head = summaryHead(reply.text);
-        const mark = head ? { base: compactFrom.base, expect: compactFrom.prior.chain?.at(-1) ?? compactFrom.base, head } : undefined;
-        store.update(key, session.sessionId!, { model, used: undefined, compacted: mark });
+        if (compacted.stopped) {
+          // agy was stopped in the middle of compacting its session: what that session now holds is not
+          // known, so the record no longer claims any conversation and the next turn replays.
+          this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the conversation's next turn replays`);
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+        } else {
+          // Cancelled or failed, agy's session goes on (uncompacted) and still holds the conversation and
+          // the summary it gave, so the compacted conversation continues it as after a compaction.
+          if (compacted.error) this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the session goes on uncompacted`);
+          const head = summaryHead(reply.text);
+          const mark = head ? { base: compactFrom.base, expect: compactFrom.prior.chain?.at(-1) ?? compactFrom.base, head } : undefined;
+          store.update(key, session.sessionId!, { model, used: undefined, compacted: mark });
+        }
       }
       this.pool.done(key, session);
       const seconds = Math.round((Date.now() - t0) / 1000);

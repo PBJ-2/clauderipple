@@ -2857,12 +2857,20 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (`inSessionCompactionPrompt`) — and writes the summary from its own memory. The answer goes to Claude
   Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
   advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
-  goes on and remembers; bounded by the watchdog, a failure only logged) and records
+  goes on and remembers; it takes seconds) and records
   `compacted: {base, expect, head}` — the chain digest of the summarised part, of all the session held,
   and the summary's opening (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace
   collapsed, 160 chars). Summary first, then `/compact`: the summary is written with agy's full,
   uncompacted memory and reaches Claude Code without waiting for agy's own compaction, and agy's compacted
   context includes the summary it gave; `/compact` alone returns no text, so it cannot be the answer.
+  **`/compact` is bounded at 60 s (`compactMs`)**, not by the turn's 10-minute watchdog: it holds the
+  conversation's lock, and the person's next message waited behind a stalled one up to 10 minutes and
+  could then fail busy (409). Past the bound it is cancelled. One that settles (or fails) leaves agy's
+  session going on uncompacted with the summary in it, so the record is marked `compacted` as usual and
+  the next turn continues it (logged `/compact failed after the summary (…); the session goes on
+  uncompacted`). One that does not settle within `settleMs` is stopped; what that session holds is then
+  unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`) and the next
+  turn replays.
   **The next turn** continues that session without replay (log `… after agy's compaction`) when its
   history opens with Claude Code's summary message containing that opening and the turns after it chain
   from `base` to `expect` (`continuesCompaction`), i.e. exactly the kept-verbatim turns; a summary that

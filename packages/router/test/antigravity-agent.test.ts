@@ -742,6 +742,46 @@ test("an in-session compaction reopens a conversation's closed session; the comp
   }
 });
 
+test("agy's own /compact that stalls is cancelled after compactMs and frees the conversation; the next turn continues, or replays when agy had to be stopped", async () => {
+  const { adapter, store, pool } = rig({ compactMs: 300 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    // A /compact that hangs but answers a cancel: the summary is out, the lock is released within the bound.
+    fs.writeFileSync(path.join(state, "stall-compact"), "");
+    const t0 = Date.now();
+    const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    const held = Date.now() - t0;
+    assert.equal(compact.status, 200, compact.text);
+    assert.equal(info(compact.text).sessionId, one.sessionId);
+    assert.ok(held < FAST.watchdogMs!, `released after ${held} ms, not after the turn watchdog`);
+    assert.equal(prompts().at(-1)!.prompt, "/compact");
+    fs.unlinkSync(path.join(state, "stall-compact"));
+    assert.ok(binding(store, "main\0s-1")?.compacted, "the cancelled /compact left the session as it was: the compacted conversation continues it");
+    const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]));
+    assert.deepEqual([info(next.text).sessionId, info(next.text).pid, info(next.text).replay], [one.sessionId, one.pid, false]);
+    assert.equal(prompts().at(-1)!.prompt, "go on");
+
+    // A /compact that does not even answer the cancel: agy is stopped, and the record claims nothing.
+    const h2 = [user(summaryMessage(answer(compact.text))), user("go on"), assistant(answer(next.text))];
+    fs.writeFileSync(path.join(state, "stall-compact-hard"), "");
+    const t1 = Date.now();
+    const hard = await serve(adapter, request(cwd, [...h2, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    assert.ok(Date.now() - t1 < FAST.watchdogMs!);
+    assert.equal(hard.status, 200, hard.text);
+    fs.unlinkSync(path.join(state, "stall-compact-hard"));
+    const record = binding(store, "main\0s-1")!;
+    assert.deepEqual([record.historyDigest, record.chain, record.compacted], [null, undefined, undefined]);
+    const after = await serve(adapter, request(cwd, [user(summaryMessage(answer(hard.text))), user("again")]));
+    assert.notEqual(info(after.text).pid, one.pid, "agy was stopped");
+    assert.equal(info(after.text).replay, true, "what the stopped session holds is unknown: replayed");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a compaction while the conversation's turn runs waits for it briefly, then writes the summary in a throwaway session; a turn that ends in time is compacted in place", async () => {
   const { adapter, store, pool } = rig({ compactionWaitMs: 300 });
   const cwd = workdir();
