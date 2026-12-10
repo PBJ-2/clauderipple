@@ -48,10 +48,14 @@ export function userText(content: unknown, images = false): string {
   const parts: string[] = [];
   const blocks = blocksOf(content);
   const multi = Array.isArray(content);
+  const results = blocks.some((block) => block.type === "tool_result");
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
     if (block.type === "text" && typeof block.text === "string") {
-      const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
+      // Claude Code's bare note around a message the person sent mid-turn (`queuedWords`) is not their
+      // text; one that does not close as Claude Code's does keeps the words after its opening sentence.
+      const own = results && isBareQueued(block.text) ? bareRest(block.text) : block.text;
+      const text = own.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
       if (multi && i > 0 && EAGER_NOTE_EXACT.test(text)) continue;
       if (text) parts.push(text);
     } else if (images && block.type === "image") parts.push("[image]");
@@ -160,7 +164,10 @@ function cardText(message: Message, questions: ReadonlyMap<string, readonly stri
 function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>): Turn | undefined {
   const turn = normaliseMessage(message);
   const m = message as Message | null;
-  const cards = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions, relayed) : "";
+  const carded = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions, relayed) : "";
+  // The person's words Claude Code handed over mid-turn (`queuedWords`), which `normaliseMessage` drops with its reminders.
+  const queued = m?.role === "user" ? queuedWords([m])?.text : undefined;
+  const cards = [carded, ...(queued ? [`The person added while you were working: ${queued}`] : [])].filter(Boolean).join("\n");
   if (!cards) return turn;
   return { role: m!.role as Turn["role"], text: turn ? `${turn.text}\n\n${cards}` : cards };
 }
@@ -631,18 +638,173 @@ export function instructionsToSend(files: readonly InstructionFile[], known: Rea
   return { files: files.filter((file) => known[file.path] !== instructionDigest(file.content)), updated: true, known: next };
 }
 
+type AcpImage = { type: "image"; mimeType: string; data: string };
+
+/** An Anthropic image block as an ACP image block (base64 sources only). */
+function acpImage(block: Block): AcpImage | undefined {
+  const source = block.source as { type?: unknown; media_type?: unknown; data?: unknown } | undefined;
+  if (block.type === "image" && source?.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string") {
+    return { type: "image", mimeType: source.media_type, data: source.data };
+  }
+  return undefined;
+}
+
 /** The newest user message's images, as ACP image blocks (base64 sources only). */
-export function taskImages(messages: unknown): { type: "image"; mimeType: string; data: string }[] {
+export function taskImages(messages: unknown): AcpImage[] {
   const at = newestUserIndex(messages);
   if (at < 0) return [];
-  const out: { type: "image"; mimeType: string; data: string }[] = [];
-  for (const block of blocksOf((messages as Message[])[at]!.content)) {
-    const source = block.source as { type?: unknown; media_type?: unknown; data?: unknown } | undefined;
-    if (block.type === "image" && source?.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string") {
-      out.push({ type: "image", mimeType: source.media_type, data: source.data });
+  return blocksOf((messages as Message[])[at]!.content).map(acpImage).filter((image): image is AcpImage => !!image);
+}
+
+// ---- The person's mid-turn messages (§4d-iii "Steering") ----------------------------------------
+//
+// Claude Code hands a message the person sends while a turn runs to its model beside the next tool
+// result (measured 2026-12-10, Claude Code 2.1.335 and 2.1.339), in one of two forms:
+// - for a Claude model (a recording endpoint, `claude-sonnet-4-5`), in a reminder of its own: with text
+//   only, appended to the tool_result's content string; with an image, as a text block after the
+//   tool_result and the image block after that;
+// - for an agy model (the repo proxy and real agy, `agy-gemini-4-hydrogen`, 2.1.339 `claude -p`), bare:
+//   a text block of its own after the tool_result, "The user sent a new message while you were
+//   working:\n<words>\n\nThis is how Claude Code surfaces messages … Address the message above as you
+//   continue this turn.", no reminder tags. The bare form counts only as a text block of a message that
+//   carries a tool result, never inside a tool's result (a tool's output could quote it).
+// Only the person's words between the fixed opening and closing sentences (and the images) ever reach
+// agy, never Claude Code's sentences; `userText` drops the bare block as it drops reminders.
+
+const QUEUED_HEAD = "The user sent a new message while you were working:\n";
+const QUEUED_TAIL = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn";
+
+/** Whether a text block is Claude Code's bare note around a queued message (opening sentence first). */
+function isBareQueued(text: string): boolean {
+  return text.replace(/^\s+/, "").startsWith(QUEUED_HEAD);
+}
+
+/** What of a bare note is not Claude Code's: nothing for one that closes as Claude Code's does, else the text after its opening sentence. */
+function bareRest(text: string): string {
+  const body = text.replace(/^\s+/, "").slice(QUEUED_HEAD.length);
+  return body.includes(QUEUED_TAIL) ? "" : body;
+}
+
+/** One note's inner text (opening sentence first) read into `out`. */
+function queuedNote(inner: string, out: { words: string[]; unread: boolean; found: boolean }): void {
+  out.found = true;
+  const body = inner.slice(QUEUED_HEAD.length);
+  const end = body.indexOf(QUEUED_TAIL);
+  if (end < 0) {
+    out.unread = true;
+    return;
+  }
+  const words = body.slice(0, end).trim();
+  if (words) out.words.push(words);
+}
+
+/**
+ * The person's words in each of Claude Code's "sent a new message while you were working" notes in
+ * `text`: its reminders, and (`bare`, a text block of its own) the bare note. `unread`: a note that
+ * opens that way but does not close as Claude Code's does, whose words cannot be told from Claude Code's.
+ */
+function queuedIn(text: string, out: { words: string[]; unread: boolean; found: boolean }, bare = false): void {
+  if (bare && isBareQueued(text)) {
+    queuedNote(text.replace(/^\s+/, ""), out);
+    return;
+  }
+  for (const match of text.matchAll(REMINDER)) {
+    const inner = match[0].slice("<system-reminder>".length, -"</system-reminder>".length).replace(/^\s+/, "");
+    if (inner.startsWith(QUEUED_HEAD)) queuedNote(inner, out);
+  }
+}
+
+/**
+ * The messages the person sent mid-turn that the newest user message carries (beside a tool result):
+ * their words, and the images Claude Code put beside them. Undefined when it carries none, or when one
+ * cannot be read cleanly (`queuedIn`'s `unread`): nothing then goes to agy, and the person's message
+ * waits for the turn's end in the transcript.
+ */
+export function queuedWords(messages: unknown): { text: string; images: AcpImage[] } | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  const content = (messages as Message[])[at]!.content;
+  if (!Array.isArray(content)) return undefined;
+  const out = { words: [] as string[], unread: false, found: false };
+  let results = false;
+  for (const block of content as (Block & { content?: unknown })[]) {
+    if (block?.type === "text" && typeof block.text === "string") queuedIn(block.text, out, true);
+    else if (block?.type === "tool_result") {
+      results = true;
+      if (typeof block.content === "string") queuedIn(block.content, out);
+      else if (Array.isArray(block.content)) for (const part of block.content as Block[]) if (part?.type === "text" && typeof part.text === "string") queuedIn(part.text, out);
+    }
+  }
+  if (!out.found || out.unread || !results) return undefined;
+  // Images beside a tool result are the queued message's: Claude Code's own results carry theirs inside.
+  const images = (content as Block[]).map((block) => (block ? acpImage(block) : undefined)).filter((image): image is AcpImage => !!image);
+  if (!out.words.length && !images.length) return undefined;
+  return { text: out.words.join("\n\n"), images };
+}
+
+// ---- "Send now" (§4d-iii "Steering") ------------------------------------------------------------
+//
+// The person's "send now" on a queued message makes Claude Code abort the request in flight and send it
+// again with the queued words and images joined onto the end of its newest message (no interrupt note).
+// The cut message is kept as a short key (`cutOf`) so the resend is recognised and only what it added
+// reaches agy (`addedAfter`).
+
+const shortHash = (value: string): string => crypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
+
+/** A plain user message's text and image blocks as a transcript reads them, in order; undefined for one with tool results. */
+function plainBlocks(content: unknown): ({ text: string } | { image: AcpImage })[] | undefined {
+  const out: ({ text: string } | { image: AcpImage })[] = [];
+  for (const block of blocksOf(content)) {
+    if (block.type === "tool_result") return undefined;
+    if (block.type === "text" && typeof block.text === "string") {
+      const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").replace(LADDER_LINE, "").replace(MARKER_LINE, "").trim();
+      if (text) out.push({ text });
+    } else {
+      const image = acpImage(block);
+      if (image) out.push({ image });
     }
   }
   return out;
+}
+
+const itemKey = (item: { text: string } | { image: AcpImage }): string => ("text" in item ? `t:${item.text.length}:${shortHash(item.text)}` : `i:${shortHash(item.image.data)}`);
+
+/** The newest user message as `addedAfter` recognises it later: one short key per text or image block. Undefined for a card's result. */
+export function cutOf(messages: unknown): string[] | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  const blocks = plainBlocks((messages as Message[])[at]!.content);
+  return blocks?.length ? blocks.map(itemKey) : undefined;
+}
+
+/**
+ * What the newest user message adds to the cut message `cut` (`cutOf`): it begins with the same blocks
+ * (its last text block may go on past the cut one's text), and the rest is the person's. Undefined when
+ * it does not begin so, adds nothing, or carries Claude Code's interrupt note (an Esc, not a resend).
+ */
+export function addedAfter(cut: readonly string[], messages: unknown): { text: string; images: AcpImage[] } | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0 || !cut.length) return undefined;
+  const blocks = plainBlocks((messages as Message[])[at]!.content);
+  if (!blocks || blocks.length < cut.length) return undefined;
+  const added: ({ text: string } | { image: AcpImage })[] = [];
+  for (let i = 0; i < cut.length; i++) {
+    const block = blocks[i]!;
+    if (itemKey(block) === cut[i]) continue;
+    // The last cut text block may have had the new words joined onto it.
+    const [kind, length, hash] = cut[i]!.split(":");
+    if (i !== cut.length - 1 || kind !== "t" || !("text" in block)) return undefined;
+    const n = Number(length);
+    if (!(block.text.length > n) || shortHash(block.text.slice(0, n)) !== hash) return undefined;
+    const rest = block.text.slice(n).trim();
+    if (rest) added.push({ text: rest });
+  }
+  added.push(...blocks.slice(cut.length));
+  const text = added.flatMap((item) => ("text" in item ? [item.text] : [])).join("\n\n");
+  const images = added.flatMap((item) => ("image" in item ? [item.image] : []));
+  if (!text && !images.length) return undefined;
+  if (new RegExp(INTERRUPTED.source).test(text)) return undefined;
+  return { text, images };
 }
 
 /**

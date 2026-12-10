@@ -447,6 +447,40 @@ async function plainAgent() {
           process.stdout.write("", () => process.exit(1));
           break;
         }
+        // A second prompt while one runs is a steer, as agy 1.5.28 takes it (measured 2026-12-10): the
+        // running prompt ends at once (`end_turn`, its usage so far) and the new one carries the turn on;
+        // a cancel then ends the new one. With "reject-steer" agy refuses it instead, and the running
+        // prompt ends on its own a moment later.
+        if (running && running.id !== id) {
+          const first = running;
+          if (fs.existsSync(path.join(state, "reject-steer"))) {
+            log({ steerRejected: text });
+            fail(id, { code: -32603, message: "Internal error: a prompt is already running" });
+            setTimeout(() => {
+              if (running !== first) return;
+              running = undefined;
+              chunk(" first prompt finished.");
+              answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+            }, 200);
+            break;
+          }
+          running = undefined;
+          answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+          log({ steered: text, images });
+          running = { id, scenario: "steered" };
+          const words = text.trim().split("\n").at(-1).trim();
+          if (words === "still working") {
+            chunk("still working");
+            break;
+          }
+          chunk(`heard: ${text}${images ? ` +${images} image(s)` : ""}`);
+          setTimeout(() => {
+            if (running?.id !== id) return;
+            running = undefined;
+            answer(id, { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2 } });
+          }, 50);
+          break;
+        }
         // `/compact <instructions>` is agy's /compact too.
         const scenario = /^\/compact\b/.test(text) ? "/compact" : text.trim().split("\n").at(-1).trim();
         running = { id, scenario };

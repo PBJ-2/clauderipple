@@ -57,7 +57,7 @@ import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
-import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
+import { BindingStore, bindingsFile, conversationKey as agyConversationKey } from "./providers/antigravity-cli/bindings.ts";
 import { guardDir } from "./providers/antigravity-cli/guard.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
@@ -705,6 +705,21 @@ export class Proxy {
     this.permissionModes.delete(session);
     this.permissionModes.set(session, { mode, at: Date.now() });
     while (this.permissionModes.size > 500) this.permissionModes.delete(this.permissionModes.keys().next().value!);
+  }
+
+  /**
+   * The mod's word that the person sent a message while the session's Antigravity agent turn runs, or
+   * (`stop`) stopped that turn (`POST /api/agy-steer`, §4d-iii "Steering"). Whether a turn of the
+   * session's main conversation was running to hear it.
+   */
+  noteAgySteer(session: string, stop: boolean): boolean {
+    let heard = false;
+    for (const [name, pool] of this.agyPools) {
+      const key = agyConversationKey(name, `main\0${session}`);
+      if (stop) heard = pool.steerStop(key) !== undefined || heard;
+      else heard = pool.steerSignal(key) || heard;
+    }
+    return heard;
   }
 
   /** A session's permission mode, when the mod reported it in the last 10 minutes (it reports before every request). */

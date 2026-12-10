@@ -24,7 +24,23 @@ export class AgyBusy extends Error {}
  * of them. `abandon` withdraws the card and settles the turn: the person moved on, its deadline passed,
  * or the router stops.
  */
-export type QuestionWait = { readonly toolUseId: string; readonly ids: readonly string[]; abandon(reason: string, acknowledge: boolean): Promise<void> };
+export type QuestionWait = {
+  readonly toolUseId: string;
+  readonly ids: readonly string[];
+  /**
+   * A turn whose client left while the person had a message queued (§4d-iii "Steering"): agy keeps
+   * working for a short grace, waiting for Claude Code's "send now" resend, and no card is out.
+   */
+  readonly held?: true;
+  abandon(reason: string, acknowledge: boolean): Promise<void>;
+};
+
+/**
+ * The mod's word that the person sent a message while the conversation's agy turn runs (Claude Code
+ * queues it until a tool result): `at`, when it came; `listener`, the running prompt's, which opens a
+ * steer point for it. Kept until the turn ends or the person stops it.
+ */
+type SteerSignal = { at: number; pending: boolean; listener?: (() => void) | undefined };
 
 /**
  * A conversation's Claude Code task list as the router last set it with TaskCreate / TaskUpdate: agy's
@@ -66,6 +82,61 @@ export class AgyPool {
   readonly answered = new Map<string, Map<string, AnsweredCard>>();
   /** Each conversation's Claude Code task list as TaskCreate / TaskUpdate set it, by conversation key (kept while the router runs). */
   readonly taskBooks = new Map<string, TaskBook>();
+  /** The mod's steer signals for conversations whose turn runs, by conversation key. */
+  private readonly steers = new Map<string, SteerSignal>();
+
+  /**
+   * The person sent a message while the conversation's turn runs (the mod's `POST /api/agy-steer`): the
+   * running prompt opens a steer point for it now, or as soon as it listens. Nothing when no turn of
+   * the conversation runs: Claude Code then sends the message as a turn of its own.
+   */
+  steerSignal(key: string): boolean {
+    if (!this.locks.has(key)) return false;
+    const signal = this.steers.get(key) ?? { at: 0, pending: false };
+    signal.at = Date.now();
+    signal.pending = true;
+    this.steers.set(key, signal);
+    signal.listener?.();
+    return true;
+  }
+
+  /**
+   * The running prompt listens for steer signals: `listener` is called for each one (and at once for one
+   * already pending). Returns how to stop listening.
+   */
+  steerListen(key: string, listener: () => void): () => void {
+    const signal = this.steers.get(key) ?? { at: 0, pending: false };
+    this.steers.set(key, signal);
+    signal.listener = listener;
+    if (signal.pending) listener();
+    return () => { if (signal.listener === listener) signal.listener = undefined; };
+  }
+
+  /** A steer point went out: the signals so far are answered by it. */
+  steerTaken(key: string): void {
+    const signal = this.steers.get(key);
+    if (signal) signal.pending = false;
+  }
+
+  /** Whether the person queued a message during the conversation's running turn (a "send now" may follow). */
+  steered(key: string): boolean {
+    return this.steers.has(key) && this.steers.get(key)!.at > 0;
+  }
+
+  /** The turn ended: its signals go with it. */
+  steerClear(key: string): void {
+    this.steers.delete(key);
+  }
+
+  /**
+   * The person stopped the turn (Esc, the phone's Stop): no "send now" is coming, so a turn held for one
+   * is let go at once (its agy cancelled), and the signals are forgotten.
+   */
+  steerStop(key: string): Promise<void> | undefined {
+    this.steers.delete(key);
+    const held = this.questions.get(key);
+    return held?.held ? held.abandon("the person stopped the turn", false) : undefined;
+  }
 
   /**
    * Withdraw the open question card `toolUseId`, whose answer went to another model (the person

@@ -29,10 +29,32 @@ export function isTaskToolId(id: unknown): boolean {
 
 /**
  * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
- * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts).
+ * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts),
+ * a steer point (`toolu_agys_`).
  */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtpr]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtprs]_/.test(id);
+}
+
+// ---- Steer points (§4d-iii "Steering") ---------------------------------------------------------
+//
+// Claude Code hands the person's mid-turn message to its model only beside a tool result (measured
+// 2026-12-10, Claude Code 2.1.335 and 2.1.339, also after a tool a mod registers), and an agy turn
+// makes none. When the mod says the person sent one, the router ends the response on a call of the
+// mod's do-nothing tool; Claude Code runs it and sends its result with the message attached, which goes
+// to agy's running prompt as a second prompt (agy 1.5.28 takes one mid-turn).
+
+const STEER_MARK = "agys_";
+
+/** The mod's do-nothing tool (`$.tool.register` in packages/mod: plugin `ripple`, tool `agy_steer_point`). */
+export const STEER_TOOL = "mcp__ripple__agy_steer_point";
+
+export function steerToolId(): string {
+  return `toolu_${STEER_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isSteerToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${STEER_MARK}`);
 }
 
 /** One tool call the router hands Claude Code to run; a TaskCreate's `entry` is its step's key in the task book (`matchEntries`). */

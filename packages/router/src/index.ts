@@ -389,6 +389,7 @@ proxy
       shutdown: () => beginDrain("shutdown requested"),
       restartState: (exclude) => restartReport(proxy.agyTurns(), process.pid, Date.now(), exclude),
       notePermissionMode: (session, mode) => proxy.notePermissionMode(session, mode),
+      noteAgySteer: (session, stop) => proxy.noteAgySteer(session, stop),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {

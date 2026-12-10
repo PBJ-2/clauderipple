@@ -123,6 +123,9 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   const registered: { name: string; prompt: string; disallowedTools?: readonly string[]; description: string }[] = []
   on('agent.register', ($, e) => { registered.push(e); return { value: { agent: 'ripple:' + e.name } } })
+  // The tools the mod registers (the Antigravity agent's steer point).
+  const tools: { name: string; isDeferred?: unknown; isReadOnly?: true }[] = []
+  on('tool.register', ($, e) => { tools.push(e); return { value: { tool: 'mcp__ripple__' + e.name } } })
   on('command.list', () => ({ value: [{ name: 'clear', description: 'Clear', source: 'builtin' }, { name: 'compact', description: 'Compact', source: 'builtin' }, { name: 'model', description: 'Model', source: 'builtin' }] }))
   // `sessionId`: the id bound now, as the engine answers it (a /clear moves it); one that throws is a failed read.
   on('session.id', () => ({ value: options.sessionId?.() ?? 'session-test' }))
@@ -163,7 +166,7 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
   on('prompt.fill', ($, e) => { filled.push(e.text); return { isFilled: true } })
-  return { files, failWorkerLog: (value: 'read' | 'write' | null) => { logFailure = value }, registered, clock, saved, storeWrites, storeReads, settingsRequests, router: () => router, remote: (value: ModSettingsSnapshot) => { router = value }, offline: (value: boolean) => { offline = value }, conflict: (value: Settings) => { conflict = value }, alwaysConflict: (value: boolean) => { alwaysConflict = value }, toasts, logs, panes, submitted, contexts, filled, processes, language: () => resolvedLanguage, setLanguage: (value: unknown) => { hostLanguage = value }, setModel: (id: string) => { model = id }, setPercent: (value: number) => { percent = value } }
+  return { files, failWorkerLog: (value: 'read' | 'write' | null) => { logFailure = value }, registered, tools, clock, saved, storeWrites, storeReads, settingsRequests, router: () => router, remote: (value: ModSettingsSnapshot) => { router = value }, offline: (value: boolean) => { offline = value }, conflict: (value: Settings) => { conflict = value }, alwaysConflict: (value: boolean) => { alwaysConflict = value }, toasts, logs, panes, submitted, contexts, filled, processes, language: () => resolvedLanguage, setLanguage: (value: unknown) => { hostLanguage = value }, setModel: (id: string) => { model = id }, setPercent: (value: number) => { percent = value } }
 }
 function http(on: On, exhausted = false, config: unknown = CONFIG, zen?: (input: { url: string; init?: { body?: string; headers?: Readonly<Record<string, string>> } }) => void) {
   const urls: string[] = []
@@ -6155,6 +6158,39 @@ test('worker bridge: transient poll failure retries within 2s and resets immedia
   await $.turn.start({ turnId: 'turn-retry-3', text: 'Immediate retry.' })
   await b.clock.advance(10)
   expect(polls).toBe(2)
+})
+// A message typed while an Antigravity agent turn runs: the router is told to open a steer point (ARCHITECTURE §4d-iii "Steering").
+test('a message typed mid-turn on an Antigravity agent signals the router without its words; a stop says so; the steer tool does nothing', async ($, on) => {
+  const b = boundaries(on)
+  on('session.stop', ($, e) => ({ isTurnRunning: e.isTurnRunning }))
+  const signals: unknown[] = []
+  on('http.fetch', { url: /\/api\/agy-steer$/ }, ($, e) => {
+    signals.push(JSON.parse(String(e.init?.body)))
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true,"heard":true}' } }
+  })
+  http(on)
+  await start($)
+  expect(b.tools).toEqual([expect.objectContaining({ name: 'agy_steer_point', isDeferred: true, isReadOnly: true })])
+  b.setModel('agy-gemini-4-hydrogen')
+  await submit($, 'also check b', 'turn-7')
+  await b.clock.advance(10)
+  expect(signals).toEqual([{ session: 'session-test', turnId: 'turn-7' }])
+  // Not a prompt that starts its own turn, one asked to wait its turn, a command, or another model's turn.
+  await submit($, 'a new turn')
+  await $.prompt.submit({ text: 'later', origin: { kind: 'composer' }, wait: true, turnId: 'turn-7' })
+  await submit($, '/compact', 'turn-7')
+  b.setModel('claude-opus-5-5')
+  await submit($, 'also check c', 'turn-7')
+  await b.clock.advance(10)
+  expect(signals).toHaveLength(1)
+  expect(b.submitted).toContain('also check b')
+  // Esc on an Antigravity agent turn: the router lets a turn held for "send now" go.
+  b.setModel('agy-gemini-4-hydrogen')
+  await $.session.stop({ isTurnRunning: true })
+  await b.clock.advance(10)
+  expect(signals.at(-1)).toEqual({ session: 'session-test', stop: true })
+  const result = await $.tool.call({ tool: 'mcp__ripple__agy_steer_point', tool_use_id: 'toolu_agys_1' } as unknown as ToolCallInput)
+  expect(result).toMatchObject({ result: 'ok' })
 })
 // The router asks the person on Claude Code's cards for an Antigravity agent turn only where their mode asks first.
 test('an Antigravity agent step reports the session permission mode to the router first; other steps and workers do not', async ($, on) => {
