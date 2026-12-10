@@ -39,7 +39,7 @@ import {
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, cardReplies, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend,
 } from "./transcript.ts";
@@ -695,6 +695,8 @@ type Asked = {
    * MCP call; `results` hands it Claude Code's result, `respond({action: "cancel"})` tells it the card was withdrawn.
    */
   relay?: { tool: string; real: string };
+  /** A relayed call: whether agy's MCP call got the result (`RelayRequest.taken`). */
+  taken?: Promise<boolean>;
   respond(answer: ElicitResponse): void;
   /** Claude Code's results for the card's calls, by call id (a task card reads the ids TaskCreate gave). */
   results?(results: ReadonlyMap<string, QuestionReply>): void;
@@ -1108,8 +1110,13 @@ export class AntigravityAgentAdapter {
     const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id)).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
     // A relayed call's result whose turn is gone (a router restart, the card withdrawn): agy is told the
-    // result in the router's words, and resumes the session that made the call.
-    const relayResults = who.compaction ? [] : cardReplies(json.messages, isRelayToolId).filter((reply) => !consumed(reply.toolUseId));
+    // result in the router's words, and resumes the session that made the call. That includes the
+    // call still open on the record whose result agy never got (it exited before its MCP call had it):
+    // the result is history by now, beside the person's next message (red-team 2026-12-10).
+    const newestRelay = who.compaction ? [] : cardReplies(json.messages, isRelayToolId).filter((reply) => !consumed(reply.toolUseId));
+    const openRelay = !who.compaction && record?.question && isRelayToolId(record.question) && !consumed(record.question) && !newestRelay.some((reply) => reply.toolUseId === record.question)
+      ? cardReplyAnywhere(json.messages, record.question) : undefined;
+    const relayResults = openRelay ? [openRelay, ...newestRelay] : newestRelay;
     const relayed = !resume && relayResults.length ? relayLateTask(json.messages, relayResults, personText(json.messages)) : undefined;
     // Beside a task card's or the plan Write's result, the person's words are theirs alone: Claude
     // Code's interrupt note from the Esc that stopped the card is not (as for the other cards' words).
@@ -1504,7 +1511,7 @@ export class AntigravityAgentAdapter {
      * that brought them is remembered by its exact messages (`hash`, `answeredBy`): sent again unchanged
      * it is a resend even with the person's words beside the answer.
      */
-    let taking: { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined } | undefined;
+    let taking: { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined; gated?: boolean } | undefined;
     const taken = (): Map<string, AnsweredCard> => {
       let cards = this.pool.answered.get(lockKey!);
       if (!cards) this.pool.answered.set(lockKey!, cards = new Map());
@@ -1515,8 +1522,10 @@ export class AntigravityAgentAdapter {
      * first). They are marked running at once, so a resend meanwhile waits rather than running twice,
      * but recorded as taken — on the record, the open card's `question` cleared — only once agy shows
      * it took the prompt (`recordTaken`, from `onDelivered`). Until then a cut leaves them answerable.
+     * `gated`: a relayed call's result, which agy has once its MCP call got it, not when agy next reports
+     * something (that may have been on its way before); only `recordTaken(true)` records it.
      */
-    const take = (ids: string[], sessionId: string, messages: unknown, late = false): void => {
+    const take = (ids: string[], sessionId: string, messages: unknown, late = false, gated = false): void => {
       if (!lockKey) return;
       const hash = messagesHash(messages);
       const changed = Promise.withResolvers<void>();
@@ -1528,14 +1537,18 @@ export class AntigravityAgentAdapter {
           ...(late && open && ids.includes(open) ? { question: undefined } : {}),
         });
       };
-      taking = { ids, hash, changed, ...(late ? { record } : {}) };
+      taking = { ids, hash, changed, ...(late ? { record } : {}), ...(late && gated ? { gated } : {}) };
       for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise });
       if (!late) record();
     };
-    /** A late answer's prompt reached agy: its cards are taken from now on, also after a restart. */
-    const recordTaken = (): void => {
+    /**
+     * A late answer's prompt reached agy: its cards are taken from now on, also after a restart. `sure`:
+     * agy surely has it (its relayed call got the result, or it went on to another card); a gated take
+     * is recorded only then.
+     */
+    const recordTaken = (sure = false): void => {
       const record = taking?.record;
-      if (!record) return;
+      if (!record || (taking!.gated && !sure)) return;
       taking!.record = undefined;
       record();
     };
@@ -1975,8 +1988,11 @@ export class AntigravityAgentAdapter {
             // person's verdict on a plan goes to agy as a new prompt (after its mode is set), which agy may
             // never take in: like a late answer, it is recorded as taken only once agy has that prompt.
             // The plan Write's result is recorded only once the approval card it leads to is out (or the
-            // plan shown as text): a connection dropped before leaves the resend answerable.
-            take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving);
+            // plan shown as text): a connection dropped before leaves the resend answerable. A relayed
+            // call's result is recorded only once agy's MCP call got it (`asked.taken`): agy exiting before
+            // (a mode change mid-turn, a crash) leaves it answerable, its card still open on the record, so
+            // it reaches the resumed session as a late result (red-team 2026-12-10).
+            take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving || !!asked.relay, !!asked.relay);
             return next.promise;
           },
           reissue: (againRes, againJson) => {
@@ -2013,8 +2029,9 @@ export class AntigravityAgentAdapter {
         if (asked.plan) void current.exit.then(() => void pending.abandon("agy exited while its plan waited for approval", false));
         this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : asked.relay ? `${what} sent to Claude Code` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto || asked.relay ? "card's result" : "person"}`);
         // An answer this part of the turn carried got this card in reply: the card is out, so an answer
-        // still waiting to be recorded (the plan Write's result) is taken from now on.
-        recordTaken();
+        // still waiting to be recorded (the plan Write's result) is taken from now on. So is a relayed
+        // call's result: agy went on from it to this card.
+        recordTaken(true);
         settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
         const woke = await wait.promise;
@@ -2040,7 +2057,12 @@ export class AntigravityAgentAdapter {
         // The answer: the rest of the turn is this request's response. The card is no longer open — for a
         // plan card, once agy has the verdict's prompt (`take`): until then its id stays on the record, so
         // a resent verdict still finds this session after a failure or a restart.
-        if (!asked.plan) store.update(questionKey, current.sessionId!, { question: undefined });
+        if (!asked.plan && !asked.relay) store.update(questionKey, current.sessionId!, { question: undefined });
+        // A relayed call's result is taken once agy's MCP call has it; this part of the turn's take only.
+        if (asked.relay && asked.taken) {
+          const mine = taking;
+          void asked.taken.then((got) => { if (got && taking === mine) recordTaken(true); });
+        }
         res = woke.res;
         json = woke.json;
         // The turn's own work object (made for it by `handle`) now describes the answering request.
@@ -2725,7 +2747,7 @@ export class AntigravityAgentAdapter {
           reply.endStep();
           reply.stepped(`↗ ${call.tool} (Claude app)`, null);
           return {
-            kind: "question", calls: [{ id: call.id, name: call.real, input: call.input }], relay: { tool: call.tool, real: call.real }, ended: ended.promise,
+            kind: "question", calls: [{ id: call.id, name: call.real, input: call.input }], relay: { tool: call.tool, real: call.real }, taken: call.taken, ended: ended.promise,
             respond: (answer) => { if (answer.action === "cancel") call.withdraw(); },
             results: (results) => call.result(results.get(call.id)),
             resume,

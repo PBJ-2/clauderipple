@@ -296,6 +296,54 @@ test("a result after a router restart reaches agy as text and resumes the same a
   }
 });
 
+/** A relayed call answered while agy dies before it has the result (its mode change mid-turn kills it). */
+async function resultLostToCrash(adapter: AntigravityAgentAdapter, cwd: string) {
+  const card = await serve(adapter, request(cwd, [user("relay send")]));
+  const [use] = toolUses(card.text);
+  fs.writeFileSync(path.join(state, "exit-on-set-mode"), "");
+  const answering = request(cwd, [user("relay send"), cardMessage(card.text), result(use!.id, DELIVERED)]);
+  // The person switched into plan mode while the call ran: agy's mode change is where it exits.
+  const rest = await serve(adapter, answering, { session: "s-1", permissionMode: "plan" });
+  assert.ok(!fs.existsSync(path.join(state, "exit-on-set-mode")), "agy exited on the mode change");
+  assert.ok(!relayResults().some((r) => /Delivery: delivered/.test(r.content?.[0]?.text ?? "")), "agy never got the result");
+  return { card, answering, rest };
+}
+
+test("a result agy died before receiving is not taken: its resend reaches the resumed agy session as text", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { answering } = await resultLostToCrash(adapter, cwd);
+    const before = prompts().length;
+    const resent = await serve(adapter, structuredClone(answering));
+    assert.equal(resent.status, 200);
+    assert.ok(!/already handed to agy|agy not run/.test(`${resent.text} ${resent.outcome.note}`), `not refused: ${resent.outcome.note}`);
+    assert.equal(prompts().length, before + 1);
+    assert.match(prompts().at(-1)!, /^Your send_to_session call finished: Delivery: delivered \(the conversation has started on it\)\. message_id: m-123/);
+    assertNothingOfClaudeCode();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a result agy died before receiving reaches agy beside the person's next message", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { answering, rest } = await resultLostToCrash(adapter, cwd);
+    const next = await serve(adapter, request(cwd, [...(answering.messages as unknown[]), assistant(answer(rest.text)), user("go on")]));
+    assert.equal(next.status, 200);
+    const last = prompts().at(-1)!;
+    assert.match(last, /Your send_to_session call finished: Delivery: delivered/);
+    assert.match(last, /go on$/);
+    // Taken now: the same result is not told again on the message after.
+    await serve(adapter, request(cwd, [...(answering.messages as unknown[]), assistant(answer(rest.text)), user("go on"), assistant(answer(next.text)), user("hello")]));
+    assert.ok(!/Your send_to_session call/.test(prompts().at(-1)!));
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a worker's request and a request without the real tool get no app tools", async () => {
   const { adapter, pool } = rig();
   try {

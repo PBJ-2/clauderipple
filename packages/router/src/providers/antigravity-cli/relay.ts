@@ -520,6 +520,12 @@ export type RelayRequest = {
   result(reply: QuestionReply | undefined): void;
   /** The card was withdrawn: agy is told so. */
   withdraw(text?: string): void;
+  /**
+   * Whether agy has the call's answer: true once it was written to agy's MCP call (the first call, or
+   * a `wait_for_app`); false when the server closed first. agy exiting with its call open leaves it
+   * pending until then: the answer was never handed over.
+   */
+  readonly taken: Promise<boolean>;
 };
 
 /** The running turn: which real tools its request offers, and how a call reaches it (false: no turn can take it). */
@@ -532,7 +538,7 @@ export type RelayMcpHandle = {
   close(): void;
 };
 
-type Pending = { tool: string; done: Promise<RelayAnswer>; resolve(answer: RelayAnswer): void; settled: boolean; at: number };
+type Pending = { tool: string; done: Promise<RelayAnswer>; resolve(answer: RelayAnswer): void; settled: boolean; at: number; taken: PromiseWithResolvers<boolean> };
 
 const MAX_BODY = 4 * 1024 * 1024;
 const KEEP_MS = 30 * 60_000;
@@ -559,8 +565,8 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
     }
   };
 
-  /** Wait one slice for a call's answer: the answer, or "still waiting" with its id. */
-  const slice = async (id: string, entry: Pending, closed: AbortSignal): Promise<{ text: string; isError: boolean } | undefined> => {
+  /** Wait one slice for a call's answer: the answer (`final`), or "still waiting" with its id. */
+  const slice = async (id: string, entry: Pending, closed: AbortSignal): Promise<{ text: string; isError: boolean; final?: true } | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
     const outcome = await Promise.race([
@@ -574,7 +580,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
     if (outcome === "later") {
       return { text: `Still waiting for the app to finish ${entry.tool} (call_id "${id}"); it may be waiting for the person to approve it. Call ${RELAY_WAIT_TOOL} with call_id "${id}" to keep waiting for its result.`, isError: false };
     }
-    return outcome;
+    return { ...outcome, final: true };
   };
 
   const server = http.createServer(async (req, res) => {
@@ -602,12 +608,16 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
         res.writeHead(202).end();
         return;
       }
-      const send = (payload: Record<string, unknown>): void => {
+      /** `sent`: called once the response is written out to agy (never when agy's connection is gone). */
+      const send = (payload: Record<string, unknown>, sent?: () => void): void => {
         if (res.destroyed || res.writableEnded) return;
         const body = JSON.stringify({ jsonrpc: "2.0", id: parsed.id, ...payload });
-        res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
+        res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body, sent);
       };
-      const answer = (text: string, isError: boolean): void => send({ result: { content: [{ type: "text", text }], isError } });
+      const answer = (text: string, isError: boolean, sent?: () => void): void => send({ result: { content: [{ type: "text", text }], isError } }, sent);
+      /** A slice's outcome to agy; the call's own answer marks the call taken once it is written out. */
+      const deliver = (entry: Pending, got: { text: string; isError: boolean; final?: true }): void =>
+        answer(got.text, got.isError, got.final ? () => entry.taken.resolve(true) : undefined);
       switch (parsed.method) {
         case "initialize":
           send({ result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "clauderipple-app", version: VERSION }, instructions: listing.instructions } });
@@ -631,7 +641,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
             const entry = id ? calls.get(id) : undefined;
             if (!id || !entry) return answer("No app call with that call_id is waiting.", true);
             const got = await slice(id, entry, closed.signal);
-            if (got) answer(got.text, got.isError);
+            if (got) deliver(entry, got);
             return;
           }
           const tool = typeof name === "string" ? byName.get(name) : undefined;
@@ -642,7 +652,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
           if ("error" in plan) return answer(plan.error || `The app does not offer ${tool.name} in this conversation right now.`, true);
           const id = relayToolId();
           const { promise, resolve } = Promise.withResolvers<RelayAnswer>();
-          const entry: Pending = { tool: tool.name, done: promise, settled: false, at: Date.now(), resolve: (a) => {
+          const entry: Pending = { tool: tool.name, done: promise, settled: false, at: Date.now(), taken: Promise.withResolvers<boolean>(), resolve: (a) => {
             if (entry.settled) return;
             entry.settled = true;
             entry.at = Date.now();
@@ -653,6 +663,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
             id, tool: tool.name, real: plan.real, input: plan.input,
             result: (reply) => entry.resolve(reply ? relayAnswer(tool, plan.real, reply) : { text: RELAY_WITHDRAWN, isError: true }),
             withdraw: (text = RELAY_WITHDRAWN) => entry.resolve({ text, isError: true }),
+            taken: entry.taken.promise,
           };
           if (!current.call(request)) {
             calls.delete(id);
@@ -660,7 +671,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
           }
           options.log?.(`agy called ${tool.name} → ${plan.real} (${id})`);
           const got = await slice(id, entry, closed.signal);
-          if (got) answer(got.text, got.isError);
+          if (got) deliver(entry, got);
           return;
         }
         default:
@@ -680,7 +691,10 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
     setTurn(next) { turn = next; },
     close() {
       turn = undefined;
-      for (const entry of calls.values()) entry.resolve({ text: "The router stopped before the app answered.", isError: true });
+      for (const entry of calls.values()) {
+        entry.resolve({ text: "The router stopped before the app answered.", isError: true });
+        entry.taken.resolve(false);
+      }
       server.close();
       server.closeAllConnections();
     },

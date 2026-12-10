@@ -398,6 +398,12 @@ async function plainAgent() {
         break;
       }
       case "session/set_mode":
+        // agy exits as its mode is changed (once: the marker file goes), e.g. mid-turn after a card's result.
+        if (fs.existsSync(path.join(state, "exit-on-set-mode"))) {
+          fs.rmSync(path.join(state, "exit-on-set-mode"));
+          process.stdout.write("", () => process.exit(1));
+          break;
+        }
         // agy without the OS terminal sandbox refuses `auto` (seen once in nine live probes, 2026-12-09).
         if (params.modeId === "auto" && fs.existsSync(path.join(state, "no-auto"))) {
           fail(id, { code: -32603, message: "Auto mode is not available: it needs the OS terminal sandbox, which could not be started" });

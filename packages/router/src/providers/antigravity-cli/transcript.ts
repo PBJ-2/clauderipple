@@ -681,6 +681,18 @@ export function cardReplies(messages: unknown, which: (id: unknown) => boolean =
   return out;
 }
 
+/** The result for the card call `id` in any user message of the request, newest first; undefined without one. */
+export function cardReplyAnywhere(messages: unknown, id: string): QuestionReply | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as Message | null;
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
+    const found = cardReplies([message], (tool) => tool === id);
+    if (found.length) return found[0];
+  }
+  return undefined;
+}
+
 /** Claude Code's own notes when the person stops a turn (Esc), which are not words of theirs. */
 const INTERRUPTED = /\[Request interrupted by user(?: for tool use)?\]/g;
 
