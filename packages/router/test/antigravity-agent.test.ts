@@ -27,7 +27,7 @@ import {
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice,
-  approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteCreated, offeredTools, planCalls, planFile, planVerdict, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
+  approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, planCalls, planFile, planVerdict, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
@@ -2959,14 +2959,33 @@ test("task card helpers: the offered task tools, agy's statuses in Claude Code's
   assert.equal(taskChanges(steps, book), true);
   const created = taskCalls(steps, book);
   assert.deepEqual(created.map((call) => [call.name, (call.input as { subject: string }).subject]), [["TaskCreate", "A"], ["TaskCreate", "B"]]);
-  noteCreated(created, new Map([[created[0]!.id, { text: "Task #7 created successfully: A", isError: false }], [created[1]!.id, { text: "No such tool available: TaskCreate", isError: true }]]), book);
-  assert.deepEqual([...book], [["A", { id: "7", status: "pending" }]], "an entry not created is forgotten, so it is offered again");
+  noteResults(created, new Map([[created[0]!.id, { text: "Task #7 created successfully: A", isError: false }], [created[1]!.id, { text: "No such tool available: TaskCreate", isError: true }]]), book);
+  assert.deepEqual([...book], [["A", { id: "7", status: "pending" }]], "an entry not created is not booked, so it is offered again");
   assert.equal(taskChanges(steps, book), true);
   const next = taskCalls(steps, book);
   assert.deepEqual(next.map((call) => [call.name, call.input]), [["TaskUpdate", { taskId: "7", status: "in_progress" }], ["TaskCreate", { subject: "B", description: "B", activeForm: "B" }]]);
-  noteCreated(next, new Map([[next[1]!.id, { text: "Task #8 created successfully: B", isError: false }]]), book);
+  noteResults(next, new Map([[next[0]!.id, { text: "Updated task #7 status", isError: false }], [next[1]!.id, { text: "Task #8 created successfully: B", isError: false }]]), book);
   assert.equal(taskChanges(steps, book), false);
   assert.deepEqual(taskCalls([{ title: "B", status: "done" }], book).map((call) => call.input), [{ taskId: "7", status: "deleted" }, { taskId: "8", status: "completed" }]);
+});
+
+test("the task book changes only by Claude Code's successful results: a refused or interrupted update is sent again", () => {
+  const book: TaskBook = new Map([["A", { id: "7", status: "pending" }], ["B", { id: "8", status: "pending" }]]);
+  const steps = [{ title: "A", status: "in_progress" }];
+  // The card goes out and never comes back (interrupted): Claude Code's list is as it was.
+  const lost = taskCalls(steps, book);
+  assert.deepEqual(lost.map((call) => call.input), [{ taskId: "8", status: "deleted" }, { taskId: "7", status: "in_progress" }]);
+  assert.deepEqual([...book], [["A", { id: "7", status: "pending" }], ["B", { id: "8", status: "pending" }]]);
+  assert.equal(taskChanges(steps, book), true, "the change is still owed");
+  // Refused updates change nothing; a successful one is booked.
+  const again = taskCalls(steps, book);
+  assert.equal(noteResults(again, new Map([[again[0]!.id, { text: "<tool_use_error>Task #8 not found</tool_use_error>", isError: true }], [again[1]!.id, { text: "Updated task #7 status", isError: false }]]), book), false);
+  assert.deepEqual([...book], [["A", { id: "7", status: "in_progress" }], ["B", { id: "8", status: "pending" }]]);
+  const last = taskCalls(steps, book);
+  assert.deepEqual(last.map((call) => call.input), [{ taskId: "8", status: "deleted" }]);
+  assert.equal(noteResults(last, new Map([[last[0]!.id, { text: "Updated task #8 deleted", isError: false }]]), book), true);
+  assert.deepEqual([...book], [["A", { id: "7", status: "in_progress" }]]);
+  assert.equal(taskChanges(steps, book), false);
 });
 
 test("agy's task list becomes Claude Code's TodoWrite card at each change, and the result resumes the same agy turn", async () => {

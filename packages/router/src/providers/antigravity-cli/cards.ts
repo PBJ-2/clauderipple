@@ -104,28 +104,24 @@ export function todoCall(steps: readonly Step[]): ToolCall {
  * does not hold yet, an update for an entry whose status changed. An entry created now gets its status
  * in a later round, once Claude Code has said its id (`TaskCreate` answers `Task #N created
  * successfully: …`). An entry agy's list no longer holds is deleted (TodoWrite, too, replaces the whole
- * list). Empty when nothing changes.
+ * list). Empty when nothing changes. The book is not changed here: only Claude Code's successful results
+ * change it (`noteResults`), so a call it refused, or a card that never came back, is owed still.
  */
 export function taskCalls(steps: readonly Step[], book: TaskBook): ToolCall[] {
   const calls: ToolCall[] = [];
   const titles = new Set(steps.map((step) => step.title));
-  for (const [title, known] of [...book]) {
+  for (const [title, known] of book) {
     if (titles.has(title) || !known.id) continue;
-    book.delete(title);
     calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status: "deleted" } });
   }
   for (const step of steps) {
     const status = taskStatus(step.status);
     const known = book.get(step.title);
     if (!known) {
-      book.set(step.title, { status: "pending" });
       calls.push({ id: taskToolId(), name: "TaskCreate", input: { subject: step.title, description: step.title, activeForm: step.title } });
       continue;
     }
-    if (known.id && known.status !== status) {
-      known.status = status;
-      calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status } });
-    }
+    if (known.id && known.status !== status) calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status } });
   }
   return calls;
 }
@@ -142,18 +138,35 @@ export function taskChanges(steps: readonly Step[], book: TaskBook): boolean {
 
 const CREATED = /^Task #(\S+) created successfully: ([\s\S]*)$/;
 
-/** Read the ids Claude Code gave the entries `calls` created from its results (by call id). */
-export function noteCreated(calls: readonly ToolCall[], results: ReadonlyMap<string, { text: string; isError: boolean }>, book: TaskBook): void {
+/**
+ * Book what Claude Code's results (by call id) say it did: an entry created under the id it gave, a
+ * status set, an entry deleted. A call refused or without a result changes nothing, so the next change
+ * of agy's list sends it again. Whether every call went through.
+ */
+export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<string, { text: string; isError: boolean }>, book: TaskBook): boolean {
+  let all = true;
   for (const call of calls) {
-    if (call.name !== "TaskCreate") continue;
     const result = results.get(call.id);
-    const subject = (call.input as { subject: string }).subject;
-    const match = result && !result.isError ? CREATED.exec(result.text.trim()) : null;
-    const entry = book.get(subject);
-    // Not created: the entry is forgotten, so the next change offers it again.
-    if (!match?.[1]) book.delete(subject);
-    else if (entry) entry.id = match[1];
+    const ok = !!result && !result.isError;
+    if (call.name === "TaskCreate") {
+      const match = ok ? CREATED.exec(result!.text.trim()) : null;
+      if (match?.[1]) book.set((call.input as { subject: string }).subject, { id: match[1], status: "pending" });
+      else all = false;
+      continue;
+    }
+    if (call.name !== "TaskUpdate") continue;
+    if (!ok) {
+      all = false;
+      continue;
+    }
+    const { taskId, status } = call.input as { taskId: string; status: string };
+    for (const [title, known] of book) {
+      if (known.id !== taskId) continue;
+      if (status === "deleted") book.delete(title);
+      else known.status = taskStatus(status);
+    }
   }
+  return all;
 }
 
 // ---- Plan → Claude Code's plan approval card ----------------------------------------------------

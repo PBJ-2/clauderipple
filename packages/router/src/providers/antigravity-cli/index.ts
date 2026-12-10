@@ -33,7 +33,7 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteCreated, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, planCalls, planFile, planReply,
+  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, planCalls, planFile, planReply,
   planVerdict, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
@@ -2138,6 +2138,8 @@ export class AntigravityAgentAdapter {
      */
     let steps: Step[] | undefined;
     let cardedKey: string | undefined;
+    /** The list whose task card Claude Code refused part of (TaskCreate / TaskUpdate), if the last one was. */
+    let refusedKey: string | undefined;
     let cardedAt = 0;
     /** Task cards sent at the prompt's end in a row: TaskCreate's ids come one card before the statuses. */
     let finalCards = 0;
@@ -2289,12 +2291,15 @@ export class AntigravityAgentAdapter {
     const taskCardDue = (final: boolean): Asked | undefined => {
       const host = steps ? taskCard() : undefined;
       if (!host || !steps) return undefined;
-      const changed = host.tools === "todo" ? listKey(steps) !== cardedKey : taskChanges(steps, host.book);
+      // A list whose TaskCreate / TaskUpdate calls Claude Code refused is not sent again until agy's
+      // list changes: the book holds only what went through, so that change sends what is still owed.
+      const key = listKey(steps);
+      const changed = host.tools === "todo" ? key !== cardedKey : key !== refusedKey && taskChanges(steps, host.book);
       if (!changed) return undefined;
       if (final ? finalCards >= 3 : Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
       const calls = host.tools === "todo" ? [todoCall(steps)] : taskCalls(steps, host.book);
       if (!calls.length) return undefined;
-      cardedKey = listKey(steps);
+      cardedKey = key;
       cardedAt = Date.now();
       if (final) finalCards++;
       flush();
@@ -2302,7 +2307,7 @@ export class AntigravityAgentAdapter {
       reply.endStep();
       return {
         kind: "question", calls, auto: true, respond: () => {}, ended: ended.promise, resume,
-        ...(host.tools === "tasks" ? { results: (results: ReadonlyMap<string, QuestionReply>) => noteCreated(calls, results, host.book) } : {}),
+        ...(host.tools === "tasks" ? { results: (results: ReadonlyMap<string, QuestionReply>) => { refusedKey = noteResults(calls, results, host.book) ? undefined : key; } } : {}),
       };
     };
     // The reading of agy's reports, until the prompt ends or agy asks a question the card shows, or its

@@ -3200,7 +3200,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `TodoWrite` (in `tools` or the notice), the whole list as `TodoWrite {todos: [{content, status,
   activeForm}]}` (agy's `done` → `completed`); offering only `TaskCreate` and `TaskUpdate`, a create per
   new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
-  entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). Ids `toolu_agyt_<24
+  entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). **The book changes only
+  by Claude Code's successful results** (`noteResults`: a create booked under the id it gave, a status
+  set, a delete removed); a call it refused, or a card that never came back (Esc, a withdrawn card),
+  leaves the book as Claude Code's list really is, so the change is still owed. A list whose card had a
+  refused call is not sent again until agy's list changes (no card loop on a tool that keeps refusing);
+  that change sends everything still owed (red-team 2026-12-10: the book recorded changes when the card
+  went out, so a refused or interrupted update left the app's list wrong for good). Ids `toolu_agyt_<24
   hex>`. A card goes out when the list changed (entries or statuses) and at least `taskCardGapMs` (3 s)
   passed since the last, at a boundary of agy's output — its `update_steps` call, or later its next
   tool call, permission request or question (put back at the queue's front and read after the card) —
