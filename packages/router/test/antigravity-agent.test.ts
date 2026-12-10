@@ -2985,6 +2985,35 @@ test("two steps with the same title are two tasks: each keeps its own id and sta
   assert.deepEqual(taskCalls([steps[0]!, steps[1]!], book).map((call) => call.input), [{ taskId: "3", status: "deleted" }]);
 });
 
+test("dropping the first of two same-titled steps deletes that step's task, not the completed one that stayed", () => {
+  const book: TaskBook = new Map();
+  const both = [{ title: "Run tests", status: "pending" }, { title: "Run tests", status: "done" }];
+  const created = taskCalls(both, book);
+  noteResults(created, new Map(created.map((call, at) => [call.id, { text: `Task #${at + 1} created successfully: Run tests`, isError: false }])), book);
+  const settled = taskCalls(both, book);
+  noteResults(settled, new Map(settled.map((call) => [call.id, { text: "Updated", isError: false }])), book);
+  assert.deepEqual([...book.values()], [{ id: "1", status: "pending" }, { id: "2", status: "completed" }]);
+  // agy drops the pending one: its task (#1) is deleted; the completed one (#2) is left alone.
+  const dropped = [{ title: "Run tests", status: "done" }];
+  assert.deepEqual(taskCalls(dropped, book).map((call) => call.input), [{ taskId: "1", status: "deleted" }]);
+  // The other way: the completed one is dropped, the pending one stays.
+  assert.deepEqual(taskCalls([{ title: "Run tests", status: "pending" }], book).map((call) => call.input), [{ taskId: "2", status: "deleted" }]);
+  // The first one completes: only its own task moves, in list order.
+  assert.deepEqual(taskCalls([{ title: "Run tests", status: "done" }, { title: "Run tests", status: "done" }], book).map((call) => call.input),
+    [{ taskId: "1", status: "completed" }]);
+  // After the delete result, a new namesake is its own task, and later steps keep their ids (nothing is renumbered).
+  const dropCalls = taskCalls(dropped, book);
+  noteResults(dropCalls, new Map(dropCalls.map((call) => [call.id, { text: "Updated task #1 deleted", isError: false }])), book);
+  assert.deepEqual([...book], [["Run tests\u00002", { id: "2", status: "completed" }]]);
+  assert.equal(taskChanges(dropped, book), false, "the list matches the book as it stands");
+  const again = [{ title: "Run tests", status: "done" }, { title: "Run tests", status: "pending" }];
+  const more = taskCalls(again, book);
+  assert.deepEqual(more.map((call) => [call.name, call.entry]), [["TaskCreate", "Run tests"]]);
+  noteResults(more, new Map([[more[0]!.id, { text: "Task #3 created successfully: Run tests", isError: false }]]), book);
+  assert.equal(taskChanges(again, book), false);
+  assert.deepEqual(taskCalls([{ title: "Run tests", status: "done" }], book).map((call) => call.input), [{ taskId: "3", status: "deleted" }]);
+});
+
 test("the task book changes only by Claude Code's successful results: a refused or interrupted update is sent again", () => {
   const book: TaskBook = new Map([["A", { id: "7", status: "pending" }], ["B", { id: "8", status: "pending" }]]);
   const steps = [{ title: "A", status: "in_progress" }];

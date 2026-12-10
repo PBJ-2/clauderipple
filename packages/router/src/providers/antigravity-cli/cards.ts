@@ -32,7 +32,7 @@ export function isRouterToolId(id: unknown): boolean {
   return typeof id === "string" && /^toolu_agy[qtp]_/.test(id);
 }
 
-/** One tool call the router hands Claude Code to run; a TaskCreate's `entry` is its step's key in the task book (`entryKeys`). */
+/** One tool call the router hands Claude Code to run; a TaskCreate's `entry` is its step's key in the task book (`matchEntries`). */
 export type ToolCall = { id: string; name: string; input: unknown; entry?: string };
 
 // ---- Which tools the request offers ------------------------------------------------------------
@@ -109,11 +109,10 @@ export function todoCall(steps: readonly Step[]): ToolCall {
  */
 export function taskCalls(steps: readonly Step[], book: TaskBook): ToolCall[] {
   const calls: ToolCall[] = [];
-  const keys = entryKeys(steps);
-  const held = new Set(keys);
-  for (const [entry, known] of book) {
-    if (held.has(entry) || !known.id) continue;
-    calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status: "deleted" } });
+  const { keys, dropped } = matchEntries(steps, book);
+  for (const entry of dropped) {
+    const known = book.get(entry)!;
+    if (known.id) calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status: "deleted" } });
   }
   steps.forEach((step, at) => {
     const status = taskStatus(step.status);
@@ -128,27 +127,57 @@ export function taskCalls(steps: readonly Step[], book: TaskBook): ToolCall[] {
   return calls;
 }
 
+/** The title an entry of the book belongs to (a repeated title's later entries are `title` `\0` `n`). */
+const titleOfEntry = (entry: string): string => entry.split("\u0000")[0]!;
+
 /**
- * Each step's entry in the book: its title, and for a title the list repeats, its place among the
- * steps of that title (`Run tests`, then `Run tests` `\0` `2`). agy's steps carry no id; their place
- * among their namesakes survives a step added or dropped elsewhere, where a place in the whole list
- * would not (red-team 2026-12-10: two steps titled "Run tests" were one entry, so the second create's
- * id replaced the first's).
+ * Which book entry each step is, and which entries no step is any more. agy's steps carry no id, so
+ * the book's entries (made once, never renamed or renumbered) are matched to the list again at every
+ * change: only between the same title, and for a title the list repeats, in the order the entries
+ * were made, taking the pairing that keeps the most statuses as they are (an exact status match counts
+ * 2, any other pairing 1, so a pending namesake that was dropped is not mistaken for the completed one
+ * that stayed — red-team 2026-12-10: two "Run tests" steps, the first dropped, deleted the wrong id).
+ * It is a longest-common-subsequence over the namesakes; a tie keeps the earlier entry. A step with no
+ * entry gets a new key (the title, or `title` `\0` `n` for the smallest `n` no entry of the book has).
  */
-export function entryKeys(steps: readonly Step[]): string[] {
-  const seen = new Map<string, number>();
-  return steps.map((step) => {
-    const n = (seen.get(step.title) ?? 0) + 1;
-    seen.set(step.title, n);
-    return n === 1 ? step.title : `${step.title}\u0000${n}`;
-  });
+export function matchEntries(steps: readonly Step[], book: TaskBook): { keys: string[]; dropped: string[] } {
+  const keys: string[] = new Array(steps.length);
+  const matched = new Set<string>();
+  const titles = new Set([...steps.map((step) => step.title), ...[...book.keys()].map(titleOfEntry)]);
+  for (const title of titles) {
+    const olds = [...book].filter(([entry]) => titleOfEntry(entry) === title);
+    const news = steps.flatMap((step, at) => step.title === title ? [at] : []);
+    const score = (i: number, j: number): number => olds[i]![1].status === taskStatus(steps[news[j]!]!.status) ? 2 : 1;
+    const best = Array.from({ length: olds.length + 1 }, () => new Array<number>(news.length + 1).fill(0));
+    for (let i = 1; i <= olds.length; i++) {
+      for (let j = 1; j <= news.length; j++) best[i]![j] = Math.max(best[i - 1]![j]!, best[i]![j - 1]!, best[i - 1]![j - 1]! + score(i - 1, j - 1));
+    }
+    for (let i = olds.length, j = news.length; i > 0 && j > 0;) {
+      if (best[i]![j] === best[i - 1]![j]) i--;
+      else if (best[i]![j] === best[i]![j - 1]) j--;
+      else {
+        keys[news[j - 1]!] = olds[i - 1]![0];
+        matched.add(olds[i - 1]![0]);
+        i--;
+        j--;
+      }
+    }
+    // A step left over is a new entry, under the smallest key of its title the book (and this list's new entries) do not hold.
+    for (const at of news) {
+      if (keys[at] !== undefined) continue;
+      let n = 1;
+      const keyOf = (): string => n === 1 ? title : `${title}\u0000${n}`;
+      while (book.has(keyOf()) || keys.includes(keyOf())) n++;
+      keys[at] = keyOf();
+    }
+  }
+  return { keys, dropped: [...book.keys()].filter((entry) => !matched.has(entry)) };
 }
 
 /** Whether `taskCalls` would call anything: an entry to create, delete, or set a status on. */
 export function taskChanges(steps: readonly Step[], book: TaskBook): boolean {
-  const keys = entryKeys(steps);
-  const held = new Set(keys);
-  for (const [entry, known] of book) if (!held.has(entry) && known.id) return true;
+  const { keys, dropped } = matchEntries(steps, book);
+  for (const entry of dropped) if (book.get(entry)!.id) return true;
   return steps.some((step, at) => {
     const known = book.get(keys[at]!);
     return !known || (!!known.id && known.status !== taskStatus(step.status));

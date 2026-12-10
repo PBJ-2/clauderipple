@@ -28,8 +28,8 @@ export type QuestionWait = { readonly toolUseId: string; readonly ids: readonly 
 
 /**
  * A conversation's Claude Code task list as the router last set it with TaskCreate / TaskUpdate: agy's
- * entries by their key (the title, with its place among namesakes for a repeated title; cards.ts
- * `entryKeys`), the id Claude Code gave each, and the status last set.
+ * entries by their key (the title; a repeated title's later entries are `title` `\0` `n`, made once and
+ * never renumbered; cards.ts `matchEntries`), the id Claude Code gave each, and the status last set.
  */
 export type TaskBook = Map<string, { id?: string; status: "pending" | "in_progress" | "completed" }>;
 

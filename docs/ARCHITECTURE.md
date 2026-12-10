@@ -3235,9 +3235,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   activeForm}]}` (agy's `done` → `completed`); offering only `TaskCreate` and `TaskUpdate`, a create per
   new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
   entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). agy's steps carry no
-  id, so an entry is its title and, for a repeated title, its place among its namesakes (`entryKeys`;
-  red-team 2026-12-10: two steps titled "Run tests" shared one entry and the second create's id
-  replaced the first's); a place in the whole list would mis-map every entry after an inserted step. **The book changes only
+  id, so the book's entries (keyed by title, a repeated title's later ones `title\0n`, made once and
+  never renumbered) are matched to the list again at every change (`matchEntries`): within one title
+  only, as an order-preserving longest-common-subsequence over the namesakes that scores an exact
+  status match 2 and any other pairing 1, a tie keeping the earlier entry (red-team 2026-12-10: two
+  steps titled "Run tests" shared one entry and the second create's id replaced the first's; then,
+  with the pending first one dropped, a place-based key renumbered the completed second one and the
+  wrong id was deleted and updated); a place in the whole list would mis-map every entry after an inserted step. **The book changes only
   by Claude Code's successful results** (`noteResults`: a create booked under the id it gave, a status
   set, a delete removed); a call it refused, or a card that never came back (Esc, a withdrawn card),
   leaves the book as Claude Code's list really is, so the change is still owed. A refused call is not
