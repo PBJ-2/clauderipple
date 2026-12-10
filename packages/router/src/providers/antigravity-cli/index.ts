@@ -30,7 +30,7 @@ import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait, type TaskBook } from "./pool.ts";
 import { LinkRewriter } from "./links.ts";
-import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
+import { stepLine, thoughtStep, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
   agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
@@ -438,13 +438,17 @@ class Reply {
     if (step) this.onStep?.({ line: step, ...(info ? { step: info } : {}) });
   }
 
-  /**
-   * The step the last progress line named is over (its tool finished or failed). It is cleared, not shown
-   * as "done": agy's thoughts stream into the thinking block now, so the app's own thinking state shows
-   * between tools (2026-12-09).
-   */
+  /** The live step is cleared (a card goes out, or nothing is left to show). */
   endStep(): void {
     this.onStep?.(null);
+  }
+
+  /**
+   * The live step alone, with no line in the thinking block: what the turn falls back to between tools
+   * (the plan's entry in progress, else agy's latest thought), or null to clear it.
+   */
+  live(now: { line: string; step?: StepInfo } | null): void {
+    this.onStep?.(now);
   }
 
   /**
@@ -2919,15 +2923,57 @@ export class AntigravityAgentAdapter {
       seen.set(id, typeof title === "string" && title ? title : "tool");
       act();
       flush();
+      // The thought before this tool stays the fallback once it settles, until agy's next thought.
+      thoughtOver = true;
       reply.stepped(toolLine(kind, title), stepOf(id));
       shown = id;
+    };
+    /**
+     * What the live step falls back to when no tool is its step (2026-12-10): agy sends its next task
+     * list beside its next tool, so between tools — its thinking, over half a turn — a cleared step left
+     * the band with only "thinking". The base is the plan's entry in progress (agy's `update_steps`, or an
+     * ACP plan), kept until every entry is done, the answer's text starts, or the turn ends; with none,
+     * the first sentence of agy's latest thought.
+     */
+    let base: { line: string; step: StepInfo } | undefined;
+    /** agy's latest thought; a list or the answer's text drops it, and after a tool (`thoughtOver`) the next chunk starts a new one. */
+    let thinking: string | undefined;
+    let thoughtOver = false;
+    /** The thought step the band shows now, so an unchanged sentence is not written again. */
+    let thoughtShown: string | undefined;
+    const rest = (settledThought = true): void => {
+      if (shown !== undefined) return;
+      if (base) {
+        thoughtShown = undefined;
+        reply.live(base);
+        return;
+      }
+      const sentence = thinking === undefined ? undefined : thoughtStep(thinking, settledThought);
+      if (sentence === undefined) {
+        if (settledThought) {
+          thoughtShown = undefined;
+          reply.endStep();
+        }
+        return;
+      }
+      // While the thought streams an unchanged sentence is not written again; after a tool it is.
+      if (!settledThought && sentence === thoughtShown) return;
+      thoughtShown = sentence;
+      reply.live({ line: sentence, step: { kind: "thought", target: sentence } });
+    };
+    /** The plan's entry in progress as the base step, from its checklist lines (`☐`/`☑`) and that entry's place (-1: none open). */
+    const baseFrom = (lines: readonly string[], live: number): void => {
+      const entry = live >= 0 ? lines[live] : undefined;
+      base = entry ? { line: entry, step: { kind: "plan", target: entry.replace(/^[☐☑]\s*/u, "") } } : undefined;
+      thinking = undefined;
     };
     const failure = (update: { toolCallId: string }): void => {
       const error = failureText(update as { content?: unknown; rawOutput?: unknown });
       const title = seen.get(update.toolCallId)!;
-      // The thinking block keeps the failure's line; the live step is over.
+      // The thinking block keeps the failure's line; the tool's step is over, and the base step stands.
       reply.stepped(failedLine(title, error), null);
       shown = undefined;
+      rest();
     };
     // agy's plan, once its write went through, is answer text: its reply only links the file in agy's
     // own folder, which the person cannot open from Claude Code. The same text is not shown twice.
@@ -2957,12 +3003,12 @@ export class AntigravityAgentAdapter {
       } catch { /* the file as written */ }
       return written.content;
     };
-    // A tool that completes or fails while it is the live step ends it: agy may now reason silently,
-    // and the band must not keep showing a finished command.
+    // A tool that completes or fails while it is the live step ends it: the band must not keep showing a
+    // finished command. It falls back to the base step (the plan's entry in progress, else agy's thought).
     const settled = (update: { toolCallId: string; status?: string | null }): void => {
       if (shown === update.toolCallId && (update.status === "completed" || update.status === "failed")) {
         shown = undefined;
-        reply.endStep();
+        rest();
       }
     };
     // A card's result goes on reading, into the reply and signal of the request that brings it.
@@ -2971,6 +3017,9 @@ export class AntigravityAgentAdapter {
       signal = nextSignal;
       // A request that is still there may be held for "send now" again when it leaves; a withdrawal is not.
       mayHold = !nextSignal.aborted;
+      // The card cleared the live step; the turn's base step stands again.
+      thoughtShown = undefined;
+      if (base) rest();
       return reading();
     };
     /**
@@ -3312,7 +3361,13 @@ export class AntigravityAgentAdapter {
             // own, since it may be the notice itself (a warning line, then agy giving up).
             flush();
             if ((!reply.text || acted) && text && mayBeNotice(text)) notice = text;
-            else reply.push(text);
+            else if (text) {
+              // The answer's text takes the live step away (the app shows that text), base step included.
+              base = undefined;
+              thinking = undefined;
+              thoughtShown = undefined;
+              reply.push(text);
+            }
             break;
           }
           case "tool_call":
@@ -3323,13 +3378,16 @@ export class AntigravityAgentAdapter {
             if (listed || stepCalls.has(update.toolCallId)) {
               stepCalls.add(update.toolCallId);
               // Where the request offers a task tool, the list is Claude Code's task card instead.
+              const list = listed ? stepsChecklist(listed) : undefined;
+              if (list) baseFrom(list.lines, list.live);
               if (listed && taskCard()) {
                 steps = listed;
                 const card = taskCardDue(false);
                 if (card) return card;
+                // The card is the list; the band follows its entry in progress unless a tool is the step.
+                rest();
                 break;
               }
-              const list = listed ? stepsChecklist(listed) : undefined;
               if (list && list.lines.join("\n") !== lastChecklist) {
                 lastChecklist = list.lines.join("\n");
                 lastLive = list.live;
@@ -3383,6 +3441,8 @@ export class AntigravityAgentAdapter {
             const lines = planLines(update.entries);
             if (lines.length) {
               flush();
+              const open = stepLine(["Plan:", ...lines]);
+              baseFrom(lines, open?.startsWith("☐") ? lines.indexOf(open) : -1);
               reply.line("Plan:", ...lines);
               shown = undefined;
             }
@@ -3391,7 +3451,13 @@ export class AntigravityAgentAdapter {
           case "agent_thought_chunk":
             // agy's reasoning streams into the thinking block, so the app's indicator moves as agy thinks.
             // It is not the answer: it neither holds nor releases a notice, and `reply.text` ignores it.
-            if (update.content.type === "text") reply.thought(update.content.text);
+            if (update.content.type === "text") {
+              reply.thought(update.content.text);
+              // With no plan and no tool as the step, the band shows the thought's first sentence once it ended.
+              thinking = (thoughtOver ? "" : thinking ?? "") + update.content.text;
+              thoughtOver = false;
+              if (!base) rest(false);
+            }
             break;
           default:
             // Usage, commands, config and mode updates are not part of the answer.

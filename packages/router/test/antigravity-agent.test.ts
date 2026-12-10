@@ -24,6 +24,7 @@ import {
   type AgyCall,
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
+import { thoughtStep, THOUGHT_STEP_MAX } from "../src/providers/antigravity-cli/progress.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
@@ -1958,6 +1959,77 @@ test("agy's update_steps task list is a checklist whose live step is the entry i
   } finally {
     await pool.close();
   }
+});
+
+/** A rig whose band steps are recorded: each set as `kind:target`, each clear as null. */
+function liveRig() {
+  const steps: (string | null)[] = [];
+  class Recorder extends AgentProgress {
+    override set(session: string, line: string, owner: object, step?: StepInfo): void {
+      super.set(session, line, owner, step);
+      steps.push(step ? `${step.kind}:${step.target ?? ""}` : line);
+    }
+    override clear(session: string, owner: object): void {
+      const had = this.get(session);
+      super.clear(session, owner);
+      if (had && !this.get(session)) steps.push(null);
+    }
+  }
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: new Recorder() });
+  return { adapter, pool, steps };
+}
+
+test("between tools the live step falls back to the plan's entry in progress, until the answer's text starts", async () => {
+  const { adapter, pool, steps } = liveRig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("steps between tools")], { stream: true }));
+    assert.deepEqual(steps, [
+      "plan:Read the files",
+      "read:a.ts", "plan:Read the files", // the read settled: back to the entry in progress, not blank
+      "plan:Write the fix",
+      "edit:a.ts", null, "plan:Write the fix", // a failed tool falls back too
+      null, // the answer's text ends the base step
+      "read:b.ts", null, // no plan left and no thought: cleared as before
+    ]);
+    assert.equal(answer(served.text), "fixed");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("with no plan, between tools the live step is the first sentence of agy's latest thought", async () => {
+  const { adapter, pool, steps } = liveRig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("thoughts between tools")], { stream: true }));
+    const long = thoughtStep("**Weighing the options** with a very long opening sentence that runs on and on past eighty characters without a stop", false)!;
+    assert.deepEqual(steps, [
+      "thought:Looking at how the router reads its config.", // only once the sentence ended
+      "read:config.ts", "thought:Looking at how the router reads its config.", // the tool settled: the thought before it
+      `thought:${long}`, // agy's next thought replaces it as it streams
+      "read:b.ts", `thought:${long}`,
+      null,
+    ]);
+    assert.equal(answer(served.text), "done");
+    // The thought is in the thinking block as before, never in the answer.
+    assert.match(progress(served.text), /Looking at how the router reads its config\. Then the tests\./);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a thought step is agy's first sentence, whitespace and emphasis dropped, cut at a word to 80", () => {
+  assert.equal(thoughtStep("  Looking at\n the config.  Then more.", false), "Looking at the config.");
+  assert.equal(thoughtStep("Looking at the con", false), undefined, "a sentence still streaming is not shown");
+  assert.equal(thoughtStep("Looking at the con", true), "Looking at the con", "a settled one is");
+  assert.equal(thoughtStep("**Checking routes.** Then tests.", false), "Checking routes.");
+  assert.equal(thoughtStep("", true), undefined);
+  const long = thoughtStep(`${"word ".repeat(30)}end.`, false)!;
+  assert.ok(long.endsWith("…") && [...long].length <= THOUGHT_STEP_MAX && !/\s…$/.test(long), long);
+  assert.equal(thoughtStep("v1.2 is out. Next.", false), "v1.2 is out.", "a dot inside a word is not a sentence's end");
 });
 
 test("a step line is a plan's first open entry, else the batch's last line", () => {

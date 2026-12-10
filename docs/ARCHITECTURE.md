@@ -3066,7 +3066,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   thinking indicator and token count move from agy's first thought (agy's first model call thinks for
   seconds before its first tool, which the Antigravity app shows live). A thought is never answer text,
   never in `reply.text` (the history digest) and never signed (`thinking.ts` drops it before Anthropic);
-  the live step line is unchanged. The first thought opens the stream, so it counts as the first written
+  the live step shows its first sentence only between tools with no plan ("Live step" below). The first thought opens the stream, so it counts as the first written
   byte: a streamed turn whose agy only thought before a refusal (quota, give-up notice) ends in an
   in-stream error instead of an unwritten failure for the ladder (a buffered turn still goes to the
   ladder). Quota and sign-in refusals arrive before any model output, so in practice no thought has
@@ -3096,7 +3096,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   turn (not a worker's, not a compaction) also keeps its current step — the last progress line, a plan's
   first open entry — in memory by `X-Claude-Code-Session-Id` (`progress.ts`); the answer's own text
   clears it (the app shows that text) and the turn's end removes it, only its own (a later turn's line
-  stays). `/api/requests?session=<id>` — the mod band's existing 3 s poll — carries it as
+  stays). **Between tools (2026-12-10)** the step is not cleared: a tool that completes or fails falls
+  back to the turn's **base step**, the plan's entry in progress (agy's `update_steps`, or an ACP plan;
+  also where the list is a task card), kept until every entry is done, the answer's text starts or the
+  turn ends; with no plan, to the first sentence of agy's latest thought (whitespace and `**` dropped,
+  cut at a word to 80 characters with "…"), as `step: {kind: "thought", target}`, which the mod shows
+  as given (`liveStep`, view.ts). A thought streaming while no tool is the step updates it once its
+  first sentence has ended. Before, `settled` cleared the step, and agy sends its next list beside its
+  next tool, so for most of a turn (its thinking between tools) the app showed only "생각 중" (a desktop
+  app session, 2026-12-10). `/api/requests?session=<id>` — the mod band's existing 3 s poll — carries it as
   `live: {line, at}`; no other query does, so no other session's band sees it. The band
   (`band.tsx` route slot) shows it in the last route's place while the chat works (the router's notice
   still outranks it), cut to the room like the route, written to its atom only when it changes (each

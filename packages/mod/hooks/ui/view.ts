@@ -431,8 +431,9 @@ export function liveStep(body: unknown, lang: Lang = 'en'): string | null {
   if (step && typeof step === 'object') {
     const { kind, target, summary } = step as { kind?: unknown; target?: unknown; summary?: unknown }
     const object = oneLine(target)
-    // The plan's entry and agy's own summary of a command are the router's words, shown as given.
-    if (kind === 'plan' && object) return cutStep(object)
+    // The plan's entry, agy's own thought between tools and its summary of a command are agy's words,
+    // shown as given. An older mod has no `thought` kind and shows its generic "working" line instead.
+    if ((kind === 'plan' || kind === 'thought') && object) return cutStep(object)
     if (kind === 'execute') return cutStep(oneLine(summary) || t(lang, 'step.execute'))
     if (kind === 'read' && object) return cutStep(t(lang, 'step.read', { file: object }))
     if (kind === 'edit' && object) return cutStep(t(lang, 'step.edit', { file: object }))

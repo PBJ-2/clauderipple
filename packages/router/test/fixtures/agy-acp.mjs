@@ -911,6 +911,34 @@ async function plainAgent() {
             done();
             break;
           }
+          case "steps between tools": {
+            // agy sends its next list beside its next tool (measured 2026-12-10): between tools the band
+            // falls back to the entry in progress, not to nothing.
+            const steps = (statuses) => ({ steps: [["Read the files", statuses[0]], ["Write the fix", statuses[1]]].map(([title, status]) => ({ title, status })) });
+            update({ sessionUpdate: "tool_call", toolCallId: "b1", title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput: steps(["in_progress", "pending"]) });
+            update({ sessionUpdate: "tool_call", toolCallId: "b2", title: "Read a.ts", kind: "read", status: "in_progress", locations: [{ path: "/w/a.ts" }] });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "b2", status: "completed" });
+            thought("The file reads the config first. Next the fix.");
+            update({ sessionUpdate: "tool_call", toolCallId: "b3", title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput: steps(["done", "in_progress"]) });
+            update({ sessionUpdate: "tool_call", toolCallId: "b4", title: "Edit a.ts", kind: "edit", status: "in_progress", locations: [{ path: "/w/a.ts" }] });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "b4", status: "failed", content: [{ type: "content", content: { type: "text", text: "boom" } }] });
+            chunk("fixed");
+            update({ sessionUpdate: "tool_call", toolCallId: "b5", title: "Read b.ts", kind: "read", status: "completed", locations: [{ path: "/w/b.ts" }] });
+            done();
+            break;
+          }
+          case "thoughts between tools": {
+            // No list: between tools the band shows the first sentence of agy's latest thought.
+            thought("Looking at how the router reads ");
+            thought("its config. Then the tests.");
+            update({ sessionUpdate: "tool_call", toolCallId: "h1", title: "Read config.ts", kind: "read", status: "in_progress", locations: [{ path: "/w/config.ts" }] });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "h1", status: "completed" });
+            thought("**Weighing the options** with a very long opening sentence that runs on and on past eighty characters without a stop");
+            update({ sessionUpdate: "tool_call", toolCallId: "h2", title: "Read b.ts", kind: "read", status: "completed", locations: [{ path: "/w/b.ts" }] });
+            chunk("done");
+            done();
+            break;
+          }
           case "plan card":
           case "plan card then crash":
           case "Revise the plan.": {

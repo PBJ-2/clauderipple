@@ -86,6 +86,9 @@ test('a structured step is worded in the app language, per kind; agy\'s summary 
     ['think', {}, '작업 중', 'Working'],
     ['read', {}, '작업 중', 'Working'],
     ['plan', { target: 'Write the fix' }, 'Write the fix', 'Write the fix'],
+    // agy's own thought between tools (its first sentence), as given in every language.
+    ['thought', { target: 'Looking at how the router reads its config.' }, 'Looking at how the router reads its config.', 'Looking at how the router reads its config.'],
+    ['thought', {}, '작업 중', 'Working'],
   ]
   for (const [kind, extra, ko, en] of cases) {
     assert.equal(liveStep(step(kind, extra), 'ko'), ko, `ko ${kind}`)
