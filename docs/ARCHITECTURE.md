@@ -3598,7 +3598,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     the second prompt while the first runs: the words are held and prompted when that one ends, in the
     same response; refused after it ended, the turn fails. Claude Code's words, and the tool's `ok`, never
     reach agy. The turn-end digest is the answering request's history, its newest message normalised
-    and the streamed text, which is what Claude Code sends back next (tested).
+    and the streamed text, which is what Claude Code sends back next (tested). Usage told to Claude Code:
+    each response's fresh input is what that response's request handed agy (`handedSince`): the prompt
+    for the first, the steer's own blocks (or nothing) for a continuation after a card; the rest of the
+    context is a cache read (`handedAll` is the fallback size when agy reports none). Red-team round 1
+    (2026-12-10): every continuation counted the turn's prompt again as fresh input.
   - *Beside other cards.* Queued words beside a question's answer, a task card's, an app call's or a
     steer point's result keep the result the card's and then steer agy with the words; beside a refusal
     or the plan's cards (agy's prompt is over) they withdraw the card and are the person's new message,

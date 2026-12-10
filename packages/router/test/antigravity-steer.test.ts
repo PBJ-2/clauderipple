@@ -117,6 +117,9 @@ const frames = (text: string): Frame[] => text.split("\n\n").filter(Boolean).map
 }));
 const answer = (text: string): string => frames(text).filter((f) => f.event === "content_block_delta" && (f.data.delta as { type: string }).type === "text_delta").map((f) => (f.data.delta as { text: string }).text).join("");
 const stopReason = (text: string): unknown => (frames(text).find((f) => f.event === "message_delta")?.data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
+/** The usage a response reports to Claude Code (its message_delta). */
+const usageOf = (text: string): { input_tokens: number; cache_read_input_tokens: number; output_tokens: number } =>
+  frames(text).find((f) => f.event === "message_delta")?.data.usage as { input_tokens: number; cache_read_input_tokens: number; output_tokens: number };
 type Use = { id: string; name: string; input: Record<string, unknown> };
 function toolUses(text: string): Use[] {
   const out: Use[] = [];
@@ -267,6 +270,25 @@ test("the bare form (an agy model's): the words steer agy's running prompt, none
     const next = await serve(adapter, request(cwd, [...messages, result, assistant(answer(rest.text)), user("hello")]));
     assert.match(next.outcome.note!, /continuing warm session/);
     assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("usage: a steer's response reports the steer alone as fresh input, never the turn's prompt again", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const task = `${"x".repeat(800)}\nslow`;
+    const { point, id, messages } = await steerPoint(adapter, pool, cwd, user(task));
+    // The steer point's response handed agy the prompt: that is its fresh input (agy reports no context here).
+    assert.equal(usageOf(point.text).input_tokens, Math.ceil(task.length / 4));
+    const rest = await serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    const usage = usageOf(rest.text);
+    assert.equal(usage.input_tokens, Math.ceil("also check b".length / 4), "only the steered words are new");
+    // The conversation's size still counts both: the rest is told as a cache read.
+    assert.equal(usage.input_tokens + usage.cache_read_input_tokens, Math.ceil(task.length / 4) + Math.ceil("also check b".length / 4));
   } finally {
     await pool.close();
   }

@@ -2104,6 +2104,12 @@ export class AntigravityAgentAdapter {
       // (nothing after a replay) plus an estimate of what this prompt hands agy.
       const before = replay ? 0 : session.used ?? reply.startInput;
       session.used = undefined;
+      // What this turn handed agy: all of it (`handedAll`, the fallback for a context agy does not report),
+      // and what the response being written now handed it (`handedSince`), its only fresh input. A card's
+      // response hands the prompt; the continuation after it hands only what the result request steered
+      // in (§4d-iii "Steering"), never the prompt again (red-team round 1, 2026-12-10: it was counted twice).
+      let handedAll = handedTokens(blocks);
+      let handedSince = handedAll;
       // A session agy opened for this turn (no continue) has no calls of earlier turns to skip.
       watch = this.watchCalls(session, replay, onCall);
       // agy names the main session's conversation about a second into its first prompt (or later):
@@ -2166,9 +2172,8 @@ export class AntigravityAgentAdapter {
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
-        const handedNow = handedTokens(blocks);
         const cardText = reply.text;
-        const cardUsage = contextUsage(current.used, reply.text, before + handedNow, handedNow);
+        const cardUsage = contextUsage(current.used, reply.text, before + handedAll, handedSince);
         const askedBy = messagesHash(json.messages);
         if (!heldFor) reply.done(cardUsage, "tool_use");
         else reply.stop();
@@ -2364,7 +2369,9 @@ export class AntigravityAgentAdapter {
         signal = answering.signal;
         signal.addEventListener("abort", onTurnDisconnect, { once: true });
         reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
-        reply.startInput = current.used ?? before + handedNow;
+        reply.startInput = current.used ?? before + handedAll;
+        // The continuation's fresh input is what this request steers in (below), not the turn's prompt again.
+        handedSince = 0;
         follow(reply);
         watch = this.watchCalls(current, false, onCall);
         // The person may have switched Claude Code's permission mode while the card was open (Shift+Tab):
@@ -2456,6 +2463,10 @@ export class AntigravityAgentAdapter {
           if (said.length) this.log.info(`agy ${this.name}: the person's message sent mid-turn goes to agy's running prompt (${words!.text.length} chars, ${words!.images.length} image(s))`);
           else if (asked.steerPoint) this.log.info(`agy ${this.name}: the steer point's result carried no message of the person's that could be read; it stays for the turn's end`);
           if (said.length || asked.steerPoint || heldFor) asked.steer(said);
+          // The steer is this response's fresh input, and part of the turn's.
+          const steered = handedTokens(said);
+          handedSince += steered;
+          handedAll += steered;
         }
         end = await asked.resume(reply, signal);
         // A plan verdict agy answered (or asked about) is agy's even when it reported nothing first; one
@@ -2492,8 +2503,7 @@ export class AntigravityAgentAdapter {
         store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
-      const handed = handedTokens(blocks);
-      const shown = contextUsage(session.used, reply.text, before + handed, handed);
+      const shown = contextUsage(session.used, reply.text, before + handedAll, handedSince);
       // A client that left as agy finished never gets the summary: not compacted, as if cut.
       if (signal.aborted) forgetCompaction();
       else summaryOut = true;
