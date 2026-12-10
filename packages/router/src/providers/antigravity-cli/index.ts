@@ -980,6 +980,36 @@ export class AntigravityAgentAdapter {
     }
   }
 
+  /**
+   * Claude Code's result for the Write of agy's plan, arriving after its turn is gone: saved, the
+   * approval card (ExitPlanMode) goes out now, its verdict resuming the session as a late one; not
+   * saved, the plan (as the Write carried it, from the request's own history) is shown as text under
+   * `PLAN_NOT_SAVED` and the turn ends. agy is not run. Sent again, the request gets the same kind of
+   * reply: nothing is recorded, since nothing ran.
+   */
+  private latePlanWrite(res: http.ServerResponse, json: Record<string, unknown>, model: string, result: QuestionReply, record: Binding): AgyOutcome {
+    const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
+    const usage = { input: record.used ?? 0, output: 0, cached: 0 };
+    if (!result.isError) {
+      const exit = planExitCall();
+      reply.toolUse(exit.id, exit.name, exit.input);
+      reply.done(usage, "tool_use");
+      this.log.info(`agy ${this.name}: Claude Code saved agy's plan after its turn was gone; the plan approval card goes out now (card ${exit.id}), agy not run`);
+      return { status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, note: "agy's plan saved after its turn was gone: plan approval card sent; agy not run" };
+    }
+    let plan = "";
+    for (const message of Array.isArray(json.messages) ? json.messages as { role?: unknown; content?: unknown }[] : []) {
+      if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+      for (const block of message.content as { type?: unknown; id?: unknown; input?: unknown }[]) {
+        if (block?.type === "tool_use" && block.id === result.toolUseId) plan = String((block.input as { content?: unknown } | undefined)?.content ?? "").trim();
+      }
+    }
+    reply.push(plan ? `${PLAN_NOT_SAVED}\n\n${plan}\n` : PLAN_NOT_SAVED);
+    reply.done(usage);
+    this.log.warn(`agy ${this.name}: Claude Code did not save agy's plan (its result came after the turn was gone); the plan is shown as text, agy not run`);
+    return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's plan not saved after its turn was gone: shown as text; agy not run" };
+  }
+
   /** A resent answer to agy's question whose turn's reply cannot be sent again: refused, not retried, and nothing run. */
   private answeredBefore(res: http.ServerResponse, why: string, status = 409): AgyOutcome {
     const body = errorBody("invalid_request_error", `Antigravity agent: this answer to agy's question was already handed to agy, and ${why}. It is not handed to agy again, so nothing agy did with it is repeated. Send a new message to go on.`);
@@ -1058,6 +1088,13 @@ export class AntigravityAgentAdapter {
     // Beside a task card's or the plan Write's result, the person's words are theirs alone: Claude
     // Code's interrupt note from the Esc that stopped the card is not (as for the other cards' words).
     const own = resume ? undefined : answered ?? (taskResults.length ? personText(json.messages) || undefined : extractTask(json.messages));
+    // The Write of agy's plan whose turn is gone (a router restart, a connection dropped before the
+    // approval card went out) is not a task card to carry on from: agy's prompt was already over when
+    // it went out. Saved, the approval card follows now; not saved, the plan is shown as text, as in
+    // the turn. agy is not run either way. New words or images run instead (`own`).
+    const planWrite = record?.planWrite;
+    const planWritten = planWrite && !resume && !own && !images.length ? taskResults.find((reply) => reply.toolUseId === planWrite.id) : undefined;
+    if (planWritten) return this.latePlanWrite(res, json, model, planWritten, record!);
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
     // The person's verdict on a plan card whose turn is gone (a router restart, the card withdrawn): agy
     // is told it in the router's words. A refusal with nothing to say ends here, agy not run.
@@ -1858,7 +1895,10 @@ export class AntigravityAgentAdapter {
         // record, so that answer finds this session even after Claude Code compacted the history.
         markInterrupted();
         const questionKey = key!;
-        store.update(questionKey, current.sessionId!, { question: toolUseId });
+        // The plan's Write is kept with its file too: its result after the turn is gone still leads to
+        // the approval card (`latePlanWrite`).
+        const planWrite = asked.saving ? { id: toolUseId, file: String((asked.calls[0]?.input as { file_path?: unknown } | undefined)?.file_path ?? "") } : undefined;
+        store.update(questionKey, current.sessionId!, { question: toolUseId, ...(planWrite ? { planWrite } : {}) });
         const wait = Promise.withResolvers<Wake>();
         let woken = false;
         const wake = (why: Wake): boolean => {
@@ -1880,7 +1920,9 @@ export class AntigravityAgentAdapter {
             // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`). The
             // person's verdict on a plan goes to agy as a new prompt (after its mode is set), which agy may
             // never take in: like a late answer, it is recorded as taken only once agy has that prompt.
-            take(ids, current.sessionId!, answerJson.messages, !!asked.plan);
+            // The plan Write's result is recorded only once the approval card it leads to is out (or the
+            // plan shown as text): a connection dropped before leaves the resend answerable.
+            take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving);
             return next.promise;
           },
           reissue: (againRes, againJson) => {
@@ -1911,7 +1953,9 @@ export class AntigravityAgentAdapter {
         // verdict, so the card is withdrawn the same way, and the verdict resumes this agy session as a late one.
         if (asked.plan) void current.exit.then(() => void pending.abandon("agy exited while its plan waited for approval", false));
         this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "person"}`);
-        // An answer this part of the turn carried got this card in reply.
+        // An answer this part of the turn carried got this card in reply: the card is out, so an answer
+        // still waiting to be recorded (the plan Write's result) is taken from now on.
+        recordTaken();
         settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
         const woke = await wait.promise;
@@ -2007,6 +2051,8 @@ export class AntigravityAgentAdapter {
         // A plan verdict agy answered (or asked about) is agy's even when it reported nothing first; one
         // that needed no prompt (refused with nothing to say) is settled now.
         if (asked.plan && (end.kind === "done" || end.kind === "question")) recordTaken();
+        // A plan Write that failed ends the turn with the plan as text: its result is taken with that reply.
+        if (asked.saving && end.kind === "done") recordTaken();
       }
       // The text's last link, if it was cut by the end, is settled before the digest below reads it.
       reply.flush();

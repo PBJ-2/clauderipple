@@ -51,6 +51,12 @@ export type Binding = {
    */
   question?: string;
   /**
+   * The Write of agy's plan into Claude Code's plan file that this session's turn sent (`toolu_agyp_…`)
+   * and that file: its result arriving after the turn is gone (a router restart, a connection dropped
+   * before the approval card went out) still leads to the plan approval card.
+   */
+  planWrite?: { id: string; file: string };
+  /**
    * The question cards whose answers this session's last turn took: a retry of the request that
    * brought one (its response was lost) is never handed to agy again, also after a router restart.
    */

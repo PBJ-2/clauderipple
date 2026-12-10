@@ -3289,8 +3289,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the card). A Write that failed would leave an older plan in the file, which ExitPlanMode would show
   for approval as agy's: instead the plan is shown as text under a line saying it could not be saved
   (`PLAN_NOT_SAVED`) and the turn ends (red-team 2026-12-10: both calls went out together, and the plan
-  path could come from a quoted message). A Write result after a router restart is a task card's
-  (`CARRY_ON`). Measured with a scripted endpoint and Claude Code 2.1.339: for `ExitPlanMode {}` both
+  path could come from a quoted message). **A Write result after its turn is gone** (a router restart,
+  or a connection dropped before the approval card went out) still leads to the card: the Write's id
+  and file are kept on the record (`planWrite`), and such a result, with nothing of the person's beside
+  it, gets `ExitPlanMode {}` at once (or, not saved, the plan as text from the request's own Write call),
+  agy not run; the verdict then resumes the session as a late one. Inside the turn the Write's result is
+  taken as a late answer is: marked running at once, recorded as taken only once the approval card (or
+  the not-saved text) is out, so a resend after a dropped connection is answered rather than refused 409
+  (red-team 2026-12-10, round 2: the late result told agy "carry on" (`CARRY_ON`), and a dropped
+  connection left the Write consumed). Measured with a scripted endpoint and Claude Code 2.1.339: for `ExitPlanMode {}` both
   the `can_use_tool` request and the `PermissionRequest` hook carry `{plan, planFilePath}` read from
   the plan file, so the phone's approval card (host, Remote Control and mod paths) shows the plan. *Verdict:* approved → agy's mode set for after plan mode
   (`auto`, as any turn outside plan mode runs) and agy prompted, in the router's words, "I approved your

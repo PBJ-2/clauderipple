@@ -3528,6 +3528,72 @@ test("a plan approved after a router restart cut its turn resumes the same agy s
   }
 });
 
+test("a plan Write result after a router restart still leads to the approval card, and its approval implements the plan", async () => {
+  // red-team 2026-12-10, round 2: the late Write result told agy to carry on instead of showing the card.
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  const first = planRig();
+  const opening = [planModeTurn("plan card", file)];
+  const write = await serve(first.adapter, planning(cwd, opening));
+  const [use] = planUses(write.text);
+  assert.equal(use?.name, "Write");
+  await first.pool.close();
+  const second = planRig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const prompted = prompts().length;
+    const history = [...opening, cardMessage(write.text), writeResult(use!)];
+    const card = await serve(second.adapter, planning(cwd, history));
+    assert.equal(card.status, 200, card.text);
+    assert.equal(stopReason(card.text), "tool_use");
+    assert.deepEqual(planUses(card.text).map((one) => one.name), ["ExitPlanMode"]);
+    assert.equal(prompts().length, prompted, "agy not run");
+    // A plan Claude Code did not save is shown as text, as in the turn.
+    const unsaved = await serve(second.adapter, planning(cwd, [...opening, cardMessage(write.text), writeResult(use!, "<tool_use_error>File has not been read yet.</tool_use_error>")]));
+    assert.equal(stopReason(unsaved.text), "end_turn");
+    assert.equal(answer(unsaved.text), `${PLAN_NOT_SAVED}\n\n${PLAN_V1}\n`);
+    // The approval resumes the same agy session, told to implement the plan.
+    const done = await serve(second.adapter, planning(cwd, [...history, cardMessage(card.text), planResults(planUses(card.text), { text: approvedText(file, PLAN_V1) }, file)]));
+    assert.equal(done.status, 200, done.text);
+    assert.match(done.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await second.pool.close();
+  }
+});
+
+test("a plan Write result whose approval card never reached Claude Code stays answerable: its resend gets the card, not a 409", async () => {
+  // red-team 2026-12-10, round 2: the Write was recorded as taken when its result arrived, so a resend
+  // after the connection dropped before the approval card went out was refused.
+  const { adapter, pool, store } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const opening = [planModeTurn("plan card", file)];
+    const write = await serve(adapter, planning(cwd, opening));
+    const [use] = planUses(write.text);
+    const request = planning(cwd, [...opening, cardMessage(write.text), writeResult(use!)]);
+    await serve(adapter, request, { onResponse: (res) => res.destroy() });
+    assert.equal(pool.questions.size, 0, "the card was withdrawn");
+    assert.ok(!binding(store, "main\0s-1")?.answered?.includes(use!.id), "the Write's result is not recorded as taken");
+    const again = await serve(adapter, structuredClone(request));
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual(planUses(again.text).map((one) => one.name), ["ExitPlanMode"]);
+    // Once the card is out in a turn, the result is taken: the same request resent gets that card again.
+    const opening2 = [planModeTurn("plan card", file)];
+    const write2 = await serve(adapter, planning(cwd, opening2), { who: { session: "s-2" } });
+    const [use2] = planUses(write2.text);
+    const request2 = planning(cwd, [...opening2, cardMessage(write2.text), writeResult(use2!)]);
+    const card2 = await serve(adapter, request2, { who: { session: "s-2" } });
+    assert.ok(binding(store, "main\0s-2")?.answered?.includes(use2!.id));
+    const resent = await serve(adapter, structuredClone(request2), { who: { session: "s-2" } });
+    assert.deepEqual(planUses(resent.text).map((one) => one.id), planUses(card2.text).map((one) => one.id));
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("agy dying while its plan waits for approval withdraws the card; the approval then resumes the same agy session", async () => {
   const { adapter, pool, store } = planRig();
   const cwd = workdir();
