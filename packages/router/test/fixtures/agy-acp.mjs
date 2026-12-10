@@ -846,13 +846,16 @@ async function plainAgent() {
             break;
           }
           case "plan card":
+          case "plan card then crash":
           case "Revise the plan.": {
             // agy 1.5.27 ending its plan step (measured 2026-12-10, `plan-probe.md`): `write_file` of its
             // user-facing implementation_plan.md into its brain folder (`Path`, not `TargetFile`), a message
-            // linking it, then `end_turn`. Asked to revise, it writes the plan again.
+            // linking it, then `end_turn`. Asked to revise, it writes the plan again. "plan card then
+            // crash": agy dies a moment after its plan turn ended (while the plan waits for approval).
+            if (scenario === "plan card then crash") setTimeout(() => process.stdout.write("", () => process.exit(1)), 300);
             const brain = process.env.RIPPLE_TEST_AGY_BRAIN;
             const target = path.join(brain, current.id, "implementation_plan.md");
-            const plan = scenario === "plan card" ? "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug" : "# Implementation Plan\n\n1. Fix the bug";
+            const plan = scenario !== "Revise the plan." ? "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug" : "# Implementation Plan\n\n1. Fix the bug";
             const rawInput = { ArtifactMetadata: { RequestFeedback: true, Summary: "The plan", UserFacing: true }, Content: plan, Overwrite: true, Path: target };
             update({ sessionUpdate: "tool_call", toolCallId: "pw1", title: `File ${target}`, name: "write_file", kind: "edit", status: "in_progress", rawInput, locations: [{ path: target }] });
             fs.mkdirSync(path.dirname(target), { recursive: true });

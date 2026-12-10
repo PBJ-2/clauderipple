@@ -3267,7 +3267,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   ExitPlanMode error went to agy verbatim, and the phone's blank denial was sent as feedback). Esc and new words (or any other message) withdraw
   it as a question; the new message tells agy "I didn't approve your plan." before the person's words.
   A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
-  or answers the empty end without running agy. Resends, digest and the replay transcript work as for
+  or answers the empty end without running agy. **A verdict stays recoverable until agy has its
+  prompt** (the question cards' late-answer rule): agy exiting while the plan card waits withdraws the
+  card (its prompt is already over, so `session.exit` is watched, not the prompt's end), the card's id
+  staying on the record; a verdict the turn takes is marked running at once (a resend waits) but
+  recorded as taken — `answered`, the open card's `question` cleared — only when agy shows it took the
+  verdict's prompt (or the verdict needed none), so a failure in setting agy's mode or prompting it
+  leaves the resend answerable, resumed as a late verdict rather than refused with 409 (red-team
+  2026-12-10). Resends, digest and the replay transcript work as for
   the other cards.
 - **Permission prompts (2026-12-10, `cards.ts`).** *Measured* (`plan-probe.md`): in ACP `default`
   mode agy 1.5.27 sends `session/request_permission` before a command (`rawInput.CommandLine`) or an

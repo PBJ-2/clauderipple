@@ -3437,6 +3437,55 @@ test("a plan approved after a router restart cut its turn resumes the same agy s
   }
 });
 
+test("agy dying while its plan waits for approval withdraws the card; the approval then resumes the same agy session", async () => {
+  const { adapter, pool, store } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const { card, history } = await toPlanCard(adapter, cwd, [planModeTurn("plan card then crash", file)]);
+    const [exit] = planUses(card.text);
+    assert.equal(exit?.name, "ExitPlanMode");
+    await new Promise((r) => setTimeout(r, 900));
+    assert.deepEqual([pool.turns.size, pool.questions.size], [0, 0], "the card is withdrawn, the turn over");
+    assert.equal(binding(store, "main\0s-1")?.question, exit!.id, "the card's id stays on the record");
+    const done = await serve(adapter, planning(cwd, [...history, cardMessage(card.text), planResults([exit!], { text: approvedText(file, PLAN_V1) }, file)]));
+    assert.equal(done.status, 200, done.text);
+    assert.match(done.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
+    assert.equal(info(done.text).mode, "auto");
+    assert.ok(binding(store, "main\0s-1")?.answered?.includes(exit!.id));
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("an approval agy exits before taking in stays recoverable: its resend implements the plan, not a 409", async () => {
+  const { adapter, pool, store } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const { card, history } = await toPlanCard(adapter, cwd, [planModeTurn("plan card", file)]);
+    const [exit] = planUses(card.text);
+    const approval = planning(cwd, [...history, cardMessage(card.text), planResults([exit!], { text: approvedText(file, PLAN_V1) }, file)]);
+    fs.writeFileSync(path.join(state, "exit-on-prompt"), "");
+    const failed = await serve(adapter, approval);
+    assert.notEqual(failed.status, 200);
+    assert.equal(binding(store, "main\0s-1")?.question, exit!.id, "the open card's id is still on the record");
+    assert.ok(!binding(store, "main\0s-1")?.answered?.includes(exit!.id), "not recorded as taken");
+    const again = await serve(adapter, structuredClone(approval));
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
+    assert.equal(info(again.text).mode, "auto");
+    assert.ok(binding(store, "main\0s-1")?.answered?.includes(exit!.id), "taken once agy had it");
+    assert.equal(binding(store, "main\0s-1")?.question, undefined);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("no plan card for a worker, a request without ExitPlanMode, or one that names no plan file: the plan as answer text", async () => {
   const { adapter, pool } = planRig();
   const cwd = workdir();

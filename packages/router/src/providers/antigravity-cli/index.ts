@@ -1859,8 +1859,10 @@ export class AntigravityAgentAdapter {
           answer: (answerRes, answerJson, who, replies) => {
             const next = Promise.withResolvers<AgyOutcome>();
             if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, replies, segment: { deliver: next.resolve, fail: next.reject } })) return undefined;
-            // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`).
-            take(ids, current.sessionId!, answerJson.messages);
+            // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`). The
+            // person's verdict on a plan goes to agy as a new prompt (after its mode is set), which agy may
+            // never take in: like a late answer, it is recorded as taken only once agy has that prompt.
+            take(ids, current.sessionId!, answerJson.messages, !!asked.plan);
             return next.promise;
           },
           reissue: (againRes, againJson) => {
@@ -1887,6 +1889,9 @@ export class AntigravityAgentAdapter {
         // interrupted, and the answer, when it comes, resumes this agy session as a late one. agy's turn
         // going on (and ending) while a task card is out is expected: the result request reads it.
         if (!auto && !asked.plan) void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
+        // A plan card waits with agy's prompt already over: agy exiting meanwhile leaves no session for the
+        // verdict, so the card is withdrawn the same way, and the verdict resumes this agy session as a late one.
+        if (asked.plan) void current.exit.then(() => void pending.abandon("agy exited while its plan waited for approval", false));
         this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "person"}`);
         // An answer this part of the turn carried got this card in reply.
         settleTaken({ kind: "asked", next: toolUseId });
@@ -1911,8 +1916,10 @@ export class AntigravityAgentAdapter {
           this.log.info(`agy ${this.name}: ${card} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `${card} withdrawn: ${woke.reason}` };
         }
-        // The answer: the rest of the turn is this request's response. The card is no longer open.
-        store.update(questionKey, current.sessionId!, { question: undefined });
+        // The answer: the rest of the turn is this request's response. The card is no longer open — for a
+        // plan card, once agy has the verdict's prompt (`take`): until then its id stays on the record, so
+        // a resent verdict still finds this session after a failure or a restart.
+        if (!asked.plan) store.update(questionKey, current.sessionId!, { question: undefined });
         res = woke.res;
         json = woke.json;
         // The turn's own work object (made for it by `handle`) now describes the answering request.
@@ -1958,6 +1965,9 @@ export class AntigravityAgentAdapter {
           if (!asked.permission) this.log.info(`agy ${this.name}: the person answered agy's question (${response.action}); the turn goes on`);
         }
         end = await asked.resume(reply, signal);
+        // A plan verdict agy answered (or asked about) is agy's even when it reported nothing first; one
+        // that needed no prompt (refused with nothing to say) is settled now.
+        if (asked.plan && (end.kind === "done" || end.kind === "question")) recordTaken();
       }
       // The text's last link, if it was cut by the end, is settled before the digest below reads it.
       reply.flush();
