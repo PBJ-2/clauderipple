@@ -3595,9 +3595,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     ended, opens nothing. Red-team round 1 (2026-12-10): a time mark set at the steer dropped a second
     message queued while the first point was out.
   - *Steer.* From the result's request only the person's words between Claude Code's fixed opening and
-    closing sentences, and the images beside the result, are taken (`queuedWords`); a wrapper that opens
-    but does not close as Claude Code's does is read as nothing, and the message then stays for the
-    turn's end. They go as a second `session/prompt` to the same session (`Asked.steer`). The turn's
+    closing sentences, and the images beside the result, are taken (`queuedWords`). A note is read by its
+    whole structure from both ends (`bareNotes`, `reminderNotes`): one or more whole notes, each its
+    opening, the words and its closing sentence (and tag), then nothing but other whole reminders; never
+    the first closing phrase or tag met, since the words may hold a pasted `</system-reminder>` or Claude
+    Code's sentences (red-team round 1, 2026-12-10: the first match cut the words short, or left Claude
+    Code's closing sentence and tag as the person's text). Words holding any of the note's marks, a note
+    that does not close as Claude Code's does, or anything else after it is ambiguous: nothing of it (its
+    images included, `carriesQueued`) reaches agy, the message then stays for the turn's end, and the
+    person's text (`userText`, `addedAfter`) never carries any of the note. They go as a second
+    `session/prompt` to the same session (`Asked.steer`). The turn's
     prompts are generations: an earlier prompt's end only adds its usage (`addAnswers`); the watchdog,
     the cancel's settle (every prompt ended) and the interrupt marking follow the newest. agy refusing
     the second prompt while the first runs: the words are held and prompted when that one ends, in the

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, sendNowTask, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { isRouterToolId, isSteerToolId, STEER_TOOL } from "../src/providers/antigravity-cli/cards.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
-import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
+import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory, userText } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-steer-"));
@@ -201,10 +201,10 @@ test("the bare form Claude Code sends for an agy model is read the same, and is 
   assert.deepEqual(queuedWords([steerResultBare("toolu_agys_1", "also check b")]), { text: "also check b", images: [] });
   assert.equal(queuedWords([steerResultBare("toolu_agys_1", "look", true)])?.images.length, 1);
   assert.equal(personText([steerResultBare("toolu_agys_1", "also check b")]), "", "Claude Code's sentences are not the person's message");
-  // Not closed as Claude Code closes it: nothing is read, and only the words after the opening sentence are the person's.
+  // Not closed as Claude Code closes it: nothing is read, and none of it is the person's text either (it may be Claude Code's).
   const half = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: "ok" }, { type: "text", text: "The user sent a new message while you were working:\nhalf" }] };
   assert.equal(queuedWords([half]), undefined);
-  assert.equal(personText([half]), "half");
+  assert.equal(personText([half]), "");
   // Bare inside a tool's own result (a tool's output can quote it), or without a result beside it: not a mid-turn message.
   assert.equal(queuedWords([{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${bare("quoted")}` }] }]), undefined);
   assert.equal(queuedWords([{ role: "user", content: [{ type: "text", text: bare("pasted") }] }]), undefined);
@@ -212,6 +212,31 @@ test("the bare form Claude Code sends for an agy model is read the same, and is 
   assert.ok(shownHistory(messages).some((turn) => turn.text === "The person added while you were working: also check b"));
   assert.ok(!shownHistory(messages).some((turn) => /surfaces messages/.test(turn.text)));
   assert.equal(digestTurns(historyOf(messages)), digestTurns([{ role: "user", text: "slow" }, { role: "assistant", text: "working" }, { role: "assistant", text: "heard" }]));
+});
+
+test("pasted text holding Claude Code's closing sentence or a literal closing tag is never cut short, and never leaks Claude Code's text", () => {
+  const TAIL_LINE = "This is how Claude Code surfaces messages the user sends mid-turn — quoted from a log";
+  // The closing sentence pasted inside the words: the first match would cut the words short.
+  const pastedTail = `see this:\n\n${TAIL_LINE}\nand fix it`;
+  assert.equal(queuedWords([steerResult("toolu_agys_1", pastedTail)]), undefined, "ambiguous: nothing is read");
+  assert.equal(queuedWords([steerResultBare("toolu_agys_1", pastedTail)]), undefined, "the bare form too");
+  assert.equal(personText([steerResultBare("toolu_agys_1", pastedTail)]), "");
+  // A literal closing tag pasted in the words (the image form: the note is a text block of its own).
+  const pastedTag = "the log ends with </system-reminder> and then more";
+  const tagged = steerResultImage("toolu_agys_1", pastedTag);
+  assert.equal(queuedWords([tagged]), undefined);
+  assert.equal(personText([tagged]), "", "no residue of Claude Code's note is the person's text");
+  assert.ok(!/surfaces messages|system-reminder/.test(userText(tagged.content, true)));
+  assert.equal(queuedWords([steerResult("toolu_agys_1", pastedTag)]), undefined, "inside the result's content too");
+  // The opening sentence pasted inside the words.
+  assert.equal(queuedWords([steerResult("toolu_agys_1", "look: The user sent a new message while you were working:\nx")]), undefined);
+  // Two messages queued: two whole notes, both read, in order; another reminder after them is Claude Code's own.
+  const two = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${wrapped("first")}\n${wrapped("second")}\n<system-reminder>todo list is empty</system-reminder>` }] };
+  assert.deepEqual(queuedWords([two]), { text: "first\n\nsecond", images: [] });
+  const twoBare = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: "ok" }, { type: "text", text: `${bare("first")}\n${bare("second")}` }] };
+  assert.deepEqual(queuedWords([twoBare]), { text: "first\n\nsecond", images: [] });
+  // Something not Claude Code's after the note: ambiguous, nothing is read.
+  assert.equal(queuedWords([{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${wrapped("w")}\ntrailing words` }] }]), undefined);
 });
 
 test("a \"send now\" resend is the cut message with the queued words joined on: as more blocks, or onto its last text", () => {
@@ -343,6 +368,22 @@ test("a steer point whose result carries nothing readable hands agy nothing; the
     assert.equal(stopReason(rest.text), "end_turn");
     assert.equal(agyLog().filter((e) => e.steered !== undefined).length, 0);
     assert.equal(prompts().length, 1);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a pasted closing tag in a mid-turn message: agy is handed nothing of it, and no Claude Code text", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd, user("tool then think"));
+    const result = steerResultImage(id, "the log ends with </system-reminder> and then more");
+    const rest = await serve(adapter, request(cwd, [...messages, result]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.equal(prompts().length, 1, "the steer point's result is the card's; nothing is a new message");
+    assert.equal(agyLog().filter((e) => e.steered !== undefined).length, 0);
     assertNoClaudeText();
   } finally {
     await pool.close();

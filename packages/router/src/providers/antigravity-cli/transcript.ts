@@ -52,9 +52,10 @@ export function userText(content: unknown, images = false): string {
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
     if (block.type === "text" && typeof block.text === "string") {
-      // Claude Code's bare note around a message the person sent mid-turn (`queuedWords`) is not their
-      // text; one that does not close as Claude Code's does keeps the words after its opening sentence.
-      const own = results && isBareQueued(block.text) ? bareRest(block.text) : block.text;
+      // Claude Code's notes around a message the person sent mid-turn (`queuedWords`) are not their text:
+      // dropped whole, by their structure, read or not (a pasted closing tag never leaves Claude Code's
+      // sentences behind).
+      const own = results ? withoutNotes(block.text) : block.text;
       const text = own.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
       if (multi && i > 0 && EAGER_NOTE_EXACT.test(text)) continue;
       if (text) parts.push(text);
@@ -669,58 +670,106 @@ export function taskImages(messages: unknown): AcpImage[] {
 //   continue this turn.", no reminder tags. The bare form counts only as a text block of a message that
 //   carries a tool result, never inside a tool's result (a tool's output could quote it).
 // Only the person's words between the fixed opening and closing sentences (and the images) ever reach
-// agy, never Claude Code's sentences; `userText` drops the bare block as it drops reminders.
+// agy, never Claude Code's sentences; `userText` drops the notes, read or not, as it drops reminders.
+//
+// A note is read by its whole structure, from both ends, never by the first closing phrase or tag it
+// meets: the person's words may hold a pasted `</system-reminder>` or Claude Code's own sentences
+// (red-team round 1, 2026-12-10: the first match cut the words short, or left Claude Code's closing
+// sentence and tag in the person's text). Words that hold any of the note's own marks cannot be told
+// from Claude Code's: the note is ambiguous, nothing of it reaches agy, and the message is left for after
+// the turn.
 
 const QUEUED_HEAD = "The user sent a new message while you were working:\n";
+/** The closing sentence's start; the sentence runs to the end of its line. */
 const QUEUED_TAIL = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn";
+/** What only Claude Code's note says: words holding one of these are not the person's alone. */
+const QUEUED_MARKS = ["<system-reminder>", "</system-reminder>", QUEUED_HEAD.trim(), QUEUED_TAIL.trim()];
+/** A reminder note's opening, its closing sentence and tag, and the bare note's closing sentence (to its line's end). */
+const NOTE_OPEN = /<system-reminder>\s*The user sent a new message while you were working:\n/;
+const NOTE_CLOSE = /\n\nThis is how Claude Code surfaces messages the user sends mid-turn[^\n]*\n?[ \t]*<\/system-reminder>/;
+const BARE_CLOSE = /\n\nThis is how Claude Code surfaces messages the user sends mid-turn[^\n]*(?:\n|$)/;
 
-/** Whether a text block is Claude Code's bare note around a queued message (opening sentence first). */
-function isBareQueued(text: string): boolean {
-  return text.replace(/^\s+/, "").startsWith(QUEUED_HEAD);
-}
+/** Claude Code's notes in a text, in order: the person's words of each; `ambiguous` when they cannot be told apart; undefined for none. */
+type Notes = { words: string[] } | "ambiguous" | undefined;
 
-/** What of a bare note is not Claude Code's: nothing for one that closes as Claude Code's does, else the text after its opening sentence. */
-function bareRest(text: string): string {
-  const body = text.replace(/^\s+/, "").slice(QUEUED_HEAD.length);
-  return body.includes(QUEUED_TAIL) ? "" : body;
-}
+const marked = (words: string): boolean => QUEUED_MARKS.some((mark) => words.includes(mark));
 
-/** One note's inner text (opening sentence first) read into `out`. */
-function queuedNote(inner: string, out: { words: string[]; unread: boolean; found: boolean }): void {
-  out.found = true;
-  const body = inner.slice(QUEUED_HEAD.length);
-  const end = body.indexOf(QUEUED_TAIL);
-  if (end < 0) {
-    out.unread = true;
-    return;
+/**
+ * The bare form: the whole text block is one or more notes, each its opening sentence, the words and
+ * the closing sentence, and nothing else. Undefined for a block that does not open with the sentence.
+ */
+function bareNotes(text: string): Notes {
+  let rest = text.replace(/^\s+/, "");
+  if (!rest.startsWith(QUEUED_HEAD)) return undefined;
+  const words: string[] = [];
+  while (rest) {
+    if (!rest.startsWith(QUEUED_HEAD)) return "ambiguous";
+    rest = rest.slice(QUEUED_HEAD.length);
+    const close = BARE_CLOSE.exec(rest);
+    if (!close) return "ambiguous";
+    const own = rest.slice(0, close.index);
+    if (marked(own)) return "ambiguous";
+    words.push(own.trim());
+    rest = rest.slice(close.index + close[0].length).replace(/^\s+/, "");
   }
-  const words = body.slice(0, end).trim();
-  if (words) out.words.push(words);
+  return { words };
+}
+
+/**
+ * The reminder form: from the first note's opening to the text's end, one or more whole notes (opening,
+ * words, closing sentence and tag), then nothing but other whole reminders of Claude Code's. What comes
+ * before the first note is the tool's own output. Undefined for a text with no note's opening.
+ */
+function reminderNotes(text: string): Notes {
+  const first = text.search(NOTE_OPEN);
+  if (first < 0) return undefined;
+  let rest = text.slice(first);
+  const words: string[] = [];
+  while (rest) {
+    const open = NOTE_OPEN.exec(rest);
+    if (!open || open.index !== 0) break;
+    rest = rest.slice(open[0].length);
+    const close = NOTE_CLOSE.exec(rest);
+    if (!close) return "ambiguous";
+    const own = rest.slice(0, close.index);
+    if (marked(own)) return "ambiguous";
+    words.push(own.trim());
+    rest = rest.slice(close.index + close[0].length).replace(/^\s+/, "");
+  }
+  if (rest.replace(REMINDER, "").trim() || NOTE_OPEN.test(rest)) return "ambiguous";
+  return { words };
+}
+
+/** A text's notes as `queuedWords` reads them: the bare form only for a text block of its own (`bare`). */
+function notesIn(text: string, bare: boolean): Notes {
+  return (bare ? bareNotes(text) : undefined) ?? reminderNotes(text);
 }
 
 /**
  * The person's words in each of Claude Code's "sent a new message while you were working" notes in
- * `text`: its reminders, and (`bare`, a text block of its own) the bare note. `unread`: a note that
- * opens that way but does not close as Claude Code's does, whose words cannot be told from Claude Code's.
+ * `text`: its reminders, and (`bare`, a text block of its own) the bare note. `unread`: a note whose
+ * words cannot be told from Claude Code's (`Notes` `ambiguous`).
  */
 function queuedIn(text: string, out: { words: string[]; unread: boolean; found: boolean }, bare = false): void {
-  if (bare && isBareQueued(text)) {
-    queuedNote(text.replace(/^\s+/, ""), out);
-    return;
-  }
-  for (const match of text.matchAll(REMINDER)) {
-    const inner = match[0].slice("<system-reminder>".length, -"</system-reminder>".length).replace(/^\s+/, "");
-    if (inner.startsWith(QUEUED_HEAD)) queuedNote(inner, out);
-  }
+  const notes = notesIn(text, bare);
+  if (notes === undefined) return;
+  out.found = true;
+  if (notes === "ambiguous") out.unread = true;
+  else out.words.push(...notes.words.filter(Boolean));
 }
 
 /**
- * The messages the person sent mid-turn that the newest user message carries (beside a tool result):
- * their words, and the images Claude Code put beside them. Undefined when it carries none, or when one
- * cannot be read cleanly (`queuedIn`'s `unread`): nothing then goes to agy, and the person's message
- * waits for the turn's end in the transcript.
+ * A text block of a message with tool results, without Claude Code's notes: nothing of a bare note
+ * (read or not), and nothing from a reminder note's opening on (a note runs to the block's end).
  */
-export function queuedWords(messages: unknown): { text: string; images: AcpImage[] } | undefined {
+function withoutNotes(text: string): string {
+  if (bareNotes(text) !== undefined) return "";
+  const at = text.search(NOTE_OPEN);
+  return at < 0 ? text : text.slice(0, at);
+}
+
+/** The notes of the newest user message, when it carries a tool result: their words, and whether any was found or could not be read. */
+function queuedNotes(messages: unknown): { words: string[]; unread: boolean; found: boolean } | undefined {
   const at = newestUserIndex(messages);
   if (at < 0) return undefined;
   const content = (messages as Message[])[at]!.content;
@@ -735,7 +784,28 @@ export function queuedWords(messages: unknown): { text: string; images: AcpImage
       else if (Array.isArray(block.content)) for (const part of block.content as Block[]) if (part?.type === "text" && typeof part.text === "string") queuedIn(part.text, out);
     }
   }
-  if (!out.found || out.unread || !results) return undefined;
+  return results ? out : undefined;
+}
+
+/**
+ * Whether the newest user message carries one of Claude Code's notes around a mid-turn message, read or
+ * not: its images are that message's, never an image the person sent on its own (an unreadable note's
+ * images are left for after the turn with its words).
+ */
+export function carriesQueued(messages: unknown): boolean {
+  return !!queuedNotes(messages)?.found;
+}
+
+/**
+ * The messages the person sent mid-turn that the newest user message carries (beside a tool result):
+ * their words, and the images Claude Code put beside them. Undefined when it carries none, or when one
+ * cannot be read cleanly (`queuedIn`'s `unread`): nothing then goes to agy, and the person's message
+ * waits for the turn's end in the transcript.
+ */
+export function queuedWords(messages: unknown): { text: string; images: AcpImage[] } | undefined {
+  const out = queuedNotes(messages);
+  if (!out?.found || out.unread) return undefined;
+  const content = (messages as Message[])[newestUserIndex(messages)]!.content;
   // Images beside a tool result are the queued message's: Claude Code's own results carry theirs inside.
   const images = (content as Block[]).map((block) => (block ? acpImage(block) : undefined)).filter((image): image is AcpImage => !!image);
   if (!out.words.length && !images.length) return undefined;
@@ -804,6 +874,8 @@ export function addedAfter(cut: readonly string[], messages: unknown): { text: s
   const images = added.flatMap((item) => ("image" in item ? [item.image] : []));
   if (!text && !images.length) return undefined;
   if (new RegExp(INTERRUPTED.source).test(text)) return undefined;
+  // Never Claude Code's note text as the person's: an addition that holds any of it is not read.
+  if (marked(text)) return undefined;
   return { text, images };
 }
 

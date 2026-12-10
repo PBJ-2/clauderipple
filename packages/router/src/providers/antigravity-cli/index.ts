@@ -41,7 +41,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, cutOf, addedAfter,
+  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, cutOf, addedAfter,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1184,8 +1184,10 @@ export class AntigravityAgentAdapter {
     // The person's messages Claude Code handed over mid-turn beside a card's result (§4d-iii "Steering"):
     // their words and images, which go to agy's running prompt.
     const queued = who.compaction ? undefined : queuedWords(json.messages);
-    // What the person sent beside a card's result: words, or an image alone (not one of a queued message's).
-    const sent = !!personText(json.messages) || (!queued && taskImages(json.messages).length > 0);
+    // What the person sent beside a card's result: words, or an image alone (not one of a queued message's,
+    // read or not: an unreadable note's images are left for after the turn with its words).
+    const noted = !who.compaction && carriesQueued(json.messages);
+    const sent = !!personText(json.messages) || (!noted && taskImages(json.messages).length > 0);
     if (conversation && !who.agentId) {
       // Claude Code's "send now" may arrive a moment before the router sees its previous request leave:
       // the turn that request ran is given that moment to be held for it (`AgyPool.steered`).
@@ -1267,7 +1269,8 @@ export class AntigravityAgentAdapter {
     // approval card's own result is the person's verdict, `planReply` below).
     // A steer point's result whose turn is gone is one too: its queued words, if any, are the task (`own`).
     const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id) || isSteerToolId(id)).filter((reply) => !consumed(reply.toolUseId));
-    const images = taskImages(json.messages);
+    // The images of a queued message whose note cannot be read are not handed to agy either.
+    const images = noted && !queued ? [] : taskImages(json.messages);
     // A relayed call's result agy has not demonstrably received (its turn is gone: a router restart, the
     // card withdrawn, agy died before taking it in): whatever runs agy next tells it first, in the
     // router's words, and resumes the session that made the call — a resume note, a resend, the
