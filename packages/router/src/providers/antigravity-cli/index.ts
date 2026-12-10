@@ -170,6 +170,17 @@ function detailOf(error: unknown): string {
   return redactErrorText(redactTokenLike(error instanceof Error ? error.message : String(error)), [], 300);
 }
 
+/**
+ * Whether agy answered a steer's `session/prompt` with "a prompt is already running", its refusal to
+ * take a second prompt (§4d-iii "Steering"), rather than another failure. agy 1.5.28 was measured
+ * taking every second prompt; the wording of a refusal is not recorded, so this reads the busy
+ * wording any agent uses for it. Anything else is a failure of a prompt agy may have run.
+ */
+export function busyRefusal(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof (error as { message?: unknown } | undefined)?.message === "string" ? (error as { message: string }).message : String(error);
+  return /\balready (?:running|in progress|active)\b|\bbusy\b|\bin progress\b/i.test(message);
+}
+
 /** `model` is the route's model: a quota message naming it rests that model only. */
 export function classifyAgyFailure(error: unknown, stderr: string, watchdogMs: number, model: string, now = Date.now()): AgyFailure {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -645,10 +656,11 @@ type TurnEvent =
   | { steer: number }
   /**
    * A prompt's end: `gen`, which of the turn's prompts it is (a steer is a second prompt while the first
-   * runs, which then ends at once); `rest`, how many of them still run.
+   * runs, which then ends at once); `rest`, how many of them still run; `older`, whether one launched
+   * before it still runs (agy taking a steer ends the prompt before it at once, so it had not taken this one).
    */
   | { answer: PromptResponse; gen: number; rest: number }
-  | { error: unknown; gen: number; rest: number };
+  | { error: unknown; gen: number; rest: number; older: boolean };
 
 /** An ordered event queue a turn reads with a deadline. */
 class Events {
@@ -906,7 +918,7 @@ function messagesHash(messages: unknown): string {
  */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
-  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[] };
+  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[] };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -1405,8 +1417,14 @@ export class AntigravityAgentAdapter {
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
     const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
+    // A late card's result with the person's message beside it (queued, or joined on by "send now"): the
+    // task carries that message's words and images (`typed`, `images`), so a steer of it agy never
+    // received is not told again (red-team round 3, 2026-12-10: Claude Code's retry of a steer point's
+    // result after a cut gave agy the words and the screenshot twice).
+    const cardIds = [...replies, ...taskResults].map((reply) => reply.toolUseId);
+    const steerTold = !resume && (typed || images.length) && cardIds.length ? cardIds : undefined;
     // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}) }, who.onCall);
   }
 
   /**
@@ -1883,11 +1901,11 @@ export class AntigravityAgentAdapter {
     };
     /** A steer agy has not received yet, on the record (`Binding.steerPending`); its id, to drop it once agy has it. */
     let steerPendingCount = 0;
-    const addSteerPending = (text: string, images: readonly ContentBlock[]): string | undefined => {
+    const addSteerPending = (text: string, images: readonly ContentBlock[], cards: readonly string[] = []): string | undefined => {
       if (compaction || !key || !session?.sessionId) return undefined;
       const id = `${Date.now().toString(36)}-${++steerPendingCount}`;
       const keys = images.flatMap((image) => (image.type === "image" ? [imageKey(image.data)] : []));
-      store.update(key, session.sessionId, { steerPending: [...(store.get(key)?.steerPending ?? []), { id, text, images: keys }] });
+      store.update(key, session.sessionId, { steerPending: [...(store.get(key)?.steerPending ?? []), { id, text, images: keys, ...(cards.length ? { cards: [...cards] } : {}) }] });
       return id;
     };
     const dropSteerPending = (id: string): void => {
@@ -2168,12 +2186,16 @@ export class AntigravityAgentAdapter {
       // The person's mid-turn messages the cut turn steered in but agy never received (refused as busy,
       // the stream dropped before they were prompted again: `Binding.steerPending`): a session continued
       // from that turn is told them before the task, with their images (red-team round 2, 2026-12-10: a
-      // warm resume told agy only "resume"). A replay's history tells them anyway.
-      const untoldSteers = !compaction && !replay && binding?.steerPending?.length ? {
-        text: binding.steerPending.map((one) => one.text).filter(Boolean).map((one) => `${STEER_UNTOLD}${one}`).join("\n\n"),
-        images: imagesByKey(json.messages, binding.steerPending.flatMap((one) => one.images)) as ContentBlock[],
+      // warm resume told agy only "resume"). A replay's history tells them anyway. One whose card's result
+      // this request brings again (Claude Code's retry of the steer point's result after the cut) is this
+      // request's task already, words and images: it is not told twice (red-team round 3, 2026-12-10).
+      const inTask = !compaction && !replay && !sendNow && !openingTask ? new Set(work.steerTold ?? []) : new Set<string>();
+      const stillUntold = compaction || replay ? [] : (binding?.steerPending ?? []).filter((one) => !one.cards?.some((card) => inTask.has(card)));
+      const untoldSteers = stillUntold.length ? {
+        text: stillUntold.map((one) => one.text).filter(Boolean).map((one) => `${STEER_UNTOLD}${one}`).join("\n\n"),
+        images: imagesByKey(json.messages, stillUntold.flatMap((one) => one.images)) as ContentBlock[],
       } : undefined;
-      if (untoldSteers) label += `; ${binding!.steerPending!.length} steer(s) agy never received told first`;
+      if (untoldSteers) label += `; ${stillUntold.length} steer(s) agy never received told first`;
       const promptTask = [untold, untoldSteers?.text, ...(compaction
         ? [inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction]
         : [eagerLine, task])].filter(Boolean).join("\n\n");
@@ -2583,7 +2605,7 @@ export class AntigravityAgentAdapter {
           if (said.length || asked.steerPoint || heldFor) {
             // Kept on the record until agy has it: a cut before that (agy refused it as busy and the
             // stream dropped before it was prompted again) tells it to the session that continues.
-            const pendingId = said.length ? addSteerPending(words!.text, words!.images) : undefined;
+            const pendingId = said.length ? addSteerPending(words!.text, words!.images, ids) : undefined;
             asked.steer(said, () => {
               recordReceived(mine);
               if (pendingId) dropSteerPending(pendingId);
@@ -2906,8 +2928,12 @@ export class AntigravityAgentAdapter {
     // The turn's prompts: the first, and each steer, a second prompt sent while one runs (agy 1.5.28 takes
     // it; the earlier prompt then ends at once with its usage so far, and the steer's end is the turn's,
     // measured 2026-12-10). `gen` is the prompt whose end is the turn's; an earlier one's end is only its
-    // usage (`superseded`).
+    // usage (`superseded`). Each prompt's number is new (`launched`), never one a refused prompt had:
+    // `gen` falls back to an older prompt on a refusal, and a number used again kept the refused one's
+    // failed mark, so a later refusal skipped the prompt that reused it and the turn's end was dropped
+    // (red-team round 3, 2026-12-10).
     let gen = 0;
+    let launched = 0;
     const running = new Set<number>();
     // Settled when agy's prompts have all ended either way: a question still waiting then has no prompt to answer.
     let ended = Promise.withResolvers<void>();
@@ -2916,7 +2942,8 @@ export class AntigravityAgentAdapter {
     const overOf = new Map<number, Promise<void>>();
     const failedGens = new Set<number>();
     const launch = (prompt: ContentBlock[]): number => {
-      const mine = ++gen;
+      const mine = ++launched;
+      gen = mine;
       if (endedDone) {
         ended = Promise.withResolvers<void>();
         endedDone = false;
@@ -2937,7 +2964,7 @@ export class AntigravityAgentAdapter {
         events.push({ answer, gen: mine, rest: running.size });
       }, (error: unknown) => {
         over(true);
-        events.push({ error, gen: mine, rest: running.size });
+        events.push({ error, gen: mine, rest: running.size, older: [...running].some((one) => one < mine) });
       });
       return mine;
     };
@@ -2956,8 +2983,8 @@ export class AntigravityAgentAdapter {
     const heldSteers: { gen: number; blocks: ContentBlock[]; have?: () => void }[] = [];
     /** The newest prompt of the turn that agy did not refuse: its end is the turn's. */
     const newestLive = (): number => {
-      for (let one = gen; one > 0; one--) if (!failedGens.has(one)) return one;
-      return gen;
+      for (let one = launched; one > 0; one--) if (!failedGens.has(one)) return one;
+      return launched;
     };
     /** The held steers, oldest first, as one prompt's blocks, and their owners to tell once agy has it. */
     const takeHeld = (): { blocks: ContentBlock[]; haves: (() => void)[] } => {
@@ -3279,17 +3306,23 @@ export class AntigravityAgentAdapter {
         }
         if ("error" in event) {
           // agy refused a steer while another prompt of the turn ran, whichever prompt is the newest now:
-          // the words are held, in order, and go with the next steer or when the turn's prompt ends.
+          // the words are held, in order, and go with the next steer or when the turn's prompt ends. A
+          // refusal is a failure while the prompt before it still ran (agy taking it ends that one at
+          // once), or agy's busy answer: a steer agy took, failing while a later steer runs, may have run
+          // and is never sent again (red-team round 3, 2026-12-10).
           const refused = steers.get(event.gen);
-          if (refused && event.rest > 0) {
+          if (refused && event.rest > 0 && (event.older || busyRefusal(event.error))) {
             heldSteers.push({ gen: event.gen, blocks: refused.blocks, ...(refused.have ? { have: refused.have } : {}) });
             if (event.gen === gen) gen = newestLive();
             this.log.warn(`agy ${this.name}: agy refused a second prompt while its turn runs (${detailOf(event.error)}); the person's words go to agy with the next steer or when that prompt ends`);
             continue;
           }
           // Refused with nothing running any more (the prompt it followed ended meanwhile): prompted again
-          // now, once, rather than failing the turn and losing the words.
-          if (refused && !refused.again && event.gen === gen && !running.size) {
+          // now, once, rather than failing the turn and losing the words. Only agy's busy answer is such a
+          // refusal: any other error came after agy took the steer (the prompt it followed ended at once,
+          // as a taken steer ends it) and may have run it, so it is the turn's failure and is never sent
+          // again (red-team round 3, 2026-12-10: an internal error after agy ran a steer resent it).
+          if (refused && !refused.again && event.gen === gen && !running.size && busyRefusal(event.error)) {
             this.log.warn(`agy ${this.name}: agy refused a steer as its other prompt ended (${detailOf(event.error)}); the person's words are prompted again`);
             heldSteers.push({ gen: event.gen, blocks: refused.blocks, ...(refused.have ? { have: refused.have } : {}) });
             steer([], undefined, true);

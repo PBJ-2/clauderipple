@@ -3667,7 +3667,19 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     prompt agy did not refuse (`newestLive`). Red-team round 2 (2026-12-10): a second steer point opened
     before the first steer's refusal was read, and that refusal was dropped as an older prompt's
     failure. Refused with nothing running any more (the prompt it followed ended meanwhile), it is
-    prompted again at once, once; a second refusal fails the turn. A steer point's result, and a "send now"
+    prompted again at once, once; a second refusal fails the turn. **What counts as a refusal**: a steer's
+    failure while a prompt launched before it still ran (agy taking a steer ends the prompt before it at
+    once, so it had not taken this one), or agy's busy answer (`busyRefusal`: "already running / in
+    progress / active", "busy"; the fixture's is `-32603 "Internal error: a prompt is already running"`).
+    agy 1.5.28 was measured taking every second prompt, and no busy wording for an ACP prompt was found
+    in its binary (2026-12-10), so the wording is a guess. Any other failure once the prompt before it
+    is over came after agy may have taken and run the steer: it is never sent again (an earlier prompt's
+    failure is not the turn's; the newest's fails the turn). Red-team round 3 (2026-12-10): an internal
+    error after agy ran a steer was read as a refusal and the steer ran twice. Prompt numbers are never
+    reused (`launched`): `gen` falls back to an older prompt on a refusal, and red-team round 3 found the
+    next launch reusing the refused number, keeping its failed mark, so a second refusal made
+    `newestLive` skip the live replacement, pick the ended first prompt, drop the replacement's end and
+    hang the finished turn until the watchdog. A steer point's result, and a "send now"
     resend, are recorded as answered (and the point's `question` cleared) only once agy has the steer, as
     for a relayed app-tool result: agy sent a protocol message for the session once every prompt before
     the steer was over (the earlier prompt's own end does not count) **while the steer's own prompt had
@@ -3682,7 +3694,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     interrupted): …", with the images found again in that request (`imagesByKey`); a new claim drops
     them, since a replay's history tells them. Red-team round 2 (2026-12-10): agy refused a steer as
     busy, the stream dropped before it was prompted again, and the resume note matched the mark, so agy
-    was told only "resume". Claude Code's words, and the tool's `ok`, never
+    was told only "resume". Each pending steer notes the cards whose results brought it (`cards`, the
+    steer point's id above all); a late card's result carrying the person's words or images beside it
+    is the task already (`TurnWork.steerTold`), so a pending steer of one of those cards is not told
+    again beside it. Red-team round 3 (2026-12-10): agy refused a steer as busy, the connection dropped,
+    and Claude Code's retry of the steer point's result gave agy the words and the screenshot twice,
+    once as the task and once as the untold steer. Claude Code's words, and the tool's `ok`, never
     reach agy. The turn-end digest is the answering request's history, its newest message normalised
     and the streamed text, which is what Claude Code sends back next (tested). Usage told to Claude Code:
     each response's fresh input is what that response's request handed agy (`handedSince`): the prompt

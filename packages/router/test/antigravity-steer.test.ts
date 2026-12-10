@@ -906,3 +906,104 @@ test("a replay hands agy the screenshot an unwrapped \"send now\" delivered", as
     await pool.close();
   }
 });
+
+// ---- Red-team round 3 (2026-12-10) -------------------------------------------------------------
+
+test("a steer agy refused as busy, then the stream dropped: Claude Code's retry of the steer point's result tells agy the words once", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "reject-steer"), "");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResultImage(id, "also check b");
+    await serve(adapter, request(cwd, [...messages, result]), { abortAfterMs: 100 });
+    await pool.steerStop(MAIN);
+    await waitFor(() => pool.turns.size === 0, 8_000);
+    fs.rmSync(path.join(state, "reject-steer"), { force: true });
+    assert.equal(store.get(MAIN)?.steerPending?.length, 1);
+    // Claude Code never had an answer to that request: it sends the same result again.
+    const retried = await serve(adapter, request(cwd, [...messages, result]));
+    assert.equal(stopReason(retried.text), "end_turn", retried.text);
+    const told = prompts().at(-1)!;
+    assert.equal((told.prompt ?? "").split("also check b").length - 1, 1, `the words once: ${told.prompt}`);
+    assert.equal(told.images, 1, "the screenshot once");
+    assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1, "the same agy session");
+    assertNoClaudeText();
+    assert.equal(store.get(MAIN)?.steerPending, undefined);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a steer agy took and then failed with an error that is not a busy refusal is never prompted again", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    fs.writeFileSync(path.join(state, "fail-steer"), "");
+    const failed = await serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]));
+    assert.ok(failed.status >= 400 || /error/.test(failed.text), failed.text);
+    await waitFor(() => pool.turns.size === 0);
+    assert.equal(prompts().filter((e) => e.prompt === "also check b").length, 1, "agy had it once: never resent");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a steer agy refused as busy just after its other prompt ended is still prompted again, once", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    fs.writeFileSync(path.join(state, "reject-steer-late"), "");
+    const rest = await serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected), ["also check b"]);
+    assert.equal(prompts().filter((e) => e.prompt === "also check b").length, 2, "refused, then prompted again");
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("two busy refusals around an accepted steer: the turn ends with the accepted steer's end, and every message reaches agy", async () => {
+  const { adapter, pool } = rig({ watchdogMs: 3_000 });
+  const cwd = workdir();
+  // The first prompt runs on for 3 s after agy refuses a steer.
+  fs.writeFileSync(path.join(state, "reject-steer"), "3000");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    // Refused (#2); its refusal is read before the next message's signal opens another point.
+    // (Timed from the request: its response opens only with what it writes, the steer point.)
+    const signals: boolean[] = [];
+    const signalLater = (): void => { setTimeout(() => signals.push(pool.steerSignal(MAIN)), 300); };
+    const first = steerResult(id, "w1 words");
+    signalLater();
+    const p2 = await serve(adapter, request(cwd, [...messages, first]));
+    assert.equal(stopReason(p2.text), "tool_use", p2.text);
+    const [second] = toolUses(p2.text);
+    assert.equal(second?.name, STEER_TOOL);
+    // agy takes the next steer, which carries w1 too; it keeps working ("still working").
+    fs.rmSync(path.join(state, "reject-steer"));
+    const history2 = [...messages, first, cardMessage(p2.text), steerResult(second!.id, "still working")];
+    signalLater();
+    const p3 = await serve(adapter, request(cwd, history2));
+    assert.equal(stopReason(p3.text), "tool_use", p3.text);
+    assert.deepEqual(signals, [true, true]);
+    const [third] = toolUses(p3.text);
+    assert.equal(third?.name, STEER_TOOL);
+    // Refused again while the accepted steer runs; that prompt then ends on its own.
+    fs.writeFileSync(path.join(state, "reject-steer"), "300");
+    const rest = await serve(adapter, request(cwd, [...history2, cardMessage(p3.text), steerResult(third!.id, "w3 words")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.match(answer(rest.text), /first prompt finished\./);
+    const sent = prompts().map((e) => e.prompt ?? "");
+    const rejected = agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected ?? "");
+    for (const words of ["w1 words", "still working", "w3 words"]) {
+      assert.ok(sent.filter((p) => p.includes(words)).length > rejected.filter((p) => p.includes(words)).length, `${words} lost: ${JSON.stringify({ sent, rejected })}`);
+    }
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});

@@ -450,10 +450,11 @@ async function plainAgent() {
         // A second prompt while one runs is a steer, as agy 1.5.28 takes it (measured 2026-12-10): the
         // running prompt ends at once (`end_turn`, its usage so far) and the new one carries the turn on;
         // a cancel then ends the new one. With "reject-steer" agy refuses it instead, and the running
-        // prompt ends on its own a moment later.
+        // prompt ends on its own a moment later (after the milliseconds the file holds, else 200).
         if (running && running.id !== id) {
           const first = running;
           if (fs.existsSync(path.join(state, "reject-steer"))) {
+            const wait = Number(fs.readFileSync(path.join(state, "reject-steer"), "utf8")) || 200;
             log({ steerRejected: text });
             fail(id, { code: -32603, message: "Internal error: a prompt is already running" });
             setTimeout(() => {
@@ -461,14 +462,23 @@ async function plainAgent() {
               running = undefined;
               chunk(" first prompt finished.");
               answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
-            }, 200);
+            }, wait);
             break;
           }
-          // "fail-steer": agy takes the steer (the running prompt ends), then fails it without a word, and
-          // fails the prompt after it too (the router's retry): the turn fails with the steer never had.
+          // "reject-steer-late" (once): the running prompt ends first, then agy refuses the steer as busy
+          // all the same (it had not let go of the first yet).
+          if (fs.existsSync(path.join(state, "reject-steer-late"))) {
+            fs.rmSync(path.join(state, "reject-steer-late"));
+            running = undefined;
+            answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+            log({ steerRejected: text });
+            setTimeout(() => fail(id, { code: -32603, message: "Internal error: a prompt is already running" }), 50);
+            break;
+          }
+          // "fail-steer": agy takes the steer (the running prompt ends), then fails it without a word
+          // with an error that is not a busy refusal: the turn fails with the steer never had.
           if (fs.existsSync(path.join(state, "fail-steer"))) {
             fs.rmSync(path.join(state, "fail-steer"));
-            fs.writeFileSync(path.join(state, "fail-next"), "");
             running = undefined;
             answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
             log({ steerFailed: text });

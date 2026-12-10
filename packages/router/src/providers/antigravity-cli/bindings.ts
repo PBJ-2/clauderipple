@@ -93,9 +93,11 @@ export type Binding = {
    * demonstrably received: from the moment the steer goes out until agy shows it has it (or the turn
    * ends normally). `text`: the words handed agy; `images`: `imageKey` of each image, found again in
    * the request that continues the session. A session continued after a cut (a resume note, a "send
-   * now" resend) is told them first; a new claim drops them (a replay's history tells them).
+   * now" resend) is told them first; a new claim drops them (a replay's history tells them). `cards`:
+   * the router's cards whose results brought it (a steer point's above all); a retry of that result
+   * hands agy the words as its task, so they are not told again beside it.
    */
-  steerPending?: { id: string; text: string; images: string[] }[];
+  steerPending?: { id: string; text: string; images: string[]; cards?: string[] }[];
   lastUsed: number;
 };
 
