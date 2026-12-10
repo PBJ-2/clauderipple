@@ -12,7 +12,7 @@ import { AgyPool, AntigravityAgentAdapter, type AgentRequest, type AgentTimings 
 import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
 import { offeredTools } from "../src/providers/antigravity-cli/cards.ts";
 import { isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
-import { shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
+import { compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
 
@@ -342,6 +342,23 @@ test("result shaping keeps the tool's content and drops the app's sentences to i
   assert.equal(relayAnswer(page, "x", { toolUseId: "x", isError: true, text: "<tool_use_error>Error: base_version is not the live version. Read it again and retry.</tool_use_error>" }).text,
     "The app could not do it: Error: base_version is not the live version.");
   assert.deepEqual(leadingJson("[1,{\"a\":\"]\"}] tail"), { value: [1, { a: "]" }], rest: "tail" });
+});
+
+test("a relayed result in the same message as the compaction instruction keeps its tool and data in the summary's transcript", () => {
+  const id = "toolu_agyr_00112233445566778899aabb";
+  const messages = [
+    user("publish the page"),
+    { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__claude-artifacts__publish_version", input: { title: "T", content: "<!DOCTYPE html>" } }] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "{\"slug\":\"s1\",\"version\":\"v7\",\"url\":\"https://claude.ai/artifact/s1\",\"read\":\"owner\"}" }] },
+      { type: "text", text: "Your task is to create a detailed summary of the conversation so far." },
+    ] },
+  ];
+  const parts = compactionParts(messages, true)!;
+  const told = parts.prefix.map((turn) => turn.text).join("\n");
+  assert.match(told, /Your publish_page call finished: /);
+  assert.match(told, /https:\/\/claude\.ai\/artifact\/s1/);
+  assert.match(told, /"version": "v7"/);
 });
 
 test("message bodies reach the real tool as agy wrote them: indentation and line breaks kept", () => {

@@ -120,7 +120,7 @@ export function historyOf(messages: unknown): Turn[] {
  * "Q": A`, in the router's own words (`answerLines`), never Claude Code's result text. Empty when the
  * message holds none.
  */
-function cardText(message: Message, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string> = new Map()): string {
+function cardText(message: Message, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>): string {
   if (!Array.isArray(message.content)) return "";
   const lines: string[] = [];
   for (const block of message.content as (Block & { id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
@@ -157,7 +157,7 @@ function cardText(message: Message, questions: ReadonlyMap<string, readonly stri
 }
 
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
-function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed?: ReadonlyMap<string, string>): Turn | undefined {
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>): Turn | undefined {
   const turn = normaliseMessage(message);
   const m = message as Message | null;
   const cards = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions, relayed) : "";
@@ -288,7 +288,9 @@ export function compactionParts(messages: unknown, shown = false): { prefix: Tur
   if (last < 0) return undefined;
   const instruction = userText((blocks[last] as { text: string }).text);
   const rest = { role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] };
-  const before = shown ? shownMessage(rest, cardQuestions(messages)) : normaliseMessage(rest);
+  // The relayed calls' tools come from the whole request: a result in this message answers a call made
+  // before it (red-team 2026-12-10: without them its artifact link and version were lost).
+  const before = shown ? shownMessage(rest, cardQuestions(messages), relayCalls(messages)) : normaliseMessage(rest);
   return { prefix: [...(shown ? shownHistory(messages) : historyOf(messages)), ...(before ? [before] : [])], instruction };
 }
 
