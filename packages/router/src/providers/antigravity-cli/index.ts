@@ -42,7 +42,7 @@ import {
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
@@ -877,6 +877,13 @@ type SteerHost = {
 /** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
 type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void };
 
+/**
+ * A bound conversation continued although its history is not what the session holds (`continuation`):
+ * why, for the log; the router's note around the task; the images of the turns it tells; and whether it
+ * bundles earlier turns into the prompt (the record's `opening` then marks them, as for a replay).
+ */
+type Continuation = { why: string; note: (task: string) => string; images: ContentBlock[]; bundled: boolean; told: boolean };
+
 /** What wakes a turn waiting on a card's result. */
 type Wake =
   | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; replies: QuestionReply[]; segment: Segment; /** A "send now" resend: what it added. */ added?: { text: string; images: ContentBlock[] }; /** The answering request's model and effort. */ chosen?: Chosen }
@@ -1579,27 +1586,51 @@ export class AntigravityAgentAdapter {
   }
 
   /**
-   * Why a bound conversation cannot continue its agy session (logged as "<reason>; replaying"), or
-   * undefined when it can. Reasons, first match: the working directory changed; the previous turn was
-   * interrupted (claimed, never acknowledged: no digest); the record was made under another
-   * normaliser whose rules are no longer kept; Claude Code compacted the conversation; anything else
-   * (a rewind, an edit) is a genuine mismatch. A record made under an older normaliser that is still
-   * kept is re-verified under those rules and continues when it matches. A model or effort change is
-   * not a reason: the same session is switched (`configure`).
+   * How a bound conversation continues its agy session when the request is not exactly what the session
+   * holds (owner, 2026-12-11: one Claude Code conversation is one agy session for life; nothing replays
+   * into a fresh session while the bound one can be reopened). Undefined when the history matches the
+   * record: the task alone goes. Otherwise `why` (for the log, first: the working directory changed; the
+   * previous turn was not recorded as finished; the normaliser changed; compacted; the person went
+   * back; another model's turns came between) and the router's note (`continuationPrompt`) with the
+   * turns the session does not hold (`sessionDelta`, `shownFrom`), and their images. A record made under
+   * an older normaliser that is still kept is re-verified under those rules; one whose rules are gone
+   * just continues. A model or effort change is no reason: the same session is switched (`configure`).
    */
-  private replayReason(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[]): string | undefined {
-    if (binding.cwd !== cwd) return "working directory changed";
-    if (binding.historyDigest === null) return "previous turn interrupted";
-    const version = binding.normaliser ?? 1;
-    if (version === NORMALISER_VERSION) {
-      if (binding.historyDigest === digest) return undefined;
-    } else {
-      const old = historyDigestUnder(version, messages);
-      if (old === undefined) return `normalisation changed (v${version} → v${NORMALISER_VERSION})`;
-      if (old === binding.historyDigest) return undefined;
+  private continuation(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[]): Continuation | undefined {
+    const why: string[] = [];
+    const folder = binding.cwd !== cwd ? { from: binding.cwd, to: cwd } : undefined;
+    if (folder) why.push("working directory changed");
+    const acknowledged = binding.historyDigest !== null;
+    let same = false;
+    if (acknowledged) {
+      const version = binding.normaliser ?? 1;
+      if (version === NORMALISER_VERSION) same = binding.historyDigest === digest;
+      else {
+        const old = historyDigestUnder(version, messages);
+        if (old === undefined) {
+          why.push(`normalisation changed (v${version} → v${NORMALISER_VERSION})`);
+          same = true;
+        } else same = old === binding.historyDigest;
+      }
     }
-    if (compactedHistory(history)) return "compacted";
-    return "history changed";
+    if (same && folder) return { why: why.join(", "), note: (task) => continuationPrompt({ kind: "extended", from: history.length }, [], task, { acknowledged, folder }), images: [], bundled: false, told: true };
+    // A record whose normaliser's rules are gone just continues: the task alone, the reason logged.
+    if (same) return why.length ? { why: why.join(", "), note: (task) => task, images: [], bundled: false, told: false } : undefined;
+    const delta = sessionDelta(history, binding.chain);
+    const shown = shownFrom(messages, delta.withSummary ? 0 : delta.from);
+    if (!acknowledged) why.push("previous turn not recorded as finished");
+    why.push(delta.kind === "withdrawn" ? `the person went back to turn ${delta.from} of ${history.length}`
+      : delta.kind === "compacted" ? `compacted${delta.withSummary ? " (summary told)" : ""}`
+      : delta.kind === "unknown" ? "no common point with the session"
+      : `${history.length - delta.from} turn(s) the session has not seen`);
+    const point = delta.kind === "withdrawn" && delta.from > 0 ? history[delta.from - 1] : undefined;
+    return {
+      why: why.join(", "),
+      note: (task) => continuationPrompt(delta, shown.turns, task, { acknowledged, ...(point ? { point } : {}), ...(folder ? { folder } : {}) }),
+      images: historyImagesFrom(messages, shown.start) as ContentBlock[],
+      bundled: shown.turns.length > 0,
+      told: true,
+    };
   }
 
   /**
@@ -2085,7 +2116,9 @@ export class AntigravityAgentAdapter {
     let owedFor: string | undefined;
     const forgetCompaction = (): void => {
       if (!inSession || !prompting || summaryOut || !key || !session?.sessionId) return;
-      store.update(key, session.sessionId, { historyDigest: null, chain: undefined, compacted: undefined });
+      // The chain stays: the session still holds the conversation it names, and the next turn continues
+      // it, told its last turn was not recorded as finished (2026-12-11: it used to replay).
+      store.update(key, session.sessionId, { historyDigest: null, compacted: undefined });
     };
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
@@ -2142,6 +2175,8 @@ export class AntigravityAgentAdapter {
       let sendNow: { text: string; images: ContentBlock[] } | undefined;
       /** The person's new message after they stopped the cut turn: it continues that turn's session, told of the stop. */
       let afterStop = false;
+      /** The history differs from what the bound session holds: the router's note of what changed (`continuation`). */
+      let changed: Continuation | undefined;
       if (!compaction) {
         digest = digestTurns(work.history);
         binding = key ? store.get(key) : undefined;
@@ -2180,9 +2215,11 @@ export class AntigravityAgentAdapter {
           afterCompaction = " after agy's compaction";
           openingTask = opening?.task;
         }
-        const why = binding && !resuming && !afterCompaction ? this.replayReason(binding, cwd, digest, json.messages, work.history) : undefined;
-        continuing = !!binding && !why;
-        if (why) label = `${why}; replaying`;
+        // Anything else that differs from what the bound session holds (a rewind or an edit, another
+        // model's turns, a cut turn, a compaction on Claude Code's side, another folder) continues the
+        // same session with the router's note of what changed (`continuation`); it never replays.
+        changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history) : undefined;
+        continuing = !!binding;
         // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
         // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation
         // continuable. Whether a claim can be saved is asked now, without clearing anything: one that
@@ -2245,8 +2282,12 @@ export class AntigravityAgentAdapter {
               await session.create(signal);
               label = "compaction; the conversation's agy session could not be reopened";
             } else {
+              // The one case a bound conversation starts over (owner, 2026-12-11): agy no longer has the
+              // session (it answered both resume and load with an error). Said plainly in the log.
+              this.log.warn(`agy ${this.name}: agy could not reopen session ${binding.agySessionId} (${detailOf(error)}); the conversation replays into a fresh agy session`);
+              changed = undefined;
               await session.create(signal, mcpServers);
-              label = "session lost; replaying";
+              label = "session lost (agy could not reopen it); replaying";
             }
           }
         }
@@ -2263,6 +2304,7 @@ export class AntigravityAgentAdapter {
       if (afterStop && !replay) label = `new message after the person stopped the turn (${label})`;
       else if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
       if (!replay) label += switched + afterCompaction;
+      if (!replay && changed) label += `; ${changed.why}${changed.told ? "; told what changed" : "; continuing"}`;
       if (inSession) label = `compaction in the conversation's own session (${label})`;
       // What agy runs this turn carries this id (`AGY_TURN_ENV`): a restart it runs leaves this turn out.
       turn.id = session.turnId;
@@ -2294,8 +2336,9 @@ export class AntigravityAgentAdapter {
         session.used = undefined;
         const read = compacted.error ?? await agyCheckpoint(db, floor);
         if (compacted.lost) {
-          // What the session holds is not known: the record claims nothing and the next turn replays.
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+          // Whether agy compacted is not known; the session still holds the conversation the chain names,
+          // so the next turn reopens and continues it, told its last turn was not recorded as finished.
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
           this.pool.kill(key, session);
         }
         if (signal.aborted) {
@@ -2350,19 +2393,31 @@ export class AntigravityAgentAdapter {
       // (`opening`, for `cutInOpening`); a continued session keeps the one it began with.
       // A session that began without history has none (null), unlike an old record's unknown (absent).
       let opening: string | null | undefined;
+      /**
+       * What the session holds once agy took this prompt in (the request's history and its message), kept
+       * on the record as its chain then (`onDelivered`): until then the record keeps what it held before,
+       * so a prompt agy never received is told again by the next turn's note (`sessionDelta`).
+       */
+      let heldChain: string[] | undefined;
       if (!compaction) {
         const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
-        opening = replay ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : null) : binding?.opening;
+        // A continuation that told earlier turns in one prompt bundles them as a replay does.
+        opening = replay || changed?.bundled ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : null) : binding?.opening;
+        heldChain = chainTail([...work.history, ...(newest ? [newest] : [])]);
       }
+      const priorChain = !compaction && !replay ? binding?.chain : undefined;
       // The person's instruction files (CLAUDE.md and the like) the request carries: a session agy opened
       // for this turn hears all of them, a continued one only those new or changed since it last did
       // (`instructions` on its record). Not history: never part of a digest.
       const instructions = compaction ? undefined : instructionsToSend(instructionFiles(json.messages), replay ? undefined : binding?.instructions);
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(instructions ? { instructions: instructions.known } : {}), lastUsed: Date.now() }) && !replay) {
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(instructions ? { instructions: instructions.known } : {}), ...(priorChain ? { chain: priorChain } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
-      const task = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task) : work.task;
+      const plainTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task) : work.task;
+      // A continued session whose conversation changed is told what changed first, in the router's words.
+      const continued = !compaction && !replay ? changed : undefined;
+      const task = continued ? continued.note(plainTask) : plainTask;
       const eager = !compaction && wantsWorkers() ? eagerDelegation(json) : undefined;
       const eagerLine = eager ? eagerDelegationPrompt(eager, session.nativeSubagents) : undefined;
       // In its own session agy is given the router's summary request alone (and where the part it
@@ -2391,7 +2446,8 @@ export class AntigravityAgentAdapter {
       const text = told ? (body ? `${told}\n\n${body}` : told) : body;
       // A replay hands agy the person's earlier images too (`historyImages`): its text tells them only as
       // `[image]` or the words they came with, and a session that saw them is gone.
-      const earlierImages: ContentBlock[] = replay && !compaction ? historyImages(json.messages) : [];
+      // A continuation hands agy the images of the turns it tells.
+      const earlierImages: ContentBlock[] = replay && !compaction ? historyImages(json.messages) : continued?.images ?? [];
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...earlierImages, ...(untoldSteers?.images ?? []), ...(compaction ? [] : !replay && sendNow ? sendNow.images : work.images)];
       const toldNote = told ? ` instructions=${instructions!.files.length}${instructions!.updated ? " updated" : ""}` : "";
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote}${eagerLine ? " eager=1" : ""} cwd=${cwd}`);
@@ -2469,7 +2525,13 @@ export class AntigravityAgentAdapter {
       });
       // Whose agents panel lists agy's own subagents of this process (native-subagents.ts).
       session.owner = work.who.session;
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
+      const holder = session;
+      const onDelivered = (): void => {
+        if (!delivered && key && heldChain && holder.sessionId && store.get(key)?.historyDigest === null) store.update(key, holder.sessionId, { chain: heldChain });
+        delivered = true;
+        recordTaken();
+      };
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
@@ -2921,8 +2983,8 @@ export class AntigravityAgentAdapter {
         if (compacted.usage) usage = addUsage(usage, compacted.usage);
         session.used = undefined;
         if (compacted.lost) {
-          this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the conversation's next turn replays`);
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+          this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the conversation's next turn reopens the same session`);
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
         } else {
           if (compacted.error) this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the session goes on uncompacted`);
           store.update(key, session.sessionId!, { used: undefined });
@@ -2938,11 +3000,11 @@ export class AntigravityAgentAdapter {
         // agy's context after its compaction is unknown until it next reports one.
         session.used = undefined;
         if (compacted.lost) {
-          // agy was stopped, exited or refused in the middle of compacting its session: what that session
-          // now holds is not known, so the record no longer claims any conversation and the next turn
-          // replays rather than reopening it.
-          this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the conversation's next turn replays`);
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+          // agy was stopped, exited or refused in the middle of compacting its session: whether it compacted
+          // is not known, but it still holds the conversation the chain names, so the next turn reopens and
+          // continues it, told its last turn was not recorded as finished (2026-12-11: it used to replay).
+          this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the conversation's next turn reopens the same session`);
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
         } else {
           // Answered, even cancelled, agy's session goes on (compacted or not) and still holds the
           // conversation and the summary it gave, so the compacted conversation continues it.

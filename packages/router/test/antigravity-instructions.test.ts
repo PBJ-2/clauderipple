@@ -222,11 +222,15 @@ test("the first prompt carries the files; later prompts do not; an edit sends on
 });
 
 test("a replay into a fresh session carries every file again before the history", async () => {
-  const { adapter, pool } = rig();
+  const before = rig();
   const cwd = workdir();
+  const opened = await serve(before.adapter, request(cwd, [first("hello")]));
+  await before.pool.close();
+  // agy no longer has the session (resume and load both fail): the one case a fresh session hears the
+  // history, and it never heard the files.
+  fs.writeFileSync(path.join(state, `lose-${info(opened.text).sessionId}`), "");
+  const { adapter, pool } = rig();
   try {
-    await serve(adapter, request(cwd, [first("hello")]));
-    // An edited earlier answer: a fresh session that never heard the files.
     const replayed = await serve(adapter, request(cwd, [first("hello"), assistant("an answer agy never gave"), user("again")]));
     assert.equal(info(replayed.text).turns, 1);
     const sent = prompts().at(-1)!;

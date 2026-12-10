@@ -405,8 +405,9 @@ test("a pasted closing tag and a screenshot in a mid-turn message: agy gets the 
     assert.equal(stopReason(rest.text), "end_turn", rest.text);
     assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => [e.steered, e.images]), [[PASTE, 1]]);
     assert.ok(!agyLog().some((e) => /while you were working:|surfaces messages|Claude Code|<system-reminder>/.test(`${e.prompt ?? ""}${e.steered ?? ""}`)));
-    // A replay tells the words and hands the screenshot again.
-    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost" });
+    // A conversation told again (a record that cannot place it tells all of it, 2026-12-11) tells the words
+    // and hands the screenshot again.
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost", chain: undefined });
     const replayed = await serve(adapter, request(cwd, [...messages, result, assistant(answer(rest.text)), user("go on")]));
     assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
     const told = prompts().at(-1)!;
@@ -452,12 +453,13 @@ test("a cut after an image steer: Claude Code's resume continues the session war
     const resumed = await serve(adapter, request(cwd, [...messages, result, assistant("still working"), resumeMsg]));
     assert.match(resumed.outcome.note!, /continuing warm session/, resumed.outcome.note);
     assert.ok(!prompts().some((e) => /^Earlier in this conversation/.test(e.prompt ?? "")), "no replay");
-    // A replay (the record lost) still hands agy the image the person sent mid-turn.
-    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost", interrupted: undefined, cut: undefined });
+    // Told again (a record that cannot place the conversation tells all of it), agy still gets the image
+    // the person sent mid-turn.
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost", interrupted: undefined, cut: undefined, chain: undefined });
     const replayed = await serve(adapter, request(cwd, [...messages, result, assistant("still working"), user("go on")]));
     assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
     const told = prompts().at(-1)!;
-    assert.match(told.prompt ?? "", /^Earlier in this conversation/);
+    assert.match(told.prompt ?? "", /^This conversation changed at a point your session cannot be matched to/);
     assert.match(told.prompt ?? "", /The person added while you were working: still working/);
     assert.equal(told.images, 1, "the steer's image is in the replay");
   } finally {
@@ -935,11 +937,11 @@ test("a replay hands agy the screenshot an unwrapped \"send now\" delivered", as
     const resent = await serve(adapter, request(cwd, [merged]));
     assert.equal(stopReason(resent.text), "end_turn", resent.text);
     assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => [e.steered, e.images]), [["also do b", 1]]);
-    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost" });
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost", chain: undefined });
     const replayed = await serve(adapter, request(cwd, [merged, assistant(answer(resent.text)), user("go on")]));
     assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
     const told = prompts().at(-1)!;
-    assert.match(told.prompt ?? "", /^Earlier in this conversation/);
+    assert.match(told.prompt ?? "", /^This conversation changed at a point your session cannot be matched to/);
     assert.equal(told.images, 1, "the screenshot is in the replay");
   } finally {
     await pool.close();

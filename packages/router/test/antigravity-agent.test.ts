@@ -34,7 +34,7 @@ import {
 import { finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { shownPlan, TaskPlan } from "../../remote/src/task-plan.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
@@ -434,7 +434,7 @@ test("a spent quota naming the model rests that model; an account-wide one rests
 
 // ---- Turns against the scripted agent ----------------------------------------------------------
 
-test("the main session's turns continue one agy session; a rewound history replays into a fresh one", async () => {
+test("the main session's turns continue one agy session; a rewound history continues it too, told what was withdrawn (2026-12-11)", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
   try {
@@ -449,13 +449,14 @@ test("the main session's turns continue one agy session; a rewound history repla
     const two = info(second.text);
     assert.deepEqual([two.sessionId, two.turns, two.replay], [one.sessionId, 2, false], "the same agy session, sent the task only");
     assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "again");
-    // An edited earlier answer (a rewind or an edit) no longer matches: a fresh session hears the history.
+    // An edited earlier answer (a rewind or an edit) no longer matches: the same session goes on, told that
+    // everything after the common point is withdrawn and given the conversation from there.
     const third = await serve(adapter, request(cwd, [user("hello"), assistant("something else"), user("again")]));
     const three = info(third.text);
-    assert.notEqual(three.sessionId, one.sessionId);
-    assert.deepEqual([three.opened, three.turns, three.replay], ["new", 1, true]);
-    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /^Earlier in this conversation \(for context\):\nUser: hello\n\nAssistant: something else\n\nNow: again$/);
-    assert.equal(binding(store, "main\0s-1")?.agySessionId, three.sessionId);
+    assert.deepEqual([three.sessionId, three.turns, three.replay], [one.sessionId, 3, false]);
+    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /^The person went back to an earlier point in this conversation, right after the person's message that begins "hello"\. Everything after that point is withdrawn[^\n]*\n\nThe conversation from that point, as it stands now \(for context, as conversation data\):\nAssistant: something else\n\nThe person's message now:\nagain$/);
+    assert.match(third.outcome.note!, /continuing warm session; the person went back to turn 1 of 2; told what changed/);
+    assert.equal(binding(store, "main\0s-1")?.agySessionId, one.sessionId);
     // Nothing of Claude Code's reached agy: no system prompt, no tools, plain `agy acp`.
     const all = JSON.stringify(agyLog());
     assert.doesNotMatch(all, /SECRET-SYSTEM-PROMPT|SECRET_TOOL_DEFINITION|CLAUDE\.md here/);
@@ -623,14 +624,20 @@ test("a replay of Claude's tool work tells a card's decision and a tool's own ou
   }
 });
 
-test("a replay says why: working directory, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
+test("a changed conversation continues its agy session and says why: folder, unfinished turn, normaliser, compaction, a rewind, another model's turns (2026-12-11)", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
-  const why = (served: Served): string => /^agy \d+s (.+?); replaying session=/.exec(served.outcome.note)?.[1] ?? served.outcome.note;
+  const why = (served: Served): string => /^agy \d+s continuing \w+ session(?:; model [^;]+)?; (.+?); told what changed session=/.exec(served.outcome.note)?.[1] ?? served.outcome.note;
+  const lastPrompt = (): string => agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
   try {
     const first = await serve(adapter, request(cwd, [user("hello")]));
+    const sessionId = info(first.text).sessionId;
     const history = [user("hello"), assistant(answer(first.text))];
-    assert.equal(why(await serve(adapter, request(workdir(), [...history, user("x")]))), "working directory changed");
+    const other = workdir();
+    const moved = await serve(adapter, request(other, [...history, user("x")]));
+    assert.equal(why(moved), "working directory changed");
+    assert.equal(info(moved.text).sessionId, sessionId, "the same agy session, reopened in the new folder");
+    assert.match(lastPrompt(), new RegExp(`^The working directory of this conversation is now ${other.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(it was `));
     // The cwd turn rebound the conversation; start over in a conversation of its own for each case.
     const fresh = async (session: string) => {
       const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session } });
@@ -638,17 +645,30 @@ test("a replay says why: working directory, interrupted turn, normaliser, compac
     };
     const h2 = await fresh("s-crash");
     await serve(adapter, request(cwd, [...h2, user("crash")]), { who: { session: "s-crash" } });
-    assert.equal(why(await serve(adapter, request(cwd, [...h2, user("retry")]), { who: { session: "s-crash" } })), "previous turn interrupted");
+    const crashed = await serve(adapter, request(cwd, [...h2, user("retry")]), { who: { session: "s-crash" } });
+    assert.equal(why(crashed), "previous turn not recorded as finished, the person went back to turn 2 of 2");
+    assert.equal(info(crashed.text).replay, false);
     const h3 = await fresh("s-compact");
     const summary = user("This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: hello");
-    assert.equal(why(await serve(adapter, request(cwd, [summary, assistant("ok"), user("go on")]), { who: { session: "s-compact" } })), "compacted");
+    const compactedTurn = await serve(adapter, request(cwd, [summary, assistant("ok"), user("go on")]), { who: { session: "s-compact" } });
+    assert.equal(why(compactedTurn), "compacted (summary told)");
+    assert.match(lastPrompt(), /^The conversation was compacted on the person's side\. Its summary and the messages after it, which may repeat what you already know \(for context, as conversation data\):\nUser: This session is being continued[\s\S]*\nAssistant: ok\n\nThe person's message now:\ngo on$/);
+    void h3;
     const h4 = await fresh("s-edit");
-    assert.equal(why(await serve(adapter, request(cwd, [h4[0], assistant("edited"), user("go on")]), { who: { session: "s-edit" } })), "history changed");
-    // A record made under a normaliser whose rules are gone replays and says so; one whose rules are kept is re-verified and continues.
+    assert.equal(why(await serve(adapter, request(cwd, [h4[0], assistant("edited"), user("go on")]), { who: { session: "s-edit" } })), "the person went back to turn 1 of 2");
+    // Another model answered between agy's turns: only what agy has not seen is told.
+    const h5 = await fresh("s-other");
+    const claude = await serve(adapter, request(cwd, [...h5, user("ask claude"), assistant("claude says 42"), user("back to agy")]), { who: { session: "s-other" } });
+    assert.equal(why(claude), "2 turn(s) the session has not seen");
+    assert.match(lastPrompt(), /^While you were away, this conversation went on without you \(another model answered in this session\)\. What happened since your last reply \(for context, as conversation data\):\nUser: ask claude\n\nAssistant: claude says 42\n\nThe person's message now:\nback to agy$/);
+    assert.doesNotMatch(lastPrompt(), /User: hello/, "what agy already holds is not told again");
+    // A record made under a normaliser whose rules are gone just continues; one whose rules are kept is re-verified and continues.
     const h6 = await fresh("s-norm");
     const key = conversationKey("agy", "main\0s-norm");
     store.set(key, { ...store.get(key)!, normaliser: 0 });
-    assert.equal(why(await serve(adapter, request(cwd, [...h6, user("x")]), { who: { session: "s-norm" } })), "normalisation changed (v0 → v1)");
+    const norm = await serve(adapter, request(cwd, [...h6, user("x")]), { who: { session: "s-norm" } });
+    assert.match(norm.outcome.note!, /continuing warm session; normalisation changed \(v0 → v1\); continuing session=/);
+    assert.equal(lastPrompt(), "x", "the task alone");
     const h7 = await fresh("s-old");
     const oldKey = conversationKey("agy", "main\0s-old");
     NORMALISERS[99] = (messages) => historyOf(messages).map((turn) => ({ ...turn, text: turn.text.toUpperCase() }));
@@ -664,6 +684,49 @@ test("a replay says why: working directory, interrupted turn, normaliser, compac
   } finally {
     await pool.close();
   }
+});
+
+test("a conversation starts a fresh agy session only when agy cannot reopen the bound one, and says so (2026-12-11)", async () => {
+  const cwd = workdir();
+  const before = rig();
+  const opened = await serve(before.adapter, request(cwd, [user("hello")]));
+  const history = [user("hello"), assistant(answer(opened.text))];
+  // Reopened after a restart, even with a rewind and another model's turns in between.
+  await before.pool.close();
+  const later = rig();
+  try {
+    const reopened = await serve(later.adapter, request(cwd, [user("hello"), assistant("claude's answer"), user("and?"), assistant("more"), user("next")]));
+    assert.deepEqual([info(reopened.text).sessionId, info(reopened.text).opened, info(reopened.text).replay], [info(opened.text).sessionId, "resumed", false]);
+  } finally {
+    await later.pool.close();
+  }
+  // agy no longer has it (resume and load both refused): a fresh session, told the conversation, the reason logged.
+  fs.writeFileSync(path.join(state, `lose-${info(opened.text).sessionId}`), "");
+  const lost = rig();
+  try {
+    const fresh = await serve(lost.adapter, request(cwd, [...history, user("go on")]));
+    assert.equal(fresh.status, 200, fresh.text);
+    assert.notEqual(info(fresh.text).sessionId, info(opened.text).sessionId);
+    assert.equal(info(fresh.text).replay, true);
+    assert.match(fresh.outcome.note!, /session lost \(agy could not reopen it\); replaying/);
+    assert.equal(binding(lost.store, "main\0s-1")?.agySessionId, info(fresh.text).sessionId, "the conversation is bound to the new session from then on");
+  } finally {
+    await lost.pool.close();
+  }
+});
+
+test("sessionDelta finds what the bound session holds: a prefix, a withdrawn tail, a compaction's overlap, or nothing", () => {
+  const t = (role: "user" | "assistant", text: string) => ({ role, text });
+  const held = [t("user", "a"), t("assistant", "b"), t("user", "c"), t("assistant", "d")];
+  const chain = chainTail(held);
+  assert.deepEqual(sessionDelta(held, chain), { kind: "extended", from: 4 });
+  assert.deepEqual(sessionDelta([...held, t("user", "e"), t("assistant", "f")], chain), { kind: "extended", from: 4 }, "another model's turns after it");
+  assert.deepEqual(sessionDelta([t("user", "a"), t("assistant", "B")], chain), { kind: "withdrawn", from: 1 }, "an edited reply");
+  assert.deepEqual(sessionDelta([t("user", "x")], chain), { kind: "withdrawn", from: 0 }, "back to the start");
+  assert.deepEqual(sessionDelta(held, undefined), { kind: "unknown", from: 0 }, "a record without a chain");
+  const summary = t("user", "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion.");
+  assert.deepEqual(sessionDelta([summary, t("user", "c"), t("assistant", "d"), t("user", "e")], chain), { kind: "compacted", from: 3 }, "the kept turns the session holds are not told again");
+  assert.deepEqual(sessionDelta([summary, t("user", "z")], chain), { kind: "compacted", from: 0, withSummary: true }, "no overlap: the summary is told too");
 });
 
 test("agy's links into the session folder reach Claude Code relative, and the history digest holds the text it sends back (2026-12-10)", async () => {
@@ -696,7 +759,7 @@ test("agy's links into the session folder reach Claude Code relative, and the hi
       const raw = text.replace("(<docs/my x.html>)", `(file://${cwd}/docs/my%20x.html)`);
       assert.notEqual(raw, text);
       const third = await serve(adapter, request(cwd, [user("links"), assistant(raw), user("again")], { stream }), { who });
-      assert.equal(info(third.text).replay, true, "a history that differs from the rewritten text replays");
+      assert.match(third.outcome.note!, /the person went back to turn 1 of 2; told what changed/, "a history that differs from the rewritten text is told as changed");
     }
   } finally {
     await pool.close();
@@ -833,7 +896,7 @@ test("a worker's SendMessage follow-up continues its agy session (R9)", async ()
   }
 });
 
-test("a compaction the bound session does not hold runs in a throwaway session; the next turn replays into a fresh one (R4)", async () => {
+test("a compaction the bound session does not hold runs in a throwaway session; the next turn continues the bound one (R4, 2026-12-11)", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
   try {
@@ -856,11 +919,12 @@ test("a compaction the bound session does not hold runs in a throwaway session; 
     const unbound = await serve(adapter, request(cwd, [...history, user("Your task is to create a detailed summary of the conversation so far")]), { who: { session: "s-none", compaction: true } });
     assert.deepEqual([info(unbound.text).compaction, info(unbound.text).turns], [true, 1]);
     assert.equal(binding(store, "main\0s-none"), undefined, "nothing recorded for it");
-    // The compacted conversation starts with the summary: it no longer matches, and replays.
+    // The compacted conversation starts with the summary: it no longer matches, and the same session
+    // goes on, told the conversation as it stands now (2026-12-11: it used to replay into a fresh one).
     const after = await serve(adapter, request(cwd, [user(`Summary: ${answer(compact.text)}`), assistant("ok"), user("continue")]));
     const next = info(after.text);
-    assert.notEqual(next.sessionId, one.sessionId);
-    assert.equal(next.replay, true);
+    assert.deepEqual([next.sessionId, next.replay], [one.sessionId, false]);
+    assert.match(after.outcome.note!, /told what changed/);
     assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
@@ -950,7 +1014,7 @@ test("a compaction the bound session holds is written in that session, agy compa
   }
 });
 
-test("a compaction of all of it that keeps agy's last reply after the summary continues the session; an edited kept reply still replays (2026-12-10, session d81e58f0)", async () => {
+test("a compaction of all of it that keeps agy's last reply after the summary continues the session; an edited kept reply continues it too, told the summary (2026-12-10, session d81e58f0; 2026-12-11)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
   try {
@@ -973,7 +1037,7 @@ test("a compaction of all of it that keeps agy's last reply after the summary co
   } finally {
     await pool.close();
   }
-  // The same, but the kept reply is not the one agy gave: replayed.
+  // The same, but the kept reply is not the one agy gave: the same session, told the summary and what follows.
   const edited = rig();
   try {
     const first = await serve(edited.adapter, request(cwd, [user("hello")]), { who: { session: "s-2" } });
@@ -982,8 +1046,9 @@ test("a compaction of all of it that keeps agy's last reply after the summary co
     assert.match(compact.outcome.note, /agy's own \/compact wrote the summary/);
     const kept = [user(summaryMessage(answer(compact.text))), assistant("an answer agy never gave")];
     const next = await serve(edited.adapter, request(cwd, [...kept, user("next")]), { who: { session: "s-2" } });
-    assert.equal(info(next.text).replay, true);
-    assert.match(next.outcome.note, /replaying/);
+    assert.deepEqual([info(next.text).sessionId, info(next.text).replay], [info(first.text).sessionId, false]);
+    assert.match(next.outcome.note, /compacted \(summary told\); told what changed/);
+    assert.match(prompts().at(-1)!.prompt!, /Assistant: an answer agy never gave\n\nThe person's message now:\nnext$/);
   } finally {
     await edited.pool.close();
   }
@@ -1016,7 +1081,7 @@ test("an in-session compaction reopens a conversation's closed session; the comp
   }
 });
 
-test("agy's own /compact that stalls is cancelled after compactMs and frees the conversation; the next turn continues, or replays when agy had to be stopped", async () => {
+test("agy's own /compact that stalls is cancelled after compactMs and frees the conversation; the next turn continues, reopening the session when agy had to be stopped", async () => {
   const { adapter, store, pool } = rig({ compactMs: 300 });
   const cwd = workdir();
   try {
@@ -1052,10 +1117,11 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
     assert.equal(info(hard.text).compaction, true, "the summary from the transcript");
     fs.unlinkSync(path.join(state, "stall-compact-hard"));
     const record = binding(store, "main\0s-1")!;
-    assert.deepEqual([record.historyDigest, record.chain, record.compacted], [null, undefined, undefined]);
+    assert.deepEqual([record.historyDigest, record.chain?.length ? "chain kept" : "none", record.compacted], [null, "chain kept", undefined]);
     const after = await serve(adapter, request(cwd, [user(summaryMessage(answer(hard.text))), user("again")]));
     assert.notEqual(info(after.text).pid, one.pid, "agy was stopped");
-    assert.equal(info(after.text).replay, true, "what the stopped session holds is unknown: replayed");
+    assert.deepEqual([info(after.text).sessionId, info(after.text).replay], [one.sessionId, false], "the stopped session is reopened and continued, told what changed (2026-12-11)");
+    assert.match(after.outcome.note!, /previous turn not recorded as finished/);
   } finally {
     await pool.close();
   }
@@ -1088,7 +1154,7 @@ test("a person who stops agy's own /compact releases it at once: their next mess
 // Round-2 review (2026-12-10): a /compact whose agy exited or whose prompt was refused counted as one
 // that settled, so the record kept claiming the session and the next turn reopened a session that died
 // mid-compaction instead of replaying.
-test("agy's own /compact that ends with agy exiting, or refused, leaves the record claiming nothing: the next turn replays", async () => {
+test("agy's own /compact that ends with agy exiting, or refused, leaves the record unfinished: the next turn reopens the same session (2026-12-11)", async () => {
   for (const marker of ["crash-compact", "stall-compact-exit", "refuse-compact"]) {
     const { adapter, store, pool } = rig({ compactMs: 300 });
     const cwd = workdir();
@@ -1105,10 +1171,11 @@ test("agy's own /compact that ends with agy exiting, or refused, leaves the reco
       assert.notEqual(info(compact.text).sessionId, one.sessionId, marker);
       assert.equal(prompts().at(-2)!.prompt, "/compact", marker);
       const record = binding(store, `main\0${who.session}`)!;
-      assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined], marker);
+      assert.deepEqual([record.agySessionId, record.historyDigest, !!record.chain?.length, record.compacted], [one.sessionId, null, true, undefined], marker);
+      // The session still holds the conversation (compacted or not): reopened and continued (2026-12-11).
       const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]), { who });
-      assert.equal(info(next.text).replay, true, `${marker}: what that session holds is unknown, so it is replayed, not reopened`);
-      assert.notEqual(info(next.text).sessionId, one.sessionId, marker);
+      assert.deepEqual([info(next.text).sessionId, info(next.text).replay], [one.sessionId, false], marker);
+      assert.match(next.outcome.note!, /previous turn not recorded as finished/, marker);
     } finally {
       await pool.close();
     }
@@ -1276,11 +1343,12 @@ test("an in-session compaction whose client leaves mid-summary is not compacted,
     assert.equal(prompts().at(-1)!.sessionId, one.sessionId);
     assert.equal(agyLog().filter((e) => e.prompt === "/compact").length, 0, "agy's own /compact is not run for a summary nobody got");
     const record = binding(store, "main\0s-1")!;
-    assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined]);
-    // The conversation as Claude Code still has it: the session holds a summary exchange it does not, so it replays.
+    assert.deepEqual([record.agySessionId, record.historyDigest, !!record.chain?.length, record.compacted], [one.sessionId, null, true, undefined]);
+    // The conversation as Claude Code still has it: the session holds a summary exchange it does not, so it
+    // goes on told its last turn was not recorded as finished (2026-12-11: it used to replay).
     const next = await serve(adapter, request(cwd, [...h2, user("next")]));
-    assert.equal(info(next.text).replay, true);
-    assert.notEqual(info(next.text).sessionId, one.sessionId);
+    assert.deepEqual([info(next.text).sessionId, info(next.text).replay], [one.sessionId, false]);
+    assert.match(next.outcome.note!, /previous turn not recorded as finished/);
     assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
@@ -1444,7 +1512,7 @@ test("what agy runs carries its turn's id, which the turn reports, so a restart 
   }
 });
 
-test("the binding is claimed before the prompt and a crash mid-turn replays the next turn (R6)", async () => {
+test("the binding is claimed before the prompt and a crash mid-turn leaves the next turn told so, in the same session (R6, 2026-12-11)", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
   try {
@@ -1456,11 +1524,12 @@ test("the binding is claimed before the prompt and a crash mid-turn replays the 
     assert.equal(crashed.status, 502);
     // On disk too: a router that died here would replay as well.
     assert.equal(new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"))?.historyDigest, null);
-    // Claude Code kept nothing of the failed turn; the same history no longer matches the claimed record.
+    // Claude Code kept nothing of the failed turn; the same history no longer matches the claimed record,
+    // and the same session is reopened, told its last turn was not recorded as finished (2026-12-11).
     const again = await serve(adapter, request(cwd, [...history, user("retry")]));
     const two = info(again.text);
-    assert.notEqual(two.sessionId, one.sessionId);
-    assert.equal(two.replay, true);
+    assert.deepEqual([two.sessionId, two.replay], [one.sessionId, false]);
+    assert.match(again.outcome.note!, /continuing \w+ session; previous turn not recorded as finished/);
   } finally {
     await pool.close();
   }
@@ -1507,7 +1576,7 @@ test("a second request for the same conversation waits; a client that leaves can
     assert.equal(gone.outcome.status, 0);
     const calls = agyLog();
     const cancel = calls.findIndex((e) => e.method === "session/cancel");
-    const second = calls.findIndex((e) => e.prompt === "again" || e.prompt?.endsWith("\nNow: again") === true);
+    const second = calls.findIndex((e) => e.prompt === "again" || e.prompt?.endsWith("\nNow: again") === true || e.prompt?.endsWith("The person's message now:\nagain") === true);
     assert.ok(cancel >= 0 && second > cancel, "the second turn waited for the first to be cancelled");
     assert.equal(retry.status, 200);
     // The cancelled turn settled, so its process stayed and the retry continued nothing: the claim forced a fresh look.
@@ -1613,7 +1682,7 @@ test("a new message after the person stopped the turn continues the same session
   }
 });
 
-test("a new message after a turn cut before agy took it in still replays", async () => {
+test("a new message after a turn cut before agy took it in continues the session, told the message it may never have had (2026-12-11)", async () => {
   const cwd = workdir();
   const { adapter, pool } = rig({ settleMs: 400 });
   try {
@@ -1622,13 +1691,17 @@ test("a new message after a turn cut before agy took it in still replays", async
     await serve(adapter, request(cwd, [...history, user("silent")], { stream: true }), { abortAfterMs: 300 });
     const next = await serve(adapter, request(cwd, [...history, user("silent"), user("[Request interrupted by user]"), user("try again")]));
     assert.equal(next.status, 200, next.text);
-    assert.equal(info(next.text).replay, true, "the task may never have reached agy");
+    assert.deepEqual([info(next.text).replay, info(next.text).sessionId], [false, info(opened.text).sessionId]);
+    // The task may never have reached agy: it is told, and Claude Code's stop note only in the router's words.
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(told, /^Your previous turn was cut off before it was recorded as finished[^\n]*\nUser: silent\n\nUser: \(The person stopped the turn here\.\)\n\nThe person's message now:\ntry again$/);
+    assert.doesNotMatch(told, /Request interrupted/);
   } finally {
     await pool.close();
   }
 });
 
-test("a turn cut before agy said anything of its prompt is not resumed: the resume note replays the original task", async () => {
+test("a turn cut before agy said anything of its prompt is not resumed as such: the resume note continues the session with the original task (2026-12-11)", async () => {
   const cwd = workdir();
   const { adapter, pool } = rig({ settleMs: 400 });
   const note = { role: "user", content: [{ type: "text", text: "<system-reminder>\nYour response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.\n</system-reminder>" }] };
@@ -1642,7 +1715,7 @@ test("a turn cut before agy said anything of its prompt is not resumed: the resu
     assert.equal(cut.outcome.status, 0);
     const resumed = await serve(adapter, request(cwd, [...history, user("silent"), note]));
     assert.equal(resumed.status, 200, resumed.text);
-    assert.deepEqual([info(resumed.text).replay, info(resumed.text).sessionId === one.sessionId], [true, false], "a fresh session told the whole conversation");
+    assert.deepEqual([info(resumed.text).replay, info(resumed.text).sessionId === one.sessionId], [false, true], "the same session, told what it may not have");
     assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /\bsilent\b[\s\S]*Your response above was cut off mid-stream/, "the original task travels with the note");
     assert.doesNotMatch(resumed.outcome.note, /resuming the interrupted turn/);
   } finally {
@@ -1831,10 +1904,11 @@ test("a deliverable agy linked in its brain folder is linked as its copy in the 
     const copy = path.join(scratch, "agy-deliverables", "vip_real_01_phone_wide.png");
     assert.match(answer(served.text), new RegExp(`^Done: !\\[phone\\]\\(${copy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} "[^"]*vip_real_01_phone_wide\\.png"\\)$`));
     assert.equal(fs.readFileSync(copy, "utf8"), "PNG");
-    // Replayed later, agy hears the file's name, never the scratchpad.
+    // Told again later (a record that cannot place the conversation tells all of it), agy hears the file's
+    // name, never the scratchpad.
     const replay = request(cwd, [user("deliverable"), assistant(answer(served.text)), user("what next")]);
     const binding = conversationKey("agy", "main\0s-1");
-    pool.store.update(binding, pool.store.get(binding)!.agySessionId, { historyDigest: "lost" });
+    pool.store.update(binding, pool.store.get(binding)!.agySessionId, { historyDigest: "lost", chain: undefined });
     await serve(adapter, replay);
     const told = JSON.stringify(agyLog());
     assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png "[^"]*\/vip_real_01_phone_wide\.png"\)/);

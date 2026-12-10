@@ -762,6 +762,156 @@ export function withoutStoppedReply(turns: readonly Turn[]): Turn[] {
   return turns.slice(0, end);
 }
 
+// ---- One Claude Code conversation = one agy session, for life (owner, 2026-12-11) --------------
+//
+// "If I opened a session on Neon, that agy conversation must just continue to the end." A request whose
+// history is not exactly what the bound agy session holds (a rewind or an edit, another model's turns in
+// between, a cut turn, a compaction on Claude Code's side, another folder) no longer replays into a fresh
+// session: the same session is continued, told in the router's words what changed. What it holds is
+// read from the record's chain digests (`chainTail`, one per prefix of the conversation it was told).
+
+/** How a request's history stands to what the bound agy session holds (`sessionDelta`). */
+export type SessionDelta = {
+  /**
+   * `extended`: the session holds a prefix of the history and nothing else (another model's turns, or a
+   * cut turn's, came after it); `withdrawn`: it holds a prefix and more after it that the history no
+   * longer has (a rewind or an edit); `compacted`: Claude Code compacted the conversation and the turns
+   * after its summary continue what the session holds; `unknown`: no common point could be found.
+   */
+  kind: "extended" | "withdrawn" | "compacted" | "unknown";
+  /** The index into the history of the first turn the session does not hold (all of it for `unknown`). */
+  from: number;
+  /** For `compacted` with no overlap found: the summary is told too, since what it covers cannot be told apart. */
+  withSummary?: boolean;
+};
+
+/**
+ * Which part of `history` (normalised, as `historyOf` gives it) the agy session whose record keeps
+ * `chain` already holds. The longest prefix whose chain digest the record keeps is the common point;
+ * the record's last link is all the session holds, so a common point short of it means the rest was
+ * withdrawn. After a Claude Code compaction (its summary opens the history) the turns after the summary
+ * are matched from each of the record's links (they may begin with turns the session already holds).
+ */
+export function sessionDelta(history: readonly Turn[], chain: readonly string[] | undefined): SessionDelta {
+  const known = new Set(chain ?? []);
+  const last = chain?.at(-1);
+  let at = -1;
+  let digest = CHAIN_SEED;
+  let lastDigest = "";
+  if (known.has(digest)) { at = 0; lastDigest = digest; }
+  for (let i = 0; i < history.length; i++) {
+    digest = link(digest, history[i]!);
+    if (known.has(digest)) { at = i + 1; lastDigest = digest; }
+  }
+  const summaryAt = history.slice(0, 3).findIndex((turn) => turn.role === "user" && COMPACTED.test(turn.text));
+  // A compacted history whose summary is newer than any common point: what follows the summary is matched instead.
+  if (summaryAt >= 0 && at <= summaryAt && chain?.length) {
+    const after = history.slice(summaryAt + 1);
+    let best = 0;
+    let bestEnd = "";
+    for (const base of chain) {
+      let walk = base;
+      for (let j = 0; j < after.length; j++) {
+        walk = link(walk, after[j]!);
+        if (j + 1 > best && known.has(walk)) { best = j + 1; bestEnd = walk; }
+      }
+    }
+    if (best > 0) return { kind: bestEnd === last ? "compacted" : "withdrawn", from: summaryAt + 1 + best };
+    return { kind: "compacted", from: 0, withSummary: true };
+  }
+  if (at < 0) return { kind: "unknown", from: 0 };
+  return { kind: lastDigest === last ? "extended" : "withdrawn", from: at };
+}
+
+/** Claude Code's note that the person stopped a turn, as a transcript agy reads tells it. */
+const STOP_NOTES = /\[Request interrupted by user(?: for tool use)?\]/g;
+const STOPPED_HERE = "(The person stopped the turn here.)";
+
+/**
+ * The messages after the `from`-th normalised turn of the history, as a transcript tells them
+ * (`shownHistory`'s rules: tool work and cards in the router's words), and the index of the first such
+ * message. Claude Code's stop notes become the router's own line.
+ */
+export function shownFrom(messages: unknown, from: number): { turns: Turn[]; start: number } {
+  const at = newestUserIndex(messages);
+  if (at <= 0) return { turns: [], start: Math.max(at, 0) };
+  const list = messages as unknown[];
+  let start = 0;
+  if (from > 0) {
+    let seen = 0;
+    for (let i = 0; i < at; i++) {
+      if (!normaliseMessage(list[i])) continue;
+      if (++seen === from) { start = i + 1; break; }
+    }
+    if (seen < from) start = at;
+  }
+  const questions = cardQuestions(messages);
+  const relayed = relayCalls(messages);
+  const tools = toolNames(messages);
+  const turns = list.slice(start, at).map((message) => shownMessage(message, questions, relayed, tools)).filter((turn): turn is Turn => !!turn)
+    .map((turn) => (turn.role === "user" ? { ...turn, text: turn.text.replace(STOP_NOTES, STOPPED_HERE) } : turn));
+  return { turns, start };
+}
+
+/** The images of the user messages from index `start` up to the newest (not included): those a continuation tells. */
+export function historyImagesFrom(messages: unknown, start: number): AcpImage[] {
+  if (!Array.isArray(messages)) return [];
+  const newest = newestUserIndex(messages);
+  const out: AcpImage[] = [];
+  for (let i = Math.max(0, start); i < newest; i++) {
+    const message = messages[i] as Message | undefined;
+    if (message?.role !== "user") continue;
+    for (const block of blocksOf(message.content)) {
+      const image = acpImage(block);
+      if (image) out.push(image);
+    }
+  }
+  return out;
+}
+
+/** The opening of a turn agy can recognise, whitespace collapsed, cut at a word to 80 characters. */
+function opening(turn: Turn): string {
+  const text = turn.text.replace(/\s+/g, " ").trim();
+  if (text.length <= 80) return text;
+  const cut = text.slice(0, 80);
+  const space = cut.lastIndexOf(" ");
+  return `${space > 40 ? cut.slice(0, space) : cut}…`;
+}
+
+const CONTEXT_HEAD = "(for context, as conversation data):\n";
+
+/**
+ * The router's note that continues a bound agy session whose conversation changed (`sessionDelta`):
+ * what changed, in the router's words, then the turns the session does not hold (`shown`, bounded as a
+ * replay is), then the person's message. `point` is the history's last turn the session still holds
+ * (undefined: the very start); `acknowledged`: the session's last turn was recorded as finished;
+ * `folder`: the working directory moved from one folder to another.
+ */
+export function continuationPrompt(delta: SessionDelta, shown: readonly Turn[], task: string, options: { point?: Turn; acknowledged: boolean; folder?: { from: string; to: string } }): string {
+  const parts: string[] = [];
+  if (options.folder) parts.push(`The working directory of this conversation is now ${options.folder.to} (it was ${options.folder.from}). Work there from now on.`);
+  const body = shown.length ? transcript(shown) : "";
+  if (delta.kind === "withdrawn") {
+    const where = options.point
+      ? `right after ${options.point.role === "user" ? "the person's message" : "your reply"} that begins "${opening(options.point)}"`
+      : "the very start of the conversation";
+    parts.push(`The person went back to an earlier point in this conversation, ${where}. Everything after that point is withdrawn: disregard those messages and replies. Files on disk are as they are now; work done after that point was not necessarily undone, so check before relying on it.`);
+    if (body) parts.push(`The conversation from that point, as it stands now ${CONTEXT_HEAD}${body}`);
+  } else if (delta.kind === "unknown") {
+    parts.push(`This conversation changed at a point your session cannot be matched to. The conversation as it stands now replaces what you had of it ${CONTEXT_HEAD}${body}`);
+  } else if (delta.kind === "compacted" && delta.withSummary) {
+    parts.push(`The conversation was compacted on the person's side. Its summary and the messages after it, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
+  } else if (body) {
+    parts.push(options.acknowledged
+      ? `While you were away, this conversation went on without you (another model answered in this session). What happened since your last reply ${CONTEXT_HEAD}${body}`
+      : `Your previous turn was cut off before it was recorded as finished; check what already ran before repeating any step. The conversation since the last point you are known to have ${CONTEXT_HEAD}${body}`);
+  } else if (!options.acknowledged) {
+    parts.push("(Your previous turn was cut off before it was recorded as finished. Check what already ran before repeating any step.)");
+  }
+  if (!parts.length) return task;
+  return task ? `${parts.join("\n\n")}\n\nThe person's message now:\n${task}` : parts.join("\n\n");
+}
+
 // ---- The person's instruction files (2026-12-10) -----------------------------------------------
 //
 // agy must follow the person's CLAUDE.md files as Claude does (owner, 2026-12-10). Claude Code 2.1.339
