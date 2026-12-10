@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
+import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2586,6 +2586,13 @@ const pendingBridges: PendingBridgeRoute[] = []
 const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
 let workerJobsPolling = false
 let workerJobsRetryAt = 0
+/**
+ * Until when polling goes on with no turn and no worker of ours running: a worker's report was just posted,
+ * or the router said reports wait for a turn's end, so a notification may be offered (§4d-iii "Workers").
+ */
+let workerDeliveryUntil = 0
+/** The worker notifications submitted, by the router's offer key, so one is never submitted twice. */
+const submittedDeliveries = new Set<string>()
 /** One of Antigravity's own subagents ran at the last poll: polling goes on past the turn until it ends. */
 let nativeLive = false
 
@@ -2621,6 +2628,7 @@ async function sendWorkerResult($: EngineInterface, admin: string, jobId: string
     })
     if (reply.status === 200 || reply.status === 409) {
       unsentWorkerResults.delete(jobId)
+      workerDeliveryUntil = await $.clock.now() + 60_000
       return true
     }
   } catch { /* queued below for retry */ }
@@ -2643,8 +2651,10 @@ async function flushUnsentWorkerResults($: EngineInterface, admin: string): Prom
         headers: { 'content-type': 'application/json' },
         body: item.body,
       })
-      if (reply.status === 200 || reply.status === 409) unsentWorkerResults.delete(jobId)
-      else item.retryAt = now + 2_000
+      if (reply.status === 200 || reply.status === 409) {
+        unsentWorkerResults.delete(jobId)
+        workerDeliveryUntil = now + 60_000
+      } else item.retryAt = now + 2_000
     } catch { item.retryAt = now + 5_000 }
   }
 }
@@ -2788,10 +2798,11 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && !nativeLive) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && !nativeLive && workerDeliveryUntil === 0) return
   workerJobsPolling = true
   try {
     const now = await $.clock.now()
+    if (workerDeliveryUntil && now > workerDeliveryUntil) workerDeliveryUntil = 0
     if (now < workerJobsRetryAt) return
     const session = await $.session.id()
     if (!session) return
@@ -2834,6 +2845,17 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
       }
     }
     await Promise.all(jobs.map(job => bridgedByJob.has(job.jobId) ? Promise.resolve() : runBridgedWorkerJob($, admin, session, job)))
+    // Workers agy delegated that ended after its turn did: their reports come to it as a turn of their own,
+    // as Claude's background agents' do. Framed as this plugin's message (never the person's words); the
+    // submit waits for the session to be idle. The router tells agy the reports in its own words.
+    const { deliver, waiting } = parseBridgeDelivery(polled)
+    if (waiting) workerDeliveryUntil = now + 60_000
+    if (deliver && !submittedDeliveries.has(deliver.key)) {
+      submittedDeliveries.add(deliver.key)
+      while (submittedDeliveries.size > 64) submittedDeliveries.delete(submittedDeliveries.values().next().value!)
+      void $.prompt.submit({ text: deliver.text }).catch(error => report($, 'worker notification', error))
+    }
+    if (deliver) workerDeliveryUntil = now + 60_000
     workerJobsRetryAt = 0
   } catch {
     workerJobsRetryAt = await $.clock.now() + 2_000
@@ -3369,6 +3391,17 @@ export const register: Register = on => {
     // A /clear ends the conversation with no session.start after it: until `$.session.id()` names the next one, the app
     // directory's hello says this app session has no current CLI rather than the ended one.
     try { if (typeof e.sessionId === 'string') appStateReporter?.ended(e.sessionId) } catch { /* shadow only */ }
+    // The workers an Antigravity session delegated end with the session (a /clear, an exit), as Claude's
+    // background agents do; turning this plugin off ends nothing. Bounded: the end has a short budget.
+    if (e.reason !== 'unload' && typeof e.sessionId === 'string') {
+      try {
+        const admin = await adminUrl($)
+        await Promise.race([
+          $.http.fetch(`${admin}/api/mod/worker-jobs/end`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e.sessionId }) }),
+          new Promise(resolve => $.clock.after(1_500, () => resolve(undefined))),
+        ])
+      } catch { /* the router is down: its jobs end by the stall rule */ }
+    }
     await update($, delegationPin, () => null)
     await update($, heardPrompts, () => [])
     return next(e)

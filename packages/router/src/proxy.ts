@@ -54,7 +54,7 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, workersFile, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile, conversationKey as agyConversationKey } from "./providers/antigravity-cli/bindings.ts";
@@ -424,7 +424,7 @@ export class Proxy {
   /** The Antigravity agent's current step in each session's main turn, for the mod's band (`/api/requests?session=`). */
   readonly agentProgress = new AgentProgress();
   /** Bridges Antigravity main-session worker delegation to the live ClaudeRipple mod. */
-  readonly workerBridge = new WorkerBridge();
+  readonly workerBridge: WorkerBridge;
   /** Phone photos an upstream refused as images (a small file of the data dir): they stay text from then on. */
   private photoBlocked: PhotoBlocklist | undefined;
   /** The fingerprint of each provider's settings as last reconciled (see reconcileConfig). */
@@ -869,6 +869,8 @@ export class Proxy {
 
   constructor(deps: ProxyDeps) {
     this.deps = deps;
+    // Kept in the router home: a restart loses neither a running worker nor a report agy has not had.
+    this.workerBridge = new WorkerBridge({ file: workersFile(deps.home) });
     this.reconcileConfig(deps.config());
     this.claudeAccounts = new ClaudeAccountAuthPool({
       home: deps.home,

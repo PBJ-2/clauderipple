@@ -15,6 +15,7 @@ import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId, planVerdict } from "./cards.ts";
 import { withoutDeliverablePaths } from "./deliverables.ts";
 import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
+import { noticeIn } from "./workers.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -347,9 +348,28 @@ function notificationText(message: Message): string {
   return lines.join("\n");
 }
 
+/** A user message's text blocks, joined. */
+function textOf(message: Message): string {
+  return blocksOf(message.content).map((block) => (block.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n");
+}
+
+/**
+ * The mod's notification of finished workers in the request's newest user message (`WorkerBridge.offer`):
+ * the jobs it names. Claude Code's frame around a plugin's message is not part of it.
+ */
+export function workerNoticeOf(messages: unknown): { jobs: string[]; text: string } | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  const at = newestUserIndex(messages);
+  const m = messages[at] as Message | undefined;
+  return m?.role === "user" ? noticeIn(textOf(m)) : undefined;
+}
+
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
 function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, NativeCall> = new Map()): Turn | undefined {
   const m = message as Message | null;
+  // A worker notification the mod submitted: the router's own words inside it, never Claude Code's frame.
+  const notice = m?.role === "user" ? noticeIn(textOf(m)) : undefined;
+  if (notice) return { role: "user", text: notice.text };
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.
   if (m?.role === "system") {

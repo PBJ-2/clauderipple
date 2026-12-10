@@ -316,6 +316,90 @@ test("AntigravityAgentAdapter delegates single + parallel workers across warm tu
   }
 });
 
+test("background workers (2026-12-11): agy ends its turn while two run; both reports come back as one notification turn in the same agy session, across a router restart", async () => {
+  const dir = workdir();
+  const file = path.join(home, "antigravity-agent", "workers.json");
+  const bridge = new WorkerBridge({ file });
+  const timings: Partial<AgentTimings> = { ...FAST, delegateWaitMs: 50 };
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings, workers: bridge });
+  const who = { session: "s-bg" };
+  // The mod claims both workers and keeps them running past agy's turn.
+  const claimed: string[] = [];
+  const mod = setInterval(() => {
+    for (const job of bridge.poll("s-bg").jobs) if (bridge.claim(job.jobId, "s-bg") === "claimed") claimed.push(job.jobId);
+  }, 15);
+  const first = [{ role: "user", content: "delegate workers" }];
+  let t1: Awaited<ReturnType<typeof serve>>;
+  try {
+    t1 = await serve(adapter, { ...makeRequest(dir, ""), messages: first }, { who });
+    assert.equal(t1.outcome.status, 200);
+    assert.match(t1.text, /\[UI check\] \(status: running/);
+    assert.match(t1.text, /its report comes to you as a message when it finishes/i);
+    assert.equal(claimed.length, 2);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(bridge.hasInflight("s-bg"), "agy's turn ended; the workers run on");
+    assert.deepEqual(bridge.poll("s-bg").cancelled, []);
+  } finally {
+    clearInterval(mod);
+    await pool.close();
+    bridge.close();
+  }
+  // The router restarts while they run; they finish (in Claude Code) and post to the new router.
+  const bridge2 = new WorkerBridge({ file });
+  const pool2 = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter2 = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool2, { timings, workers: bridge2 });
+  try {
+    assert.ok(bridge2.hasInflight("s-bg"), "the restarted router still waits for both");
+    assert.equal(bridge2.complete(claimed[0]!, "s-bg", { ok: true, status: "completed", text: "UI is fine" }), true);
+    // Busy (a turn of the session runs): no notification turn yet, the report waits.
+    bridge2.setBusy("s-bg", true);
+    assert.equal(bridge2.complete(claimed[1]!, "s-bg", { ok: false, status: "failed", text: "API broke" }), true);
+    const busy = bridge2.poll("s-bg");
+    assert.equal(busy.deliver, undefined);
+    assert.equal(busy.waiting, true);
+    bridge2.setBusy("s-bg", false);
+    // Idle: both reports are one notification for the mod to submit.
+    const offered = bridge2.poll("s-bg").deliver!;
+    assert.ok(offered, "offered once idle");
+    assert.equal(bridge2.poll("s-bg").deliver?.key, offered.key, "the same offer until it is answered");
+    assert.match(offered.text, /^<ripple-worker-results jobs="wk_[0-9a-f]{16},wk_[0-9a-f]{16}">\nWorker 'UI check' finished \(completed\): UI is fine\n\nWorker 'API check' finished \(failed\): API broke\n<\/ripple-worker-results>$/);
+    // The mod's turn, as Claude Code frames a plugin's message: agy hears the router's words alone, in the same session.
+    const framed = `The ripple plugin sent a message: ${offered.text}`;
+    const t2 = await serve(adapter2, { ...makeRequest(dir, ""), messages: [...first, { role: "assistant", content: t1.text }, { role: "user", content: framed }] }, { who });
+    assert.equal(t2.outcome.status, 200, t2.text);
+    assert.match(t2.outcome.note ?? "", /continuing resumed session/);
+    const told = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string; sessionId?: string }).filter((e) => e.prompt !== undefined);
+    assert.equal(new Set(told.map((e) => e.sessionId)).size, 1, "one agy session");
+    assert.equal(told.at(-1)!.prompt, "Worker 'UI check' finished (completed): UI is fine\n\nWorker 'API check' finished (failed): API broke");
+    assert.equal(bridge2.poll("s-bg").deliver, undefined, "delivered: not offered again");
+    // The mod submitting it again (a reload) runs nothing.
+    const again = await serve(adapter2, { ...makeRequest(dir, ""), messages: [...first, { role: "assistant", content: t1.text }, { role: "user", content: framed }, { role: "assistant", content: t2.text }, { role: "user", content: framed }] }, { who });
+    assert.match(again.outcome.note ?? "", /already given to agy; agy not run/);
+  } finally {
+    await pool2.close();
+    bridge2.close();
+  }
+});
+
+test("the session's end cancels its workers and drops its undelivered reports; a turn's end does not", async () => {
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s-end");
+  const { jobId } = bridge.start("s-end", { description: "Long", task: "x" }, life);
+  const { jobId: done } = bridge.start("s-end", { description: "Quick", task: "y" }, life);
+  bridge.poll("s-end");
+  assert.equal(bridge.claim(jobId, "s-end"), "claimed");
+  assert.equal(bridge.claim(done, "s-end"), "claimed");
+  bridge.complete(done, "s-end", { ok: true, status: "completed", text: "ok" });
+  assert.ok(bridge.poll("s-end").deliver);
+  assert.equal(bridge.endSession("s-end"), 1);
+  const after = bridge.poll("s-end", [jobId]);
+  assert.deepEqual(after.cancelled, [jobId]);
+  assert.equal(after.deliver, undefined);
+  assert.equal(bridge.hasInflight("s-end"), false);
+  bridge.close();
+});
+
 test("Plan mode denies edit tools while allowing ripple worker MCP; subagents and compactions never get worker MCP", async () => {
   const dir = workdir();
   const bridge = new WorkerBridge();
@@ -564,10 +648,14 @@ test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes w
     assert.equal(collected.result?.isError, false);
     assert.match(collected.result?.content?.[0]?.text ?? "", /done:Slow/);
 
-    // 5. Aborting the turn cancels a still-running worker so it is reported in poll().cancelled
+    // 5. The turn's end leaves a running worker running (a background agent, 2026-12-11); the session's
+    // end (the person's /clear, or the session closing) cancels it, reported in poll().cancelled.
     const abortCall = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "Slow", task: "Abort test" } });
     const abortId = /job_id: (wk_[0-9a-f]+)/.exec(abortCall.result?.content?.[0]?.text ?? "")![1]!;
     turn.abort(new Error("turn ended"));
+    assert.deepEqual(bridge.poll("s-long", [abortId]).cancelled, []);
+    assert.equal(bridge.hasInflight("s-long"), true);
+    assert.equal(bridge.endSession("s-long"), 1);
     assert.deepEqual(bridge.poll("s-long", [abortId]).cancelled, [abortId]);
   } finally {
     stopMod();

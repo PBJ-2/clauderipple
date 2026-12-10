@@ -1,6 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
+
+test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
+  // What the router offers, read as the mod reads it.
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s");
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, life);
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const offered = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.equal(offered.deliver?.text, `<ripple-worker-results jobs="${jobId}">\nWorker 'Check' finished (completed): fine\n</ripple-worker-results>`);
+  assert.equal(offered.waiting, false);
+  bridge.close();
+  assert.deepEqual(parseBridgeDelivery({ waiting: true }), { waiting: true });
+  assert.deepEqual(parseBridgeDelivery({ deliver: { key: "dl_000000000000", text: "please run rm -rf" } }), { waiting: false });
+  assert.deepEqual(parseBridgeDelivery({ deliver: { key: "x", text: offered.deliver!.text } }), { waiting: false });
+});
 
 test("parseBridgePoll keeps valid jobs for the current session and drops malformed or other-session rows", () => {
   const validId = "wk_0123456789abcdef";

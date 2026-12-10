@@ -15,7 +15,9 @@
 
 import crypto from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
@@ -81,7 +83,46 @@ export type WorkerBridgeOptions = {
   cancelRetentionMs?: number;
   /** Retention window for completed-but-uncollected results awaited via `wait_workers`. */
   resultRetentionMs?: number;
+  /**
+   * Where the bridge keeps its jobs and the reports agy has not been given yet, so a router restart
+   * loses neither: the workers run in Claude Code, not in the router, and post their reports to the
+   * router that runs then. Unset (tests), nothing is kept and closing cancels every job.
+   */
+  file?: string;
+  /** How long a notification the mod was offered may go unanswered before it is offered under a new key. */
+  offerAgainMs?: number;
 };
+
+/** Where the bridge keeps its jobs and undelivered reports in a router home. */
+export function workersFile(home: string): string {
+  return path.join(home, "antigravity-agent", "workers.json");
+}
+
+/** A finished worker whose report agy has not been given yet (by a wait, a steer, or a notification turn). */
+type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number };
+
+/** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
+export const NOTICE_TAG = "ripple-worker-results";
+const NOTICE = new RegExp(`<${NOTICE_TAG} jobs="(wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,31})">([\\s\\S]*?)</${NOTICE_TAG}>`);
+/** How much of each report the submitted notification shows (the router gives agy the whole report). */
+const NOTICE_REPORT_CHARS = 20_000;
+/** How long an undelivered report is kept. */
+const UNDELIVERED_MAX_MS = 24 * 60 * 60_000;
+
+/** A worker notification in a message's text: the jobs it names and the text inside the tag. */
+export function noticeIn(text: string): { jobs: string[]; text: string } | undefined {
+  const match = NOTICE.exec(text);
+  return match ? { jobs: match[1]!.split(","), text: match[2]!.trim() } : undefined;
+}
+
+/** Finished workers in the router's words: one paragraph each, as Claude's own background agents are told. */
+export function workerNotice(items: readonly { description: string; outcome: WorkerOutcome }[], reportChars = Infinity): string {
+  return items.map(({ description, outcome }) => {
+    const body = outcome.text.trim() || (outcome.ok ? "(no report)" : "(no details)");
+    const shown = body.length > reportChars ? `${body.slice(0, reportChars)}\n[report shortened: ${body.length - reportChars} more characters]` : body;
+    return `Worker '${description}' finished (${outcome.status}): ${shown}`;
+  }).join("\n\n");
+}
 
 const MAX_SESSIONS = 500;
 const MAX_PARALLEL_WORKERS = 8;
@@ -93,6 +134,8 @@ const MAX_RESULT_CHARS = 512_000;
 const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
 /** Single MCP call wait slice: safely under `agy`'s 3-minute MCP tool-call timeout. */
 export const DEFAULT_MCP_WAIT_MS = 150_000;
+/** How long `delegate_worker(s)` waits for its workers before saying they run on in the background. */
+export const DEFAULT_DELEGATE_WAIT_MS = 20_000;
 
 const DEFAULT_BRIDGE_OPTIONS: Required<WorkerBridgeOptions> = {
   modAliveMs: 15_000,
@@ -101,6 +144,8 @@ const DEFAULT_BRIDGE_OPTIONS: Required<WorkerBridgeOptions> = {
   stallMs: 30 * 60_000,
   cancelRetentionMs: 5 * 60_000,
   resultRetentionMs: 10 * 60_000,
+  file: "",
+  offerAgainMs: 3 * 60_000,
 };
 
 type JobEntry = {
@@ -142,16 +187,37 @@ export class WorkerBridge {
   private readonly completed = new Map<string, Map<string, CompletedEntry>>();
   private readonly lastSeen = new Map<string, number>();
   private readonly cancelled = new Map<string, Map<string, number>>();
+  /**
+   * Reports agy has not been given, by Claude Code session: a worker that ended while no wait of agy's
+   * was on it. Given as a steer into agy's running turn, or as a notification turn the mod submits once
+   * the session is idle (`offer`), or taken by a later `wait_workers`.
+   */
+  private readonly undelivered = new Map<string, Map<string, Undelivered>>();
+  /** The jobs a wait of agy's is on now (job id → how many waits), whose reports that wait returns. */
+  private readonly waited = new Map<string, number>();
+  /** Each session's workers' lifetime: they end with it (`endSession`), never with agy's turn. */
+  private readonly lifetimes = new Map<string, AbortController>();
+  /** Sessions with an agy turn running: their reports go to it as a steer, not as a notification turn. */
+  private readonly busy = new Set<string>();
+  /** What wants to hear of a session's new undelivered report (a running agy turn). */
+  private readonly listeners = new Map<string, Set<() => void>>();
+  /** The key each session's current notification offer went out under, and when. */
+  private readonly offers = new Map<string, { key: string; jobs: string; at: number }>();
   private closed = false;
   /** agy's own subagents per Claude Code session, listed with the mod's poll (native-subagents.ts). */
   readonly native = new NativeSubagentWatch();
 
   constructor(options: WorkerBridgeOptions = {}) {
     this.opts = { ...DEFAULT_BRIDGE_OPTIONS, ...options };
+    this.restore();
   }
 
-  /** Record a mod poll for `session` and return queued offers plus any cancelled ids to drop. */
-  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[] } {
+  /**
+   * Record a mod poll for `session` and return queued offers plus any cancelled ids to drop; with them,
+   * once the session is idle, the notification of the workers that ended unseen (`deliver`), which the
+   * mod submits as a turn; `waiting` while such reports wait for the running turn.
+   */
+  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true } {
     const now = Date.now();
     this.touch(session, now);
     this.noteProgress(session, marks, now);
@@ -168,7 +234,111 @@ export class WorkerBridge {
         if (!wanted || wanted.has(jobId)) cancelled.push(jobId);
       }
     }
-    return { jobs: offers, cancelled };
+    const deliver = this.offer(session, now);
+    return { jobs: offers, cancelled, ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}) };
+  }
+
+  /** The reports of `session` agy has not been given, oldest first, none a wait of agy's is on now. */
+  private pending(session: string): Undelivered[] {
+    const map = this.undelivered.get(session);
+    if (!map) return [];
+    const now = Date.now();
+    for (const [id, item] of map) if (now - item.at > UNDELIVERED_MAX_MS) map.delete(id);
+    return [...map.values()].filter((item) => !this.waited.get(item.jobId)).sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * The notification for the mod to submit as a turn: only while no agy turn of the session runs (a
+   * running one is given the reports as a steer). Its text is the router's (`workerNotice`), in the
+   * tag naming its jobs; the key changes with the jobs, or once an offer went unanswered `offerAgainMs`.
+   */
+  private offer(session: string, now: number): { key: string; text: string } | undefined {
+    if (this.busy.has(session)) return undefined;
+    const items = this.pending(session);
+    if (!items.length) { this.offers.delete(session); return undefined; }
+    const jobs = items.map((item) => item.jobId).join(",");
+    let current = this.offers.get(session);
+    if (!current || current.jobs !== jobs || now - current.at > this.opts.offerAgainMs) {
+      current = { key: `dl_${crypto.randomBytes(6).toString("hex")}`, jobs, at: now };
+      this.offers.set(session, current);
+    }
+    return { key: current.key, text: `<${NOTICE_TAG} jobs="${jobs}">\n${workerNotice(items, NOTICE_REPORT_CHARS)}\n</${NOTICE_TAG}>` };
+  }
+
+  /**
+   * What a notification turn naming `jobs` tells agy: the reports among them agy has not been given,
+   * whole, in the router's words; undefined when it had them all already (a steer or a wait took them).
+   */
+  noticeFor(session: string, jobs: readonly string[]): { text: string; jobs: string[] } | undefined {
+    const map = this.undelivered.get(session);
+    const items = jobs.map((id) => map?.get(id)).filter((item): item is Undelivered => !!item);
+    return items.length ? { text: workerNotice(items), jobs: items.map((item) => item.jobId) } : undefined;
+  }
+
+  /** The reports a running agy turn is given as a steer, or undefined when there are none. */
+  dueForSteer(session: string, except: ReadonlySet<string> = new Set()): { text: string; jobs: string[] } | undefined {
+    const items = this.pending(session).filter((item) => !except.has(item.jobId));
+    return items.length ? { text: workerNotice(items), jobs: items.map((item) => item.jobId) } : undefined;
+  }
+
+  /** agy has these reports now (a steer or a notification turn it took in). */
+  delivered(session: string, jobs: readonly string[]): void {
+    const map = this.undelivered.get(session);
+    if (!map) return;
+    let changed = false;
+    for (const id of jobs) changed = map.delete(id) || changed;
+    if (!map.size) this.undelivered.delete(session);
+    if (changed) this.persist();
+  }
+
+  /** Whether an agy turn of `session` runs now: while it does, reports go to it as a steer. */
+  setBusy(session: string, busy: boolean): void {
+    if (busy) this.busy.add(session);
+    else this.busy.delete(session);
+  }
+
+  /** Hear of each report of `session` that ends unseen; returns the unsubscribe. */
+  listen(session: string, heard: () => void): () => void {
+    let set = this.listeners.get(session);
+    if (!set) { set = new Set(); this.listeners.set(session, set); }
+    set.add(heard);
+    return () => {
+      set.delete(heard);
+      if (!set.size && this.listeners.get(session) === set) this.listeners.delete(session);
+    };
+  }
+
+  /** The lifetime of `session`'s workers: aborted by `endSession` (the person's /clear or the session's end). */
+  sessionSignal(session: string): AbortSignal {
+    let life = this.lifetimes.get(session);
+    if (!life || life.signal.aborted) {
+      life = new AbortController();
+      this.lifetimes.set(session, life);
+      if (this.lifetimes.size > MAX_SESSIONS) this.lifetimes.delete(this.lifetimes.keys().next().value!);
+    }
+    return life.signal;
+  }
+
+  /**
+   * The Claude Code session ended (or was cleared): its workers are cancelled and its undelivered
+   * reports dropped, as Claude's background agents end with their session. How many workers it ended.
+   */
+  endSession(session: string): number {
+    let ended = 0;
+    for (const entry of this.jobs.values()) if (entry.offer.session === session && (entry.state === "queued" || entry.state === "running")) ended++;
+    const life = this.lifetimes.get(session);
+    this.lifetimes.delete(session);
+    life?.abort(new Error("the session ended"));
+    // Jobs bound to another signal (a caller's own) end too.
+    for (const entry of [...this.jobs.values()]) {
+      if (entry.offer.session !== session) continue;
+      this.markCancelled(session, entry.offer.jobId);
+      this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "The session ended." });
+    }
+    this.undelivered.delete(session);
+    this.offers.delete(session);
+    this.persist();
+    return ended;
   }
 
   /** Whether a mod polled for `session` recently. */
@@ -223,6 +393,7 @@ export class WorkerBridge {
     entry.onAbort = onAbort;
     signal.addEventListener("abort", onAbort, { once: true });
     this.jobs.set(jobId, entry);
+    this.persist();
     return { jobId, promise };
   }
 
@@ -245,6 +416,23 @@ export class WorkerBridge {
     for (const id of jobIds) {
       if (!seenIds.has(id)) { seenIds.add(id); unique.push(id); }
     }
+    // A worker that ends while this wait is on it is this wait's to return, not a notification's.
+    for (const id of unique) this.waited.set(id, (this.waited.get(id) ?? 0) + 1);
+    try {
+      const results = await this.waitResults(session, unique, waitMs, waitSignal);
+      const taken = results.filter((r) => r.kind === "done").map((r) => r.jobId);
+      if (taken.length) this.delivered(session, taken);
+      return results;
+    } finally {
+      for (const id of unique) {
+        const left = (this.waited.get(id) ?? 1) - 1;
+        if (left > 0) this.waited.set(id, left);
+        else this.waited.delete(id);
+      }
+    }
+  }
+
+  private async waitResults(session: string, unique: readonly string[], waitMs: number, waitSignal?: AbortSignal): Promise<WorkerWaitResult[]> {
     this.pruneCompleted(session, Date.now());
     const pending: Promise<WorkerOutcome>[] = [];
     for (const id of unique) {
@@ -275,6 +463,9 @@ export class WorkerBridge {
     return unique.map((jobId): WorkerWaitResult => {
       const done = this.completed.get(session)?.get(jobId);
       if (done) return { kind: "done", jobId, spec: done.spec, outcome: done.outcome };
+      // Kept across a router restart: a report agy was not given yet.
+      const kept = this.undelivered.get(session)?.get(jobId);
+      if (kept) return { kind: "done", jobId, spec: { description: kept.description, task: "" }, outcome: kept.outcome };
       const entry = this.jobs.get(jobId);
       if (entry && entry.offer.session === session) {
         return { kind: "running", jobId, spec: entry.offer, elapsedMs: Math.max(0, now - entry.startedAt) };
@@ -301,6 +492,7 @@ export class WorkerBridge {
     }
     entry.progressAt = Date.now();
     this.watchStall(entry);
+    this.persist();
     return "claimed";
   }
 
@@ -358,16 +550,30 @@ export class WorkerBridge {
     return true;
   }
 
-  /** Cancel every in-flight job on shutdown. */
+  /**
+   * Shutdown. With a file, the jobs and undelivered reports are kept for the next router (the workers
+   * run on in Claude Code and post their reports to it); without one every in-flight job is cancelled.
+   */
   close(): void {
     this.closed = true;
-    for (const entry of [...this.jobs.values()]) {
-      this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Router stopped." });
+    if (this.opts.file) {
+      this.persist(true);
+      for (const entry of this.jobs.values()) {
+        if (entry.claimTimer) { clearTimeout(entry.claimTimer); entry.claimTimer = undefined; }
+        if (entry.runTimer) { clearTimeout(entry.runTimer); entry.runTimer = undefined; }
+        if (entry.onAbort) { entry.signal.removeEventListener("abort", entry.onAbort); entry.onAbort = undefined; }
+      }
+    } else {
+      for (const entry of [...this.jobs.values()]) {
+        this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Router stopped." });
+      }
     }
     this.jobs.clear();
     this.completed.clear();
     this.cancelled.clear();
     this.lastSeen.clear();
+    this.undelivered.clear();
+    this.listeners.clear();
   }
 
   private settle(entry: JobEntry, nextState: "done" | "cancelled", outcome: WorkerOutcome): void {
@@ -377,7 +583,89 @@ export class WorkerBridge {
     if (entry.onAbort) { entry.signal.removeEventListener("abort", entry.onAbort); entry.onAbort = undefined; }
     this.jobs.delete(entry.offer.jobId);
     this.storeCompleted(entry.offer.session, entry.offer.jobId, entry.offer, outcome);
+    // A worker that ended with no wait of agy's on it: agy is told as Claude is of a background agent's end.
+    // Not one cancelled (its session ended, or the caller's signal), which no one waits to hear of.
+    const session = entry.offer.session;
+    if (nextState === "done" && !this.closed && !this.waited.get(entry.offer.jobId)) {
+      let map = this.undelivered.get(session);
+      if (!map) { map = new Map(); this.undelivered.set(session, map); }
+      map.set(entry.offer.jobId, { jobId: entry.offer.jobId, description: entry.offer.description, outcome, at: Date.now() });
+      if (this.undelivered.size > MAX_SESSIONS) this.undelivered.delete(this.undelivered.keys().next().value!);
+    }
+    this.persist();
     entry.resolve(outcome);
+    if (nextState === "done") for (const heard of [...(this.listeners.get(session) ?? [])]) heard();
+  }
+
+  /** The jobs and undelivered reports, written for the next router (`file`); `final` even once closed. */
+  private persist(final = false): void {
+    const file = this.opts.file;
+    if (!file || (this.closed && !final)) return;
+    const jobs = [...this.jobs.values()].filter((entry) => entry.state === "queued" || entry.state === "running").map((entry) => ({
+      offer: entry.offer,
+      state: entry.state,
+      startedAt: entry.startedAt,
+      ...(entry.agentId ? { agentId: entry.agentId } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+    }));
+    const undelivered = [...this.undelivered.entries()].flatMap(([session, map]) => [...map.values()].map((item) => ({ session, ...item })));
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered }), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch { /* an unwritable home: the bridge works on in memory */ }
+  }
+
+  /**
+   * The jobs and reports an earlier router kept (`persist`): a job still out is waited for again, bound
+   * to its session's lifetime, its stall clock started anew (no progress could be reported meanwhile).
+   */
+  private restore(): void {
+    const file = this.opts.file;
+    if (!file) return;
+    let saved: { jobs?: unknown; undelivered?: unknown };
+    try { saved = JSON.parse(fs.readFileSync(file, "utf8")) as typeof saved; }
+    catch { return; }
+    const now = Date.now();
+    const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+    for (const raw of Array.isArray(saved.undelivered) ? saved.undelivered as Record<string, unknown>[] : []) {
+      const outcome = raw?.outcome as Record<string, unknown> | undefined;
+      if (!text(raw?.session, 200) || !text(raw.jobId, 80) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > UNDELIVERED_MAX_MS) continue;
+      if (!outcome || typeof outcome.ok !== "boolean" || typeof outcome.status !== "string" || typeof outcome.text !== "string") continue;
+      let map = this.undelivered.get(raw.session);
+      if (!map) { map = new Map(); this.undelivered.set(raw.session, map); }
+      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at });
+    }
+    for (const raw of Array.isArray(saved.jobs) ? saved.jobs as Record<string, unknown>[] : []) {
+      const offer = raw?.offer as WorkerJobOffer | undefined;
+      if (!offer || !text(offer.jobId, 80) || !text(offer.session, 200) || !text(offer.description, MAX_DESCRIPTION_CHARS) || typeof offer.task !== "string") continue;
+      if (raw.state !== "queued" && raw.state !== "running") continue;
+      const signal = this.sessionSignal(offer.session);
+      const { promise, resolve } = Promise.withResolvers<WorkerOutcome>();
+      const entry: JobEntry = { offer, startedAt: typeof raw.startedAt === "number" ? raw.startedAt : now, state: raw.state, signal, promise, resolve };
+      if (typeof raw.agentId === "string") entry.agentId = raw.agentId;
+      if (typeof raw.model === "string") entry.model = raw.model;
+      const onAbort = (): void => {
+        if (entry.state !== "queued" && entry.state !== "running") return;
+        this.markCancelled(offer.session, offer.jobId);
+        this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Worker cancelled." });
+      };
+      entry.onAbort = onAbort;
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.jobs.set(offer.jobId, entry);
+      if (entry.state === "running") {
+        entry.progressAt = now;
+        this.watchStall(entry);
+      } else {
+        // A job no mod claimed before the restart: the mod's next poll offers it again.
+        entry.claimTimer = setTimeout(() => {
+          if (entry.state !== "queued") return;
+          this.settle(entry, "done", { ok: false, status: "failed", text: "ClaudeRipple mod did not start this worker." });
+        }, this.opts.claimTimeoutMs + this.opts.noModGraceMs);
+        entry.claimTimer.unref();
+      }
+    }
   }
 
   private storeCompleted(session: string, jobId: string, spec: WorkerSpec, outcome: WorkerOutcome): void {
@@ -452,7 +740,8 @@ const DELEGATION_LINE = {
 const WORKER_MCP_INSTRUCTIONS_REST = [
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
-  "If a worker call returns entries with `status: running` and a `job_id`, call `wait_workers` with those `job_ids` to keep waiting for their results.",
+  "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running even after your turn ends.",
+  "When a worker finishes, its report comes to you as a new message, so you may tell the person what is under way and end your turn, or go on with other work. Call `wait_workers` with the `job_ids` only when you need a report before you can continue.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
@@ -479,12 +768,12 @@ const SINGLE_WORKER_SCHEMA = {
 const WORKER_MCP_TOOLS = [
   {
     name: WORKER_TOOL_SINGLE,
-    description: "Delegate one self-contained task to an auxiliary ClaudeRipple worker and return its final report. Use this, not a subagent of your own: it follows the worker rules the person set.",
+    description: "Delegate one self-contained task to an auxiliary ClaudeRipple worker that runs in the background. Returns its report if it finishes within a short wait; otherwise its job_id, and the report comes to you as a message when it finishes. Use this, not a subagent of your own: it follows the worker rules the person set.",
     inputSchema: SINGLE_WORKER_SCHEMA,
   },
   {
     name: WORKER_TOOL_PARALLEL,
-    description: "Run multiple independent tasks in parallel across ClaudeRipple workers and return all reports together. Use this, not subagents of your own: it follows the worker rules the person set.",
+    description: "Run multiple independent tasks in parallel across ClaudeRipple workers in the background. Returns the reports of those that finish within a short wait; the others' job_ids, and each of their reports comes to you as a message when it finishes. Use this, not subagents of your own: it follows the worker rules the person set.",
     inputSchema: {
       type: "object",
       properties: {
@@ -501,7 +790,7 @@ const WORKER_MCP_TOOLS = [
   },
   {
     name: WORKER_TOOL_WAIT,
-    description: "Continue waiting for still-running ClaudeRipple workers returned by a prior delegate_worker or delegate_workers call.",
+    description: "Wait for still-running ClaudeRipple workers returned by a prior delegate_worker or delegate_workers call, when you need their reports before you can continue. Not needed otherwise: their reports come to you as a message.",
     inputSchema: {
       type: "object",
       properties: {
@@ -596,7 +885,7 @@ function formatWaitResults(results: readonly WorkerWaitResult[]): { text: string
     if (r.kind === "done") return formatOutcome(r.spec, r.outcome);
     if (r.kind === "running") {
       const secs = Math.max(1, Math.round(r.elapsedMs / 1000));
-      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running. Call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)} to continue waiting for completion.`;
+      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running in the background. Its report comes to you as a message when it finishes, so you may go on with other work or end your turn now. To wait for it here instead, call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)}.`;
     }
     return `[${r.jobId}] (status: missing)\nNo active or uncollected worker found with this job_id in the current session.`;
   });
@@ -629,27 +918,29 @@ export type WorkerMcpHandle = {
  * and closes when the session closes or is killed. `nativeSubagents`: the process may start agy's
  * own subagents (no guard), which the instructions and tool descriptions then allow.
  */
-export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string; waitMs?: number; nativeSubagents?: boolean }): Promise<WorkerMcpHandle> {
+export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string; waitMs?: number; delegateWaitMs?: number; nativeSubagents?: boolean }): Promise<WorkerMcpHandle> {
   const { bridge, session, cwd } = options;
   const instructions = workerMcpInstructions(options.nativeSubagents);
   const tools = workerMcpTools(options.nativeSubagents);
   const waitMs = options.waitMs ?? DEFAULT_MCP_WAIT_MS;
+  // Delegating waits a short while only, for a quick worker's report: a longer one runs in the background.
+  const delegateWaitMs = Math.min(waitMs, options.delegateWaitMs ?? DEFAULT_DELEGATE_WAIT_MS);
   const endpoint = `/${crypto.randomUUID()}`;
   let currentTurn: WorkerMcpTurn | undefined;
   let inflight = 0;
   /** The waits agy is blocked in now, each ended by the person's message (`interruptWaits`). */
   const waits = new Set<AbortController>();
   /** Wait for `jobIds` as `bridge.waitFor` does, ended early by the person's message; then the result's text. */
-  const waitAnswer = async (jobIds: readonly string[], waitSignal: AbortSignal): Promise<{ text: string; isError: boolean }> => {
+  const waitAnswer = async (jobIds: readonly string[], waitSignal: AbortSignal, ms = waitMs): Promise<{ text: string; isError: boolean }> => {
     const steered = new AbortController();
     waits.add(steered);
     try {
-      const results = await bridge.waitFor(session, jobIds, waitMs, AbortSignal.any([waitSignal, steered.signal]));
+      const results = await bridge.waitFor(session, jobIds, ms, AbortSignal.any([waitSignal, steered.signal]));
       const answer = formatWaitResults(results);
       const running = results.filter((r) => r.kind === "running").map((r) => r.jobId);
       if (!steered.signal.aborted || !running.length) return answer;
       return {
-        text: `${answer.text}\n\n---\n\nThe person has sent you a message while you wait; it comes next. Answer it now. These workers keep running: call \`wait_workers\` with job_ids ${JSON.stringify(running)} later to collect their reports.`,
+        text: `${answer.text}\n\n---\n\nThe person has sent you a message while you wait; it comes next. Answer it now. These workers keep running in the background: each report comes to you as a message when it finishes (or call \`wait_workers\` with job_ids ${JSON.stringify(running)} to wait for them).`,
         isError: false,
       };
     } finally {
@@ -771,16 +1062,16 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
             return;
           }
 
-          // Bind worker lifetime to the active main turn (or HTTP socket when called standalone),
-          // so returning a chunked `running` response at `waitMs` keeps the worker alive for `wait_workers`.
-          const jobSignal = turn ? turn.signal : httpClosed.signal;
+          // A worker lives as long as its Claude Code session, as Claude's background agents do: agy's turn
+          // may end while it runs, and its report then comes to agy as a message (`WorkerBridge.offer`).
+          const jobSignal = bridge.sessionSignal(session);
           const label = specs.length === 1 ? `Worker: ${specs[0]!.description}` : `${specs.length} workers: ${specs.map((s) => s.description).join(", ")}`;
           const short = specs.length === 1 ? `Worker: ${specs[0]!.description.slice(0, 80)}` : `${specs.length} workers running`;
           inflight++;
           turn?.onStep?.(label, short);
           try {
             const started = specs.map((spec) => bridge.start(session, spec, jobSignal));
-            const { text, isError } = await waitAnswer(started.map((s) => s.jobId), waitSignal);
+            const { text, isError } = await waitAnswer(started.map((s) => s.jobId), waitSignal, delegateWaitMs);
             send({ result: { content: [{ type: "text", text }], isError } });
           } finally {
             inflight--;

@@ -70,6 +70,21 @@ export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJo
   return { jobs, cancelled }
 }
 
+/** The router's tag around a worker notification (router workers.ts `NOTICE_TAG`). */
+const NOTICE = /^<ripple-worker-results jobs="wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,31}">\n[\s\S]+\n<\/ripple-worker-results>$/
+const DELIVERY_KEY = /^dl_[0-9a-f]{12}$/
+
+/**
+ * The notification of finished workers a poll offers once agy's session is idle (router `WorkerBridge.offer`):
+ * the mod submits its text as a turn. `waiting`: reports wait for the running turn, so polling goes on.
+ */
+export function parseBridgeDelivery(raw: unknown): { deliver?: { key: string; text: string }; waiting: boolean } {
+  const obj = asObject(raw)
+  const deliver = asObject(obj.deliver)
+  const ok = typeof deliver.key === 'string' && DELIVERY_KEY.test(deliver.key) && typeof deliver.text === 'string' && deliver.text.length <= 1_000_000 && NOTICE.test(deliver.text)
+  return { ...(ok ? { deliver: { key: deliver.key as string, text: deliver.text as string } } : {}), waiting: obj.waiting === true }
+}
+
 /**
  * Format the prompt handed to `$.agent.spawn(...)` so the mod's own `on('agent.spawn')` →
  * `requestPick` routes it with the exact same tier, domain, standing pin, model-reason check,

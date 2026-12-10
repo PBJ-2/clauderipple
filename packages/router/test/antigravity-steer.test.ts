@@ -700,8 +700,11 @@ test("\"send now\" keeps the turn's delegated workers: the hold does not cancel 
     await serve(adapter, request(cwd, [merged]), { abortAfterMs: 1_200 });
     assert.equal(completed, true, "the worker finished: it was never cancelled");
     assert.deepEqual(cancelled, []);
-    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working"]);
+    // The person's words freed agy's wait; the worker ending after that is told into the running prompt
+    // as a steer, in the router's words (2026-12-11), as Claude hears of a background agent's end.
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working", "Worker 'Review patch' finished (completed): WORKER_DONE"]);
     assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was not cancelled by the resend");
+    await waitFor(() => bridge.dueForSteer("s-1") === undefined);
     await pool.steerStop(MAIN);
     await waitFor(() => pool.turns.size === 0);
   } finally {

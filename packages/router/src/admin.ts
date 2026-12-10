@@ -2651,7 +2651,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         sendJson(res, result.status, result.body);
         return;
       }
-      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result") {
+      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end") {
         // Antigravity main-session worker delegation: the mod polls queued worker jobs for its
         // session, claims each before spawning `$.agent.spawn`, and posts the consumed report back.
         res.setHeader("cache-control", "no-store");
@@ -2662,6 +2662,18 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         if (!bridge) { sendJson(res, 404, { error: "worker bridge unavailable" }); return; }
         const sessionOk = (v: unknown): v is string => typeof v === "string" && v.length >= 1 && v.length <= 200;
         const jobIdOk = (v: unknown): v is string => typeof v === "string" && /^wk_[a-f0-9]{16}$/.test(v);
+        if (pathname === "/api/mod/worker-jobs/end") {
+          // The person's /clear or the session's end: its workers end with it, as Claude's background agents do.
+          if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          let session: unknown;
+          try { session = (JSON.parse((await readBody(req, 4096, new Error("worker job body too large"))).toString("utf8")) as { session?: unknown })?.session; }
+          catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          if (!sessionOk(session)) { sendJson(res, 400, { error: "invalid session" }); return; }
+          const ended = bridge.endSession(session);
+          if (ended) deps.log.info(`agy workers: session ${session.slice(0, 8)} ended; ${ended} worker(s) cancelled`);
+          sendJson(res, 200, { ended });
+          return;
+        }
         if (pathname === "/api/mod/worker-jobs") {
           if (method !== "GET") { sendJson(res, 405, { error: "method not allowed" }); return; }
           const params = new URL(url, "http://127.0.0.1").searchParams;
