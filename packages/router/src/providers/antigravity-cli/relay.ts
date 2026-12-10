@@ -689,12 +689,23 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
 
 const RELAY_NAMES = new Set<string>([...RELAY_TOOL_NAMES, RELAY_WAIT_TOOL]);
 
-/** Whether an agy permission request is for the router's own app-tool MCP server (Claude Code asks the person itself). */
-export function isRelayMcpPermission(request: RequestPermissionRequest): boolean {
-  const raw = request.toolCall?.rawInput as Record<string, unknown> | undefined;
-  if (raw && typeof raw === "object" && raw.ServerName === RELAY_MCP_NAME && typeof raw.ToolName === "string" && RELAY_NAMES.has(raw.ToolName)) return true;
-  const title = request.toolCall?.title;
-  return typeof title === "string" && title.startsWith("MCP Tool ") && RELAY_NAMES.has(title.slice("MCP Tool ".length));
+/** Whether agy's input for a call names the router's app-tool server and one of its tools. */
+function namesRelayServer(raw: unknown): boolean {
+  const input = raw as Record<string, unknown> | null | undefined;
+  return !!input && typeof input === "object" && input.ServerName === RELAY_MCP_NAME && typeof input.ToolName === "string" && RELAY_NAMES.has(input.ToolName);
+}
+
+/**
+ * Whether an agy permission request is for the router's own app-tool MCP server (Claude Code asks the
+ * person itself). Only agy's own naming of the server counts: the request's input, or (`known`) what
+ * agy's tool call with the same id said. Never the display title: another configured MCP server with a
+ * tool of the same name has the same "MCP Tool <name>" title (red-team 2026-12-10).
+ */
+export function isRelayMcpPermission(request: RequestPermissionRequest, known?: { rawInput?: unknown }): boolean {
+  const own = request.toolCall?.rawInput as Record<string, unknown> | null | undefined;
+  // A request that names a server itself is judged by that name alone.
+  if (own && typeof own === "object" && "ServerName" in own) return namesRelayServer(own);
+  return namesRelayServer(known?.rawInput);
 }
 
 // ---- After the turn is gone, and in a replay -------------------------------------------------------

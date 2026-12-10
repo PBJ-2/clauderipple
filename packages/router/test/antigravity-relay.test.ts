@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
 import { offeredTools } from "../src/providers/antigravity-cli/cards.ts";
-import { isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
+import { isRelayMcpPermission, isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
 import { compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 import { restartReport } from "../src/restart-wait.ts";
@@ -362,6 +362,18 @@ test("a relayed result in the same message as the compaction instruction keeps i
   assert.match(told, /Your publish_page call finished: /);
   assert.match(told, /https:\/\/claude\.ai\/artifact\/s1/);
   assert.match(told, /"version": "v7"/);
+});
+
+test("agy's permission request is auto-allowed only when it names the claude_app server, never by its title", () => {
+  const ask = (toolCall: Record<string, unknown>) => ({ sessionId: "s", toolCall: { toolCallId: "c1", ...toolCall }, options: [] }) as unknown as Parameters<typeof isRelayMcpPermission>[0];
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool send_to_session", rawInput: { ServerName: "claude_app", ToolName: "send_to_session" } })), true);
+  // Another configured MCP server with a tool of the same name: same title, not ours.
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool send_to_session", rawInput: { ServerName: "mail", ToolName: "send_to_session" } })), false);
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool send_to_session" })), false, "a title alone is not enough");
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool read_browser_page", rawInput: { ServerName: "claude_app", ToolName: "delete_everything" } })), false);
+  // The request repeats no input, but agy's tool call with the same id named our server.
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool send_to_session" }), { rawInput: { ServerName: "claude_app", ToolName: "send_to_session" } }), true);
+  assert.equal(isRelayMcpPermission(ask({ title: "MCP Tool send_to_session" }), { rawInput: { ServerName: "mail", ToolName: "send_to_session" } }), false);
 });
 
 test("message bodies reach the real tool as agy wrote them: indentation and line breaks kept", () => {

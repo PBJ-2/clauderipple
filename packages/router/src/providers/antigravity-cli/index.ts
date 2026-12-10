@@ -1383,7 +1383,7 @@ export class AntigravityAgentAdapter {
       if (compaction) return "deny";
       if (mode === "auto") return "allow";
       // The app's own tools: Claude Code asks the person itself, with its own permission prompt.
-      if (isWorkerMcpPermission(request) || isRelayMcpPermission(request)) return "allow";
+      if (isWorkerMcpPermission(request) || isRelayMcpPermission(request, known)) return "allow";
       // As before this change where no card can ask: the person's mode only asks where one can.
       if (mode === "default" || mode === "accept-edits") return { ask: "allow" };
       if (mode !== "plan") return "deny";
