@@ -71,7 +71,7 @@ beforeEach(() => {
   delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
 });
 
-type LogEntry = { pid: number; event?: string; method?: string; sessionId?: string; cwd?: string; mcpServers?: unknown; value?: string; modeId?: string; prompt?: string; images?: number; mode?: string; permission?: string; violation?: string; argv?: string[] };
+type LogEntry = { pid: number; event?: string; method?: string; sessionId?: string; cwd?: string; mcpServers?: unknown; value?: string; modeId?: string; prompt?: string; images?: number; model?: string; effort?: string; mode?: string; permission?: string; violation?: string; argv?: string[] };
 const agyLog = (): LogEntry[] => fs.existsSync(path.join(state, "log.jsonl")) ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as LogEntry) : [];
 
 function workdir(): string {
@@ -3834,6 +3834,28 @@ test("agy's plan becomes Claude Code's plan approval card; approval leaves plan 
     const next = await serve(adapter, planning(cwd, [...approved, assistant(answer(done.text)), user("hello")]));
     assert.match(next.outcome.note!, /continuing warm session/);
     assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a model and effort switched at the plan's approval: agy implements the plan on the new ones", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const { card, history } = await toPlanCard(adapter, cwd, [planModeTurn("plan card", file)]);
+    const uses = planUses(card.text);
+    const before = prompts().at(-1)!;
+    const approved = [...history, cardMessage(card.text), planResults(uses, { text: approvedText(file, PLAN_V1) }, file)];
+    const done = await serve(adapter, planning(cwd, approved), { model: "agy-claude-opus-5-5", effort: "low" });
+    assert.equal(stopReason(done.text), "end_turn", done.text);
+    const implementing = prompts().at(-1)!;
+    assert.equal(implementing.prompt, "I approved your plan. Go ahead and implement it.");
+    assert.deepEqual([before.model, before.effort], ["gemini-4-neon", "high"], "the plan ran on the old ones");
+    assert.deepEqual([implementing.model, implementing.effort], ["claude-opus-5-5", "low"]);
+    assert.equal(info(done.text).replay, false, "the same agy session");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();

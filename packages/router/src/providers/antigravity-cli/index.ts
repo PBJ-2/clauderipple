@@ -843,7 +843,7 @@ type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void 
 
 /** What wakes a turn waiting on a card's result. */
 type Wake =
-  | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; replies: QuestionReply[]; segment: Segment; /** A "send now" resend: what it added. */ added?: { text: string; images: ContentBlock[] } }
+  | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; replies: QuestionReply[]; segment: Segment; /** A "send now" resend: what it added. */ added?: { text: string; images: ContentBlock[] }; /** The answering request's model and effort. */ chosen?: Chosen }
   | { kind: "abandon"; reason: string; acknowledge: boolean };
 
 /**
@@ -851,13 +851,16 @@ type Wake =
  * answers map back onto agy's schema, and how it is woken. `answer` is undefined once the turn was
  * woken already.
  */
+/** The model and effort a request asked for (the person may switch either while a card is out). */
+type Chosen = { model: string; effort: string | undefined };
+
 type PendingQuestion = QuestionWait & {
   readonly mapping?: QuestionMapping;
   /** `messagesHash` of the request whose response carried the card: the same request again is a retry. */
   readonly askedBy: string;
   /** A held turn (`Asked.held`): what Claude Code's "send now" resend of the left request added, if `json` is one. */
   resent?(json: Record<string, unknown>, who: AgentRequest): { text: string; images: ContentBlock[] } | undefined;
-  answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, replies: QuestionReply[], added?: { text: string; images: ContentBlock[] }): Promise<AgyOutcome> | undefined;
+  answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, replies: QuestionReply[], added?: { text: string; images: ContentBlock[] }, chosen?: Chosen): Promise<AgyOutcome> | undefined;
   /** The card's response written again (the same id, text and questions) for a retry whose first response was lost. */
   reissue(res: http.ServerResponse, json: Record<string, unknown>): AgyOutcome;
   /**
@@ -1296,7 +1299,7 @@ export class AntigravityAgentAdapter {
       const held = this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined;
       const added = held?.held ? held.resent?.(json, who) : undefined;
       if (held && added) {
-        const resumed = held.answer(res, json, who, [], added);
+        const resumed = held.answer(res, json, who, [], added, { model, effort });
         if (resumed) return resumed;
       }
     }
@@ -1313,7 +1316,7 @@ export class AntigravityAgentAdapter {
       // any client that left) and runs as before.
       const added = waiting.resent?.(json, who);
       if (added) {
-        const resumed = waiting.answer(res, json, who, [], added);
+        const resumed = waiting.answer(res, json, who, [], added, { model, effort });
         if (resumed) return resumed;
       } else await waiting.abandon("a new message came instead of Claude Code's \"send now\" resend", false);
     } else if (waiting) {
@@ -1328,7 +1331,7 @@ export class AntigravityAgentAdapter {
       if (!result && waiting.task && compactionContinuation(json.messages)) {
         const taken = waiting.listOnly ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
         this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the task card's result (card ${waiting.toolUseId}); agy's turn goes on`);
-        const answered = waiting.answer(res, json, who, taken);
+        const answered = waiting.answer(res, json, who, taken, undefined, { model, effort });
         if (answered) return answered;
       }
       // Words or images beside a card's result mean the person stopped it and wrote: the card is
@@ -1348,7 +1351,7 @@ export class AntigravityAgentAdapter {
       const steerSendNow = !!result && isSteerToolId(result.toolUseId) && !result.isError && sent && !interruptNoted(json.messages);
       const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && (result.isError || isPlanToolId(result.toolUseId))));
       if (result && !closes) {
-        const answered = waiting.answer(res, json, who, mine);
+        const answered = waiting.answer(res, json, who, mine, undefined, { model, effort });
         if (answered) return answered;
       } else {
         // Claude Code ran a task card's calls whatever the person wrote beside the result: what it did is
@@ -1648,7 +1651,7 @@ export class AntigravityAgentAdapter {
     segment: Segment,
   ): Promise<AgyOutcome> {
     const t0 = Date.now();
-    const agyModel = agyModelId(model);
+    let agyModel = agyModelId(model);
     const compaction = "compaction" in work;
     /** A compaction agy does in the conversation's own session (decided once the conversation is locked). */
     let inSession = false;
@@ -2450,9 +2453,9 @@ export class AntigravityAgentAdapter {
               return addedAfter(heldFor.cut, againJson.messages);
             },
           } : {}),
-          answer: (answerRes, answerJson, who, replies, added) => {
+          answer: (answerRes, answerJson, who, replies, added, chosen) => {
             const next = Promise.withResolvers<AgyOutcome>();
-            if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, replies, segment: { deliver: next.resolve, fail: next.reject }, ...(added ? { added } : {}) })) return undefined;
+            if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, replies, segment: { deliver: next.resolve, fail: next.reject }, ...(added ? { added } : {}), ...(chosen ? { chosen } : {}) })) return undefined;
             // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`). The
             // person's verdict on a plan goes to agy as a new prompt (after its mode is set), which agy may
             // never take in: like a late answer, it is recorded as taken only once agy has that prompt.
@@ -2582,6 +2585,15 @@ export class AntigravityAgentAdapter {
         }
         res = woke.res;
         json = woke.json;
+        // The plan's verdict starts agy's implementation as a new prompt (`approve`, then the approved
+        // prompt): it runs on the model and effort the person chose by then, as a Claude turn after a
+        // /model switch at the approval would. Mid-prompt answers leave agy's running prompt as it is.
+        if (asked.plan && woke.chosen && (woke.chosen.model !== model || woke.chosen.effort !== effort)) {
+          this.log.info(`agy ${this.name}: the plan's verdict came on model=${agyModelId(woke.chosen.model)} effort=${woke.chosen.effort ?? "-"}; agy's implementation runs on it`);
+          model = woke.chosen.model;
+          agyModel = agyModelId(model);
+          effort = woke.chosen.effort;
+        }
         // The turn's own work object (made for it by `handle`) now describes the answering request.
         if (!("compaction" in work)) {
           work.history = historyOf(json.messages);
