@@ -1,5 +1,160 @@
 # Changelog
 
+## 0.12.82 — 2026-12-11
+
+### Added
+
+- **The Antigravity agent answers the Code tab, so Gemini works like a Claude session.** Add an
+  "Antigravity agent" connection and its Gemini models appear in the app's model picker, Model
+  Links, the main and worker slots and the compaction choices. Each turn is one message to the
+  unmodified Antigravity agent through the official `agy acp`: it does the work in the session's
+  folder with its own tools, and Claude Code shows its streamed answer. Nothing of Claude Code's
+  own prompt or tool text is sent to Antigravity. It replaces both the Antigravity CLI (ACP) model
+  route and the `agy -p` worker delegate; the provider type and its `agy-` model ids are unchanged,
+  so no config migration is needed.
+- **One Claude Code conversation stays one Antigravity conversation for life.** A model or effort
+  switch, a router restart, a rewind or edit, another model's turns in between, a compaction and a
+  stop with Esc all continue the same agy session and tell it in plain words what changed, where
+  every one of them used to replay the whole history into a fresh session and lose what agy had
+  worked out. A conversation switched over from Claude brings the tool work Claude already did. A
+  Claude Code compaction is written by agy from its own memory and followed by agy's own `/compact`,
+  so the context stays small without agy forgetting the work.
+- **Antigravity's questions, plans, permissions and task lists appear as Claude Code's own cards.**
+  A question agy asks becomes the question card, a plan it writes in plan mode becomes the plan
+  approval card (a rejection's words go back to agy), and a permission request shows the whole
+  command, where it runs, or the change it would make. Its task list shows as the task card. Agy
+  follows the permission mode you set on any route: dontAsk denies what would ask, and a mode it
+  cannot read makes it ask instead of approving. An answer that arrives after a restart still
+  reaches the same agy session.
+- **A running Antigravity turn shows what it is doing.** Agy's thoughts and progress stream into the
+  thinking block as they happen, the current step is one live line under the chat, a finished
+  command shows its exit code and the tail of its output, and an edit shows the file, the counts
+  and the changed lines. Each of agy's model calls gets a request-log row of its own, the band reads
+  the turn's cache share and rate from them, the limits rows show the Gemini plan's five-hour and
+  weekly windows, and Claude Code's session title is answered with the title agy gave the session.
+- **Antigravity delegates to your workers, which keep running in the background.** A delegated
+  worker now lives as long as the session, like Claude's own background agents: agy waits briefly
+  for a quick report, may then end its turn, and each report comes back as a message that wakes it.
+  A worker is stopped only after 30 minutes with no progress, not after 30 minutes in all, and says
+  so. The person's own message ends agy's wait without stopping the workers, and "send now" no
+  longer cancels them. A report is kept until agy, or another model after a switch, has actually
+  read it, and a notification names at most 32 reports at a time.
+- **A message typed during an Antigravity turn steers it.** Claude Code hands a queued message to a
+  model only beside a tool result, which an agy turn never makes, so the message used to wait for
+  the whole turn and "send now" replayed the conversation. The mod now opens a steer point; the
+  message and its images reach the running turn exactly once, through retries and a cut, and a Stop
+  cancels agy at once whatever card is out.
+- **The phone's Send Now steers a running Claude app turn.** A message sent from the phone during a
+  turn used to wait in the host's queue until the turn ended. When the session's mod can steer, the
+  host now offers it into the running turn at once, dated by the tap; a Stop that stands wins, and
+  an offer nobody takes still waits for the turn as before.
+- **Files and images go both ways with Antigravity.** An `@` file or an attached document reaches
+  agy as a path on the computer that runs the router, and one it cannot take is refused by name
+  instead of being dropped silently. Images agy makes are shown in the conversation through the
+  app's own SendUserFile, and the phone gets them too. A file agy links outside the session's
+  folders is copied into the session's scratchpad so the app's file pane can open it; credentials,
+  key files and the router's own folders are never copied.
+- **Antigravity follows your CLAUDE.md files.** The global, project and nested CLAUDE.md files and
+  the auto-memory index reach agy once per session, and again in the next prompt when one changes.
+  Only the file contents are sent, never Claude Code's own wrapper text, and text inside a tool
+  result is never promoted to an instruction.
+- **Antigravity can use the Claude app's tools through Claude Code.** Agy gets a `claude_app` tool
+  server with the router's own descriptions: list and read sessions, message another session, start
+  one, publish an artifact, show a pane, open the app's browser. Claude Code runs the real tool with
+  its own permission prompt and only the result goes back to agy. A long wait answers "still
+  waiting" and agy collects it later, so a turn does not hit agy's 180-second tool limit.
+- **A setting lets Antigravity run its own subagents.** In the Antigravity agent form,
+  "Allow Antigravity's own subagents" (off by default, in every dashboard language) lifts the guard
+  that refused agy's `invoke_subagent`. They are not in the Claude app's Agents list, so each shows
+  in the ClaudeRipple Agents panel with its role, model, state, elapsed time, tool count and report.
+- **A message from the phone can start a real Claude app session.** A text-first create on the phone
+  asks a Claude app session's mod to start the session itself, with the parent's model, effort and
+  mode, so one conversation no longer has two writers in turn. A launch runs once: an offer that is
+  claimed and answered with nothing is reported as unknown and never started again, and one nobody
+  claims falls back to the earlier path.
+- **The phone shows what a desktop session is doing right now.** The session's mod reports its
+  turn's live state to the host, so the phone's list and the conversation show a running line with
+  its clock ("Reading notes.md"), a tool's duration and end before the transcript catches up, and
+  Antigravity's thinking as it streams. Phones without the feature are unchanged, and the browser
+  client draws all of it.
+- **A message another Claude app session sent says so on the phone.** It shows the sender's words
+  with a label naming the sender, and whether it came from a nested session or a peer, instead of
+  being dropped or shown as the engine's raw wrapper. A record of a kind the host does not know now
+  shows as a plain item, and a broken record no longer stops the rest of the transcript.
+- **The host checks Claude Code's plugin API after each update.** It compares the part the mod
+  relies on with a reviewed snapshot, classes a change as cosmetic, additive or breaking, and shows
+  the result to phones as an optional compatibility notice. The check never stops the host.
+
+### Changed
+
+- **The Antigravity CLI (ACP) model route is retired.** Requests on that route started failing
+  with 429 and the route no longer works; the Antigravity agent replaces it. A provider that still has it
+  saved shows it labelled retired, and the help points to the Antigravity agent.
+- **A side request the Antigravity agent declines goes to the small/fast slot.** Titles, suggestions
+  and summaries (about four per turn) used to answer 400 and turn the band's logo red. They now go
+  to the slot's model, once, and are logged as a fallback; a Claude model linked straight to the
+  agent keeps those requests on Claude.
+- **`clauderipple restart` waits for running Antigravity turns.** The router drains at once on any
+  shutdown, as before. The command waits up to 30 minutes for an agy turn to finish, printing
+  progress, and `--force` skips it. A restart that agy's own background command asks for does not
+  wait on its own turn, and an older router that cannot report turns restarts without waiting.
+- **A Claude app session's phone list follows the app's own state while it is fresh.** The app's
+  mod reports its session rows, and the title, status, archive flag, pin and group come from the
+  fresh row, so the phone and the desktop sort by one standard. Older phones and stale rows keep
+  the file-based state, and a session's review mark follows the app's unread dot instead of the
+  host's own finished mark.
+- **A new session's band and an Antigravity chat are quieter.** A session started with `/clear` is
+  not drawn paused from the model its command names, keeps its dark ground before the first message,
+  and an Antigravity chat shows no cache timer, keep-warm control or cold card, since there is no
+  Claude cache to keep warm.
+
+### Fixed
+
+- **A phone Stop no longer makes the next messages fail.** A Stop through Remote Control left a
+  standing Stop that dropped every later message until someone typed in the app. A Claude app
+  session now stops through the mod's own abort, a message the engine refuses for a standing Stop
+  waits as "stopped", and a mod that fails three messages in a row waits as unhealthy instead of
+  being handed more.
+- **Messages from the phone are never lost or sent twice.** A failed send says why, the host logs
+  every offer, claim and result, a message whose delivery is unknown is never run again, Send Now
+  answers with the mod's real result before the phone gives up, and "queued" is said only for a
+  message that waits.
+- **A mode or model change from the phone is confirmed before it is shown.** The host answers
+  "applied" only once the mod reports the new mode, otherwise "unknown" with the mode in force, and
+  says so with its own code when Remote Control is off.
+- **A Code-tab `/clear` no longer breaks the phone's list.** The new conversation is listed at once
+  instead of after the 30-second scan, the cleared one is never listed as the session, repeated
+  clears keep one row, and a queued `/clear` never forks the session.
+- **Files from a session's scratchpad reach the phone again.** The CLI's scratchpad moved to a path
+  the host did not trust, so Claude's screenshots and Antigravity's deliverables never arrived. The
+  host now learns the folder from the session's own transcript and trusts only the CLI's shape.
+- **A routine's run stays under Routines on the phone, and the phone's context gauge for an
+  Antigravity session reads agy's own context.** The gauge matches the desktop band.
+- **The phone's session list hides a masked value past an escaped quote.** A masked value with a
+  quote inside it no longer showed its tail to a list watcher.
+- **The menu-bar app relaunches after an in-place update.** The tray re-read its version from disk,
+  so an `npm install` under it made it report the new version and keep running old code. It now
+  keeps the version it started with.
+- **A router restart no longer cuts an Antigravity turn it did not need to.** A turn waiting for
+  your answer, an overdue task card, an app-tool call and a background command no longer hold a
+  restart up, and a card, a saved plan or a late answer survives a restart and a dropped
+  connection.
+- **A cut Antigravity turn resumes instead of replaying.** After a restart, a watchdog stop or Esc,
+  Claude Code's resume note or your next message continues the same agy session with the task told
+  again, and a retry of an ordinary request is never run twice. A failure after agy only read
+  files says nothing was changed and may be retried.
+- **Antigravity runs where the session runs.** A worktree-isolated agent works in its worktree and
+  not the parent checkout, an agy turn with no environment block finds its folder in its own
+  transcript, and a Code-tab session on another computer is refused with a clear message instead of
+  running in the router's copy of its folder.
+- **A question card's answer reaches agy exactly once.** An answer resent with your words beside it,
+  an image sent after the card closed, an answer after a compaction, and agy dying while the card
+  is open are each handled, and a card is withdrawn only when a real turn goes to another model.
+- **Antigravity's plan mode can look and write its plan.** Reads and edits inside agy's own plan
+  folder are allowed, the plan's text is shown, an edit is judged by its real path, a plan card
+  appears only after Claude Code saved the plan, and an approved plan runs on the model and effort
+  chosen at the approval.
+
 ## 0.12.48 — 2026-12-02
 
 ### Added
