@@ -20,6 +20,30 @@ test("parseBridgeDelivery takes the router's own worker notification and nothing
   assert.deepEqual(parseBridgeDelivery({ deliver: { key: "x", text: offered.deliver!.text } }), { waiting: false });
 });
 
+test("33 finished reports go out as a batch of 32 the mod accepts, then the last one (red-team 2026-12-11)", () => {
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s");
+  const ids: string[] = [];
+  for (let i = 0; i < 33; i++) {
+    const { jobId } = bridge.start("s", { description: `Job ${i}`, task: "x" }, life);
+    ids.push(jobId);
+  }
+  bridge.poll("s");
+  for (const id of ids) {
+    bridge.claim(id, "s");
+    bridge.complete(id, "s", { ok: true, status: "completed", text: "fine" });
+  }
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.ok(first.deliver, "the mod accepts the first batch");
+  const named = /jobs="([^"]+)"/.exec(first.deliver!.text)![1]!.split(",");
+  assert.equal(named.length, 32);
+  bridge.delivered("s", named);
+  const second = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.ok(second.deliver);
+  assert.deepEqual(/jobs="([^"]+)"/.exec(second.deliver!.text)![1]!.split(","), ids.filter((id) => !named.includes(id)));
+  bridge.close();
+});
+
 test("parseBridgePoll keeps valid jobs for the current session and drops malformed or other-session rows", () => {
   const validId = "wk_0123456789abcdef";
   const cancelledId = "wk_fedcba9876543210";

@@ -103,7 +103,9 @@ type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome;
 
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
-const NOTICE = new RegExp(`<${NOTICE_TAG} jobs="(wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,31})">([\\s\\S]*?)</${NOTICE_TAG}>`);
+/** How many finished workers one notification names at most (the mod's `parseBridgeDelivery` allows as many). */
+export const NOTICE_MAX_JOBS = 32;
+const NOTICE = new RegExp(`<${NOTICE_TAG} jobs="(wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,${NOTICE_MAX_JOBS - 1}})">([\\s\\S]*?)</${NOTICE_TAG}>`);
 /** How much of each report the submitted notification shows (the router gives agy the whole report). */
 const NOTICE_REPORT_CHARS = 20_000;
 /** How long an undelivered report is kept. */
@@ -255,7 +257,9 @@ export class WorkerBridge {
    */
   private offer(session: string, now: number): { key: string; text: string } | undefined {
     if (this.busy.has(session)) return undefined;
-    const items = this.pending(session);
+    // At most as many reports as the tag may name (the mod and `noticeIn` refuse more): the rest wait for the
+    // next batch (red-team 2026-12-11: 33 finished reports blocked every notification of the session).
+    const items = this.pending(session).slice(0, NOTICE_MAX_JOBS);
     if (!items.length) { this.offers.delete(session); return undefined; }
     const jobs = items.map((item) => item.jobId).join(",");
     let current = this.offers.get(session);
