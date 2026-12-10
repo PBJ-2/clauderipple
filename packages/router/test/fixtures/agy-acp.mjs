@@ -464,6 +464,17 @@ async function plainAgent() {
             }, 200);
             break;
           }
+          // "fail-steer": agy takes the steer (the running prompt ends), then fails it without a word, and
+          // fails the prompt after it too (the router's retry): the turn fails with the steer never had.
+          if (fs.existsSync(path.join(state, "fail-steer"))) {
+            fs.rmSync(path.join(state, "fail-steer"));
+            fs.writeFileSync(path.join(state, "fail-next"), "");
+            running = undefined;
+            answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+            log({ steerFailed: text });
+            setTimeout(() => fail(id, { code: -32603, message: "Internal error: the steer failed" }), 50);
+            break;
+          }
           running = undefined;
           answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
           log({ steered: text, images });
@@ -479,6 +490,12 @@ async function plainAgent() {
             running = undefined;
             answer(id, { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2 } });
           }, 50);
+          break;
+        }
+        if (fs.existsSync(path.join(state, "fail-next"))) {
+          fs.rmSync(path.join(state, "fail-next"));
+          log({ promptFailed: text });
+          fail(id, { code: -32603, message: "Internal error: the prompt failed" });
           break;
         }
         // `/compact <instructions>` is agy's /compact too.

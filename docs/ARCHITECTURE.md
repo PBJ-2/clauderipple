@@ -3619,26 +3619,47 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     ended, opens nothing. Red-team round 1 (2026-12-10): a time mark set at the steer dropped a second
     message queued while the first point was out.
   - *Steer.* From the result's request only the person's words between Claude Code's fixed opening and
-    closing sentences, and the images beside the result, are taken (`queuedWords`). A note is read by its
-    whole structure from both ends (`bareNotes`, `reminderNotes`): one or more whole notes, each its
-    opening, the words and its closing sentence (and tag), then nothing but other whole reminders; never
-    the first closing phrase or tag met, since the words may hold a pasted `</system-reminder>` or Claude
-    Code's sentences (red-team round 1, 2026-12-10: the first match cut the words short, or left Claude
-    Code's closing sentence and tag as the person's text). Words holding any of the note's marks, a note
-    that does not close as Claude Code's does, or anything else after it is ambiguous: nothing of it (its
-    images included, `carriesQueued`) reaches agy, the message then stays for the turn's end, and the
-    person's text (`userText`, `addedAfter`) never carries any of the note. They go as a second
+    closing sentences, and the images beside the result, are taken (`queuedWords`). A note is read by
+    Claude Code's known outer structure (`notesOf`, for `bareNotes` and `reminderNotes`): its fixed
+    opening, then the words up to the **last** exact closing sentence (`QUEUED_FOOTER`, the whole
+    sentence as 2.1.335/2.1.339 write it and the 2.1.339 binary holds it; and the tag) after which only
+    whitespace and other whole reminders follow; two notes in one text split only at Claude Code's exact
+    seam (one's closing, the next one's opening). Words holding a pasted `</system-reminder>`, the
+    opening or the closing sentence are still the person's whole message, with their images. Never the
+    first closing phrase or tag met (red-team round 1, 2026-12-10: the first match cut the words short,
+    or left Claude Code's closing sentence and tag as the person's text). **Never dropped** (red-team
+    round 2, 2026-12-10: such words and their screenshot were dropped as ambiguous, by the steer and by
+    a replay alike): with one closing sentence and something else after it, that is words a "send now"
+    joined onto the bare note's block (`after`, the person's text: `userText`, `personText`); with more
+    than one and something else after the last, the words up to the **first** closing sentence go, with
+    the images, and nothing after it — none of Claude Code's text, rather than nothing. A note with no
+    closing sentence at all (Claude Code always writes one) bounds no words; its images still go.
+    `addedAfter` still refuses an addition holding the note's marks. They go as a second
     `session/prompt` to the same session (`Asked.steer`). The turn's
     prompts are generations: an earlier prompt's end only adds its usage (`addAnswers`); the watchdog,
     the cancel's settle (every prompt ended) and the interrupt marking follow the newest. agy refusing
-    the second prompt while the first runs: the words are held and prompted when that one ends, in the
-    same response; refused after it ended, the turn fails. A steer point's result, and a "send now"
+    a steer while another prompt runs: the words are held (`heldSteers`, by launch order) **whichever
+    prompt is the newest when the refusal is read**, and go with the next steer (held ones first) or,
+    at the turn's prompt's end, as one prompt in the same response; the turn's end is then the newest
+    prompt agy did not refuse (`newestLive`). Red-team round 2 (2026-12-10): a second steer point opened
+    before the first steer's refusal was read, and that refusal was dropped as an older prompt's
+    failure. Refused with nothing running any more (the prompt it followed ended meanwhile), it is
+    prompted again at once, once; a second refusal fails the turn. A steer point's result, and a "send now"
     resend, are recorded as answered (and the point's `question` cleared) only once agy has the steer, as
     for a relayed app-tool result: agy sent a protocol message for the session once every prompt before
-    the steer was over (the earlier prompt's own end does not count), or the turn then ended normally; a
-    steer agy refused is told with the prompt that later carries it (`steer`'s `have`, `take` late and
-    gated). agy exiting first leaves the result answerable: the retry resumes the session with the words,
-    never a 409 (red-team round 1, 2026-12-10). Claude Code's words, and the tool's `ok`, never
+    the steer was over (the earlier prompt's own end does not count) **while the steer's own prompt had
+    not failed** (the listener ends with that prompt: red-team round 2, a failed steer was marked
+    received by a later turn's first message), or the turn then ended normally; a steer agy refused is
+    told with the prompt that later carries it (`steer`'s `have`, `take` late and gated). agy exiting
+    first leaves the result answerable: the retry resumes the session with the words, never a 409
+    (red-team round 1, 2026-12-10). **Until agy has it, a steer stays on the record**
+    (`Binding.steerPending`: its words and its images' `imageKey`), cleared by its `have` or a normal
+    end; a session continued after a cut (Claude Code's resume note, a "send now" resend) is told those
+    first, "The person added while you were working (it did not reach you before your turn was
+    interrupted): …", with the images found again in that request (`imagesByKey`); a new claim drops
+    them, since a replay's history tells them. Red-team round 2 (2026-12-10): agy refused a steer as
+    busy, the stream dropped before it was prompted again, and the resume note matched the mark, so agy
+    was told only "resume". Claude Code's words, and the tool's `ok`, never
     reach agy. The turn-end digest is the answering request's history, its newest message normalised
     and the streamed text, which is what Claude Code sends back next (tested). Usage told to Claude Code:
     each response's fresh input is what that response's request handed agy (`handedSince`): the prompt
@@ -3650,7 +3671,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     or the plan's cards (agy's prompt is over) they withdraw the card and are the person's new message,
     with typed words (`typed`). A steer point's result after the turn is gone is a task card's: its words,
     or `CARRY_ON`. A replay tells such words as "The person added while you were working: …", and
-    hands agy those messages' images after its text (`steeredImages`). A steer that hands agy words
+    hands agy every earlier user message's images after its text (`historyImages`): those beside a
+    note, and those a "send now" joined on unwrapped (red-team round 2, 2026-12-10: only images inside
+    a note came back). An image-only "send now" beside a steer point's result steers its image
+    (`steerWords`; round 2: it was accepted and the image discarded). A steer that hands agy words
     re-marks the interrupt (`markInterrupted` with the steering request): the mark the card wrote holds
     the request before the steer point, so Claude Code's resume note after a cut (its history ends on the
     steer's message) replayed, without the steer's images (red-team round 1, 2026-12-10); it now
@@ -3661,7 +3685,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     returns the results of the router's own cards, a steer point's above all (`cutOf` keys each such
     result by id and content): a second "send now" after a steer resends the steer's result request with
     the new words joined on (red-team round 1, 2026-12-10: that shape was not recognised, the turn was
-    cancelled and the resend replayed into a fresh session). Another tool's result never is. A "send now"
+    cancelled and the resend replayed into a fresh session). Another tool's result never is. The resend
+    of a held turn is matched before the duplicate check (`sentBefore`): after a steer agy already has,
+    it carries that steer's result again, and Claude Code may join the new words onto the bare note's
+    own text block on a new line, which read as a resent answer and got a 409 (red-team round 2,
+    2026-12-10; the joined form is the red team's reading, not yet recorded from the app). A "send now"
     that reaches a steer point still waiting (its result request aborted before the router had it) is
     the result with the words joined on and no interrupt note: the result is the point's, and the queued
     words, then the joined ones, steer agy (`steerWords`), never a new message. A request with the same history whose

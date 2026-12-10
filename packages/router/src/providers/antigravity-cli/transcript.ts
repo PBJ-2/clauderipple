@@ -676,72 +676,93 @@ export function taskImages(messages: unknown): AcpImage[] {
 // Only the person's words between the fixed opening and closing sentences (and the images) ever reach
 // agy, never Claude Code's sentences; `userText` drops the notes, read or not, as it drops reminders.
 //
-// A note is read by its whole structure, from both ends, never by the first closing phrase or tag it
-// meets: the person's words may hold a pasted `</system-reminder>` or Claude Code's own sentences
-// (red-team round 1, 2026-12-10: the first match cut the words short, or left Claude Code's closing
-// sentence and tag in the person's text). Words that hold any of the note's own marks cannot be told
-// from Claude Code's: the note is ambiguous, nothing of it reaches agy, and the message is left for after
-// the turn.
+// A note is read by Claude Code's known outer structure, never by the first closing phrase or tag it
+// meets: its fixed opening, then the person's words up to the LAST exact closing sentence (and tag)
+// after which only what Claude Code puts there follows (other whole reminders; for the bare form, words
+// a "send now" joined on). The person's words may hold a pasted `</system-reminder>` or Claude Code's
+// own sentences: bounded by the outer ends, they are still the person's (red-team round 1, 2026-12-10:
+// the first match cut the words short or left Claude Code's text in them; round 2: such words were
+// then dropped whole, with their screenshot, and replay dropped them too). Two notes in one text are
+// split only at Claude Code's exact seam (a closing sentence, then the next opening). Where the outer
+// structure still cannot say where the words end (more than one closing sentence and something else
+// after the last), the words up to the FIRST exact closing sentence go: none of Claude Code's text,
+// rather than nothing. A note with no closing sentence at all bounds nothing and is not read.
 
 const QUEUED_HEAD = "The user sent a new message while you were working:\n";
-/** The closing sentence's start; the sentence runs to the end of its line. */
-const QUEUED_TAIL = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn";
-/** What only Claude Code's note says: words holding one of these are not the person's alone. */
-const QUEUED_MARKS = ["<system-reminder>", "</system-reminder>", QUEUED_HEAD.trim(), QUEUED_TAIL.trim()];
-/** A reminder note's opening, its closing sentence and tag, and the bare note's closing sentence (to its line's end). */
+/**
+ * Claude Code's closing sentence, exactly (measured 2026-12-10 on 2.1.335 and 2.1.339; the same text is
+ * in the 2.1.339 binary). A note's words end where it starts.
+ */
+const QUEUED_FOOTER = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+/** What only Claude Code's note says: a "send now" addition holding one of these is not read (`addedAfter`). */
+const QUEUED_MARKS = ["<system-reminder>", "</system-reminder>", QUEUED_HEAD.trim(), "This is how Claude Code surfaces messages the user sends mid-turn"];
+const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A reminder note's opening. */
 const NOTE_OPEN = /<system-reminder>\s*The user sent a new message while you were working:\n/;
-const NOTE_CLOSE = /\n\nThis is how Claude Code surfaces messages the user sends mid-turn[^\n]*\n?[ \t]*<\/system-reminder>/;
-const BARE_CLOSE = /\n\nThis is how Claude Code surfaces messages the user sends mid-turn[^\n]*(?:\n|$)/;
+/** A reminder note's closing sentence and tag; the bare note's closing sentence. */
+const NOTE_CLOSE = new RegExp(`${escaped(QUEUED_FOOTER)}\\n?[ \\t]*</system-reminder>`, "g");
+const BARE_CLOSE = new RegExp(escaped(QUEUED_FOOTER), "g");
+/** The seam between two notes in one text: one's closing, the next one's opening. */
+const NOTE_SEAM = new RegExp(`${escaped(QUEUED_FOOTER)}\\n?[ \\t]*</system-reminder>\\s*<system-reminder>\\s*${escaped(QUEUED_HEAD)}`);
+const BARE_SEAM = new RegExp(`${escaped(QUEUED_FOOTER)}[ \\t]*\\n\\s*${escaped(QUEUED_HEAD)}`);
 
-/** Claude Code's notes in a text, in order: the person's words of each; `ambiguous` when they cannot be told apart; undefined for none. */
-type Notes = { words: string[] } | "ambiguous" | undefined;
+/**
+ * Claude Code's notes in a text, in order: the person's words of each; `after`, the bare form's words
+ * a "send now" joined on after the last note (the person's); `unread`, nothing could be bounded.
+ * Undefined for a text with no note.
+ */
+type Notes = { words: string[]; after: string; unread: boolean } | undefined;
 
 const marked = (words: string): boolean => QUEUED_MARKS.some((mark) => words.includes(mark));
 
-/**
- * The bare form: the whole text block is one or more notes, each its opening sentence, the words and
- * the closing sentence, and nothing else. Undefined for a block that does not open with the sentence.
- */
-function bareNotes(text: string): Notes {
-  let rest = text.replace(/^\s+/, "");
-  if (!rest.startsWith(QUEUED_HEAD)) return undefined;
-  const words: string[] = [];
-  while (rest) {
-    if (!rest.startsWith(QUEUED_HEAD)) return "ambiguous";
-    rest = rest.slice(QUEUED_HEAD.length);
-    const close = BARE_CLOSE.exec(rest);
-    if (!close) return "ambiguous";
-    const own = rest.slice(0, close.index);
-    if (marked(own)) return "ambiguous";
-    words.push(own.trim());
-    rest = rest.slice(close.index + close[0].length).replace(/^\s+/, "");
-  }
-  return { words };
+/** Where every match of the global `re` in `text` starts and ends. */
+function spans(text: string, re: RegExp): { start: number; end: number }[] {
+  const out: { start: number; end: number }[] = [];
+  re.lastIndex = 0;
+  for (let found = re.exec(text); found; found = re.exec(text)) out.push({ start: found.index, end: found.index + found[0].length });
+  return out;
 }
 
 /**
- * The reminder form: from the first note's opening to the text's end, one or more whole notes (opening,
- * words, closing sentence and tag), then nothing but other whole reminders of Claude Code's. What comes
- * before the first note is the tool's own output. Undefined for a text with no note's opening.
+ * The notes from just after the first one's opening (`body`) to the text's end. `close`: a note's
+ * closing; `seam`: two notes' seam; `clean`: what may follow the last note (whitespace, whole reminders).
+ */
+function notesOf(body: string, close: RegExp, seam: RegExp, rest: (after: string) => string): Notes {
+  const parts = body.split(seam);
+  const last = parts.pop()!;
+  const words = parts.map((part) => part.trim());
+  const ends = spans(last, close);
+  if (!ends.length) return words.some(Boolean) ? { words, after: "", unread: false } : { words: [], after: "", unread: true };
+  // The last closing after which only Claude Code's own (or nothing) follows.
+  for (let i = ends.length - 1; i >= 0; i--) {
+    if (!rest(last.slice(ends[i]!.end)).trim()) return { words: [...words, last.slice(0, ends[i]!.start).trim()], after: "", unread: false };
+  }
+  // Something else after the last closing: with one closing, the person's words joined on ("send now");
+  // with more, where the words end cannot be told: those up to the first closing go, nothing after it.
+  const after = rest(last.slice(ends.at(-1)!.end)).trim();
+  if (ends.length === 1) return { words: [...words, last.slice(0, ends[0]!.start).trim()], after: marked(after) ? "" : after, unread: false };
+  return { words: [...words, last.slice(0, ends[0]!.start).trim()], after: "", unread: false };
+}
+
+/**
+ * The bare form: the text block opens with the note's opening sentence; one or more notes, then
+ * possibly words a "send now" joined on. Undefined for a block that does not open with the sentence.
+ */
+function bareNotes(text: string): Notes {
+  const rest = text.replace(/^\s+/, "");
+  if (!rest.startsWith(QUEUED_HEAD)) return undefined;
+  return notesOf(rest.slice(QUEUED_HEAD.length), BARE_CLOSE, BARE_SEAM, (after) => after);
+}
+
+/**
+ * The reminder form: from the first note's opening to the text's end, one or more notes, then other
+ * whole reminders of Claude Code's. What comes before the first note is the tool's own output.
+ * Undefined for a text with no note's opening.
  */
 function reminderNotes(text: string): Notes {
-  const first = text.search(NOTE_OPEN);
-  if (first < 0) return undefined;
-  let rest = text.slice(first);
-  const words: string[] = [];
-  while (rest) {
-    const open = NOTE_OPEN.exec(rest);
-    if (!open || open.index !== 0) break;
-    rest = rest.slice(open[0].length);
-    const close = NOTE_CLOSE.exec(rest);
-    if (!close) return "ambiguous";
-    const own = rest.slice(0, close.index);
-    if (marked(own)) return "ambiguous";
-    words.push(own.trim());
-    rest = rest.slice(close.index + close[0].length).replace(/^\s+/, "");
-  }
-  if (rest.replace(REMINDER, "").trim() || NOTE_OPEN.test(rest)) return "ambiguous";
-  return { words };
+  const open = NOTE_OPEN.exec(text);
+  if (!open) return undefined;
+  return notesOf(text.slice(open.index + open[0].length), NOTE_CLOSE, NOTE_SEAM, (after) => after.replace(REMINDER, ""));
 }
 
 /** A text's notes as `queuedWords` reads them: the bare form only for a text block of its own (`bare`). */
@@ -752,41 +773,69 @@ function notesIn(text: string, bare: boolean): Notes {
 /**
  * The person's words in each of Claude Code's "sent a new message while you were working" notes in
  * `text`: its reminders, and (`bare`, a text block of its own) the bare note. `unread`: a note whose
- * words cannot be told from Claude Code's (`Notes` `ambiguous`).
+ * words cannot be bounded at all (no closing sentence).
  */
 function queuedIn(text: string, out: { words: string[]; unread: boolean; found: boolean }, bare = false): void {
   const notes = notesIn(text, bare);
   if (notes === undefined) return;
   out.found = true;
-  if (notes === "ambiguous") out.unread = true;
+  if (notes.unread) out.unread = true;
   else out.words.push(...notes.words.filter(Boolean));
 }
 
 /**
- * A text block of a message with tool results, without Claude Code's notes: nothing of a bare note
- * (read or not), and nothing from a reminder note's opening on (a note runs to the block's end).
+ * A text block of a message with tool results, without Claude Code's notes: of a bare note only the
+ * words a "send now" joined on after it; of a reminder note's block what comes before its opening and,
+ * after it, words joined on that are not Claude Code's.
  */
 function withoutNotes(text: string): string {
-  if (bareNotes(text) !== undefined) return "";
-  const at = text.search(NOTE_OPEN);
-  return at < 0 ? text : text.slice(0, at);
+  const bare = bareNotes(text);
+  if (bare !== undefined) return bare.after;
+  const open = NOTE_OPEN.exec(text);
+  if (!open) return text;
+  const notes = reminderNotes(text);
+  return [text.slice(0, open.index), notes?.after ?? ""].filter((part) => part.trim()).join("\n\n");
 }
 
 /**
- * The images of the messages the person sent mid-turn earlier in the conversation (each user message
- * before the newest whose notes read cleanly, `queuedWords`), in order. A replay hands them to agy with
- * the words it tells as "The person added while you were working: …", which alone would lose them.
+ * The person's images earlier in the conversation, in order: every user message before the newest
+ * (its images beside a tool result too, those of a message the person sent mid-turn or with "send
+ * now"). A replay hands them to agy after its text, which tells them only as `[image]` or in "The
+ * person added while you were working: …" (red-team round 2, 2026-12-10: only images inside Claude
+ * Code's note were restored, and a "send now" screenshot was lost).
  */
-export function steeredImages(messages: unknown): AcpImage[] {
+export function historyImages(messages: unknown): AcpImage[] {
   if (!Array.isArray(messages)) return [];
   const newest = newestUserIndex(messages);
   const out: AcpImage[] = [];
   for (let i = 0; i < newest; i++) {
-    if ((messages[i] as Message | undefined)?.role !== "user") continue;
-    const queued = queuedWords(messages.slice(0, i + 1));
-    if (queued) out.push(...queued.images);
+    const message = messages[i] as Message | undefined;
+    if (message?.role !== "user") continue;
+    for (const block of blocksOf(message.content)) {
+      const image = acpImage(block);
+      if (image) out.push(image);
+    }
   }
   return out;
+}
+
+/** A short key of an image's bytes: a steer agy has not received names its images by it (`Binding.steerPending`). */
+export function imageKey(data: string): string {
+  return shortHash(data);
+}
+
+/** The images in `messages` (user messages, beside or inside tool results) whose `imageKey` is one of `keys`, in that order. */
+export function imagesByKey(messages: unknown, keys: readonly string[]): AcpImage[] {
+  const found = new Map<string, AcpImage>();
+  const look = (blocks: Block[]): void => {
+    for (const block of blocks) {
+      const image = acpImage(block);
+      if (image) found.set(imageKey(image.data), image);
+      else if (block.type === "tool_result") look(blocksOf((block as { content?: unknown }).content));
+    }
+  };
+  for (const message of Array.isArray(messages) ? messages as Message[] : []) if (message?.role === "user") look(blocksOf(message.content));
+  return keys.map((key) => found.get(key)).filter((image): image is AcpImage => !!image);
 }
 
 /** The notes of the newest user message, when it carries a tool result: their words, and whether any was found or could not be read. */
@@ -810,8 +859,7 @@ function queuedNotes(messages: unknown): { words: string[]; unread: boolean; fou
 
 /**
  * Whether the newest user message carries one of Claude Code's notes around a mid-turn message, read or
- * not: its images are that message's, never an image the person sent on its own (an unreadable note's
- * images are left for after the turn with its words).
+ * not: its images are that message's (`queuedWords` hands them over), never an image of its own.
  */
 export function carriesQueued(messages: unknown): boolean {
   return !!queuedNotes(messages)?.found;
@@ -819,13 +867,13 @@ export function carriesQueued(messages: unknown): boolean {
 
 /**
  * The messages the person sent mid-turn that the newest user message carries (beside a tool result):
- * their words, and the images Claude Code put beside them. Undefined when it carries none, or when one
- * cannot be read cleanly (`queuedIn`'s `unread`): nothing then goes to agy, and the person's message
- * waits for the turn's end in the transcript.
+ * their words, and the images Claude Code put beside them. Undefined when it carries none. A note
+ * whose words cannot be bounded at all (`queuedIn`'s `unread`: no closing sentence, which Claude Code
+ * always writes) gives no words, but its images still go (red-team round 2, 2026-12-10: nothing went).
  */
 export function queuedWords(messages: unknown): { text: string; images: AcpImage[] } | undefined {
   const out = queuedNotes(messages);
-  if (!out?.found || out.unread) return undefined;
+  if (!out?.found) return undefined;
   const content = (messages as Message[])[newestUserIndex(messages)]!.content;
   // Images beside a tool result are the queued message's: Claude Code's own results carry theirs inside.
   const images = (content as Block[]).map((block) => (block ? acpImage(block) : undefined)).filter((image): image is AcpImage => !!image);

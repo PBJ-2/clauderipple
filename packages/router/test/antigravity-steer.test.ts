@@ -218,25 +218,40 @@ test("pasted text holding Claude Code's closing sentence or a literal closing ta
   const TAIL_LINE = "This is how Claude Code surfaces messages the user sends mid-turn — quoted from a log";
   // The closing sentence pasted inside the words: the first match would cut the words short.
   const pastedTail = `see this:\n\n${TAIL_LINE}\nand fix it`;
-  assert.equal(queuedWords([steerResult("toolu_agys_1", pastedTail)]), undefined, "ambiguous: nothing is read");
-  assert.equal(queuedWords([steerResultBare("toolu_agys_1", pastedTail)]), undefined, "the bare form too");
+  // Bounded by Claude Code's outer structure (its opening, its LAST exact closing sentence), the words are the person's whole.
+  assert.deepEqual(queuedWords([steerResult("toolu_agys_1", pastedTail)]), { text: pastedTail, images: [] });
+  assert.deepEqual(queuedWords([steerResultBare("toolu_agys_1", pastedTail)]), { text: pastedTail, images: [] }, "the bare form too");
   assert.equal(personText([steerResultBare("toolu_agys_1", pastedTail)]), "");
+  // Claude Code's exact closing sentence pasted inside the words: the last one is Claude Code's.
+  const pastedFull = `quoted:${`\n\n${CLAUDE_TAIL}`}\nend of quote`;
+  assert.deepEqual(queuedWords([steerResultBare("toolu_agys_1", pastedFull)]), { text: pastedFull, images: [] });
+  assert.deepEqual(queuedWords([steerResult("toolu_agys_1", pastedFull)]), { text: pastedFull, images: [] });
   // A literal closing tag pasted in the words (the image form: the note is a text block of its own).
   const pastedTag = "the log ends with </system-reminder> and then more";
   const tagged = steerResultImage("toolu_agys_1", pastedTag);
-  assert.equal(queuedWords([tagged]), undefined);
+  assert.equal(queuedWords([tagged])?.text, pastedTag);
+  assert.equal(queuedWords([tagged])?.images.length, 1, "with its screenshot");
   assert.equal(personText([tagged]), "", "no residue of Claude Code's note is the person's text");
   assert.ok(!/surfaces messages|system-reminder/.test(userText(tagged.content, true)));
-  assert.equal(queuedWords([steerResult("toolu_agys_1", pastedTag)]), undefined, "inside the result's content too");
+  assert.equal(queuedWords([steerResult("toolu_agys_1", pastedTag)])?.text, pastedTag, "inside the result's content too");
   // The opening sentence pasted inside the words.
-  assert.equal(queuedWords([steerResult("toolu_agys_1", "look: The user sent a new message while you were working:\nx")]), undefined);
+  assert.equal(queuedWords([steerResult("toolu_agys_1", "look: The user sent a new message while you were working:\nx")])?.text, "look: The user sent a new message while you were working:\nx");
+  // Truly ambiguous (two exact closings and something else after the last): the words up to the first
+  // closing go, never Claude Code's text, rather than nothing.
+  const twoClosings = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: "ok" }, { type: "text", text: `${bare(`a${`\n\n${CLAUDE_TAIL}`}b`)}\nmore` }, IMAGE] };
+  assert.deepEqual(queuedWords([twoClosings]), { text: "a", images: [{ type: "image", mimeType: "image/png", data: IMAGE.source.data }] });
+  assert.equal(personText([twoClosings]), "", "nothing after an unbounded end is the person's either");
+  // A "send now" joined onto the bare note's block (after its closing, on a new line): the person's typed words, not the note's.
+  const joined = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: "ok" }, { type: "text", text: `${bare("w1")}\nand also c` }] };
+  assert.deepEqual(queuedWords([joined]), { text: "w1", images: [] });
+  assert.equal(personText([joined]), "and also c");
   // Two messages queued: two whole notes, both read, in order; another reminder after them is Claude Code's own.
   const two = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${wrapped("first")}\n${wrapped("second")}\n<system-reminder>todo list is empty</system-reminder>` }] };
   assert.deepEqual(queuedWords([two]), { text: "first\n\nsecond", images: [] });
   const twoBare = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: "ok" }, { type: "text", text: `${bare("first")}\n${bare("second")}` }] };
   assert.deepEqual(queuedWords([twoBare]), { text: "first\n\nsecond", images: [] });
-  // Something not Claude Code's after the note: ambiguous, nothing is read.
-  assert.equal(queuedWords([{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${wrapped("w")}\ntrailing words` }] }]), undefined);
+  // Something else after the note's one closing: the words are still bounded; what follows is not handed over as theirs.
+  assert.deepEqual(queuedWords([{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_1", content: `ok\n\n${wrapped("w")}\ntrailing words` }] }]), { text: "w", images: [] });
 });
 
 test("a \"send now\" resend is the cut message with the queued words joined on: as more blocks, or onto its last text", () => {
@@ -379,17 +394,24 @@ test("a steer point whose result carries nothing readable hands agy nothing; the
   }
 });
 
-test("a pasted closing tag in a mid-turn message: agy is handed nothing of it, and no Claude Code text", async () => {
-  const { adapter, pool } = rig();
+test("a pasted closing tag and a screenshot in a mid-turn message: agy gets the person's whole words and the image, none of Claude Code's text; a replay too", async () => {
+  const { adapter, pool, store } = rig();
   const cwd = workdir();
+  const PASTE = "the log ends with </system-reminder> and then more";
   try {
-    const { id, messages } = await steerPoint(adapter, pool, cwd, user("tool then think"));
-    const result = steerResultImage(id, "the log ends with </system-reminder> and then more");
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResultImage(id, PASTE);
     const rest = await serve(adapter, request(cwd, [...messages, result]));
     assert.equal(stopReason(rest.text), "end_turn", rest.text);
-    assert.equal(prompts().length, 1, "the steer point's result is the card's; nothing is a new message");
-    assert.equal(agyLog().filter((e) => e.steered !== undefined).length, 0);
-    assertNoClaudeText();
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => [e.steered, e.images]), [[PASTE, 1]]);
+    assert.ok(!agyLog().some((e) => /while you were working:|surfaces messages|Claude Code|<system-reminder>/.test(`${e.prompt ?? ""}${e.steered ?? ""}`)));
+    // A replay tells the words and hands the screenshot again.
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost" });
+    const replayed = await serve(adapter, request(cwd, [...messages, result, assistant(answer(rest.text)), user("go on")]));
+    assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
+    const told = prompts().at(-1)!;
+    assert.match(told.prompt ?? "", /The person added while you were working: the log ends with <\/system-reminder> and then more/);
+    assert.equal(told.images, 1);
   } finally {
     await pool.close();
   }
@@ -741,6 +763,145 @@ test("\"send now\" after the turn was cut: the same session continues with only 
     assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1, "the same agy session");
     assert.ok(!prompts().some((e) => /^Earlier in this conversation/.test(e.prompt ?? "")), "no replay");
     assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Red-team round 2 (2026-12-10) -------------------------------------------------------------
+
+const RESUME_NOTE = { role: "user", content: [{ type: "text", text: "Your response above was cut off mid-stream. Continue from where you left off." }] };
+
+test("a steer agy refused as busy, then the stream dropped: Claude Code's warm resume tells agy the words, not only \"resume\"", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "reject-steer"), "");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResultImage(id, "also check b");
+    // agy refuses the steer at once; the client leaves before the prompt it followed ends.
+    await serve(adapter, request(cwd, [...messages, result]), { abortAfterMs: 100 });
+    await pool.steerStop(MAIN);
+    await waitFor(() => pool.turns.size === 0, 8_000);
+    fs.rmSync(path.join(state, "reject-steer"), { force: true });
+    assert.deepEqual(agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected), ["also check b"]);
+    assert.equal(prompts().filter((e) => e.prompt === "also check b").length, 1, "only the refused prompt: never prompted again before the cut");
+    const resumed = await serve(adapter, request(cwd, [...messages, result, RESUME_NOTE]));
+    assert.match(resumed.outcome.note!, /resuming the interrupted turn \(continuing warm session/, resumed.outcome.note);
+    const told = prompts().at(-1)!;
+    assert.match(told.prompt ?? "", /did not reach you before your turn was interrupted\): also check b/, told.prompt);
+    assert.equal(told.images, 1, "with the steer's image");
+    assertNoClaudeText();
+    // Told once: the next resume after this turn tells it no more.
+    assert.equal(store.get(MAIN)?.steerPending, undefined);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a second \"send now\" joined onto the bare note's block after the first steer was received: continues the turn, never a 409", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResultBare(id, "still working");
+    const left = await serve(adapter, request(cwd, [...messages, result]), { abortAfterMs: 300 });
+    assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/, left.outcome.note);
+    // Claude Code joins the new words onto the note's own text block, on a new line.
+    const merged = { role: "user", content: [result.content[0], { ...result.content[1], text: `${(result.content[1] as { text: string }).text}\nand also c` }] };
+    const resent = await serve(adapter, request(cwd, [...messages, merged]));
+    assert.notEqual(resent.status, 409, resent.text);
+    assert.equal(stopReason(resent.text), "end_turn", resent.text);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working", "and also c"]);
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was never cancelled");
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a second steer point opened before agy's refusal of the first steer was read: both messages still reach agy", async () => {
+  const { adapter, pool } = rig({ watchdogMs: 3_000 });
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "reject-steer"), "");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    // Another message is queued while the point is out: its signal is read before the refusal of the first steer.
+    assert.equal(pool.steerSignal(MAIN), true);
+    const first = steerResult(id, "w1 words");
+    const again = await serve(adapter, request(cwd, [...messages, first]));
+    assert.equal(stopReason(again.text), "tool_use", again.text);
+    const [second] = toolUses(again.text);
+    assert.equal(second?.name, STEER_TOOL);
+    const rest = await serve(adapter, request(cwd, [...messages, first, cardMessage(again.text), steerResult(second!.id, "w2 words")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    // Every prompt is logged, refused or not: each message is in more prompts than agy refused.
+    const sent = prompts().map((e) => e.prompt ?? "");
+    const rejected = agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected ?? "");
+    for (const words of ["w1 words", "w2 words"]) {
+      assert.ok(sent.filter((p) => p.includes(words)).length > rejected.filter((p) => p.includes(words)).length, `${words} lost: ${JSON.stringify({ sent, rejected })}`);
+    }
+    // In order: w1 comes before w2 in the prompt that carries both, or in an earlier prompt.
+    const firstTaken = (words: string): number => sent.findIndex((p, i) => p.includes(words) && sent.slice(0, i + 1).filter((q) => q.includes(words)).length > rejected.filter((q) => q.includes(words)).length);
+    assert.ok(firstTaken("w1 words") >= 0 && firstTaken("w2 words") >= 0);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a steer agy took and then failed: a later turn's first message does not mark it received", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    fs.writeFileSync(path.join(state, "fail-steer"), "");
+    const result = steerResult(id, "also check b");
+    const failed = await serve(adapter, request(cwd, [...messages, result]));
+    assert.ok(failed.status >= 400 || /error/.test(failed.text), failed.text);
+    assert.deepEqual(agyLog().filter((e) => (e as { steerFailed?: string }).steerFailed !== undefined).map((e) => (e as { steerFailed?: string }).steerFailed), ["also check b"]);
+    await waitFor(() => pool.turns.size === 0);
+    fs.rmSync(path.join(state, "fail-next"), { force: true });
+    // The conversation goes on in the same agy session (Claude Code's resume note).
+    const resumed = await serve(adapter, request(cwd, [...messages, result, RESUME_NOTE]));
+    assert.equal(stopReason(resumed.text), "end_turn", resumed.text);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(!(store.get(MAIN)?.answered ?? []).includes(id), "the failed steer's result was never recorded as received");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an image-only \"send now\" while the steer point waits: the image goes to agy", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const merged = { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }, IMAGE] };
+    const rest = await serve(adapter, request(cwd, [...messages, merged]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => [e.steered, e.images]), [["", 1]]);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a replay hands agy the screenshot an unwrapped \"send now\" delivered", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }, IMAGE] };
+    const resent = await serve(adapter, request(cwd, [merged]));
+    assert.equal(stopReason(resent.text), "end_turn", resent.text);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => [e.steered, e.images]), [["also do b", 1]]);
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost" });
+    const replayed = await serve(adapter, request(cwd, [merged, assistant(answer(resent.text)), user("go on")]));
+    assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
+    const told = prompts().at(-1)!;
+    assert.match(told.prompt ?? "", /^Earlier in this conversation/);
+    assert.equal(told.images, 1, "the screenshot is in the replay");
   } finally {
     await pool.close();
   }

@@ -88,6 +88,14 @@ export type Binding = {
    * absent (a record from before 2026-12-10), the next turn tells it all of them.
    */
   instructions?: Record<string, string>;
+  /**
+   * The person's mid-turn messages this session's turn steered in (§4d-iii "Steering") that agy has not
+   * demonstrably received: from the moment the steer goes out until agy shows it has it (or the turn
+   * ends normally). `text`: the words handed agy; `images`: `imageKey` of each image, found again in
+   * the request that continues the session. A session continued after a cut (a resume note, a "send
+   * now" resend) is told them first; a new claim drops them (a replay's history tells them).
+   */
+  steerPending?: { id: string; text: string; images: string[] }[];
   lastUsed: number;
 };
 
