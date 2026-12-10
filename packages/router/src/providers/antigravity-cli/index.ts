@@ -2525,7 +2525,11 @@ export class AntigravityAgentAdapter {
       // for this turn hears all of them, a continued one only those new or changed since it last did
       // (`instructions` on its record). Not history: never part of a digest.
       const instructions = compaction ? undefined : instructionsToSend(instructionFiles(json.messages), replay ? undefined : binding?.instructions);
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(instructions ? { instructions: instructions.known } : {}), ...(priorChain ? { chain: priorChain } : {}), lastUsed: Date.now() }) && !replay) {
+      // The claim keeps what the session heard before this turn: the files this prompt tells are agy's only
+      // once it took the prompt in (`onDelivered`). A first turn cut before that (a refusal, a crash) left
+      // them recorded as heard, and they were never told (red-team 2026-12-11).
+      const heardBefore = replay ? undefined : binding?.instructions;
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
@@ -2645,6 +2649,8 @@ export class AntigravityAgentAdapter {
         // A delegated worker running here: agy's activity is its progress (its Claude Code agent counts no tool call).
         if (work.who.agentId && work.who.session) this.workers?.activity(work.who.session, work.who.agentId);
         if (!delivered && key && heldChain && holder.sessionId && store.get(key)?.historyDigest === null) store.update(key, holder.sessionId, { chain: heldChain });
+        // The instruction files this prompt told are agy's now.
+        if (!delivered && key && instructions && holder.sessionId) store.update(key, holder.sessionId, { instructions: instructions.known });
         // A notification turn's reports are agy's now: not offered or steered again.
         const notified = "notified" in work ? work.notified : undefined;
         if (!delivered && notified && work.who.session) this.workers?.delivered(work.who.session, notified);
@@ -2654,6 +2660,8 @@ export class AntigravityAgentAdapter {
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, (changes) => { acted = true; if (changes) mayHaveChanged = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
+      // So are the instruction files it told.
+      if ((end.kind === "done" || end.kind === "question") && !delivered && key && instructions && session.sessionId) store.update(key, session.sessionId, { instructions: instructions.known });
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
       let cutShort = false;
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code

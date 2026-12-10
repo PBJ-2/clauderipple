@@ -221,6 +221,27 @@ test("the first prompt carries the files; later prompts do not; an edit sends on
   }
 });
 
+test("an edited file in a turn agy never took in is told again by the next turn (red-team 2026-12-11)", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const one = await serve(adapter, request(cwd, [first("hello")]));
+    assert.equal(one.status, 200, one.text);
+    const r1 = answer(one.text);
+    const edited = first("hello", { global: "GLOBAL-RULE: Always end your answer with the word PINEAPPLE.", project: "PROJECT-RULE: Start every answer with the word PAPAYA.", local: "LOCAL-RULE: local notes.", memory: "- [m](m.md) MEMORY-INDEX line\n- [n](n.md) second line" });
+    const before = store.get(conversationKey("agy", "main\0s-1"))!.instructions;
+    // agy refuses the prompt before taking it in (a rate limit): the edit never reached it.
+    const failed = await serve(adapter, request(cwd, [edited, assistant(r1), user("rate")]));
+    assert.notEqual(failed.status, 200);
+    assert.deepEqual(store.get(conversationKey("agy", "main\0s-1"))!.instructions, before, "the record still holds what agy heard");
+    const three = await serve(adapter, request(cwd, [edited, assistant(r1), user("third")]));
+    assert.equal(three.status, 200, three.text);
+    assert.match(prompts().at(-1)!, /^The person changed their instruction files\.[\s\S]*PROJECT-RULE: Start every answer with the word PAPAYA\.[\s\S]*third$/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a replay into a fresh session carries every file again before the history", async () => {
   const before = rig();
   const cwd = workdir();
