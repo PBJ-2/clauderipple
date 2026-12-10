@@ -890,6 +890,23 @@ test("a partial compaction ending inside the replay that opened the session is w
   }
 });
 
+// Round-3 review (2026-12-10): Claude Code may merge the person's last message with the compaction
+// instruction in one user message; the transcript a throwaway session gets must hold that message and the
+// instruction must follow it, not sit beside it.
+test("a compaction written from the transcript keeps the person's last message in the transcript, apart from the instruction", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const merged = { role: "user", content: [...user("the last question").content, { type: "text", text: COMPACT_INSTRUCTION }] };
+    const compact = await serve(adapter, request(cwd, [user("hello"), assistant("an old reply"), merged]), { who: { session: "s-unrecorded", compaction: true } });
+    assert.equal(compact.status, 200, compact.text);
+    assert.equal(info(compact.text).compaction, true);
+    assert.equal(prompts().at(-1)!.prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: an old reply\n\nUser: the last question\n\n${COMPACT_INSTRUCTION}`);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("an in-session compaction whose client leaves mid-summary is not compacted, and its record no longer claims the session matches", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();

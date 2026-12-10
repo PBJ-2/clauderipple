@@ -862,7 +862,10 @@ export class AntigravityAgentAdapter {
       // and then compacts it itself (`/compact`); otherwise the conversation goes as text to a
       // throwaway session, and the next turn, whose history now starts with the summary, replays.
       const parts = compactionParts(json.messages);
-      return this.turnOf(res, json, model, effort, cwd, cli, { compaction: compactionPrompt(history, task ?? ""), who, ...(parts ? { parts } : {}) }, who.onCall);
+      // Written from the split parts: when Claude Code merged the person's last message with its
+      // instruction, that message belongs to the transcript and the instruction follows it.
+      const prompt = parts ? compactionPrompt(parts.prefix, parts.instruction) : compactionPrompt(history, task ?? "");
+      return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}) }, who.onCall);
     }
     return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
   }
