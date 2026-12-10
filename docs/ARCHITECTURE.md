@@ -3434,21 +3434,61 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     same id), never the "MCP Tool <name>" title: another agy MCP server with a tool of the same name has
     that title too (red-team 2026-12-10). A request naming no server goes the ordinary way (the person's
     card, or plan mode's rule).
+  - **The permission request's shape (*measured*, agy 1.5.27, Gemini 4 Hydrogen, 2026-12-10,
+    `ClaudeRipple-QA-data/antigravity-agent-2026-12-09/mcp-permission-shape.log`, an HTTP MCP server
+    `probe_notes` with one tool, one run in `default` and one in `accept-edits`).** Per MCP call agy
+    sends a `tool_call` (in_progress) and a `tool_call_update` (pending), then
+    `session/request_permission` whose JSON-RPC id is a **string** (`"1"`) and whose `toolCall` repeats
+    that call: `name: "call_mcp_tool"`, `kind: "execute"`, `title: "MCP Tool <tool>"`, `rawInput`
+    `{Arguments, ServerName, ToolName}` and the same under `args`. Its options are only `allow`
+    (`allow_once`) and `deny` (`reject_once`). In `accept-edits` the update and the request add
+    `_meta.antigravity.autoReview` (`{decision: "escalated", mode: "accept-edits", trigger: {type:
+    "default_fallback"}}`). Once allowed: `tool_call_update` in_progress, the MCP `tools/call`, then
+    `completed` with `rawOutput` and `content`. The test fixture (`test/fixtures/agy-acp.mjs`) sends
+    exactly this for `claude_app` and the worker bridge, and a test runs the measured request through
+    the auto-allow, also end to end in `accept-edits`.
   - **Round trip.** agy's `tools/call` stays pending; the router ends the current response with a
     `tool_use` of the real tool (id `toolu_agyr_…`, input mapped from ours, a `↗ <tool> (Claude app)`
     progress line), `stop_reason: tool_use`. The turn waits like a question card (`questionMs`): a
     resent request gets the same call, a resent result is never handed to agy twice, Esc with new words
-    withdraws the call (agy gets a refusal, its turn is cancelled, the words run in the same session), a
-    router restart's late result resumes the session as text ("Your <tool> call finished: …"). The
-    history digest ignores these blocks; a replay and a compaction's transcript (also a result in the
-    same message as Claude Code's compaction instruction) tell them in the router's words, with the
-    tool's name and data.
-  - **Taken only once agy has it (red-team 2026-12-10).** As with a late answer, a result counts as
-    handed over only once agy's MCP call (or its `wait_for_app`) was written its answer
-    (`RelayRequest.taken`), or agy went on to another card; agy's next report does not count. agy
-    exiting before (a crash, its mode change mid-turn when the person switched modes) leaves it
-    answerable: the card stays open on the record, a resend is handed to agy, and the person's next
-    message carries it as a late result to the resumed session, even when the result is history by then.
+    withdraws the call (agy gets a refusal, its turn is cancelled, the words run in the same session, the
+    result told first), a router restart's late result resumes the session as text ("Your <tool> call
+    finished: …"). The history digest ignores these blocks; a replay and a compaction's transcript (also
+    a result in the same message as Claude Code's compaction instruction) tell them in the router's
+    words, with the tool's name and data.
+  - **Open results: one rule (red-team rounds 1 and 2, 2026-12-10).** A relayed result agy has not
+    received was lost four ways in round 2 (a resume note dropped it, two overlapping retries told it
+    twice, a second card marked the first received, an in-session compaction left it out); they share
+    one cause and one rule:
+    - *Open until received.* A relayed call is open on the conversation's record
+      (`Binding.relayOpen`: its id, real tool and, once Claude Code gave it, the result in the router's
+      words, `told`, at most 20,000 characters) from the moment its card goes out. It leaves only when
+      agy has **demonstrably received** the result: our MCP server wrote it in the HTTP response to
+      agy's `tools/call` or a `wait_for_app` poll (`RelayRequest.taken`: written, nothing more) **and**
+      agy then sent another protocol message for that session (`AgySession.nextMessage`: an update, a
+      permission request, a question, a prompt's answer, another call of `claude_app`), or its turn
+      ended normally (not the router's own end after a failed mode change); or agy took in a prompt that
+      told it (as any late answer: its first content after the prompt). Then it is recorded as
+      `answered`. agy exiting between the write and its next message leaves it open.
+    - *Another card is no receipt.* Opening card B takes the record's `question` slot but never marks
+      A received: B may have been on its way before A's result was written (agy called twice, A's
+      connection was dropped). A's receipt is recorded whenever it comes, whatever part of the turn
+      runs then.
+    - *Told first, by whatever runs agy next.* A resend, the person's next message, Claude Code's
+      resume note, a replay, and an in-session compaction all tell the open results first, each as
+      "Your <tool> call finished: …" / "did not complete: …" and "(Your turn was interrupted before this
+      result reached you. Check what already ran before repeating any step.)", then the turn's own
+      prompt (`relayDue`, `relayUntold`); the result comes from the request (anywhere in its history)
+      or from `told`. A result that answers the record's open card resumes the session that made the
+      call. An in-session compaction does not use agy's own `/compact` first when a result is open
+      (it takes no prompt of ours): the router's summary request runs in the session after the result,
+      then `/compact`. A throwaway compaction holds no agy session of the conversation and tells
+      nothing; the result stays open for the turn after it. An open call with nothing to tell (no
+      result in the request or on the record) leaves the record.
+    - *Under the lock, once.* Which results are open is read after the conversation's lock is taken,
+      and the resend check (`sentBefore`) runs again there: two copies of one request that both passed
+      it before either took the result (Claude Code's retry while the first ran) no longer both tell
+      agy; the second gets the first one's reply.
     A turn whose app-tool call is out counts as active for a restart (it is not waiting on the person).
   - **Bodies kept as written.** `send_to_session`'s message and `start_session`'s task and background
     pass through untrimmed; ids and titles are trimmed.
@@ -3459,7 +3499,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     error "The app could not do it: <first sentence>". `start_session`'s id is read only from the app's
     success sentence (`Started session "<title>" (session_id: local_…[, name: …]). It runs on its own;
     you get a note here when its turn ends.`, exactly once, as `desktop-create.ts` reads it): a title may
-    quote another session's id. Without that sentence agy gets the tool's text as it is.
+    quote another session's id. Without that sentence (another wording, two sentences, a JSON answer)
+    no prose passes (red-team round 2: the fallback passed the app's text, its sentences to its own
+    model included): agy gets "The app reports the session was started.", with `(session_id: local_…
+    [, name: …])` only when a JSON answer's `session_id`/`sessionId` field holds such an id.
+    `background`'s 80-character minimum counts its trimmed length; it still passes as written.
   - **Instruction files never from tool results.** The person's CLAUDE.md files are read only from
     Claude Code's own reminders in user text blocks ("Instruction files"): a relayed page or session
     transcript quoting the same "Contents of …" form is data, not a trusted instruction file.
