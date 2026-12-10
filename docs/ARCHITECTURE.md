@@ -2742,9 +2742,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the person asks now:", then "From <path>:" and the content per file, then "(End of the person's
   instruction files.)", before the task. **Once per agy session:** a new session (first turn, replay,
   lost session, a throwaway compaction) hears all of them, first in its prompt (before a replay's
-  history); the record keeps `instructions` (path → sha256 of the content) from the claim, so a warm or
-  resumed session after a router restart is not told them again, and a record from before the field is
-  told them once. A file that is new or whose content changed (the person edited CLAUDE.md, a nested one
+  history); the record keeps `instructions` (path → sha256 of the content), so a warm or resumed
+  session after a router restart is not told them again, and a record from before the field is told
+  them once. The claim keeps only what the session heard before the turn; the files the prompt tells
+  are recorded once agy took the prompt in (`onDelivered`, or its answer ending the prompt). Red-team
+  2026-12-11: the claim saved them up front, so a first turn cut before agy took it in (a rate limit, a
+  crash, an Esc) left an edited CLAUDE.md recorded as heard, and no later turn told it. A file that is new or whose content changed (the person edited CLAUDE.md, a nested one
   appeared) is told in the next prompt alone, as "The person changed their instruction files. These
   replace the earlier versions …". A file a later request no longer carries is not withdrawn (a nested
   one after a compaction). An in-session compaction keeps them in agy's memory; agy's own summary drops
@@ -2826,7 +2829,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   never acknowledged (a cut, a crash) says "Your previous turn was cut off before it was recorded as
   finished; check what already ran before repeating any step" — this folds in the Esc continuation
   (34745cf4). After Claude Code's **compaction** the turns kept after its summary are matched against
-  each of the record's links; with no overlap the summary and what follows are told. A **cwd change**
+  each of the record's links; with no overlap the summary and what follows are told. A compaction that
+  kept nothing verbatim (Claude Code joins its summary and the person's next message into one user
+  message, so the history is empty) is recognised by its shape whoever compacted (`compactedOpening`):
+  "The conversation was summarized (compacted) on the person's side; nothing was withdrawn. Its
+  summary …", then the summary, and the person's part alone is the task. Red-team 2026-12-11: the shape
+  was split only when agy had written the compaction; after one on Claude's side the empty history
+  matched nothing, and agy was told the person went back to the very start and withdrew everything. A **cwd change**
   is one line: "The working directory of this conversation is now X (it was Y). Work there from now
   on." A **normaliser change** (`NORMALISER_VERSION`; a record under older rules still in `NORMALISERS`
   is re-verified under them) just continues. Every note ends "The person's message now: <task>". A
@@ -3022,7 +3031,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     same transcript a mid-turn response without a tool call was followed by more work 65 s later.
   - *Worker reports.* `WorkerBridge.waitFor` reads finished reports without taking them; they stay
     readable by job id for `resultRetentionMs` (10 min), so a wait response lost on its way to agy does
-    not use the report up: the retry gets it again.
+    not use the report up: the retry gets it again. Every finished report is also kept as undelivered
+    (and written to `workers.json`) at once, held back from notifications and steers while a wait is on
+    it (`hold`, from the delegate or wait call until its answer is handed over). It is marked delivered
+    only once the wait's answer was written to a call still open in a turn still on; a wait that ends
+    any other way (an Esc, agy's call or connection gone, a restart) leaves it for the notification.
+    Red-team 2026-12-11: report A finished while agy waited on B in one `delegate_workers` call, was
+    kept only in memory, and an Esc or a restart lost it.
   - *Background workers (2026-12-11).* A delegated worker lives as long as its Claude Code session,
     as Claude's background agents do: bound to `WorkerBridge.sessionSignal`, never to agy's turn. It
     ends only by the person's Stop on its agent (the mod reports `stopped`), the session's end or
@@ -3038,13 +3053,31 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     already tells). Otherwise the mod's poll carries `deliver: {key, text}` — one notification
     for all of them, `<ripple-worker-results jobs="…">` around "Worker '<description>' finished
     (<status>): <report>" paragraphs (reports cut at 20k characters there), or `waiting: true` while
-    a turn runs. The mod submits it once per key with `$.prompt.submit({text})` — framed as the
-    plugin's message, never `asUser` (not the person's words), and waiting for idle; it keeps polling
-    for 60 s after posting a result or seeing `waiting`. The router finds the tag in the newest user
-    message (`workerNoticeOf`), drops Claude Code's frame, tells agy only the router's paragraphs with
-    each whole report it has not had (`noticeFor`), and marks them delivered once agy took the prompt
-    in; a notification whose reports agy already has runs nothing (`worker reports already given to
-    agy; agy not run`). A transcript that holds it later shows agy only the tag's text. Jobs and
+    a turn runs. One notification names at most 32 reports (`NOTICE_MAX_JOBS`, what the tag and the
+    mod's parser allow); the rest go in the next batch (red-team 2026-12-11: 33 blocked every batch of
+    the session). The mod submits it with `$.prompt.submit({text})` — framed as the plugin's message,
+    never `asUser` (not the person's words), and waiting for idle; it keeps polling for 60 s after
+    posting a result or seeing `waiting`. A key counts as submitted only once the engine accepted it
+    (`DeliveryLedger`): after an Esc the engine drops a plugin's submissions until the person types, and
+    a dropped or thrown submit is tried again on later polls, backing off 2 s doubling to 60 s
+    (red-team 2026-12-11: the `drop` was ignored and the key marked submitted, so it was never tried
+    again). Once accepted, whatever model runs the session, the mod tells the router
+    (`POST /api/mod/worker-jobs/delivered {session, jobs}`, sent again if the router was not reached):
+    those reports are marked `submitted` (kept on disk) and never offered or steered again. Claude
+    reads the plugin's framed message as it reads its own background agents' notifications, and a later
+    return to agy carries it in the Claude→agy delta. Red-team 2026-12-11: only the agy adapter marked
+    reports delivered, so after a switch to Claude they were offered again under a new key every three
+    minutes, for ever. The router reads a notification only when the newest user message is exactly the
+    plugin's framed submission — text only, Claude Code's frame for this plugin ("The ripple plugin sent
+    a message: "), then the tag spanning the rest, reminders aside (`workerNoticeOf`; `noticeIn` is
+    anchored); a tag the person typed, quoted or pasted is never one (red-team 2026-12-11: quoting a
+    notification swallowed the person's message). It drops Claude Code's frame, tells agy only the
+    router's paragraphs with each whole report it has not had (`noticeFor`, which still finds reports
+    marked `submitted`), and marks them delivered once agy took the prompt in; a notification whose
+    reports agy already has runs nothing (`worker reports already given to agy; agy not run`). A
+    transcript that holds it later shows agy only the tag's text. *Not measured:* the exact frame text
+    Claude Code puts around a plugin's message on the wire (taken from its engine types; a different
+    frame would make the router ignore the notification, not misread the person). Jobs and
     undelivered reports are written to `<router home>/antigravity-agent/workers.json` (0600) on each
     change and read back at start, so a router restart loses neither: the workers run in Claude Code
     and post their reports to the router that runs then; a restored running job's stall clock starts
@@ -3097,16 +3130,29 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     control and the phone's job list.
   - *Attachments.* A `@` file reference (Claude Code's reminder "Called the Read tool with the following
     input: {file_path}") is told to agy as its path; a `document` block (base64 or text) is saved
-    owner-only to `<tmp>/clauderipple-agy-attachments/<sha256:24><ext>` and told the same way, in the
-    router's words (`attachedNote`; the reminder itself never reaches agy). Any other attachment (a URL
-    document, an unknown block) is refused by name, 400, agy not run.
+    to `<tmp>/clauderipple-agy-attachments/<sha256(session):24>/<sha256:24><ext>` and told the same way,
+    in the router's words (`attachedNote`; the reminder itself never reaches agy). Any other attachment
+    (a URL document, an unknown block) is refused by name, 400, agy not run. *Staging (red-team
+    2026-12-11):* documents are written only after every refusal check (another computer, no folder),
+    so a refused request leaves nothing; the root and the session's folder are made 0700 and must be
+    real folders of the router's user (the temp folder may be shared), files are 0600; a name already
+    there is reused only by a regular file of the router's user with the document's size, otherwise the
+    document gets a new name. The session's end and `/clear` (`/api/mod/worker-jobs/end`) remove its
+    folder (`dropAttachments`); at router start folders not written to for a day go
+    (`sweepAttachments`). Before, every document went to one shared folder before the checks and was
+    never removed. The attachment line travels beside the task (`TurnWork.attached`) and follows
+    whichever form of the person's message agy is handed: after a compaction that kept nothing, the
+    person's part split from the summary had lost it (red-team 2026-12-11).
   - *Another computer.* A session whose environment block names a platform other than the router's
     (` - Platform: linux` on a macOS router: a remote SSH host) is refused before its folder is looked
     at; a folder of the same path on the router host is never used. A remote host on the router's own
     platform is not told apart (its tunnel reaches the same port).
   - *Failures.* Tools are told apart by ACP kind: `read`, `search`, `fetch`, `think` only look
     (`changesThings`). A failure after looking alone says nothing was changed and leaves Claude Code
-    free to retry (no `x-should-retry: false`); after any other tool or a card, as before.
+    free to retry (no `x-should-retry: false`); after any other tool or a card, as before. Such a
+    failure also releases the request (`settleTaken`'s `released`): its hash and cards leave
+    `pool.answered` and the record's `answered`/`answeredBy`/`answeredAt`, so the identical retry runs.
+    Red-team 2026-12-11: it was recorded as a taken cut, and the advertised retry got a 409.
   - *Context gauge.* The turn's (and a card's) request-log row records `context`, agy's context as the
     response's usage told Claude Code; the phone's gauge reads it and skips agy's per-call rows, which
     carry what each call spent.
@@ -4663,6 +4709,13 @@ provider:
 | The deliverables copier overwrote a file it had not made and followed a copies folder that was a link; cloud and package-manager credentials were copyable (red-team round 2, 2026-12-11) | "Rendering", *Deliverables*. |
 | A running native child older than the newest 24 was dropped from the list (the mod settled it as killed); a fallback report was cached before agy wrote the real one (red-team round 2, 2026-12-11) | "Audit batch 2 and red-team round 2", *Native subagents*. |
 | A worker routed to agy was taken for stalled while agy worked (red-team round 2, 2026-12-11) | Same entry, *Workers*. |
+| A worker report that finished while agy waited on another was kept only in memory and lost on an Esc or a restart (red-team 2026-12-11) | §4d-iii *Worker reports*: every finished report is kept as undelivered and on disk at once, held while a wait is on it, delivered only once the wait's answer reached a call and turn still open. |
+| After a switch to Claude, a worker notification Claude had run was offered again under a new key every three minutes; a notification the engine dropped after an Esc was never tried again; 33 reports blocked every notification (red-team 2026-12-11) | §4d-iii *Background workers*: the mod acknowledges a notification once the engine accepted it, whatever model runs (`/api/mod/worker-jobs/delivered`); a dropped one is retried with a backoff; at most 32 reports per batch. |
+| Quoting or pasting a worker notification swallowed the person's message (red-team 2026-12-11) | Same entry: a notification is read only from the plugin's own framed message, the tag spanning all of it. |
+| A full compaction on Claude's side was told to agy as the person withdrawing everything; the first message after it lost its attached files (red-team 2026-12-11) | "Conversation binding": the summary-and-message shape is recognised whoever compacted and told as a summary; *Attachments*: the attachment line travels beside the task. |
+| A first turn cut before agy took it in left an edited CLAUDE.md recorded as heard, never told (red-team 2026-12-11) | "Instruction files": recorded once agy took the prompt in. |
+| The retry a read-only failure advertised got a 409 "already handed to agy" (red-team 2026-12-11) | *Failures*: such a failure releases the request. |
+| Attached documents were staged before a request was refused, in one shared temp folder, and never removed (red-team 2026-12-11) | *Attachments*: staged after every check, per session, owner-only, removed on the session's end, `/clear` and (older than a day) router start. |
 | A steer signal sent at the end of one turn opened a steer point in the next; "[Request interrupted by user]" typed by the person was removed from their message (red-team round 2, 2026-12-11) | Same entry, *Steering and Esc*. |
 | agy ran in the router's copy of a remote SSH session's folder; a PDF or `@` file was dropped without a word; a failure after reads alone said files may have changed; the phone's gauge showed agy's call spend as its context (audit 2026-12-11) | Same entry: *Another computer*, *Attachments*, *Failures*, *Context gauge*. |
 
