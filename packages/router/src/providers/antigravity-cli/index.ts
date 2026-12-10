@@ -1170,7 +1170,7 @@ function messagesHash(messages: unknown): string {
  */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
-  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[] };
+  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[]; /** Claude Code's compaction summary the notification came joined to: a replay tells it before the reports. */ noticeSummary?: string };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -1757,7 +1757,7 @@ export class AntigravityAgentAdapter {
     const cardIds = [...replies, ...taskResults].map((reply) => reply.toolUseId);
     const steerTold = !resume && (typed || images.length) && cardIds.length ? cardIds : undefined;
     // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs, ...(notice?.summary ? { noticeSummary: notice.summary.text } : {}) } : {}) }, who.onCall);
   }
 
   /**
@@ -2688,8 +2688,11 @@ export class AntigravityAgentAdapter {
       if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
-      // A replay (the session was lost) hears the summary with the message, as it came.
-      const ownTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : work.task;
+      // A replay (the session was lost) hears the summary with the message, as it came. A worker notification's
+      // task is the router's words for its reports alone, so the summary it came joined to goes first (red-team
+      // round 3, 2026-12-11: a replay told the reports and lost the summary).
+      const noticeSummary = "noticeSummary" in work ? work.noticeSummary : undefined;
+      const ownTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : replay && noticeSummary ? `${noticeSummary}\n\n${work.task}` : work.task;
       // The message's `@` files and documents, in the router's words, whichever form its text takes: the
       // person's message split from a compaction's summary lost them (red-team 2026-12-11). Not for a
       // "send now" resend, whose message the cut turn already handed over.

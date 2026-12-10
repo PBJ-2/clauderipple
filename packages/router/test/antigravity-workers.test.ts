@@ -515,6 +515,48 @@ test("a notification Claude Code joined to its summary after a full compaction i
   }
 });
 
+test("a notification joined to Claude Code's summary keeps the summary ahead of the reports when agy cannot reopen its session and the conversation replays (red-team round 3, 2026-12-11)", async () => {
+  const bridge = new WorkerBridge();
+  const { jobId } = bridge.start("s-lost", { description: "Audit", task: "x" }, bridge.sessionSignal("s-lost"));
+  bridge.poll("s-lost");
+  bridge.claim(jobId, "s-lost");
+  bridge.complete(jobId, "s-lost", { ok: true, status: "completed", text: "all good" });
+  const offered = bridge.poll("s-lost").deliver!.text;
+  const wire = `The ripple plugin sent a message:\n${offered}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns — it starts this turn in the user's place. Address the message above.`;
+  const summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: agy delegated an audit.";
+  const joined = { role: "user", content: [{ type: "text", text: summary }, { type: "text", text: wire }] };
+  const cwd = workdir();
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+  let first: Awaited<ReturnType<typeof serve>>;
+  try {
+    first = await serve(adapter, makeRequest(cwd, "hello"), { who: { session: "s-lost" } });
+    assert.equal(first.outcome.status, 200, first.text);
+  } finally {
+    await pool.close();
+  }
+  // agy no longer has the session (a restart, then resume and load both refused): the conversation replays fresh.
+  const logged = () => fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string; sessionId?: string });
+  const lostId = logged().filter((e) => e.prompt !== undefined).at(-1)!.sessionId!;
+  fs.writeFileSync(path.join(state, `lose-${lostId}`), "");
+  const pool2 = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter2 = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool2, { timings: FAST, workers: bridge });
+  try {
+    const out = await serve(adapter2, { ...makeRequest(cwd, ""), messages: [joined] }, { who: { session: "s-lost" } });
+    assert.equal(out.outcome.status, 200, out.text);
+    assert.match(out.outcome.note ?? "", /replaying/);
+    const told = logged().filter((e) => e.prompt !== undefined).at(-1)!;
+    assert.notEqual(told.sessionId, lostId, "a fresh session");
+    assert.match(told.prompt!, /agy delegated an audit\.[\s\S]*Worker 'Audit' finished \(completed\): all good/, "the summary, then the report");
+    assert.doesNotMatch(told.prompt!, /The ripple plugin sent a message|This is how Claude Code|ripple-worker-results/);
+    assert.equal(bridge.noticeFor("s-lost", [jobId]), undefined, "agy has the report");
+  } finally {
+    await pool2.close();
+    bridge.close();
+  }
+});
+
 test("the session's end cancels its workers and drops its undelivered reports; a turn's end does not", async () => {
   const bridge = new WorkerBridge();
   const life = bridge.sessionSignal("s-end");
