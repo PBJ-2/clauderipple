@@ -1257,10 +1257,10 @@ export class AntigravityAgentAdapter {
 
   /** A resent answer to agy's question whose turn's reply cannot be sent again: refused, not retried, and nothing run. */
   private answeredBefore(res: http.ServerResponse, why: string, status = 409): AgyOutcome {
-    const body = errorBody("invalid_request_error", `Antigravity agent: this answer to agy's question was already handed to agy, and ${why}. It is not handed to agy again, so nothing agy did with it is repeated. Send a new message to go on.`);
+    const body = errorBody("invalid_request_error", `Antigravity agent: this request was already handed to agy, and ${why}. It is not handed to agy again, so nothing agy did with it is repeated. Send a new message to go on.`);
     if (!res.headersSent && !res.destroyed) res.writeHead(status, { "content-type": "application/json", "x-should-retry": "false", "content-length": String(Buffer.byteLength(body)) }).end(body);
-    this.log.info(`agy ${this.name}: a resent answer to agy's question was refused (${why})`);
-    return { status, bytes: Buffer.byteLength(body), note: `resent answer to agy's question; not run again: ${why}` };
+    this.log.info(`agy ${this.name}: a resent request was refused (${why})`);
+    return { status, bytes: Buffer.byteLength(body), note: `resent request; not run again: ${why}` };
   }
 
   async handle(res: http.ServerResponse, requestPath: string, json: Record<string, unknown>, model: string, effort: string | undefined, who: AgentRequest = {}): Promise<AgyOutcome> {
@@ -2330,6 +2330,11 @@ export class AntigravityAgentAdapter {
       // So are relayed results told now: recorded received once agy shows it has the prompt.
       const carried = [...new Set([...(("cards" in work && work.cards) || []), ...relayNow.ids])];
       if (key && carried.length) take(carried, session.sessionId!, json.messages, true, false, !compaction);
+      // An ordinary request is remembered by its exact messages too, once agy took it in: Claude Code's
+      // retry of it (its response lost, the connection dropped) gets the recorded reply, or is told the
+      // turn already ran, and is never handed to agy again to repeat what agy did (the record keeps it
+      // across a restart). A prompt agy never took in leaves the retry free to run.
+      else if (key && !compaction) take([], session.sessionId!, json.messages, true);
       prompting = true;
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,
@@ -2778,8 +2783,9 @@ export class AntigravityAgentAdapter {
         const head = summaryHead(reply.text);
         store.update(markAfter.key, markAfter.sessionId, { model, used: undefined, compacted: head ? { base: markAfter.base, expect: markAfter.expect, head } : undefined });
       }
-      // A resent answer gets this reply again (`sentBefore`); one whose client left does not.
-      if (!signal.aborted) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached } });
+      // A resent answer gets this reply again (`sentBefore`); one whose client left does not. An ordinary
+      // request's retry gets it even then: agy finished it, and only the response was lost.
+      if (!signal.aborted || (taking && !taking.ids.length)) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached } });
       if (key && !compaction && this.pool.compactOwed.delete(key) && session.alive) {
         // Claude Code compacted while this turn held the session, so its summary came from a throwaway
         // session and agy's own context is still the whole conversation. The answer is out; agy's prompt
@@ -2878,7 +2884,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
     } finally {
-      settleTaken({ kind: "cut", reason: "the turn it continued did not finish" });
+      settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" });
       this.pool.turns.delete(turn);
       watch?.stop();
       signal.removeEventListener("abort", onTurnDisconnect);

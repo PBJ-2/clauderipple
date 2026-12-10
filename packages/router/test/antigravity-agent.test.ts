@@ -466,6 +466,47 @@ test("the main session's turns continue one agy session; a rewound history repla
   }
 });
 
+test("Claude Code's retry of an ordinary request is never run again: the recorded reply, or a clear refusal", async () => {
+  const cwd = workdir();
+  const first = rig();
+  try {
+    // Finished, its response lost: the retry gets the recorded reply, agy not run.
+    const ask = request(cwd, [user("hello")]);
+    const done = await serve(first.adapter, ask);
+    assert.equal(done.status, 200);
+    const told = prompts().length;
+    const again = await serve(first.adapter, structuredClone(ask));
+    assert.equal(again.status, 200, again.text);
+    assert.equal(answer(again.text), answer(done.text));
+    assert.match(again.outcome.note!, /recorded reply sent again; agy not run/);
+    assert.equal(prompts().length, told, "agy not run again");
+    // Cut while agy worked on it (it took the prompt in): the retry is refused, never replayed into agy.
+    const slow = request(cwd, [user("hello"), assistant(answer(done.text)), user("slow")], { stream: true });
+    const cut = await serve(first.adapter, slow, { abortAfterMs: 400 });
+    assert.equal(cut.outcome.status, 0);
+    const before = prompts().length;
+    const retried = await serve(first.adapter, structuredClone(slow));
+    assert.equal(retried.status, 409, retried.text);
+    assert.match(retried.text, /already handed to agy/);
+    assert.equal(prompts().length, before, "agy not run again");
+    // A new message after the cut goes on as before.
+    const next = await serve(first.adapter, request(cwd, [user("hello"), assistant(answer(done.text)), user("slow"), user("go on")]));
+    assert.equal(next.status, 200, next.text);
+  } finally {
+    await first.pool.close();
+  }
+  // After a router restart the reply is gone: the finished request's retry is refused, not run.
+  const { adapter, pool } = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const before = prompts().length;
+    const restarted = await serve(adapter, request(cwd, [user("hello")]));
+    assert.equal(restarted.status, 409, restarted.text);
+    assert.equal(prompts().length, before);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a switch to agy replays the tool work Claude did, in the router's words and bounded, never as calls", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
@@ -2823,15 +2864,17 @@ test("a request that carries an answer and the person's words, resent unchanged,
     await second.pool.close();
   }
   // The same on the live card: the answer and the person's words, resent while the turn runs and after it.
+  // Another conversation: in this one, the opening request again is itself a retry (it is refused).
   const live = rig();
+  const who = { who: { session: "s-live" } };
   try {
-    const open = await serve(live.adapter, asking(cwd, [user("ask")]));
+    const open = await serve(live.adapter, asking(cwd, [user("ask")]), who);
     const [card2] = toolUses(open.text);
     const request = asking(cwd, [user("ask"), cardMessage(open.text), withWords(card2!.id)]);
-    const done = await serve(live.adapter, request);
+    const done = await serve(live.adapter, request, who);
     assert.equal(done.status, 200);
     const count = prompts().length;
-    const resent = await serve(live.adapter, structuredClone(request));
+    const resent = await serve(live.adapter, structuredClone(request), who);
     assert.equal(resent.status, 200);
     assert.match(resent.outcome.note!, /resent answer/);
     assert.equal(answer(resent.text), answer(done.text));
