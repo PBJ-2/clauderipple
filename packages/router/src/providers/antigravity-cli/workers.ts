@@ -466,16 +466,39 @@ export class WorkerBridge {
       if (!seenIds.has(id)) { seenIds.add(id); unique.push(id); }
     }
     // A worker that ends while this wait is on it is this wait's to return, not a notification's.
-    for (const id of unique) this.waited.set(id, (this.waited.get(id) ?? 0) + 1);
+    const release = this.hold(session, unique);
     try {
       return await this.waitResults(session, unique, waitMs, waitSignal);
     } finally {
-      for (const id of unique) {
+      release();
+    }
+  }
+
+  /**
+   * Holds `jobIds`' reports back from notifications and steers until the returned release is called: a
+   * wait of agy's is on them, and its caller decides (once its answer went out or not) whether agy has
+   * them. Held only until `waitFor` returns, a report could be steered into agy's turn in the moment
+   * before its caller marked it delivered.
+   */
+  hold(session: string, jobIds: readonly string[]): () => void {
+    const ids = [...new Set(jobIds)];
+    for (const id of ids) this.waited.set(id, (this.waited.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      let freed = false;
+      for (const id of ids) {
         const left = (this.waited.get(id) ?? 1) - 1;
         if (left > 0) this.waited.set(id, left);
-        else this.waited.delete(id);
+        else {
+          this.waited.delete(id);
+          if (this.undelivered.get(session)?.has(id)) freed = true;
+        }
       }
-    }
+      // A report the wait did not hand over is due now: a running agy turn hears of it, as of a new one.
+      if (freed) for (const heard of [...(this.listeners.get(session) ?? [])]) heard();
+    };
   }
 
   private async waitResults(session: string, unique: readonly string[], waitMs: number, waitSignal?: AbortSignal): Promise<WorkerWaitResult[]> {
@@ -1108,10 +1131,12 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
             const label = jobIds.length === 1 ? `Waiting for worker ${jobIds[0]}` : `Waiting for ${jobIds.length} workers`;
             inflight++;
             turn?.onStep?.(label, label);
+            const release = bridge.hold(session, jobIds);
             try {
               const { text, isError, done } = await waitAnswer(jobIds, waitSignal);
               handOver(send({ result: { content: [{ type: "text", text }], isError } }), waitSignal, done);
             } finally {
+              release();
               inflight--;
               turn?.onDone?.();
             }
@@ -1153,11 +1178,14 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           const short = specs.length === 1 ? `Worker: ${specs[0]!.description.slice(0, 80)}` : `${specs.length} workers running`;
           inflight++;
           turn?.onStep?.(label, short);
+          let release: (() => void) | undefined;
           try {
             const started = specs.map((spec) => bridge.start(session, spec, jobSignal));
+            release = bridge.hold(session, started.map((s) => s.jobId));
             const { text, isError, done } = await waitAnswer(started.map((s) => s.jobId), waitSignal, delegateWaitMs);
             handOver(send({ result: { content: [{ type: "text", text }], isError } }), waitSignal, done);
           } finally {
+            release?.();
             inflight--;
             turn?.onDone?.();
           }
