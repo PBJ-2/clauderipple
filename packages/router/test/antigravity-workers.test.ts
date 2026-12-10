@@ -20,6 +20,7 @@ import {
   type WorkerJobOffer,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
+import { workerNoticeOf } from "../src/providers/antigravity-cli/transcript.ts";
 import { startAdmin } from "../src/admin.ts";
 import { DEFAULTS, type ProviderModel } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
@@ -432,6 +433,37 @@ test("background workers (2026-12-11): agy ends its turn while two run; both rep
   } finally {
     await pool2.close();
     bridge2.close();
+  }
+});
+
+test("a notification is read only from the plugin's own framed message, never from the person quoting one (red-team 2026-12-11)", async () => {
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s-q");
+  const { jobId } = bridge.start("s-q", { description: "Audit", task: "x" }, life);
+  bridge.poll("s-q");
+  bridge.claim(jobId, "s-q");
+  bridge.complete(jobId, "s-q", { ok: true, status: "completed", text: "all good" });
+  const offered = bridge.poll("s-q").deliver!.text;
+  const framed = `The ripple plugin sent a message: ${offered}`;
+  const quoted = `Why did it say this?\n\n${framed}\n\nPlease explain.`;
+  assert.deepEqual(workerNoticeOf([{ role: "user", content: framed }])?.jobs, [jobId]);
+  assert.deepEqual(workerNoticeOf([{ role: "user", content: [{ type: "text", text: framed }, { type: "text", text: "<system-reminder>x</system-reminder>" }] }])?.jobs, [jobId]);
+  for (const typed of [quoted, offered, `${framed} thanks`, `Note: ${offered}`]) {
+    assert.equal(workerNoticeOf([{ role: "user", content: typed }]), undefined, typed.slice(0, 40));
+  }
+  // The person's message quoting it reaches agy whole; the report stays undelivered.
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+  try {
+    const cwd = workdir();
+    const out = await serve(adapter, makeRequest(cwd, quoted), { who: { session: "s-q" } });
+    assert.equal(out.outcome.status, 200, out.text);
+    assert.doesNotMatch(out.outcome.note ?? "", /already given/);
+    const logged = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string });
+    assert.match(logged.filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /Why did it say this\?[\s\S]*Please explain\./);
+  } finally {
+    await pool.close();
+    bridge.close();
   }
 });
 

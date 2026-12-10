@@ -105,15 +105,19 @@ type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome;
 export const NOTICE_TAG = "ripple-worker-results";
 /** How many finished workers one notification names at most (the mod's `parseBridgeDelivery` allows as many). */
 export const NOTICE_MAX_JOBS = 32;
-const NOTICE = new RegExp(`<${NOTICE_TAG} jobs="(wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,${NOTICE_MAX_JOBS - 1}})">([\\s\\S]*?)</${NOTICE_TAG}>`);
+/** The whole of a notification the router offered (`offer`): the tag spans all of it, nothing before or after. */
+const NOTICE = new RegExp(`^<${NOTICE_TAG} jobs="(wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,${NOTICE_MAX_JOBS - 1}})">\\n([\\s\\S]*)\\n</${NOTICE_TAG}>$`);
 /** How much of each report the submitted notification shows (the router gives agy the whole report). */
 const NOTICE_REPORT_CHARS = 20_000;
 /** How long an undelivered report is kept. */
 const UNDELIVERED_MAX_MS = 24 * 60 * 60_000;
 
-/** A worker notification in a message's text: the jobs it names and the text inside the tag. */
+/**
+ * A worker notification that is the whole of `text` (surrounding whitespace aside): the jobs it names and
+ * the text inside the tag. A tag inside other text (the person quoting or pasting one) is not one.
+ */
 export function noticeIn(text: string): { jobs: string[]; text: string } | undefined {
-  const match = NOTICE.exec(text);
+  const match = NOTICE.exec(text.trim());
   return match ? { jobs: match[1]!.split(","), text: match[2]!.trim() } : undefined;
 }
 

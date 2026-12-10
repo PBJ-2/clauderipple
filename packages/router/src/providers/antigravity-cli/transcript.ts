@@ -354,21 +354,40 @@ function textOf(message: Message): string {
 }
 
 /**
+ * How Claude Code frames a plugin's `$.prompt.submit` that is not `asUser` (its engine types: "The <name>
+ * plugin sent a message: ..."); `ripple` is the mod's plugin name (packages/mod/.claude-plugin/plugin.json).
+ */
+const PLUGIN_FRAME = /^The ripple plugin sent a message:[ \t]*\n?/;
+
+/**
+ * The mod's worker notification when a user message is exactly that and nothing else: Claude Code's frame
+ * for this plugin's message, then the router's tag spanning the rest (its reminders aside). A tag the
+ * person typed, quoted or pasted, alone or among their words, is not one (red-team 2026-12-11: quoting a
+ * notification swallowed the person's message).
+ */
+function framedNotice(message: Message | undefined): { jobs: string[]; text: string } | undefined {
+  if (message?.role !== "user") return undefined;
+  const blocks = blocksOf(message.content);
+  if (blocks.some((block) => block.type !== "text")) return undefined;
+  const text = textOf(message).replace(REMINDER, "").trim();
+  const frame = PLUGIN_FRAME.exec(text);
+  return frame ? noticeIn(text.slice(frame[0].length)) : undefined;
+}
+
+/**
  * The mod's notification of finished workers in the request's newest user message (`WorkerBridge.offer`):
  * the jobs it names. Claude Code's frame around a plugin's message is not part of it.
  */
 export function workerNoticeOf(messages: unknown): { jobs: string[]; text: string } | undefined {
   if (!Array.isArray(messages)) return undefined;
-  const at = newestUserIndex(messages);
-  const m = messages[at] as Message | undefined;
-  return m?.role === "user" ? noticeIn(textOf(m)) : undefined;
+  return framedNotice(messages[newestUserIndex(messages)] as Message | undefined);
 }
 
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
 function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, NativeCall> = new Map()): Turn | undefined {
   const m = message as Message | null;
   // A worker notification the mod submitted: the router's own words inside it, never Claude Code's frame.
-  const notice = m?.role === "user" ? noticeIn(textOf(m)) : undefined;
+  const notice = m ? framedNotice(m) : undefined;
   if (notice) return { role: "user", text: notice.text };
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.
