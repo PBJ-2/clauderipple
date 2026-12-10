@@ -14,6 +14,7 @@ import { VERSION } from "../../version.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
 import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
+import type { RelayMcpHandle, RelayRequest } from "./relay.ts";
 import { AGY_TURN_ENV } from "../../restart-wait.ts";
 
 /**
@@ -64,6 +65,8 @@ export type TurnHooks = {
   permission(request: RequestPermissionRequest): PermissionDecision | Promise<PermissionChoice>;
   /** agy asks the person (its `ask_question`); without this hook the question is cancelled. */
   elicit?(request: ElicitRequest): Promise<ElicitResponse>;
+  /** agy called one of the Claude app's tools through the router (relay.ts); without this hook the call is refused. */
+  relay?(request: RelayRequest): void;
 };
 
 /** Options for `AgySession.start`. */
@@ -119,6 +122,8 @@ export class AgySession {
   hooks: TurnHooks | undefined;
   /** Session-local loopback MCP server for main-session worker delegation, closed with this process. */
   workerMcp: WorkerMcpHandle | undefined;
+  /** Session-local loopback MCP server offering the Claude app's own tools (relay.ts), closed with this process. */
+  relayMcp: RelayMcpHandle | undefined;
   /** The context use agy last reported. */
   used: number | undefined;
   /**
@@ -159,7 +164,16 @@ export class AgySession {
     this.workerMcp = handle;
   }
 
+  attachRelayMcp(handle: RelayMcpHandle): void {
+    if (this.relayMcp && this.relayMcp !== handle) this.relayMcp.close();
+    this.relayMcp = handle;
+  }
+
+  /** Close the session's loopback MCP servers (the worker bridge and the app's tools). */
   private closeWorkerMcp(): void {
+    const relay = this.relayMcp;
+    this.relayMcp = undefined;
+    if (relay) try { relay.close(); } catch { /* already closed */ }
     const handle = this.workerMcp;
     if (!handle) return;
     this.workerMcp = undefined;

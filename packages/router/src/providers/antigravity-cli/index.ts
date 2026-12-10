@@ -45,7 +45,8 @@ import {
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
-import { isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
+import { DEFAULT_MCP_WAIT_MS, isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
+import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayLateTask, relayToolsFor, type RelayRequest } from "./relay.ts";
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
@@ -577,9 +578,14 @@ export type AgentTimings = {
    * Past that the card is withdrawn and agy's turn cancelled, as when the person stops the turn.
    */
   taskCardMs: number;
+  /**
+   * How long one of agy's MCP calls to the app's tools (relay.ts) waits for Claude Code's result before
+   * it answers "still waiting" with a call id for `wait_for_app`: under agy's 180 s MCP call limit.
+   */
+  appCallSliceMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000, taskCardGapMs: 3_000, taskCardMs: 2 * 60_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000, taskCardGapMs: 3_000, taskCardMs: 2 * 60_000, appCallSliceMs: DEFAULT_MCP_WAIT_MS };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -616,6 +622,8 @@ type TurnEvent =
   /** A permission request for the person to answer on Claude Code's card; agy waits for `respond`. */
   | { permission: RequestPermissionRequest; decision: "ask"; respond: (choice: PermissionChoice) => void; card: { mapping: QuestionMapping; deny: string; detail?: string } }
   | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
+  /** agy called one of the Claude app's tools (relay.ts): Claude Code runs the real one; agy's MCP call waits. */
+  | { relay: RelayRequest }
   | { answer: PromptResponse }
   | { error: unknown };
 
@@ -682,6 +690,11 @@ type Asked = {
   plan?: { text: string; answer: PromptResponse };
   /** A permission card: what agy asks to do (the card is an AskUserQuestion like a question's). */
   permission?: string;
+  /**
+   * A relayed call (relay.ts): agy's tool name and the real Claude Code tool it runs as. agy waits on its
+   * MCP call; `results` hands it Claude Code's result, `respond({action: "cancel"})` tells it the card was withdrawn.
+   */
+  relay?: { tool: string; real: string };
   respond(answer: ElicitResponse): void;
   /** Claude Code's results for the card's calls, by call id (a task card reads the ids TaskCreate gave). */
   results?(results: ReadonlyMap<string, QuestionReply>): void;
@@ -1054,14 +1067,15 @@ export class AntigravityAgentAdapter {
       // card itself, whose verdict the new message carries (red-team 2026-12-10: a saved plan's Write
       // result beside new words was taken as the card's, so the words were dropped). A question card's
       // answer keeps its words for agy.
-      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId));
+      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId));
       if (result && !(sent && (result.isError || unattended))) {
         const answered = waiting.answer(res, json, who, mine);
         if (answered) return answered;
       } else {
         // Claude Code ran a task card's calls whatever the person wrote beside the result: what it did is
-        // booked (a create's id), or the next report of that step would create it again.
-        if (result && isTaskToolId(result.toolUseId)) waiting.record(mine);
+        // booked (a create's id), or the next report of that step would create it again. A relayed call's
+        // result still goes to agy's waiting call: the app did run it.
+        if (result && (isTaskToolId(result.toolUseId) || isRelayToolId(result.toolUseId))) waiting.record(mine);
         await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
       }
     }
@@ -1093,9 +1107,13 @@ export class AntigravityAgentAdapter {
     // approval card's own result is the person's verdict, `planReply` below).
     const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id)).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
+    // A relayed call's result whose turn is gone (a router restart, the card withdrawn): agy is told the
+    // result in the router's words, and resumes the session that made the call.
+    const relayResults = who.compaction ? [] : cardReplies(json.messages, isRelayToolId).filter((reply) => !consumed(reply.toolUseId));
+    const relayed = !resume && relayResults.length ? relayLateTask(json.messages, relayResults, personText(json.messages)) : undefined;
     // Beside a task card's or the plan Write's result, the person's words are theirs alone: Claude
     // Code's interrupt note from the Esc that stopped the card is not (as for the other cards' words).
-    const own = resume ? undefined : answered ?? (taskResults.length ? personText(json.messages) || undefined : extractTask(json.messages));
+    const own = resume ? undefined : answered ?? relayed ?? (taskResults.length ? personText(json.messages) || undefined : extractTask(json.messages));
     // The Write of agy's plan whose turn is gone (a router restart, a connection dropped before the
     // approval card went out) is not a task card to carry on from: agy's prompt was already over when
     // it went out. Saved, the approval card follows now; not saved, the plan is shown as text, as in
@@ -1170,7 +1188,7 @@ export class AntigravityAgentAdapter {
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
     const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayed || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || relayResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults, ...relayResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
   }
 
   /**
@@ -1364,7 +1382,8 @@ export class AntigravityAgentAdapter {
     const decidePermission = (request: RequestPermissionRequest, known: KnownCall): Decision => {
       if (compaction) return "deny";
       if (mode === "auto") return "allow";
-      if (isWorkerMcpPermission(request)) return "allow";
+      // The app's own tools: Claude Code asks the person itself, with its own permission prompt.
+      if (isWorkerMcpPermission(request) || isRelayMcpPermission(request)) return "allow";
       // As before this change where no card can ask: the person's mode only asks where one can.
       if (mode === "default" || mode === "accept-edits") return { ask: "allow" };
       if (mode !== "plan") return "deny";
@@ -1377,12 +1396,21 @@ export class AntigravityAgentAdapter {
     // A main session's agy keeps the worker MCP server it was opened with, through an in-session
     // compaction too (a reopened session would otherwise lose it); a throwaway compaction has none.
     const wantsWorkers = (): boolean => (!compaction || inSession) && !work.who.agentId && !!work.who.session && !!this.workers;
+    // The Claude app's own tools (relay.ts) for a main session's agy, those whose real tool this request
+    // offers; decided when agy's session opens (agy lists an MCP server's tools then). Never a worker's.
+    const wantsRelay = (): boolean => (!compaction || inSession) && !work.who.agentId && !!work.who.session;
     const ensureMcp = async (target: AgySession): Promise<AgyMcpServer[]> => {
-      if (!wantsWorkers()) return [];
-      if (target.workerMcp) return [target.workerMcp.config];
-      const handle = await openWorkerMcp({ bridge: this.workers!, session: work.who.session!, cwd });
-      target.attachWorkerMcp(handle);
-      return [handle.config];
+      const servers: AgyMcpServer[] = [];
+      if (wantsWorkers()) {
+        if (!target.workerMcp) target.attachWorkerMcp(await openWorkerMcp({ bridge: this.workers!, session: work.who.session!, cwd }));
+        servers.push(target.workerMcp!.config);
+      }
+      if (wantsRelay()) {
+        const tools = target.relayMcp ? undefined : relayToolsFor(offeredTools(json));
+        if (tools?.length) target.attachRelayMcp(await openRelayMcp({ tools, waitMs: this.timings.appCallSliceMs, log: (line) => this.log.info(`agy ${this.name}: ${line}`) }));
+        if (target.relayMcp) servers.push(target.relayMcp.config);
+      }
+      return servers;
     };
     // A compaction locks its conversation as a turn does; it uses the conversation's record only when
     // it runs in the conversation's own session (`key` is set then).
@@ -1435,6 +1463,9 @@ export class AntigravityAgentAdapter {
       const tool = askTool(json.tools);
       return tool ? { textQuestions: rendersTextQuestions(tool), previews: takesPreview(tool) } : undefined;
     };
+    // agy's calls of the Claude app's tools go out as Claude Code's own tool calls in a main session's turn
+    // (never a worker's or a compaction's); the MCP server only offers a tool whose real one the request has.
+    const relayHost = (): boolean => !compaction && !work.who.agentId && !!key;
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
     // task tool (TodoWrite, or TaskCreate and TaskUpdate); elsewhere it stays the thinking block's checklist.
     const taskCard = (): TaskHost | undefined => {
@@ -1850,7 +1881,18 @@ export class AntigravityAgentAdapter {
         onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
       });
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard);
+      // agy's calls of the app's tools reach this turn's prompt (its `relay` hook), and only while the
+      // request being answered offers the real tool: `json` is that request's, whichever part of the turn.
+      session.relayMcp?.setTurn({
+        offers: (name) => offeredTools(json).has(name),
+        call: (request) => {
+          const hook = session?.hooks?.relay;
+          if (!hook) return false;
+          hook(request);
+          return true;
+        },
+      });
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code
@@ -1865,7 +1907,7 @@ export class AntigravityAgentAdapter {
         const ids = asked.calls.map((call) => call.id);
         const toolUseId = ids.at(-1)!;
         const asks = asked.mapping?.questions.length ?? 0;
-        const what = asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : "agy's open question";
+        const what = asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
@@ -1893,7 +1935,7 @@ export class AntigravityAgentAdapter {
         } else if (cardCalls) earlier = addUsage(earlier, cardCalls.sum);
         const card: AgyOutcome = {
           status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls, promptTotal),
-          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : `agy asked ${asks} question(s), waiting for the person's answer`}`,
+          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : asked.relay ? `${what} sent to Claude Code, waiting for its result` : `agy asked ${asks} question(s), waiting for the person's answer`}`,
         };
         if (signal.aborted || res.destroyed) {
           // The card did not reach Claude Code: the question is withdrawn and the turn ends as a cut one.
@@ -1947,7 +1989,7 @@ export class AntigravityAgentAdapter {
             return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `${what} (card ${toolUseId}) sent again for a resent request; agy not run` };
           },
           record: (replies) => {
-            if (auto) asked.results?.(new Map(replies.map((one) => [one.toolUseId, one])));
+            if (auto || asked.relay) asked.results?.(new Map(replies.map((one) => [one.toolUseId, one])));
           },
           abandon: (reason, acknowledge) => {
             wake({ kind: "abandon", reason, acknowledge });
@@ -1967,7 +2009,7 @@ export class AntigravityAgentAdapter {
         // A plan card waits with agy's prompt already over: agy exiting meanwhile leaves no session for the
         // verdict, so the card is withdrawn the same way, and the verdict resumes this agy session as a late one.
         if (asked.plan) void current.exit.then(() => void pending.abandon("agy exited while its plan waited for approval", false));
-        this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "person"}`);
+        this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : asked.relay ? `${what} sent to Claude Code` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto || asked.relay ? "card's result" : "person"}`);
         // An answer this part of the turn carried got this card in reply: the card is out, so an answer
         // still waiting to be recorded (the plan Write's result) is taken from now on.
         recordTaken();
@@ -1989,7 +2031,7 @@ export class AntigravityAgentAdapter {
           }
           if (kept) this.pool.done(key, current);
           else this.pool.kill(key, current);
-          const card = auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : "agy's question";
+          const card = auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : asked.relay ? `agy's ${asked.relay.tool} call` : "agy's question";
           this.log.info(`agy ${this.name}: ${card} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `${card} withdrawn: ${woke.reason}` };
         }
@@ -2046,8 +2088,9 @@ export class AntigravityAgentAdapter {
           }
         }
         if (modeFailed) {
-          // The card's result is still the card's (a task card's goes into the book); agy gets nothing of it.
-          if (auto) asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
+          // The card's result is still the card's (a task card's goes into the book, a relayed call's to agy's
+          // waiting call before the cancel); agy's turn goes no further.
+          if (auto || asked.relay) asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
           asked.respond({ action: "cancel" });
           const stop = new AbortController();
           stop.abort(new Error(`agy's mode could not be changed to ${modeFailed}`));
@@ -2068,6 +2111,12 @@ export class AntigravityAgentAdapter {
             if (!label.endsWith("; after a task card")) label = `${label}; after a task card`;
             this.log.info(`agy ${this.name}: the task card's result came${woke.replies.some((one) => one.isError) ? " (an error, ignored)" : ""}; the turn goes on`);
           }
+        } else if (asked.relay) {
+          // Claude Code ran the real tool (or the person or a rule refused it): agy's waiting MCP call gets
+          // the result in the router's words, and agy's turn goes on.
+          asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
+          if (!label.endsWith("; after an app tool")) label = `${label}; after an app tool`;
+          this.log.info(`agy ${this.name}: Claude Code's result for ${what} came${woke.replies.some((one) => one.isError) ? " (an error or a refusal)" : ""}; the turn goes on`);
         } else if (asked.plan) {
           // The person's verdict on the plan: `resume` prompts agy to implement or revise it, or ends the turn.
           const results = new Map(woke.replies.map((one) => [one.toolUseId, one]));
@@ -2214,6 +2263,7 @@ export class AntigravityAgentAdapter {
       signal.removeEventListener("abort", onTurnDisconnect);
       if (!turnWorkers.signal.aborted) turnWorkers.abort(new Error("turn ended"));
       session?.workerMcp?.setTurn(undefined);
+      session?.relayMcp?.setTurn(undefined);
       reply.stop();
       live?.progress.clear(live.session, reply);
       lock?.release();
@@ -2243,6 +2293,8 @@ export class AntigravityAgentAdapter {
     onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
+    /** Whether a call of agy's to the app's tools can go out as Claude Code's tool call (a main session's turn). */
+    relayHost: () => boolean = () => false,
   ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
@@ -2350,6 +2402,12 @@ export class AntigravityAgentAdapter {
         const answer = Promise.withResolvers<ElicitResponse>();
         events.push({ question: request, respond: answer.resolve });
         return answer.promise;
+      },
+      // A main session's agy called one of the Claude app's tools: it goes out as Claude Code's own
+      // tool call where the turn can wait for its result, else it is refused at once.
+      relay: (request) => {
+        onDelivered();
+        events.push({ relay: request });
       },
     };
     // Settled when agy's prompt ends either way: a question still waiting then has no prompt to answer.
@@ -2483,8 +2541,10 @@ export class AntigravityAgentAdapter {
             if (left <= 0) break;
             const next = await events.next(left, new AbortController().signal);
             if (next === "timeout" || next === "aborted") break;
-            // A question asked while the turn is being cancelled is cancelled with it; a permission denied.
+            // A question asked while the turn is being cancelled is cancelled with it; a permission denied;
+            // an app call refused.
             if ("question" in next) next.respond({ action: "cancel" });
+            if ("relay" in next) next.relay.withdraw();
             if ("permission" in next && next.decision === "ask") next.respond("deny");
             if ("answer" in next || "error" in next) {
               settled = true;
@@ -2520,7 +2580,7 @@ export class AntigravityAgentAdapter {
             const told = permissionNotes(notes.splice(0));
             const first = event.answer;
             end();
-            const after = await this.prompt(session, [{ type: "text", text: told }], reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard);
+            const after = await this.prompt(session, [{ type: "text", text: told }], reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost);
             return after.kind === "done" ? { kind: "done", answer: addAnswers(first, after.answer) } : after;
           }
           // agy's plan step ends with its plan written and its prompt over (measured, agy 1.5.27): the plan
@@ -2567,7 +2627,7 @@ export class AntigravityAgentAdapter {
                     end();
                     if (afterSignal.aborted) return { kind: "cancelled", settled: true };
                     const again = (words: string): Promise<TurnEnd> =>
-                      this.prompt(session, [{ type: "text", text: words }], after, afterSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard);
+                      this.prompt(session, [{ type: "text", text: words }], after, afterSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost);
                     if (verdict.kind === "approved") {
                       await host.approve(afterSignal);
                       return again(approvedPrompt(verdict.edited));
@@ -2583,7 +2643,7 @@ export class AntigravityAgentAdapter {
           return { kind: "done", answer: event.answer };
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
-        if ("permission" in event || "question" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
+        if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
           const card = taskCardDue(false);
           if (card) {
             events.unshift(event);
@@ -2649,6 +2709,25 @@ export class AntigravityAgentAdapter {
             shown = undefined;
           }
           continue;
+        }
+        if ("relay" in event) {
+          flush();
+          const call = event.relay;
+          // The card needs a turn that can wait for its result: a main session's (the only one agy's
+          // app tools are offered to). Otherwise the call is refused and agy goes on.
+          if (!relayHost()) {
+            call.withdraw("The app's tools are not available in this turn.");
+            continue;
+          }
+          shown = undefined;
+          reply.endStep();
+          reply.stepped(`↗ ${call.tool} (Claude app)`, null);
+          return {
+            kind: "question", calls: [{ id: call.id, name: call.real, input: call.input }], relay: { tool: call.tool, real: call.real }, ended: ended.promise,
+            respond: (answer) => { if (answer.action === "cancel") call.withdraw(); },
+            results: (results) => call.result(results.get(call.id)),
+            resume,
+          };
         }
         if ("question" in event) {
           flush();

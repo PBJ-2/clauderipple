@@ -13,6 +13,7 @@ import path from "node:path";
 import type { StepInfo } from "./progress.ts";
 import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId } from "./cards.ts";
+import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -119,10 +120,22 @@ export function historyOf(messages: unknown): Turn[] {
  * "Q": A`, in the router's own words (`answerLines`), never Claude Code's result text. Empty when the
  * message holds none.
  */
-function cardText(message: Message, questions: ReadonlyMap<string, readonly string[]>): string {
+function cardText(message: Message, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string> = new Map()): string {
   if (!Array.isArray(message.content)) return "";
   const lines: string[] = [];
-  for (const block of message.content as (Block & { id?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+  for (const block of message.content as (Block & { id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+    // agy's calls of the Claude app's tools (relay.ts), and their results, in the router's words.
+    if (message.role === "assistant" && block?.type === "tool_use" && isRelayToolId(block.id)) {
+      const tool = typeof block.name === "string" ? relayToolOf(block.name) : undefined;
+      lines.push(`You called ${tool?.name ?? "an app tool"} through the Claude app.`);
+      continue;
+    }
+    if (message.role === "user" && block?.type === "tool_result" && isRelayToolId(block.tool_use_id)) {
+      const text = typeof block.content === "string" ? block.content
+        : Array.isArray(block.content) ? block.content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
+      lines.push(relayResultLine(relayed.get(block.tool_use_id as string), { toolUseId: block.tool_use_id as string, isError: block.is_error === true, text: text.trim() }).slice(0, 4000));
+      continue;
+    }
     if (message.role === "assistant" && block?.type === "tool_use" && isQuestionToolId(block.id)) {
       const asked = (block.input as { questions?: { question?: unknown; options?: { label?: unknown }[] }[] } | undefined)?.questions;
       const each = (Array.isArray(asked) ? asked : []).filter((q) => typeof q?.question === "string").map((q) => {
@@ -144,10 +157,10 @@ function cardText(message: Message, questions: ReadonlyMap<string, readonly stri
 }
 
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
-function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>): Turn | undefined {
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed?: ReadonlyMap<string, string>): Turn | undefined {
   const turn = normaliseMessage(message);
   const m = message as Message | null;
-  const cards = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions) : "";
+  const cards = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions, relayed) : "";
   if (!cards) return turn;
   return { role: m!.role as Turn["role"], text: turn ? `${turn.text}\n\n${cards}` : cards };
 }
@@ -162,7 +175,8 @@ export function shownHistory(messages: unknown): Turn[] {
   const at = newestUserIndex(messages);
   if (at <= 0) return [];
   const questions = cardQuestions(messages);
-  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions)).filter((turn): turn is Turn => !!turn);
+  const relayed = relayCalls(messages);
+  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions, relayed)).filter((turn): turn is Turn => !!turn);
 }
 
 /**
@@ -176,7 +190,7 @@ export function newestCardsShown(messages: unknown, ids: readonly string[]): Tur
   const content = (messages as Message[])[at]!.content;
   if (!Array.isArray(content)) return undefined;
   const results = (content as (Block & { tool_use_id?: unknown })[]).filter((block) => block?.type === "tool_result" && ids.includes(block.tool_use_id as string));
-  const text = results.length ? cardText({ role: "user", content: results } as Message, cardQuestions(messages)) : "";
+  const text = results.length ? cardText({ role: "user", content: results } as Message, cardQuestions(messages), relayCalls(messages)) : "";
   return text ? { role: "user", text } : undefined;
 }
 

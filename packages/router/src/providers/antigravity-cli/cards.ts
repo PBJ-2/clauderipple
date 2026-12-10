@@ -27,9 +27,12 @@ export function isTaskToolId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(`toolu_${TASK_MARK}`);
 }
 
-/** Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a plan card (`toolu_agyp_`). */
+/**
+ * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
+ * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts).
+ */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtp]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtpr]_/.test(id);
 }
 
 /** One tool call the router hands Claude Code to run; a TaskCreate's `entry` is its step's key in the task book (`matchEntries`). */
@@ -63,7 +66,8 @@ export function offeredTools(json: { tools?: unknown; system?: unknown; messages
     const list = DEFERRED.exec(text)?.[1];
     if (!list) continue;
     for (const line of list.split("\n")) {
-      const name = /^\s*([A-Za-z][A-Za-z0-9_]*)\s*(?::|$)/.exec(line)?.[1];
+      // MCP tools' names carry their server's, which may hold a hyphen (`mcp__claude-artifacts__…`).
+      const name = /^\s*([A-Za-z][A-Za-z0-9_-]*)\s*(?::|$)/.exec(line)?.[1];
       if (name) out.add(name);
     }
   }

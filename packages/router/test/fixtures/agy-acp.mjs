@@ -978,6 +978,63 @@ async function plainAgent() {
             })();
             break;
           }
+          case "relay list":
+          case "relay send":
+          case "relay wait":
+          case "relay twice": {
+            // agy calling the Claude app's tools through the router's `claude_app` MCP server (relay.ts):
+            // it asks to use the MCP tool (allowed by the router), lists the tools, calls one, and — on a
+            // "still waiting" answer — keeps waiting with wait_for_app; the result goes into its answer.
+            const server = current.mcpServers?.find((s) => s.name === "claude_app");
+            if (!server?.url) {
+              chunk(`NO_RELAY servers=${(current.mcpServers ?? []).map((s) => s.name).join(",")}`);
+              done();
+              break;
+            }
+            const rpc = async (m, p = {}) => (await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }) })).json();
+            const turnId = id;
+            void (async () => {
+              try {
+                const permitted = await new Promise((resolve) => {
+                  const reqId = nextRequest++;
+                  permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+                  send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "r0", title: "MCP Tool send_to_session", kind: "execute", rawInput: { ServerName: "claude_app", ToolName: "send_to_session" } }, options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
+                });
+                const init = await rpc("initialize", {});
+                const listed = await rpc("tools/list", {});
+                log({ relayListing: { instructions: init.result?.instructions, tools: listed.result?.tools } });
+                const names = (listed.result?.tools ?? []).map((t) => t.name).join(",");
+                if (scenario === "relay list") {
+                  chunk(`perm=${permitted} tools=${names}`);
+                  done();
+                  return;
+                }
+                const calls = scenario === "relay twice" ? 2 : 1;
+                const results = [];
+                for (let n = 0; n < calls; n++) {
+                  update({ sessionUpdate: "tool_call", toolCallId: `r${n + 1}`, title: "MCP Tool send_to_session", kind: "other", status: "in_progress" });
+                  let called = await rpc("tools/call", { name: "send_to_session", arguments: { session_id: "local_target", message: `hello ${n + 1}` } });
+                  let text = called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null);
+                  log({ relayResult: called.result ?? called.error });
+                  while (scenario === "relay wait" && /^Still waiting/.test(text)) {
+                    const callId = /call_id "([^"]+)"/.exec(text)[1];
+                    called = await rpc("tools/call", { name: "wait_for_app", arguments: { call_id: callId } });
+                    text = called.result?.content?.[0]?.text ?? "";
+                    log({ relayResult: called.result });
+                  }
+                  update({ sessionUpdate: "tool_call_update", toolCallId: `r${n + 1}`, status: "completed" });
+                  results.push(`${called.result?.isError ? "error" : "ok"} :: ${text}`);
+                }
+                if (!running || running.id !== turnId) return;
+                chunk(`perm=${permitted} relay: ${results.join(" || ")}`);
+                done({ inputTokens: 10, outputTokens: 5 });
+              } catch (err) {
+                chunk(`RELAY_ERR:${err instanceof Error ? err.message : String(err)}`);
+                done();
+              }
+            })();
+            break;
+          }
           case "delegate worker":
           case "delegate workers":
           case "delegate plan": {
