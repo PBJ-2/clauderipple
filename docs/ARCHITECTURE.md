@@ -3345,7 +3345,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   request's schema offers it each option carries the same full text, but the reply text stays, since
   the app's and the phone's cards may not render it (packages/remote keeps only label and description).
   Past 100,000 characters (`PERMISSION_SHOW_MAX`) nothing is shown in part: the request is denied, with
-  a progress line saying it was too large to show for approval. Progress lines and logs keep a short
+  a progress line saying it was too large to show for approval. The size is checked on the raw text
+  before anything is fenced, and the fence is found in one pass (red-team 2026-12-10: spreading every
+  backtick run into `Math.max` overflowed the stack on a large Markdown edit, so the check never ran). Progress lines and logs keep a short
   subject. agy's options carry Claude Code's labels (Allow once / Deny; Allow always / Deny always
   when agy offers them), beside the card's own "Other" box for a note; agy's `request_permission` stays unanswered
   while the turn waits exactly as for a question (same ids `toolu_agyq_`, resend, Esc, deadline,

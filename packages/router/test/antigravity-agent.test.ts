@@ -3561,6 +3561,13 @@ test("a permission card authorizes only what the person sees: a long command and
   // Too large to show: denied, never shown in part.
   const huge = permissionCard({ ...LS_REQUEST, toolCall: { ...LS_REQUEST.toolCall, rawInput: { CommandLine: `echo ${"z".repeat(PERMISSION_SHOW_MAX)}` } } });
   assert.deepEqual(huge, { tooLarge: true, deny: "deny" });
+  // A large Markdown edit full of backtick runs is denied as too large, not a crash before the check
+  // (spreading every run into Math.max overflowed the stack).
+  const ticks = "` ".repeat(200_000);
+  assert.deepEqual(permissionCard({ ...LS_REQUEST, toolCall: { toolCallId: "md", title: "Edit", kind: "edit", rawInput: { Path: "/w/a.md", Content: ticks } } }), { tooLarge: true, deny: "deny" });
+  assert.deepEqual(permissionCard({ ...LS_REQUEST, toolCall: { toolCallId: "md", title: "Edit", kind: "edit", content: [{ type: "diff", path: "/w/a.md", newText: ticks }], rawInput: { Path: "/w/a.md" } } }), { tooLarge: true, deny: "deny" });
+  // Under the limit, many runs still get a fence longer than the longest.
+  assert.match(permissionShown(request({ kind: "edit", rawInput: { Path: "/w/a.md", Content: `${"` ".repeat(40_000)}\`\`\`\`` } })).detail!, /\n`````\n?$/);
   // Where the card takes a preview (Claude Code 2.1.339's AskUserQuestion, measured), each option carries the full text too.
   const previewing = { input_schema: { properties: { questions: { items: { properties: { options: { items: { properties: { label: {}, description: {}, preview: {} } } } } } } } } };
   assert.equal(takesPreview(previewing), true);

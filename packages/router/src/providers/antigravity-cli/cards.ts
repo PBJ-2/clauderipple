@@ -400,9 +400,14 @@ export const PERMISSION_SHOW_MAX = 100_000;
 /** The longest command the card's question itself holds, verbatim: one line, no control characters. */
 const INLINE_MAX = 200;
 
-/** `text` in a Markdown code fence longer than any run of backticks it holds, so it shows verbatim. */
+/**
+ * `text` in a Markdown code fence longer than any run of backticks it holds, so it shows verbatim. The
+ * longest run is found in one pass: spreading every run into `Math.max` overflows the call stack on a
+ * large text full of backticks (red-team 2026-12-10), before the size check could deny it.
+ */
 function fenced(text: string, lang = ""): string {
-  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+  let longest = 0;
+  for (const run of text.matchAll(/`+/g)) if (run[0].length > longest) longest = run[0].length;
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${lang}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
@@ -432,29 +437,35 @@ export function permissionShown(request: RequestPermissionRequest, known: { kind
   const path = [raw.Path, raw.TargetFile, (call?.locations as { path?: unknown }[] | undefined)?.[0]?.path]
     .find((value): value is string => typeof value === "string" && !!value.trim());
   const where = path && oneLine(path) ? ` ${path}` : "";
-  const shown = (question: string, detail: string): { question: string; detail: string; tooLarge?: true } =>
-    detail.length > PERMISSION_SHOW_MAX ? { question, detail, tooLarge: true } : { question, detail };
+  // The size is checked on what would be shown before any of it is fenced: a text past the limit is
+  // denied without being built (`fenced` scans the whole text).
+  const shown = (question: string, size: number, detail: () => string): { question: string; detail?: string; tooLarge?: true } =>
+    size > PERMISSION_SHOW_MAX ? { question, tooLarge: true } : { question, detail: detail() };
   const command = typeof raw.CommandLine === "string" && raw.CommandLine.trim() ? raw.CommandLine : undefined;
   if (command !== undefined) {
     if (oneLine(command) && command === command.trim()) return { question: `${PERMISSION_ASK}run: ${command}?` };
-    return shown(`${PERMISSION_ASK}run the command shown above?`, `Antigravity asks to run this command:\n\n${fenced(command, "sh")}`);
+    return shown(`${PERMISSION_ASK}run the command shown above?`, command.length, () => `Antigravity asks to run this command:\n\n${fenced(command, "sh")}`);
   }
   const diffs = (Array.isArray(call?.content) ? call.content : []).filter((item): item is { type: "diff"; path: string; oldText?: string | null; newText: string } => (item as { type?: unknown })?.type === "diff");
   if (diffs.length) {
-    const detail = diffs.map((diff) => `${typeof diff.path === "string" ? diff.path : "(no path)"}\n\n${fenced(diffText(diff), "diff")}`).join("\n\n");
-    return shown(`${PERMISSION_ASK}${action}${diffs.length === 1 ? where : " the files"} as shown above?`, `Antigravity asks to ${action}:\n\n${detail}`);
+    const texts = diffs.map((diff) => diffText(diff));
+    const size = texts.reduce((sum, text) => sum + text.length, 0);
+    return shown(`${PERMISSION_ASK}${action}${diffs.length === 1 ? where : " the files"} as shown above?`, size, () =>
+      `Antigravity asks to ${action}:\n\n${diffs.map((diff, at) => `${typeof diff.path === "string" ? diff.path : "(no path)"}\n\n${fenced(texts[at]!, "diff")}`).join("\n\n")}`);
   }
   const input = Object.fromEntries(Object.entries(raw).filter(([field]) => field !== "toolSummary"));
   if (typeof input.Content === "string") {
-    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, `Antigravity asks to ${action}${where ? ` ${path}` : ""} with this content:\n\n${fenced(input.Content)}`);
+    const content = input.Content;
+    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, content.length, () => `Antigravity asks to ${action}${where ? ` ${path}` : ""} with this content:\n\n${fenced(content)}`);
   }
   if (Object.keys(input).some((field) => field !== "Path" && field !== "TargetFile")) {
-    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, `Antigravity asks to ${action}:\n\n${fenced(JSON.stringify(input, null, 2), "json")}`);
+    const json = JSON.stringify(input, null, 2);
+    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, json.length, () => `Antigravity asks to ${action}:\n\n${fenced(json, "json")}`);
   }
   // Nothing but a file or a title: that is all agy said it would do.
   const subject = path ?? (typeof call?.title === "string" && call.title.trim() ? call.title : "an action");
   if (oneLine(subject)) return { question: `${PERMISSION_ASK}${action}: ${subject}?` };
-  return shown(`${PERMISSION_ASK}${action} as shown above?`, `Antigravity asks to ${action}:\n\n${fenced(subject)}`);
+  return shown(`${PERMISSION_ASK}${action} as shown above?`, subject.length, () => `Antigravity asks to ${action}:\n\n${fenced(subject)}`);
 }
 
 /** Whether the request's AskUserQuestion takes a `preview` per option (Claude Code 2.1.339's does, measured in a real request). */
