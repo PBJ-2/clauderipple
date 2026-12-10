@@ -597,11 +597,7 @@ export function planReply(messages: unknown): { exitId: string; result: { text: 
  */
 export const PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);
 
-/**
- * agy's mode for the person's Claude Code permission mode outside plan mode, where Claude Code's card
- * can ask them: `default` asks before edits and commands, `acceptEdits` before commands (agy's
- * `accept-edits`); anything else, or no word from the mod, runs as before (`auto`).
- */
+/** How strict each of agy's modes is: a failed switch to a stricter one stops agy's turn (`modeNotChanged`). */
 export const MODE_STRICTNESS = { auto: 0, "accept-edits": 1, default: 2, plan: 3 } as const;
 
 /** What the person reads when agy's mode could not be changed to the stricter one their Claude Code mode asks for: agy's turn was stopped. */
@@ -610,8 +606,22 @@ export function modeNotChanged(mode: keyof typeof MODE_STRICTNESS): string {
   return `Antigravity could not be switched into ${name} to match your Claude Code permission mode, so its turn was stopped before it did anything more. Send your message again to continue.`;
 }
 
+/**
+ * agy's mode for the person's Claude Code permission mode outside plan mode, where Claude Code's card
+ * can ask them. `bypassPermissions` and `auto` approve (agy's `auto`); `acceptEdits` asks before commands; `default`
+ * asks before edits and commands, and so does `dontAsk`, whose asks are denied (`deniesAsks`). Anything
+ * else, and no word from the mod, fails closed in `default`: agy asks, never approves on its own (audit
+ * 2026-12-11: no word ran in `auto`, so a Model Links route the mod did not report for, and `dontAsk`,
+ * approved everything).
+ */
 export function agyModeFor(permissionMode: string | undefined): "auto" | "default" | "accept-edits" {
-  return permissionMode === "default" ? "default" : permissionMode === "acceptEdits" ? "accept-edits" : "auto";
+  if (permissionMode === "bypassPermissions" || permissionMode === "auto") return "auto";
+  return permissionMode === "acceptEdits" ? "accept-edits" : "default";
+}
+
+/** Whether the person's mode denies whatever would ask them (Claude Code's `dontAsk`): agy's asks are refused, no card goes out. */
+export function deniesAsks(permissionMode: string | undefined): boolean {
+  return permissionMode === "dontAsk";
 }
 
 // ---- Permission requests → an approval card ---------------------------------------------------

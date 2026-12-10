@@ -34,7 +34,7 @@ import { deliverablesFor, type Deliverables } from "./deliverables.ts";
 import { stepLine, thoughtStep, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  agyModeFor, deniesAsks, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
   imageFiles, isFileToolId, sendFileCall, SEND_FILE_TOOL,
@@ -1812,6 +1812,8 @@ export class AntigravityAgentAdapter {
       if (mode === "auto") return "allow";
       // The app's own tools: Claude Code asks the person itself, with its own permission prompt.
       if (isWorkerMcpPermission(request) || isRelayMcpPermission(request, known)) return "allow";
+      // `dontAsk`: what would ask the person is denied, as Claude Code denies it.
+      if ((mode === "default" || mode === "accept-edits") && deniesAsks(work.who.permissionMode)) return "deny";
       // As before this change where no card can ask: the person's mode only asks where one can.
       if (mode === "default" || mode === "accept-edits") return { ask: "allow" };
       if (mode !== "plan") return "deny";
@@ -1984,7 +1986,8 @@ export class AntigravityAgentAdapter {
         file,
         approve: async (signal) => {
           // Out of plan mode as a turn outside it runs: the mode the person's Claude Code took on approval
-          // (the approval's request reports it; ExitPlanMode's result text does not say), else `auto`.
+          // (the approval's request reports it; ExitPlanMode's result text does not say); with no word,
+          // the asking mode (`agyModeFor` fails closed).
           mode = asksPerson() ? agyModeFor(work.who.permissionMode) : "auto";
           await session!.configure(agyModel, effort, mode, signal);
         },

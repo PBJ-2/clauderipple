@@ -27,7 +27,7 @@ import {
 import { thoughtStep, THOUGHT_STEP_MAX } from "../src/providers/antigravity-cli/progress.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
-  agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
+  agyModeFor, deniesAsks, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
@@ -4512,7 +4512,7 @@ test("agy's plan becomes Claude Code's plan approval card; approval leaves plan 
     assert.equal(done.status, 200, done.text);
     assert.equal(stopReason(done.text), "end_turn");
     const after = info(done.text);
-    assert.equal(after.mode, "auto", "out of plan mode");
+    assert.equal(after.mode, "default", "out of plan mode, into the asking mode: the mod reported none");
     assert.equal(after.replay, false);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
     assert.equal(prompts().length, 2, "the plan, then the approval, in one agy session");
@@ -4718,7 +4718,7 @@ test("a plan approved after a router restart cut its turn resumes the same agy s
     assert.equal(done.status, 200, done.text);
     assert.match(done.outcome.note!, /resuming the interrupted turn/);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
-    assert.equal(info(done.text).mode, "auto");
+    assert.equal(info(done.text).mode, "default");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await second.pool.close();
@@ -4806,7 +4806,7 @@ test("agy dying while its plan waits for approval withdraws the card; the approv
     assert.equal(done.status, 200, done.text);
     assert.match(done.outcome.note!, /resuming the interrupted turn/);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
-    assert.equal(info(done.text).mode, "auto");
+    assert.equal(info(done.text).mode, "default");
     assert.ok(binding(store, "main\0s-1")?.answered?.includes(exit!.id));
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
@@ -4831,7 +4831,7 @@ test("an approval agy exits before taking in stays recoverable: its resend imple
     assert.equal(again.status, 200, again.text);
     assert.match(again.outcome.note!, /resuming the interrupted turn/);
     assert.equal(prompts().at(-1)!.prompt, "I approved your plan. Go ahead and implement it.");
-    assert.equal(info(again.text).mode, "auto");
+    assert.equal(info(again.text).mode, "default");
     assert.ok(binding(store, "main\0s-1")?.answered?.includes(exit!.id), "taken once agy had it");
     assert.equal(binding(store, "main\0s-1")?.question, undefined);
   } finally {
@@ -4876,7 +4876,8 @@ const permissions = () => agyLog().filter((e) => e.permission !== undefined).map
 const asPerson = (session: string, permissionMode?: string): AgentRequest => ({ session, ...(permissionMode ? { permissionMode } : {}) });
 
 test("permission card helpers: agy's mode for the person's, agy's request as one question, the person's choice back", () => {
-  assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", undefined].map(agyModeFor), ["default", "accept-edits", "auto", "auto", "auto", "auto", "auto"]);
+  assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", "other", undefined].map(agyModeFor), ["default", "accept-edits", "auto", "auto", "default", "default", "default", "default"]);
+  assert.deepEqual(["dontAsk", "default", undefined].map(deniesAsks), [true, false, false]);
   const card = permissionCard(LS_REQUEST) as Exclude<ReturnType<typeof permissionCard>, { tooLarge: true } | undefined>;
   assert.equal(card.deny, "deny");
   assert.equal(card.detail, undefined, "a short one-line command is the question itself");
@@ -5145,12 +5146,12 @@ test("a note in the card's Other box denies the command and reaches agy after it
   }
 });
 
-test("as before where no card asks: no mode reported, bypass or auto, a worker, or no AskUserQuestion runs agy in auto with everything allowed", async () => {
+test("bypass or auto, a worker, or no AskUserQuestion runs agy in auto with everything allowed", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
   try {
     const cases: [AgentRequest, boolean][] = [
-      [asPerson("s-1"), true], [asPerson("s-2", "bypassPermissions"), true], [asPerson("s-3", "auto"), true],
+      [asPerson("s-2", "bypassPermissions"), true], [asPerson("s-3", "auto"), true],
       [{ session: "s-4", agentId: "a-1", permissionMode: "default" }, true], [asPerson("s-5", "default"), false],
     ];
     for (const [who, offersAsk] of cases) {
@@ -5160,7 +5161,28 @@ test("as before where no card asks: no mode reported, bypass or auto, a worker, 
       assert.match(answer(served.text), /ran: allow$/);
     }
     assert.deepEqual(new Set(modesSet()), new Set(["auto"]));
-    assert.deepEqual(permissions(), ["allow", "allow", "allow", "allow", "allow"]);
+    assert.deepEqual(permissions(), ["allow", "allow", "allow", "allow"]);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("no word from the mod, or a mode it does not know, fails closed: agy asks on the card; dontAsk denies what would ask, with no card (audit 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const who of [asPerson("s-1"), asPerson("s-6", "someNewMode")]) {
+      const card = await serve(adapter, asking(cwd, [user("run ls")]), { who });
+      assert.equal(stopReason(card.text), "tool_use", JSON.stringify(who));
+      assert.equal(toolUses(card.text)[0]?.input.questions[0]?.question, lsQuestion(cwd));
+    }
+    assert.deepEqual(permissions(), [], "nothing approved without the person");
+    const denied = await serve(adapter, asking(cwd, [user("run ls")]), { who: asPerson("s-7", "dontAsk") });
+    assert.equal(stopReason(denied.text), "end_turn", denied.text);
+    assert.deepEqual(toolUses(denied.text), []);
+    assert.match(answer(denied.text), /ran: deny$/);
+    assert.deepEqual(permissions(), ["deny"]);
+    assert.ok(!modesSet().includes("auto"), "agy never ran in auto");
   } finally {
     await pool.close();
   }

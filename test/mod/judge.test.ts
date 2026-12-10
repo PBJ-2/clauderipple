@@ -4,7 +4,7 @@ import { DEFAULTS } from '../../packages/mod/hooks/settings.ts'
 import { EFFORT_JUDGE_SYSTEM, isShortFollowUp, looksLikeQuestion, looksLikeRetry, shouldJudge, judgeContext,
   parseEffortVerdict, verdictObject, jevEffortRequest, parseJevEffort,
   jevUsage, jevFailure, parseJevKey, tipped, bounded, capped, finalEffort, isCacheSafeModel, isAgyModel,
-  explicitEffortRequest, mightAskEffort, choosePick } from '../../packages/mod/hooks/judge.ts'
+  explicitEffortRequest, mightAskEffort, choosePick, modeReportDue } from '../../packages/mod/hooks/judge.ts'
 import type { JudgeInput, Pick } from '../../packages/mod/types/index.d.ts'
 
 const pick: Pick = { effort: 'high', why: 'build', by: 'haiku', at: 0 }
@@ -293,6 +293,21 @@ test('an asked level applies to its own prompt only: the next prompt is judged a
   assert.equal(judgePick({ effort: 'high', why: 'x' }, 'Add a unit test', manual)?.asked, undefined)
   // Another chat has its own pick: an unrelated chat without one is judged as always.
   assert.deepEqual(judgePick({ effort: 'max', why: 'x' }, 'Plan the architecture', null)?.effort, 'high')
+})
+
+test('the permission mode is reported for any model a link may route to the Antigravity agent, once per mode and turn', () => {
+  const at = 1_000_000
+  const first = { session: 's', mode: 'default', turnId: 't1', at }
+  // A Claude id (maybe linked to agy) reports on its turn's first request, not on each step after.
+  assert.equal(modeReportDue('claude-opus-5-5', first, undefined), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, at: at + 1000 }, first), false)
+  // A new turn, a mode change, another session, or five minutes on: again.
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, turnId: 't2' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, mode: 'dontAsk' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, session: 'r' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, at: at + 5 * 60_000 }, first), true)
+  // An agy- id reports before every request, as before.
+  assert.equal(modeReportDue('agy-gemini-4-neon', { ...first, at: at + 1000 }, first), true)
 })
 
 test('an unrelated "높음" is judged like any prompt and is not taken as a request', () => {

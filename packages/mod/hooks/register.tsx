@@ -7,7 +7,7 @@ import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normali
 import { rungOf, workerLadderLine } from './ladder'
 import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
-import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
+import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
 import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
@@ -1922,12 +1922,17 @@ async function modeParam($: EngineInterface): Promise<string> {
  * request: the router asks the person on Claude Code's own cards only where that mode asks first. Nothing when the
  * engine serves no mode; a router that does not answer within a second leaves the turn as before.
  */
-async function reportAgyMode($: EngineInterface, turnId: string): Promise<void> {
+let lastModeReport: ModeReport | undefined
+async function reportAgyMode($: EngineInterface, turnId: string, model: string | null | undefined): Promise<void> {
   const mode = await engineMode($)
   const session = await $.session.id()
+  const now: ModeReport = { session, mode, turnId, at: await $.clock.now() }
+  if (!modeReportDue(model, now, lastModeReport)) return
   // The turn goes too: a card the request puts out is that turn's, so a late Stop of an earlier turn leaves it alone.
   const body = mode ? { session, mode, turnId } : { session, turnId }
-  await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
+  const response = await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
+  // Only a report the router took counts: one it missed is sent again with the next request.
+  if (response.ok) lastModeReport = now
 }
 /** The do-nothing tool whose call the router ends an Antigravity agent response on, so Claude Code hands over a queued message (§4d-iii "Steering"). */
 const AGY_STEER_TOOL = 'agy_steer_point'
@@ -3700,9 +3705,10 @@ export const register: Register = on => {
       if (!e.agentId && !ownFork && !same(await read($, lastRequest), sent)) await update($, lastRequest, () => sent)
     } catch (error) { request = e; await report($, 'turn.step prepare', error) }
     // An Antigravity agent turn asks the person on Claude Code's own cards only where their permission mode
-    // asks first; the request does not say which mode is on, so the router is told just before it.
-    if (!e.agentId && !ownFork && isAgyModel(request.model)) {
-      try { await reportAgyMode($, e.turnId) } catch (error) { await report($, 'turn.step agy mode', error) }
+    // asks first; the request does not say which mode is on, so the router is told just before it. Any
+    // model may be routed there (Model Links), so every main request reports (`modeReportDue`).
+    if (!e.agentId && !ownFork) {
+      try { await reportAgyMode($, e.turnId, request.model) } catch (error) { await report($, 'turn.step agy mode', error) }
     }
     // The phone's live line watches the one stream as it passes (desktop-activity.ts `observed`): every chunk once, in
     // order, and the same result, so the routing and accounting around it are unchanged. The mod's own forks are not
