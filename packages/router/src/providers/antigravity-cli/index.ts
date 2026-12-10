@@ -1503,7 +1503,8 @@ export class AntigravityAgentAdapter {
           return { status: 0, bytes: 0, note: "client closed during agy's own /compact", ...reported(await this.callsOf(watch, compacted.usage), compacted.usage) };
         }
         if (typeof read !== "string") {
-          const text = agySummary(read);
+          // The person's own /compact instructions shaped agy's summary: nothing is added to it.
+          const text = agySummary(read, { requests: !personal });
           reply.push(text);
           const shown = contextUsage(undefined, text, reply.startInput, 0);
           summaryOut = true;

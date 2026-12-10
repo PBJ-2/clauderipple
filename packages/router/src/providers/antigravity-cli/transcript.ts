@@ -365,9 +365,11 @@ const REQUEST_MAX_CHARS = 4_000;
 /**
  * The summary Claude Code is given from agy's own `/compact`: the person's requests agy kept (oldest
  * first; `/compact` and the router's own summary requests left out), then agy's summary without its
- * notes to itself, as one `<summary>` block.
+ * notes to itself, as one `<summary>` block. `requests: false` (the person gave /compact instructions,
+ * which agy's summary followed): agy's summary alone, so the kept requests do not restore what the
+ * person asked to leave out.
  */
-export function agySummary(checkpoint: { summary: string; requests: readonly string[] }): string {
+export function agySummary(checkpoint: { summary: string; requests: readonly string[] }, options: { requests?: boolean } = {}): string {
   let body = checkpoint.summary.replace(/^<summary>\s*/, "").replace(/\s*<\/summary>$/, "");
   body = body.replace(AGY_RESUMING, "").replace(AGY_RULES, "").trim();
   const requests = checkpoint.requests
@@ -379,7 +381,7 @@ export function agySummary(checkpoint: { summary: string; requests: readonly str
     })
     // Not the person's: agy's own command, and a summary the router asked for at an earlier compaction.
     .filter((request) => request && !/^\/compact\b/.test(request) && !request.includes(SUMMARY_OPENING));
-  const asked = requests.length
+  const asked = requests.length && options.requests !== false
     ? `The person's requests so far, in their own words, oldest first:\n${requests.map((request) => `- ${request.replace(/\n/g, "\n  ")}`).join("\n")}\n\n`
     : "";
   return `<summary>\n${asked}${body}\n</summary>`;

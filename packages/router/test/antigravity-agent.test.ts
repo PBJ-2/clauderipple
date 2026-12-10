@@ -1060,8 +1060,12 @@ test("the person's /compact instructions are read from Claude Code's instruction
     assert.equal(compact.status, 200, compact.text);
     assert.deepEqual([summaryInfo(compact.text).sessionId, summaryInfo(compact.text).compaction], [one.sessionId, false]);
     assert.deepEqual(prompts().slice(-2).map((e) => e.prompt), ["hello", "/compact Keep the API names. And the error codes."], "agy's own /compact, given the person's instructions on one line");
-    assert.match(answer(compact.text), /oldest first:\n- hello\n\n/, "the /compact itself is not one of the person's requests");
+    // The person said what to keep: agy's summary alone, without the requests agy kept beside it,
+    // which would restore what they asked to leave out.
+    assert.doesNotMatch(answer(compact.text), /The person's requests so far|- hello/);
+    assert.match(answer(compact.text), /^<summary>\n## 1\. Task Overview\n/);
     assert.ok(binding(store, "main\0s-1")?.compacted);
+    assert.equal(agySummary({ summary: "<summary>\nonly the codename\n</summary>", requests: ["hello"] }, { requests: false }), "<summary>\nonly the codename\n</summary>");
     assertNoClaudeCodePrompt();
   } finally {
     await pool.close();

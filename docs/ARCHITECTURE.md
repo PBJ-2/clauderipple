@@ -2895,7 +2895,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   kept requests (the `/compact`, the router's own summary requests, and a replay's history dropped; each
   cut at 4,000 chars) as "The person's requests so far, in their own words, oldest first", then agy's
   summary without its notes to itself (the opening "RESUMING MY OWN TASK IN PROGRESS. …" line and the
-  closing "RESUME RULES …" about agy's own tools), as one `<summary>` block. No summary request goes to
+  closing "RESUME RULES …" about agy's own tools), as one `<summary>` block. With the person's /compact
+  instructions agy's summary already follows them, so it goes alone, without the kept requests (they
+  restored what a "keep only the codename" asked to omit; review 2026-12-10). No summary request goes to
   agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
   head}` — the chain digest of the summarised part, of all the session held, and the summary's opening
   (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). On a
