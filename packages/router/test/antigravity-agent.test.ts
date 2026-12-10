@@ -843,6 +843,50 @@ test("the end of a partly summarised conversation is placed by the message befor
   }
 });
 
+// Round-2 review (2026-12-10): a session that began with a replay got the earlier history and that turn's
+// message as ONE prompt. A cut inside it was described as "your reply that begins …" for a reply agy only
+// read in the replay, and its messages were counted one by one.
+test("a partial compaction ending inside the replay that opened the session is written in a throwaway session; one after it stays in place", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  const who = { session: "s-replayed" };
+  try {
+    // A conversation switched to agy with history: replayed into a new session as one prompt.
+    const replayed = [user("first question"), assistant("an earlier model's reply")];
+    const first = await serve(adapter, request(cwd, [...replayed, user("now on agy")]), { who });
+    const one = info(first.text);
+    assert.equal(one.replay, true);
+    const h1 = [...replayed, user("now on agy"), assistant(answer(first.text))];
+    const second = await serve(adapter, request(cwd, [...h1, user("next")]), { who });
+    assert.deepEqual([info(second.text).sessionId, info(second.text).replay], [one.sessionId, false]);
+    const h2 = [...h1, user("next"), assistant(answer(second.text))];
+    await serve(adapter, request(cwd, [...h2, user("more")]), { who });
+    const sessions = () => agyLog().filter((e) => e.method === "session/new").length;
+    const opened = sessions();
+
+    // Cuts at the replayed reply, at the replayed turn's own message, and at agy's reply right after it
+    // (whose message before is that replayed prompt): the summary comes from the transcript.
+    for (const prefix of [replayed, [...replayed, user("now on agy")], h1]) {
+      const compact = await serve(adapter, request(cwd, [...prefix, user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
+      assert.equal(compact.status, 200, compact.text);
+      assert.equal(info(compact.text).compaction, true, `a throwaway session, not the conversation's own (${prefix.length} messages)`);
+      assert.notEqual(info(compact.text).sessionId, one.sessionId);
+      assert.match(prompts().at(-1)!.prompt!, /^Conversation to summarize:\nUser: first question\n\nAssistant: an earlier model's reply/);
+      assert.match(compact.outcome.note, /compaction; it ends inside the replay that opened the conversation's agy session/);
+      assert.equal(binding(store, `main\0${who.session}`)?.compacted, undefined, "the record is untouched");
+    }
+    assert.equal(sessions(), opened + 3);
+    assert.equal(agyLog().filter((e) => e.prompt === "/compact").length, 0);
+
+    // A cut whose message and the one before it are both agy's own: in the conversation's session.
+    const late = await serve(adapter, request(cwd, [...h1, user("next"), user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
+    assert.deepEqual([info(late.text).sessionId, info(late.text).compaction], [one.sessionId, false]);
+    assert.ok(prompts().at(-2)!.prompt!.startsWith(`Summarise the conversation only up to and including my message that begins "next" (the one right after your reply that begins "${answer(first.text).replace(/\s+/g, " ").trim().slice(0, 120)}" and followed by 3 more messages before this request).`), prompts().at(-2)!.prompt);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("an in-session compaction whose client leaves mid-summary is not compacted, and its record no longer claims the session matches", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();

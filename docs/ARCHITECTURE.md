@@ -2857,7 +2857,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (the one right after my message / your reply that begins "…" and followed by N more messages before
   this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message before from the
   summarised part; an opening alone, such as "Continue", could name several messages) — and writes
-  the summary from its own memory. The answer goes to Claude
+  the summary from its own memory. **A session that began with a replay** (a conversation switched to
+  agy with history) got that history and the turn's message as ONE prompt, so a cut inside it, or right
+  after it, cannot be named in agy's terms ("your reply" would be a reply quoted in the replay, and its
+  messages would be counted one by one; round-2 review, 2026-12-10). The record keeps the chain digest
+  of what that prompt held (`opening`, set at a replay's claim and carried while the session is
+  continued), and a partial compaction whose cut message, or the message before it, lies in that prompt
+  is written in a throwaway session instead (`cutInOpening`; label `compaction; it ends inside the
+  replay that opened the conversation's agy session`): simpler than rewording the cut and exact, since
+  the transcript is what Claude Code asked to summarise; the next turn then replays, as after any
+  throwaway compaction. A compaction of all of it still runs in place. The answer goes to Claude
   Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
   advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
   goes on and remembers; it takes seconds) and records
@@ -2895,7 +2904,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (`compactedOpening`), and agy is told only the person's text (a replay still hears both). Any other
   turn clears `compacted`; a later compaction is matched the same way through the new chain. **Kept as
   before (throwaway):** no record, a record that does not hold the summarised part (an edit, an
-  interrupted turn, another cwd), a bound session that cannot be reopened, or a conversation still busy
+  interrupted turn, another cwd), a cut inside the replay that opened the session (above), a bound
+  session that cannot be reopened, or a conversation still busy
   after 60 s (`compactionWaitMs`; usually only the previous turn's last seconds, so a compaction waits
   that long and never fails busy) — a fresh agy session (same cwd, `default` mode, every permission
   denied) whose single prompt is "Conversation to summarize:" + the replay transcript + Claude Code's

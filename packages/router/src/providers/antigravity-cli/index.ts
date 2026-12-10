@@ -821,6 +821,19 @@ export class AntigravityAgentAdapter {
   }
 
   /**
+   * Whether a partial compaction ending at `prefix` (chain digest `base`) ends inside the replay that
+   * opened the bound session (`opening`), or right after it: agy got that history and that turn's message
+   * as one prompt of its own, so the cut's message, or the one before it, is not a message agy can be
+   * pointed at ("your reply" would name a reply quoted in the replay, and its messages would be counted
+   * one by one).
+   */
+  private cutInOpening(binding: Binding, prefix: readonly Turn[], base: string): boolean {
+    const { opening, chain } = binding;
+    if (!opening || !chain || chain.at(-1) === base) return false;
+    return opening === base || chainOf(prefix.slice(0, -1)) === opening || chain.indexOf(opening) > chain.indexOf(base);
+  }
+
+  /**
    * agy's own compaction of a session (`/compact`, one of the commands agy advertises): measured on agy
    * 1.5.27 over ACP it streams no text, reports usage like a prompt, and the session goes on with its
    * memory; it takes seconds. It runs while the conversation is locked, so it is bounded by `compactMs`
@@ -1053,7 +1066,10 @@ export class AntigravityAgentAdapter {
         // Code summarises) is agy's to do in that session.
         const bound = store.get(lockKey);
         const base = bound ? this.compactsInSession(bound, cwd, work.parts.prefix) : undefined;
-        if (bound && base) {
+        // A cut inside the replay that opened the session cannot be described to agy: the summary is
+        // written from the transcript in a throwaway session, as for a conversation agy does not hold.
+        if (bound && base && this.cutInOpening(bound, work.parts.prefix, base)) label = "compaction; it ends inside the replay that opened the conversation's agy session";
+        else if (bound && base) {
           binding = bound;
           inSession = true;
           continuing = true;
@@ -1120,7 +1136,14 @@ export class AntigravityAgentAdapter {
       // cannot be saved now (the home turned read-only since `touch`) is not prompted at all: its old
       // digest stands on disk. An in-session compaction is not claimed: it is denied every action, so
       // whatever happens to it, the session still holds the conversation the record says.
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), lastUsed: Date.now() }) && !replay) {
+      // A replay hands agy the history and this turn's message as one prompt, which the record keeps
+      // (`opening`, for `cutInOpening`); a continued session keeps the one it began with.
+      let opening: string | undefined;
+      if (!compaction) {
+        const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
+        opening = replay ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : undefined) : binding?.opening;
+      }
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening ? { opening } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.

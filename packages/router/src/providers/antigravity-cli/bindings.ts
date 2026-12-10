@@ -36,6 +36,12 @@ export type Binding = {
   chain?: string[];
   /** agy compacted this session for Claude Code's compaction: the compacted conversation continues it. */
   compacted?: CompactionMark;
+  /**
+   * The session began with a replay: the chain digest of the conversation its first prompt held (the
+   * history before that turn and its message), which agy got as ONE prompt of its own. A partial
+   * compaction whose end lies in that prompt cannot be named in agy's terms (`cutInOpening`).
+   */
+  opening?: string;
   lastUsed: number;
 };
 
