@@ -768,6 +768,23 @@ function withoutNotes(text: string): string {
   return at < 0 ? text : text.slice(0, at);
 }
 
+/**
+ * The images of the messages the person sent mid-turn earlier in the conversation (each user message
+ * before the newest whose notes read cleanly, `queuedWords`), in order. A replay hands them to agy with
+ * the words it tells as "The person added while you were working: …", which alone would lose them.
+ */
+export function steeredImages(messages: unknown): AcpImage[] {
+  if (!Array.isArray(messages)) return [];
+  const newest = newestUserIndex(messages);
+  const out: AcpImage[] = [];
+  for (let i = 0; i < newest; i++) {
+    if ((messages[i] as Message | undefined)?.role !== "user") continue;
+    const queued = queuedWords(messages.slice(0, i + 1));
+    if (queued) out.push(...queued.images);
+  }
+  return out;
+}
+
 /** The notes of the newest user message, when it carries a tool result: their words, and whether any was found or could not be read. */
 function queuedNotes(messages: unknown): { words: string[]; unread: boolean; found: boolean } | undefined {
   const at = newestUserIndex(messages);

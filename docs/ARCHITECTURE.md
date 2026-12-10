@@ -3625,7 +3625,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     steer point's result keep the result the card's and then steer agy with the words; beside a refusal
     or the plan's cards (agy's prompt is over) they withdraw the card and are the person's new message,
     with typed words (`typed`). A steer point's result after the turn is gone is a task card's: its words,
-    or `CARRY_ON`. A replay tells such words as "The person added while you were working: …".
+    or `CARRY_ON`. A replay tells such words as "The person added while you were working: …", and
+    hands agy those messages' images after its text (`steeredImages`). A steer that hands agy words
+    re-marks the interrupt (`markInterrupted` with the steering request): the mark the card wrote holds
+    the request before the steer point, so Claude Code's resume note after a cut (its history ends on the
+    steer's message) replayed, without the steer's images (red-team round 1, 2026-12-10); it now
+    continues the session warm.
   - *"Send now".* A client that leaves while the person queued a message this turn (`AgyPool.steered`)
     on a request a resend can match does not cancel agy at once: the turn is held (`Asked.held`, a
     `QuestionWait` with `held`, no card) for `sendNowMs` (5 s). That is a plain message, or one that

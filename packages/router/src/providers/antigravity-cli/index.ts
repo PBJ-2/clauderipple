@@ -41,7 +41,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, steeredImages, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -2124,7 +2124,10 @@ export class AntigravityAgentAdapter {
       const body = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
       const told = instructions?.files.length ? instructionsPrompt(instructions.files, instructions.updated) : "";
       const text = told ? (body ? `${told}\n\n${body}` : told) : body;
-      const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : !replay && sendNow ? sendNow.images : work.images)];
+      // A replay hands agy the images of the person's earlier mid-turn messages too (`steeredImages`): its
+      // text tells their words, and a session that saw them is gone.
+      const earlierImages: ContentBlock[] = replay && !compaction ? steeredImages(json.messages) : [];
+      const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...earlierImages, ...(compaction ? [] : !replay && sendNow ? sendNow.images : work.images)];
       const toldNote = told ? ` instructions=${instructions!.files.length}${instructions!.updated ? " updated" : ""}` : "";
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote} cwd=${cwd}`);
 
@@ -2505,6 +2508,14 @@ export class AntigravityAgentAdapter {
             asked.steer(said, () => recordReceived(mine));
             // Written to agy: a turn that then ends normally had it (below), whatever came first.
             if (mine?.gated) mine.written = true;
+            // The session now holds this request's message too: a cut from here on is this request's, so
+            // Claude Code's resume note (its history ends on this message) continues the session warm
+            // (red-team round 1, 2026-12-10: the mark kept the request before the steer point, and the
+            // resume replayed without the steer's images).
+            if (said.length && interruptedMarked) {
+              interruptedMarked = false;
+              markInterrupted();
+            }
           }
           // The steer is this response's fresh input, and part of the turn's.
           const steered = handedTokens(said);

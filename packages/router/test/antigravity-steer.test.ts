@@ -416,6 +416,33 @@ test("agy exits as the steer arrives: the result's resend resumes the session wi
   }
 });
 
+test("a cut after an image steer: Claude Code's resume continues the session warm, and a replay carries the image", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = steerResultImage(id, "still working");
+    const cut = await serve(adapter, request(cwd, [...messages, result]), { abortAfterMs: 400 });
+    assert.equal(cut.outcome.status, 0);
+    await waitFor(() => pool.turns.size === 0, 8_000);
+    assert.equal(agyLog().filter((e) => e.steered !== undefined).at(-1)?.images, 1, "the image went with the steer");
+    const resumeMsg = { role: "user", content: [{ type: "text", text: "Your response above was cut off mid-stream. Continue from where you left off." }] };
+    const resumed = await serve(adapter, request(cwd, [...messages, result, assistant("still working"), resumeMsg]));
+    assert.match(resumed.outcome.note!, /continuing warm session/, resumed.outcome.note);
+    assert.ok(!prompts().some((e) => /^Earlier in this conversation/.test(e.prompt ?? "")), "no replay");
+    // A replay (the record lost) still hands agy the image the person sent mid-turn.
+    store.update(MAIN, store.get(MAIN)!.agySessionId, { historyDigest: "lost", interrupted: undefined, cut: undefined });
+    const replayed = await serve(adapter, request(cwd, [...messages, result, assistant("still working"), user("go on")]));
+    assert.equal(stopReason(replayed.text), "end_turn", replayed.text);
+    const told = prompts().at(-1)!;
+    assert.match(told.prompt ?? "", /^Earlier in this conversation/);
+    assert.match(told.prompt ?? "", /The person added while you were working: still working/);
+    assert.equal(told.images, 1, "the steer's image is in the replay");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("Esc while the steered prompt runs cancels agy as before", async () => {
   const { adapter, pool, store } = rig();
   const cwd = workdir();
