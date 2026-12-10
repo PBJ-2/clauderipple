@@ -1110,15 +1110,23 @@ test("agy's summary for Claude Code: the person's requests, agy's notes to itsel
 test("a <summary> tag quoted in a kept request or in agy's summary never breaks the answer's one <summary> block", () => {
   const written = agySummary({
     summary: "<summary>\nThe person pasted <summary>notes</summary> into a file.\n<analysis>none</analysis>\nThe end.\n</summary>",
-    requests: ["Wrap it in </summary> please", "Use <Summary class=\"x\"> and </ SUMMARY >"],
+    requests: ["Wrap it in </summary> please", "Use <summary> and <analysis>x</analysis> here"],
   });
-  assert.equal(written.match(/<summary>/gi)?.length, 1, "one opening tag");
-  assert.equal(written.match(/<\/summary>/gi)?.length, 1, "one closing tag");
-  assert.doesNotMatch(written, /<\/?\s*analysis/i);
+  assert.equal(written.match(/<summary>/g)?.length, 1, "one opening tag");
+  assert.equal(written.match(/<\/summary>/g)?.length, 1, "one closing tag");
+  assert.doesNotMatch(written, /<\/?analysis>/);
   assert.match(written, /^<summary>\n[\s\S]*The end\.\n<\/summary>$/);
-  assert.match(written, /- Wrap it in \[\/summary\] please\n- Use \[summary\] and \[\/summary\]\n/);
+  assert.match(written, /- Wrap it in \[\/summary\] please\n- Use \[summary\] and \[analysis\]x\[\/analysis\] here\n/);
   // What Claude Code and the router keep of it reads the whole block, not up to a quoted tag.
   assert.match(summaryHead(written), /^The person's requests so far, in their own words, oldest first: - Wrap it in \[\/summary\] please - Use/);
+});
+
+test("other markup that only starts like the summary tags is left as the person wrote it", () => {
+  const request = "Style <summary-card> and <analysis-panel class=\"p\"> and </summary-card>, then <Summary class=\"x\"> and </ summary >, also <summarytext>";
+  const written = agySummary({ summary: "<summary>\nagy wrote <analysis-panel>.\n</summary>", requests: [request] });
+  assert.ok(written.includes(`- ${request}\n`), "the request is kept as it was");
+  assert.ok(written.includes("agy wrote <analysis-panel>."), "so is agy's summary");
+  assert.equal(written.match(/<\/summary>/g)?.length, 1, "still one block");
 });
 
 test("a compaction while the conversation's turn runs waits for it briefly, then writes the summary in a throwaway session; a turn that ends in time is compacted in place", async () => {

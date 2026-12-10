@@ -360,14 +360,16 @@ export function inSessionCompactionPrompt(personal: string | undefined, cut?: Co
 const AGY_RESUMING = /^RESUMING MY OWN TASK IN PROGRESS\.[^\n]*\n/;
 const AGY_RULES = /\n\s*RESUME RULES\b[\s\S]*$/;
 /**
- * Text with its `<summary>` and `<analysis>` tags (opening or closing, any case or attributes) made
- * plain (`[summary]`, `[/summary]`): inside the router's one `<summary>` block, a person's request or
- * agy's summary quoting such a tag would end the block early or open another, and a reader of the
- * answer — Claude Code's extraction (its exact rule was not found in 2.1.339's binary), `summaryHead` —
- * would then read only part of it.
+ * Text with its `<summary>`, `</summary>`, `<analysis>` and `</analysis>` tags made plain
+ * (`[summary]`, `[/summary]`): inside the router's one `<summary>` block, a person's request or agy's
+ * summary quoting such a tag would end the block early or open another, and a reader of the answer —
+ * `summaryHead`, which reads exactly these tags — would then read only part of it. Only the exact tags
+ * are rewritten, so the person's other markup (`<summary-card>`, `<analysis-panel>`) stays as they
+ * wrote it. Claude Code's own extraction rule was not found in 2.1.339's binary (only its "has no
+ * <summary> block" failure); a tag with attributes or other case is not one `summaryHead` reads.
  */
 function neutralTags(text: string): string {
-  return text.replace(/<(\/?)\s*(summary|analysis)\b[^>]*>/gi, (_, slash: string, tag: string) => `[${slash}${tag.toLowerCase()}]`);
+  return text.replace(/<(\/?)(summary|analysis)>/g, (_, slash: string, tag: string) => `[${slash}${tag}]`);
 }
 
 /** How much of one kept request goes into the summary: a replayed history is not the person's words. */
