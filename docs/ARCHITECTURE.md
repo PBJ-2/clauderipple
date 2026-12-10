@@ -3608,7 +3608,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     prompts are generations: an earlier prompt's end only adds its usage (`addAnswers`); the watchdog,
     the cancel's settle (every prompt ended) and the interrupt marking follow the newest. agy refusing
     the second prompt while the first runs: the words are held and prompted when that one ends, in the
-    same response; refused after it ended, the turn fails. Claude Code's words, and the tool's `ok`, never
+    same response; refused after it ended, the turn fails. A steer point's result, and a "send now"
+    resend, are recorded as answered (and the point's `question` cleared) only once agy has the steer, as
+    for a relayed app-tool result: agy sent a protocol message for the session once every prompt before
+    the steer was over (the earlier prompt's own end does not count), or the turn then ended normally; a
+    steer agy refused is told with the prompt that later carries it (`steer`'s `have`, `take` late and
+    gated). agy exiting first leaves the result answerable: the retry resumes the session with the words,
+    never a 409 (red-team round 1, 2026-12-10). Claude Code's words, and the tool's `ok`, never
     reach agy. The turn-end digest is the answering request's history, its newest message normalised
     and the streamed text, which is what Claude Code sends back next (tested). Usage told to Claude Code:
     each response's fresh input is what that response's request handed agy (`handedSince`): the prompt

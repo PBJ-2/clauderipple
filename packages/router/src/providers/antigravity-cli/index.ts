@@ -725,9 +725,10 @@ type Asked = {
   /**
    * Hand agy the person's words and images as another prompt of this turn (a steer): into its running
    * prompt, or, when that already ended, as the next one. Messages the person sent before now are
-   * answered by it.
+   * answered by it. `have`: called once agy shows it has the steer (it sent a protocol message once the
+   * prompts before it were over, or the words handed nothing); never when agy refused it or exited first.
    */
-  steer?(blocks: ContentBlock[]): void;
+  steer?(blocks: ContentBlock[], have?: () => void): void;
   respond(answer: ElicitResponse): void;
   /** Claude Code's results for the card's calls, by call id (a task card reads the ids TaskCreate gave). */
   results?(results: ReadonlyMap<string, QuestionReply>): void;
@@ -2296,7 +2297,11 @@ export class AntigravityAgentAdapter {
             // call's result is recorded only once agy's MCP call got it (`asked.taken`): agy exiting before
             // (a mode change mid-turn, a crash) leaves it answerable, its card still open on the record, so
             // it reaches the resumed session as a late result (red-team 2026-12-10).
-            take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving || !!asked.relay, !!asked.relay);
+            // A steer point's result and a "send now" resend are recorded only once agy has the steer they
+            // bring (`steer`'s `have`): agy exiting first leaves them answerable, and the retry resumes the
+            // session with the words (red-team round 1, 2026-12-10).
+            const steered = !!asked.steerPoint || !!heldFor;
+            take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving || !!asked.relay || steered, !!asked.relay || steered);
             keepTold(replies);
             return next.promise;
           },
@@ -2371,7 +2376,8 @@ export class AntigravityAgentAdapter {
         // The answer: the rest of the turn is this request's response. The card is no longer open — for a
         // plan card, once agy has the verdict's prompt (`take`): until then its id stays on the record, so
         // a resent verdict still finds this session after a failure or a restart.
-        if (!asked.plan && !asked.relay) store.update(questionKey, current.sessionId!, { question: undefined });
+        // A steer point's stays open until agy has the steer (`take`'s record clears it).
+        if (!asked.plan && !asked.relay && !asked.steerPoint) store.update(questionKey, current.sessionId!, { question: undefined });
         // A relayed call's result is received once it was written to agy's MCP call and agy then sent
         // another protocol message for its session (or its turn ends normally, below). The record is
         // this take's, whatever part of the turn runs by then: another card after it does not settle it.
@@ -2494,7 +2500,12 @@ export class AntigravityAgentAdapter {
           const said: ContentBlock[] = words ? [...(words.text ? [{ type: "text" as const, text: words.text }] : []), ...words.images] : [];
           if (said.length) this.log.info(`agy ${this.name}: the person's message sent mid-turn goes to agy's running prompt (${words!.text.length} chars, ${words!.images.length} image(s))`);
           else if (asked.steerPoint) this.log.info(`agy ${this.name}: the steer point's result carried no message of the person's that could be read; it stays for the turn's end`);
-          if (said.length || asked.steerPoint || heldFor) asked.steer(said);
+          const mine = taking;
+          if (said.length || asked.steerPoint || heldFor) {
+            asked.steer(said, () => recordReceived(mine));
+            // Written to agy: a turn that then ends normally had it (below), whatever came first.
+            if (mine?.gated) mine.written = true;
+          }
           // The steer is this response's fresh input, and part of the turn's.
           const steered = handedTokens(said);
           handedSince += steered;
@@ -2794,6 +2805,9 @@ export class AntigravityAgentAdapter {
     // Settled when agy's prompts have all ended either way: a question still waiting then has no prompt to answer.
     let ended = Promise.withResolvers<void>();
     let endedDone = false;
+    /** Each prompt's end, either way; and the prompts that failed (agy refused a steer, or it failed). */
+    const overOf = new Map<number, Promise<void>>();
+    const failedGens = new Set<number>();
     const launch = (prompt: ContentBlock[]): number => {
       const mine = ++gen;
       if (endedDone) {
@@ -2801,7 +2815,11 @@ export class AntigravityAgentAdapter {
         endedDone = false;
       }
       running.add(mine);
-      const over = (): void => {
+      const mineOver = Promise.withResolvers<void>();
+      overOf.set(mine, mineOver.promise);
+      const over = (failed = false): void => {
+        if (failed) failedGens.add(mine);
+        mineOver.resolve();
         running.delete(mine);
         if (running.size) return;
         endedDone = true;
@@ -2811,7 +2829,7 @@ export class AntigravityAgentAdapter {
         over();
         events.push({ answer, gen: mine, rest: running.size });
       }, (error: unknown) => {
-        over();
+        over(true);
         events.push({ error, gen: mine, rest: running.size });
       });
       return mine;
@@ -2820,9 +2838,11 @@ export class AntigravityAgentAdapter {
     /** The ends of prompts a steer superseded: their usage is the turn's too. */
     let superseded: PromptResponse | undefined;
     /** Each steer prompt: the prompt it followed, and what it handed agy (prompted again if agy refuses it while that one runs). */
-    const steers = new Map<number, { previous: number; blocks: ContentBlock[] }>();
+    const steers = new Map<number, { previous: number; blocks: ContentBlock[]; have?: () => void }>();
     /** Steers agy refused while an earlier prompt ran: prompted once that one ends, in the same reply. */
     const heldSteers: ContentBlock[] = [];
+    /** Whose steers those are: told once agy has the prompt that carries them. */
+    const heldHave: (() => void)[] = [];
     const steering = steerHost();
     /**
      * How many of the mod's signals had come when the last response ended on a card (or the client left):
@@ -2831,11 +2851,29 @@ export class AntigravityAgentAdapter {
      * opens a steer point (red-team round 1, 2026-12-10: a time mark dropped such a second message).
      */
     let issued = 0;
-    const steer = (prompt: ContentBlock[]): void => {
+    /**
+     * A steer is agy's once agy sends a protocol message for the session after every prompt before it
+     * ended (the earlier prompt's own end does not count): only the steer is left for that message to be
+     * about. Not when agy refused it (it is held, and told with the prompt that carries it later) or
+     * exited first (red-team round 1, 2026-12-10: the result was recorded at once, and a retry after agy
+     * died got a 409 while the words had reached no one).
+     */
+    const steer = (prompt: ContentBlock[], have?: () => void): void => {
       steering?.cover(issued);
-      if (!prompt.length) return;
+      if (!prompt.length) {
+        have?.();
+        return;
+      }
       const previous = gen;
-      steers.set(launch(prompt), { previous, blocks: prompt });
+      const earlier = [...running].map((one) => overOf.get(one));
+      const mine = launch(prompt);
+      steers.set(mine, { previous, blocks: prompt, ...(have ? { have } : {}) });
+      if (have) {
+        void Promise.all(earlier).then(async () => {
+          if (failedGens.has(mine)) return;
+          if (await session.nextMessage()) have();
+        });
+      }
     };
     const unlisten = steering?.listen((count) => events.push({ steer: count }));
     /** Whether a client that leaves now may hold the turn for "send now" (once per request). */
@@ -3020,6 +3058,7 @@ export class AntigravityAgentAdapter {
           if (refused && event.rest > 0) {
             gen = refused.previous;
             heldSteers.push(...refused.blocks);
+            if (refused.have) heldHave.push(refused.have);
             this.log.warn(`agy ${this.name}: agy refused a second prompt while its turn runs (${detailOf(event.error)}); the person's words go to agy when that prompt ends`);
             continue;
           }
@@ -3055,6 +3094,9 @@ export class AntigravityAgentAdapter {
             const next: ContentBlock[] = [...(told ? [{ type: "text" as const, text: told }] : []), ...heldSteers.splice(0)];
             const first = finished;
             end();
+            // Every prompt of the turn is over: agy's next message is about this one, which carries the held steers.
+            const haves = heldHave.splice(0);
+            if (haves.length) void session.nextMessage().then((heard) => { if (heard) for (const have of haves) have(); });
             const after = await this.prompt(session, next, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost);
             return after.kind === "done" ? { kind: "done", answer: addAnswers(first, after.answer) } : after;
           }

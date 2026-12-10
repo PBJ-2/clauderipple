@@ -395,6 +395,27 @@ test("a pasted closing tag in a mid-turn message: agy is handed nothing of it, a
   }
 });
 
+test("agy exits as the steer arrives: the result's resend resumes the session with the words, never a 409", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    fs.writeFileSync(path.join(state, "exit-on-prompt"), "");
+    const result = steerResult(id, "w1 words");
+    const failed = await serve(adapter, request(cwd, [...messages, result]));
+    assert.ok(!fs.existsSync(path.join(state, "exit-on-prompt")), "agy exited on the steer");
+    // Claude Code sends the same request again (a retry): the steer never reached agy, so it is delivered now.
+    const again = await serve(adapter, request(cwd, [...messages, result]));
+    assert.notEqual(again.status, 409, `${again.status} ${again.text}`);
+    assert.equal(stopReason(again.text), "end_turn", again.text);
+    assert.ok(prompts().some((e) => (e.prompt ?? "").includes("w1 words") && e.steered === undefined), "the words reach the resumed agy as a prompt");
+    assert.ok(failed.status !== 409);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
 test("Esc while the steered prompt runs cancels agy as before", async () => {
   const { adapter, pool, store } = rig();
   const cwd = workdir();
