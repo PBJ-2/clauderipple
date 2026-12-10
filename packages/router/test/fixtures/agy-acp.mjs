@@ -576,6 +576,49 @@ async function plainAgent() {
               options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "always", kind: "allow_always", name: "Always" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
             break;
           }
+          case "run ls":
+          case "run ls twice":
+          case "plan after ls": {
+            // agy 1.5.27 asking before a command (measured 2026-12-10, `plan-probe.md`): `allow` / `deny`
+            // only, the command in `rawInput.CommandLine`. In plan mode, denied its first look round, it ends
+            // its turn with nothing; allowed, it goes on to write its plan.
+            const ask = (toolCallId, command) => new Promise((resolve) => {
+              update({ sessionUpdate: "tool_call", toolCallId, title: `Run ${command}`, name: "run_command", kind: "execute", status: "pending", rawInput: { CommandLine: command, Cwd: current.cwd } });
+              const reqId = nextRequest++;
+              permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+              send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId, title: `Run ${command}`, kind: "execute", rawInput: { CommandLine: command } },
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+            });
+            void (async () => {
+              const first = await ask("rc1", "ls -la");
+              log({ permission: first });
+              if (!running || running.id !== id) return;
+              update({ sessionUpdate: "tool_call_update", toolCallId: "rc1", status: first === "allow" ? "completed" : "failed" });
+              if (scenario === "plan after ls") {
+                if (first !== "allow") { done(); return; }
+                const brain = process.env.RIPPLE_TEST_AGY_BRAIN;
+                const target = path.join(brain, current.id, "implementation_plan.md");
+                const plan = "# Implementation Plan\n\n1. Read a.ts\n2. Fix the bug";
+                const rawInput = { ArtifactMetadata: { RequestFeedback: true, Summary: "The plan", UserFacing: true }, Content: plan, Overwrite: true, Path: target };
+                update({ sessionUpdate: "tool_call", toolCallId: "pw1", title: `File ${target}`, name: "write_file", kind: "edit", status: "in_progress", rawInput, locations: [{ path: target }] });
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, `${plan}\n`);
+                update({ sessionUpdate: "tool_call_update", toolCallId: "pw1", status: "completed", rawInput, locations: [{ path: target }] });
+                chunk("Plan written.");
+                done();
+                return;
+              }
+              let second;
+              if (scenario === "run ls twice") {
+                second = await ask("rc2", "pwd");
+                log({ permission: second });
+                if (!running || running.id !== id) return;
+              }
+              chunk(`ran: ${first}${second ? `, ${second}` : ""}`);
+              done({ inputTokens: 20, outputTokens: 4 });
+            })();
+            break;
+          }
           case "tool then quota":
             update({ sessionUpdate: "tool_call", toolCallId: "t4", title: "Run build", kind: "execute", status: "in_progress" });
             running = undefined;

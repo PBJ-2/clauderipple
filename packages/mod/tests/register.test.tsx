@@ -6156,3 +6156,37 @@ test('worker bridge: transient poll failure retries within 2s and resets immedia
   await b.clock.advance(10)
   expect(polls).toBe(2)
 })
+// The router asks the person on Claude Code's cards for an Antigravity agent turn only where their mode asks first.
+test('an Antigravity agent step reports the session permission mode to the router first; other steps and workers do not', async ($, on) => {
+  boundaries(on)
+  let mode: unknown = 'default'
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  const reported: unknown[] = []
+  let down = false
+  on('http.fetch', { url: /\/api\/agy-permission-mode$/ }, ($, e) => {
+    reported.push({ method: e.init?.method, body: JSON.parse(String(e.init?.body)) })
+    if (down) return { deny: 'connection refused' }
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  const steps = stepStub(on)
+  await start($)
+  await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toEqual([{ method: 'POST', body: { session: 'session-test', mode: 'default' } }])
+  mode = 'acceptEdits'
+  await step($, 'agy-gemini-4-hydrogen')
+  await step($, 'claude-opus-5-5')
+  await step($, 'agy-gemini-4-hydrogen', 'medium', 'worker-1')
+  expect(reported).toHaveLength(2)
+  expect(reported[1]).toEqual({ method: 'POST', body: { session: 'session-test', mode: 'acceptEdits' } })
+  // No mode served, or a router that does not answer: the step goes on as before.
+  mode = undefined
+  await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toHaveLength(2)
+  mode = 'default'
+  down = true
+  const result = await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toHaveLength(3)
+  expect(result).toMatchObject({ answer: 'ok' })
+  expect(steps.map(s => s.model)).toEqual(['agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen', 'claude-opus-5-5', 'agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen'])
+})

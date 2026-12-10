@@ -33,10 +33,11 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  approvedPrompt, isTaskToolId, listKey, noteCreated, offeredTools, PLAN_CLOSED, planCalls, planFile, planReply, planVerdict, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
+  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteCreated, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, planCalls, planFile, planReply,
+  planVerdict, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
-import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
+import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
@@ -601,11 +602,18 @@ export type AgentRequest = {
    * the caller logs it as a row of its own. Without it, the turn is one row with agy's totals.
    */
   onCall?: (call: AgyCall) => void;
+  /**
+   * The person's Claude Code permission mode for this session, as the ClaudeRipple mod reported it just
+   * before the request (`default`, `acceptEdits`, …); absent when the mod said nothing.
+   */
+  permissionMode?: string;
 };
 
 type TurnEvent =
   | { update: SessionNotification["update"] }
   | { permission: RequestPermissionRequest; decision: PermissionDecision }
+  /** A permission request for the person to answer on Claude Code's card; agy waits for `respond`. */
+  | { permission: RequestPermissionRequest; decision: "ask"; respond: (choice: PermissionChoice) => void }
   | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
   | { answer: PromptResponse }
   | { error: unknown };
@@ -669,6 +677,8 @@ type Asked = {
    * prompt's end. `resume` then prompts agy again — to implement it, to revise it — or ends the turn.
    */
   plan?: { text: string; answer: PromptResponse };
+  /** A permission card: what agy asks to do (the card is an AskUserQuestion like a question's). */
+  permission?: string;
   respond(answer: ElicitResponse): void;
   /** Claude Code's results for the card's calls, by call id (a task card reads the ids TaskCreate gave). */
   results?(results: ReadonlyMap<string, QuestionReply>): void;
@@ -676,6 +686,9 @@ type Asked = {
   /** Settled when agy's prompt ends (answered, failed, or agy exited): the question has no one left to answer. */
   ended: Promise<void>;
 };
+
+/** How a permission request is answered: at once, or (`ask`) on Claude Code's card, `ask` itself where no card can ask. */
+type Decision = PermissionDecision | { ask: PermissionDecision };
 
 /** A request that can show agy's task list as a task card: which task tools it offers, and the conversation's list (TaskCreate's ids). */
 type TaskHost = { tools: TaskTools; book: TaskBook };
@@ -740,8 +753,15 @@ type TurnWork =
  */
 export function answeredTask(replies: readonly QuestionReply[], typed: string, questions: ReadonlyMap<string, readonly string[]> = new Map()): string {
   const parts = replies.map((reply) => {
+    // A permission card whose request is gone: whatever the answer, what agy asked to do did not run.
+    const asked = questions.get(reply.toolUseId) ?? [];
+    const action = asked.length === 1 ? permissionAction(asked[0]!) : undefined;
+    if (action !== undefined) {
+      const chose = reply.isError || !reply.text ? undefined : answerLines(reply.text, asked)[0]?.replace(/^"[^"]*": /, "");
+      return chose ? `Your request to ${action} lapsed before my answer (${chose}) reached you, so it did not run. Ask again if you still need it.` : `I closed your request to ${action} without allowing it, so it did not run.`;
+    }
     if (reply.isError || !reply.text) return "I closed your question without answering it.";
-    const lines = answerLines(reply.text, questions.get(reply.toolUseId) ?? []);
+    const lines = answerLines(reply.text, asked);
     return lines.length ? `My answer to your question:\n${lines.join("\n")}` : "I answered your question, but the answer could not be passed on to you. Ask me again if you still need it.";
   });
   return [...parts, ...(typed ? [typed] : [])].join("\n\n");
@@ -754,6 +774,17 @@ function addUsage(a: RequestUsage | undefined, b: RequestUsage): RequestUsage {
 
 /** Updates that only a prompt agy took in produces: its reply, thoughts, tool calls and plan. */
 const TURN_CONTENT = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+
+/** Two prompts of one turn as one end: the second's, with both prompts' usage. */
+function addAnswers(first: PromptResponse, second: PromptResponse): PromptResponse {
+  const a = (first as { usage?: Record<string, unknown> }).usage;
+  const b = (second as { usage?: Record<string, unknown> }).usage;
+  if (!a || !b) return b ? second : { ...second, ...(a ? { usage: a } : {}) } as PromptResponse;
+  const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  const usage: Record<string, unknown> = { ...b };
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) if (typeof a[key] === "number" || typeof b[key] === "number") usage[key] = n(a[key]) + n(b[key]);
+  return { ...second, usage } as PromptResponse;
+}
 
 function usageOf(answer: PromptResponse): RequestUsage | undefined {
   const u = (answer as { usage?: Record<string, unknown> }).usage;
@@ -1248,23 +1279,36 @@ export class AntigravityAgentAdapter {
     /** A compaction agy does in the conversation's own session (decided once the conversation is locked). */
     let inSession = false;
     const plan = !compaction && planModeActive(json);
+    // Where Claude Code's card can ask the person (a main session whose request offers AskUserQuestion),
+    // agy runs in the mode their Claude Code permission mode asks for, as the mod reported it: `default`
+    // asks before edits and commands, `acceptEdits` before commands (`agyModeFor`); otherwise, or with
+    // no word from the mod, as before.
+    const asksPerson = (): boolean => !compaction && !work.who.agentId && !!askTool(json.tools);
     // A compaction runs in agy's default mode, where agy asks before edits and commands and is told
-    // no; a plan-mode turn runs in agy's plan mode, denied the same way; anything else runs in auto.
-    // A plan the person approves on Claude Code's card leaves plan mode within the turn (`planCard`).
-    let mode: AgyMode = compaction ? "default" : plan ? "plan" : "auto";
-    // In `auto` mode everything is allowed. In `plan` mode, ClaudeRipple's own worker MCP tool is
-    // allowed because the spawned subagent runs inside Claude Code's session and inherits its Plan
-    // mode permission rules; so is looking (read, search, fetch) and agy writing its own plan into its
-    // brain folder (`planModeAllows`); an edit elsewhere, a command or anything else is denied.
+    // no; a plan-mode turn runs in agy's plan mode; anything else runs in auto unless the person's mode
+    // asks first. A plan the person approves on Claude Code's card leaves plan mode within the turn
+    // (`planCard`).
+    let mode: AgyMode = compaction ? "default" : plan ? "plan" : asksPerson() ? agyModeFor(work.who.permissionMode) : "auto";
+    // In `auto` mode everything is allowed. In `default` and `accept-edits` (the person's mode asks)
+    // agy's requests go to the person on Claude Code's card. In `plan` mode, ClaudeRipple's own worker
+    // MCP tool is allowed because the spawned subagent runs inside Claude Code's session and inherits
+    // its Plan mode permission rules; so is looking (read, search, fetch) and agy writing its own plan
+    // into its brain folder (`planModeAllows`); a command goes to the person's card (agy's first look
+    // round is often one, and denied it ends its plan turn with nothing, measured 2026-12-10); an edit
+    // elsewhere or anything else is denied. `{ask}` names what happens where no card can ask.
     // Compactions attach no MCP and are denied everything.
-    const decidePermission = (request: RequestPermissionRequest, known: KnownCall): PermissionDecision => {
+    const decidePermission = (request: RequestPermissionRequest, known: KnownCall): Decision => {
+      if (compaction) return "deny";
       if (mode === "auto") return "allow";
-      if (mode !== "plan") return "deny";
       if (isWorkerMcpPermission(request)) return "allow";
+      // As before this change where no card can ask: the person's mode only asks where one can.
+      if (mode === "default" || mode === "accept-edits") return { ask: "allow" };
+      if (mode !== "plan") return "deny";
       // The request's own words and what agy's tool calls said of the same call, every file of both.
       const call = request.toolCall;
       const locations = [...(Array.isArray(call?.locations) ? call.locations : []), ...(Array.isArray(known.locations) ? known.locations : [])];
-      return planModeAllows({ kind: call?.kind ?? known.kind, locations, rawInput: call?.rawInput ?? known.rawInput }, this.brain) ? "allow" : "deny";
+      if (planModeAllows({ kind: call?.kind ?? known.kind, locations, rawInput: call?.rawInput ?? known.rawInput }, this.brain)) return "allow";
+      return (call?.kind ?? known.kind) === "execute" ? { ask: "deny" } : "deny";
     };
     // A main session's agy keeps the worker MCP server it was opened with, through an in-session
     // compaction too (a reopened session would otherwise lose it); a throwaway compaction has none.
@@ -1347,8 +1391,9 @@ export class AntigravityAgentAdapter {
       return {
         file,
         approve: async (signal) => {
-          // Out of plan mode as a turn outside it runs (`auto`, everything allowed, as before).
-          mode = "auto";
+          // Out of plan mode as a turn outside it runs: the mode the person's Claude Code took on approval
+          // (the approval's request reports it; ExitPlanMode's result text does not say), else `auto`.
+          mode = asksPerson() ? agyModeFor(work.who.permissionMode) : "auto";
           await session!.configure(agyModel, effort, mode, signal);
         },
       };
@@ -1777,7 +1822,7 @@ export class AntigravityAgentAdapter {
         } else if (cardCalls) earlier = addUsage(earlier, cardCalls.sum);
         const card: AgyOutcome = {
           status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls, promptTotal),
-          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : `agy asked ${asks} question(s), waiting for the person's answer`}`,
+          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : `agy asked ${asks} question(s), waiting for the person's answer`}`,
         };
         if (signal.aborted || res.destroyed) {
           // The card did not reach Claude Code: the question is withdrawn and the turn ends as a cut one.
@@ -1838,7 +1883,7 @@ export class AntigravityAgentAdapter {
         // interrupted, and the answer, when it comes, resumes this agy session as a late one. agy's turn
         // going on (and ending) while a task card is out is expected: the result request reads it.
         if (!auto && !asked.plan) void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
-        this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "person"}`);
+        this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "person"}`);
         // An answer this part of the turn carried got this card in reply.
         settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
@@ -1858,7 +1903,7 @@ export class AntigravityAgentAdapter {
           }
           if (kept) this.pool.done(key, current);
           else this.pool.kill(key, current);
-          const card = auto ? "agy's task card" : asked.plan ? "agy's plan card" : "agy's question";
+          const card = auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : "agy's question";
           this.log.info(`agy ${this.name}: ${card} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `${card} withdrawn: ${woke.reason}` };
         }
@@ -1902,7 +1947,7 @@ export class AntigravityAgentAdapter {
           const response: ElicitResponse = !result || result.isError ? { action: "decline" } : answerFor(asked.mapping!, result.text);
           asked.respond(response);
           if (!label.endsWith("; after the person's answer")) label = `${label}; after the person's answer`;
-          this.log.info(`agy ${this.name}: the person answered agy's question (${response.action}); the turn goes on`);
+          if (!asked.permission) this.log.info(`agy ${this.name}: the person answered agy's question (${response.action}); the turn goes on`);
         }
         end = await asked.resume(reply, signal);
       }
@@ -2055,7 +2100,7 @@ export class AntigravityAgentAdapter {
    * told it was declined, so its turn goes on.
    */
   private async prompt(
-    session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision,
+    session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => Decision,
     onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
@@ -2096,6 +2141,8 @@ export class AntigravityAgentAdapter {
     let cardedAt = 0;
     /** Task cards sent at the prompt's end in a row: TaskCreate's ids come one card before the statuses. */
     let finalCards = 0;
+    /** Notes the person wrote on permission cards ("Other"): agy is told them once its prompt ends. */
+    const notes: { subject: string; note: string; allowed: boolean }[] = [];
     /** Commands whose output lines were shown. */
     const detailed = new Set<string>();
     /** A command was left running in the background; commands that may go async and have not settled. */
@@ -2137,6 +2184,16 @@ export class AntigravityAgentAdapter {
       permission: (request) => {
         onDelivered();
         const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {});
+        if (typeof decision === "object") {
+          // The person decides on Claude Code's card; agy waits for the choice.
+          if (canAsk() && permissionCard(request)) {
+            const choice = Promise.withResolvers<PermissionChoice>();
+            events.push({ permission: request, decision: "ask", respond: choice.resolve });
+            return choice.promise;
+          }
+          events.push({ permission: request, decision: decision.ask });
+          return decision.ask;
+        }
         events.push({ permission: request, decision });
         return decision;
       },
@@ -2267,8 +2324,9 @@ export class AntigravityAgentAdapter {
             if (left <= 0) break;
             const next = await events.next(left, new AbortController().signal);
             if (next === "timeout" || next === "aborted") break;
-            // A question asked while the turn is being cancelled is cancelled with it.
+            // A question asked while the turn is being cancelled is cancelled with it; a permission denied.
             if ("question" in next) next.respond({ action: "cancel" });
+            if ("permission" in next && next.decision === "ask") next.respond("deny");
             if ("answer" in next || "error" in next) {
               settled = true;
               break;
@@ -2296,6 +2354,15 @@ export class AntigravityAgentAdapter {
           if (card) {
             events.unshift(event);
             return card;
+          }
+          // A note the person wrote on a permission card reaches agy now, in the router's words, and the
+          // turn goes on in the same reply; the turn's usage is both prompts'.
+          if (notes.length) {
+            const told = permissionNotes(notes.splice(0));
+            const first = event.answer;
+            end();
+            const after = await this.prompt(session, [{ type: "text", text: told }], reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard);
+            return after.kind === "done" ? { kind: "done", answer: addAnswers(first, after.answer) } : after;
           }
           // agy's plan step ends with its plan written and its prompt over (measured, agy 1.5.27): the plan
           // goes out as Claude Code's approval card, and the person's verdict decides the next prompt.
@@ -2339,6 +2406,38 @@ export class AntigravityAgentAdapter {
         if ("permission" in event) {
           const title = event.permission.toolCall?.title ?? seen.get(event.permission.toolCall?.toolCallId ?? "") ?? "an action";
           flush();
+          if (event.decision === "ask") {
+            // Claude Code's own card asks the person; their choice goes back as agy's option.
+            const request = event.permission;
+            const respondTo = event.respond;
+            const card = permissionCard(request)!;
+            const subject = permissionSubject(request);
+            const id = request.toolCall?.toolCallId;
+            shown = undefined;
+            reply.endStep();
+            let line: string | undefined;
+            let allowed = false;
+            return {
+              kind: "question", calls: [{ id: questionToolId(), name: ASK_TOOL, input: { questions: card.mapping.questions } }], mapping: card.mapping, permission: subject, ended: ended.promise,
+              respond: (answer) => {
+                const choice = permissionChoice(answer, card.deny);
+                allowed = !!request.options.find((option) => option.optionId === choice.optionId)?.kind.startsWith("allow");
+                if (allowed) act();
+                line = `${allowed ? "✓ allowed" : "✗ denied"}: ${subject.slice(0, 200)}`;
+                if (choice.note) notes.push({ subject, note: choice.note, allowed });
+                this.log.info(`agy ${this.name}: the person ${allowed ? "allowed" : "denied"} ${title}${choice.note ? " with a note" : ""}`);
+                respondTo({ optionId: choice.optionId });
+              },
+              resume: (next, nextSignal) => {
+                reply = next;
+                signal = nextSignal;
+                // The tool runs now: its own step stands.
+                if (line) reply.stepped(line, allowed && id && seen.has(id) ? stepOf(id) : null);
+                shown = allowed ? id : undefined;
+                return reading();
+              },
+            };
+          }
           if (event.decision === "allow") {
             act();
             this.log.info(`agy ${this.name}: allowed ${title}`);

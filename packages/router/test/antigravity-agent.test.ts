@@ -26,6 +26,7 @@ import {
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
+  agyModeFor, permissionAction, permissionCard, permissionChoice,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteCreated, offeredTools, planCalls, planFile, planVerdict, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
@@ -3343,5 +3344,192 @@ test("no plan card for a worker, a request without ExitPlanMode, or one that nam
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();
+  }
+});
+
+// ---- Permission prompts → Claude Code's card ------------------------------------------------------
+
+/** agy 1.5.27's request before a command (measured 2026-12-10): `allow` / `deny` only. */
+const LS_REQUEST = {
+  sessionId: "a", toolCall: { toolCallId: "rc1", title: "Run ls -la", kind: "execute" as const, rawInput: { CommandLine: "ls -la" } },
+  options: [{ optionId: "allow", name: "Allow", kind: "allow_once" as const }, { optionId: "deny", name: "Deny", kind: "reject_once" as const }],
+};
+const LS_QUESTION = "Allow Antigravity to run: ls -la?";
+/** The mode agy was in for each prompt. */
+const modesSet = () => agyLog().filter((e) => e.prompt !== undefined).map((e) => e.mode);
+const permissions = () => agyLog().filter((e) => e.permission !== undefined).map((e) => e.permission);
+const asPerson = (session: string, permissionMode?: string): AgentRequest => ({ session, ...(permissionMode ? { permissionMode } : {}) });
+
+test("permission card helpers: agy's mode for the person's, agy's request as one question, the person's choice back", () => {
+  assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", undefined].map(agyModeFor), ["default", "accept-edits", "auto", "auto", "auto", "auto", "auto"]);
+  const card = permissionCard(LS_REQUEST)!;
+  assert.equal(card.deny, "deny");
+  assert.deepEqual(card.mapping.questions, [{ question: LS_QUESTION, header: "Permission", multiSelect: false, options: [{ label: "Allow once", description: "This time only" }, { label: "Deny", description: "Antigravity does not do it" }] }]);
+  assert.deepEqual(card.mapping.fields[0], { question: LS_QUESTION, field: "permission", kind: "choice", options: [{ label: "Allow once", value: "allow" }, { label: "Deny", value: "deny" }], other: "note" });
+  assert.equal(permissionAction(LS_QUESTION), "run: ls -la");
+  assert.equal(permissionAction("Which color should I use?"), undefined);
+  // A file edit is named by its file; a request with nothing to refuse, or nothing to allow, gets no card.
+  assert.match(permissionCard({ ...LS_REQUEST, toolCall: { toolCallId: "e1", title: "Edit", kind: "edit", rawInput: { TargetFile: "/w/a.ts" } } })!.mapping.questions[0]!.question, /^Allow Antigravity to edit: \/w\/a\.ts\?$/);
+  assert.equal(permissionCard({ ...LS_REQUEST, options: [LS_REQUEST.options[0]!] }), undefined);
+  assert.equal(permissionCard({ ...LS_REQUEST, options: [LS_REQUEST.options[1]!] }), undefined);
+  assert.deepEqual(permissionChoice({ action: "accept", content: { permission: "allow" } }, "deny"), { optionId: "allow" });
+  assert.deepEqual(permissionChoice({ action: "accept", content: { note: "use ls -l" } }, "deny"), { optionId: "deny", note: "use ls -l" });
+  assert.deepEqual(permissionChoice({ action: "accept", content: { permission: "allow", note: "once only" } }, "deny"), { optionId: "allow", note: "once only" });
+  assert.deepEqual(permissionChoice({ action: "cancel" }, "deny"), { optionId: "deny" });
+  assert.deepEqual(permissionChoice({ action: "decline" }, "deny"), { optionId: "deny" });
+});
+
+test("in the person's default mode agy asks before a command on Claude Code's card, and Allow once runs it in the same prompt", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("run ls")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "default") });
+    assert.equal(card.status, 200, card.text);
+    assertBlocksWellFormed(card.text);
+    assert.deepEqual(modesSet().at(-1), "default");
+    const [use] = toolUses(card.text);
+    assert.ok(use && isQuestionToolId(use.id));
+    assert.equal(use.name, "AskUserQuestion");
+    assert.deepEqual(use.input.questions.map((q) => [q.question, q.header, q.options?.map((o) => o.label)]), [[LS_QUESTION, "Permission", ["Allow once", "Deny"]]]);
+    assert.equal(stopReason(card.text), "tool_use");
+    assert.match(card.outcome.note!, /agy's permission request sent as Claude Code's card, waiting for the person/);
+    assert.deepEqual(permissions(), [], "agy waits for the person");
+    // The router restarting now would not wait for it: a person is being asked.
+    assert.deepEqual([restartReport([...pool.turns], null, Date.now()).agyTurns, [...pool.turns].map((turn) => turn.waiting)], [0, [true]]);
+    // The same request again (a resend) gets the same card; agy is not run again.
+    const resent = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "default") });
+    assert.deepEqual(toolUses(resent.text).map((one) => one.id), [use.id]);
+    const allowed = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use.id, [[LS_QUESTION, "Allow once"]])]), { who: asPerson("s-1", "default") });
+    assert.equal(allowed.status, 200, allowed.text);
+    assertBlocksWellFormed(allowed.text);
+    assert.equal(stopReason(allowed.text), "end_turn");
+    assert.deepEqual(permissions(), ["allow"]);
+    assert.match(answer(allowed.text), /ran: allow$/);
+    assert.match(progress(allowed.text), /✓ allowed: ls -la/);
+    assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
+    assertNoClaudeCodeWords();
+    assert.ok(!agyLog().some((e) => e.violation));
+    // A second turn in acceptEdits mode: agy's own accept-edits mode, and Deny refuses the command.
+    const history = [...first, cardMessage(card.text), answeredResult(use.id, [[LS_QUESTION, "Allow once"]]), assistant(answer(allowed.text))];
+    const card2 = await serve(adapter, asking(cwd, [...history, user("run ls")]), { who: asPerson("s-1", "acceptEdits") });
+    assert.equal(modesSet().at(-1), "accept-edits");
+    const [use2] = toolUses(card2.text);
+    const denied = await serve(adapter, asking(cwd, [...history, user("run ls"), cardMessage(card2.text), answeredResult(use2!.id, [[LS_QUESTION, "Deny"]])]), { who: asPerson("s-1", "acceptEdits") });
+    assert.deepEqual(permissions(), ["allow", "deny"]);
+    assert.match(answer(denied.text), /ran: deny$/);
+    assert.match(progress(denied.text), /✗ denied: ls -la/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a note in the card's Other box denies the command and reaches agy after its prompt, in our words; the turn's usage is both prompts'", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("run ls twice")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "default") });
+    const [use] = toolUses(card.text);
+    const second = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Use ls -l instead"]])]), { who: asPerson("s-1", "default") });
+    // agy's next request is a card of its own, in the same prompt.
+    const [use2] = toolUses(second.text);
+    assert.equal(use2?.input.questions[0]?.question, "Allow Antigravity to run: pwd?");
+    const done = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Use ls -l instead"]]), cardMessage(second.text), answeredResult(use2!.id, [["Allow Antigravity to run: pwd?", "Allow once"]])]), { who: asPerson("s-1", "default") });
+    assert.equal(stopReason(done.text), "end_turn");
+    assert.deepEqual(permissions(), ["deny", "allow"]);
+    assert.deepEqual(prompts().map((one) => one.prompt), ["run ls twice", "About ls -la (I denied it): Use ls -l instead"]);
+    assert.match(answer(done.text), /ran: deny, allow/);
+    // Usage: the command prompt's 20 + 4 and the note prompt's 12 + 2.
+    assert.deepEqual([done.outcome.usage?.input, done.outcome.usage?.output], [32, 6]);
+    assertNoClaudeCodeWords();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("as before where no card asks: no mode reported, bypass or auto, a worker, or no AskUserQuestion runs agy in auto with everything allowed", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const cases: [AgentRequest, boolean][] = [
+      [asPerson("s-1"), true], [asPerson("s-2", "bypassPermissions"), true], [asPerson("s-3", "auto"), true],
+      [{ session: "s-4", agentId: "a-1", permissionMode: "default" }, true], [asPerson("s-5", "default"), false],
+    ];
+    for (const [who, offersAsk] of cases) {
+      const served = await serve(adapter, offersAsk ? asking(cwd, [user("run ls")]) : request(cwd, [user("run ls")], { stream: true }), { who });
+      assert.equal(stopReason(served.text), "end_turn", JSON.stringify(who));
+      assert.deepEqual(toolUses(served.text), []);
+      assert.match(answer(served.text), /ran: allow$/);
+    }
+    assert.deepEqual(new Set(modesSet()), new Set(["auto"]));
+    assert.deepEqual(permissions(), ["allow", "allow", "allow", "allow", "allow"]);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("in plan mode agy's command goes to the person's card instead of ending its plan turn; allowed, the plan card follows", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const opening = [planModeTurn("plan after ls", file)];
+    const card = await serve(adapter, planning(cwd, opening));
+    assert.equal(modesSet().at(-1), "plan");
+    const [use] = toolUses(card.text);
+    assert.equal(use?.name, "AskUserQuestion");
+    assert.equal(use?.input.questions[0]?.question, LS_QUESTION);
+    const plan = await serve(adapter, planning(cwd, [...opening, cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Allow once"]])]));
+    assert.deepEqual(permissions(), ["allow"]);
+    assert.deepEqual(planUses(plan.text).map((one) => one.name), ["Write", "ExitPlanMode"]);
+    // Without a card to ask, plan mode denies the command as before.
+    const noCard = await serve(adapter, request(cwd, [planModeTurn("run ls", file)], { stream: true }), { who: asPerson("s-2") });
+    assert.deepEqual(toolUses(noCard.text), []);
+    assert.deepEqual(permissions(), ["allow", "deny"]);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("Esc on a permission card and a new message denies the command and runs the message in the same agy session", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("run ls")]), { who: asPerson("s-1", "default") });
+    const [use] = toolUses(card.text);
+    const rejected = { role: "user", content: [
+      { type: "tool_result", tool_use_id: use!.id, is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected." },
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, asking(cwd, [user("run ls"), cardMessage(card.text), rejected]), { who: asPerson("s-1", "default") });
+    assert.equal(next.status, 200);
+    assert.deepEqual(permissions(), ["deny"]);
+    const two = info(next.text);
+    assert.deepEqual([two.replay, two.turns], [false, 2], "the same agy session, warm");
+    assert.equal(prompts().at(-1)!.prompt, "I closed your request to run: ls -la without allowing it, so it did not run.\n\nhello");
+    assert.equal(pool.questions.size, 0);
+    assertNoClaudeCodeWords();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a permission answered after a router restart cut its turn tells agy, in our words, that the command did not run", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("run ls")]), { who: asPerson("s-1", "default") });
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const [use] = toolUses(card.text);
+    const resumed = await serve(second.adapter, asking(cwd, [user("run ls"), cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Allow once"]])]), { who: asPerson("s-1", "default") });
+    assert.equal(resumed.status, 200, "neither declined nor dropped");
+    assert.match(resumed.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, "Your request to run: ls -la lapsed before my answer (Allow once) reached you, so it did not run. Ask again if you still need it.");
+  } finally {
+    await second.pool.close();
   }
 });

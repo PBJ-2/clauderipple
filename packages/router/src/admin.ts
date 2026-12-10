@@ -101,6 +101,7 @@ import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from ".
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
 import { findAgy } from "./providers/antigravity-cli/index.ts";
 import { probeAgyAgent } from "./providers/antigravity-cli/probe.ts";
+import { PERMISSION_MODES } from "./providers/antigravity-cli/cards.ts";
 import type { AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import type { TunnelStatus } from "./remote-tunnel.ts";
 import { parsePowerChange, persistPowerChange, type PowerApi } from "./power.ts";
@@ -249,6 +250,8 @@ export type AdminDeps = {
    * `exclude` (`?exclude=<id>`) is the turn a restart run from inside agy belongs to (restart-wait.ts).
    */
   restartState?: (exclude?: string) => RestartReport;
+  /** The mod's report of a Claude Code session's permission mode, before an Antigravity agent request (`POST /api/agy-permission-mode`). */
+  notePermissionMode?: (session: string, mode: string) => void;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -2539,6 +2542,24 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         if (!validActivityPush(raw)) { sendJson(res, 400, { error: "invalid activity" }); return; }
         const answer = await phoneRequest("activity", method, body, deps.phone);
         sendJson(res, answer.status, answer.body);
+        return;
+      }
+      if (pathname === "/api/agy-permission-mode") {
+        // The mod's word on a session's Claude Code permission mode, just before an Antigravity agent
+        // request (the request itself does not say): `{session, mode}`, a mode Claude Code names.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
+        let raw: unknown;
+        const tooLarge = new Error("permission mode body too large");
+        try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "permission mode too large" : "invalid permission mode" }); return; }
+        const { session, mode } = (raw ?? {}) as { session?: unknown; mode?: unknown };
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || typeof mode !== "string" || !PERMISSION_MODES.has(mode)) {
+          sendJson(res, 400, { error: "invalid permission mode" }); return;
+        }
+        deps.notePermissionMode?.(session, mode);
+        sendJson(res, 200, { ok: true });
         return;
       }
       if (pathname === "/api/phone-appstate") {

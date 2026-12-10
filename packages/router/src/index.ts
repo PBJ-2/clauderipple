@@ -388,6 +388,7 @@ proxy
       modelCatalog: () => loadModelCatalog(),
       shutdown: () => beginDrain("shutdown requested"),
       restartState: (exclude) => restartReport(proxy.agyTurns(), process.pid, Date.now(), exclude),
+      notePermissionMode: (session, mode) => proxy.notePermissionMode(session, mode),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {

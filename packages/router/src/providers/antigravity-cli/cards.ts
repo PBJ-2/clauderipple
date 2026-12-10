@@ -12,7 +12,9 @@
 // offers one of them; otherwise the task list stays the thinking block's checklist.
 
 import crypto from "node:crypto";
+import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import type { TaskBook } from "./pool.ts";
+import type { AskQuestion, QuestionMapping } from "./question.ts";
 
 /** The router's own tool_use ids for task cards: `toolu_` and a marker, as the question cards' `toolu_agyq_`. */
 const TASK_MARK = "agyt_";
@@ -275,5 +277,95 @@ export function planReply(messages: unknown): { exitId: string; result: { text: 
   const text = typeof exit.content === "string" ? exit.content
     : Array.isArray(exit.content) ? (exit.content as Block[]).map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
   return { exitId, result: { text, isError: exit.is_error === true }, written };
+}
+
+// ---- The person's permission mode ------------------------------------------------------------
+
+/**
+ * Claude Code's permission modes as its settings spell them. The request itself does not say which is
+ * on (measured on 2.1.339: default, acceptEdits, bypassPermissions, auto and dontAsk requests are
+ * identical; plan mode alone has its reminder), so the ClaudeRipple mod reports it per session before
+ * each Antigravity agent request.
+ */
+export const PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);
+
+/**
+ * agy's mode for the person's Claude Code permission mode outside plan mode, where Claude Code's card
+ * can ask them: `default` asks before edits and commands, `acceptEdits` before commands (agy's
+ * `accept-edits`); anything else, or no word from the mod, runs as before (`auto`).
+ */
+export function agyModeFor(permissionMode: string | undefined): "auto" | "default" | "accept-edits" {
+  return permissionMode === "default" ? "default" : permissionMode === "acceptEdits" ? "accept-edits" : "auto";
+}
+
+// ---- Permission requests → an approval card ---------------------------------------------------
+
+/** The labels agy's permission options get on the card, by kind. */
+const OPTION_LABELS: Record<string, string> = { allow_once: "Allow once", allow_always: "Allow always", reject_once: "Deny", reject_always: "Deny always" };
+const OPTION_NOTES: Record<string, string> = { allow_once: "This time only", allow_always: "Antigravity does not ask again for this", reject_once: "Antigravity does not do it", reject_always: "Antigravity does not do it, now or later" };
+const ACTIONS: Record<string, string> = { edit: "edit", execute: "run", read: "read", delete: "delete", move: "move", search: "search", fetch: "fetch" };
+
+const flat = (text: string, max: number): string => {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+};
+
+const PERMISSION_ASK = "Allow Antigravity to ";
+
+/** What a permission card's question asks to do ("run: ls -la"), or undefined for any other question. */
+export function permissionAction(question: string): string | undefined {
+  return question.startsWith(PERMISSION_ASK) && question.endsWith("?") ? question.slice(PERMISSION_ASK.length, -1) : undefined;
+}
+
+/** What a permission request would do, in a few words: its command, else its file, else agy's title. */
+export function permissionSubject(request: RequestPermissionRequest): string {
+  const call = request.toolCall;
+  const raw = (call?.rawInput ?? {}) as { CommandLine?: unknown; Path?: unknown; TargetFile?: unknown };
+  const pick = [raw.CommandLine, raw.Path, raw.TargetFile, (call?.locations as { path?: unknown }[] | undefined)?.[0]?.path, call?.title]
+    .find((value): value is string => typeof value === "string" && !!value.trim());
+  return flat(pick ?? "an action", 300);
+}
+
+/**
+ * agy's permission request as one AskUserQuestion question, "Allow Antigravity to run: <command>?",
+ * with agy's own options, each labelled in Claude Code's words (agy 1.5.27 offers `allow` and `deny`
+ * only: Allow once / Deny); the card's own "Other" box takes a note, which denies and is told to agy
+ * after its prompt. Undefined when the request has no option to allow or none to refuse, more than the
+ * card holds, or two that would read the same.
+ */
+export function permissionCard(request: RequestPermissionRequest): { mapping: QuestionMapping; deny: string } | undefined {
+  const call = request.toolCall;
+  const options = Array.isArray(request.options) ? request.options : [];
+  const reject = options.filter((option) => option.kind === "reject_once" || option.kind === "reject_always");
+  const deny = reject.find((option) => option.kind === "reject_once") ?? reject[0];
+  if (!deny || !options.some((option) => option.kind === "allow_once" || option.kind === "allow_always") || options.length > 4) return undefined;
+  const question = `${PERMISSION_ASK}${ACTIONS[String(call?.kind ?? "")] ?? "do"}: ${permissionSubject(request)}?`;
+  const labels = new Map<string, string>();
+  const asked: AskQuestion = { question, header: "Permission", options: [], multiSelect: false };
+  for (const option of options) {
+    const label = OPTION_LABELS[option.kind] ?? flat(option.name || option.optionId, 40);
+    if (labels.has(label)) return undefined;
+    labels.set(label, option.optionId);
+    asked.options!.push({ label, description: OPTION_NOTES[option.kind] ?? "" });
+  }
+  return {
+    mapping: { questions: [asked], fields: [{ question, field: "permission", kind: "choice", options: [...labels].map(([label, value]) => ({ label, value })), other: "note" }] },
+    deny: deny.optionId,
+  };
+}
+
+/**
+ * The person's choice on a permission card as agy's option, and their note if they wrote one: a choice
+ * of agy's options is that option; anything else (a note in "Other", the card closed or refused) denies.
+ */
+export function permissionChoice(answer: { action: string; content?: Record<string, unknown> }, deny: string): { optionId: string; note?: string } {
+  const chosen = answer.action === "accept" ? answer.content?.permission : undefined;
+  const note = answer.action === "accept" && typeof answer.content?.note === "string" && answer.content.note.trim() ? answer.content.note.trim() : undefined;
+  return { optionId: typeof chosen === "string" ? chosen : deny, ...(note ? { note } : {}) };
+}
+
+/** What agy is told after its prompt about the notes the person wrote on permission cards, in the router's own words. */
+export function permissionNotes(notes: readonly { subject: string; note: string; allowed: boolean }[]): string {
+  return notes.map(({ subject, note, allowed }) => `About ${subject} (I ${allowed ? "allowed" : "denied"} it): ${note}`).join("\n\n");
 }
 

@@ -16,8 +16,12 @@ import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-sessi
 import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
 import { AGY_TURN_ENV } from "../../restart-wait.ts";
 
-/** The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode, `default` for a compaction. */
-export type AgyMode = "auto" | "plan" | "default";
+/**
+ * The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode,
+ * `default` for a compaction; `default` and `accept-edits` also where the person's Claude Code asks
+ * before edits and commands, or before commands, and its card can ask them.
+ */
+export type AgyMode = "auto" | "plan" | "default" | "accept-edits";
 
 export class AgyRestoreFailed extends Error {}
 export class AgyModelMissing extends Error {}
@@ -46,6 +50,8 @@ type Connection = {
 };
 
 export type PermissionDecision = "allow" | "deny";
+/** A permission request answered later: one of agy's own options by id (the person's choice on a card), or a decision. */
+export type PermissionChoice = PermissionDecision | { optionId: string };
 
 /** agy's question (`elicitation/create`, form mode) and the answer it is given. */
 export type ElicitRequest = { sessionId?: string; toolCallId?: string | null; mode?: string; message?: string; requestedSchema?: unknown };
@@ -54,7 +60,8 @@ export type ElicitResponse = { action: "accept"; content: Record<string, string 
 /** Hooks a running turn sets: what agy reports, and how its permission requests and questions are answered. */
 export type TurnHooks = {
   update(update: SessionNotification["update"]): void;
-  permission(request: RequestPermissionRequest): PermissionDecision;
+  /** At once, or later (the person answers on Claude Code's card; agy waits for it). */
+  permission(request: RequestPermissionRequest): PermissionDecision | Promise<PermissionChoice>;
   /** agy asks the person (its `ask_question`); without this hook the question is cancelled. */
   elicit?(request: ElicitRequest): Promise<ElicitResponse>;
 };
@@ -178,9 +185,14 @@ export class AgySession {
     const app = new ClientApp()
       .onRequest("session/request_permission", ({ params }) => {
         const option = (kinds: string[]) => params.options.find((o) => kinds.includes(o.kind));
+        const answer = (decision: PermissionChoice) => {
+          // One of agy's own options, as the person chose it; anything else by allow or deny.
+          const chosen = typeof decision === "object" ? params.options.find((o) => o.optionId === decision.optionId) ?? option(["reject_once", "reject_always"])
+            : decision === "allow" ? option(["allow_once", "allow_always"]) : option(["reject_once", "reject_always"]);
+          return { outcome: chosen ? { outcome: "selected" as const, optionId: chosen.optionId } : { outcome: "cancelled" as const } };
+        };
         const decision = session?.hooks && params.sessionId === session.sessionId ? session.hooks.permission(params) : "deny";
-        const chosen = decision === "allow" ? option(["allow_once", "allow_always"]) : option(["reject_once", "reject_always"]);
-        return { outcome: chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" } };
+        return typeof decision === "string" ? answer(decision) : decision.then(answer, () => answer("deny"));
       })
       // agy's question: the running turn shows it (and holds the answer back until the person gives
       // one); a question outside a turn, or of another session, is cancelled.

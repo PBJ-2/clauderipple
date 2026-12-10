@@ -380,6 +380,11 @@ export class Proxy {
   private agyBindings: BindingStore | undefined;
   /** Claude Code session id → the working directory its main-session requests name (for its subagents' agy turns). */
   private readonly sessionDirs = new Map<string, string>();
+  /**
+   * Claude Code session id → the person's permission mode as the ClaudeRipple mod last reported it,
+   * just before each Antigravity agent request (§4d-iii "Permission prompts"); memory only.
+   */
+  private readonly permissionModes = new Map<string, { mode: string; at: number }>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -692,6 +697,19 @@ export class Proxy {
     for (const pool of this.agyPools.values()) {
       for (const id of ids) void pool.withdrawQuestion(id, "its answer went to another model");
     }
+  }
+
+  /** The mod's word on a session's permission mode (`POST /api/agy-permission-mode`). The newest 500 sessions are kept. */
+  notePermissionMode(session: string, mode: string): void {
+    this.permissionModes.delete(session);
+    this.permissionModes.set(session, { mode, at: Date.now() });
+    while (this.permissionModes.size > 500) this.permissionModes.delete(this.permissionModes.keys().next().value!);
+  }
+
+  /** A session's permission mode, when the mod reported it in the last 10 minutes (it reports before every request). */
+  private permissionModeOf(session: string): string | undefined {
+    const seen = this.permissionModes.get(session);
+    return seen && Date.now() - seen.at < 10 * 60_000 ? seen.mode : undefined;
   }
 
   /** Every Antigravity agent turn in progress, main and worker alike: what a graceful restart waits for. */
@@ -2040,6 +2058,7 @@ export class Proxy {
                 ...(subagent ? { agentId: agentId as string } : {}),
                 ...(record.conversation ? { conversation: record.conversation } : {}),
                 ...(route.kind === "compaction" ? { compaction: true } : {}),
+                ...(record.session && !subagent && this.permissionModeOf(record.session) ? { permissionMode: this.permissionModeOf(record.session)! } : {}),
                 ...(record.session ? (() => {
                   // A session whose requests no longer carry the environment block (rewound to its start)
                   // and that the router has not seen since it restarted: its own transcript names its folder.

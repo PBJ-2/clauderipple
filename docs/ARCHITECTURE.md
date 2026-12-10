@@ -2844,10 +2844,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-10; `TargetFile` before): until then the plan's text was never shown, and `Path` was not
   among the paths the plan-mode rule checks (agy's locations carried it). **A denied command ends a
   plan-mode turn (measured 2026-12-10, 3 of 3 runs):** agy's first action in plan mode was a command
-  (`ls -la && python3 --version`); denied, agy ended its prompt at once with no text and no plan.
-  Claude Code's other permission modes are not visible to the router: agy acts like
-  Paseo's full access except in plan mode. Claude Code's permission prompts and `PreToolUse` hooks never
-  see agy's tools.
+  (`ls -la && python3 --version`); denied, agy ended its prompt at once with no text and no plan. So
+  where a card can ask, a plan-mode command goes to the person ("Permission prompts" below) instead of
+  being denied. Claude Code's other permission modes are not in its request; the mod reports them
+  ("Permission prompts"). Claude Code's own permission prompts and `PreToolUse` hooks never see agy's
+  tools.
 - **Compaction in the conversation's own session (2026-12-10).** Claude Code 2.1.339 summarises only
   the older part of a conversation and keeps its most recent messages verbatim after the summary ("The
   messages after this summary are the most recent messages from before compaction, kept verbatim. The
@@ -3245,6 +3246,31 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
   or answers the empty end without running agy. Resends, digest and the replay transcript work as for
   the other cards.
+- **Permission prompts (2026-12-10, `cards.ts`).** *Measured* (`plan-probe.md`): in ACP `default`
+  mode agy 1.5.27 sends `session/request_permission` before a command (`rawInput.CommandLine`) or an
+  edit, with **two options only, `allow` (allow_once) and `deny` (reject_once)** — no allow-always;
+  Claude Code 2.1.339's request is the same in `default`, `acceptEdits`, `bypassPermissions`, `auto`
+  and `dontAsk` (same `messages`, `system` and `tools` sizes and headers but the session id; only plan
+  mode has its reminder). *Mode:* the mod's
+  `turn.step` hook, for a main, non-fork step on an `agy-` model, POSTs `{session, mode}` (the engine's
+  `mode` state, the same value the phone inbox reports) to `POST /api/agy-permission-mode` (admin port,
+  same-origin, 1 KiB, session `[\w-]{1,100}`, mode one of Claude Code's six; 1 s timeout, a failure
+  only logged) before `next(request)`; the proxy keeps it per session in memory (newest 500, valid
+  10 min) and hands it to main, non-subagent agy turns. Where a card can ask (main session, the request
+  offers AskUserQuestion, not a compaction), `default` runs agy in `default` and `acceptEdits` in
+  `accept-edits` (`agyModeFor`); any other mode, no report (an older mod, the router restarted since),
+  a worker or no AskUserQuestion runs `auto` as before — **never more allowed than before**. A plan the
+  person approves leaves plan mode for the same mapping. *Card:* each request is one AskUserQuestion
+  question, "Allow Antigravity to run: <command>?" (header `Permission`, `edit: <file>` for an edit),
+  with agy's options as Claude Code's labels (Allow once / Deny; Allow always / Deny always when agy
+  offers them) and the card's own "Other" box for a note; agy's `request_permission` stays unanswered
+  while the turn waits exactly as for a question (same ids `toolu_agyq_`, resend, Esc, deadline,
+  restart report). The person's option goes back as agy's `optionId`; a note, Esc, a withdrawn card or a
+  refused tool result denies. A note is told to agy after its prompt ends, in the router's words
+  ("About <command> (I denied it): <note>"), in the same reply, the turn's usage both prompts'. In plan
+  mode, a command (otherwise denied) also goes to the card when one can ask; edits outside agy's brain
+  stay denied. An answer after a router restart (the request is gone) resumes the session telling agy
+  the command did not run.
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform

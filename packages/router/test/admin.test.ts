@@ -49,6 +49,7 @@ async function withAdmin(
     processPriority?: NonNullable<AdminDeps["processPriority"]>;
     shutdown?: NonNullable<AdminDeps["shutdown"]>;
     restartState?: NonNullable<AdminDeps["restartState"]>;
+    notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
     runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
     startCliDetached?: (args: string[], log: string) => void;
@@ -2767,6 +2768,28 @@ test("GET /api/restart?exclude= hands the restart's own agy turn to the report, 
       assert.deepEqual(asked, ["turn-1", undefined, undefined]);
     },
     { restartState: (exclude) => { asked.push(exclude); return { agyTurns: 1, pid: 9, turns: "worker 5s", ...(exclude ? { excluded: 1 } : {}) }; } },
+  );
+});
+
+test("POST /api/agy-permission-mode passes a session's Claude Code permission mode on, and refuses anything else", async () => {
+  const noted: [string, string][] = [];
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      const post = (body: string, headers: Record<string, string> = {}) =>
+        fetch(`${base()}:${port}/api/agy-permission-mode`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "default" }))).status, 200);
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "acceptEdits" }))).status, 200);
+      for (const bad of [{ session: "s", mode: "yolo" }, { session: "../x", mode: "default" }, { session: "s".repeat(101), mode: "default" }, { mode: "default" }, null]) {
+        assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await post("not json")).status, 400);
+      assert.equal((await post(JSON.stringify({ session: "s", mode: "default", pad: "x".repeat(2000) }))).status, 413);
+      assert.equal((await post(JSON.stringify({ session: "s", mode: "default" }), { origin: "https://evil.example" })).status, 403);
+      assert.equal((await fetch(`${base()}:${port}/api/agy-permission-mode`)).status, 404);
+      assert.deepEqual(noted, [["3f2a-session_1", "default"], ["3f2a-session_1", "acceptEdits"]]);
+    },
+    { notePermissionMode: (session, mode) => void noted.push([session, mode]) },
   );
 });
 

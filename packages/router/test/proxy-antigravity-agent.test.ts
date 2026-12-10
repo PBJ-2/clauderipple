@@ -185,6 +185,26 @@ test("agy's question goes out as Claude Code's AskUserQuestion card through the 
   }
 });
 
+test("the permission mode the mod reported for a session makes agy ask before a command on Claude Code's card; another session's does not", async () => {
+  const r = await rig({ agy: agy() });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  try {
+    r.proxy.notePermissionMode("s-default", "default");
+    const card = await r.send("agy-gemini-4-neon", { messages: [{ role: "user", content: "run ls" }], extraTools: [ask], session: "s-default" });
+    assert.equal(card.status, 200, card.body);
+    const message = JSON.parse(card.body) as { stop_reason: string; content: { type: string; name?: string; input?: { questions: { question: string }[] } }[] };
+    assert.equal(message.stop_reason, "tool_use");
+    assert.deepEqual(message.content.filter((block) => block.type === "tool_use").map((block) => [block.name, block.input?.questions[0]?.question]), [["AskUserQuestion", "Allow Antigravity to run: ls -la?"]]);
+    // A session the mod said nothing of runs as before: allowed, no card.
+    const other = await r.send("agy-gemini-4-neon", { messages: [{ role: "user", content: "run ls" }], extraTools: [ask], session: "s-other" });
+    const plain = JSON.parse(other.body) as { stop_reason: string; content: { type: string; text?: string }[] };
+    assert.equal(plain.stop_reason, "end_turn");
+    assert.match(plain.content.filter((block) => block.type === "text").map((block) => block.text).join(""), /ran: allow$/);
+  } finally {
+    await r.stop();
+  }
+});
+
 test("the answer to agy's open card going to another model withdraws the card's agy turn at once", async () => {
   const up = await fallbackServer();
   const r = await rig({ agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } });

@@ -1914,6 +1914,17 @@ async function modeParam($: EngineInterface): Promise<string> {
   const mode = await engineMode($)
   return mode ? `&mode=${mode}` : ''
 }
+/**
+ * Tells the router this session's permission mode (`POST /api/agy-permission-mode`), before an Antigravity agent
+ * request: the router asks the person on Claude Code's own cards only where that mode asks first. Nothing when the
+ * engine serves no mode; a router that does not answer within a second leaves the turn as before.
+ */
+async function reportAgyMode($: EngineInterface): Promise<void> {
+  const mode = await engineMode($)
+  if (!mode) return
+  const session = await $.session.id()
+  await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session, mode }), timeoutMs: 1000 })
+}
 /** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
 async function engineMode($: EngineInterface): Promise<string | undefined> {
   try {
@@ -3558,6 +3569,11 @@ export const register: Register = on => {
       const sent = { model: request.model, appEffort: e.effort, sentEffort: request.effort }
       if (!e.agentId && !ownFork && !same(await read($, lastRequest), sent)) await update($, lastRequest, () => sent)
     } catch (error) { request = e; await report($, 'turn.step prepare', error) }
+    // An Antigravity agent turn asks the person on Claude Code's own cards only where their permission mode
+    // asks first; the request does not say which mode is on, so the router is told just before it.
+    if (!e.agentId && !ownFork && isAgyModel(request.model)) {
+      try { await reportAgyMode($) } catch (error) { await report($, 'turn.step agy mode', error) }
+    }
     // The phone's live line watches the one stream as it passes (desktop-activity.ts `observed`): every chunk once, in
     // order, and the same result, so the routing and accounting around it are unchanged. The mod's own forks are not
     // the person's turn and are not watched.
