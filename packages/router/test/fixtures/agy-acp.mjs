@@ -987,48 +987,91 @@ async function plainAgent() {
           case "relay list":
           case "relay send":
           case "relay wait":
-          case "relay twice": {
-            // agy calling the Claude app's tools through the router's `claude_app` MCP server (relay.ts):
-            // it asks to use the MCP tool (allowed by the router), lists the tools, calls one, and — on a
-            // "still waiting" answer — keeps waiting with wait_for_app; the result goes into its answer.
+          case "relay twice":
+          case "relay abandon": {
+            // agy calling the Claude app's tools through the router's `claude_app` MCP server (relay.ts),
+            // each call as agy 1.5.27 makes it (measured: ClaudeRipple-QA-data/antigravity-agent-2026-12-09/
+            // mcp-permission-shape.log): a `tool_call` (in_progress) and a `tool_call_update` (pending) named
+            // `call_mcp_tool`, kind `execute`, title `MCP Tool <tool>`, `rawInput` and `args` both
+            // `{Arguments, ServerName, ToolName}`; then `session/request_permission` with a string id, the
+            // same tool call and only allow / deny (accept-edits adds `_meta.antigravity.autoReview`); once
+            // allowed, `tool_call_update` in_progress, the MCP `tools/call`, and `completed` with its output.
+            // On a "still waiting" answer agy keeps waiting with wait_for_app; the result goes into its answer.
+            // "relay abandon": agy drops its first call's connection before the app answers (its own MCP
+            // limit), then calls again while that call's card is still out.
             const server = current.mcpServers?.find((s) => s.name === "claude_app");
             if (!server?.url) {
               chunk(`NO_RELAY servers=${(current.mcpServers ?? []).map((s) => s.name).join(",")}`);
               done();
               break;
             }
-            const rpc = async (m, p = {}) => (await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }) })).json();
+            const rpc = async (m, p = {}, signal) => (await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }), signal })).json();
             const turnId = id;
+            const review = current.mode === "accept-edits" ? { _meta: { antigravity: { autoReview: { decision: "escalated", mode: "accept-edits", trigger: { type: "default_fallback" } } } } } : {};
+            /** agy's tool call of `tool` with `args`, as agy reports it; `status` as given. */
+            const mcpCall = (callId, tool, args, status) => ({
+              toolCallId: callId, name: "call_mcp_tool", args: { Arguments: args, ServerName: "claude_app", ToolName: tool },
+              status, kind: "execute", title: `MCP Tool ${tool}`, rawInput: { Arguments: args, ServerName: "claude_app", ToolName: tool },
+            });
+            /** agy reports the call and asks to run it; the chosen option id, or "cancelled". */
+            const askToCall = (callId, tool, args) => {
+              update({ sessionUpdate: "tool_call", ...mcpCall(callId, tool, args, "in_progress") });
+              update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "pending"), ...review });
+              return new Promise((resolve) => {
+                const reqId = String(nextRequest++);
+                permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+                send({ id: reqId, method: "session/request_permission", params: {
+                  sessionId: current.id, toolCall: { sessionUpdate: "tool_call", ...mcpCall(callId, tool, args, "pending") },
+                  options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }], ...review,
+                } });
+              });
+            };
             void (async () => {
               try {
-                const permitted = await new Promise((resolve) => {
-                  const reqId = nextRequest++;
-                  permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
-                  send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "r0", title: "MCP Tool send_to_session", kind: "execute", rawInput: { ServerName: "claude_app", ToolName: "send_to_session" } }, options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
-                });
                 const init = await rpc("initialize", {});
                 const listed = await rpc("tools/list", {});
                 log({ relayListing: { instructions: init.result?.instructions, tools: listed.result?.tools } });
                 const names = (listed.result?.tools ?? []).map((t) => t.name).join(",");
                 if (scenario === "relay list") {
+                  const permitted = await askToCall("call_0", "send_to_session", { session_id: "local_target", message: "hello" });
                   chunk(`perm=${permitted} tools=${names}`);
                   done();
                   return;
                 }
-                const calls = scenario === "relay twice" ? 2 : 1;
+                const calls = scenario === "relay twice" || scenario === "relay abandon" ? 2 : 1;
                 const results = [];
+                let permitted = "";
                 for (let n = 0; n < calls; n++) {
-                  update({ sessionUpdate: "tool_call", toolCallId: `r${n + 1}`, title: "MCP Tool send_to_session", kind: "other", status: "in_progress" });
-                  let called = await rpc("tools/call", { name: "send_to_session", arguments: { session_id: "local_target", message: `hello ${n + 1}` } });
+                  const callId = `call_${n + 1}`;
+                  const args = { session_id: "local_target", message: `hello ${n + 1}` };
+                  permitted = await askToCall(callId, "send_to_session", args);
+                  if (permitted !== "allow") {
+                    results.push(`not allowed (${permitted})`);
+                    continue;
+                  }
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "in_progress") });
+                  if (scenario === "relay abandon" && n === 0) {
+                    // agy gives up on the first call's connection while the app still runs it.
+                    const gone = new AbortController();
+                    const first = rpc("tools/call", { name: "send_to_session", arguments: args }, gone.signal).catch(() => undefined);
+                    await new Promise((r) => setTimeout(r, 300));
+                    gone.abort();
+                    await first;
+                    log({ relayAbandoned: callId });
+                    update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "failed") });
+                    results.push("abandoned");
+                    continue;
+                  }
+                  let called = await rpc("tools/call", { name: "send_to_session", arguments: args });
                   let text = called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null);
                   log({ relayResult: called.result ?? called.error });
                   while (scenario === "relay wait" && /^Still waiting/.test(text)) {
-                    const callId = /call_id "([^"]+)"/.exec(text)[1];
-                    called = await rpc("tools/call", { name: "wait_for_app", arguments: { call_id: callId } });
+                    const waitId = /call_id "([^"]+)"/.exec(text)[1];
+                    called = await rpc("tools/call", { name: "wait_for_app", arguments: { call_id: waitId } });
                     text = called.result?.content?.[0]?.text ?? "";
                     log({ relayResult: called.result });
                   }
-                  update({ sessionUpdate: "tool_call_update", toolCallId: `r${n + 1}`, status: "completed" });
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "completed"), rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
                   results.push(`${called.result?.isError ? "error" : "ok"} :: ${text}`);
                 }
                 if (!running || running.id !== turnId) return;
@@ -1050,8 +1093,9 @@ async function plainAgent() {
               done();
               break;
             }
-            const askPerm = (toolCall) => new Promise((resolve) => {
-              const reqId = nextRequest++;
+            const askPerm = (toolCall, options = [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }]) => new Promise((resolve) => {
+              // A string id, as agy 1.5.27 sends its permission requests (mcp-permission-shape.log).
+              const reqId = String(nextRequest++);
               permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
               send({
                 id: reqId,
@@ -1059,7 +1103,7 @@ async function plainAgent() {
                 params: {
                   sessionId: current.id,
                   toolCall,
-                  options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }],
+                  options,
                 },
               });
             });
@@ -1074,13 +1118,19 @@ async function plainAgent() {
                   editPerm = await askPerm({ toolCallId: "e1", title: "Write secret.txt", kind: "edit" });
                 }
                 const toolName = scenario === "delegate workers" ? "delegate_workers" : "delegate_worker";
+                // An MCP tool's permission request as agy 1.5.27 sends it (mcp-permission-shape.log).
+                const mcp = { Arguments: {}, ServerName: "ripple", ToolName: toolName };
                 const workerPerm = await askPerm({
+                  sessionUpdate: "tool_call",
                   toolCallId: "w1",
+                  name: "call_mcp_tool",
+                  args: mcp,
+                  status: "pending",
                   title: `MCP Tool ${toolName}`,
                   kind: "execute",
-                  rawInput: { ServerName: "ripple", ToolName: toolName },
-                });
-                if (workerPerm !== "yes") {
+                  rawInput: mcp,
+                }, [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]);
+                if (workerPerm !== "allow") {
                   chunk(`WORKER_DENIED:${workerPerm}`);
                   done();
                   return;

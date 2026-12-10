@@ -171,7 +171,7 @@ test("listing: only tools whose real tool the request offers (in tools or deferr
   const cwd = workdir();
   try {
     const served = await serve(adapter, request(cwd, [user("relay list"), DEFERRED]));
-    assert.equal(answer(served.text), "perm=yes tools=send_to_session,publish_page,update_page,wait_for_app");
+    assert.equal(answer(served.text), "perm=allow tools=send_to_session,publish_page,update_page,wait_for_app");
     assert.deepEqual(agyLog().find((e) => e.method === "session/new")?.mcpServers?.map((s) => s.name), ["claude_app"]);
     assertNothingOfClaudeCode();
   } finally {
@@ -195,7 +195,7 @@ test("round trip: agy's call goes out as Claude Code's own tool call, its result
     assert.equal(restartReport([...pool.turns], 1, Date.now()).agyTurns, 1);
     const history = [user("relay send"), cardMessage(card.text), result(use.id, DELIVERED)];
     const rest = await serve(adapter, request(cwd, history));
-    assert.equal(answer(rest.text), "perm=yes relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");
+    assert.equal(answer(rest.text), "perm=allow relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");
     assert.equal(stopReason(rest.text), "end_turn");
     assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
     assert.equal(pool.turns.size, 0);
@@ -220,7 +220,7 @@ test("a refused call (the person or a rule said no) reaches agy as a refusal in 
     const card = await serve(adapter, request(cwd, [user("relay send")]));
     const [use] = toolUses(card.text);
     const rest = await serve(adapter, request(cwd, [user("relay send"), cardMessage(card.text), result(use!.id, REJECTED, true)]));
-    assert.equal(answer(rest.text), "perm=yes relay: error :: The person did not allow this call, so it did not run.");
+    assert.equal(answer(rest.text), "perm=allow relay: error :: The person did not allow this call, so it did not run.");
     assert.equal(stopReason(rest.text), "end_turn");
     assertNothingOfClaudeCode();
   } finally {
@@ -365,7 +365,7 @@ test("a call waiting past agy's MCP limit answers \"still waiting\" and wait_for
     // The person takes longer than a slice to approve (in real time, longer than agy's 180 s).
     await new Promise((r) => setTimeout(r, 900));
     const rest = await serve(adapter, request(cwd, [user("relay wait"), cardMessage(card.text), result(use!.id, DELIVERED)]));
-    assert.equal(answer(rest.text), "perm=yes relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");
+    assert.equal(answer(rest.text), "perm=allow relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");
     const seen = relayResults().map((r) => r.content?.[0]?.text ?? "");
     assert.ok(seen.length >= 2 && /^Still waiting for the app to finish send_to_session \(call_id "toolu_agyr_[0-9a-f]+"\)/.test(seen[0]!), "a still-waiting answer came first");
     assert.match(seen.at(-1)!, /^Delivery: delivered/);
