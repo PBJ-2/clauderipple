@@ -662,18 +662,53 @@ type TurnEvent =
   | { answer: PromptResponse; gen: number; rest: number }
   | { error: unknown; gen: number; rest: number; older: boolean };
 
+/**
+ * What of agy's needs a card of its own in Claude Code: its question or permission request, which waits
+ * for the person (`person`), or its call to one of the Claude app's tools (`app`). The app's task list
+ * card never goes out before one, and one queued behind such a card unanswered bounds its wait
+ * (red-team round 2, 2026-12-10).
+ */
+function cardNeed(event: TurnEvent): "person" | "app" | undefined {
+  if ("question" in event || "card" in event) return "person";
+  if ("relay" in event) return "app";
+  return undefined;
+}
+
 /** An ordered event queue a turn reads with a deadline. */
 class Events {
   private items: TurnEvent[] = [];
   private wake = Promise.withResolvers<void>();
+  private watchers: { pick: (event: TurnEvent) => boolean; found: (event: TurnEvent) => void }[] = [];
   push(event: TurnEvent): void {
     this.items.push(event);
     this.wake.resolve();
+    this.notify(event);
   }
   /** Put an event back at the front: it is read again first (a card went out before it). */
   unshift(event: TurnEvent): void {
     this.items.unshift(event);
     this.wake.resolve();
+    this.notify(event);
+  }
+  /** Whether an event `pick` takes is queued unread. */
+  has(pick: (event: TurnEvent) => boolean): boolean {
+    return this.items.some(pick);
+  }
+  /** Settles with the first event `pick` takes that is queued unread, now or once one is. */
+  queued(pick: (event: TurnEvent) => boolean): Promise<TurnEvent> {
+    const now = this.items.find(pick);
+    if (now) return Promise.resolve(now);
+    const seen = Promise.withResolvers<TurnEvent>();
+    this.watchers.push({ pick, found: seen.resolve });
+    return seen.promise;
+  }
+  private notify(event: TurnEvent): void {
+    if (!this.watchers.length) return;
+    this.watchers = this.watchers.filter((watcher) => {
+      if (!watcher.pick(event)) return true;
+      watcher.found(event);
+      return false;
+    });
   }
   async next(ms: number, signal: AbortSignal): Promise<TurnEvent | "timeout" | "aborted"> {
     if (signal.aborted) return "aborted";
@@ -723,6 +758,12 @@ type Asked = {
    * Its result not coming in time drops the card, never agy's turn (red-team round 1, 2026-12-10).
    */
   listOnly?: true;
+  /**
+   * A list card's, asked once its result is overdue: settles once agy can go no further without Claude
+   * Code — its prompts are all over (`over`), or it waits on a question or permission request (`person`)
+   * or an app tool call (`app`) queued behind the card (red-team round 2, 2026-12-10).
+   */
+  stuck?(): Promise<"over" | "person" | "app">;
   /**
    * A plan card: agy's prompt ended on its plan, which the card shows for approval; `answer` is that
    * prompt's end. `resume` then prompts agy again — to implement it, to revise it — or ends the turn.
@@ -2418,15 +2459,21 @@ export class AntigravityAgentAdapter {
         const deadline = setTimeout(() => {
           // The app's task list is progress only: no result in time drops the card, never agy's turn. agy
           // works on; the card's result, should it still come, continues the turn as ever, and the person's
-          // next message withdraws it as any open card. A turn left so lets a graceful restart go ahead,
-          // and once agy's prompt is over it is let go after as long as a question waits (red-team round 1,
-          // 2026-12-10: the timeout cancelled agy's turn over a card that only shows progress).
+          // next message withdraws it as any open card (red-team round 1, 2026-12-10: the timeout cancelled
+          // agy's turn over a card that only shows progress). Once agy can go no further without Claude
+          // Code — its prompt over, or a question, permission request or app tool call of its queued behind
+          // the card, which only the card's result lets out — the turn is let go after as long as a
+          // question waits: nothing else would ever end it (red-team round 2, 2026-12-10: a question asked
+          // after the card held agy's prompt open, and the turn with it, for good). A turn left so lets a
+          // graceful restart go ahead.
           if (asked.listOnly) {
             this.log.warn(`agy ${this.name}: no result for agy's task list card (${toolUseId}) in ${Math.round(waitMs / 1000)} s; the card is dropped and agy's turn goes on`);
             turn.waiting = true;
-            void asked.ended.then(() => {
+            void (asked.stuck?.() ?? asked.ended.then(() => "over" as const)).then((why) => {
               if (woken) return;
-              lateDrop = setTimeout(() => void pending.abandon(`no result for the task list card, and agy's prompt over for ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
+              const what = why === "over" ? "agy's prompt over" : why === "person" ? "agy's question or permission request waiting behind it" : "agy's call to the app's tools waiting behind it";
+              this.log.warn(`agy ${this.name}: agy can go no further until the task list card (${toolUseId}) is answered (${what}); its turn is let go in ${Math.round(this.timings.questionMs / 60_000)} min if no result comes`);
+              lateDrop = setTimeout(() => void pending.abandon(`no result for the task list card, and ${what} for ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
               lateDrop.unref();
             });
             return;
@@ -3187,10 +3234,17 @@ export class AntigravityAgentAdapter {
      * card is `taskCardGapMs` old. At the start of the answer's text (`text`) only a finished list is due,
      * whatever the gap: it is the turn's last, and goes out before the words that close the turn rather
      * than after them. Undefined where the request offers no task tool.
+     *
+     * `before`: the event the card would go out ahead of needs a card of its own (`cardNeed`; or the plan
+     * approval at the prompt's end). The app's task list is never sent ahead of that, nor of such an
+     * event still queued unread: should its result not come, the card behind it would never reach the
+     * app (red-team round 2, 2026-12-10). The list goes out at the first boundary after it instead.
+     * Claude Code's own task cards are answered at once or the turn is withdrawn, and keep their place.
      */
-    const taskCardDue = (when: "boundary" | "text" | "final"): Asked | undefined => {
+    const taskCardDue = (when: "boundary" | "text" | "final", before?: "card"): Asked | undefined => {
       const host = steps ? taskCard() : undefined;
       if (!host || !steps) return undefined;
+      if (host.tools === "plan" && (before || events.has((event) => !!cardNeed(event)))) return undefined;
       const final = when === "final";
       const finished = steps.every((step) => taskStatus(step.status) === "completed");
       if (when === "text" && (host.tools !== "plan" || !finished)) return undefined;
@@ -3227,6 +3281,10 @@ export class AntigravityAgentAdapter {
           },
         } : plan ? {
           listOnly: true as const,
+          stuck: () => Promise.race([
+            ended.promise.then(() => "over" as const),
+            events.queued((event) => !!cardNeed(event)).then((event) => cardNeed(event)!),
+          ]),
           // Taken once by the app, the conversation's later lists are `continuation`. Refused (or never
           // answered), the list is the thinking block's checklist for this update, it is not sent again
           // until agy's list changes, and the next is still `first_task`.
@@ -3351,8 +3409,9 @@ export class AntigravityAgentAdapter {
           flush();
           if (stop === "refusal") return { kind: "failed", error: new AgyStopped("Antigravity declined this prompt.") };
           if (stop === "cancelled") return { kind: "failed", error: new AgyStopped("Antigravity cancelled the turn.") };
-          // The list as agy left it goes out before the turn ends; the end is read again after it.
-          const card = taskCardDue("final");
+          // The list as agy left it goes out before the turn ends; the end is read again after it. Not the
+          // app's list ahead of agy's plan approval: the prompt that follows the verdict sends its own.
+          const card = taskCardDue("final", planned && planCard() ? "card" : undefined);
           if (card) {
             events.unshift(event);
             return card;
@@ -3435,7 +3494,7 @@ export class AntigravityAgentAdapter {
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
         if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
-          const card = taskCardDue("boundary");
+          const card = taskCardDue("boundary", cardNeed(event) ? "card" : undefined);
           if (card) {
             events.unshift(event);
             return card;

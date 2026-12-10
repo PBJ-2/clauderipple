@@ -3391,6 +3391,54 @@ test("an update_plan card whose result does not come in time is dropped, never a
   }
 });
 
+/** Wait for `done` to hold, for up to `ms`. */
+async function until(done: () => boolean, ms = 3_000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  return done();
+}
+
+test("the app's task list never goes out ahead of agy's question: the question card first, the list after it", async () => {
+  // agy's list changes inside the gap, and agy then asks with no tool between: the question is the first
+  // boundary the gap allows, and the list card must not stand before it (red-team round 2, 2026-12-10).
+  const { adapter, pool } = rig({ taskCardGapMs: 150 });
+  const cwd = workdir();
+  try {
+    const answerCard = (uses: TaskUse[]) => uses[0]?.name === "AskUserQuestion" ? answeredResult(uses[0].id, [[COLOR, "red"]]) : resultsFor(uses, () => "Plan updated.");
+    const { served } = await followCards(adapter, cwd, [user("list then ask")], appTasking, answerCard);
+    const kinds = served.map((one) => taskUses(one.text).map((use) => use.name === "AskUserQuestion" ? "ask" : use.name === UPDATE_PLAN_TOOL_DEF.name ? "list" : use.name).join(","));
+    assert.deepEqual(kinds, ["list", "ask", "list", ""]);
+    assert.deepEqual(planStatuses(taskUses(served[2]!.text)[0] as unknown as ListUse), ["Build:completed", "Report:completed"]);
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "1" } }]);
+    assert.equal(answer(served.at(-1)!.text), " All done.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy's question behind an unanswered task list card: a late result brings the question card, and with none the turn is let go, never held for good", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0, taskCardMs: 100, questionMs: 300 });
+  const cwd = workdir();
+  try {
+    // The app answers the list card late, after agy asked: the question card goes out on that result.
+    const late = { session: "s-late" };
+    const first = await serve(adapter, appTasking(cwd, [user("list then ask")]), { who: late });
+    assert.deepEqual(taskUses(first.text).map((use) => use.name), [UPDATE_PLAN_TOOL_DEF.name]);
+    await new Promise((r) => setTimeout(r, 450));
+    const asked = await serve(adapter, appTasking(cwd, [user("list then ask"), cardMessage(first.text), resultsFor(taskUses(first.text), () => "Plan updated.")]), { who: late });
+    assert.deepEqual(taskUses(asked.text).map((use) => use.name), ["AskUserQuestion"]);
+    // No result ever: once agy waits on its question behind the card, the turn is let go after `questionMs`.
+    const never = { session: "s-never" };
+    const stuck = await serve(adapter, appTasking(cwd, [user("list then ask")]), { who: never });
+    assert.equal(stopReason(stuck.text), "tool_use");
+    assert.ok(await until(() => [...pool.turns].some((turn) => turn.session === "s-never" && turn.waiting)), "agy waits on the person: a restart may go ahead");
+    assert.ok(await until(() => ![...pool.turns].some((turn) => turn.session === "s-never")), "the turn was let go");
+    assert.ok(elicitations().some((one) => (one as { action?: string } | null)?.action === "cancel"), "agy's question was withdrawn");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task call Claude Code refuses holds back only itself: the other entries' statuses still go out", async () => {
   // The default gap: the first list, then the final one. Claude Code refuses the whole first card, then
   // every create of "Create b.txt"; the final list's creates and their statuses must still reach it.

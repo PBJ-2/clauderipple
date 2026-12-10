@@ -212,7 +212,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
 // "ask", "ask twice", "ask many", "ask generic", "ask then crash", "ask slowly" (agy's question: `elicitation/create` when the client advertises it);
-// "task list", "task list then ask" (agy's `update_steps` list as it works, paced);
+// "task list", "task list then ask", "task list then build", "list then ask" (agy's `update_steps` list as it works, paced);
 // "plan card", "Revise the plan." (agy's plan step: its plan written into $RIPPLE_TEST_AGY_BRAIN, then end_turn);
 // anything else answers one JSON line describing the session (`info`).
 //
@@ -925,6 +925,51 @@ async function plainAgent() {
               steps(["done", "done", "done"]);
               chunk(" All done.");
               log({ taskListDone: true });
+              done({ inputTokens: 40, outputTokens: 9 });
+            })();
+            break;
+          }
+          case "task list then build":
+          case "list then ask": {
+            // "task list then build": agy's list, then a build that runs a while before agy finishes.
+            // "list then ask": agy's list changes, and a while later agy asks the person (no tool between).
+            const list = (statuses) => ({ steps: [["Build", statuses[0]], ["Report", statuses[1]]].map(([title, status]) => ({ status, title })) });
+            let n = 0;
+            const steps = (statuses) => {
+              const toolCallId = `ls${++n}`;
+              const rawInput = list(statuses);
+              update({ sessionUpdate: "tool_call", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "in_progress", rawInput });
+              update({ sessionUpdate: "tool_call_update", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput });
+            };
+            const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+            const gone = () => !running || running.id !== id;
+            void (async () => {
+              steps(["in_progress", "pending"]);
+              if (scenario === "task list then build") {
+                update({ sessionUpdate: "tool_call", toolCallId: "tb1", title: "Run npm run build", kind: "execute", status: "in_progress" });
+                await pause(900);
+                if (gone()) return;
+                update({ sessionUpdate: "tool_call_update", toolCallId: "tb1", status: "completed" });
+                log({ buildDone: true });
+              } else {
+                await pause(20);
+                if (gone()) return;
+                steps(["done", "in_progress"]);
+                await pause(300);
+                if (gone()) return;
+                const answer = await new Promise((resolve) => {
+                  const reqId = nextRequest++;
+                  permissions.set(reqId, resolve);
+                  send({ id: reqId, method: "elicitation/create", params: { sessionId: current.id, toolCallId: "ask1", mode: "form", message: "Which color should I use?", requestedSchema: { type: "object", properties: {
+                    q1: { type: "string", title: "Which color should I use?", oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] },
+                    q1_other: { type: "string", title: "Other" },
+                  } } } });
+                });
+                log({ elicitation: answer ?? null });
+                if (gone()) return;
+              }
+              steps(["done", "done"]);
+              chunk(" All done.");
               done({ inputTokens: 40, outputTokens: 9 });
             })();
             break;

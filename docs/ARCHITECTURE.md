@@ -3322,7 +3322,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   hex>`. A card goes out when the list changed (entries or statuses) and at least `taskCardGapMs` (3 s)
   passed since the last, at a boundary of agy's output — its `update_steps` call, or later its next
   tool call, permission request or question (put back at the queue's front and read after the card) —
-  never inside a run of its text; a change still unshown when agy's prompt ends goes out then, and the
+  never inside a run of its text. **The app's `update_plan` card never goes out ahead of a card that
+  needs the person or the app** (`cardNeed`: agy's question, its permission request shown on a card, its
+  call to the app's tools; at the prompt's end, the plan approval): not at such a boundary, nor while one
+  is queued unread behind the boundary. That card goes out first and the list at the first boundary
+  after it (red-team round 2, 2026-12-10: a question queued behind a list card whose result never came
+  never reached the app). Claude Code's own task cards keep their place: no result in time withdraws
+  them and the turn with them. A change still unshown when agy's prompt ends goes out then, and the
   end is read again after it (the last response is then agy's remaining text, possibly none). The
   response ends `stop_reason: tool_use` and the turn waits exactly as for a question, except that **agy
   is not held**: it works on, its reports queue for the result's request, and `turn.waiting` stays false
@@ -3335,8 +3341,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   while the card is out does not (that end is read after the result). **The app's `update_plan` card is
   the exception to the 2 min** (`Asked.listOnly`; red-team round 1, 2026-12-10): it is progress only, so
   no result in time drops the card, never agy's turn — agy works on, a late result still continues the
-  turn, the next message withdraws it as any card, `turn.waiting` turns true (a graceful restart may go
-  ahead), and once agy's prompt is over the turn is let go after `questionMs`. A result after a router restart
+  turn (and brings out what agy queued meanwhile, a question card included), and the next message
+  withdraws it as any card. Once agy can go no further without Claude Code (`Asked.stuck`) — its prompt
+  over, or a question, permission request or app tool call of its queued behind the card (asked after
+  the card went out) — the turn is let go after `questionMs`: agy's question holds its prompt open, so
+  waiting for the prompt's end alone held the turn for good (red-team round 2, 2026-12-10). `turn.waiting`
+  turns true at the timeout (a graceful restart may go ahead). A result after a router restart
   (no turn waits) resumes the interrupted agy session told, in the router's words, "Carry on with your
   task where you left off. …" (`CARRY_ON`). The replay transcript ignores these cards.
 - **Plan approval (2026-12-10, `cards.ts`).** agy's plan goes out as **Claude Code's own plan approval
