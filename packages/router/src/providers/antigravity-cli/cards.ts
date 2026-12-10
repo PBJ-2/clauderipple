@@ -382,6 +382,14 @@ export function revisePrompt(feedback: string): string {
 export const PLAN_CLOSED = "I didn't approve your plan.";
 
 /**
+ * What agy is told when the person's new words ride beside a plan they closed: that it was not
+ * approved, the feedback they sent it back with (if any, it was theirs to give), then the words.
+ */
+export function closedPrompt(feedback: string | undefined, words: string): string {
+  return feedback ? `${PLAN_CLOSED} My feedback on it:\n\n${feedback}\n\n${words}` : `${PLAN_CLOSED}\n\n${words}`;
+}
+
+/**
  * The plan card whose results the newest user message holds: ExitPlanMode's result and the plan the
  * card's Write showed (both read from the request: the card's calls are in the assistant message
  * before it). Undefined when it holds none.

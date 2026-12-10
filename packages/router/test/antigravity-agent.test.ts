@@ -3229,6 +3229,30 @@ test("Esc while a task card is out and a new message cancels agy's turn and runs
   }
 });
 
+test("a successful TaskCreate result sent with new words is still booked, so the next report of that step creates nothing twice", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const make = (dir: string, messages: unknown[]) => asking(dir, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+    const card = await serve(adapter, make(cwd, [user("task list")]));
+    const uses = taskUses(card.text);
+    assert.ok(uses.length > 0 && uses.every((use) => use.name === "TaskCreate"), "the first card creates the list's entries");
+    const book = [...pool.taskBooks.values()];
+    assert.deepEqual(book.map((one) => one.size), [0], "nothing is booked before Claude Code answers");
+    const queued = { role: "user", content: [
+      ...uses.map((use, at) => ({ type: "tool_result", tool_use_id: use.id, content: `Task #${at + 1} created successfully: ${use.input.subject}` })),
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, make(cwd, [user("task list"), cardMessage(card.text), queued]));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(prompts().at(-1)!.prompt, "hello", "the new words run");
+    assert.deepEqual([...book[0]!].map(([entry, known]) => [entry, known.id]), uses.map((use, at) => [use.input.subject, String(at + 1)]), "what Claude Code did is booked under the ids it gave");
+    assert.equal(pool.questions.size, 0);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task card's result after a router restart cut its turn resumes the same agy session, told to carry on in our words", async () => {
   const cwd = workdir();
   const first = rig();
@@ -3501,6 +3525,25 @@ test("a resent plan card request gets the same card; Esc and new words tell agy 
     assert.equal(prompts().at(-1)!.prompt, "I didn't approve your plan.\n\nhello");
     assert.equal(info(next.text).mode, "plan");
     assert.equal(info(next.text).replay, false);
+    assert.equal(pool.questions.size, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a plan sent back with feedback and new words beside it: agy gets the feedback first, then the words", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const { card, history } = await toPlanCard(adapter, cwd, first);
+    const sentBack = planResults(planUses(card.text), { text: "Only fix the bug", isError: true }, file);
+    const queued = { role: "user", content: [...sentBack.content, { type: "text", text: "and keep the tests green" }] };
+    const next = await serve(adapter, planning(cwd, [...history, cardMessage(card.text), queued]));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(prompts().at(-1)!.prompt, "I didn't approve your plan. My feedback on it:\n\nOnly fix the bug\n\nand keep the tests green");
     assert.equal(pool.questions.size, 0);
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;

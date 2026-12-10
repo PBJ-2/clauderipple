@@ -33,7 +33,7 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
@@ -722,6 +722,11 @@ type PendingQuestion = QuestionWait & {
   answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, replies: QuestionReply[]): Promise<AgyOutcome> | undefined;
   /** The card's response written again (the same id, text and questions) for a retry whose first response was lost. */
   reissue(res: http.ServerResponse, json: Record<string, unknown>): AgyOutcome;
+  /**
+   * Book a task card's results (the ids TaskCreate gave) without answering the card: the person's new
+   * words withdrew it, but Claude Code did run its calls (red-team 2026-12-10).
+   */
+  record(replies: readonly QuestionReply[]): void;
 };
 
 /** How many answered cards' ids a conversation's record keeps (`Binding.answered`). */
@@ -1054,6 +1059,9 @@ export class AntigravityAgentAdapter {
         const answered = waiting.answer(res, json, who, mine);
         if (answered) return answered;
       } else {
+        // Claude Code ran a task card's calls whatever the person wrote beside the result: what it did is
+        // booked (a create's id), or the next report of that step would create it again.
+        if (result && isTaskToolId(result.toolUseId)) waiting.record(mine);
         await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
       }
     }
@@ -1105,7 +1113,8 @@ export class AntigravityAgentAdapter {
     const words = verdict ? personText(json.messages) : "";
     let planTask: string | undefined;
     if (verdict?.kind === "approved") planTask = words ? `${approvedPrompt(verdict.edited)}\n\n${words}` : approvedPrompt(verdict.edited);
-    else if (verdict && words) planTask = `${PLAN_CLOSED}\n\n${words}`;
+    // New words beside a plan sent back with feedback: the feedback is the verdict's, and goes first.
+    else if (verdict && words) planTask = closedPrompt(verdict.feedback, words);
     else if (verdict?.feedback) planTask = revisePrompt(verdict.feedback);
     else if (verdict && !images.length) {
       const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
@@ -1936,6 +1945,9 @@ export class AntigravityAgentAdapter {
             again.done(cardUsage, "tool_use");
             this.log.info(`agy ${this.name}: ${what} (card ${toolUseId}) sent again for a resent request; agy not run`);
             return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `${what} (card ${toolUseId}) sent again for a resent request; agy not run` };
+          },
+          record: (replies) => {
+            if (auto) asked.results?.(new Map(replies.map((one) => [one.toolUseId, one])));
           },
           abandon: (reason, acknowledge) => {
             wake({ kind: "abandon", reason, acknowledge });

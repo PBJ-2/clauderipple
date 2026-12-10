@@ -3325,7 +3325,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   and the new message runs with the person's words alone (Claude Code's interrupt note dropped); only a
   question card's successful answer keeps its words for agy (red-team 2026-12-10, round 2: a saved
   plan's Write result that arrived with the person's new words was taken as the card's, ExitPlanMode
-  went out and the words were dropped).
+  went out and the words were dropped). The card's result is still the card's, though: a task card's
+  results are booked (`PendingQuestion.record`, the same `noteResults` as an answered card; the next
+  report of a created step would otherwise create it again), and a plan sent back with feedback and
+  new words tells agy "I didn't approve your plan. My feedback on it:" and the feedback, then the
+  words (`closedPrompt`; red-team 2026-12-10, final round: only the words went).
   A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
   or answers the empty end without running agy. **A verdict stays recoverable until agy has its
   prompt** (the question cards' late-answer rule): agy exiting while the plan card waits withdraws the
