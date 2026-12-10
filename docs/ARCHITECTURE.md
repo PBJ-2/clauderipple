@@ -3058,7 +3058,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   offers AskUserQuestion and the schema fits (1–4 questions, 2–4 distinct options each), the open block
   is closed, a `tool_use` AskUserQuestion (id `toolu_agyq_<24 hex>`) is streamed and the response ends
   `stop_reason: tool_use`; the request's row carries agy's calls so far. Each `qN` is a question (its
-  `description`, else a question-like `title`, else agy's message; a duplicate gets " (n)"), its header
+  `description`, else a question-like `title`, else agy's message — never agy's bare count "The agent
+  has 1 question." over a field's `title`; a duplicate gets " (n)"), its header
   the title if ≤12 characters, else the question cut at a word to 11 + "…"; a `qN_other` rides with its
   choice (Claude Code's own "Other" box); an `array` of choices is `multiSelect`; a boolean is Yes/No;
   a bare string or number field is a `kind: "text"` question where the host's schema has `kind`, else
@@ -3074,18 +3075,41 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   multi-select is an array, leftovers into its other; "Skip this question" leaves the field out. A
   result that cannot be read, or an `is_error` one with no new words (a permission rule), is `decline`.
   After the turn the record's digest is `[history, the person's message, the card's text, …, the last
-  text]`: tool blocks drop out of every history as before, so the next turn continues warm.
+  text]`: tool blocks drop out of every history as before, so the next turn continues warm. A replay
+  or a compaction written from the transcript (`shownHistory`, never digested) does tell agy the
+  cards: an assistant message's card as `You asked: "Q" (a / b)`, its result as `The person answered:
+  "Q": A` (or that they closed it), in the router's own words, so a decision made on a card survives.
   `answersToolCalls` ignores these ids, so a foreign `tool_result` is still declined. *Withdrawn:*
-  Esc on the card and a new message (`is_error` result plus words), any other message, 30 minutes
+  Esc on the card and a new message (`is_error` result plus words, or an image alone, which goes to
+  agy with "I closed your question…"), any other message, the card's answer routed to another model
+  (the person switched models with the card open: the proxy withdraws it without the digest, the
+  record stays interrupted; before, agy sat waiting with the conversation locked), 30 minutes
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
   `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
   Claude Code holds, so the new message continues the same session warm, told "I closed your question
-  without answering it." before the person's words. A late answer, or one after a router restart (the
-  pool's close withdraws without that digest; the record stays interrupted), is not dropped: it goes to
-  the same agy session as text, "My answer to your question: <Claude Code's result>", resumed as an
-  interrupted turn. A compaction while the question waits does not wait for it (throwaway transcript
-  summary); the answer after it still continues the turn. *No card* — a worker, a request without
-  AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
+  without answering it." before the person's words. agy's prompt ending while the card is open (agy
+  crashed or exited) withdraws it too, without that digest: no prompt is left for the answer. A late
+  answer, or one after a router restart or such an end (the pool's close withdraws without that
+  digest; the record stays interrupted), is not dropped: it goes to
+  the same agy session as text in the router's own words, `My answer to your question:` and one line
+  per question, `"Q": A (note: N)` (`"Q": no answer` for a skipped one), resumed as an interrupted
+  turn. Claude Code's result text itself never goes: its sentences around the answers ("You can now
+  continue…", "Read the answers carefully…") are Claude Code's instructions to its model. The
+  questions come from the card's AskUserQuestion call in the history; without it (compacted away) the
+  quoted `"Q"="A"` pairs are read as they stand, and an answer that cannot be read is said to be lost.
+  A compaction while the question waits does not wait for it (throwaway transcript summary); the answer after it still continues the turn. The open card's id is kept on the record
+  (`question`, cleared when it is answered or another turn claims the session), so its answer resumes
+  that agy session even when the history no longer matches — a compaction and then a router restart
+  while the card waited replayed it into a fresh session before. *Resent requests:* Claude Code resends
+  a request whose response it lost, and agy never gets an answer twice. The request a card went out on,
+  resent exactly (`messagesHash`), gets the same card again (same id, text and questions). A card's
+  answer is recorded as taken the moment agy is given it (`pool.answered`, per conversation, cleared
+  when the next turn starts; the ids also on the record, `answered`, dropped by the next claim); the
+  same answer sent again waits while that turn runs, then gets what it got — the next card while that
+  one is still open, or the turn's recorded reply — and otherwise (the turn was cut, the next card is
+  gone, the router restarted since) a 409 `x-should-retry: false` that says it was already handed to
+  agy and is not again. Before, it withdrew the open card or replayed the answer into agy.
+  *No card* — a worker, a request without AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
   the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339
   `claude -p` (a permission-prompt tool supplying the answer): Claude Code ran the card (empty option

@@ -90,6 +90,9 @@ function headerOf(title: string | undefined, question: string): string {
   return `${word.length >= 4 ? word : cut.trimEnd()}…`;
 }
 
+/** agy's message that only counts its questions ("The agent has 2 questions.", agy 1.5.27). */
+const GENERIC_MESSAGE = /^The agent has \d+ questions?\.?$/i;
+
 /** Whether the host's AskUserQuestion takes `kind: "text"` questions (a text box): the extended schema some hosts send. */
 export function rendersTextQuestions(tool: unknown): boolean {
   const items = (tool as { input_schema?: { properties?: { questions?: { items?: { properties?: Record<string, unknown> } } } } } | undefined)
@@ -130,13 +133,17 @@ export function mapElicitation(params: { message?: unknown; requestedSchema?: un
   const questions: AskQuestion[] = [];
   const fields: FieldMap[] = [];
   const bare = (text: string | undefined): boolean => !text || /^q\d+$/i.test(text);
+  // agy's own message for `ask_question` only counts the questions ("The agent has 1 question.",
+  // measured on agy 1.5.27): it never stands in for a field's own title.
+  const generic = GENERIC_MESSAGE.test(message);
   for (const [field, prop] of asked) {
     if (!prop || typeof prop !== "object") return { unfit: `field ${field} has no schema` };
     const title = str(prop.title);
     const description = str(prop.description);
     // The question: the field's description, else its title when that reads as a question (or there
-    // are several to tell apart), else agy's message. A bare id ("q1") is never shown.
-    let question = !bare(description) ? description! : !bare(title) && (asked.length > 1 || /\?\s*$/.test(title!) || title!.length > 40) ? title! : message;
+    // are several to tell apart, or agy's message says nothing but the count), else agy's message. A
+    // bare id ("q1") is never shown.
+    let question = !bare(description) ? description! : !bare(title) && (generic || asked.length > 1 || /\?\s*$/.test(title!) || title!.length > 40) ? title! : message;
     // Claude Code keys each answer by its question's text, so two questions never read the same.
     if (questions.some((q) => q.question === question)) question = `${question} (${questions.length + 1})`;
     const header = headerOf(!bare(title) && title !== question ? title : undefined, question);
@@ -207,6 +214,43 @@ export function parseAnswers(text: string, questions: readonly string[]): Map<st
     out.set(question, { answer: segment, ...(notes ? { notes } : {}) });
   }
   return out;
+}
+
+/**
+ * The questions each of the router's own cards asked in a conversation, by card id: read from the
+ * AskUserQuestion calls Claude Code keeps in its assistant messages.
+ */
+export function cardQuestions(messages: unknown): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (!Array.isArray(messages)) return out;
+  for (const message of messages as { role?: unknown; content?: unknown }[]) {
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content as { type?: unknown; id?: unknown; input?: unknown }[]) {
+      if (block?.type !== "tool_use" || !isQuestionToolId(block.id)) continue;
+      const asked = (block.input as { questions?: unknown } | undefined)?.questions;
+      if (!Array.isArray(asked)) continue;
+      out.set(block.id as string, asked.map((q: { question?: unknown } | null) => str(q?.question)).filter((q): q is string => !!q));
+    }
+  }
+  return out;
+}
+
+/**
+ * The person's answers in Claude Code's result for a card, in the router's own words — one line per
+ * question, `"Q": A` with any note — and never Claude Code's own sentences around them. With the
+ * card's questions unknown (a compaction dropped its message), the quoted `"Q"="A"` pairs are read as
+ * they stand. Empty when no answer can be read.
+ */
+export function answerLines(text: string, questions: readonly string[]): string[] {
+  if (questions.length) {
+    const parsed = parseAnswers(text, questions);
+    if (!parsed.size) return [];
+    return questions.map((question) => {
+      const got = parsed.get(question);
+      return got ? `"${question}": ${got.answer}${got.notes ? ` (note: ${got.notes})` : ""}` : `"${question}": no answer`;
+    });
+  }
+  return [...text.matchAll(/"([^"\n]+)"="([^"\n]*)"/g)].map(([, question, answer]) => `"${question}": ${answer}`);
 }
 
 /** Whether a multi-select answer names `label` as one of its comma-separated choices. */

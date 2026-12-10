@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { StepInfo } from "./progress.ts";
-import { isQuestionToolId } from "./question.ts";
+import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -112,6 +112,58 @@ export function historyOf(messages: unknown): Turn[] {
   return (messages as unknown[]).slice(0, at).map(normaliseMessage).filter((turn): turn is Turn => !!turn);
 }
 
+/**
+ * The router's question cards in a message, as text for a transcript agy reads: an assistant
+ * message's card is `You asked: "Q" (a / b)`, a user message's result for one `The person answered:
+ * "Q": A`, in the router's own words (`answerLines`), never Claude Code's result text. Empty when the
+ * message holds none.
+ */
+function cardText(message: Message, questions: ReadonlyMap<string, readonly string[]>): string {
+  if (!Array.isArray(message.content)) return "";
+  const lines: string[] = [];
+  for (const block of message.content as (Block & { id?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+    if (message.role === "assistant" && block?.type === "tool_use" && isQuestionToolId(block.id)) {
+      const asked = (block.input as { questions?: { question?: unknown; options?: { label?: unknown }[] }[] } | undefined)?.questions;
+      const each = (Array.isArray(asked) ? asked : []).filter((q) => typeof q?.question === "string").map((q) => {
+        const labels = Array.isArray(q.options) ? q.options.map((o) => o?.label).filter((l): l is string => typeof l === "string") : [];
+        return `"${q.question as string}"${labels.length ? ` (${labels.join(" / ")})` : ""}`;
+      });
+      if (each.length) lines.push(`You asked: ${each.join("; ")}`);
+    } else if (message.role === "user" && block?.type === "tool_result" && isQuestionToolId(block.tool_use_id)) {
+      const text = typeof block.content === "string" ? block.content
+        : Array.isArray(block.content) ? block.content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
+      if (block.is_error === true || !text.trim()) lines.push("The person closed your question without answering it.");
+      else {
+        const answers = answerLines(text, questions.get(block.tool_use_id as string) ?? []);
+        lines.push(answers.length ? `The person answered: ${answers.join("; ")}` : "The person answered your question, but the answer could not be read.");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+/** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>): Turn | undefined {
+  const turn = normaliseMessage(message);
+  const m = message as Message | null;
+  const cards = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions) : "";
+  if (!cards) return turn;
+  return { role: m!.role as Turn["role"], text: turn ? `${turn.text}\n\n${cards}` : cards };
+}
+
+/**
+ * The history as a replay or a compaction's transcript tells it to agy: `historyOf`, with the
+ * router's question cards and the person's answers as text, so a decision made on a card is not lost
+ * when the conversation is replayed or summarised. Never digested: a conversation's record is
+ * recognised by `historyOf` alone.
+ */
+export function shownHistory(messages: unknown): Turn[] {
+  const at = newestUserIndex(messages);
+  if (at <= 0) return [];
+  const questions = cardQuestions(messages);
+  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions)).filter((turn): turn is Turn => !!turn);
+}
+
 export function digestTurns(turns: readonly Turn[]): string {
   return crypto.createHash("sha256").update(JSON.stringify(turns.map((turn) => [turn.role, turn.text]))).digest("hex");
 }
@@ -188,8 +240,9 @@ export function chainTail(turns: readonly Turn[], keep = CHAIN_KEEP): string[] {
  * Claude Code's own instruction. The instruction is the newest user message's last text block; any
  * blocks before it are the person's last message, which Claude Code merged with the instruction (two
  * user messages in a row), and belong to the conversation. Undefined without an instruction.
+ * `shown`: the prefix as a transcript tells it to agy (`shownHistory`), not as it is digested.
  */
-export function compactionParts(messages: unknown): { prefix: Turn[]; instruction: string } | undefined {
+export function compactionParts(messages: unknown, shown = false): { prefix: Turn[]; instruction: string } | undefined {
   const at = newestUserIndex(messages);
   if (at < 0) return undefined;
   const content = (messages as Message[])[at]!.content;
@@ -204,8 +257,9 @@ export function compactionParts(messages: unknown): { prefix: Turn[]; instructio
   }
   if (last < 0) return undefined;
   const instruction = userText((blocks[last] as { text: string }).text);
-  const before = normaliseMessage({ role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] });
-  return { prefix: [...historyOf(messages), ...(before ? [before] : [])], instruction };
+  const rest = { role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] };
+  const before = shown ? shownMessage(rest, cardQuestions(messages)) : normaliseMessage(rest);
+  return { prefix: [...(shown ? shownHistory(messages) : historyOf(messages)), ...(before ? [before] : [])], instruction };
 }
 
 /**

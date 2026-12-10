@@ -59,7 +59,7 @@ import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
-import { transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
+import { questionReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -683,6 +683,15 @@ export class Proxy {
     const cfg = this.deps.config().providers[name];
     if (!cfg || cfg.type !== "grok") return Promise.resolve([]);
     return this.grok(name, cfg).usage();
+  }
+
+  /** Withdraw the agy question cards whose answers `json` carries to a model other than the Antigravity agent. */
+  private withdrawAgyCards(json: Record<string, unknown>): void {
+    const ids = questionReplies(json.messages).map((reply) => reply.toolUseId);
+    if (!ids.length) return;
+    for (const pool of this.agyPools.values()) {
+      for (const id of ids) void pool.withdrawQuestion(id, "its answer went to another model");
+    }
   }
 
   /** Every Antigravity agent turn in progress, main and worker alike: what a graceful restart waits for. */
@@ -1566,6 +1575,12 @@ export class Proxy {
         route = { ...route, effort: undefined };
         unwrittenFallbackNote = `fallback to Claude (${resolved.provider} unusable)`;
         log.warn(`${kind}: ${resolved.provider}/${resolved.model} unusable; falling back to Claude (${route.provider}/${route.model})`);
+      }
+      // The answer to an Antigravity agent's question card going to another model (the person switched
+      // models while the card was open): the card's agy turn is withdrawn now, not left waiting for its
+      // 30-minute deadline with the conversation locked (§4d-iii "Questions").
+      if (pathname === "/v1/messages" && json && !(route && cfg.providers[route.provider] && providerFor(cfg.providers[route.provider]!, route.model).type === "antigravity-cli")) {
+        this.withdrawAgyCards(json);
       }
       /** The request before any target rewrote it, kept only when a Google target may hand the turn back. */
       let pristine: typeof json | undefined;

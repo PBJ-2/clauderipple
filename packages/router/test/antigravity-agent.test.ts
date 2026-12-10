@@ -2188,6 +2188,10 @@ const answeredResult = (id: string, pairs: [string, string][]) => ({ role: "user
 type Elicited = { elicitation?: { action: string; content?: Record<string, unknown> } | null; capabilities?: { elicitation?: unknown } | null };
 const elicitations = () => (agyLog() as (LogEntry & Elicited)[]).filter((e) => "elicitation" in e).map((e) => e.elicitation);
 const COLOR = "Which color should I use?";
+/** Claude Code's own sentences around a card's result (its instructions to its model) never reach agy. */
+const assertNoClaudeCodeWords = (): void => {
+  for (const entry of agyLog()) assert.doesNotMatch(JSON.stringify(entry), /questions have been answered|continue with these answers|Read the answers carefully|The user answered|tool use was rejected/);
+};
 
 test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claude Code's answer back", () => {
   const color = { message: COLOR, requestedSchema: { type: "object", properties: { q1: { type: "string", title: COLOR, oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] }, q1_other: { type: "string", title: "Other" } } } };
@@ -2237,7 +2241,13 @@ test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claud
   assert.match((mapElicitation({ message: "m", requestedSchema: { properties: { q1: { type: "object" } } } }, false) as { unfit: string }).unfit, /cannot ask/);
   assert.equal(questionText(color), `${COLOR}\n1. red\n2. blue`);
   // The answer that outlived its turn, as agy is told it.
-  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: "x" }], "also y"), "My answer to your question: x\n\nalso y");
+  // In the router's own words: the questions and answers only, never Claude Code's sentences around them.
+  const questions = new Map([["t", [COLOR, "Which size?"]]]);
+  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: `The user answered: "${COLOR}"="red" notes: darker please. Read the answers carefully — they may request clarification.` }], "also y", questions),
+    `My answer to your question:\n"${COLOR}": red (note: darker please)\n"Which size?": no answer\n\nalso y`);
+  assert.equal(answeredTask([{ toolUseId: "u", isError: false, text: `Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.` }], ""),
+    `My answer to your question:\n"${COLOR}": blue`, "a card whose questions are unknown: the quoted pairs alone");
+  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: "something else" }], "", questions), "I answered your question, but the answer could not be passed on to you. Ask me again if you still need it.");
   assert.equal(answeredTask([{ toolUseId: "t", isError: true, text: "rejected" }], ""), "I closed your question without answering it.");
 });
 
@@ -2311,6 +2321,79 @@ test("two questions in one turn are two cards, each answer going back into the s
   }
 });
 
+test("a request resent after its response was lost gets the same card or reply again; agy never gets an answer twice", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const r1 = asking(cwd, [user("ask twice")]);
+  let r3: Record<string, unknown> | undefined;
+  let final = "";
+  try {
+    const first = await serve(adapter, r1);
+    const [one] = toolUses(first.text);
+    // The request the card went out on, resent: the same card, the question still open.
+    const again1 = await serve(adapter, structuredClone(r1));
+    assert.deepEqual(toolUses(again1.text).map((use) => use.id), [one!.id]);
+    assert.equal(answer(again1.text), "Let me ask.");
+    assert.equal(pool.questions.size, 1);
+    const r2 = asking(cwd, [user("ask twice"), cardMessage(first.text), answeredResult(one!.id, [[COLOR, "blue"]])]);
+    const second = await serve(adapter, r2);
+    const [two] = toolUses(second.text);
+    // The answer to card A resent after the response carrying card B was lost: card B again, not cancelled.
+    const again2 = await serve(adapter, structuredClone(r2));
+    assert.equal(again2.status, 200);
+    assert.deepEqual(toolUses(again2.text).map((use) => use.id), [two!.id]);
+    assert.equal(stopReason(again2.text), "tool_use");
+    assert.equal(pool.questions.size, 1, "card B still waits");
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }], "agy got A's answer once");
+    r3 = asking(cwd, [...(r2.messages as unknown[]), cardMessage(second.text), answeredResult(two!.id, [["Which extras do you want?", "bold"]])]);
+    const last = await serve(adapter, r3);
+    final = answer(last.text);
+    // The last answer resent after the turn finished: its recorded reply, agy not run.
+    const again3 = await serve(adapter, structuredClone(r3));
+    assert.equal(again3.status, 200);
+    assert.equal(answer(again3.text), final);
+    assert.equal(stopReason(again3.text), "end_turn");
+    assert.match(again3.outcome.note!, /recorded reply sent again; agy not run/);
+    assert.equal(elicitations().length, 2);
+    assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
+  } finally {
+    await pool.close();
+  }
+  // After a router restart the reply is gone: refused, not retried, and still not handed to agy.
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const starts = agyLog().filter((e) => e.event === "start").length;
+    const again4 = await serve(second.adapter, structuredClone(r3!));
+    assert.equal(again4.status, 409);
+    assert.equal(again4.headers["x-should-retry"], "false");
+    assert.match(again4.text, /already handed to agy/);
+    assert.equal(agyLog().filter((e) => e.event === "start").length, starts, "agy not started");
+    assert.equal(prompts().length, 1);
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("the same answer sent twice at once is handed to agy once, and both requests get the turn's reply", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    // agy works on the answer a while, so the second copy arrives while the turn is still running.
+    const card = await serve(adapter, asking(cwd, [user("ask slowly")]));
+    const [use] = toolUses(card.text);
+    const r2 = asking(cwd, [user("ask slowly"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]);
+    const [a, b] = await Promise.all([serve(adapter, r2), new Promise<Served>((resolve) => setTimeout(() => resolve(serve(adapter, structuredClone(r2))), 50))]);
+    assert.deepEqual([a.status, b.status], [200, 200]);
+    assert.equal(answer(a.text), ` answers: {"action":"accept","content":{"q1":"2"}}`);
+    assert.equal(answer(b.text), answer(a.text));
+    assert.match(b.outcome.note!, /recorded reply sent again/);
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+    assert.equal(prompts().length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("Esc on the card and a new message cancels agy's question and runs the message in the same agy session", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
@@ -2341,6 +2424,46 @@ test("Esc on the card and a new message cancels agy's question and runs the mess
   }
 });
 
+test("Esc on the card and an image alone withdraws agy's question and hands agy the image", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const rejected = { role: "user", content: [
+      { type: "tool_result", tool_use_id: use!.id, is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected." },
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+    ] };
+    const next = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), rejected]));
+    assert.equal(next.status, 200);
+    assert.deepEqual(elicitations(), [{ action: "cancel" }]);
+    assert.deepEqual([prompts().at(-1)!.prompt, prompts().at(-1)!.images], ["I closed your question without answering it.", 1]);
+    assert.deepEqual([info(next.text).replay, info(next.text).turns], [false, 2], "the same agy session, warm");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy dying while its question waits withdraws the card; the answer then resumes the same agy session as a late one", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask then crash")]));
+    const [use] = toolUses(card.text);
+    assert.ok(use);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.deepEqual([pool.turns.size, pool.questions.size], [0, 0], "no turn left waiting on a dead prompt");
+    const answered = await serve(adapter, asking(cwd, [user("ask then crash"), cardMessage(card.text), answeredResult(use.id, [[COLOR, "blue"]])]));
+    assert.equal(answered.status, 200);
+    assert.match(answered.outcome.note!, /resuming the interrupted turn/);
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("an unanswered question is withdrawn at its deadline, and a later answer still reaches the same agy session", async () => {
   const { adapter, pool, store } = rig({ questionMs: 300 });
   const cwd = workdir();
@@ -2354,7 +2477,8 @@ test("an unanswered question is withdrawn at its deadline, and a later answer st
     const late = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]));
     assert.equal(late.status, 200);
     assert.match(late.outcome.note!, /continuing warm session/);
-    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="red". You can now continue with these answers in mind.`);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": red`);
+    assertNoClaudeCodeWords();
   } finally {
     await pool.close();
   }
@@ -2373,9 +2497,34 @@ test("an answer after a router restart cut the waiting turn resumes the same agy
     assert.equal(answered.status, 200, "neither declined nor dropped");
     assert.match(answered.outcome.note!, /resuming the interrupted turn/);
     assert.ok(agyLog().some((e) => e.method === "session/resume"));
-    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.`);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+    assertNoClaudeCodeWords();
     assert.equal(info(answered.text).turns, 2);
     assert.ok(one);
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("an answer to an open card after a compaction and a router restart still resumes the card's agy session", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  // Claude Code compacts while the card is open (written from the transcript), then the router restarts.
+  await serve(first.adapter, request(cwd, [user("ask"), cardMessage(card.text), user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+  await first.pool.close();
+  assert.equal(binding(first.store, "main\0s-1")?.question, use!.id, "the open card is on the record");
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const compacted = [user(summaryMessage("The person asked for a color.")), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])];
+    const answered = await serve(second.adapter, asking(cwd, compacted));
+    assert.equal(answered.status, 200);
+    assert.match(answered.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(info(answered.text).replay, false, "not replayed into a fresh session");
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+    assert.equal(binding(second.store, "main\0s-1")?.question, undefined, "a new turn claimed the session");
   } finally {
     await second.pool.close();
   }
@@ -2447,6 +2596,48 @@ test("a compaction while agy's question waits does not wait for it, and the answ
     assert.equal(pool.questions.size, 1);
     const answered = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]));
     assert.equal(answer(answered.text), ` answers: {"action":"accept","content":{"q1":"1"}}`);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a replay and a compaction's transcript tell agy the questions it asked on a card and the person's answers, in our own words", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const done = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]));
+    const history = [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]]), assistant(answer(done.text))];
+    // Another conversation with the same history (no agy session of its own): replayed.
+    const replayed = await serve(adapter, asking(cwd, [...history, user("hello")]), { who: { session: "s-other" } });
+    assert.equal(info(replayed.text).replay, true);
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /Assistant: Let me ask\.\n\nYou asked: "Which color should I use\?" \(red \/ blue\)/);
+    assert.match(told, /User: The person answered: "Which color should I use\?": blue/);
+    // A compaction written from the transcript.
+    await serve(adapter, request(cwd, [...history, user(COMPACT_INSTRUCTION)]), { who: { session: "s-third", compaction: true } });
+    const summary = prompts().at(-1)!.prompt!;
+    assert.match(summary, /^Conversation to summarize:/);
+    assert.match(summary, /You asked: "Which color should I use\?" \(red \/ blue\)/);
+    assert.match(summary, /The person answered: "Which color should I use\?": blue/);
+    assertNoClaudeCodeWords();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a single question whose agy message only counts the questions is asked by its field's title", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const TARGET = "Choose a deployment target";
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask generic")]));
+    const [use] = toolUses(card.text);
+    assert.deepEqual(use!.input.questions.map((q) => [q.question, q.options?.map((o) => o.label)]), [[TARGET, ["staging", "production"]]]);
+    const answered = await serve(adapter, asking(cwd, [user("ask generic"), cardMessage(card.text), answeredResult(use!.id, [[TARGET, "production"]])]));
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+    assert.equal(stopReason(answered.text), "end_turn");
   } finally {
     await pool.close();
   }
