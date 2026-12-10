@@ -450,7 +450,13 @@ test("a notification is read only from the plugin's own framed message, never fr
   const quoted = `Why did it say this?\n\n${framed}\n\nPlease explain.`;
   assert.deepEqual(workerNoticeOf([{ role: "user", content: framed }])?.jobs, [jobId]);
   assert.deepEqual(workerNoticeOf([{ role: "user", content: [{ type: "text", text: framed }, { type: "text", text: "<system-reminder>x</system-reminder>" }] }])?.jobs, [jobId]);
-  for (const typed of [quoted, offered, `${framed} thanks`, `Note: ${offered}`]) {
+  // The real wire shape (Claude Code 2.1.339, measured 2026-12-11): the frame on its own line and Claude Code's
+  // paragraph after the tag. The paragraph is Claude Code's, so it is no part of the notification.
+  const wire = `The ripple plugin sent a message:\n${offered}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns — it starts this turn in the user's place. Address the message above.`;
+  const real = workerNoticeOf([{ role: "user", content: [{ type: "text", text: wire }] }]);
+  assert.deepEqual(real?.jobs, [jobId]);
+  assert.doesNotMatch(real!.text, /Claude Code|Address the message/);
+  for (const typed of [quoted, offered, `${framed} thanks`, `Note: ${offered}`, `${framed}\n\nCan you explain this?`]) {
     assert.equal(workerNoticeOf([{ role: "user", content: typed }]), undefined, typed.slice(0, 40));
   }
   // The person's message quoting it reaches agy whole; the report stays undelivered.

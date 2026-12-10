@@ -15,7 +15,7 @@ import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId, planVerdict } from "./cards.ts";
 import { withoutDeliverablePaths } from "./deliverables.ts";
 import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
-import { noticeIn } from "./workers.ts";
+import { NOTICE_TAG, noticeIn } from "./workers.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -358,6 +358,14 @@ function textOf(message: Message): string {
  * plugin sent a message: ..."); `ripple` is the mod's plugin name (packages/mod/.claude-plugin/plugin.json).
  */
 const PLUGIN_FRAME = /^The ripple plugin sent a message:[ \t]*\n?/;
+/**
+ * The paragraph Claude Code puts after a plugin's message (2.1.339, measured 2026-12-11 with an isolated
+ * `claude -p` and a recording endpoint: "\n\nThis is how Claude Code surfaces a prompt a plugin submits between
+ * turns — it starts this turn in the user's place. Address the message above."). Claude Code's own words, never
+ * agy's: it is dropped after the router's closing tag. Only a paragraph opening with Claude Code's own "This is how
+ * Claude Code" goes, so a person who pastes a notification and asks about it below keeps their question.
+ */
+const PLUGIN_FRAME_TAIL = new RegExp(`(</${NOTICE_TAG}>)\\n\\nThis is how Claude Code [\\s\\S]*$`);
 
 /**
  * The mod's worker notification when a user message is exactly that and nothing else: Claude Code's frame
@@ -371,7 +379,7 @@ function framedNotice(message: Message | undefined): { jobs: string[]; text: str
   if (blocks.some((block) => block.type !== "text")) return undefined;
   const text = textOf(message).replace(REMINDER, "").trim();
   const frame = PLUGIN_FRAME.exec(text);
-  return frame ? noticeIn(text.slice(frame[0].length)) : undefined;
+  return frame ? noticeIn(text.slice(frame[0].length).replace(PLUGIN_FRAME_TAIL, "$1")) : undefined;
 }
 
 /**
