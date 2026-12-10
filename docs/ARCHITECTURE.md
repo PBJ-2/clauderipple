@@ -2976,7 +2976,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   again, and after 3 failures in a row the restart goes ahead only when nothing answers the router's
   `/api/status` either (it is down); a router that answers but whose turns cannot be read is **not**
   restarted ("! not restarted: … `clauderipple restart --force` restarts anyway", exit 1). A router
-  from before the endpoint (404) is restarted without waiting, saying so. A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
+  from before the endpoint is restarted without waiting, saying so: a 404, or a 200 that is not its
+  report (2026-12-10: 0.12.75 answers any unknown GET with its dashboard page, and the CLI of that day
+  took it for three failed looks and refused to restart; non-JSON → `probeRestart` "missing", JSON
+  without a numeric `agyTurns` → `readRestartState` "unsupported"). A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
   once** and only logs the agy turns it may cut: a router-side wait (tried in 74340b02) was killed
   undrained by installers that stop the router on their own deadline — the macOS installer's bootout
   (launchd `ExitTimeOut` 120 s), the Windows installer's shutdown request with a hard stop at 100 s

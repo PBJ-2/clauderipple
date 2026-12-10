@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { renderUnit, unitName, unitPath, unitOwnership, installAgent, startAgent, restartAgent, stopAgent, removeAgent, agentState } from "../src/systemd.ts";
 import { desktopClaudeCodeDirs, latestDesktopClaude } from "../src/claude-auth.ts";
 import { configLibraryDir } from "../src/picker.ts";
-import { probeRestart, waitForAgyTurns } from "../src/router-state.ts";
+import { probeRestart, readRestartState, waitForAgyTurns } from "../src/router-state.ts";
 import { restartRouter } from "../src/supervisor.ts";
 
 const cli = path.resolve(import.meta.dirname, "../src/index.ts");
@@ -244,6 +244,9 @@ test("a look at /api/restart tells an older router (404) from a failed look", as
   const routerCode = `require("node:http").createServer((req, res) => {
     if (req.url === "/old/api/restart") { res.writeHead(404).end(); return; }
     if (req.url === "/broken/api/restart") { res.writeHead(500).end(); return; }
+    // 0.12.75 answers any unknown GET with its dashboard page.
+    if (req.url === "/dashboard/api/restart") { res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>ClaudeRipple</title>"); return; }
+    if (req.url === "/list/api/restart") { res.writeHead(200, { "content-type": "application/json" }).end("[1]"); return; }
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agyTurns: 1, pid: 99, turns: "main 5s" }));
   }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`;
   const { spawn } = await import("node:child_process");
@@ -254,6 +257,8 @@ test("a look at /api/restart tells an older router (404) from a failed look", as
     assert.deepEqual(look(""), { agyTurns: 1, pid: 99, turns: "main 5s" });
     assert.equal(look("/old"), "missing");
     assert.equal(look("/broken"), null);
+    assert.equal(look("/dashboard"), "missing", "a 200 that is not JSON is a router without the endpoint, not a failed look");
+    assert.equal(look("/list"), "missing");
   } finally {
     router.kill();
   }
@@ -262,6 +267,30 @@ test("a look at /api/restart tells an older router (404) from a failed look", as
   const gone = (closed.address() as net.AddressInfo).port;
   await new Promise((resolve) => closed.close(resolve));
   assert.equal(probeRestart(`http://127.0.0.1:${gone}/api/restart`, 500), null, "nothing answers: a failed look, not an older router");
+});
+
+test("an older router's 404 or unrecognised 200 restarts without waiting, saying why; only a failed look is retried", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-look-"));
+  try {
+    assert.equal(readRestartState(home, () => "missing"), "unsupported");
+    assert.equal(readRestartState(home, () => ({ ok: true })), "unsupported", "JSON that is not the report");
+    assert.equal(readRestartState(home, () => ({ agyTurns: "2" })), "unsupported");
+    assert.equal(readRestartState(home, () => null), null, "no answer stays a failed look");
+    assert.deepEqual(readRestartState(home, () => ({ agyTurns: 0, pid: 5, turns: "" })), { agyTurns: 0, pid: 5, turns: "" });
+    // The whole restart against a router that answers the dashboard page: restarted at once, with a message.
+    const said: string[] = [];
+    let restarted = 0;
+    const result = restartRouter({ onProgress: (m) => said.push(m), home }, {
+      readState: () => readRestartState(home, () => "missing"),
+      restart: () => { restarted++; return "drained"; },
+      agyWait: { now: () => 0, sleep: () => { throw new Error("must not wait"); } },
+    });
+    assert.deepEqual([result, restarted], ["drained", 1]);
+    assert.match(said.join("\n"), /does not report Antigravity agent turns \(an older version\); restarting without waiting/);
+    assert.doesNotMatch(said.join("\n"), /could not read/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("the wait for agy turns ends at its cap and then restarts, saying it cuts them", () => {

@@ -173,24 +173,30 @@ export type RestartOptions = {
 export type RestartState = { agyTurns: number; pid: number | null; turns: string };
 
 /**
- * One look at `GET /api/restart`: the state; "unsupported" when the router answers 404 (a version from
- * before the endpoint); null when the look failed (no answer, a timeout, anything unreadable).
+ * One look at `GET /api/restart`: the state; "unsupported" when the router does not report turns (a
+ * version from before the endpoint: a 404, or a 200 that is not its report); null when the look failed
+ * (no answer, a timeout, an error status).
  */
 export type RestartLook = RestartState | "unsupported" | null;
 
-/** One read of the restart endpoint, in a child process like probeStatus; "missing" for a 404. Injected in tests. */
+/**
+ * One read of the restart endpoint, in a child process like probeStatus; "missing" when the router has
+ * no such endpoint (404, or a 200 that is not JSON). Injected in tests.
+ */
 export type RestartProbe = (url: string, timeoutMs: number) => Record<string, unknown> | "missing" | null;
 
-/** Exit code of the probe child for a 404. */
+/** Exit code of the probe child for a router without the endpoint. */
 const MISSING_EXIT = 3;
 
 export const probeRestart: RestartProbe = (url, timeoutMs) => {
   try {
     const rt = runtime();
-    const script = `fetch(${JSON.stringify(url)}, {signal: AbortSignal.timeout(${timeoutMs})}).then(async r => { if (r.status === 404) process.exit(${MISSING_EXIT}); if (!r.ok) process.exit(1); const s = await r.json(); process.stdout.write(JSON.stringify(s)); }).catch(() => process.exit(1));`;
+    // A router from before the endpoint answers 404, or 200 with its dashboard page (0.12.75 serves the
+    // dashboard for any unknown GET): neither is a failed look, and neither reports turns.
+    const script = `fetch(${JSON.stringify(url)}, {signal: AbortSignal.timeout(${timeoutMs})}).then(async r => { if (r.status === 404) process.exit(${MISSING_EXIT}); if (!r.ok) process.exit(1); const text = await r.text(); let s; try { s = JSON.parse(text); } catch { process.exit(${MISSING_EXIT}); } process.stdout.write(JSON.stringify(s)); }).catch(() => process.exit(1));`;
     const out = execFileSync(rt.node, ["-e", script], { env: { ...process.env, ...rt.env }, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: timeoutMs + 1_000 }).toString();
     const parsed = JSON.parse(out) as unknown;
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : "missing";
   } catch (error) {
     return (error as { status?: unknown }).status === MISSING_EXIT ? "missing" : null;
   }
@@ -198,8 +204,9 @@ export const probeRestart: RestartProbe = (url, timeoutMs) => {
 
 export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart): RestartLook {
   const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
-  if (state === "missing") return "unsupported";
-  if (!state || typeof state.agyTurns !== "number") return null;
+  if (!state) return null;
+  // A 200 that is not the router's report of its turns: a router that does not report them.
+  if (state === "missing" || typeof state.agyTurns !== "number") return "unsupported";
   const pid = Number(state.pid);
   return { agyTurns: state.agyTurns, pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
 }
