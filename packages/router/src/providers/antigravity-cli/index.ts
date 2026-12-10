@@ -33,7 +33,7 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, personText, questionReplies, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
@@ -634,7 +634,7 @@ type PendingQuestion = QuestionWait & {
 /** What a turn does: Claude Code's compaction, or the person's task with its history. */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string } }
-  | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest; resume?: true };
+  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -867,11 +867,13 @@ export class AntigravityAgentAdapter {
       // throwaway session, and the next turn, whose history now starts with the summary, replays.
       const parts = compactionParts(json.messages);
       // Written from the split parts: when Claude Code merged the person's last message with its
-      // instruction, that message belongs to the transcript and the instruction follows it.
-      const prompt = parts ? compactionPrompt(parts.prefix, parts.instruction) : compactionPrompt(history, task ?? "");
+      // instruction, that message belongs to the transcript and the instruction follows it. The
+      // transcript tells agy's question cards and the person's answers as text.
+      const shown = compactionParts(json.messages, true);
+      const prompt = shown ? compactionPrompt(shown.prefix, shown.instruction) : compactionPrompt(shownHistory(json.messages), task ?? "");
       return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}) }, who.onCall);
     }
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: shownHistory(json.messages), who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
   }
 
   /**
@@ -1308,7 +1310,7 @@ export class AntigravityAgentAdapter {
       const promptTask = compaction
         ? (inSession && compactFrom ? inSessionCompactionPrompt(work.parts!.instruction, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
         : eagerLine ? (task ? `${eagerLine}\n\n${task}` : eagerLine) : task;
-      const text = compaction ? promptTask : replay ? replayPrompt(work.history, promptTask) : promptTask;
+      const text = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);
 

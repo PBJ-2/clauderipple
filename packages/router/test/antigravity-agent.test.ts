@@ -2362,6 +2362,32 @@ test("a compaction while agy's question waits does not wait for it, and the answ
   }
 });
 
+test("a replay and a compaction's transcript tell agy the questions it asked on a card and the person's answers, in our own words", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const done = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]));
+    const history = [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]]), assistant(answer(done.text))];
+    // Another conversation with the same history (no agy session of its own): replayed.
+    const replayed = await serve(adapter, asking(cwd, [...history, user("hello")]), { who: { session: "s-other" } });
+    assert.equal(info(replayed.text).replay, true);
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /Assistant: Let me ask\.\n\nYou asked: "Which color should I use\?" \(red \/ blue\)/);
+    assert.match(told, /User: The person answered: "Which color should I use\?": blue/);
+    // A compaction written from the transcript.
+    await serve(adapter, request(cwd, [...history, user(COMPACT_INSTRUCTION)]), { who: { session: "s-third", compaction: true } });
+    const summary = prompts().at(-1)!.prompt!;
+    assert.match(summary, /^Conversation to summarize:/);
+    assert.match(summary, /You asked: "Which color should I use\?" \(red \/ blue\)/);
+    assert.match(summary, /The person answered: "Which color should I use\?": blue/);
+    assertNoClaudeCodeWords();
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a single question whose agy message only counts the questions is asked by its field's title", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

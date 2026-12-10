@@ -3035,7 +3035,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   multi-select is an array, leftovers into its other; "Skip this question" leaves the field out. A
   result that cannot be read, or an `is_error` one with no new words (a permission rule), is `decline`.
   After the turn the record's digest is `[history, the person's message, the card's text, …, the last
-  text]`: tool blocks drop out of every history as before, so the next turn continues warm.
+  text]`: tool blocks drop out of every history as before, so the next turn continues warm. A replay
+  or a compaction written from the transcript (`shownHistory`, never digested) does tell agy the
+  cards: an assistant message's card as `You asked: "Q" (a / b)`, its result as `The person answered:
+  "Q": A` (or that they closed it), in the router's own words, so a decision made on a card survives.
   `answersToolCalls` ignores these ids, so a foreign `tool_result` is still declined. *Withdrawn:*
   Esc on the card and a new message (`is_error` result plus words), any other message, 30 minutes
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
