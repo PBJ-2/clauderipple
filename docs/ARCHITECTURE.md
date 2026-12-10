@@ -2758,7 +2758,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   router of that time kept under a per-model key (`legacyBindingKey`) is carried over on first use
   (the newest of the connection's models wins). The record
   (`<router home>/antigravity-agent/bindings.json`, 0600 in a 0700 directory, written whole and renamed,
-  forgotten 7 days after last use) holds `{agySessionId, cwd, model, historyDigest, used, lastUsed}`.
+  forgotten 7 days after last use) holds `{agySessionId, cwd, model, historyDigest, used, lastUsed}`,
+  and since 2026-12-10 `chain` and `compacted` (Compaction, below).
   History = every message before the newest user message, normalised with exactly the task's stripping
   for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped.
   Same cwd and `digest(history) === historyDigest` → **continue**: the task alone goes to the
@@ -2840,12 +2841,41 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the history digest), each distinct text once, in any mode. Claude Code's other permission modes are not visible to the router: agy acts like
   Paseo's full access except in plan mode. Claude Code's permission prompts and `PreToolUse` hooks never
   see agy's tools.
-- **Compaction.** Never asked of the bound session. A compaction reaching this provider runs in a
-  fresh, throwaway agy session (same cwd, agy's `default` mode, every permission denied) whose single
-  prompt is "Conversation to summarize:" + the replay transcript + Claude Code's own final instruction
-  (its summary prompt and any `/compact` argument); the answer is streamed back and the session closed.
-  The binding is untouched; the next turn's history starts with the summary, no longer matches, and
-  replays into a fresh session that starts small, so Claude Code's gauge and agy agree.
+- **Compaction in the conversation's own session (2026-12-10).** Claude Code 2.1.339 summarises only
+  the older part of a conversation and keeps its most recent messages verbatim after the summary ("The
+  messages after this summary are the most recent messages from before compaction, kept verbatim. The
+  summary was written without seeing them.", read from its binary); its instruction is the newest user
+  message's last text block, and the person's last message, when the kept part starts with agy's reply,
+  rides in the same user message before it (`compactionParts`). So every record also keeps **chain
+  digests** (`chain`, one link per normalised turn, the last 64 prefixes of the history it covers,
+  `chainTail`). A compaction request locks its conversation like a turn and, when the record is
+  acknowledged (digest not `null`), same cwd, current normaliser, and the summarised part is one of
+  those prefixes, runs **in the bound session** (warm, or resumed; label `compaction in the
+  conversation's own session (…)`), in agy's `default` mode with every permission denied and nothing
+  claimed: agy is told Claude Code's instruction alone — plus, when the part is shorter than what agy
+  holds, `Summarise the conversation only up to and including your reply / my message that begins "…"`
+  (`inSessionCompactionPrompt`) — and writes the summary from its own memory. The answer goes to Claude
+  Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
+  advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
+  goes on and remembers; bounded by the watchdog, a failure only logged) and records
+  `compacted: {base, expect, head}` — the chain digest of the summarised part, of all the session held,
+  and the summary's opening (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace
+  collapsed, 160 chars). Summary first, then `/compact`: the summary is written with agy's full,
+  uncompacted memory and reaches Claude Code without waiting for agy's own compaction, and agy's compacted
+  context includes the summary it gave; `/compact` alone returns no text, so it cannot be the answer.
+  **The next turn** continues that session without replay (log `… after agy's compaction`) when its
+  history opens with Claude Code's summary message containing that opening and the turns after it chain
+  from `base` to `expect` (`continuesCompaction`), i.e. exactly the kept-verbatim turns; a summary that
+  kept nothing arrives joined with the person's next message in one user message, which is split
+  (`compactedOpening`), and agy is told only the person's text (a replay still hears both). Any other
+  turn clears `compacted`; a later compaction is matched the same way through the new chain. **Kept as
+  before (throwaway):** no record, a record that does not hold the summarised part (an edit, an
+  interrupted turn, another cwd), a bound session that cannot be reopened, or a conversation still busy
+  after 60 s (`compactionWaitMs`; usually only the previous turn's last seconds, so a compaction waits
+  that long and never fails busy) — a fresh agy session (same cwd, `default` mode, every permission
+  denied) whose single prompt is "Conversation to summarize:" + the replay transcript + Claude Code's
+  instruction; the binding is untouched, and the next turn, whose history starts with the summary,
+  replays (`compacted`).
 - **Rendering.** Anthropic content blocks (streamed or buffered), `stop_reason: end_turn`, no
   `tool_use` ever; `max_tokens` is ignored. agy's message chunks are appended as text as they come
   (`reply.text`, and so the history digest, holds only these). Progress goes into **unsigned `thinking`

@@ -417,8 +417,15 @@ async function plainAgent() {
         const info = () => JSON.stringify({
           sessionId: current.id, opened: current.opened, pid: process.pid, turns: current.prompts.length, model: current.model, effort: current.effort,
           mode: current.mode, replay: text.startsWith("Earlier in this conversation"), compaction: text.startsWith("Conversation to summarize:"), images,
+          compacted: current.prompts.filter((prompt) => prompt === "/compact").length,
         });
         switch (scenario) {
+          case "/compact":
+            // agy's own compaction, as agy 1.5.27 answers it over ACP (measured 2026-12-10): no text, a
+            // usage report, and the session goes on.
+            update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });
+            done({ inputTokens: 3613, cachedReadTokens: 12120, outputTokens: 538, totalTokens: 16271 });
+            break;
           case "tool":
             update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Edit notes.txt", kind: "edit", status: "pending" });
             fs.writeFileSync(path.join(current.cwd, "notes.txt"), "edited by agy\n");

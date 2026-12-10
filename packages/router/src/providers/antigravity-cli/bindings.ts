@@ -10,6 +10,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { CompactionMark } from "./transcript.ts";
 
 export type Binding = {
   agySessionId: string;
@@ -28,6 +29,13 @@ export type Binding = {
   interrupted?: string;
   /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
   title?: string;
+  /**
+   * The chain digests (transcript.ts `chainTail`) of the last prefixes of the history `historyDigest`
+   * covers, shortest first: a compaction request summarising a prefix of it runs in this session.
+   */
+  chain?: string[];
+  /** agy compacted this session for Claude Code's compaction: the compacted conversation continues it. */
+  compacted?: CompactionMark;
   lastUsed: number;
 };
 
@@ -141,13 +149,18 @@ export class BindingStore {
     return this.persist();
   }
 
-  /** Change an existing record only while it still names `agySessionId` (a newer session may have taken the key). */
-  update(key: string, agySessionId: string, change: Partial<Binding>): boolean {
+  /**
+   * Change an existing record only while it still names `agySessionId` (a newer session may have taken
+   * the key). A field given as `undefined` is removed.
+   */
+  update(key: string, agySessionId: string, change: { [K in keyof Binding]?: Binding[K] | undefined }): boolean {
     if (this.unusable.has(key)) return false;
     const entries = this.load();
     const current = entries.get(key);
     if (!current || current.agySessionId !== agySessionId) return false;
-    entries.set(key, { ...current, ...change, lastUsed: Date.now() });
+    const next: Record<string, unknown> = { ...current, ...change, lastUsed: Date.now() };
+    for (const field of Object.keys(change)) if (next[field] === undefined) delete next[field];
+    entries.set(key, next as Binding);
     this.persist();
     return true;
   }

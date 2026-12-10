@@ -144,6 +144,138 @@ export function compactedHistory(history: readonly Turn[]): boolean {
   return history.slice(0, 3).some((turn) => turn.role === "user" && COMPACTED.test(turn.text));
 }
 
+// ---- Compaction in the conversation's own agy session (2026-12-10) -----------------------------
+//
+// Claude Code 2.1.339 summarises only the older part of a conversation and keeps its most recent
+// messages verbatim after the summary ("The messages after this summary are the most recent messages
+// from before compaction, kept verbatim. The summary was written without seeing them.", read from its
+// binary; a compacted request recorded 2026-12-10 was [summary, assistant, user, assistant, new user]).
+// So a compaction request's history is a prefix of what the agy session holds, and the next turn's
+// history is the summary followed by the rest. Both are recognised with a chain of digests, one link per
+// normalised turn: a binding keeps the links of its last `CHAIN_KEEP` prefixes.
+
+/** How many of a history's most recent prefixes a binding keeps the chain digest of. */
+export const CHAIN_KEEP = 64;
+
+const CHAIN_SEED = "clauderipple agy chain v1";
+
+function link(previous: string, turn: Turn): string {
+  return crypto.createHash("sha256").update(previous).update("\0").update(JSON.stringify([turn.role, turn.text])).digest("hex").slice(0, 32);
+}
+
+/** The chain digest of `turns`, continued from `base` (a prefix's chain digest) when given. */
+export function chainOf(turns: readonly Turn[], base = CHAIN_SEED): string {
+  let chain = base;
+  for (const turn of turns) chain = link(chain, turn);
+  return chain;
+}
+
+/** The chain digests of `turns`' last `keep + 1` prefixes, shortest first; the last is of all of `turns`. */
+export function chainTail(turns: readonly Turn[], keep = CHAIN_KEEP): string[] {
+  const out: string[] = [];
+  let chain = CHAIN_SEED;
+  if (turns.length - keep <= 0) out.push(chain);
+  for (let i = 0; i < turns.length; i++) {
+    chain = link(chain, turns[i]!);
+    if (i + 1 >= turns.length - keep) out.push(chain);
+  }
+  return out;
+}
+
+/**
+ * A compaction request, split: the conversation it summarises (`prefix`, normalised as a history) and
+ * Claude Code's own instruction. The instruction is the newest user message's last text block; any
+ * blocks before it are the person's last message, which Claude Code merged with the instruction (two
+ * user messages in a row), and belong to the conversation. Undefined without an instruction.
+ */
+export function compactionParts(messages: unknown): { prefix: Turn[]; instruction: string } | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  const content = (messages as Message[])[at]!.content;
+  const blocks = blocksOf(content);
+  let last = -1;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]!;
+    if (block.type === "text" && typeof block.text === "string" && userText(block.text)) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return undefined;
+  const instruction = userText((blocks[last] as { text: string }).text);
+  const before = normaliseMessage({ role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] });
+  return { prefix: [...historyOf(messages), ...(before ? [before] : [])], instruction };
+}
+
+/**
+ * What agy is told for a compaction in its own session: Claude Code's instruction, and, when Claude
+ * Code summarises only an older part of what the session holds, where that part ends (`last`, its last
+ * message): the messages after it stay in the conversation verbatim, so the summary leaves them out.
+ */
+export function inSessionCompactionPrompt(instruction: string, last?: Turn): string {
+  if (!last) return instruction;
+  const opening = collapse(last.text).slice(0, 120);
+  const whose = last.role === "user" ? "my message" : "your reply";
+  return `Summarise the conversation only up to and including ${whose} that begins "${opening}". The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${instruction}`;
+}
+
+const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The opening of a summary as Claude Code keeps it in the compacted conversation: without its
+ * `<analysis>` block, the `<summary>` block's text when there is one, whitespace collapsed. Empty when
+ * nothing is left.
+ */
+export function summaryHead(text: string): string {
+  let body = text.replace(/<analysis>[\s\S]*?<\/analysis>/g, "");
+  const inner = /<summary>([\s\S]*?)<\/summary>/.exec(body);
+  if (inner) body = inner[1]!;
+  return collapse(body).slice(0, 160);
+}
+
+/** What a binding remembers of a compaction agy did in its own session. */
+export type CompactionMark = {
+  /** The chain digest of the conversation the summary covers. */
+  base: string;
+  /** The chain digest of the whole conversation the agy session held then. */
+  expect: string;
+  /** `summaryHead` of the summary the router answered with. */
+  head: string;
+};
+
+/**
+ * Whether `history` is Claude Code's conversation after the compaction `mark` records: it opens with
+ * Claude Code's summary message carrying that summary, and the turns after it are exactly the ones the
+ * summary left out (kept verbatim), so the agy session already holds all of it.
+ */
+export function continuesCompaction(history: readonly Turn[], mark: CompactionMark): boolean {
+  const first = history[0];
+  if (!first || first.role !== "user" || !COMPACTED.test(first.text) || !mark.head) return false;
+  if (!collapse(first.text).includes(mark.head)) return false;
+  return chainOf(history.slice(1), mark.base) === mark.expect;
+}
+
+/**
+ * The first request after a compaction that kept none of the earlier messages: Claude Code's summary
+ * message and the person's next message arrive as one user message (two user messages in a row are
+ * joined), the summary's text block first. Split, the summary is that conversation's history and the
+ * rest its task. Undefined for any other request.
+ */
+export function compactedOpening(messages: unknown): { summary: Turn; task: string } | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0 || historyOf(messages).length) return undefined;
+  const content = (messages as Message[])[at]!.content;
+  if (!Array.isArray(content)) return undefined;
+  const blocks = blocksOf(content);
+  const first = blocks.findIndex((block) => block.type === "text" && typeof block.text === "string" && !!userText(block.text));
+  if (first < 0 || !COMPACTED.test(userText((blocks[first] as { text: string }).text))) return undefined;
+  const summary = normaliseMessage({ role: "user", content: blocks.slice(0, first + 1) });
+  // The summary's block emptied rather than dropped: the rest keeps its place (a note is told apart from
+  // the person's text by not being first).
+  const task = userText([{ type: "text", text: "" }, ...blocks.slice(first + 1)]);
+  return summary && task ? { summary, task } : undefined;
+}
+
 /** The task: the newest user message's text, stripped as `userText` strips it. */
 export function extractTask(messages: unknown): string | undefined {
   const at = newestUserIndex(messages);
