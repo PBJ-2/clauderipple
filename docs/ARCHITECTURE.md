@@ -3576,7 +3576,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     aborts the request and resends it with the queued words and images joined onto its newest message, no
     interrupt note, the same history.
   - *Steer point.* The mod registers a deferred, read-only do-nothing tool (`agy_steer_point`, called
-    `mcp__ripple__agy_steer_point`, its row drawn as nothing) and, at a human Enter mid-turn (`turnId`,
+    `mcp__ripple__agy_steer_point`, its row drawn as nothing). It is offered (`tool.offer`) only to the
+    main loop of an agy model, the list's answer with `breakPromptCache` so a model switch moves it at
+    once, and a call on any other model is refused (red-team round 1, 2026-12-10: Claude and GPT
+    sessions saw it among their deferred tools). At a human Enter mid-turn (`turnId`,
     `wait: false`, not a command or meta prompt) on an agy model, POSTs `{session, turnId}` to
     `/api/agy-steer` (no words; 1 s timeout; failure changes nothing; the phone's steer submit posts it
     first itself, since a plugin's own submit skips its hooks). The pool keeps the signal for the

@@ -3322,7 +3322,15 @@ export const register: Register = on => {
     if (e.isTurnRunning) void signalAgySteer($, null).catch(() => undefined)
     return next(e)
   })
-  on('tool.call', { tool: AGY_STEER_CALL }, async () => {
+  // The steer tool is the router's for an Antigravity agent's main turn alone: no other model's list holds it, and a
+  // call from one is refused (red-team round 1, 2026-12-10: Claude and GPT sessions saw it among their deferred
+  // tools). A list changed by a model switch goes at once (`breakPromptCache`): the switch rewrites the prompt anyway.
+  on('tool.offer', { tool: new RegExp(`^${AGY_STEER_CALL}$`) }, async ($, e) => {
+    const agy = !e.agentId && await onAgyModel($)
+    return e.for === 'list' ? { isOffered: agy, breakPromptCache: true } : { isOffered: agy }
+  })
+  on('tool.call', { tool: AGY_STEER_CALL }, async ($) => {
+    if (!await onAgyModel($)) return { deny: 'This tool is internal to ClaudeRipple and does nothing here.' } as ToolCallResult
     // Does nothing: Claude Code attaches the person's queued message to this result.
     return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
   })

@@ -6192,6 +6192,22 @@ test('a message typed mid-turn on an Antigravity agent signals the router withou
   const result = await $.tool.call({ tool: 'mcp__ripple__agy_steer_point', tool_use_id: 'toolu_agys_1' } as unknown as ToolCallInput)
   expect(result).toMatchObject({ result: 'ok' })
 })
+// The steer tool is offered to an Antigravity agent's main loop alone; another model never sees it, and its call is refused.
+test('the steer tool is listed and callable only on an Antigravity agent model, never for a worker or another model', async ($, on) => {
+  const b = boundaries(on)
+  await start($)
+  const offer = (input: Record<string, unknown>) => $.tool.offer({ tool: 'mcp__ripple__agy_steer_point', provider: { kind: 'plugin', name: 'ripple' }, ...input } as never)
+  b.setModel('claude-opus-5-5')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: false, breakPromptCache: true })
+  expect(await offer({ for: 'call' })).toMatchObject({ isOffered: false })
+  expect(await $.tool.call({ tool: 'mcp__ripple__agy_steer_point', tool_use_id: 'toolu_x' } as unknown as ToolCallInput)).toMatchObject({ deny: expect.stringContaining('internal') })
+  b.setModel('gpt-6.1-sol')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: false })
+  b.setModel('agy-gemini-4-hydrogen')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: true })
+  expect(await offer({ for: 'call' })).toMatchObject({ isOffered: true })
+  expect(await offer({ for: 'list', agentId: 'worker-1', subagentType: 'Explore' })).toMatchObject({ isOffered: false })
+})
 // The router asks the person on Claude Code's cards for an Antigravity agent turn only where their mode asks first.
 test('an Antigravity agent step reports the session permission mode to the router first; other steps and workers do not', async ($, on) => {
   boundaries(on)
