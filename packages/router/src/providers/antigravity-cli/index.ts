@@ -1520,9 +1520,11 @@ export class AntigravityAgentAdapter {
           };
         }
         this.log.warn(`agy ${this.name}: agy's own /compact gave no summary (${read}); the summary is written from the transcript in a throwaway session`);
-        watch?.stop();
+        // The calls of that /compact already have rows of their own (read to the end now): only what
+        // they missed is added to the throwaway's row.
+        const prior = await this.callsOf(watch, compacted.usage);
         watch = undefined;
-        attempted = compacted.usage;
+        attempted = prior ? remainder(compacted.usage, prior.sum) : compacted.usage;
         if (!compacted.lost) {
           markAfter = { key, sessionId: session.sessionId!, base, expect };
           this.pool.done(key, session);

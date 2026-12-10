@@ -2910,7 +2910,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `ClaudeRipple-QA-data/antigravity-agent-2026-12-09/compaction-quality.md`). **When it gives none**
   (no database file, a step not written, an empty or unclosed summary, or `/compact` failing as below),
   the summary is written from the transcript in a throwaway session (below; label `compaction; agy's own
-  /compact in the conversation's session gave no summary (…)`); a session whose `/compact` was answered
+  /compact in the conversation's session gave no summary (…)`; that `/compact`'s calls keep the rows
+  its watch gave them, read to the end first, and only what they missed is added to the throwaway's
+  row — before, review 2026-12-10, its whole usage was added again); a session whose `/compact` was answered
   still holds the conversation, so its record gets the `compacted` mark with that summary's opening and
   the next turn continues it. A client that leaves during `/compact` (the person stopped the
   compaction) gets nothing: `/compact` is cancelled at once (`compactSession`'s signal; before, review

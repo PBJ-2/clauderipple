@@ -480,6 +480,8 @@ async function plainAgent() {
                 requests: current.prompts,
               });
             }
+            // Its model call, as a finished row of the conversation database ("compact-calls").
+            if (fs.existsSync(path.join(state, "compact-calls"))) current.db?.call({ model: current.model, input: 3613, cached: 12120, answer: 500, thoughts: 38 });
             update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });
             done({ inputTokens: 3613, cachedReadTokens: 12120, outputTokens: 538, totalTokens: 16271 });
             break;

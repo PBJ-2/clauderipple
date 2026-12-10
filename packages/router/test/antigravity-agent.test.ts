@@ -1983,6 +1983,24 @@ function callRig() {
   return { adapter, pool, calls, who, close: async () => { delete process.env.RIPPLE_TEST_AGY_CONVERSATIONS; await pool.close(); } };
 }
 
+test("agy's own /compact that gave no summary is counted once: its call's row, never again on the compaction's own row", async () => {
+  const r = callRig();
+  const cwd = workdir();
+  try {
+    const first = await serve(r.adapter, request(cwd, [user("hello")]), { who: r.who() });
+    fs.writeFileSync(path.join(state, "compact-no-summary"), "");
+    fs.writeFileSync(path.join(state, "compact-calls"), "");
+    const compact = await serve(r.adapter, request(cwd, [user("hello"), assistant(answer(first.text)), user(COMPACT_INSTRUCTION)]), { who: r.who("s-1", { compaction: true }) });
+    assert.equal(compact.status, 200, compact.text);
+    assert.match(compact.outcome.note, /agy's own \/compact in the conversation's session gave no summary/);
+    assert.deepEqual(r.calls.map((c) => [c.input, c.cached, c.output]), [[3613, 12120, 538]], "the /compact's call has its row");
+    // The throwaway that wrote the summary reported 12 in, 2 out and no calls: that is all its row carries.
+    assert.deepEqual(compact.outcome.usage, { input: 12, cached: 0, output: 2 });
+  } finally {
+    await r.close();
+  }
+});
+
 test("each model call agy made in a turn is reported once; the turn keeps agy's totals for display and no usage of its own", async () => {
   const r = callRig();
   const cwd = workdir();
