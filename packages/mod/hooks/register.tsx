@@ -2798,10 +2798,17 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     const admin = await adminUrl($)
     await flushUnsentWorkerResults($, admin)
     const active: string[] = []
+    // Each running worker's tool-call count, the router's sign of progress: it gives a worker up only
+    // after a long stretch with none, never for running long (router workers.ts `stallMs`).
+    const progress: string[] = []
+    const known = new Map((await read($, agents)).map(a => [a.id, a]))
     for (const [jobId, rec] of bridgedByJob) {
-      if (rec.session === session && active.length < 32) active.push(jobId)
+      if (rec.session !== session || active.length >= 32) continue
+      active.push(jobId)
+      const agent = rec.agentId ? known.get(rec.agentId) : undefined
+      if (agent) progress.push(`${jobId}:${agent.tools ?? 0}`)
     }
-    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}`
+    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}`
     const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
     if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
     if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }

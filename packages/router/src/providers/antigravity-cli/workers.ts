@@ -71,8 +71,12 @@ export type WorkerBridgeOptions = {
   claimTimeoutMs?: number;
   /** Shorter grace window when no mod has polled for the session yet. */
   noModGraceMs?: number;
-  /** Upper bound on a single running worker before the bridge gives up. */
-  runTimeoutMs?: number;
+  /**
+   * How long a running worker may show no progress (no new tool call the mod reports, measured from the
+   * last one, or from its claim) before the bridge gives it up as stalled. Not a cap on its run: a
+   * worker that keeps working runs as long as Claude's own background agents do (no wall-clock cap).
+   */
+  stallMs?: number;
   /** Retention window for cancelled job ids reported back to the mod. */
   cancelRetentionMs?: number;
   /** Retention window for completed-but-uncollected results awaited via `wait_workers`. */
@@ -94,7 +98,7 @@ const DEFAULT_BRIDGE_OPTIONS: Required<WorkerBridgeOptions> = {
   modAliveMs: 15_000,
   claimTimeoutMs: 15_000,
   noModGraceMs: 6_000,
-  runTimeoutMs: 30 * 60_000,
+  stallMs: 30 * 60_000,
   cancelRetentionMs: 5 * 60_000,
   resultRetentionMs: 10 * 60_000,
 };
@@ -107,6 +111,10 @@ type JobEntry = {
   model?: string;
   claimTimer?: NodeJS.Timeout | undefined;
   runTimer?: NodeJS.Timeout | undefined;
+  /** When the worker last showed progress (its claim, then each change of the mod's progress mark). */
+  progressAt?: number;
+  /** The mod's last progress mark for it (its tool-call count). */
+  mark?: string;
   onAbort?: (() => void) | undefined;
   signal: AbortSignal;
   promise: Promise<WorkerOutcome>;
@@ -143,9 +151,10 @@ export class WorkerBridge {
   }
 
   /** Record a mod poll for `session` and return queued offers plus any cancelled ids to drop. */
-  poll(session: string, activeIds: readonly string[] = []): { jobs: WorkerJobOffer[]; cancelled: string[] } {
+  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[] } {
     const now = Date.now();
     this.touch(session, now);
+    this.noteProgress(session, marks, now);
     this.pruneCancelled(session, now);
     const offers: WorkerJobOffer[] = [];
     for (const entry of this.jobs.values()) {
@@ -290,19 +299,44 @@ export class WorkerBridge {
       clearTimeout(entry.claimTimer);
       entry.claimTimer = undefined;
     }
+    entry.progressAt = Date.now();
+    this.watchStall(entry);
+    return "claimed";
+  }
+
+  /**
+   * Gives a running worker up only once it showed no progress for `stallMs`, measured from its last
+   * progress. A wall-clock cap (30 minutes from the claim) killed an Opus worker at 29m59s after 225
+   * tool calls while it was still working (saju-app, 2026-12-11); Claude's background agents have none.
+   */
+  private watchStall(entry: JobEntry): void {
+    if (entry.runTimer) clearTimeout(entry.runTimer);
+    const due = (entry.progressAt ?? entry.startedAt) + this.opts.stallMs - Date.now();
     entry.runTimer = setTimeout(() => {
+      entry.runTimer = undefined;
       if (entry.state !== "running") return;
-      this.markCancelled(session, jobId);
+      if (Date.now() - (entry.progressAt ?? entry.startedAt) < this.opts.stallMs) { this.watchStall(entry); return; }
+      this.markCancelled(entry.offer.session, entry.offer.jobId);
+      const minutes = Math.round(this.opts.stallMs / 60_000);
       this.settle(entry, "done", {
         ok: false,
-        status: "failed",
-        text: "Worker exceeded the maximum allowed runtime.",
+        status: "stopped",
+        text: `Worker stopped after ${minutes >= 1 ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${Math.round(this.opts.stallMs / 1000)} seconds`} with no progress (no new tool call). Its work so far is in its own transcript; delegate the rest again if it is still needed.`,
         ...(entry.agentId ? { agentId: entry.agentId } : {}),
         ...(entry.model ? { model: entry.model } : {}),
       });
-    }, this.opts.runTimeoutMs);
+    }, Math.max(0, due));
     entry.runTimer.unref();
-    return "claimed";
+  }
+
+  /** The mod's progress marks for running jobs (`jobId` → its tool-call count): a changed mark is progress. */
+  private noteProgress(session: string, marks: ReadonlyMap<string, string>, now: number): void {
+    for (const [jobId, mark] of marks) {
+      const entry = this.jobs.get(jobId);
+      if (!entry || entry.offer.session !== session || entry.state !== "running") continue;
+      if (entry.mark !== undefined && entry.mark !== mark) entry.progressAt = now;
+      entry.mark = mark;
+    }
   }
 
   /** Mod delivers the worker's final report (or denial/failure). */

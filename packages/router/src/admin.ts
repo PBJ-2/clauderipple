@@ -2671,8 +2671,19 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           if (activeRaw.length > 1) { sendJson(res, 400, { error: "invalid active list" }); return; }
           const activeIds = activeRaw[0] ? activeRaw[0].split(",").filter(Boolean) : [];
           if (activeIds.length > 32 || activeIds.some((id) => !jobIdOk(id))) { sendJson(res, 400, { error: "invalid active list" }); return; }
+          // Each running worker's progress mark (`<jobId>:<tool-call count>`), a newer mod's: a worker
+          // is given up only after a long stretch with no progress (workers.ts `stallMs`).
+          const progressRaw = params.getAll("progress");
+          if (progressRaw.length > 1) { sendJson(res, 400, { error: "invalid progress list" }); return; }
+          const marks = new Map<string, string>();
+          for (const item of progressRaw[0] ? progressRaw[0].split(",").filter(Boolean) : []) {
+            const match = /^(wk_[a-f0-9]{16}):(\d{1,9})$/.exec(item);
+            if (!match || marks.size >= 32) { sendJson(res, 400, { error: "invalid progress list" }); return; }
+            marks.set(match[1]!, match[2]!);
+          }
+          const polled = bridge.poll(session, activeIds, marks);
           // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
-          sendJson(res, 200, bridge.native.has(session) ? { ...bridge.poll(session, activeIds), native: bridge.native.list(session) } : bridge.poll(session, activeIds));
+          sendJson(res, 200, bridge.native.has(session) ? { ...polled, native: bridge.native.list(session) } : polled);
           return;
         }
         if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }

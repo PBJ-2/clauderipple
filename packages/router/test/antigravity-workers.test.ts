@@ -159,6 +159,42 @@ test("WorkerBridge lifecycle: poll, claim, complete, cancel, and no-mod grace ti
   }
 });
 
+test("a worker that keeps making progress runs past 30 minutes; one silent for 30 minutes is stopped as stalled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const bridge = new WorkerBridge({ claimTimeoutMs: 15_000 });
+  try {
+    const minute = 60_000;
+    bridge.poll("s-long");
+    const ended: { outcome?: { status: string; text: string } } = {};
+    void bridge.run("s-long", { description: "Long build", task: "Build it" }, new AbortController().signal).then((o) => { ended.outcome = o; });
+    const job = bridge.poll("s-long").jobs[0]!;
+    assert.equal(bridge.claim(job.jobId, "s-long", { agentId: "ag-long" }), "claimed");
+    // 45 minutes, a new tool call every 5 minutes (the mod's poll carries its tool-call count).
+    for (let m = 0; m <= 45; m += 5) {
+      bridge.poll("s-long", [job.jobId], new Map([[job.jobId, String(m)]]));
+      t.mock.timers.tick(5 * minute);
+      await Promise.resolve();
+    }
+    assert.equal(ended.outcome, undefined, "not cancelled at 50 minutes while it works");
+    assert.equal(bridge.hasInflight("s-long"), true);
+    // Then silence: the same count. The last progress was at minute 45 (the poll before the last tick).
+    for (let m = 0; m < 24; m++) {
+      bridge.poll("s-long", [job.jobId], new Map([[job.jobId, "45"]]));
+      t.mock.timers.tick(minute);
+      for (let k = 0; k < 5; k++) await Promise.resolve();
+    }
+    assert.equal(ended.outcome, undefined, "29 minutes of silence is not yet a stall");
+    t.mock.timers.tick(2 * minute);
+    for (let k = 0; k < 5; k++) await Promise.resolve();
+    assert.ok(ended.outcome, "stopped once silent for 30 minutes");
+    assert.equal((ended.outcome as { status: string; text: string }).status, "stopped");
+    assert.match((ended.outcome as { status: string; text: string }).text, /stopped after 30 minutes with no progress/);
+    assert.deepEqual(bridge.poll("s-long", [job.jobId]).cancelled, [job.jobId], "the mod is told to stop it");
+  } finally {
+    bridge.close();
+  }
+});
+
 test("openWorkerMcp rejects cross-origin/GET, validates schema, and executes single + parallel calls", async () => {
   const bridge = new WorkerBridge({ noModGraceMs: 200 });
   const mcp = await openWorkerMcp({ bridge, session: "s-mcp", cwd: "/work" });
@@ -378,6 +414,10 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
       body: JSON.stringify({ jobId, session: "s1" }),
     });
     assert.equal(claim1.status, 200);
+    // A newer mod's progress marks: `<jobId>:<tool-call count>`; anything else is refused.
+    assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&active=${jobId}&progress=${jobId}:12`)).status, 200);
+    assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&progress=${jobId}:x`)).status, 400);
+    assert.equal((await fetch(`${base}/api/mod/worker-jobs?session=s1&progress=nope:1`)).status, 400);
     const claim2 = await fetch(`${base}/api/mod/worker-jobs/claim`, {
       method: "POST",
       headers: { "content-type": "application/json" },
