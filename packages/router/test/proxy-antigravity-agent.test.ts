@@ -185,6 +185,32 @@ test("agy's question goes out as Claude Code's AskUserQuestion card through the 
   }
 });
 
+test("the answer to agy's open card going to another model withdraws the card's agy turn at once", async () => {
+  const up = await fallbackServer();
+  const r = await rig({ agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  try {
+    const first = [{ role: "user", content: "ask" }];
+    const card = await r.send("agy-gemini-4-neon", { messages: first, extraTools: [ask] });
+    const message = JSON.parse(card.body) as { content: { type: string; id?: string }[] };
+    const use = message.content.find((block) => block.type === "tool_use")!;
+    assert.equal(r.proxy.agyTurns().length, 1, "the card's turn waits");
+    // The person switched to another model with the card open; Claude Code sends the answer there.
+    const answered = await r.send("m2", { extraTools: [ask], messages: [...first,
+      { role: "assistant", content: message.content.filter((block) => block.type !== "thinking") },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content: 'Your questions have been answered: "Which color should I use?"="red". You can now continue with these answers in mind.' }] }] });
+    assert.equal(answered.status, 200, answered.body);
+    assert.match(answered.body, /from fallback/);
+    for (let i = 0; i < 50 && r.proxy.agyTurns().length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(r.proxy.agyTurns().length, 0, "the card's agy turn is withdrawn, not left for its deadline");
+    const elicited = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { elicitation?: unknown }).filter((e) => "elicitation" in e).map((e) => e.elicitation);
+    assert.deepEqual(elicited, [{ action: "cancel" }]);
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
 test("each model call agy makes is a request-log row of its own, and the turn's row counts none of their tokens again", async () => {
   const r = await rig({ agy: agy() });
   try {

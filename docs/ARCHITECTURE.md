@@ -3041,7 +3041,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   "Q": A` (or that they closed it), in the router's own words, so a decision made on a card survives.
   `answersToolCalls` ignores these ids, so a foreign `tool_result` is still declined. *Withdrawn:*
   Esc on the card and a new message (`is_error` result plus words, or an image alone, which goes to
-  agy with "I closed your question…"), any other message, 30 minutes
+  agy with "I closed your question…"), any other message, the card's answer routed to another model
+  (the person switched models with the card open: the proxy withdraws it without the digest, the
+  record stays interrupted; before, agy sat waiting with the conversation locked), 30 minutes
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
   `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
   Claude Code holds, so the new message continues the same session warm, told "I closed your question

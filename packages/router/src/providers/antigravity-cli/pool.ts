@@ -56,6 +56,16 @@ export class AgyPool {
   /** The question cards agy took an answer for in each conversation's current or last turn, by conversation key, then card id. */
   readonly answered = new Map<string, Map<string, AnsweredCard>>();
 
+  /**
+   * Withdraw the open question card `toolUseId`, whose answer went to another model (the person
+   * switched models while it was open): its turn settles at once instead of at the card's deadline, and
+   * the record stays interrupted. Undefined when no turn of this pool waits on that card.
+   */
+  withdrawQuestion(toolUseId: string, reason: string): Promise<void> | undefined {
+    for (const question of this.questions.values()) if (question.toolUseId === toolUseId) return question.abandon(reason, false);
+    return undefined;
+  }
+
   constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
     this.store = store;
     this.timings = timings;
