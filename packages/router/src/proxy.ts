@@ -646,6 +646,29 @@ export class Proxy {
     return adapter;
   }
 
+  /**
+   * A main request carrying the mod's notification of `jobs`: its reports are read once the answer's first
+   * header goes out with a success status, i.e. the provider that answers has taken the request (an upstream's
+   * 200, a translator's first event). An error answer, an Esc or a failed route before that writes no such
+   * header and leaves them offerable. Not when the answering route (`answering`, read at that moment, after
+   * any fallback) is the Antigravity agent: its header precedes agy taking the prompt, which the adapter marks.
+   */
+  private readNoticeOnAnswer(res: http.ServerResponse, session: string, jobs: readonly string[], answering: () => { provider: string; model: string } | undefined): void {
+    const own = Object.prototype.hasOwnProperty.call(res, "writeHead") ? res.writeHead : undefined;
+    const writeHead = res.writeHead;
+    // Node's implicit header (`write` before `writeHead`) calls `this.writeHead` too, so every first header passes here.
+    res.writeHead = ((...args: Parameters<typeof res.writeHead>) => {
+      if (own) res.writeHead = own;
+      else delete (res as { writeHead?: unknown }).writeHead;
+      const status = typeof args[0] === "number" ? args[0] : res.statusCode;
+      const route = answering();
+      const configured = route ? this.deps.config().providers[route.provider] : undefined;
+      const agy = !!configured && providerFor(configured, route!.model).type === "antigravity-cli";
+      if (status >= 200 && status < 300 && !agy) this.workerBridge.submitted(session, jobs);
+      return Reflect.apply(writeHead, res, args) as http.ServerResponse;
+    }) as typeof res.writeHead;
+  }
+
   private google(name: string, cfg: Extract<Config["providers"][string], { type: "google" }>): GoogleAdapter {
     const key = providerKey(cfg);
     const cur = this.googleAdapters.get(name);
@@ -1358,11 +1381,14 @@ export class Proxy {
         const conversation = requestConversationKey(json, record.session, typeof agentId === "string" ? agentId : undefined);
         if (conversation) record.conversation = conversation;
         // The mod's notification of finished workers has become a turn: this request carries it to the session's
-        // model, whichever answers. Only now are its reports read (workers.ts `submitted`); the engine accepting
-        // the submit was not that (red-team round 2, 2026-12-11: an Esc dropped a queued one for good).
+        // model, whichever answers. Its reports are read (workers.ts `submitted`) only once that model took the
+        // request: the answer's first success header, whichever provider writes it. The engine accepting the
+        // submit was not that (red-team round 2), nor was the request reaching the router (round 3, 2026-12-11:
+        // an Esc or a failed upstream before any model had it suppressed the reports for good). An agy route's
+        // header goes out before agy has the prompt, so there the adapter marks them, once agy took it in.
         if (!subagent && record.session) {
           const notice = workerNoticeOf(json.messages);
-          if (notice) this.workerBridge.submitted(record.session, notice.jobs);
+          if (notice) this.readNoticeOnAnswer(res, record.session, notice.jobs, () => record.provider ? { provider: record.provider, model: record.target } : undefined);
         }
         // The Antigravity agent runs in the session's folder. A request names its own (Claude Code
         // 2.1.339's subagents included); for one that names none and says nothing of a worktree, the

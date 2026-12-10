@@ -436,6 +436,54 @@ test("a worker notification counts as read when a request carries it to the sess
   }
 });
 
+test("a worker notification whose request no model took is not read: a failed upstream or agy failing before it took the prompt leaves it offerable (red-team round 3, 2026-12-11)", async () => {
+  let failing = true;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (failing) res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: "upstream broke" } }));
+      else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as net.AddressInfo).port;
+  const r = await rig({ compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] }, agy: agy() }, { claude: { provider: "compat", model: "m2" } });
+  const bridge = r.proxy.workerBridge;
+  const wire = (text: string) => `The ripple plugin sent a message:\n${text}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns — it starts this turn in the user's place. Address the message above.`;
+  try {
+    const { jobId } = bridge.start("s-f", { description: "Audit", task: "x" }, bridge.sessionSignal("s-f"));
+    bridge.poll("s-f");
+    bridge.claim(jobId, "s-f");
+    bridge.complete(jobId, "s-f", { ok: true, status: "completed", text: "fine" });
+    const offered = bridge.poll("s-f", [], new Map(), new Map(), []).deliver!;
+    bridge.queued("s-f", [jobId]);
+    // On Claude, the upstream refuses it: no model had it, the mod keeps it held.
+    const refused = await r.send("claude", { session: "s-f", messages: [{ role: "user", content: [{ type: "text", text: wire(offered.text) }] }] });
+    assert.equal(refused.status, 500, refused.body);
+    assert.deepEqual(bridge.poll("s-f", [], new Map(), new Map(), [jobId]).queued, [jobId], "not read: still held");
+    // On agy, which fails before it took the prompt in (sign-in): not read either.
+    process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = "1";
+    try {
+      const failed = await r.send("agy-gemini-4-neon", { session: "s-f", messages: [{ role: "user", content: [{ type: "text", text: wire(offered.text) }] }] });
+      assert.notEqual(failed.status, 200, failed.body);
+    } finally {
+      delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    }
+    assert.deepEqual(bridge.poll("s-f", [], new Map(), new Map(), [jobId]).queued, [jobId], "not read: still held");
+    // The mod lets it go (idle grace): offered again, and read once a model answers it.
+    const again = bridge.poll("s-f", [], new Map(), new Map(), []).deliver!;
+    assert.ok(again, "offered again");
+    failing = false;
+    const ok = await r.send("claude", { session: "s-f", messages: [{ role: "user", content: [{ type: "text", text: wire(again.text) }] }] });
+    assert.equal(ok.status, 200, ok.body);
+    assert.deepEqual(bridge.poll("s-f", [], new Map(), new Map(), [jobId]).queued, [], "read");
+    assert.equal(bridge.poll("s-f", [], new Map(), new Map(), []).deliver, undefined);
+  } finally {
+    await r.stop();
+    upstream.close();
+  }
+});
+
 test("Claude Code's side requests are declined unwritten: the slot's fallback answers, and agy never runs", async () => {
   const up = await fallbackServer();
   const r = await rig(

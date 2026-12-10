@@ -2825,6 +2825,8 @@ export class AntigravityAgentAdapter {
       // said nothing of the prompt yet, so it is no receipt; `onDelivered` records them once agy takes it in
       // (red-team round 2, 2026-12-11: a hold recorded updated files agy never read, and the turn was let go).
       if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered && key && instructions && session.sessionId) store.update(key, session.sessionId, { instructions: instructions.known });
+      // And so are a notification turn's reports, at the same point (the proxy leaves an agy route's to this).
+      if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered && "notified" in work && work.notified && work.who.session) this.workers?.delivered(work.who.session, work.notified);
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
       let cutShort = false;
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code
