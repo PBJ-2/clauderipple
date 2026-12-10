@@ -3588,7 +3588,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     The mod's stop (Esc, the phone's Stop) while the point is out withdraws it the same way at once
     (`QuestionWait.steerPoint`, `steerStop`): Claude Code sends no result after a Stop, and agy ran on
     until the deadline before (red-team round 1, 2026-12-10).
-    A signal answered by an earlier steer, or one read after agy's prompt ended, opens nothing.
+    Signals are numbered per turn (`steerSignal` counts them). A response that ends on a card notes how
+    many had come (`issued`): the request that answers it carries every message queued by then, so a
+    steer delivered from it covers them (`steerCover`). A signal numbered above that may have come too
+    late for that request and opens another steer point. A covered signal, or one read after agy's prompt
+    ended, opens nothing. Red-team round 1 (2026-12-10): a time mark set at the steer dropped a second
+    message queued while the first point was out.
   - *Steer.* From the result's request only the person's words between Claude Code's fixed opening and
     closing sentences, and the images beside the result, are taken (`queuedWords`); a wrapper that opens
     but does not close as Claude Code's does is read as nothing, and the message then stays for the

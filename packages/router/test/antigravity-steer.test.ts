@@ -311,6 +311,28 @@ test("a mid-turn message with an image: the words and the image go to agy, and t
   }
 });
 
+test("a second message queued while the steer point is out opens another point once the first is delivered", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    // The person queues another message after the point went out: it may be too late for that point's result.
+    assert.equal(pool.steerSignal(MAIN), true);
+    const first = steerResult(id, "still working");
+    const again = await serve(adapter, request(cwd, [...messages, first]));
+    assert.equal(stopReason(again.text), "tool_use", again.text);
+    const [second] = toolUses(again.text);
+    assert.equal(second?.name, STEER_TOOL);
+    const rest = await serve(adapter, request(cwd, [...messages, first, cardMessage(again.text), steerResult(second!.id, "and c")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working", "and c"]);
+    assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a steer point whose result carries nothing readable hands agy nothing; the turn goes on", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
@@ -466,7 +488,7 @@ test("a worker's turn opens no steer point: the mod's signal names the main conv
 
 /** A message the person queued during the running turn whose steer point could not go out (an older router, a card open). */
 const queuedEarlier = (pool: AgyPool): void => {
-  (pool as unknown as { steers: Map<string, { at: number; pending: boolean }> }).steers.set(MAIN, { at: Date.now(), pending: false });
+  (pool as unknown as { steers: Map<string, { at: number; count: number; covered: number }> }).steers.set(MAIN, { at: Date.now(), count: 1, covered: 1 });
 };
 
 test("\"send now\" while agy works: the resend's added words steer the same running prompt; no replay, no cancel", async () => {

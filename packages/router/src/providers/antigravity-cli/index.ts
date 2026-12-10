@@ -636,7 +636,7 @@ type TurnEvent =
   | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
   /** agy called one of the Claude app's tools (relay.ts): Claude Code runs the real one; agy's MCP call waits. */
   | { relay: RelayRequest }
-  /** The mod said the person sent a message mid-turn (`AgyPool.steerSignal`), at `at`. */
+  /** The mod said the person sent a message mid-turn (`AgyPool.steerSignal`): the signal's number this turn. */
   | { steer: number }
   /**
    * A prompt's end: `gen`, which of the turn's prompts it is (a steer is a second prompt while the first
@@ -750,11 +750,19 @@ type PlanHost = { file: string; approve(signal: AbortSignal): Promise<void> };
 
 /**
  * A main session's turn, where the person's mid-turn messages reach agy (§4d-iii "Steering"): the mod's
- * signals (`listen`; `taken` once a steer point answers them), and `hold`, the left request's newest
- * message when a "send now" resend of it may follow (the person queued a message this turn); `released`,
- * the client left and the turn is cancelled, not held: its delegated workers stop now.
+ * signals by number (`listen`; `count`, how many came; `covered`, how many a delivered steer answered,
+ * raised by `cover`), and `hold`, the left request's newest message when a "send now" resend of it may
+ * follow (the person queued a message this turn); `released`, the client left and the turn is
+ * cancelled, not held: its delegated workers stop now.
  */
-type SteerHost = { listen(signal: () => void): () => void; taken(): void; hold(): { cut: string[] } | undefined; released(reason: unknown): void };
+type SteerHost = {
+  listen(signal: (count: number) => void): () => void;
+  count(): number;
+  covered(): number;
+  cover(upTo: number): void;
+  hold(): { cut: string[] } | undefined;
+  released(reason: unknown): void;
+};
 
 /** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
 type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void };
@@ -1688,7 +1696,9 @@ export class AntigravityAgentAdapter {
       const steerKey = key;
       return {
         listen: (signal) => this.pool.steerListen(steerKey, signal),
-        taken: () => this.pool.steerTaken(steerKey),
+        count: () => this.pool.steerCount(steerKey),
+        covered: () => this.pool.steerCovered(steerKey),
+        cover: (upTo) => this.pool.steerCover(steerKey, upTo),
         hold: () => {
           const cut = holdCut();
           return cut ? { cut } : undefined;
@@ -2791,16 +2801,21 @@ export class AntigravityAgentAdapter {
     const steers = new Map<number, { previous: number; blocks: ContentBlock[] }>();
     /** Steers agy refused while an earlier prompt ran: prompted once that one ends, in the same reply. */
     const heldSteers: ContentBlock[] = [];
-    /** The person's messages queued before this moment were handed to agy (signals from before it are answered). */
-    let steeredAt = 0;
+    const steering = steerHost();
+    /**
+     * How many of the mod's signals had come when the last response ended on a card (or the client left):
+     * the result request Claude Code sends then carries every message queued by that moment, so a steer
+     * from it answers them. A signal numbered above it may have come too late for that request, and still
+     * opens a steer point (red-team round 1, 2026-12-10: a time mark dropped such a second message).
+     */
+    let issued = 0;
     const steer = (prompt: ContentBlock[]): void => {
-      steeredAt = Date.now();
+      steering?.cover(issued);
       if (!prompt.length) return;
       const previous = gen;
       steers.set(launch(prompt), { previous, blocks: prompt });
     };
-    const steering = steerHost();
-    const unlisten = steering?.listen(() => events.push({ steer: Date.now() }));
+    const unlisten = steering?.listen((count) => events.push({ steer: count }));
     /** Whether a client that leaves now may hold the turn for "send now" (once per request). */
     let mayHold = true;
     // The tool whose line the band's live step currently shows; any other step replaces it.
@@ -2963,13 +2978,13 @@ export class AntigravityAgentAdapter {
         }
         if ("steer" in event) {
           // The person sent a message mid-turn: the response ends on a steer point (the mod's do-nothing
-          // tool), whose result brings it. Not for a message a steer already handed agy, nor once agy's
-          // prompt is over (its end is read next; Claude Code then sends the message as a turn of its own).
-          if (event.steer < steeredAt || !running.size || !steering) continue;
+          // tool), whose result brings it. Not for a message a steer already handed agy (its signal is
+          // covered), nor once agy's prompt is over (its end is read next; Claude Code then sends the
+          // message as a turn of its own).
+          if (!steering || event.steer <= steering.covered() || !running.size) continue;
           flush();
           shown = undefined;
           reply.endStep();
-          steering.taken();
           return { kind: "question", calls: [{ id: steerToolId(), name: STEER_TOOL, input: {} }], auto: true, steerPoint: true, respond: () => {}, ended: ended.promise, resume, steer };
         }
         if ("error" in event) {
@@ -3310,7 +3325,11 @@ export class AntigravityAgentAdapter {
       if (outcome.kind !== "question") end();
       // The person's words Claude Code hands over beside a card's result go to agy's running prompt too
       // (not beside the plan's cards: agy's prompt is over then, and they withdraw the card).
-      else if (!outcome.plan && !outcome.saving && steering) outcome.steer ??= steer;
+      else if (!outcome.plan && !outcome.saving && steering) {
+        outcome.steer ??= steer;
+        // The request that answers this card carries the messages queued until now.
+        issued = steering.count();
+      }
       return outcome;
     };
     return reading();

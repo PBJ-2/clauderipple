@@ -39,10 +39,12 @@ export type QuestionWait = {
 
 /**
  * The mod's word that the person sent a message while the conversation's agy turn runs (Claude Code
- * queues it until a tool result): `at`, when it came; `listener`, the running prompt's, which opens a
- * steer point for it. Kept until the turn ends or the person stops it.
+ * queues it until a tool result): `at`, when the last came; `count`, how many came this turn (each
+ * signal's number); `covered`, how many of them a delivered steer answered; `listener`, the running
+ * prompt's, which opens a steer point for a signal not yet covered. Kept until the turn ends or the
+ * person stops it.
  */
-type SteerSignal = { at: number; pending: boolean; listener?: (() => void) | undefined };
+type SteerSignal = { at: number; count: number; covered: number; listener?: ((count: number) => void) | undefined };
 
 /**
  * A conversation's Claude Code task list as the router last set it with TaskCreate / TaskUpdate: agy's
@@ -94,30 +96,43 @@ export class AgyPool {
    */
   steerSignal(key: string): boolean {
     if (!this.locks.has(key)) return false;
-    const signal = this.steers.get(key) ?? { at: 0, pending: false };
+    const signal = this.steers.get(key) ?? { at: 0, count: 0, covered: 0 };
     signal.at = Date.now();
-    signal.pending = true;
+    signal.count++;
     this.steers.set(key, signal);
-    signal.listener?.();
+    signal.listener?.(signal.count);
     return true;
   }
 
   /**
-   * The running prompt listens for steer signals: `listener` is called for each one (and at once for one
-   * already pending). Returns how to stop listening.
+   * The running prompt listens for steer signals: `listener` is called with each one's number (and at
+   * once for the newest, when some are not yet covered). Returns how to stop listening.
    */
-  steerListen(key: string, listener: () => void): () => void {
-    const signal = this.steers.get(key) ?? { at: 0, pending: false };
+  steerListen(key: string, listener: (count: number) => void): () => void {
+    const signal = this.steers.get(key) ?? { at: 0, count: 0, covered: 0 };
     this.steers.set(key, signal);
     signal.listener = listener;
-    if (signal.pending) listener();
+    if (signal.count > signal.covered) listener(signal.count);
     return () => { if (signal.listener === listener) signal.listener = undefined; };
   }
 
-  /** A steer point went out: the signals so far are answered by it. */
-  steerTaken(key: string): void {
+  /** How many signals came during the conversation's running turn. */
+  steerCount(key: string): number {
+    return this.steers.get(key)?.count ?? 0;
+  }
+
+  /** How many of them a delivered steer answered: a signal numbered above this still opens a steer point. */
+  steerCovered(key: string): number {
+    return this.steers.get(key)?.covered ?? 0;
+  }
+
+  /**
+   * A steer was delivered from a request whose response ended when `upTo` signals had come: Claude Code
+   * handed over every message queued by then. A later one may not be in it and still opens a point.
+   */
+  steerCover(key: string, upTo: number): void {
     const signal = this.steers.get(key);
-    if (signal) signal.pending = false;
+    if (signal) signal.covered = Math.max(signal.covered, upTo);
   }
 
   /** Whether the person queued a message during the conversation's running turn (a "send now" may follow). */
