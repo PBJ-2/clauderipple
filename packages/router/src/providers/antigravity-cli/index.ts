@@ -2430,16 +2430,19 @@ export class AntigravityAgentAdapter {
         // no earlier turn arrives joined with the person's message: agy is told only theirs. The same
         // shape after a compaction agy did not write (Claude compacted) is told as a summary below.
         const opening = !work.history.length ? compactedOpening(json.messages) : undefined;
+        // A worker notification Claude Code joined to its summary: agy is told the router's words for the
+        // reports (`work.task`), never the plugin's framed message as the person's words.
+        const notified = "notified" in work && !!work.notified?.length;
         if (binding && !resuming && binding.compacted && binding.cwd === cwd && binding.historyDigest !== null && continuesCompaction(opening ? [opening.summary] : work.history, binding.compacted, binding.chain)) {
           afterCompaction = " after agy's compaction";
-          openingTask = opening?.task;
+          openingTask = opening ? (notified ? work.task : opening.task) : undefined;
         }
         // Anything else that differs from what the bound session holds (a rewind or an edit, another
         // model's turns, a cut turn, a compaction on Claude Code's side, another folder) continues the
         // same session with the router's note of what changed (`continuation`); it never replays.
         changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history, opening) : undefined;
         // Told the summary, agy is handed the person's message alone as the task.
-        if (changed && opening) openingTask = opening.task;
+        if (changed && opening) openingTask = notified ? work.task : opening.task;
         continuing = !!binding;
         // The bound session is claimed (its digest cleared) only right before the prompt goes out, so a
         // setup that fails first (a stalled resume, a sign-in refusal) leaves the conversation

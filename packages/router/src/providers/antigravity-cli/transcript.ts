@@ -362,10 +362,11 @@ const PLUGIN_FRAME = /^The ripple plugin sent a message:[ \t]*\n?/;
  * The paragraph Claude Code puts after a plugin's message (2.1.339, measured 2026-12-11 with an isolated
  * `claude -p` and a recording endpoint: "\n\nThis is how Claude Code surfaces a prompt a plugin submits between
  * turns — it starts this turn in the user's place. Address the message above."). Claude Code's own words, never
- * agy's: it is dropped after the router's closing tag. Only a paragraph opening with Claude Code's own "This is how
- * Claude Code" goes, so a person who pastes a notification and asks about it below keeps their question.
+ * agy's: it is dropped after the router's closing tag. Only that one-line paragraph, opening with Claude Code's own
+ * "This is how Claude Code" and ending the message, goes, so a person who pastes a notification and asks about it
+ * below keeps their question (and anything after a blank line keeps the message from being a notification).
  */
-const PLUGIN_FRAME_TAIL = new RegExp(`(</${NOTICE_TAG}>)\\n\\nThis is how Claude Code [\\s\\S]*$`);
+const PLUGIN_FRAME_TAIL = new RegExp(`(</${NOTICE_TAG}>)\\n\\nThis is how Claude Code [^\\n]*$`);
 
 /**
  * The mod's worker notification when a user message is exactly that and nothing else: Claude Code's frame
@@ -373,20 +374,40 @@ const PLUGIN_FRAME_TAIL = new RegExp(`(</${NOTICE_TAG}>)\\n\\nThis is how Claude
  * person typed, quoted or pasted, alone or among their words, is not one (red-team 2026-12-11: quoting a
  * notification swallowed the person's message).
  */
-function framedNotice(message: Message | undefined): { jobs: string[]; text: string } | undefined {
+function framedNotice(message: Message | undefined): FramedNotice | undefined {
   if (message?.role !== "user") return undefined;
   const blocks = blocksOf(message.content);
   if (blocks.some((block) => block.type !== "text")) return undefined;
-  const text = textOf(message).replace(REMINDER, "").trim();
+  const whole = framedText(textOf(message));
+  if (whole) return whole;
+  // After a compaction that kept no message verbatim, Claude Code joins its summary message and the next user
+  // message into one (`compactedOpening`): the summary's own text block first, then the plugin's framed message.
+  // Only Claude Code's summary, opening its block, is such a prefix; the rest must be the framed notification
+  // whole, so the person's typed text still never parses (red-team round 2, 2026-12-11: such a notification
+  // went to agy as the person's words, Claude Code's frame and paragraph included).
+  const first = blocks.findIndex((block) => typeof block.text === "string" && !!userText(block.text));
+  if (first < 0 || !CLAUDE_SUMMARY_OPENING.test(userText((blocks[first] as { text: string }).text))) return undefined;
+  const rest = framedText(blocks.slice(first + 1).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
+  const summary = rest ? normaliseMessage({ role: "user", content: blocks.slice(0, first + 1) }) : undefined;
+  return rest && summary ? { ...rest, summary } : undefined;
+}
+
+/** A worker notification and, when Claude Code joined it to its compaction summary, that summary. */
+type FramedNotice = { jobs: string[]; text: string; summary?: Turn };
+
+/** Claude Code's frame for this plugin's message, then the router's tag spanning the rest (reminders aside). */
+function framedText(raw: string): { jobs: string[]; text: string } | undefined {
+  const text = raw.replace(REMINDER, "").trim();
   const frame = PLUGIN_FRAME.exec(text);
   return frame ? noticeIn(text.slice(frame[0].length).replace(PLUGIN_FRAME_TAIL, "$1")) : undefined;
 }
 
 /**
  * The mod's notification of finished workers in the request's newest user message (`WorkerBridge.offer`):
- * the jobs it names. Claude Code's frame around a plugin's message is not part of it.
+ * the jobs it names. Claude Code's frame around a plugin's message is not part of it, nor the compaction
+ * summary Claude Code may have joined it to (`summary`).
  */
-export function workerNoticeOf(messages: unknown): { jobs: string[]; text: string } | undefined {
+export function workerNoticeOf(messages: unknown): FramedNotice | undefined {
   if (!Array.isArray(messages)) return undefined;
   return framedNotice(messages[newestUserIndex(messages)] as Message | undefined);
 }
@@ -396,7 +417,7 @@ function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly 
   const m = message as Message | null;
   // A worker notification the mod submitted: the router's own words inside it, never Claude Code's frame.
   const notice = m ? framedNotice(m) : undefined;
-  if (notice) return { role: "user", text: notice.text };
+  if (notice) return { role: "user", text: notice.summary ? `${notice.summary.text}\n\n${notice.text}` : notice.text };
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.
   if (m?.role === "system") {
@@ -469,6 +490,8 @@ export function historyDigestUnder(version: number, messages: unknown): string |
  * context. The summary below covers the earlier portion of the conversation.").
  */
 const COMPACTED = /\bThis session is being continued from a previous conversation that ran out of context\b/;
+/** Claude Code's summary message as it opens (its own words, first in its block). */
+const CLAUDE_SUMMARY_OPENING = /^This session is being continued from a previous conversation that ran out of context\b/;
 
 /** Whether a history begins after a Claude Code compaction (its summary is one of the first user turns). */
 export function compactedHistory(history: readonly Turn[]): boolean {
