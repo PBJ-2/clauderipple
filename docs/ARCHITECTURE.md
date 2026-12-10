@@ -3247,7 +3247,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   plan. Go ahead and implement it." (with the person's edited plan when they changed it), streaming into
   the result's response; sent back with feedback → agy prompted in plan mode "I'm not approving the plan
   yet. My feedback: … Revise the plan.", whose new plan is a new card; refused with nothing to say → the
-  turn ends with an empty `end_turn`, agy not prompted. Esc and new words (or any other message) withdraw
+  turn ends with an empty `end_turn`, agy not prompted. **Only the person's own words are feedback**
+  (`planVerdict`): the message after Claude Code's "the user said:", or a bare refusal text (the app's
+  and the phone's cards send the person's message alone) unless it reads as Claude Code's or a host's
+  own — a `<tool_use_error>` / leading tag, `Error…`, "Permission to use … has been denied…", "Hook …",
+  `[Request interrupted…`, and the phone's "The user denied this from their phone." (its blank-feedback
+  denial) or "This permission request expired before anyone answered." — which counts as no feedback
+  and ends the turn; `<system-reminder>` blocks are dropped first (red-team 2026-12-10: an unknown
+  ExitPlanMode error went to agy verbatim, and the phone's blank denial was sent as feedback). Esc and new words (or any other message) withdraw
   it as a question; the new message tells agy "I didn't approve your plan." before the person's words.
   A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
   or answers the empty end without running agy. Resends, digest and the replay transcript work as for

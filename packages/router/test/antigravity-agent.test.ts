@@ -3228,6 +3228,25 @@ test("plan card helpers: Claude Code's plan file, the card's calls, the person's
   assert.equal(userFacingPlan({ Path: brainFile.replace("implementation_plan", "walkthrough"), Content: PLAN_V1 }), undefined);
 });
 
+test("a plan refusal forwards only the person's own words: the phone's blank denial and Claude Code's or a host's error text are no feedback", () => {
+  const none = { kind: "rejected" };
+  // The phone's own sentences when the person left the feedback blank, or nobody answered.
+  assert.deepEqual(planVerdict({ text: "The user denied this from their phone.", isError: true }, PLAN_V1), none);
+  assert.deepEqual(planVerdict({ text: "This permission request expired before anyone answered.", isError: true }, PLAN_V1), none);
+  // Claude Code's own error and refusal texts.
+  for (const text of [
+    "<tool_use_error>Error: No such tool available: ExitPlanMode</tool_use_error>",
+    "<tool_use_error>InputValidationError: ExitPlanMode failed due to the following issue:\nAn unexpected parameter `plan` was provided</tool_use_error>",
+    "Permission to use ExitPlanMode has been denied because Claude Code is running in don't ask mode.",
+    "Error: plan file not found",
+    "Hook PreToolUse:ExitPlanMode denied this tool",
+    "<system-reminder>Plan mode is active.</system-reminder>",
+  ]) assert.deepEqual(planVerdict({ text, isError: true }, PLAN_V1), none, text);
+  // The person's message, as the app's and the phone's cards send it (the whole result), and after "the user said:".
+  assert.deepEqual(planVerdict({ text: "Keep the old API", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Keep the old API" });
+  assert.deepEqual(planVerdict({ text: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nUse SQLite", isError: true }, PLAN_V1), { kind: "rejected", feedback: "Use SQLite" });
+});
+
 test("agy's plan becomes Claude Code's plan approval card; approval leaves plan mode and the same agy session implements it", async () => {
   const { adapter, pool, store } = planRig();
   const cwd = workdir();

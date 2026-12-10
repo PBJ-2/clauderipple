@@ -224,6 +224,22 @@ const APPROVED = /^User has approved your plan\b/;
 const APPROVED_PLAN = /\n## Approved Plan:\n([\s\S]*)$/;
 const SAID = /the user said:\s*\n?([\s\S]*)$/;
 const REJECTED = /^The user doesn't want to (?:proceed with this tool use|take this action right now)\b/;
+const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+/**
+ * Error texts that are not the person's words: Claude Code's own (tool errors in tags, refusals by rule,
+ * mode or hook, its interrupt note) and the phone's (packages/remote: the denial it sends when the person
+ * left the feedback blank, and its expiry). None of them may reach agy.
+ */
+const NOT_THE_PERSON = [
+  /^<[a-z_][\w-]*>/i,
+  /<\/?(?:tool_use_error|system-reminder)>/,
+  /^\[Request interrupted/,
+  /^Error\b/i,
+  /^Permission to use \S+ has been denied\b/,
+  /^Hook \S+ /,
+  /^The user denied this from their phone\.$/,
+  /^This permission request expired before anyone answered\.$/,
+];
 
 /**
  * ExitPlanMode's result as the person's verdict. Approved (measured on 2.1.339): "User has approved
@@ -232,17 +248,24 @@ const REJECTED = /^The user doesn't want to (?:proceed with this tool use|take t
  * with the person's message (measured through the permission-prompt tool), or Claude Code's own
  * refusal ("The user doesn't want to proceed with this tool use. …", feedback after "the user said:").
  * `written` is the plan the card showed.
+ *
+ * Only the person's own words are feedback (they go to agy). A refusal from the app's or the phone's
+ * card is the person's message alone (measured through the permission-prompt tool), so a bare text is
+ * theirs unless it reads as Claude Code's or a host's own (`NOT_THE_PERSON`): such a refusal has no
+ * feedback, and the turn ends.
  */
 export function planVerdict(result: { text: string; isError: boolean } | undefined, written: string): PlanVerdict {
   if (!result) return { kind: "rejected" };
-  const text = result.text.trim();
+  const text = result.text.replace(REMINDERS, "").trim();
   if (!result.isError && APPROVED.test(text)) {
     const approved = APPROVED_PLAN.exec(result.text)?.[1]?.trim();
     return approved && approved !== written.trim() ? { kind: "approved", edited: approved } : { kind: "approved" };
   }
-  const said = SAID.exec(text)?.[1]?.trim();
-  if (said) return { kind: "rejected", feedback: said };
-  if (!text || REJECTED.test(text) || /^\[Request interrupted/.test(text)) return { kind: "rejected" };
+  if (REJECTED.test(text)) {
+    const said = SAID.exec(text)?.[1]?.trim();
+    return said && !NOT_THE_PERSON.some((pattern) => pattern.test(said)) ? { kind: "rejected", feedback: said } : { kind: "rejected" };
+  }
+  if (!text || NOT_THE_PERSON.some((pattern) => pattern.test(text))) return { kind: "rejected" };
   return { kind: "rejected", feedback: text };
 }
 
