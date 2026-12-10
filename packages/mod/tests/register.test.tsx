@@ -2517,6 +2517,7 @@ for (const [name, patch] of [['keep-warm on', { keepWarm: true }], ['keep-warm o
     on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: USAGE } }))
     on('session.compact', () => { core++; return { messages: MESSAGES } })
     await start($)
+    b.setModel('agy-gemini-4-neon@high')
     await step($, 'agy-gemini-4-neon@high')
     await complete($)
     for (let i = 0; i < 54; i++) await b.clock.advance(60000)
@@ -2535,6 +2536,28 @@ for (const [name, patch] of [['keep-warm on', { keepWarm: true }], ['keep-warm o
   })
 }
 
+// The session's current model decides, not the one the last turn cached: native Claude picked after an agy turn compacts as usual.
+test('idle compaction proceeds once native Claude is picked after an agy turn, with keep-warm off', async ($, on) => {
+  const b = boundaries(on, { keepWarm: false }, { tokens: 220000 })
+  http(on)
+  judgeStub(on)
+  stepStub(on)
+  let core = 0
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: USAGE } }))
+  on('session.compact', () => { core++; return { messages: MESSAGES } })
+  await start($)
+  b.setModel('agy-gemini-4-neon@high')
+  await step($, 'agy-gemini-4-neon@high')
+  await complete($)
+  b.setModel('claude-opus-5-5')
+  for (let i = 0; i < 54; i++) await b.clock.advance(60000)
+  expect('skip' in await precompute($)).toBe(false)
+  expect(core).toBe(1)
+  b.setModel('agy-gemini-4-neon@high@work')
+  expect('skip' in await precompute($)).toBe(true)
+  expect(core).toBe(1)
+})
+
 test('keep-warm does not ping an Antigravity agent session', async ($, on) => {
   const b = boundaries(on, { keepWarm: true }, { tokens: 220000 })
   http(on)
@@ -2543,6 +2566,7 @@ test('keep-warm does not ping an Antigravity agent session', async ($, on) => {
   let forks = 0
   on('model.fork', () => { forks++; return { value: { isAnswered: true, text: 'ok', usage: USAGE } } })
   await start($)
+  b.setModel('agy-gemini-4-neon')
   await step($, 'agy-gemini-4-neon')
   await complete($)
   for (let i = 0; i < 3375; i++) await b.clock.advance(1000)

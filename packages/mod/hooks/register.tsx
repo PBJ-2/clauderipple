@@ -1153,7 +1153,11 @@ async function keepWarmOn($: EngineInterface, s: Settings): Promise<boolean> {
 }
 /** Whether this chat's model is an Antigravity agent, which keeps its own context (no Anthropic cache to warm). */
 async function onAgyModel($: EngineInterface): Promise<boolean> {
-  return isAgyModel(await read($, modelIs) ?? await $.session.model())
+  // The session's current model decides (the one the band and judge read): the cached one is the previous turn's,
+  // and a pick of native Claude after an agy turn must not keep reading as agy. It is only the fallback.
+  let current: string | null | undefined
+  try { current = await $.session.model() } catch { current = null }
+  return isAgyModel(current || await read($, modelIs))
 }
 /** Returns the new state and whether Settings agree with it, so a reply can say what a new chat will do. */
 async function toggleWarm($: EngineInterface): Promise<{ on: boolean, followsSettings: boolean }> {
