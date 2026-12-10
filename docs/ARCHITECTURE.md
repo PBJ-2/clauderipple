@@ -2905,7 +2905,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   found in its binary (only its "has no <summary> block" failure), so it is not relied on. No summary
   request goes to agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
   head}` — the chain digest of the summarised part, of all the session held, and the summary's opening
-  (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). On a
+  (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). Known
+  limit, rare and not fixed: a very short custom `/compact` summary can match an older record's opening
+  after the person switches models. On a
   15-turn, 30k-token conversation `/compact` took 9.7 s with 2,768 output tokens; Claude Code's prompt
   in the same session took 17.3 s with 5,212, for a summary of the same substance (the comparison is in
   `ClaudeRipple-QA-data/antigravity-agent-2026-12-09/compaction-quality.md`). **When it gives none**
