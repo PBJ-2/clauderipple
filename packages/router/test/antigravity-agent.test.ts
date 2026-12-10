@@ -345,7 +345,8 @@ const worktreeEnvironment = (dir: string | null) => ({ role: "system", content: 
   " - This is a git worktree — an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root.",
   " - Is a git repository: true",
   ...(dir ? [" - Additional working directories:", `  - ${dir}`] : []),
-  " - Platform: darwin",
+  // The router host's own platform: another computer's session is refused (audit 2026-12-11), and CI runs on Linux.
+  ` - Platform: ${process.platform}`,
 ].join("\n") }] });
 
 /** A real git checkout under the test root with one linked worktree (whose `.git` is a file). */
