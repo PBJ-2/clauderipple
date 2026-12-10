@@ -343,3 +343,17 @@ test("result shaping keeps the tool's content and drops the app's sentences to i
     "The app could not do it: Error: base_version is not the live version.");
   assert.deepEqual(leadingJson("[1,{\"a\":\"]\"}] tail"), { value: [1, { a: "]" }], rest: "tail" });
 });
+
+test("start_session reports only the id of the app's own success sentence, never one a title quotes", () => {
+  const start = relayToolOf("mcp__ccd_session__start_session")!;
+  const shaped = (text: string): string => relayAnswer(start, "mcp__ccd_session__start_session", { toolUseId: "x", isError: false, text }).text;
+  // The title names an existing session's id: the new session's own id is the one reported.
+  assert.equal(shaped("Started session \"Redo session_id: local_old\" (session_id: local_new, name: redo-local-old). It runs on its own; you get a note here when its turn ends."),
+    "Started \"Redo session_id: local_old\" (session_id: local_new, name: redo-local-old). It works on its own; this conversation is told when its turn ends.");
+  // No success sentence of the app's: the tool's text as it is, no id made up from it.
+  const other = "Could not start: the folder session_id: local_old is busy.";
+  assert.equal(shaped(other), other);
+  // Two success sentences in one answer name no one session.
+  const twice = "Started session \"A\" (session_id: local_a). It runs on its own; you get a note here when its turn ends. Started session \"B\" (session_id: local_b). It runs on its own; you get a note here when its turn ends.";
+  assert.equal(shaped(twice), twice);
+});

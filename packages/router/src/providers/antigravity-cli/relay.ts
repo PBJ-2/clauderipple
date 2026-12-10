@@ -129,7 +129,11 @@ function pick(value: unknown, fields: readonly (string | readonly [string, strin
 const json = (value: unknown): string => JSON.stringify(value, null, 1);
 const UNREAD = "The app answered in a form the router does not pass on; the call itself went through.";
 
-const ARTIFACT_FIELDS = ["slug", "version", "url", "title", ["read", "shared_with"], "appliedOver", "seq"] as const;
+/** start_session's success sentence: its opening, and the id with the app's whole closing phrase after the title. */
+const STARTED_HEAD = "Started session \"";
+const STARTED = /\(session_id: (local_[\w-]{1,94})(?:, name: ([a-z0-9-]{1,40}))?\)\. It runs on its own; you get a note here when its turn ends\./g;
+
+const ARTIFACT_FIELDS =["slug", "version", "url", "title", ["read", "shared_with"], "appliedOver", "seq"] as const;
 
 const TOOLS: readonly RelayTool[] = [
   {
@@ -273,11 +277,18 @@ const TOOLS: readonly RelayTool[] = [
       return { real, input: { initiation: "user_asked", title: title.slice(0, 60), prompt: task, background, context: "fresh", ...(folder ? { cwd: folder } : {}) } };
     },
     shape(_real, text) {
-      const id = /session_id: ([\w-]+)/.exec(text)?.[1];
-      if (!id) return UNREAD;
-      const name = /\bname: ([\w-]+)/.exec(text)?.[1];
-      const title = /Started session "((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
-      return `Started${title ? ` "${title}"` : ""} (session_id: ${id}${name ? `, name: ${name}` : ""}). It works on its own; this conversation is told when its turn ends.`;
+      // The app's success sentence (packages/mod/hooks/desktop-create.ts, `STARTED`): `Started session
+      // "<title>" (session_id: local_…[, name: …]). It runs on its own; you get a note here when its turn
+      // ends.` The title is the caller's words and may itself hold `session_id: local_…`, so only the id
+      // followed by the app's whole closing phrase counts, once (red-team 2026-12-10). Anything else is
+      // the tool's text as it is.
+      if (!text.startsWith(STARTED_HEAD)) return cut(text);
+      const found = [...text.matchAll(STARTED)];
+      if (found.length !== 1) return cut(text);
+      const [match] = found as [RegExpExecArray];
+      const before = text.slice(STARTED_HEAD.length, match.index);
+      const title = before.endsWith("\" ") ? before.slice(0, -2) : undefined;
+      return `Started${title ? ` "${title}"` : ""} (session_id: ${match[1]}${match[2] ? `, name: ${match[2]}` : ""}). It works on its own; this conversation is told when its turn ends.`;
     },
   },
   {
