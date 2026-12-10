@@ -171,7 +171,21 @@ function readTranscript(file: string, was: Transcript | undefined): Transcript |
   return t;
 }
 
-type ChildCache = { transcript?: Transcript | undefined; spawnedAt: number };
+/**
+ * What is known of one spawn record, by its file: when it appeared (`spawnedAt`, the file's mtime when
+ * first seen), its child's id and descriptor (read once), its transcript as read so far, and, once the
+ * child is no longer running, its finished record (`final`) with the transcript size it was read at:
+ * a finished child is not read again unless its transcript grows (agy woke it again) or its parent's
+ * session is reopened.
+ */
+type ChildCache = {
+  parent: string;
+  spawnedAt: number;
+  spawn?: { id: string; role: string; typeName: string };
+  transcript?: Transcript | undefined;
+  final?: NativeSubagent;
+  finalSize?: number;
+};
 
 /** The parent's messages: what each child said last, and when agy stopped them all. */
 function parentMessages(dir: string): { said: Map<string, { text: string; at: number }>; stoppedAt?: number } {
@@ -212,6 +226,7 @@ type Parent = { id: string; provider: string; brain: string; endedAt?: number };
  */
 export class NativeSubagentWatch {
   private readonly owners = new Map<string, Parent[]>();
+  /** Spawn records by file path. */
   private readonly children = new Map<string, ChildCache>();
 
   /** agy session `parent` (provider `provider`, brain folder `brain`) started a subagent for Claude Code session `owner`. */
@@ -225,6 +240,8 @@ export class NativeSubagentWatch {
     }
     const known = list.find((p) => p.id === parent);
     if (known) {
+      // A session reopened: its children's states are read again.
+      if (known.endedAt !== undefined) for (const cache of this.children.values()) if (cache.parent === parent) delete cache.final;
       delete known.endedAt;
       return;
     }
@@ -248,33 +265,62 @@ export class NativeSubagentWatch {
   list(owner: string): NativeSubagent[] {
     const parents = this.owners.get(owner);
     if (!parents?.length) return [];
+    // Every spawn record, by when it appeared: only the newest MAX_LISTED are read at all.
+    const found: { parent: Parent; file: string; cache: ChildCache }[] = [];
+    for (const parent of parents) {
+      const dir = path.join(parent.brain, parent.id, ".system_generated", "subagents");
+      let names: string[] = [];
+      try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { continue; }
+      for (const name of names) {
+        const file = path.join(dir, name);
+        let cache = this.children.get(file);
+        if (!cache) {
+          let spawnedAt = Date.now();
+          try { spawnedAt = fs.statSync(file).mtimeMs; } catch { /* just written */ }
+          cache = { parent: parent.id, spawnedAt };
+          this.children.set(file, cache);
+          if (this.children.size > MAX_OWNERS * MAX_LISTED) this.children.delete(this.children.keys().next().value!);
+        }
+        found.push({ parent, file, cache });
+      }
+    }
+    const newest = found.sort((a, b) => b.cache.spawnedAt - a.cache.spawnedAt).slice(0, MAX_LISTED);
     const out: NativeSubagent[] = [];
-    for (const parent of parents) out.push(...this.read(parent));
+    for (const parent of parents) {
+      const mine = newest.filter((entry) => entry.parent === parent);
+      if (mine.length) out.push(...this.read(parent, mine));
+    }
     return out.sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_LISTED);
   }
 
-  private read(parent: Parent): NativeSubagent[] {
+  private read(parent: Parent, entries: readonly { file: string; cache: ChildCache }[]): NativeSubagent[] {
     const generated = path.join(parent.brain, parent.id, ".system_generated");
-    let names: string[] = [];
-    try { names = fs.readdirSync(path.join(generated, "subagents")).filter((n) => n.endsWith(".json")); } catch { return []; }
-    if (!names.length) return [];
-    const { said, stoppedAt } = parentMessages(path.join(generated, "messages"));
+    // The parent's messages are read only when a child still needs them (one not finished).
+    let messages: ReturnType<typeof parentMessages> | undefined;
     const out: NativeSubagent[] = [];
-    for (const name of names) {
-      const file = path.join(generated, "subagents", name);
-      const spawn = readJson(file);
-      const id = str(spawn?.conversationId);
-      if (!spawn || !id || !ID.test(id)) continue;
-      const descriptor = asObject(spawn.subagentDescriptor);
-      let cache = this.children.get(id);
-      if (!cache) {
-        let spawnedAt = Date.now();
-        try { spawnedAt = fs.statSync(file).mtimeMs; } catch { /* just written */ }
-        cache = { spawnedAt };
-        this.children.set(id, cache);
-        if (this.children.size > MAX_OWNERS * MAX_LISTED) this.children.delete(this.children.keys().next().value!);
+    for (const { file, cache } of entries) {
+      if (!cache.spawn) {
+        const spawn = readJson(file);
+        const id = str(spawn?.conversationId);
+        if (!spawn || !id || !ID.test(id)) continue;
+        const descriptor = asObject(spawn.subagentDescriptor);
+        cache.spawn = { id, role: bound(str(descriptor?.role) ?? "", 200), typeName: bound(str(descriptor?.typeName) ?? "", 80) };
       }
-      cache.transcript = readTranscript(path.join(parent.brain, id, ".system_generated", "logs", "transcript_full.jsonl"), cache.transcript);
+      const { id, role, typeName } = cache.spawn;
+      const transcriptFile = path.join(parent.brain, id, ".system_generated", "logs", "transcript_full.jsonl");
+      if (cache.final) {
+        // Finished: its record stands while its transcript stays as it was read.
+        let size = 0;
+        try { size = fs.statSync(transcriptFile).size; } catch { /* none, as when it finished without one */ }
+        if (size === cache.finalSize) {
+          out.push(cache.final);
+          continue;
+        }
+        delete cache.final;
+      }
+      messages ??= parentMessages(path.join(generated, "messages"));
+      const { said, stoppedAt } = messages;
+      cache.transcript = readTranscript(transcriptFile, cache.transcript);
       const t = cache.transcript;
       const lastAt = Math.round(t?.mtimeMs || cache.spawnedAt);
       let state: NativeSubagentState = t?.idle ? "done" : "running";
@@ -289,12 +335,12 @@ export class NativeSubagentWatch {
       const message = said.get(id);
       const report = message && message.text.trim() ? message.text : t?.words;
       const split = t?.model ? splitAgyModel(t.model) : undefined;
-      out.push({
+      const record: NativeSubagent = {
         id,
         parent: parent.id,
         provider: parent.provider,
-        role: bound(str(descriptor?.role) ?? "", 200),
-        typeName: bound(str(descriptor?.typeName) ?? "", 80),
+        role,
+        typeName,
         ...(split ? { model: split.model, ...(split.effort ? { effort: split.effort } : {}) } : {}),
         state,
         startedAt: Math.round(Math.min(cache.spawnedAt, t?.firstAt ?? Infinity)),
@@ -303,7 +349,16 @@ export class NativeSubagentWatch {
         ...(state === "running" && t?.step ? { step: t.step } : {}),
         ...(t?.prompt ? { prompt: t.prompt } : {}),
         ...(report?.trim() ? { report: bound(report, REPORT_MAX) } : {}),
-      });
+      };
+      // A transcript read only in part (over READ_CHUNK) is not finished being read.
+      if (state !== "running" && t && t.offset === t.size) {
+        cache.final = record;
+        cache.finalSize = t.size;
+      } else if (state !== "running" && !t) {
+        cache.final = record;
+        cache.finalSize = 0;
+      }
+      out.push(record);
     }
     return out;
   }

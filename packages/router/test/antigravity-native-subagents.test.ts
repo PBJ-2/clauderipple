@@ -220,6 +220,45 @@ test("a stop notice from before a child was spawned does not mark it stopped", (
   assert.equal(watch.list("s-1")[0]?.state, "stopped");
 });
 
+test("finished children are not read again each poll, and only the newest 24 spawn records are read at all", () => {
+  const watch = new NativeSubagentWatch();
+  watch.note("s-1", PARENT, "agy", brain);
+  const base = Date.now() / 1000 - 1000;
+  const ids: string[] = [];
+  for (let i = 0; i < 26; i++) {
+    const id = `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, "0")}`;
+    ids.push(id);
+    spawnChild(PARENT, id, `Child ${i}`);
+    fs.utimesSync(path.join(brain, PARENT, ".system_generated", "subagents", `${id}.json`), base + i, base + i);
+    step(id, FIRST);
+    step(id, { ...IDLE, content: `report ${i}` });
+  }
+  const reads: string[] = [];
+  const original = fs.readFileSync;
+  (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = ((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    reads.push(String(file));
+    return (original as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.readFileSync;
+  try {
+    const first = watch.list("s-1");
+    assert.equal(first.length, 24);
+    assert.ok(first.every((rec) => rec.state === "done"));
+    const spawnReads = reads.filter((file) => file.includes(`${path.sep}subagents${path.sep}`));
+    assert.equal(spawnReads.length, 24, "only the newest 24 spawn records are read");
+    assert.ok(!spawnReads.some((file) => file.includes(ids[0]!) || file.includes(ids[1]!)), "the two oldest are not read");
+    reads.length = 0;
+    const second = watch.list("s-1");
+    assert.deepEqual(second, first);
+    assert.deepEqual(reads, [], "a finished child's records are not read again");
+    // Woken again (its transcript grew): read again.
+    step(ids[25]!, { ...CALL, step_index: 6 });
+    const third = watch.list("s-1");
+    assert.equal(third.find((rec) => rec.id === ids[25])?.state, "running");
+  } finally {
+    (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = original;
+  }
+});
+
 test("agy's model ids split from their thought level", () => {
   assert.deepEqual(splitAgyModel("gemini-4-hydrogen-low"), { model: "gemini-4-hydrogen", effort: "low" });
   assert.deepEqual(splitAgyModel("gemini-4-neon-xhigh"), { model: "gemini-4-neon", effort: "xhigh" });
