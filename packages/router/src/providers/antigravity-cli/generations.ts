@@ -266,6 +266,98 @@ function readCalls(file: string, floor: number, seen: ReadonlySet<number>): Read
   }
 }
 
+// ---- agy's own compaction summary ---------------------------------------------------------------
+//
+// agy's `/compact` (agy 1.5.27 over ACP, measured 2026-12-10 on Gemini 4 Hydrogen) streams no text but
+// writes one step when it is done: `step_type` 23, status 3, whose `step_payload` holds under field 30
+// the summary agy wrote of its conversation (30.5: text from "<summary>" to "</summary>") and the
+// person's requests agy keeps beside it (30.30, repeated, oldest first, each a message whose field 1
+// is the request's text; the `/compact` itself is the last). agy goes on from those two.
+
+/** What agy's `/compact` left: its summary and the requests it kept, oldest first. */
+export type AgyCheckpoint = { summary: string; requests: string[] };
+
+/** The highest step index of a session's database (-1 for none); undefined when it cannot be read now. */
+export function agyLastStep(file: string): number | undefined {
+  try {
+    return highestStep(file);
+  } catch {
+    return undefined;
+  }
+}
+
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+/** A protobuf string field as text; null when it is absent or not UTF-8. */
+function textField(fields: Fields, field: number): string | null {
+  const value = fields.get(field)?.at(-1);
+  if (!(value instanceof Uint8Array)) return null;
+  try {
+    return utf8.decode(value);
+  } catch {
+    return null;
+  }
+}
+
+/** A compaction step's payload, decoded; a string says why it is not the measured shape. */
+export function decodeCheckpoint(bytes: Uint8Array): AgyCheckpoint | string {
+  const top = protoFields(bytes);
+  const step = top ? message(top, 30) : null;
+  if (!step) return "its payload has no compaction";
+  const summary = textField(step, 5)?.trim();
+  if (!summary) return "its summary is empty";
+  if (!summary.startsWith("<summary>") || !summary.endsWith("</summary>")) return "its summary is not one <summary> block";
+  const requests: string[] = [];
+  for (const entry of step.get(30) ?? []) {
+    const fields = typeof entry === "number" ? null : protoFields(entry);
+    const text = fields ? textField(fields, 1) : null;
+    if (text === null) return "a kept request is not text";
+    requests.push(text);
+  }
+  return { summary, requests };
+}
+
+const NO_STEP = "no compaction step was written";
+const UNFINISHED = "its compaction step is not finished";
+
+/** The newest finished compaction step after step `after`; a string says why there is none to read. */
+function readCheckpoint(file: string, after: number): AgyCheckpoint | string {
+  const db = open(file);
+  try {
+    const row = db.prepare("SELECT idx, status, step_payload FROM steps WHERE step_type = 23 AND idx > ? ORDER BY idx DESC LIMIT 1").get(after) as { status: unknown; step_payload: unknown } | undefined;
+    if (!row) return NO_STEP;
+    if (row.status !== 3) return `${UNFINISHED} (status ${String(row.status)})`;
+    if (!(row.step_payload instanceof Uint8Array)) return "its compaction step has no payload";
+    return decodeCheckpoint(row.step_payload);
+  } catch (error) {
+    throw sqliteFailure(error);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * agy's summary from the `/compact` it just answered: the compaction step written after step `after`.
+ * A read SQLite refuses for now, or a step not there yet, is tried again until `waitMs` has passed; a
+ * string then says why there is none.
+ */
+export async function agyCheckpoint(file: string, after: number, waitMs = 2_000, pollMs = 100): Promise<AgyCheckpoint | string> {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    let why: string;
+    try {
+      const read = readCheckpoint(file, after);
+      if (typeof read !== "string" || (read !== NO_STEP && !read.startsWith(UNFINISHED))) return read;
+      why = read;
+    } catch (error) {
+      if (!(error instanceof Transient)) return String((error as Error).message).slice(0, 200);
+      why = `the database could not be read (${error.message.slice(0, 120)})`;
+    }
+    if (Date.now() >= until) return why;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
 /** One call as the turn reports it: its place in the turn (1-based). */
 export type AgyCall = AgyGeneration & { n: number };
 

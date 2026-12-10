@@ -27,13 +27,13 @@ import { isAcpAuthError, rateLimitEvidence } from "../google/acp-session.ts";
 import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
-import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
+import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type QuestionWait } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, ASK_TOOL, askTool, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, personText, questionReplies, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, personText, questionReplies, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
@@ -516,8 +516,10 @@ export type AgentTimings = {
    */
   compactionWaitMs: number;
   /**
-   * How long agy's own `/compact` may run after an in-session compaction's summary has gone out
-   * (measured in seconds); the conversation stays locked meanwhile, so the person's next message waits.
+   * How long agy's own `/compact` may run. It writes the summary Claude Code waits for (10 s for a
+   * 15-turn, 30k-token conversation, 2026-12-10; Claude's own compactions through the router take 50 to
+   * 125 s), or runs after a summary written on request has gone out; the conversation stays locked
+   * meanwhile, so the person's next message waits.
    */
   compactMs: number;
   /** How long one setup request (`initialize`, `session/new`, a config or mode change) may take before agy is stopped. */
@@ -535,7 +537,7 @@ export type AgentTimings = {
   questionMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 60_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -631,9 +633,13 @@ type PendingQuestion = QuestionWait & {
   answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, response: ElicitResponse): Promise<AgyOutcome> | undefined;
 };
 
-/** What a turn does: Claude Code's compaction, or the person's task with its history. */
+/**
+ * What a turn does: Claude Code's compaction (`compaction`: the router's own summary request over the
+ * transcript, for a throwaway session; `personal`: the person's /compact instructions), or the person's
+ * task with its history.
+ */
 type TurnWork =
-  | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string } }
+  | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
   | { task: string; images: ContentBlock[]; history: Turn[]; who: AgentRequest; resume?: true };
 
 /**
@@ -857,15 +863,18 @@ export class AntigravityAgentAdapter {
     const cli = findAgy(this.cfg.cli);
     const history = historyOf(json.messages);
     if (who.compaction) {
-      // Claude Code's own summary request (its prompt and any /compact argument). When the
-      // conversation's agy session holds what it summarises, agy writes the summary in that session
-      // and then compacts it itself (`/compact`); otherwise the conversation goes as text to a
-      // throwaway session, and the next turn, whose history now starts with the summary, replays.
+      // Claude Code's own summary request. Its prompt never reaches agy (`summaryRequest`): only the
+      // person's /compact argument does. When the conversation's agy session holds all it summarises,
+      // agy's own `/compact` writes the summary; when it holds it but Claude Code summarises only an
+      // older part, agy writes it there on the router's request, then compacts; otherwise
+      // the conversation goes as text to a throwaway session, and the next turn, whose history now
+      // starts with the summary, replays.
       const parts = compactionParts(json.messages);
+      const personal = personCompactInstructions(parts?.instruction ?? task ?? "");
       // Written from the split parts: when Claude Code merged the person's last message with its
-      // instruction, that message belongs to the transcript and the instruction follows it.
-      const prompt = parts ? compactionPrompt(parts.prefix, parts.instruction) : compactionPrompt(history, task ?? "");
-      return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}) }, who.onCall);
+      // instruction, that message belongs to the transcript.
+      const prompt = compactionPrompt(parts ? parts.prefix : history, personal);
+      return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}), ...(personal ? { personal } : {}) }, who.onCall);
     }
     return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
   }
@@ -955,18 +964,23 @@ export class AntigravityAgentAdapter {
   /**
    * agy's own compaction of a session (`/compact`, one of the commands agy advertises): measured on agy
    * 1.5.27 over ACP it streams no text, reports usage like a prompt, and the session goes on with its
-   * memory; it takes seconds. It runs while the conversation is locked, so it is bounded by `compactMs`
-   * (not the turn's ten-minute watchdog, which held the person's next message that long): past that it
-   * is cancelled, and a process that does not settle within `settleMs` is stopped.
+   * memory; it takes seconds. It writes its summary to agy's conversation database (`agyCheckpoint`).
+   * `/compact <instructions>` follows them (measured 2026-12-10: "Only keep the project codename" left
+   * a summary of just that, and a one-line reply that is not read): the person's own /compact
+   * instructions go there, whitespace collapsed to one line. It runs while the conversation is locked,
+   * so it is bounded by `compactMs` (not the turn's ten-minute watchdog, which held the person's next
+   * message that long): past that it is cancelled, and a process that does not settle within
+   * `settleMs` is stopped.
    *
    * `lost`: what the session holds is unknown, so it must not be continued — agy was stopped, its
    * process exited or its connection was lost, or the prompt was refused (before or after a cancel)
    * rather than answered. Only an answer (`end_turn`, or another stop reason such as `cancelled`) from a
    * process still running leaves the session known: compacted, or going on uncompacted.
    */
-  private async compactSession(session: AgySession): Promise<{ usage?: RequestUsage; error?: string; lost?: true }> {
+  private async compactSession(session: AgySession, personal?: string): Promise<{ usage?: RequestUsage; error?: string; lost?: true }> {
     session.hooks = { update: () => {}, permission: () => "deny" };
-    const answer = session.prompt([{ type: "text", text: "/compact" }]).then((response) => ({ response }), (error: unknown) => ({ error }));
+    const instructions = personal?.replace(/\s+/g, " ").trim();
+    const answer = session.prompt([{ type: "text", text: instructions ? `/compact ${instructions}` : "/compact" }]).then((response) => ({ response }), (error: unknown) => ({ error }));
     let timer: NodeJS.Timeout | undefined;
     try {
       let outcome = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
@@ -1279,6 +1293,71 @@ export class AntigravityAgentAdapter {
       if (!key) this.pool.hold(session);
       const configured = await session.configure(agyModel, effort, mode, signal);
       if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);
+      /** Usage of agy's own /compact whose summary could not be used: the throwaway that writes it adds to it. */
+      let attempted: RequestUsage | undefined;
+      /** The conversation's session after such a /compact: it still holds the conversation, so the throwaway's summary continues it. */
+      let markAfter: { key: string; sessionId: string; base: string; expect: string } | undefined;
+      // A whole conversation the session holds: agy's own `/compact` (with the person's instructions,
+      // if any) writes the summary, read from agy's database; no summary request goes to agy. Should
+      // that give no summary, the summary is written from the transcript in a throwaway session. An
+      // older part only is not: `/compact` would compact all the session holds.
+      const personal = "compaction" in work ? work.personal : undefined;
+      const db = inSession && compactFrom && !compactFrom.partial && session.sessionId ? agyConversationDb(this.conversations, session.sessionId) : null;
+      const floor = db ? agyLastStep(db) : undefined;
+      if (inSession && key && compactFrom && db && floor !== undefined) {
+        this.log.info(`agy ${this.name}: start ${label}; agy's own /compact model=${agyModel} cwd=${cwd}`);
+        const base = compactFrom.base;
+        const expect = compactFrom.prior.chain?.at(-1) ?? base;
+        watch = this.watchCalls(session, false, onCall);
+        const compacted = await this.compactSession(session, personal);
+        // agy's context after its compaction is unknown until it next reports one.
+        session.used = undefined;
+        const read = compacted.error ?? await agyCheckpoint(db, floor);
+        if (compacted.lost) {
+          // What the session holds is not known: the record claims nothing and the next turn replays.
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+          this.pool.kill(key, session);
+        }
+        if (signal.aborted) {
+          // Claude Code left without a summary: the session holds the same conversation, compacted by
+          // agy or not, so the record stands and the conversation's next turn continues it.
+          if (!compacted.lost) this.pool.done(key, session);
+          return { status: 0, bytes: 0, note: "client closed during agy's own /compact", ...reported(await this.callsOf(watch, compacted.usage), compacted.usage) };
+        }
+        if (typeof read !== "string") {
+          const text = agySummary(read);
+          reply.push(text);
+          const shown = contextUsage(undefined, text, reply.startInput, 0);
+          summaryOut = true;
+          reply.done(shown);
+          // The conversation's next turn, whose history is this summary, continues this session.
+          store.update(key, session.sessionId!, { model, used: undefined, compacted: { base, expect, head: summaryHead(text) } });
+          this.pool.done(key, session);
+          const usage = compacted.usage;
+          const calls = await this.callsOf(watch, usage);
+          return {
+            status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...reported(calls, usage),
+            note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label}; agy's own /compact wrote the summary session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}` : ""} ctx=${shown.ctx}`,
+          };
+        }
+        this.log.warn(`agy ${this.name}: agy's own /compact gave no summary (${read}); the summary is written from the transcript in a throwaway session`);
+        watch?.stop();
+        watch = undefined;
+        attempted = compacted.usage;
+        if (!compacted.lost) {
+          markAfter = { key, sessionId: session.sessionId!, base, expect };
+          this.pool.done(key, session);
+        }
+        inSession = false;
+        key = undefined;
+        compactFrom = undefined;
+        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+        await session.create(signal);
+        turn.id = session.turnId;
+        this.pool.hold(session);
+        await session.configure(agyModel, effort, mode, signal);
+        label = `compaction; agy's own /compact in the conversation's session gave no summary (${read})`;
+      }
       // Claimed before the prompt goes out: a crash from here on leaves a record that never matches.
       // Unsaved, this session is not continued later (`claim`). A continued session whose claim
       // cannot be saved now (the home turned read-only since `touch`) is not prompted at all: its old
@@ -1299,10 +1378,10 @@ export class AntigravityAgentAdapter {
       const task = compaction ? "" : !replay && openingTask ? openingTask : work.task;
       const eager = !compaction && wantsWorkers() ? eagerDelegation(json) : undefined;
       const eagerLine = eager ? eagerDelegationPrompt(eager) : undefined;
-      // In its own session agy is given Claude Code's instruction alone (and where the part it
+      // In its own session agy is given the router's summary request alone (and where the part it
       // summarises ends, when that is not all it holds): it holds the conversation.
       const promptTask = compaction
-        ? (inSession && compactFrom ? inSessionCompactionPrompt(work.parts!.instruction, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
+        ? (inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
         : eagerLine ? (task ? `${eagerLine}\n\n${task}` : eagerLine) : task;
       const text = compaction ? promptTask : replay ? replayPrompt(work.history, promptTask) : promptTask;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
@@ -1461,6 +1540,7 @@ export class AntigravityAgentAdapter {
       if (end.kind === "failed") throw end.error;
       // agy's totals for the turn, less the calls a question card's request already carries on its row.
       let usage = earlier ? remainder(usageOf(end.answer), earlier) : usageOf(end.answer);
+      if (attempted) usage = addUsage(usage, attempted);
       if (key && !compaction) {
         // What Claude Code will send back as the history of its next turn: this one's history, its
         // message and exactly the text streamed (no tool blocks ever), normalised the same way. Its
@@ -1476,6 +1556,12 @@ export class AntigravityAgentAdapter {
       if (signal.aborted) forgetCompaction();
       else summaryOut = true;
       reply.done(shown);
+      if (markAfter && summaryOut) {
+        // The conversation's session, whose own /compact gave no summary, still holds the conversation:
+        // the next turn, whose history is this summary, continues it.
+        const head = summaryHead(reply.text);
+        store.update(markAfter.key, markAfter.sessionId, { model, used: undefined, compacted: head ? { base: markAfter.base, expect: markAfter.expect, head } : undefined });
+      }
       if (inSession && key && compactFrom && summaryOut) {
         // Claude Code has its summary; now agy compacts its own context (`/compact`, measured on agy
         // 1.5.27: no text, the session goes on and remembers). The conversation's next turn, whose

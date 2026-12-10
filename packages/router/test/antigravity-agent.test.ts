@@ -26,7 +26,7 @@ import {
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { agySummary, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
 import { Logger } from "../src/log.ts";
@@ -49,12 +49,15 @@ fs.chmodSync(cli, 0o700);
 
 let state = "";
 let home = "";
+const conversationsDir = path.join(root, "conversations");
 beforeEach(() => {
   state = path.join(root, `state-${++counter}`);
   home = path.join(root, `home-${counter}`);
   fs.mkdirSync(state);
   fs.mkdirSync(home);
   process.env.RIPPLE_TEST_AGY_STATE = state;
+  // agy's conversation databases, which the scripted agent keeps as agy does (its own /compact's summary).
+  process.env.RIPPLE_TEST_AGY_CONVERSATIONS = conversationsDir;
   delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
 });
 
@@ -74,7 +77,7 @@ const log = new Logger(null, 1e6, 1, false);
 function rig(timings: Partial<AgentTimings> = {}, store = new BindingStore(bindingsFile(home))) {
   const full = { ...FAST, ...timings };
   const pool = new AgyPool(store, { idleMs: full.idleMs!, maxIdle: full.maxIdle! });
-  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: full });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: full, conversations: conversationsDir });
   return { adapter, pool, store };
 }
 
@@ -177,6 +180,8 @@ function assertBlocksWellFormed(text: string): string[] {
 
 type Info = { sessionId: string; opened: string; pid: number; turns: number; model: string; effort: string; mode: string; replay: boolean; compaction: boolean; images: number; compacted: number };
 const info = (text: string): Info => JSON.parse(answer(text).trim().split("\n").at(-1)!) as Info;
+/** The session `info` line inside a summary agy's own /compact wrote (the scripted agent puts it there). */
+const summaryInfo = (text: string): Info => JSON.parse(answer(text).split("\n").findLast((line) => line.startsWith("{"))!) as Info;
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md here</system-reminder>" }, { type: "text", text }] });
 const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
@@ -638,7 +643,7 @@ test("a compaction the bound session does not hold runs in a throwaway session; 
     assert.notEqual(summary.sessionId, one.sessionId, "never the conversation's own session");
     assert.equal(summary.mode, "default");
     const prompt = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
-    assert.match(prompt, /^Conversation to summarize:\nUser: hello\n\nAssistant: an answer agy never gave\n\nYour task is to create a detailed summary of the conversation so far$/s);
+    assert.equal(prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: an answer agy never gave\n\n${summaryRequest()}`, "the router's own request, never Claude Code's prompt");
     assert.equal(summary.compacted, 0, "the throwaway session is not compacted");
     assert.equal(binding(store, "main\0s-1")?.agySessionId, one.sessionId, "the binding is untouched");
     assert.equal(binding(store, "main\0s-1")?.compacted, undefined);
@@ -652,12 +657,25 @@ test("a compaction the bound session does not hold runs in a throwaway session; 
     const next = info(after.text);
     assert.notEqual(next.sessionId, one.sessionId);
     assert.equal(next.replay, true);
+    assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
   }
 });
 
-const COMPACT_INSTRUCTION = "Your task is to create a detailed summary of this conversation.";
+/**
+ * Claude Code's compaction instruction, shaped as 2.1.339 sends it (its opening, the distinctive
+ * sentence routing.ts recognises, the person's /compact argument when given, its closing reminder).
+ */
+const compactInstruction = (argument?: string): string =>
+  `CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n${CLAUDE_CODE_PHRASE} the conversation so far, paying close attention to the user's explicit requests and your previous actions.${argument ? `\n\nAdditional Instructions:\n${argument}` : ""}\n\nREMINDER: Do NOT call any tools. Respond with plain text only.`;
+/** A phrase only Claude Code's compaction prompt has: no prompt to agy may carry it (Antigravity terms §6). */
+const CLAUDE_CODE_PHRASE = "Your task is to create a detailed summary of";
+const COMPACT_INSTRUCTION = compactInstruction();
+const assertNoClaudeCodePrompt = (): void => {
+  const leaked = agyLog().filter((e) => e.prompt?.includes(CLAUDE_CODE_PHRASE) || e.prompt?.includes("REMINDER: Do NOT call any tools"));
+  assert.deepEqual(leaked.map((e) => e.prompt), [], "Claude Code's compaction prompt never reaches agy");
+};
 /** Claude Code's summary message opening a compacted conversation (its wording, 2.1.339). */
 const summaryMessage = (summary: string): string =>
   `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n${summary}`;
@@ -678,10 +696,11 @@ test("a compaction the bound session holds is written in that session, agy compa
     assert.equal(compact.status, 200, compact.text);
     const summary = info(compact.text);
     assert.deepEqual([summary.sessionId, summary.pid, summary.replay, summary.compaction, summary.mode, summary.turns], [one.sessionId, one.pid, false, false, "default", 3],
-      "the conversation's own warm session, told the instruction alone, nothing replayed");
+      "the conversation's own warm session, told the router's request alone, nothing replayed");
     assert.match(compact.outcome.note, /compaction in the conversation's own session \(continuing warm session\)/);
+    // Only the older part: agy's own /compact would summarise all it holds, so agy is asked in the router's words.
     const asked = prompts().at(-2)!;
-    assert.equal(asked.prompt, `Summarise the conversation only up to and including my message that begins "again" (the one right after your reply that begins "${answer(first.text).replace(/\s+/g, " ").trim().slice(0, 120)}" and followed by 1 more message before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${COMPACT_INSTRUCTION}`);
+    assert.equal(asked.prompt, `Summarise the conversation only up to and including my message that begins "again" (the one right after your reply that begins "${answer(first.text).replace(/\s+/g, " ").trim().slice(0, 120)}" and followed by 1 more message before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${summaryRequest()}`);
     assert.deepEqual([prompts().at(-1)!.prompt, prompts().at(-1)!.sessionId], ["/compact", one.sessionId], "then agy compacts that session itself");
     const record = binding(store, "main\0s-1")!;
     assert.equal(record.agySessionId, one.sessionId);
@@ -697,22 +716,31 @@ test("a compaction the bound session holds is written in that session, agy compa
     assert.equal(prompts().at(-1)!.prompt, "next");
     assert.equal(binding(store, "main\0s-1")?.compacted, undefined, "a turn after it is a conversation like any other");
 
-    // A second compaction later, of all of it: in the same session again, the instruction alone.
+    // A second compaction later, of all of it: agy's own /compact writes the summary, and no summary
+    // request goes to agy at all.
     const h3 = [...compacted, user("next"), assistant(answer(third.text))];
-    const again = await serve(adapter, request(cwd, [...h3, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
-    assert.deepEqual([info(again.text).sessionId, info(again.text).compaction, info(again.text).turns], [one.sessionId, false, 6]);
-    assert.equal(prompts().at(-2)!.prompt, COMPACT_INSTRUCTION);
-    assert.equal(prompts().at(-1)!.prompt, "/compact");
+    const again = await serve(adapter, request(cwd, [...h3, user(COMPACT_INSTRUCTION)], { stream: true }), { who: { session: "s-1", compaction: true } });
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual([summaryInfo(again.text).sessionId, summaryInfo(again.text).compaction, summaryInfo(again.text).turns], [one.sessionId, false, 6]);
+    assert.deepEqual(prompts().slice(-2).map((e) => e.prompt), ["next", "/compact"]);
+    assert.match(again.outcome.note, /compaction in the conversation's own session \(continuing warm session\); agy's own \/compact wrote the summary /);
+    // Claude Code's answer: one <summary> block, the person's requests agy kept, agy's summary without its notes to itself.
+    const written = answer(again.text);
+    assert.match(written, /^<summary>\nThe person's requests so far, in their own words, oldest first:\n- hello\n- again\n- next\n\n## 1\. Task Overview\n/);
+    assert.match(written, /\n<\/summary>$/);
+    assert.doesNotMatch(written, /RESUMING MY OWN TASK|RESUME RULES|\/compact|Summarise the conversation/);
+    assert.ok(binding(store, "main\0s-1")?.compacted, "the compacted conversation continues the session");
     // Nothing kept this time: Claude Code joins its summary and the person's next message in one user message.
     const opening = { role: "user", content: [{ type: "text", text: summaryMessage(answer(again.text)) }, ...user("more").content] };
     const fourth = await serve(adapter, request(cwd, [opening]));
     const four = info(fourth.text);
-    assert.deepEqual([four.sessionId, four.replay, four.turns, four.compacted], [one.sessionId, false, 8, 2]);
+    assert.deepEqual([four.sessionId, four.replay, four.turns, four.compacted], [one.sessionId, false, 7, 2]);
     assert.equal(prompts().at(-1)!.prompt, "more", "agy is told the person's message, not the summary it already holds");
     // And the conversation goes on from there.
     const fifth = await serve(adapter, request(cwd, [opening, assistant(answer(fourth.text)), user("on")]));
     assert.deepEqual([info(fifth.text).sessionId, info(fifth.text).replay], [one.sessionId, false]);
     assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "one agy session throughout");
+    assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
   }
@@ -729,8 +757,8 @@ test("an in-session compaction reopens a conversation's closed session; the comp
   let compact: Served;
   try {
     compact = await serve(second.adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
-    assert.deepEqual([info(compact.text).sessionId, info(compact.text).opened, info(compact.text).compaction], [one.sessionId, "resumed", false]);
-    assert.deepEqual(prompts().slice(-2).map((e) => e.prompt), [COMPACT_INSTRUCTION, "/compact"]);
+    assert.deepEqual([summaryInfo(compact.text).sessionId, summaryInfo(compact.text).opened, summaryInfo(compact.text).compaction], [one.sessionId, "resumed", false]);
+    assert.deepEqual(prompts().slice(-2).map((e) => e.prompt), ["hello", "/compact"], "agy's own /compact, and no summary request");
   } finally {
     await second.pool.close();
   }
@@ -752,17 +780,21 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
     const first = await serve(adapter, request(cwd, [user("hello")]));
     const one = info(first.text);
     const h1 = [user("hello"), assistant(answer(first.text))];
-    // A /compact that hangs but answers a cancel: the summary is out, the lock is released within the bound.
+    // A /compact that hangs but answers a cancel: it is cancelled within the bound and the summary is
+    // written from the transcript in a throwaway session instead.
     fs.writeFileSync(path.join(state, "stall-compact"), "");
     const t0 = Date.now();
     const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
     const held = Date.now() - t0;
     assert.equal(compact.status, 200, compact.text);
-    assert.equal(info(compact.text).sessionId, one.sessionId);
+    assert.deepEqual([info(compact.text).compaction, info(compact.text).turns], [true, 1], "a throwaway session, told the transcript");
+    assert.notEqual(info(compact.text).sessionId, one.sessionId);
     assert.ok(held < FAST.watchdogMs!, `released after ${held} ms, not after the turn watchdog`);
-    assert.equal(prompts().at(-1)!.prompt, "/compact");
+    assert.equal(prompts().at(-2)!.prompt, "/compact");
+    assert.equal(prompts().at(-1)!.prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: ${answer(first.text)}\n\n${summaryRequest()}`);
+    assert.match(compact.outcome.note, /agy's own \/compact in the conversation's session gave no summary \(no answer in 0 s, cancelled\)/);
     fs.unlinkSync(path.join(state, "stall-compact"));
-    assert.ok(binding(store, "main\0s-1")?.compacted, "the cancelled /compact left the session as it was: the compacted conversation continues it");
+    assert.ok(binding(store, "main\0s-1")?.compacted, "the cancelled /compact left the session holding the conversation: the compacted conversation continues it");
     const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]));
     assert.deepEqual([info(next.text).sessionId, info(next.text).pid, info(next.text).replay], [one.sessionId, one.pid, false]);
     assert.equal(prompts().at(-1)!.prompt, "go on");
@@ -774,6 +806,7 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
     const hard = await serve(adapter, request(cwd, [...h2, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
     assert.ok(Date.now() - t1 < FAST.watchdogMs!);
     assert.equal(hard.status, 200, hard.text);
+    assert.equal(info(hard.text).compaction, true, "the summary from the transcript");
     fs.unlinkSync(path.join(state, "stall-compact-hard"));
     const record = binding(store, "main\0s-1")!;
     assert.deepEqual([record.historyDigest, record.chain, record.compacted], [null, undefined, undefined]);
@@ -801,8 +834,9 @@ test("agy's own /compact that ends with agy exiting, or refused, leaves the reco
       const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
       fs.unlinkSync(path.join(state, marker));
       assert.equal(compact.status, 200, `${marker}: the summary still went out: ${compact.text}`);
-      assert.equal(info(compact.text).sessionId, one.sessionId, marker);
-      assert.equal(prompts().at(-1)!.prompt, "/compact", marker);
+      assert.equal(info(compact.text).compaction, true, `${marker}: written from the transcript in a throwaway session`);
+      assert.notEqual(info(compact.text).sessionId, one.sessionId, marker);
+      assert.equal(prompts().at(-2)!.prompt, "/compact", marker);
       const record = binding(store, `main\0${who.session}`)!;
       assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined], marker);
       const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]), { who });
@@ -820,13 +854,14 @@ test("the end of a partly summarised conversation is placed by the message befor
   const r1 = { role: "assistant" as const, text: "first   reply\n" };
   const go = { role: "user" as const, text: "Continue" };
   const r2 = { role: "assistant" as const, text: "second reply" };
-  const early = inSessionCompactionPrompt("I", { last: go, before: r1, after: 3 });
-  const late = inSessionCompactionPrompt("I", { last: go, before: r2, after: 1 });
-  assert.equal(early, `Summarise the conversation only up to and including my message that begins "Continue" (the one right after your reply that begins "first reply" and followed by 3 more messages before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\nI`);
+  const early = inSessionCompactionPrompt(undefined, { last: go, before: r1, after: 3 });
+  const late = inSessionCompactionPrompt(undefined, { last: go, before: r2, after: 1 });
+  assert.equal(early, `Summarise the conversation only up to and including my message that begins "Continue" (the one right after your reply that begins "first reply" and followed by 3 more messages before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${summaryRequest()}`);
   assert.notEqual(early, late);
   assert.match(late, /\(the one right after your reply that begins "second reply" and followed by 1 more message before this request\)/);
-  assert.match(inSessionCompactionPrompt("I", { last: hello, after: 2 }), /my message that begins "hello" \(the one followed by 2 more messages before this request\)/, "the conversation's first message has none before it");
-  assert.equal(inSessionCompactionPrompt("I"), "I", "all of it: the instruction alone");
+  assert.match(inSessionCompactionPrompt(undefined, { last: hello, after: 2 }), /my message that begins "hello" \(the one followed by 2 more messages before this request\)/, "the conversation's first message has none before it");
+  assert.equal(inSessionCompactionPrompt(undefined), summaryRequest(), "all of it: the request alone");
+  assert.ok(inSessionCompactionPrompt("Keep the API names.").endsWith("which take precedence over the above:\nKeep the API names."), "the person's own /compact instructions come last");
 
   // Through the adapter: hello, Continue, Continue; Claude Code summarises up to the first "Continue".
   const { adapter, pool } = rig();
@@ -920,7 +955,9 @@ test("a partial compaction of a record that does not say how its session began i
 
     // All of what the session holds: in the conversation's own session, as before.
     const whole = await serve(adapter, request(cwd, [...h3, user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
-    assert.deepEqual([info(whole.text).sessionId, info(whole.text).compaction], [one.sessionId, false]);
+    assert.deepEqual([summaryInfo(whole.text).sessionId, summaryInfo(whole.text).compaction], [one.sessionId, false]);
+    // agy's own /compact: the replayed opening prompt is kept as the person's message alone, not the history it carried.
+    assert.match(answer(whole.text), /oldest first:\n- now on agy\n- next\n- more\n\n/);
 
     // A session that began on its first turn says so (null): its partial cuts stay in place.
     const fresh = { session: "s-began-fresh" };
@@ -946,7 +983,8 @@ test("a compaction written from the transcript keeps the person's last message i
     const compact = await serve(adapter, request(cwd, [user("hello"), assistant("an old reply"), merged]), { who: { session: "s-unrecorded", compaction: true } });
     assert.equal(compact.status, 200, compact.text);
     assert.equal(info(compact.text).compaction, true);
-    assert.equal(prompts().at(-1)!.prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: an old reply\n\nUser: the last question\n\n${COMPACT_INSTRUCTION}`);
+    assert.equal(prompts().at(-1)!.prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: an old reply\n\nUser: the last question\n\n${summaryRequest()}`);
+    assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
   }
@@ -959,22 +997,86 @@ test("an in-session compaction whose client leaves mid-summary is not compacted,
     const first = await serve(adapter, request(cwd, [user("hello")]));
     const one = info(first.text);
     const h1 = [user("hello"), assistant(answer(first.text))];
-    // The summary streams ("slow" never ends on its own) and the client goes away.
-    const cut = await serve(adapter, request(cwd, [...h1, user("slow")], { stream: true }), { who: { session: "s-1", compaction: true }, abortAfterMs: 300 });
+    const second = await serve(adapter, request(cwd, [...h1, user("again")]));
+    const h2 = [...h1, user("again"), assistant(answer(second.text))];
+    // Only the older part is summarised, so agy is asked in its session (the person's instructions come
+    // last: "slow" never ends on its own) and the client goes away mid-summary.
+    const cut = await serve(adapter, request(cwd, [...h1, user(compactInstruction("slow"))], { stream: true }), { who: { session: "s-1", compaction: true }, abortAfterMs: 300 });
     assert.equal(cut.outcome.status, 0);
     assert.match(cut.outcome.note, /client closed/);
-    assert.equal(prompts().at(-1)!.prompt, "slow", "the summary request went to the conversation's own session");
+    assert.ok(prompts().at(-1)!.prompt!.startsWith("Summarise the conversation only up to and including your reply"), "the summary request went to the conversation's own session");
+    assert.ok(prompts().at(-1)!.prompt!.endsWith(summaryRequest("slow")));
     assert.equal(prompts().at(-1)!.sessionId, one.sessionId);
     assert.equal(agyLog().filter((e) => e.prompt === "/compact").length, 0, "agy's own /compact is not run for a summary nobody got");
     const record = binding(store, "main\0s-1")!;
     assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined]);
     // The conversation as Claude Code still has it: the session holds a summary exchange it does not, so it replays.
-    const next = await serve(adapter, request(cwd, [...h1, user("next")]));
+    const next = await serve(adapter, request(cwd, [...h2, user("next")]));
     assert.equal(info(next.text).replay, true);
     assert.notEqual(info(next.text).sessionId, one.sessionId);
+    assertNoClaudeCodePrompt();
   } finally {
     await pool.close();
   }
+});
+
+test("the person's /compact instructions are read from Claude Code's instruction; only they reach agy, as its own /compact's", async () => {
+  assert.equal(personCompactInstructions(compactInstruction("Keep the API names.\nAnd the error codes.")), "Keep the API names.\nAnd the error codes.");
+  assert.equal(personCompactInstructions(COMPACT_INSTRUCTION), undefined);
+  assert.equal(personCompactInstructions(`${CLAUDE_CODE_PHRASE} this.\n\nAdditional Instructions:\n  focus on tests  `), "focus on tests", "without the closing reminder too");
+  assert.equal(summaryRequest().includes(CLAUDE_CODE_PHRASE), false);
+
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    const compact = await serve(adapter, request(cwd, [...h1, user(compactInstruction("Keep the API names.\nAnd the error codes."))]), { who: { session: "s-1", compaction: true } });
+    assert.equal(compact.status, 200, compact.text);
+    assert.deepEqual([summaryInfo(compact.text).sessionId, summaryInfo(compact.text).compaction], [one.sessionId, false]);
+    assert.deepEqual(prompts().slice(-2).map((e) => e.prompt), ["hello", "/compact Keep the API names. And the error codes."], "agy's own /compact, given the person's instructions on one line");
+    assert.match(answer(compact.text), /oldest first:\n- hello\n\n/, "the /compact itself is not one of the person's requests");
+    assert.ok(binding(store, "main\0s-1")?.compacted);
+    assertNoClaudeCodePrompt();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy's own /compact that writes no summary: the summary comes from the transcript, and the compacted conversation still continues the session", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    fs.writeFileSync(path.join(state, "compact-no-summary"), "");
+    const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    fs.unlinkSync(path.join(state, "compact-no-summary"));
+    assert.equal(compact.status, 200, compact.text);
+    assert.deepEqual([info(compact.text).compaction, info(compact.text).turns], [true, 1], "a throwaway session, told the transcript");
+    assert.equal(prompts().at(-2)!.prompt, "/compact");
+    assert.equal(prompts().at(-1)!.prompt, `Conversation to summarize:\nUser: hello\n\nAssistant: ${answer(first.text)}\n\n${summaryRequest()}`);
+    assert.match(compact.outcome.note, /gave no summary \(no compaction step was written\)/);
+    assert.ok(binding(store, "main\0s-1")?.compacted, "the session still holds the conversation");
+    const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]));
+    assert.deepEqual([info(next.text).sessionId, info(next.text).replay], [one.sessionId, false]);
+    assert.equal(prompts().at(-1)!.prompt, "go on");
+    assertNoClaudeCodePrompt();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy's summary for Claude Code: the person's requests, agy's notes to itself left out, one <summary> block", () => {
+  const summary = agySummary({
+    summary: "<summary>\nRESUMING MY OWN TASK IN PROGRESS. The user requests above are the task.\n1. **Task Overview**\n   - build it\nRESUME RULES (I am resuming my own task, not starting a new one):\n1. Everything above is my own record.\n</summary>",
+    requests: [`Earlier in this conversation (for context):\nUser: old\n\nAssistant: reply\n\nNow: first ask`, "second\nline", `${summaryRequest()}`, "/compact", "x".repeat(4_100)],
+  });
+  assert.equal(summary, `<summary>\nThe person's requests so far, in their own words, oldest first:\n- first ask\n- second\n  line\n- ${"x".repeat(4_000)} […]\n\n1. **Task Overview**\n   - build it\n</summary>`);
+  // A summary in another shape is passed on as it is.
+  assert.equal(agySummary({ summary: "<summary>\nplain\n</summary>", requests: [] }), "<summary>\nplain\n</summary>");
 });
 
 test("a compaction while the conversation's turn runs waits for it briefly, then writes the summary in a throwaway session; a turn that ends in time is compacted in place", async () => {

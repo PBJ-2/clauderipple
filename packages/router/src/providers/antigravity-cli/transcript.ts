@@ -215,22 +215,105 @@ export function compactionParts(messages: unknown): { prefix: Turn[]; instructio
  */
 export type CompactionCut = { last: Turn; before?: Turn | undefined; after: number };
 
+// ---- What agy is asked for a summary (2026-12-10) -----------------------------------------------
+//
+// Claude Code's own compaction prompt never reaches agy: Google's Antigravity terms (§6) forbid using
+// agy as a raw model proxy for an external agent loop, and Google refused (429) agy prompts carrying
+// Claude Code's text (2026-12-08). Where agy holds the conversation, its own `/compact` writes the
+// summary, read from its database (`agySummary`). Where it cannot (the person gave /compact
+// instructions, Claude Code summarises only an older part, agy does not hold the conversation, or
+// agy's `/compact` gave nothing), agy is asked in the router's own words (`SUMMARY_REQUEST`).
+//
+// What Claude Code needs of the answer, read from 2.1.339's binary: one `<summary>` block (a reply
+// without one fails: "Failed to generate conversation summary - the model's reply has no <summary>
+// block"). An `<analysis>` block before it is dropped; nothing else is required.
+
+const SUMMARY_OPENING = "Write a handover note for this conversation.";
+
 /**
- * What agy is told for a compaction in its own session: Claude Code's instruction, and, when Claude
- * Code summarises only an older part of what the session holds, where that part ends (`cut`): the
- * messages after it stay in the conversation verbatim, so the summary leaves them out. A message's
- * opening alone can name several ("Continue"), so the cut is also placed by the message before it and
- * by how many follow it.
+ * The router's request for a summary, written from what a continuation needs, not from Claude Code's
+ * prompt. `personal`: the person's own /compact instructions, which come last and take precedence.
  */
-export function inSessionCompactionPrompt(instruction: string, cut?: CompactionCut): string {
-  if (!cut) return instruction;
+export function summaryRequest(personal?: string): string {
+  const lines = [
+    `${SUMMARY_OPENING} Work will continue from this note alone: none of the conversation's messages will be available afterwards, so anything the note leaves out is lost.`,
+    "",
+    "Do not run any tools; everything needed is already in the conversation. Reply with the note only, as plain text between <summary> and </summary>.",
+    "",
+    "Use these headings, in this order, and leave none out (write \"None\" where nothing applies):",
+    "1. Requests and intent: every request the person made, in order, and what they wanted by it. Quote their own words wherever the exact wording matters: names, numbers, limits, corrections, preferences.",
+    "2. Decisions and constraints: what was decided and why, and every rule the person set that still applies (what to avoid, what must not change, how to work). Quote each rule exactly.",
+    "3. Files, code and commands: each file read, created or changed, with its path and what matters about it now (what changed, the key lines or signatures as they stand), and each command run with its result.",
+    "4. Errors and fixes: each error or failure met, what caused it and how it was fixed, or that it is still open.",
+    "5. Pending tasks: everything asked for that is not done yet.",
+    "6. Last work: exactly what was being worked on when the conversation stopped, and how far it got.",
+    "7. Next step: the one step to take next, in line with the person's latest request, quoting that request. If the latest work is finished and nothing more was asked, say so rather than inventing a step.",
+    "",
+    "Be specific: paths, names, values and the person's own wording carry over; vague mentions do not.",
+  ];
+  if (personal) lines.push("", `The person's own instructions for this note, which take precedence over the above:\n${personal}`);
+  return lines.join("\n");
+}
+
+// Claude Code 2.1.339 adds the person's /compact argument after its prompt as "\n\nAdditional
+// Instructions:\n<argument>", followed by its "REMINDER: Do NOT call any tools …" line (read from its
+// binary).
+const PERSON_INSTRUCTIONS = /\n\s*Additional Instructions:[ \t]*\n([\s\S]*?)(?:\n\s*REMINDER: Do NOT call any tools\b[\s\S]*)?$/;
+
+/** The person's own /compact instructions in Claude Code's compaction instruction; undefined without any. */
+export function personCompactInstructions(instruction: string): string | undefined {
+  return PERSON_INSTRUCTIONS.exec(instruction)?.[1]?.trim() || undefined;
+}
+
+/**
+ * What agy is told for a compaction in its own session, when its own `/compact` cannot write the
+ * summary: the router's request (`summaryRequest`), and, when Claude Code summarises only an older part
+ * of what the session holds, where that part ends (`cut`): the messages after it stay in the
+ * conversation verbatim, so the summary leaves them out. A message's opening alone can name several
+ * ("Continue"), so the cut is also placed by the message before it and by how many follow it.
+ */
+export function inSessionCompactionPrompt(personal: string | undefined, cut?: CompactionCut): string {
+  const request = summaryRequest(personal);
+  if (!cut) return request;
   const whose = (turn: Turn): string => (turn.role === "user" ? "my message" : "your reply");
   const opening = (turn: Turn): string => collapse(turn.text).slice(0, 120);
   const place = [
     ...(cut.before ? [`right after ${whose(cut.before)} that begins "${opening(cut.before)}"`] : []),
     `followed by ${cut.after} more message${cut.after === 1 ? "" : "s"} before this request`,
   ].join(" and ");
-  return `Summarise the conversation only up to and including ${whose(cut.last)} that begins "${opening(cut.last)}" (the one ${place}). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${instruction}`;
+  return `Summarise the conversation only up to and including ${whose(cut.last)} that begins "${opening(cut.last)}" (the one ${place}). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${request}`;
+}
+
+// agy's summary speaks to agy itself: it opens "RESUMING MY OWN TASK IN PROGRESS. …" and ends with
+// "RESUME RULES (I am resuming my own task …)", rules about agy's own tools (measured 2026-12-10, agy
+// 1.5.27). Neither is about the conversation, and both would mislead a model continuing in Claude
+// Code; the requests agy keeps beside the summary (the summary's "user requests above") are added.
+const AGY_RESUMING = /^RESUMING MY OWN TASK IN PROGRESS\.[^\n]*\n/;
+const AGY_RULES = /\n\s*RESUME RULES\b[\s\S]*$/;
+/** How much of one kept request goes into the summary: a replayed history is not the person's words. */
+const REQUEST_MAX_CHARS = 4_000;
+
+/**
+ * The summary Claude Code is given from agy's own `/compact`: the person's requests agy kept (oldest
+ * first; `/compact` and the router's own summary requests left out), then agy's summary without its
+ * notes to itself, as one `<summary>` block.
+ */
+export function agySummary(checkpoint: { summary: string; requests: readonly string[] }): string {
+  let body = checkpoint.summary.replace(/^<summary>\s*/, "").replace(/\s*<\/summary>$/, "");
+  body = body.replace(AGY_RESUMING, "").replace(AGY_RULES, "").trim();
+  const requests = checkpoint.requests
+    .map((request) => {
+      // A session opened by a replay got the history and the message as one prompt: the message is its own.
+      const own = request.startsWith(REPLAY_HEAD) ? request.slice(request.lastIndexOf(REPLAY_NOW) + REPLAY_NOW.length) : request;
+      const text = own.trim();
+      return text.length > REQUEST_MAX_CHARS ? `${text.slice(0, REQUEST_MAX_CHARS)} […]` : text;
+    })
+    // Not the person's: agy's own command, and a summary the router asked for at an earlier compaction.
+    .filter((request) => request && !/^\/compact\b/.test(request) && !request.includes(SUMMARY_OPENING));
+  const asked = requests.length
+    ? `The person's requests so far, in their own words, oldest first:\n${requests.map((request) => `- ${request.replace(/\n/g, "\n  ")}`).join("\n")}\n\n`
+    : "";
+  return `<summary>\n${asked}${body}\n</summary>`;
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -417,15 +500,21 @@ export function transcript(turns: readonly Turn[], max = REPLAY_MAX_CHARS): stri
   return lines.join("\n\n");
 }
 
+const REPLAY_HEAD = "Earlier in this conversation (for context):\n";
+const REPLAY_NOW = "\n\nNow: ";
+
 /** A fresh session's prompt: the history as context, then the task. The task alone when there is none. */
 export function replayPrompt(history: readonly Turn[], task: string): string {
   if (!history.length) return task;
-  return `Earlier in this conversation (for context):\n${transcript(history)}\n\nNow: ${task}`;
+  return `${REPLAY_HEAD}${transcript(history)}${REPLAY_NOW}${task}`;
 }
 
-/** A compaction's single prompt: the conversation as text, then Claude Code's own instruction. */
-export function compactionPrompt(history: readonly Turn[], instruction: string): string {
-  return `Conversation to summarize:\n${transcript(history)}\n\n${instruction}`;
+/**
+ * A compaction's single prompt in a throwaway session: the conversation as text, then the router's
+ * request for a summary (`summaryRequest`) with the person's own /compact instructions, if any.
+ */
+export function compactionPrompt(history: readonly Turn[], personal?: string): string {
+  return `Conversation to summarize:\n${transcript(history)}\n\n${summaryRequest(personal)}`;
 }
 
 function textOfSystem(system: unknown): string {

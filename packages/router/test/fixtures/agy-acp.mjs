@@ -282,6 +282,17 @@ async function conversationDb(id) {
     }),
     /** A call still running: agy writes its row before it finishes. */
     running: () => use((db) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, 15, 2)").run(next(db, "steps"))),
+    /**
+     * agy's `/compact` done: a finished step_type 23 whose payload holds, under field 30, the summary
+     * (30.5) and the requests agy keeps (30.30, each {1: text}), as agy 1.5.27 writes it (measured
+     * 2026-12-10; the summary's own text is synthesized here).
+     */
+    compaction: ({ summary, requests }) => use((db) => {
+      const step = next(db, "steps");
+      const text = (value) => Uint8Array.from(Buffer.from(value, "utf8"));
+      const payload = proto(field(1, 23), field(30, proto(field(5, text(summary)), field(12, step), ...requests.map((request) => field(30, proto(field(1, text(request))))))));
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 23, 3, ?)").run(step, payload);
+    }),
   };
 }
 
@@ -415,7 +426,8 @@ async function plainAgent() {
         current.prompts.push(text);
         save();
         log({ prompt: text, images, model: current.model, effort: current.effort, mode: current.mode, sessionId: current.id });
-        const scenario = text.trim().split("\n").at(-1).trim();
+        // `/compact <instructions>` is agy's /compact too.
+        const scenario = /^\/compact\b/.test(text) ? "/compact" : text.trim().split("\n").at(-1).trim();
         running = { id, scenario };
         current.db?.userInput();
         const done = (usage) => {
@@ -426,7 +438,7 @@ async function plainAgent() {
         const info = () => JSON.stringify({
           sessionId: current.id, opened: current.opened, pid: process.pid, turns: current.prompts.length, model: current.model, effort: current.effort,
           mode: current.mode, replay: text.startsWith("Earlier in this conversation"), compaction: text.startsWith("Conversation to summarize:"), images,
-          compacted: current.prompts.filter((prompt) => prompt === "/compact").length,
+          compacted: current.prompts.filter((prompt) => /^\/compact\b/.test(prompt)).length,
         });
         switch (scenario) {
           case "/compact":
@@ -453,7 +465,15 @@ async function plainAgent() {
               break;
             }
             // agy's own compaction, as agy 1.5.27 answers it over ACP (measured 2026-12-10): no text, a
-            // usage report, and the session goes on.
+            // usage report, and the session goes on. Its summary is written to the conversation
+            // database (none with "compact-no-summary"): agy's notes to itself around the session's
+            // `info` line, and every prompt of the session as a kept request.
+            if (!fs.existsSync(path.join(state, "compact-no-summary"))) {
+              current.db?.compaction({
+                summary: `<summary>\nRESUMING MY OWN TASK IN PROGRESS. The user requests above are the task I was already working on.\n## 1. Task Overview\n- agy's summary of its session\n${info()}\nRESUME RULES (I am resuming my own task, not starting a new one):\n1. Everything above is my own record.\n</summary>`,
+                requests: current.prompts,
+              });
+            }
             update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });
             done({ inputTokens: 3613, cachedReadTokens: 12120, outputTokens: 538, totalTokens: 16271 });
             break;
