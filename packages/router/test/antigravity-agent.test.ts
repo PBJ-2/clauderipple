@@ -1946,6 +1946,20 @@ test("a turn on which agy says nothing for the watchdog window is cancelled and 
   }
 });
 
+test("an edit agy starts while the watchdog cancels its turn counts: the failure is final, never retried (red-team round 2, 2026-12-11)", async () => {
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 400 });
+  const cwd = workdir();
+  try {
+    const failed = await serve(adapter, request(cwd, [user("edit on cancel")]));
+    assert.notEqual(failed.status, 200);
+    assert.equal(failed.headers["x-should-retry"], "false", "agy may have changed a file: a retry could repeat it");
+    assert.match(failed.outcome.note!, /agy had acted, not retried/);
+    assert.doesNotMatch(failed.text, /nothing was changed/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a silent turn whose finished answer is in agy's transcript ends normally with the unsent part, not as silent", async () => {
   const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();

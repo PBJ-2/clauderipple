@@ -3929,6 +3929,14 @@ export class AntigravityAgentAdapter {
             if ("question" in next) next.respond({ action: "cancel" });
             if ("relay" in next) next.relay.withdraw();
             if ("permission" in next && next.decision === "ask") next.respond("deny");
+            // A tool agy starts meanwhile, or one already allowed, counts as the main loop counts it (`sighted`,
+            // the allow below): a watchdog failure after it may have changed something and is never retried
+            // (red-team round 2, 2026-12-11: the drain ignored them, and Claude Code's retry repeated an edit).
+            if ("permission" in next && next.decision === "allow") act(next.permission.toolCall?.kind ?? kinds.get(next.permission.toolCall?.toolCallId ?? ""));
+            if ("update" in next && (next.update.sessionUpdate === "tool_call" || next.update.sessionUpdate === "tool_call_update") && !seen.has(next.update.toolCallId) && !stepCalls.has(next.update.toolCallId) && !agySteps(next.update as { title?: unknown; rawInput?: unknown; name?: unknown })) {
+              seen.set(next.update.toolCallId, typeof next.update.title === "string" && next.update.title ? next.update.title : "tool");
+              act(next.update.kind);
+            }
             // Settled once every prompt of the turn has ended (a steer's and the one it followed).
             if (("answer" in next || "error" in next) && next.rest === 0) {
               settled = true;

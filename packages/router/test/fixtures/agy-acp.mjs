@@ -433,6 +433,11 @@ async function plainAgent() {
           process.stdout.write("", () => process.exit(1));
           break;
         }
+        // "edit on cancel": silent until the cancel, then an edit starts (one already allowed) before the prompt ends.
+        if (running?.scenario === "edit on cancel") {
+          update({ sessionUpdate: "tool_call", toolCallId: "ec1", title: "Edit a.ts", kind: "edit", status: "in_progress" });
+          update({ sessionUpdate: "tool_call_update", toolCallId: "ec1", kind: "edit", status: "completed" });
+        }
         if (running && running.scenario !== "stuck") {
           running.cancelled = true;
           answer(running.id, { stopReason: "cancelled" });
@@ -817,6 +822,7 @@ async function plainAgent() {
             setTimeout(() => done(), 300);
             break;
           case "silent":
+          case "edit on cancel":
             break;
           case "crash":
             chunk("partial");
