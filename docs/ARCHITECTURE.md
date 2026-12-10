@@ -3040,7 +3040,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   cards: an assistant message's card as `You asked: "Q" (a / b)`, its result as `The person answered:
   "Q": A` (or that they closed it), in the router's own words, so a decision made on a card survives.
   `answersToolCalls` ignores these ids, so a foreign `tool_result` is still declined. *Withdrawn:*
-  Esc on the card and a new message (`is_error` result plus words), any other message, 30 minutes
+  Esc on the card and a new message (`is_error` result plus words, or an image alone, which goes to
+  agy with "I closed your question…"), any other message, 30 minutes
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
   `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
   Claude Code holds, so the new message continues the same session warm, told "I closed your question

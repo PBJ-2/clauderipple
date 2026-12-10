@@ -806,8 +806,9 @@ export class AntigravityAgentAdapter {
     const waiting = conversation ? this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined : undefined;
     if (waiting) {
       const result = questionReplies(json.messages).find((reply) => reply.toolUseId === waiting.toolUseId);
-      const typed = personText(json.messages);
-      if (result && !(result.isError && typed)) {
+      // What the person sent beside a closed card: words, or an image alone.
+      const sent = !!personText(json.messages) || taskImages(json.messages).length > 0;
+      if (result && !(result.isError && sent)) {
         // A refusal Claude Code returns on its own (a permission rule, no one to ask) is a decline; agy goes on.
         const answered = waiting.answer(res, json, who, result.isError ? { action: "decline" } : answerFor(waiting.mapping, result.text));
         if (answered) return answered;

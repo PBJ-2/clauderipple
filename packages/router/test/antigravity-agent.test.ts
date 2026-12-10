@@ -2249,6 +2249,27 @@ test("Esc on the card and a new message cancels agy's question and runs the mess
   }
 });
 
+test("Esc on the card and an image alone withdraws agy's question and hands agy the image", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask")]));
+    const [use] = toolUses(card.text);
+    const rejected = { role: "user", content: [
+      { type: "tool_result", tool_use_id: use!.id, is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected." },
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+    ] };
+    const next = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), rejected]));
+    assert.equal(next.status, 200);
+    assert.deepEqual(elicitations(), [{ action: "cancel" }]);
+    assert.deepEqual([prompts().at(-1)!.prompt, prompts().at(-1)!.images], ["I closed your question without answering it.", 1]);
+    assert.deepEqual([info(next.text).replay, info(next.text).turns], [false, 2], "the same agy session, warm");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("an unanswered question is withdrawn at its deadline, and a later answer still reaches the same agy session", async () => {
   const { adapter, pool, store } = rig({ questionMs: 300 });
   const cwd = workdir();
