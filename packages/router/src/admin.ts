@@ -252,6 +252,8 @@ export type AdminDeps = {
   restartState?: (exclude?: string) => RestartReport;
   /** The mod's report of a Claude Code session's permission mode, before an Antigravity agent request (`POST /api/agy-permission-mode`). */
   notePermissionMode?: (session: string, mode: string) => void;
+  /** The mod's word that the person sent a message mid-turn, or stopped the turn (`POST /api/agy-steer`): whether a turn heard it. */
+  noteAgySteer?: (session: string, stop: boolean) => boolean;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -2560,6 +2562,26 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         deps.notePermissionMode?.(session, mode);
         sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/api/agy-steer") {
+        // The mod's word that the person sent a message while the session's Antigravity agent turn runs
+        // (`{session, turnId}`: the router opens a steer point for it), or stopped that turn (`{session,
+        // stop: true}`). No words of the person's come this way: Claude Code hands them over itself.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
+        let raw: unknown;
+        const tooLarge = new Error("steer body too large");
+        try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "steer too large" : "invalid steer" }); return; }
+        const { session, turnId, stop } = (raw ?? {}) as { session?: unknown; turnId?: unknown; stop?: unknown };
+        const signal = typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100 && stop === undefined;
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !(signal || (stop === true && turnId === undefined))) {
+          sendJson(res, 400, { error: "invalid steer" }); return;
+        }
+        const heard = deps.noteAgySteer?.(session, stop === true) ?? false;
+        sendJson(res, 200, { ok: true, heard });
         return;
       }
       if (pathname === "/api/phone-appstate") {

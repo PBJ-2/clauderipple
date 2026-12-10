@@ -27,6 +27,12 @@ export type Binding = {
    * its own message, without replies. Only Claude Code's resume note continues the session from it.
    */
   interrupted?: string;
+  /**
+   * Beside `interrupted`, for a turn cut while it answered a plain message of the person's: the digest of
+   * its history and its message's blocks (transcript.ts `cutOf`). Claude Code's "send now" resend of that
+   * message with the person's queued words joined on continues the session with only those words.
+   */
+  cut?: { history: string; blocks: string[] };
   /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
   title?: string;
   /**
