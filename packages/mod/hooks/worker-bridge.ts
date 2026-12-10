@@ -177,6 +177,15 @@ export class DeliveryLedger {
     return out
   }
 
+  /**
+   * The router's current offer (`deliver`'s key, or none): a refused notification kept for another key is
+   * dropped, its offer withdrawn or replaced (its reports went another way, or are offered anew), so polling
+   * does not go on for it for ever (red-team round 2, 2026-12-11). One under way stays until its submit settles.
+   */
+  offered(key: string | undefined): void {
+    for (const [k, tried] of [...this.tries]) if (k !== key && !tried.inFlight) this.tries.delete(k)
+  }
+
   /** Whether a refused notification waits to be tried again (polling goes on meanwhile). */
   retrying(): boolean {
     return [...this.tries.values()].some(t => !t.inFlight)

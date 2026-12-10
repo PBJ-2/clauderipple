@@ -70,6 +70,23 @@ test("an accepted notification is held until the router sees it read; one the en
   assert.equal(ledger.holding(), false);
 });
 
+test("a refused notification whose offer the router withdrew is dropped, so polling stops (red-team round 2, 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", [JOB_A], 0), true);
+  ledger.settle("dl_a", [JOB_A], false, 10);
+  ledger.offered("dl_a");
+  assert.equal(ledger.retrying(), true, "still offered: tried again later");
+  // Its reports went another way (a steer, a wait) or it is offered anew under another key.
+  ledger.offered("dl_b");
+  assert.equal(ledger.retrying(), false);
+  assert.equal(ledger.take("dl_c", [JOB_A], 20), true);
+  ledger.offered(undefined);
+  assert.equal(ledger.take("dl_c", [JOB_A], 21), false, "one under way stays until it settles");
+  ledger.settle("dl_c", [JOB_A], false, 30);
+  ledger.offered(undefined);
+  assert.equal(ledger.retrying(), false);
+});
+
 test("router and mod together: the queued notification is not offered while held, offered again once dropped, and let go once read", () => {
   const bridge = new WorkerBridge({ offerAgainMs: 0 });
   const { jobId } = bridge.start("s", { description: "Check", task: "x" }, bridge.sessionSignal("s"));

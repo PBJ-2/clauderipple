@@ -2907,6 +2907,9 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     // The held notifications the router no longer waits on were read (a request carried them), or went another way.
     const waitingOn = parseBridgeQueued(polled)
     if (waitingOn) deliveries.confirm(waitingOn)
+    // A refused notification whose offer the router withdrew or replaced is not tried again: kept, it kept the
+    // idle polling going for ever (red-team round 2, 2026-12-11).
+    deliveries.offered(deliver?.key)
     // Submitted only once the engine accepts it: after an Esc the engine drops a plugin's submissions until
     // the person types, and a dropped one marked submitted was never tried again (red-team 2026-12-11). It is
     // tried again on later polls, with a backoff (`DeliveryLedger`); the router keeps offering it meanwhile.
