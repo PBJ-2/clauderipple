@@ -620,6 +620,61 @@ test("a wait_workers response lost on its way to agy does not use up the report:
   }
 });
 
+test("a report that finishes while agy waits on another is on disk at once, and an Esc or a restart leaves it for the notification (red-team 2026-12-11)", async () => {
+  const file = path.join(home, "workers.json");
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, file });
+  const mcp = await openWorkerMcp({ bridge, session: "s-esc", cwd: "/work", waitMs: 5_000, delegateWaitMs: 5_000 });
+  const turn = new AbortController();
+  mcp.setTurn({ signal: turn.signal });
+  let releaseB!: () => void;
+  const bDone = new Promise<void>((r) => { releaseB = r; });
+  const stopMod = startFakeMod(bridge, "s-esc", async (job) => {
+    if (job.description === "B") await bDone;
+    return { ok: true, status: "completed", text: `REPORT:${job.description}` };
+  });
+  const call = fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delegate_workers", arguments: { workers: [{ description: "A", task: "a" }, { description: "B", task: "b" }] } } }) })
+    .then((r) => r.json() as Promise<{ result?: { content?: { text: string }[] } }>);
+  try {
+    // A finishes while agy's call still waits on B.
+    const until = Date.now() + 3_000;
+    while (Date.now() < until && !fs.existsSync(file)) await new Promise((r) => setTimeout(r, 10));
+    let kept: { undelivered?: { jobId: string; description: string }[] } = {};
+    while (Date.now() < until) {
+      kept = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (kept.undelivered?.some((item) => item.description === "A")) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(kept.undelivered?.some((item) => item.description === "A"), "A's report is on disk while the wait is on");
+    assert.equal(bridge.poll("s-esc").deliver, undefined, "not offered while the wait that will return it is on");
+    // A router restart now: the next router offers A.
+    fs.copyFileSync(file, `${file}.copy`);
+    const next = new WorkerBridge({ file: `${file}.copy` });
+    assert.match(next.poll("s-esc").deliver?.text ?? "", /Worker 'A' finished \(completed\): REPORT:A/);
+    next.close();
+    // The person presses Esc: the wait ends, its answer may go out, but agy's turn is over; A is for the notification.
+    turn.abort(new Error("the person stopped the turn"));
+    await call;
+    assert.match(bridge.poll("s-esc").deliver?.text ?? "", /Worker 'A' finished \(completed\): REPORT:A/);
+    // A wait whose answer goes out in a turn still on hands its reports over.
+    releaseB();
+    const turn2 = new AbortController();
+    mcp.setTurn({ signal: turn2.signal });
+    const jobB = JSON.parse(fs.readFileSync(file, "utf8")).jobs?.[0]?.offer?.jobId as string | undefined;
+    if (jobB) {
+      const waited = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "wait_workers", arguments: { job_ids: [jobB] } } }) })
+        .then((r) => r.json() as Promise<{ result?: { content?: { text: string }[] } }>);
+      assert.match(waited.result?.content?.[0]?.text ?? "", /REPORT:B/);
+    }
+    const offered = bridge.poll("s-esc").deliver?.text ?? "";
+    assert.match(offered, /Worker 'A'/);
+    assert.doesNotMatch(offered, /Worker 'B'/, "B was handed over by the wait");
+  } finally {
+    stopMod();
+    mcp.close();
+    bridge.close();
+  }
+});
+
 test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
   assert.equal(isWorkerMcpPermission({
     sessionId: "s",

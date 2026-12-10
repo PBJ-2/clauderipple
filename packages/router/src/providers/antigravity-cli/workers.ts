@@ -403,6 +403,8 @@ export class WorkerBridge {
     const { jobId, promise } = this.start(session, spec, signal);
     const outcome = await promise;
     this.takeCompleted(session, jobId);
+    // The caller has the report: it is no notification's to give.
+    this.delivered(session, [jobId]);
     return outcome;
   }
 
@@ -410,6 +412,12 @@ export class WorkerBridge {
    * Wait up to `waitMs` for all `jobIds` in `session` to complete. Any job still running when
    * `waitMs` elapses stays active in the bridge (never cancelled) and is reported as `running` so
    * `agy` can resume waiting via `wait_workers` without hitting its 3-minute MCP call timeout.
+   *
+   * The reports it returns are not marked delivered here: the caller does that (`delivered`) once the
+   * answer carrying them was written to agy. Until then each finished report is kept (and on disk) as
+   * undelivered, held back from notifications only while a wait is on it, so a wait that ends without
+   * handing it over (an Esc, a cut connection, a router restart) leaves it for the notification queue
+   * (red-team 2026-12-11: report A finished while agy waited on B, and an Esc lost it).
    */
   async waitFor(session: string, jobIds: readonly string[], waitMs: number, waitSignal?: AbortSignal): Promise<WorkerWaitResult[]> {
     const unique: string[] = [];
@@ -420,10 +428,7 @@ export class WorkerBridge {
     // A worker that ends while this wait is on it is this wait's to return, not a notification's.
     for (const id of unique) this.waited.set(id, (this.waited.get(id) ?? 0) + 1);
     try {
-      const results = await this.waitResults(session, unique, waitMs, waitSignal);
-      const taken = results.filter((r) => r.kind === "done").map((r) => r.jobId);
-      if (taken.length) this.delivered(session, taken);
-      return results;
+      return await this.waitResults(session, unique, waitMs, waitSignal);
     } finally {
       for (const id of unique) {
         const left = (this.waited.get(id) ?? 1) - 1;
@@ -606,10 +611,12 @@ export class WorkerBridge {
     if (entry.onAbort) { entry.signal.removeEventListener("abort", entry.onAbort); entry.onAbort = undefined; }
     this.jobs.delete(entry.offer.jobId);
     this.storeCompleted(entry.offer.session, entry.offer.jobId, entry.offer, outcome);
-    // A worker that ended with no wait of agy's on it: agy is told as Claude is of a background agent's end.
-    // Not one cancelled (its session ended, or the caller's signal), which no one waits to hear of.
+    // Every finished report is kept, and written to disk, until agy is shown to have it: one a wait of agy's
+    // is on is that wait's to return (`pending` holds it back meanwhile), and is marked delivered only once
+    // the wait's answer went out; a wait that ends without that leaves it for a notification. Not one
+    // cancelled (its session ended, or the caller's signal), which no one waits to hear of.
     const session = entry.offer.session;
-    if (nextState === "done" && !this.closed && !this.waited.get(entry.offer.jobId)) {
+    if (nextState === "done" && !this.closed) {
       let map = this.undelivered.get(session);
       if (!map) { map = new Map(); this.undelivered.set(session, map); }
       map.set(entry.offer.jobId, { jobId: entry.offer.jobId, description: entry.offer.description, outcome, at: Date.now() });
@@ -953,22 +960,34 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
   let inflight = 0;
   /** The waits agy is blocked in now, each ended by the person's message (`interruptWaits`). */
   const waits = new Set<AbortController>();
-  /** Wait for `jobIds` as `bridge.waitFor` does, ended early by the person's message; then the result's text. */
-  const waitAnswer = async (jobIds: readonly string[], waitSignal: AbortSignal, ms = waitMs): Promise<{ text: string; isError: boolean }> => {
+  /**
+   * Wait for `jobIds` as `bridge.waitFor` does, ended early by the person's message; then the result's
+   * text and the finished jobs it tells (`done`), which are agy's only once that text was sent (`answer`).
+   */
+  const waitAnswer = async (jobIds: readonly string[], waitSignal: AbortSignal, ms = waitMs): Promise<{ text: string; isError: boolean; done: string[] }> => {
     const steered = new AbortController();
     waits.add(steered);
     try {
       const results = await bridge.waitFor(session, jobIds, ms, AbortSignal.any([waitSignal, steered.signal]));
       const answer = formatWaitResults(results);
+      const done = results.filter((r) => r.kind === "done").map((r) => r.jobId);
       const running = results.filter((r) => r.kind === "running").map((r) => r.jobId);
-      if (!steered.signal.aborted || !running.length) return answer;
+      if (!steered.signal.aborted || !running.length) return { ...answer, done };
       return {
         text: `${answer.text}\n\n---\n\nThe person has sent you a message while you wait; it comes next. Answer it now. These workers keep running in the background: each report comes to you as a message when it finishes (or call \`wait_workers\` with job_ids ${JSON.stringify(running)} to wait for them).`,
         isError: false,
+        done,
       };
     } finally {
       waits.delete(steered);
     }
+  };
+  /**
+   * The reports a wait's answer told are agy's once it went out to a call still open in a turn still on;
+   * otherwise (an Esc, agy's call or connection gone) they stay undelivered for a notification.
+   */
+  const handOver = (sent: boolean, waitSignal: AbortSignal, done: readonly string[]): void => {
+    if (sent && !waitSignal.aborted && done.length) bridge.delivered(session, done);
   };
 
   const server = http.createServer(async (req, res) => {
@@ -997,10 +1016,12 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
         return;
       }
       const id = parsed.id;
-      const send = (payload: Record<string, unknown>): void => {
-        if (res.destroyed || res.writableEnded) return;
+      /** Whether the answer went out (agy's call was still open). */
+      const send = (payload: Record<string, unknown>): boolean => {
+        if (res.destroyed || res.writableEnded) return false;
         const body = JSON.stringify({ jsonrpc: "2.0", id, ...payload });
         res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
+        return true;
       };
 
       switch (parsed.method) {
@@ -1048,8 +1069,8 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
             inflight++;
             turn?.onStep?.(label, label);
             try {
-              const { text, isError } = await waitAnswer(jobIds, waitSignal);
-              send({ result: { content: [{ type: "text", text }], isError } });
+              const { text, isError, done } = await waitAnswer(jobIds, waitSignal);
+              handOver(send({ result: { content: [{ type: "text", text }], isError } }), waitSignal, done);
             } finally {
               inflight--;
               turn?.onDone?.();
@@ -1094,8 +1115,8 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           turn?.onStep?.(label, short);
           try {
             const started = specs.map((spec) => bridge.start(session, spec, jobSignal));
-            const { text, isError } = await waitAnswer(started.map((s) => s.jobId), waitSignal, delegateWaitMs);
-            send({ result: { content: [{ type: "text", text }], isError } });
+            const { text, isError, done } = await waitAnswer(started.map((s) => s.jobId), waitSignal, delegateWaitMs);
+            handOver(send({ result: { content: [{ type: "text", text }], isError } }), waitSignal, done);
           } finally {
             inflight--;
             turn?.onDone?.();
