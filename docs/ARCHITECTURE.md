@@ -3623,8 +3623,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     mod tests cover the signal) and the app's "send now" resend for an agy model, whose shape is taken
     from the Claude-model recording.
   - *Limits.* With an older mod nothing signals: a queued message waits for the turn's end as before,
-    and "send now" takes the cut path. A held turn's delegated workers are cancelled with the
-    disconnect, as before. Tests: `antigravity-steer.test.ts`, the fixture's steering model.
+    and "send now" takes the cut path. Tests: `antigravity-steer.test.ts`, the fixture's steering model.
+  - *Delegated workers across "send now".* A client that leaves while the turn may be held (`holdCut`: the
+    person queued a message, and the request's message is one a resend can match) does not abort the
+    turn's worker jobs (`turnWorkers`): the hold keeps them, and the resent turn goes on with them. Only a
+    real cancel stops them: the hold let go (Stop, another message, the wait's end) or a disconnect that is
+    not held (`SteerHost.released`, as agy is cancelled). Red-team round 1 (2026-12-10): the disconnect
+    aborted them before the hold, so a matching resend kept agy while its workers were already cancelled.
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform

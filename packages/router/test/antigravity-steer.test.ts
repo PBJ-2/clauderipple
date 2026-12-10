@@ -9,7 +9,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AgyPool, AntigravityAgentAdapter, sendNowTask, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
+import { AgyPool, AntigravityAgentAdapter, sendNowTask, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { isRouterToolId, isSteerToolId, STEER_TOOL } from "../src/providers/antigravity-cli/cards.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
@@ -51,11 +51,11 @@ function workdir(): string {
 const FAST: Partial<AgentTimings> = { holdMs: 5_000, pingMs: 1_000, settleMs: 400, watchdogMs: 5_000, idleMs: 60_000, maxIdle: 8, steerMs: 5_000, sendNowMs: 3_000 };
 const log = new Logger(null, 1e6, 1, false);
 
-function rig(timings: Partial<AgentTimings> = {}) {
+function rig(timings: Partial<AgentTimings> = {}, workers?: WorkerBridge) {
   const full = { ...FAST, ...timings };
   const store = new BindingStore(bindingsFile(home));
   const pool = new AgyPool(store, { idleMs: full.idleMs!, maxIdle: full.maxIdle! });
-  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: [{ id: "agy-gemini-4-neon" }] }, log, pool, { timings: full, conversations: conversationsDir });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: [{ id: "agy-gemini-4-neon" }] }, log, pool, { timings: full, conversations: conversationsDir, ...(workers ? { workers } : {}) });
   return { adapter, pool, store };
 }
 
@@ -447,6 +447,46 @@ test("\"send now\" while agy works: the resend's added words steer the same runn
     assert.notEqual(store.get(MAIN)?.historyDigest, null);
   } finally {
     await pool.close();
+  }
+});
+
+test("\"send now\" keeps the turn's delegated workers: the hold does not cancel them, and the resent turn goes on with them", async () => {
+  const bridge = new WorkerBridge();
+  const { adapter, pool } = rig({ sendNowMs: 3_000 }, bridge);
+  const cwd = workdir();
+  let completed: boolean | undefined;
+  const cancelled: string[] = [];
+  const seen = new Set<string>();
+  // The mod: claims the worker and finishes it 700 ms later, well after the client left and came back.
+  const mod = setInterval(() => {
+    const polled = bridge.poll("s-1");
+    cancelled.push(...polled.cancelled);
+    for (const job of polled.jobs) {
+      if (seen.has(job.jobId) || bridge.claim(job.jobId, "s-1") !== "claimed") continue;
+      seen.add(job.jobId);
+      setTimeout(() => { completed = bridge.complete(job.jobId, "s-1", { ok: true, status: "completed", text: "WORKER_DONE" }); }, 700);
+    }
+  }, 15);
+  try {
+    queuedEarlier(pool);
+    const first = user("delegate worker");
+    const left = await serve(adapter, request(cwd, [first]), { abortAfterMs: 300 });
+    assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
+    assert.equal(seen.size, 1, "the worker was running when the client left");
+    assert.ok(bridge.hasInflight("s-1"), "the hold left the worker running");
+    // The resend steers agy's running prompt, which keeps working; the worker finishes meanwhile.
+    const merged = { role: "user", content: [...first.content, { type: "text", text: "still working" }] };
+    await serve(adapter, request(cwd, [merged]), { abortAfterMs: 1_200 });
+    assert.equal(completed, true, "the worker finished: it was never cancelled");
+    assert.deepEqual(cancelled, []);
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["still working"]);
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was not cancelled by the resend");
+    await pool.steerStop(MAIN);
+    await waitFor(() => pool.turns.size === 0);
+  } finally {
+    clearInterval(mod);
+    await pool.close();
+    bridge.close();
   }
 });
 

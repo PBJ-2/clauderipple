@@ -751,9 +751,10 @@ type PlanHost = { file: string; approve(signal: AbortSignal): Promise<void> };
 /**
  * A main session's turn, where the person's mid-turn messages reach agy (§4d-iii "Steering"): the mod's
  * signals (`listen`; `taken` once a steer point answers them), and `hold`, the left request's newest
- * message when a "send now" resend of it may follow (the person queued a message this turn).
+ * message when a "send now" resend of it may follow (the person queued a message this turn); `released`,
+ * the client left and the turn is cancelled, not held: its delegated workers stop now.
  */
-type SteerHost = { listen(signal: () => void): () => void; taken(): void; hold(): { cut: string[] } | undefined };
+type SteerHost = { listen(signal: () => void): () => void; taken(): void; hold(): { cut: string[] } | undefined; released(reason: unknown): void };
 
 /** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
 type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void };
@@ -1618,7 +1619,17 @@ export class AntigravityAgentAdapter {
     res.on("close", onClose);
     let signal = disconnected.signal;
     const turnWorkers = new AbortController();
-    const onTurnDisconnect = (): void => { turnWorkers.abort(signal.reason); };
+    /**
+     * The request's newest message when its client leaving may be Claude Code's "send now" (the person
+     * queued a message during this main session's turn: §4d-iii "Steering"), else undefined.
+     */
+    const holdCut = (): string[] | undefined => {
+      if (compaction || work.who.agentId || !key || !this.pool.steered(key)) return undefined;
+      return cutOf(json.messages);
+    };
+    // A client that may come back as "send now" leaves the turn's delegated workers running: the turn is held
+    // for the resend, and only a real cancel (the hold let go, no hold taken: `SteerHost.released`) stops them.
+    const onTurnDisconnect = (): void => { if (!holdCut()) turnWorkers.abort(signal.reason); };
     signal.addEventListener("abort", onTurnDisconnect, { once: true });
     const opened = (): void => this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
     // The answer's links into the folder are written the way Claude's are (relative); a compaction's summary is not an answer.
@@ -1679,10 +1690,10 @@ export class AntigravityAgentAdapter {
         listen: (signal) => this.pool.steerListen(steerKey, signal),
         taken: () => this.pool.steerTaken(steerKey),
         hold: () => {
-          if (!this.pool.steered(steerKey)) return undefined;
-          const cut = cutOf(json.messages);
+          const cut = holdCut();
           return cut ? { cut } : undefined;
         },
+        released: (reason) => { if (!turnWorkers.signal.aborted) turnWorkers.abort(reason); },
       };
     };
     /** The calls already reported on the rows of earlier requests of this turn (a question's card). */
@@ -2911,6 +2922,9 @@ export class AntigravityAgentAdapter {
           return { kind: "question", calls: [], auto: true, held: hold, respond: () => {}, ended: ended.promise, resume, steer };
         }
         if (event === "aborted" || event === "timeout") {
+          // A client that left, not held for "send now" (or a held turn let go): its delegated workers stop
+          // now, as agy is cancelled (a disconnect that may be "send now" left them running).
+          if (event === "aborted") steering?.released(signal.reason);
           // Cancel, then give the prompt `settleMs` to end (`cancelled`, or a normal end) before the
           // process is killed. A watchdog stop fails the turn; a client that left gets nothing.
           session.cancel();
