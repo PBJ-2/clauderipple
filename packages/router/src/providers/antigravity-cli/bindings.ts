@@ -51,6 +51,15 @@ export type Binding = {
    */
   question?: string;
   /**
+   * agy's calls of the Claude app's tools (`toolu_agyr_…`, relay.ts) whose result agy has not
+   * demonstrably received (§4d-iii "App tools", "Open results"): from the moment the call goes out to
+   * Claude Code until agy, written the result, sends another protocol message for the session (or its
+   * turn ends normally), or takes in a prompt that told it. `real`: the Claude Code tool; `told`: the
+   * result in the router's words, once Claude Code gave it (`relayResultLine`). The next run of agy in
+   * the conversation, whatever its kind, tells these first.
+   */
+  relayOpen?: { id: string; real?: string; told?: string }[];
+  /**
    * The Write of agy's plan into Claude Code's plan file that this session's turn sent (`toolu_agyp_…`)
    * and that file: its result arriving after the turn is gone (a router restart, a connection dropped
    * before the approval card went out) still leads to the plan approval card.

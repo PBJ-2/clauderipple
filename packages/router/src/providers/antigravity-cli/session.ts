@@ -156,7 +156,32 @@ export class AgySession {
     }).then(() => {
       this.exited = true;
       this.closeWorkerMcp();
+      this.hearFrom(false);
     });
+  }
+
+  /** Who waits for agy's next protocol message for this session (`nextMessage`). */
+  private hearing: ((heard: boolean) => void)[] = [];
+
+  /**
+   * Resolves true on agy's next protocol message for this session from now on (an update, a permission
+   * request, a question, a prompt's answer, a call of its app-tool MCP server: `heard`), false when the
+   * process ends first. What shows agy took in an app-tool result written to it (§4d-iii "App tools").
+   */
+  nextMessage(): Promise<boolean> {
+    if (this.exited || this.conn.signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => this.hearing.push(resolve));
+  }
+
+  /** agy sent a protocol message for this session. */
+  heard(): void {
+    this.hearFrom(true);
+  }
+
+  private hearFrom(heard: boolean): void {
+    const waiting = this.hearing;
+    this.hearing = [];
+    for (const wake of waiting) wake(heard);
   }
 
   attachWorkerMcp(handle: WorkerMcpHandle): void {
@@ -205,6 +230,7 @@ export class AgySession {
             : decision === "allow" ? option(["allow_once", "allow_always"]) : option(["reject_once", "reject_always"]);
           return { outcome: chosen ? { outcome: "selected" as const, optionId: chosen.optionId } : { outcome: "cancelled" as const } };
         };
+        if (session && params.sessionId === session.sessionId) session.heard();
         const decision = session?.hooks && params.sessionId === session.sessionId ? session.hooks.permission(params) : "deny";
         return typeof decision === "string" ? answer(decision) : decision.then(answer, () => answer("deny"));
       })
@@ -213,6 +239,7 @@ export class AgySession {
       .onRequest("elicitation/create", ({ params }) => {
         const request = params as ElicitRequest;
         const elicit = session?.hooks?.elicit;
+        if (session && request.sessionId === session.sessionId) session.heard();
         return (elicit && request.sessionId === session!.sessionId ? elicit(request) : Promise.resolve({ action: "cancel" as const })) as never;
       })
       .onNotification("session/update", ({ params }) => session?.notified(params));
@@ -258,6 +285,7 @@ export class AgySession {
 
   private notified(params: SessionNotification): void {
     if (params.sessionId !== this.sessionId) return;
+    this.heard();
     const update = params.update;
     if (update.sessionUpdate === "usage_update" && Number.isFinite(update.used)) this.used = Math.max(0, Math.floor(update.used));
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.remember(update.configOptions);
@@ -394,7 +422,10 @@ export class AgySession {
   }
 
   prompt(blocks: ContentBlock[]): Promise<PromptResponse> {
-    return this.conn.agent.request<PromptResponse>("session/prompt", { sessionId: this.sessionId!, prompt: blocks });
+    return this.conn.agent.request<PromptResponse>("session/prompt", { sessionId: this.sessionId!, prompt: blocks }).then((response) => {
+      this.heard();
+      return response;
+    });
   }
 
   /** `session/cancel`: a notification; the running prompt then answers `cancelled` (or ends normally). */

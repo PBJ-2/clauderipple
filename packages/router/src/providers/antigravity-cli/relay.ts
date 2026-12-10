@@ -540,9 +540,11 @@ export type RelayRequest = {
   /** The card was withdrawn: agy is told so. */
   withdraw(text?: string): void;
   /**
-   * Whether agy has the call's answer: true once it was written to agy's MCP call (the first call, or
-   * a `wait_for_app`); false when the server closed first. agy exiting with its call open leaves it
-   * pending until then: the answer was never handed over.
+   * Whether the call's answer was written to agy: true once it went out in the HTTP response to agy's
+   * MCP call (the first call, or a `wait_for_app`); false when the server closed first. Written is not
+   * yet received: the turn counts it received only once agy then sends another protocol message for
+   * its session, or its turn ends normally (§4d-iii "Open results"). agy exiting with its call open
+   * leaves it pending until the server closes: the answer was never handed over.
    */
   readonly taken: Promise<boolean>;
 };
@@ -766,12 +768,19 @@ export function relayResultLine(real: string | undefined, reply: QuestionReply):
   return `Your ${tool?.name ?? "app"} call ${got.isError ? "did not complete" : "finished"}: ${got.text}`;
 }
 
+/** How much of a result's line the record keeps for telling it later (`Binding.relayOpen`). */
+export const RELAY_TOLD_MAX = 20_000;
+
+/** A result's line as the record keeps it. */
+export function relayToldLine(real: string | undefined, reply: QuestionReply): string {
+  return cut(relayResultLine(real, reply), RELAY_TOLD_MAX);
+}
+
 /**
- * What agy is told when relayed calls' results arrive after their turn is gone (a router restart cut
- * it, or the card was withdrawn): each result in the router's words, then what the person wrote.
+ * What agy is told, first in the prompt that next runs it, of relayed results it never demonstrably
+ * received (its turn was cut, agy died before taking it in, the card was withdrawn): each line in the
+ * router's words (`relayResultLine`), with what that means.
  */
-export function relayLateTask(messages: unknown, replies: readonly QuestionReply[], typed: string): string {
-  const names = relayCalls(messages);
-  const parts = replies.map((reply) => `${relayResultLine(names.get(reply.toolUseId), reply)}\n(Your turn was interrupted before this result reached you. Check what already ran before repeating any step.)`);
-  return [...parts, ...(typed ? [typed] : [])].join("\n\n");
+export function relayUntold(lines: readonly string[]): string {
+  return lines.map((line) => `${line}\n(Your turn was interrupted before this result reached you. Check what already ran before repeating any step.)`).join("\n\n");
 }

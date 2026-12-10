@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
-import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
+import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { offeredTools } from "../src/providers/antigravity-cli/cards.ts";
 import { isRelayMcpPermission, isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
 import { compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
@@ -40,7 +40,7 @@ beforeEach(() => {
   delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
 });
 
-type LogEntry = { method?: string; prompt?: string; mcpServers?: { name: string }[]; relayListing?: unknown; relayResult?: { content?: { text: string }[]; isError?: boolean }; violation?: string };
+type LogEntry = { method?: string; prompt?: string; mode?: string; mcpServers?: { name: string }[]; relayListing?: unknown; relayResult?: { content?: { text: string }[]; isError?: boolean }; relayAbandoned?: string; violation?: string };
 const agyLog = (): LogEntry[] => fs.existsSync(path.join(state, "log.jsonl")) ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as LogEntry) : [];
 const prompts = (): string[] => agyLog().filter((e) => e.prompt !== undefined).map((e) => e.prompt!);
 const relayResults = () => agyLog().filter((e) => e.relayResult).map((e) => e.relayResult!);
@@ -339,6 +339,158 @@ test("a result agy died before receiving reaches agy beside the person's next me
     // Taken now: the same result is not told again on the message after.
     await serve(adapter, request(cwd, [...(answering.messages as unknown[]), assistant(answer(rest.text)), user("go on"), assistant(answer(next.text)), user("hello")]));
     assert.ok(!/Your send_to_session call/.test(prompts().at(-1)!));
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Open results (§4d-iii "Open results", red-team round 2, 2026-12-10) -------------------------
+// A relayed result stays open until agy has demonstrably received it; whatever runs agy next in the
+// conversation tells it first, once.
+
+/** Claude Code's resume note after a cut response (its wording, as the agent tests use it). */
+const RESUME = { role: "user", content: [{ type: "text", text: "<system-reminder>\nYour response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.\n</system-reminder>" }] };
+/** Claude Code's compaction instruction (its wording, as the agent tests use it). */
+const COMPACT_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.\n\nREMINDER: Do NOT call any tools. Respond with plain text only.";
+const DELIVERED_A = "Message delivered to session local_target (\"Other work\"); its turn has started on it. (delivery: delivered; message_id: m-A1)";
+const DELIVERED_B = "Message delivered to session local_target (\"Other work\"); its turn has started on it. (delivery: queued; message_id: m-B2)";
+const TOLD_A = /^Your send_to_session call finished: Delivery: delivered \(the conversation has started on it\)\. message_id: m-A1\n\(Your turn was interrupted before this result reached you\./;
+
+async function until(check: () => boolean, ms = 5_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/**
+ * agy calls the app (A), drops that call's connection before the app answers, and calls again (B)
+ * while A's card is still out. A's result can no longer be written to agy; B's card goes out after it,
+ * B's result reaches agy and the turn ends normally. A was never received.
+ */
+async function abandonedThenAnother(adapter: AntigravityAgentAdapter, cwd: string) {
+  const card = await serve(adapter, request(cwd, [user("relay abandon")]));
+  const [a] = toolUses(card.text);
+  await until(() => agyLog().some((e) => e.relayAbandoned));
+  // agy's second call is in by now, behind A's card.
+  await new Promise((r) => setTimeout(r, 300));
+  const h1 = [user("relay abandon"), cardMessage(card.text), result(a!.id, DELIVERED_A)];
+  const second = await serve(adapter, request(cwd, h1));
+  const [b] = toolUses(second.text);
+  assert.ok(b && isRelayToolId(b.id) && b.id !== a!.id, "B's card went out after A's result");
+  const h2 = [...h1, cardMessage(second.text), result(b.id, DELIVERED_B)];
+  const rest = await serve(adapter, request(cwd, h2));
+  assert.equal(answer(rest.text), "perm=allow relay: abandoned || ok :: Delivery: queued (it waits behind that conversation's current work and runs after it). message_id: m-B2");
+  assert.ok(!relayResults().some((r) => /m-A1/.test(r.content?.[0]?.text ?? "")), "A's result never reached agy's call");
+  return { a: a!, b, history: [...h2, assistant(answer(rest.text))] };
+}
+
+test("open results 1: a result agy died before receiving is told first after Claude Code's resume note", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { answering, rest } = await resultLostToCrash(adapter, cwd);
+    const resumed = await serve(adapter, request(cwd, [...(answering.messages as unknown[]), assistant(answer(rest.text)), RESUME]));
+    assert.equal(resumed.status, 200);
+    const last = prompts().at(-1)!;
+    assert.match(last, /^Your send_to_session call finished: Delivery: delivered \(the conversation has started on it\)\. message_id: m-123\n/);
+    assert.match(last, /Your response above was cut off mid-stream[\s\S]*Check what already ran before repeating any step\.\)$/, "then the resume note");
+    // Received with that prompt: the message after it does not tell it again.
+    await serve(adapter, request(cwd, [...(answering.messages as unknown[]), assistant(answer(rest.text)), RESUME, assistant(answer(resumed.text)), user("hello")]));
+    assert.ok(!/Your send_to_session call/.test(prompts().at(-1)!));
+    assertNothingOfClaudeCode();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("open results 2: two overlapping copies of a resend tell agy the result once", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { answering } = await resultLostToCrash(adapter, cwd);
+    const before = prompts().length;
+    // Claude Code's retry arrives while the first copy still runs (both pass the resend check before either takes the result).
+    const [one, two] = await Promise.all([serve(adapter, structuredClone(answering)), serve(adapter, structuredClone(answering))]);
+    assert.deepEqual([one.status, two.status], [200, 200]);
+    const told = prompts().slice(before).filter((p) => /Your send_to_session call finished/.test(p));
+    assert.equal(told.length, 1, `told once: ${JSON.stringify(prompts().slice(before))}`);
+    assert.equal(prompts().length, before + 1, "agy ran once");
+    assert.ok([one, two].some((s) => /agy not run/.test(s.outcome.note ?? "")), "the second copy got the first one's reply");
+    assert.equal(answer(one.text), answer(two.text));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("open results 3: another card after a result agy never got does not mark that result received", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const { a, history } = await abandonedThenAnother(adapter, cwd);
+    const record = store.get(conversationKey("agy", "main\0s-1"));
+    assert.ok(!record?.answered?.includes(a.id), "B's card did not record A as received");
+    assert.deepEqual(record?.relayOpen?.map((entry) => entry.id), [a.id], "A is still open on the record");
+    const next = await serve(adapter, request(cwd, [...history, user("go on")]));
+    assert.equal(next.status, 200);
+    const last = prompts().at(-1)!;
+    assert.match(last, TOLD_A, "A's result first");
+    assert.match(last, /go on$/);
+    assert.ok(!/m-B2/.test(last), "B's result, which agy received, is not told again");
+    assertNothingOfClaudeCode();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("open results 4: an in-session compaction tells the session a result it never received before it summarises", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { history } = await abandonedThenAnother(adapter, cwd);
+    const before = prompts().length;
+    const compact = await serve(adapter, request(cwd, [...history, user(COMPACT_INSTRUCTION)]), { session: "s-1", compaction: true });
+    assert.equal(compact.status, 200);
+    assert.match(compact.outcome.note!, /compaction in the conversation's own session/);
+    const during = prompts().slice(before);
+    assert.match(during[0]!, TOLD_A, `the summary request tells A first: ${JSON.stringify(during)}`);
+    assert.ok(!during[0]!.includes("Your task is to create a detailed summary"), "never Claude Code's compaction prompt");
+    assert.ok(during.includes("/compact"), "agy compacts its session after the summary");
+    // Received there: the compacted conversation's next turn does not tell it again.
+    const summary = answer(compact.text);
+    await serve(adapter, request(cwd, [user(`This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n${summary}`), assistant("ok"), user("go on")]));
+    assert.ok(!/m-A1/.test(prompts().at(-1)!));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy 1.5.27's MCP permission request, exactly as measured, is auto-allowed for claude_app in the modes that ask", async () => {
+  // The measured request (ClaudeRipple-QA-data/antigravity-agent-2026-12-09/mcp-permission-shape.log,
+  // accept-edits run), with our server and tool in place of the probe's.
+  const mcp = { Arguments: { session_id: "local_target", message: "hi" }, ServerName: "claude_app", ToolName: "send_to_session" };
+  const measured = {
+    sessionId: "a339baa0-b61d-4fcd-9881-f5c0b4b231c6",
+    toolCall: { sessionUpdate: "tool_call", toolCallId: "call_14779471526252251622", name: "call_mcp_tool", args: mcp, status: "pending", kind: "execute", title: "MCP Tool send_to_session", rawInput: mcp },
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    _meta: { antigravity: { autoReview: { decision: "escalated", mode: "accept-edits", trigger: { type: "default_fallback" } } } },
+  } as unknown as Parameters<typeof isRelayMcpPermission>[0];
+  assert.equal(isRelayMcpPermission(measured), true);
+  const other = { ...measured, toolCall: { ...(measured.toolCall as object), rawInput: { ...mcp, ServerName: "probe_notes" }, args: { ...mcp, ServerName: "probe_notes" } } } as unknown as Parameters<typeof isRelayMcpPermission>[0];
+  assert.equal(isRelayMcpPermission(other), false);
+
+  // End to end: the person's mode asks (accept-edits, a card can ask), the fixture sends that shape.
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const ASK_DEF = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array" } } } };
+  try {
+    const card = await serve(adapter, request(cwd, [user("relay send")], [SEND_DEF, ASK_DEF]), { session: "s-1", permissionMode: "acceptEdits" });
+    const [use] = toolUses(card.text);
+    assert.equal(use?.name, "mcp__ccd_session_mgmt__send_message", "no permission card: the call itself goes out");
+    assert.equal(agyLog().find((e) => e.prompt !== undefined)?.mode, "accept-edits");
+    const rest = await serve(adapter, request(cwd, [user("relay send"), cardMessage(card.text), result(use!.id, DELIVERED)], [SEND_DEF, ASK_DEF]), { session: "s-1", permissionMode: "acceptEdits" });
+    assert.equal(answer(rest.text), "perm=allow relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");
   } finally {
     await pool.close();
   }

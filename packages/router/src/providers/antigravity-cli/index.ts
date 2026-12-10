@@ -46,7 +46,7 @@ import {
 
 import { agyModelId } from "./models.ts";
 import { DEFAULT_MCP_WAIT_MS, isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
-import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayLateTask, relayToolsFor, type RelayRequest } from "./relay.ts";
+import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
@@ -747,6 +747,56 @@ type PendingQuestion = QuestionWait & {
 /** How many answered cards' ids a conversation's record keeps (`Binding.answered`). */
 const ANSWERED_KEEP = 64;
 
+/** How many relayed calls a conversation's record keeps open (`Binding.relayOpen`). */
+const RELAY_OPEN_KEEP = 16;
+
+type OpenRelay = NonNullable<Binding["relayOpen"]>[number];
+
+/** The relayed calls open on a record: `relayOpen`, and a record's open card (`question`) when it is one. */
+function openRelays(record: Binding | undefined): OpenRelay[] {
+  const open = [...(record?.relayOpen ?? [])];
+  const question = record?.question;
+  if (question && isRelayToolId(question) && !open.some((entry) => entry.id === question)) open.push({ id: question });
+  return open;
+}
+
+/**
+ * The relayed results agy has not demonstrably received that the prompt running it now tells first
+ * (§4d-iii "Open results"): each call open on the record not recorded as answered, its result as the
+ * request carries it (anywhere in its history) or as the record kept it, and — outside a compaction —
+ * any relayed result in the newest message the record does not know (a record from before
+ * `relayOpen`). `gone`: open calls with nothing to tell (answered meanwhile, or a result neither the
+ * request nor the record holds), which leave the record. Read under the conversation's lock, so two
+ * overlapping copies of a request tell a result once (red-team round 2, 2026-12-10).
+ */
+function relayDue(record: Binding | undefined, messages: unknown, compaction: boolean): { ids: string[]; lines: string[]; gone: string[] } {
+  const answered = new Set(record?.answered ?? []);
+  const names = relayCalls(messages);
+  const ids: string[] = [];
+  const lines: string[] = [];
+  const gone: string[] = [];
+  for (const entry of openRelays(record)) {
+    if (answered.has(entry.id)) {
+      gone.push(entry.id);
+      continue;
+    }
+    const reply = cardReplyAnywhere(messages, entry.id);
+    const line = reply ? relayToldLine(names.get(entry.id) ?? entry.real, reply) : entry.told;
+    if (line) {
+      ids.push(entry.id);
+      lines.push(line);
+    } else if (!compaction) gone.push(entry.id);
+  }
+  if (!compaction) {
+    for (const reply of cardReplies(messages, isRelayToolId)) {
+      if (answered.has(reply.toolUseId) || ids.includes(reply.toolUseId) || gone.includes(reply.toolUseId)) continue;
+      ids.push(reply.toolUseId);
+      lines.push(relayToldLine(names.get(reply.toolUseId), reply));
+    }
+  }
+  return { ids, lines, gone };
+}
+
 /** What agy is told when a task card's result arrives after its turn was cut, in the router's own words. */
 const CARRY_ON = "Carry on with your task where you left off. Your previous turn was interrupted before it finished: check what already ran before repeating any step.";
 
@@ -1109,15 +1159,14 @@ export class AntigravityAgentAdapter {
     // approval card's own result is the person's verdict, `planReply` below).
     const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id)).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
-    // A relayed call's result whose turn is gone (a router restart, the card withdrawn): agy is told the
-    // result in the router's words, and resumes the session that made the call. That includes the
-    // call still open on the record whose result agy never got (it exited before its MCP call had it):
-    // the result is history by now, beside the person's next message (red-team 2026-12-10).
-    const newestRelay = who.compaction ? [] : cardReplies(json.messages, isRelayToolId).filter((reply) => !consumed(reply.toolUseId));
-    const openRelay = !who.compaction && record?.question && isRelayToolId(record.question) && !consumed(record.question) && !newestRelay.some((reply) => reply.toolUseId === record.question)
-      ? cardReplyAnywhere(json.messages, record.question) : undefined;
-    const relayResults = openRelay ? [openRelay, ...newestRelay] : newestRelay;
-    const relayed = !resume && relayResults.length ? relayLateTask(json.messages, relayResults, personText(json.messages)) : undefined;
+    // A relayed call's result agy has not demonstrably received (its turn is gone: a router restart, the
+    // card withdrawn, agy died before taking it in): whatever runs agy next tells it first, in the
+    // router's words, and resumes the session that made the call — a resume note, a resend, the
+    // person's next message (§4d-iii "Open results"). Which results that is, is decided again under the
+    // conversation's lock (`relayDue` in `run`); here they only say there is something to run.
+    const relayFound = who.compaction ? [] : relayDue(record, json.messages, false).ids.filter((id) => !consumed(id));
+    // Beside such results, agy's task is the person's words alone (none: the results are the prompt).
+    const relayed = !resume && relayFound.length ? personText(json.messages) : undefined;
     // Beside a task card's or the plan Write's result, the person's words are theirs alone: Claude
     // Code's interrupt note from the Esc that stopped the card is not (as for the other cards' words).
     const own = resume ? undefined : answered ?? relayed ?? (taskResults.length ? personText(json.messages) || undefined : extractTask(json.messages));
@@ -1148,7 +1197,7 @@ export class AntigravityAgentAdapter {
       return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's plan not approved; nothing to tell agy, agy not run" };
     }
     const task = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
-    if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
+    if (!task && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
     // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in
     // a worktree whose path cannot be read, or whose worktree cannot be told, is refused: falling back
@@ -1195,7 +1244,8 @@ export class AntigravityAgentAdapter {
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
     const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayed || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || relayResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults, ...relayResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
+    // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set([...replies, ...taskResults].map((reply) => reply.toolUseId).concat(planResult ? [planResult.exitId] : []))] } : {}) }, who.onCall);
   }
 
   /**
@@ -1425,6 +1475,23 @@ export class AntigravityAgentAdapter {
     const lockKey = conversation ? this.keyOf(conversation) : undefined;
     let key = compaction ? undefined : lockKey;
     const store = this.pool.store;
+    /**
+     * The relayed results agy has not received that this turn's prompt tells first (`relayDue`), read
+     * once the conversation is locked: a main turn's, or an in-session compaction's.
+     */
+    let relayNow: { ids: string[]; lines: string[]; gone: string[] } = { ids: [], lines: [], gone: [] };
+    /** Read `relayNow` for the locked conversation, and let open calls with nothing to tell leave the record. */
+    const readRelays = (forCompaction: boolean): void => {
+      const record = lockKey ? store.get(lockKey) : undefined;
+      if (!lockKey || !record) return;
+      relayNow = relayDue(record, json.messages, forCompaction);
+      const gone = new Set(relayNow.gone);
+      const staleCard = !!record.question && gone.has(record.question);
+      if (staleCard || record.relayOpen?.some((entry) => gone.has(entry.id))) {
+        const left = record.relayOpen?.filter((entry) => !gone.has(entry.id)) ?? [];
+        store.update(lockKey, record.agySessionId, { relayOpen: left.length ? left : undefined, ...(staleCard ? { question: undefined } : {}) });
+      }
+    };
     /** Claim the conversation (`historyDigest: null`) on disk; one that cannot be saved is never continued again. */
     const claim = (record: Binding): boolean => {
       // agy's title names the conversation, whichever agy session holds it now.
@@ -1436,8 +1503,10 @@ export class AntigravityAgentAdapter {
       // A late answer to the card still open on the record keeps that card's id until agy has the
       // prompt (`take`), so the answer still finds this session if agy exits before.
       const open = store.get(key!)?.question;
-      const question = open && "cards" in work && work.cards?.includes(open) ? open : undefined;
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(answeredBy?.length ? { answeredBy } : {}), ...(question ? { question } : {}), lastUsed: Date.now() })) return true;
+      const question = open && (("cards" in work && work.cards?.includes(open)) || relayNow.ids.includes(open)) ? open : undefined;
+      // Relayed results agy has not received stay open whichever agy session holds the conversation.
+      const relayOpen = store.get(key!)?.relayOpen;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(answeredBy?.length ? { answeredBy } : {}), ...(question ? { question } : {}), ...(relayOpen?.length ? { relayOpen } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -1511,7 +1580,8 @@ export class AntigravityAgentAdapter {
      * that brought them is remembered by its exact messages (`hash`, `answeredBy`): sent again unchanged
      * it is a resend even with the person's words beside the answer.
      */
-    let taking: { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined; gated?: boolean } | undefined;
+    type Taking = { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined; gated?: boolean; written?: boolean };
+    let taking: Taking | undefined;
     const taken = (): Map<string, AnsweredCard> => {
       let cards = this.pool.answered.get(lockKey!);
       if (!cards) this.pool.answered.set(lockKey!, cards = new Map());
@@ -1522,34 +1592,44 @@ export class AntigravityAgentAdapter {
      * first). They are marked running at once, so a resend meanwhile waits rather than running twice,
      * but recorded as taken — on the record, the open card's `question` cleared — only once agy shows
      * it took the prompt (`recordTaken`, from `onDelivered`). Until then a cut leaves them answerable.
-     * `gated`: a relayed call's result, which agy has once its MCP call got it, not when agy next reports
-     * something (that may have been on its way before); only `recordTaken(true)` records it.
+     * `gated`: a relayed call's result handed to agy's waiting MCP call, which agy has received only once
+     * it was written to agy and agy then sent another protocol message, or its turn ended normally
+     * (`recordReceived`); never because agy reported something or opened another card, which may have
+     * been on its way before (red-team round 2). `marks`: off for an in-session compaction, whose
+     * summary is no reply a resend may get.
      */
-    const take = (ids: string[], sessionId: string, messages: unknown, late = false, gated = false): void => {
+    const take = (ids: string[], sessionId: string, messages: unknown, late = false, gated = false, marks = true): void => {
       if (!lockKey) return;
       const hash = messagesHash(messages);
       const changed = Promise.withResolvers<void>();
       const record = (): void => {
-        const open = store.get(lockKey)?.question;
+        const now = store.get(lockKey);
+        const open = now?.question;
+        const relayOpen = now?.relayOpen?.filter((entry) => !ids.includes(entry.id));
         store.update(lockKey, sessionId, {
-          answered: [...new Set([...(store.get(lockKey)?.answered ?? []), ...ids])].slice(-ANSWERED_KEEP),
-          answeredBy: [...new Set([...(store.get(lockKey)?.answeredBy ?? []), hash])].slice(-ANSWERED_KEEP),
+          answered: [...new Set([...(now?.answered ?? []), ...ids])].slice(-ANSWERED_KEEP),
+          answeredBy: [...new Set([...(now?.answeredBy ?? []), hash])].slice(-ANSWERED_KEEP),
           ...(late && open && ids.includes(open) ? { question: undefined } : {}),
+          // A relayed result agy received is no longer open.
+          ...(relayOpen && relayOpen.length !== now?.relayOpen?.length ? { relayOpen: relayOpen.length ? relayOpen : undefined } : {}),
         });
       };
       taking = { ids, hash, changed, ...(late ? { record } : {}), ...(late && gated ? { gated } : {}) };
-      for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise });
+      if (marks) for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise });
       if (!late) record();
     };
-    /**
-     * A late answer's prompt reached agy: its cards are taken from now on, also after a restart. `sure`:
-     * agy surely has it (its relayed call got the result, or it went on to another card); a gated take
-     * is recorded only then.
-     */
-    const recordTaken = (sure = false): void => {
+    /** A late answer's prompt reached agy (it showed it took the prompt in): its cards are taken from now on, also after a restart. */
+    const recordTaken = (): void => {
       const record = taking?.record;
-      if (!record || (taking!.gated && !sure)) return;
+      if (!record || taking!.gated) return;
       taking!.record = undefined;
+      record();
+    };
+    /** A relayed result agy received (`take`'s `gated`): recorded whether or not its part of the turn is still the current one. */
+    const recordReceived = (mine: Taking | undefined): void => {
+      const record = mine?.record;
+      if (!record) return;
+      mine.record = undefined;
       record();
     };
     const settleTaken = (state: Exclude<AnsweredCard, { kind: "running" }>): void => {
@@ -1639,8 +1719,15 @@ export class AntigravityAgentAdapter {
         }
       } else if (lockKey) {
         lock = await this.pool.lock(lockKey, signal, this.timings.lockWaitMs);
+        // Checked again under the lock: two copies of one request (Claude Code's retry while the first
+        // still ran) both passed `sentBefore` before either took its answers, and the second waited here
+        // for the first. It gets what the first got, as any resend does; agy is not told twice
+        // (red-team round 2, 2026-12-10).
+        const again = await this.sentBefore(res, json, model, lockKey, !!personText(json.messages) || taskImages(json.messages).length > 0);
+        if (again) return again;
         // A new turn: the cards an earlier one took answers for are no longer resent.
         this.pool.answered.delete(lockKey);
+        readRelays(false);
       }
       this.pool.turns.add(turn);
       const env = agyEnvironment(process.env, this.routerPort);
@@ -1665,7 +1752,8 @@ export class AntigravityAgentAdapter {
           !!binding.interrupted && binding.interrupted === digestTurns(withoutTrailingReplies(work.history));
         // The answer to the card this session left open continues it whatever the history now says:
         // Claude Code may have compacted it while the card waited, and the router restarted since.
-        if (binding && !resuming && binding.question && binding.cwd === cwd && work.cards?.includes(binding.question)) resuming = true;
+        // So does a relayed result agy never received, told now (`relayNow`).
+        if (binding && !resuming && binding.question && binding.cwd === cwd && (work.cards?.includes(binding.question) || relayNow.ids.includes(binding.question))) resuming = true;
         // After agy compacted its own session for Claude Code's compaction, the compacted conversation
         // (that summary, then the turns it left out) is the one the session holds. A summary that kept
         // no earlier turn arrives joined with the person's message: agy is told only theirs.
@@ -1767,7 +1855,11 @@ export class AntigravityAgentAdapter {
       // that give no summary, the summary is written from the transcript in a throwaway session. An
       // older part only is not: `/compact` would compact all the session holds.
       const personal = "compaction" in work ? work.personal : undefined;
-      const db = inSession && compactFrom && !compactFrom.partial && session.sessionId ? agyConversationDb(this.conversations, session.sessionId) : null;
+      // A relayed result the session never received is told to it before it summarises, so the summary
+      // and the compacted session both have it (red-team round 2): agy's own `/compact` takes no prompt
+      // of ours, so then the router's summary request runs in the session instead, and `/compact` after it.
+      if (inSession) readRelays(true);
+      const db = inSession && compactFrom && !compactFrom.partial && session.sessionId && !relayNow.lines.length ? agyConversationDb(this.conversations, session.sessionId) : null;
       const floor = db ? agyLastStep(db) : undefined;
       if (inSession && key && compactFrom && db && floor !== undefined) {
         this.log.info(`agy ${this.name}: start ${label}; agy's own /compact model=${agyModel} cwd=${cwd}`);
@@ -1852,9 +1944,12 @@ export class AntigravityAgentAdapter {
       const eagerLine = eager ? eagerDelegationPrompt(eager) : undefined;
       // In its own session agy is given the router's summary request alone (and where the part it
       // summarises ends, when that is not all it holds): it holds the conversation.
-      const promptTask = compaction
-        ? (inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
-        : eagerLine ? (task ? `${eagerLine}\n\n${task}` : eagerLine) : task;
+      // Relayed results agy never received come first, in the router's words (`relayNow`; none for a
+      // throwaway compaction, which holds no agy session of the conversation).
+      const untold = relayNow.lines.length ? relayUntold(relayNow.lines) : "";
+      const promptTask = [untold, ...(compaction
+        ? [inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction]
+        : [eagerLine, task])].filter(Boolean).join("\n\n");
       const body = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
       const told = instructions?.files.length ? instructionsPrompt(instructions.files, instructions.updated) : "";
       const text = told ? (body ? `${told}\n\n${body}` : told) : body;
@@ -1887,7 +1982,9 @@ export class AntigravityAgentAdapter {
       // A late answer to agy's question (its card's turn is gone) is taken as it is handed over: sent
       // again meanwhile, it waits for this turn. It is recorded as taken once agy shows it has the
       // prompt; agy exiting before that leaves it answerable, its card's id still on the record.
-      if (key && !("compaction" in work) && work.cards?.length) take(work.cards, session.sessionId!, json.messages, true);
+      // So are relayed results told now: recorded received once agy shows it has the prompt.
+      const carried = [...new Set([...(("cards" in work && work.cards) || []), ...relayNow.ids])];
+      if (key && carried.length) take(carried, session.sessionId!, json.messages, true, false, !compaction);
       prompting = true;
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,
@@ -1899,6 +1996,8 @@ export class AntigravityAgentAdapter {
       session.relayMcp?.setTurn({
         offers: (name) => offeredTools(json).has(name),
         call: (request) => {
+          // A call of agy's is a protocol message of its session too (what shows it took in a result).
+          session?.heard();
           const hook = session?.hooks?.relay;
           if (!hook) return false;
           hook(request);
@@ -1908,6 +2007,8 @@ export class AntigravityAgentAdapter {
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
+      /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
+      let cutShort = false;
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code
       // can show it as its task card: it ends this request's response as tool calls, and the turn waits —
       // its conversation still locked, agy's prompt still open — for the request that brings the card's
@@ -1965,7 +2066,17 @@ export class AntigravityAgentAdapter {
         // The plan's Write is kept with its file too: its result after the turn is gone still leads to
         // the approval card (`latePlanWrite`).
         const planWrite = asked.saving ? { id: toolUseId, file: String((asked.calls[0]?.input as { file_path?: unknown } | undefined)?.file_path ?? "") } : undefined;
-        store.update(questionKey, current.sessionId!, { question: toolUseId, ...(planWrite ? { planWrite } : {}) });
+        // A relayed call is open from now until agy has received its result (`Binding.relayOpen`): another
+        // card after it takes the `question` slot, never this.
+        const relayOpen = asked.relay ? [...(store.get(questionKey)?.relayOpen ?? []).filter((entry) => entry.id !== toolUseId), { id: toolUseId, real: asked.relay.real }].slice(-RELAY_OPEN_KEEP) : undefined;
+        store.update(questionKey, current.sessionId!, { question: toolUseId, ...(planWrite ? { planWrite } : {}), ...(relayOpen ? { relayOpen } : {}) });
+        /** Claude Code's result for the relayed call, kept on the record in the router's words until agy has it. */
+        const keepTold = (replies: readonly QuestionReply[]): void => {
+          const reply = asked.relay ? replies.find((one) => one.toolUseId === toolUseId) : undefined;
+          const open = store.get(questionKey)?.relayOpen;
+          if (!reply || !open?.some((entry) => entry.id === toolUseId)) return;
+          store.update(questionKey, current.sessionId!, { relayOpen: open.map((entry) => entry.id === toolUseId ? { ...entry, told: relayToldLine(asked.relay!.real, reply) } : entry) });
+        };
         const wait = Promise.withResolvers<Wake>();
         let woken = false;
         const wake = (why: Wake): boolean => {
@@ -1993,6 +2104,7 @@ export class AntigravityAgentAdapter {
             // (a mode change mid-turn, a crash) leaves it answerable, its card still open on the record, so
             // it reaches the resumed session as a late result (red-team 2026-12-10).
             take(ids, current.sessionId!, answerJson.messages, !!asked.plan || !!asked.saving || !!asked.relay, !!asked.relay);
+            keepTold(replies);
             return next.promise;
           },
           reissue: (againRes, againJson) => {
@@ -2005,6 +2117,7 @@ export class AntigravityAgentAdapter {
             return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `${what} (card ${toolUseId}) sent again for a resent request; agy not run` };
           },
           record: (replies) => {
+            keepTold(replies);
             if (auto || asked.relay) asked.results?.(new Map(replies.map((one) => [one.toolUseId, one])));
           },
           abandon: (reason, acknowledge) => {
@@ -2029,9 +2142,10 @@ export class AntigravityAgentAdapter {
         if (asked.plan) void current.exit.then(() => void pending.abandon("agy exited while its plan waited for approval", false));
         this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : asked.plan ? "agy's plan sent for approval" : asked.permission ? `agy's permission request (${asked.permission.slice(0, 120)}) sent to the person` : asked.relay ? `${what} sent to Claude Code` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto || asked.relay ? "card's result" : "person"}`);
         // An answer this part of the turn carried got this card in reply: the card is out, so an answer
-        // still waiting to be recorded (the plan Write's result) is taken from now on. So is a relayed
-        // call's result: agy went on from it to this card.
-        recordTaken(true);
+        // still waiting to be recorded (the plan Write's result) is taken from now on. Not a relayed
+        // call's result: this card may have been on its way before agy had it (two calls at once, a
+        // question asked meanwhile), so only its receipt records it (red-team round 2, 2026-12-10).
+        recordTaken();
         settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
         const woke = await wait.promise;
@@ -2058,10 +2172,16 @@ export class AntigravityAgentAdapter {
         // plan card, once agy has the verdict's prompt (`take`): until then its id stays on the record, so
         // a resent verdict still finds this session after a failure or a restart.
         if (!asked.plan && !asked.relay) store.update(questionKey, current.sessionId!, { question: undefined });
-        // A relayed call's result is taken once agy's MCP call has it; this part of the turn's take only.
+        // A relayed call's result is received once it was written to agy's MCP call and agy then sent
+        // another protocol message for its session (or its turn ends normally, below). The record is
+        // this take's, whatever part of the turn runs by then: another card after it does not settle it.
         if (asked.relay && asked.taken) {
           const mine = taking;
-          void asked.taken.then((got) => { if (got && taking === mine) recordTaken(true); });
+          void asked.taken.then(async (written) => {
+            if (!written || !mine) return;
+            mine.written = true;
+            if (await current.nextMessage()) recordReceived(mine);
+          });
         }
         res = woke.res;
         json = woke.json;
@@ -2124,6 +2244,7 @@ export class AntigravityAgentAdapter {
           reply.push(`${gap}${modeNotChanged(modeFailed)}\n`);
           label = `${label}; agy's mode could not be changed to ${modeFailed}`;
           end = { kind: "done", answer: { stopReason: "end_turn" } };
+          cutShort = true;
           continue;
         }
         if (auto) {
@@ -2165,6 +2286,8 @@ export class AntigravityAgentAdapter {
       }
       // The text's last link, if it was cut by the end, is settled before the digest below reads it.
       reply.flush();
+      // agy's turn ended normally after a relayed result was written to it: received.
+      if (end.kind === "done" && !cutShort && taking?.gated && taking.written) recordReceived(taking);
       if (end.kind !== "done") {
         markInterrupted();
         forgetCompaction();
