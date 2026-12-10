@@ -488,6 +488,23 @@ export function compactedOpening(messages: unknown): { summary: Turn; task: stri
   return summary && task ? { summary, task } : undefined;
 }
 
+/**
+ * Claude Code going on with its running turn after a compaction that kept none of the earlier
+ * messages: the request is the summary message alone (its own closing words ask to "Continue the
+ * conversation from where it left off"), nothing of the person's after it. A result Claude Code took
+ * just before compacting is then inside the summary, not in the request (2026-12-10, Claude Code
+ * 2.1.341: an `update_plan` result recorded at 14:27:25, then compacted, and the next request was the
+ * summary alone). It is no new message of the person's.
+ */
+export function compactionContinuation(messages: unknown): boolean {
+  const at = newestUserIndex(messages);
+  if (at < 0 || historyOf(messages).length) return false;
+  const blocks = blocksOf((messages as Message[])[at]!.content);
+  const first = blocks.find((block) => block.type === "text" && typeof block.text === "string" && !!userText(block.text));
+  if (!first || !COMPACTED.test(userText((first as { text: string }).text))) return false;
+  return !compactedOpening(messages) && !blocks.some((block) => block.type === "image");
+}
+
 /** The task: the newest user message's text, stripped as `userText` strips it. */
 export function extractTask(messages: unknown): string | undefined {
   const at = newestUserIndex(messages);

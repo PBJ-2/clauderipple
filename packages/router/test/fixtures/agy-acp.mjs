@@ -1233,6 +1233,59 @@ async function plainAgent() {
             })();
             break;
           }
+          case "plan then worker": {
+            // The incident of 2026-12-10: agy's task list (the app's update_plan card), then a delegated
+            // worker that runs a while, a large context reported meanwhile, then the next step's list
+            // and the closing words.
+            const server = current.mcpServers?.[0];
+            const list = (statuses) => ({ steps: [["Write the plan", statuses[0]], ["Collect reviews", statuses[1]]].map(([title, status]) => ({ status, title })) });
+            let n = 0;
+            const steps = (statuses) => {
+              const toolCallId = `pw${++n}`;
+              const rawInput = list(statuses);
+              update({ sessionUpdate: "tool_call", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "in_progress", rawInput });
+              update({ sessionUpdate: "tool_call_update", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput });
+            };
+            const gone = () => !running || running.id !== id;
+            void (async () => {
+              try {
+                steps(["in_progress", "pending"]);
+                chunk("Planning.");
+                const mcp = { Arguments: {}, ServerName: "ripple", ToolName: "delegate_worker" };
+                const allowed = await new Promise((resolve) => {
+                  const reqId = String(nextRequest++);
+                  permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+                  send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { sessionUpdate: "tool_call", toolCallId: "pw-w", name: "call_mcp_tool", args: mcp, status: "pending", title: "MCP Tool delegate_worker", kind: "execute", rawInput: mcp }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+                });
+                if (gone()) return;
+                if (allowed !== "allow" || !server?.url) {
+                  chunk(`WORKER_DENIED:${allowed}`);
+                  done();
+                  return;
+                }
+                const rpc = async (m, p = {}) => (await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }) })).json();
+                await rpc("initialize", {});
+                const called = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "Review the plan", task: "Review it", tier: "standard", domain: "review" } });
+                log({ workerResult: called.result?.content?.[0]?.text ?? "", workerError: Boolean(called.result?.isError) });
+                if (gone()) return;
+                // agy's context, as large as the incident's.
+                update({ sessionUpdate: "usage_update", used: 300000, size: sizes[current.model] });
+                steps(["done", "in_progress"]);
+                update({ sessionUpdate: "tool_call", toolCallId: "pw-r", title: "Read reviews.md", kind: "read", status: "completed" });
+                await new Promise((r) => setTimeout(r, 30));
+                if (gone()) return;
+                steps(["done", "done"]);
+                chunk(" All done.");
+                log({ planWorkerDone: true });
+                update({ sessionUpdate: "usage_update", used: 300500, size: sizes[current.model] });
+                done({ inputTokens: 40, outputTokens: 9 });
+              } catch (err) {
+                chunk(`MCP_ERR:${err instanceof Error ? err.message : String(err)}`);
+                done();
+              }
+            })();
+            break;
+          }
           case "delegate worker":
           case "delegate workers":
           case "delegate plan": {

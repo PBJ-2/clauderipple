@@ -40,7 +40,7 @@ import {
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
@@ -491,7 +491,13 @@ class Reply {
   done(usage: { input: number; output: number; cached?: number }, stopReason: "end_turn" | "tool_use" = "end_turn"): void {
     this.flush();
     this.stop();
-    const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: usage.cached ?? 0, cache_creation_input_tokens: 0 };
+    // Claude Code keeps `message_start`'s input_tokens when `message_delta` says 0 (2026-12-10, its
+    // transcript: a continuation after a card that handed agy nothing new was recorded as input = the
+    // start's estimate of the whole context, plus that context again as the cache read — 493k for agy's
+    // 273k, and an autocompact). So a context that is all cache read still says one fresh token.
+    const cachedIn = usage.cached ?? 0;
+    const freshIn = usage.input > 0 || cachedIn <= 0 ? usage.input : 1;
+    const out = { input_tokens: freshIn, output_tokens: usage.output, cache_read_input_tokens: cachedIn - (freshIn - usage.input), cache_creation_input_tokens: 0 };
     if (this.stream) {
       this.start();
       if (!this.blocks.length) this.switchTo("text");
@@ -1313,6 +1319,18 @@ export class AntigravityAgentAdapter {
     } else if (waiting) {
       const mine = cardReplies(json.messages).filter((reply) => waiting.ids.includes(reply.toolUseId));
       const result = mine.find((reply) => reply.toolUseId === waiting.toolUseId) ?? mine[0];
+      // Claude Code going on with the turn after a compaction that summarised the task card's result
+      // away (`compactionContinuation`) is no new message: the card's result was taken, so the turn goes
+      // on as its continuation — agy's prompt, and the workers it delegated, untouched (2026-12-10: the
+      // card was withdrawn as "a new message", agy's turn cancelled with two running workers, and the
+      // next turn replayed into a fresh session). The app's `update_plan` result is "shown"; a TaskCreate's
+      // id is unknown, so the book keeps that change owed.
+      if (!result && waiting.task && compactionContinuation(json.messages)) {
+        const taken = waiting.listOnly ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
+        this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the task card's result (card ${waiting.toolUseId}); agy's turn goes on`);
+        const answered = waiting.answer(res, json, who, taken);
+        if (answered) return answered;
+      }
       // Words or images beside a card's result mean the person stopped it and wrote: the card is
       // withdrawn and the new message runs. That holds for a refusal, and for any result of a card that
       // runs without the person (a task card, the plan's Write before its approval card) or the plan
@@ -1970,10 +1988,17 @@ export class AntigravityAgentAdapter {
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
       if (lockKey && compaction && this.pool.questions.has(lockKey)) {
-        // The conversation's turn waits for the person's answer to agy's question, which may come right
-        // after this compaction (Claude Code compacts before sending it): it is left waiting, and the
-        // summary is written from the transcript in a throwaway session.
-        label = "compaction; the conversation's agy turn waits for the person's answer";
+        // The conversation's turn waits on one of its cards — the person's answer to agy's question, or
+        // the result of a task card agy works on past — which may come right after this compaction
+        // (Claude Code compacts before sending it): it is left waiting, and the summary is written from
+        // the transcript in a throwaway session. agy's own context is then still the whole conversation,
+        // so its own `/compact` is owed: it runs at the end of the turn that goes on in its session, and
+        // until then Claude Code is told the size of what it sends (`compactOwed`; 2026-12-10, a task list
+        // card out during an autocompact told the next response agy's whole context, and Claude Code
+        // compacted again at once).
+        const open = this.pool.questions.get(lockKey);
+        label = open?.task ? "compaction; the conversation's agy turn works on past its task list card" : "compaction; the conversation's agy turn waits for the person's answer";
+        if (store.get(lockKey)) this.pool.compactOwed.add(lockKey);
       } else if (lockKey && compaction) {
         // A compaction waits a short while for a turn still holding its conversation (usually that turn's
         // last moments); past that it writes the summary from the transcript in a throwaway session,
@@ -2065,6 +2090,8 @@ export class AntigravityAgentAdapter {
           inSession = true;
           continuing = true;
           key = lockKey;
+          // agy compacts its own context in this compaction: nothing is owed any more.
+          this.pool.compactOwed.delete(lockKey);
           // The chain's links are one per normalised message, its last of all the session holds.
           const after = bound.chain ? bound.chain.length - 1 - bound.chain.indexOf(base) : 0;
           compactFrom = { prior: bound, base, partial: after > 0, after };
@@ -2264,6 +2291,19 @@ export class AntigravityAgentAdapter {
       // in (§4d-iii "Steering"), never the prompt again (red-team round 1, 2026-12-10: it was counted twice).
       let handedAll = handedTokens(blocks);
       let handedSince = handedAll;
+      /**
+       * What Claude Code is told of the conversation's size (`contextUsage`). While agy's own `/compact`
+       * is owed (`compactOwed`: Claude Code compacted while this session's turn held it), agy's context is
+       * still the conversation before the compaction, which Claude Code no longer holds: it is told the
+       * size of the request it sent instead, so one compaction stays one (2026-12-10: told agy's context,
+       * it compacted again at once).
+       */
+      const shownUsage = (used: number | undefined, text: string, requestTokens: number, handed: number): ReturnType<typeof contextUsage> =>
+        !compaction && key && this.pool.compactOwed.has(key)
+          ? contextUsage(undefined, text, estimateTokens(json as unknown as AnthropicRequest), handed)
+          : contextUsage(used, text, requestTokens, handed);
+      // A turn that opens a session of its own (not the one an earlier turn held) owes nothing of before.
+      if (!compaction && key && replay) this.pool.compactOwed.delete(key);
       // A session agy opened for this turn (no continue) has no calls of earlier turns to skip.
       watch = this.watchCalls(session, replay, onCall);
       // agy names the main session's conversation about a second into its first prompt (or later):
@@ -2327,7 +2367,7 @@ export class AntigravityAgentAdapter {
         acted = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
         const cardText = reply.text;
-        const cardUsage = contextUsage(current.used, reply.text, before + handedAll, handedSince);
+        const cardUsage = shownUsage(current.used, reply.text, before + handedAll, handedSince);
         const askedBy = messagesHash(json.messages);
         if (!heldFor) reply.done(cardUsage, "tool_use");
         else reply.stop();
@@ -2399,6 +2439,8 @@ export class AntigravityAgentAdapter {
           ...(asked.mapping ? { mapping: asked.mapping } : {}),
           askedBy,
           ...(asked.steerPoint ? { steerPoint: true as const } : {}),
+          ...(!heldFor && auto && isTaskToolId(toolUseId) ? { task: true as const } : {}),
+          ...(asked.listOnly ? { listOnly: true as const } : {}),
           ...(heldFor ? {
             held: true as const,
             // Claude Code's "send now": the left request again (the same history), its message with the
@@ -2555,7 +2597,7 @@ export class AntigravityAgentAdapter {
         signal = answering.signal;
         signal.addEventListener("abort", onTurnDisconnect, { once: true });
         reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
-        reply.startInput = current.used ?? before + handedAll;
+        reply.startInput = shownUsage(current.used, "", before + handedAll, 0).ctx;
         // The continuation's fresh input is what this request steers in (below), not the turn's prompt again.
         handedSince = 0;
         follow(reply);
@@ -2710,7 +2752,7 @@ export class AntigravityAgentAdapter {
         store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: undefined }) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
-      const shown = contextUsage(session.used, reply.text, before + handedAll, handedSince);
+      const shown = shownUsage(session.used, reply.text, before + handedAll, handedSince);
       // A client that left as agy finished never gets the summary: not compacted, as if cut.
       if (signal.aborted) forgetCompaction();
       else summaryOut = true;
@@ -2723,6 +2765,25 @@ export class AntigravityAgentAdapter {
       }
       // A resent answer gets this reply again (`sentBefore`); one whose client left does not.
       if (!signal.aborted) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached } });
+      if (key && !compaction && this.pool.compactOwed.delete(key) && session.alive) {
+        // Claude Code compacted while this turn held the session, so its summary came from a throwaway
+        // session and agy's own context is still the whole conversation. The answer is out; agy's prompt
+        // is idle now, so agy compacts its own context before the next turn (`/compact`, as after an
+        // in-session summary). The record already names what Claude Code holds (the compacted history
+        // and this answer), so the next turn continues this session; agy's size is unknown until then.
+        this.log.info(`agy ${this.name}: agy's own /compact, owed since Claude Code compacted while this turn held the session (${session.sessionId})`);
+        const compacted = await this.compactSession(session);
+        if (compacted.usage) usage = addUsage(usage, compacted.usage);
+        session.used = undefined;
+        if (compacted.lost) {
+          this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the conversation's next turn replays`);
+          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
+        } else {
+          if (compacted.error) this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the session goes on uncompacted`);
+          store.update(key, session.sessionId!, { used: undefined });
+        }
+        label += "; agy's owed /compact after it";
+      }
       if (inSession && key && compactFrom && summaryOut) {
         // Claude Code has its summary; now agy compacts its own context (`/compact`, measured on agy
         // 1.5.27: no text, the session goes on and remembers). The conversation's next turn, whose

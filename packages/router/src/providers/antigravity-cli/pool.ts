@@ -34,6 +34,13 @@ export type QuestionWait = {
   readonly held?: true;
   /** A steer point (§4d-iii "Steering"): the mod's do-nothing tool, which no person answers; a Stop withdraws it at once. */
   readonly steerPoint?: true;
+  /**
+   * A task card (agy's task list as Claude Code's or the app's task tools), which runs without the
+   * person and whose result agy never waits on; `listOnly` when it is the app's `update_plan`, progress
+   * only (§4d-iii "Task list").
+   */
+  readonly task?: true;
+  readonly listOnly?: true;
   abandon(reason: string, acknowledge: boolean): Promise<void>;
 };
 
@@ -91,6 +98,13 @@ export class AgyPool {
    * key (kept while the router runs): their next list's `scope` is `continuation`, not `first_task`.
    */
   readonly planShown = new Set<string>();
+  /**
+   * Conversations Claude Code compacted while their agy turn held the session (a task card out), so the
+   * summary was written in a throwaway session and agy's own context was not compacted, by conversation
+   * key (kept while the router runs). Until agy's own `/compact` runs in that session (at the end of the
+   * turn that continues it), Claude Code is told the size of what it sent, not agy's (§4d-iii "Compaction").
+   */
+  readonly compactOwed = new Set<string>();
   /** The mod's steer signals for conversations whose turn runs, by conversation key. */
   private readonly steers = new Map<string, SteerSignal>();
 
