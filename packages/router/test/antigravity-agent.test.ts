@@ -782,6 +782,35 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
   }
 });
 
+// Round-2 review (2026-12-10): a /compact whose agy exited or whose prompt was refused counted as one
+// that settled, so the record kept claiming the session and the next turn reopened a session that died
+// mid-compaction instead of replaying.
+test("agy's own /compact that ends with agy exiting, or refused, leaves the record claiming nothing: the next turn replays", async () => {
+  for (const marker of ["crash-compact", "stall-compact-exit", "refuse-compact"]) {
+    const { adapter, store, pool } = rig({ compactMs: 300 });
+    const cwd = workdir();
+    const who = { session: `s-${marker}` };
+    try {
+      const first = await serve(adapter, request(cwd, [user("hello")]), { who });
+      const one = info(first.text);
+      const h1 = [user("hello"), assistant(answer(first.text))];
+      fs.writeFileSync(path.join(state, marker), "");
+      const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
+      fs.unlinkSync(path.join(state, marker));
+      assert.equal(compact.status, 200, `${marker}: the summary still went out: ${compact.text}`);
+      assert.equal(info(compact.text).sessionId, one.sessionId, marker);
+      assert.equal(prompts().at(-1)!.prompt, "/compact", marker);
+      const record = binding(store, `main\0${who.session}`)!;
+      assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined], marker);
+      const next = await serve(adapter, request(cwd, [user(summaryMessage(answer(compact.text))), user("go on")]), { who });
+      assert.equal(info(next.text).replay, true, `${marker}: what that session holds is unknown, so it is replayed, not reopened`);
+      assert.notEqual(info(next.text).sessionId, one.sessionId, marker);
+    } finally {
+      await pool.close();
+    }
+  }
+});
+
 test("the end of a partly summarised conversation is placed by the message before it and the count after it, so a repeated opening is not ambiguous", async () => {
   // Units: two cuts at messages that both begin "Continue" read differently.
   const hello = { role: "user" as const, text: "hello" };

@@ -825,25 +825,36 @@ export class AntigravityAgentAdapter {
    * 1.5.27 over ACP it streams no text, reports usage like a prompt, and the session goes on with its
    * memory; it takes seconds. It runs while the conversation is locked, so it is bounded by `compactMs`
    * (not the turn's ten-minute watchdog, which held the person's next message that long): past that it
-   * is cancelled, and a process that does not settle within `settleMs` is stopped (`stopped`).
+   * is cancelled, and a process that does not settle within `settleMs` is stopped.
+   *
+   * `lost`: what the session holds is unknown, so it must not be continued — agy was stopped, its
+   * process exited or its connection was lost, or the prompt was refused (before or after a cancel)
+   * rather than answered. Only an answer (`end_turn`, or another stop reason such as `cancelled`) from a
+   * process still running leaves the session known: compacted, or going on uncompacted.
    */
-  private async compactSession(session: AgySession): Promise<{ usage?: RequestUsage; error?: string; stopped?: true }> {
+  private async compactSession(session: AgySession): Promise<{ usage?: RequestUsage; error?: string; lost?: true }> {
     session.hooks = { update: () => {}, permission: () => "deny" };
     const answer = session.prompt([{ type: "text", text: "/compact" }]).then((response) => ({ response }), (error: unknown) => ({ error }));
     let timer: NodeJS.Timeout | undefined;
     try {
-      const first = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
-      if (first === "timeout") {
+      let outcome = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
+      let cancelled = "";
+      if (outcome === "timeout") {
         session.cancel();
-        const settled = await Promise.race([answer.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.timings.settleMs); })]);
-        const error = `no answer in ${Math.round(this.timings.compactMs / 1000)} s, cancelled`;
-        if (settled) return { error };
-        session.kill();
-        return { error: `${error}; agy did not settle and was stopped`, stopped: true };
+        cancelled = `no answer in ${Math.round(this.timings.compactMs / 1000)} s, cancelled`;
+        outcome = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.settleMs); })]);
+        if (outcome === "timeout") {
+          session.kill();
+          return { error: `${cancelled}; agy did not settle and was stopped`, lost: true };
+        }
       }
-      if ("error" in first) return { error: detailOf(first.error) };
-      if (first.response.stopReason !== "end_turn") return { error: `stopped: ${first.response.stopReason}` };
-      const usage = usageOf(first.response);
+      if ("error" in outcome || !session.alive) {
+        const failed = "error" in outcome ? detailOf(outcome.error) : "agy exited";
+        return { error: cancelled ? `${cancelled}; then ${failed}` : failed, lost: true };
+      }
+      if (cancelled) return { error: cancelled };
+      if (outcome.response.stopReason !== "end_turn") return { error: `stopped: ${outcome.response.stopReason}` };
+      const usage = usageOf(outcome.response);
       return usage ? { usage } : {};
     } finally {
       clearTimeout(timer);
@@ -1190,14 +1201,15 @@ export class AntigravityAgentAdapter {
         if (compacted.usage) usage = usage ? { input: usage.input + compacted.usage.input, cached: usage.cached + compacted.usage.cached, output: usage.output + compacted.usage.output } : compacted.usage;
         // agy's context after its compaction is unknown until it next reports one.
         session.used = undefined;
-        if (compacted.stopped) {
-          // agy was stopped in the middle of compacting its session: what that session now holds is not
-          // known, so the record no longer claims any conversation and the next turn replays.
+        if (compacted.lost) {
+          // agy was stopped, exited or refused in the middle of compacting its session: what that session
+          // now holds is not known, so the record no longer claims any conversation and the next turn
+          // replays rather than reopening it.
           this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the conversation's next turn replays`);
           store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, chain: undefined, compacted: undefined });
         } else {
-          // Cancelled or failed, agy's session goes on (uncompacted) and still holds the conversation and
-          // the summary it gave, so the compacted conversation continues it as after a compaction.
+          // Answered, even cancelled, agy's session goes on (compacted or not) and still holds the
+          // conversation and the summary it gave, so the compacted conversation continues it.
           if (compacted.error) this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the session goes on uncompacted`);
           const head = summaryHead(reply.text);
           const mark = head ? { base: compactFrom.base, expect: compactFrom.prior.chain?.at(-1) ?? compactFrom.base, head } : undefined;

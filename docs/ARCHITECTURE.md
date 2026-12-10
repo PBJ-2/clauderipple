@@ -2868,12 +2868,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   context includes the summary it gave; `/compact` alone returns no text, so it cannot be the answer.
   **`/compact` is bounded at 60 s (`compactMs`)**, not by the turn's 10-minute watchdog: it holds the
   conversation's lock, and the person's next message waited behind a stalled one up to 10 minutes and
-  could then fail busy (409). Past the bound it is cancelled. One that settles (or fails) leaves agy's
-  session going on uncompacted with the summary in it, so the record is marked `compacted` as usual and
-  the next turn continues it (logged `/compact failed after the summary (…); the session goes on
-  uncompacted`). One that does not settle within `settleMs` is stopped; what that session holds is then
-  unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`) and the next
-  turn replays. **A summary Claude Code never gets** — the client leaves (or agy fails) while it
+  could then fail busy (409). Past the bound it is cancelled. One that agy answers (a stop reason, even
+  `cancelled`) while its process still runs leaves agy's session going on uncompacted with the summary
+  in it, so the record is marked `compacted` as usual and the next turn continues it (logged `/compact
+  failed after the summary (…); the session goes on uncompacted`). Any other end makes what that session
+  holds unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`; logged
+  `… the conversation's next turn replays`) and the next turn replays instead of reopening it: one that
+  does not settle within `settleMs` (agy is stopped), one whose process exits or whose connection is
+  lost (also during the cancel's grace period), and one agy refuses with an error (`compactSession`
+  `lost`; round-2 review, 2026-12-10: an exit or a refusal counted as settled, and the next turn
+  reopened a session that died mid-compaction). **A summary Claude Code never gets** — the client leaves (or agy fails) while it
   streams, or right as agy finishes — runs no `/compact`, and since the session now holds a summary
   request and part of an answer that no history will carry, its record is cleared the same way
   (`forgetCompaction`; the in-session compaction is otherwise never claimed). **Precompute:** Claude
