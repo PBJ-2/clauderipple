@@ -3074,11 +3074,20 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     reached) and names every held job on each poll (`queued=<jobId>,…`, always sent, empty when none). The
     router marks those reports `queued` (on disk): not offered, under any key, nor steered, so a prompt
     still in the engine's queue is never submitted twice; the mod also refuses any offer naming a held job.
-    A report counts as read (`submitted`) only once a main request whose newest user message is the framed
-    notification reaches the router, whatever model answers it: the proxy reads every main
-    `/v1/messages` request (`workerNoticeOf` → `WorkerBridge.submitted`), the agy adapter as before. The
-    poll's answer lists the held jobs still waiting to be read (`queued`); the mod lets the others go
-    (`confirm`). A held notification the session sits idle beside (no main turn) for
+    A report counts as read (`submitted`) only once the model that answers a main request whose newest user
+    message is the framed notification has taken that request, whatever model it is: the proxy reads every
+    main `/v1/messages` request (`workerNoticeOf`) and marks the reports (`readNoticeOnAnswer` →
+    `WorkerBridge.submitted`) when the answer's first header goes out with a success status — an
+    upstream's 200, a translator's first event — after any fallback. On an agy route that header goes out
+    before agy has the prompt, so there the adapter marks them delivered once agy took the prompt in (the
+    point the instruction files are recorded). A request that fails before that — an Esc, an upstream error,
+    agy refusing before it took the prompt — leaves them held, and the idle grace below offers them again
+    (red-team round 3, 2026-12-11: the proxy marked them as the request reached the router, before routing,
+    and such a failure suppressed them for good). The poll's answer lists the held jobs still waiting to be
+    read (`queued`); the mod lets the others go (`confirm`), judging only the holds whose jobs that poll
+    named: a notification the engine accepted while the poll was out is newer than its answer, which said
+    nothing of it (red-team round 3, 2026-12-11: such a stale answer, the same offer with nothing waited on,
+    let the new hold go and the mod submitted the notification a second time). A held notification the session sits idle beside (no main turn) for
     `DELIVERY_IDLE_GRACE_MS` (10 s) was dropped — an idle engine starts what it holds at once — so the mod
     lets it go (`release`), the router, no longer told it is held, clears `queued`, and the next poll offers
     it again. An app restart loses the engine's queue and the mod's ledger together: the first poll names
@@ -3099,7 +3108,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     being continued from a previous conversation that ran out of context" and the blocks after it are the
     framed notification whole; agy is told the summary, then the router's words for the reports (red-team
     round 2, 2026-12-11: the anchored parser missed it, and agy got Claude Code's frame and paragraph as the
-    person's words). The summary in the person's own typed block never counts. It drops Claude Code's frame, tells agy only the
+    person's words). When agy cannot reopen the bound session and the conversation replays into a fresh one,
+    the replay's task is the summary, then the router's words for the reports (`noticeSummary`; red-team
+    round 3, 2026-12-11: the task had become the reports alone and the summary was lost). The summary in the person's own typed block never counts. It drops Claude Code's frame, tells agy only the
     router's paragraphs with each whole report it has not had (`noticeFor`, which still finds reports
     marked `submitted`), and marks them delivered once agy took the prompt in; a notification whose
     reports agy already has runs nothing (`worker reports already given to agy; agy not run`). A
@@ -3187,7 +3198,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     free to retry (no `x-should-retry: false`); after any other tool or a card, as before. The drain
     that follows a watchdog's or a disconnect's `session/cancel` counts the same way: a tool agy starts
     there, or a permission already allowed, is the turn's acting (red-team round 2, 2026-12-11: the drain
-    ignored them, so a silent turn's failure invited a retry that could repeat an edit). Such a
+    ignored them, so a silent turn's failure invited a retry that could repeat an edit). It records call ids
+    and kinds as the main loop does: agy's `update_steps` call goes into `stepCalls`, so its completion
+    (which names neither tool nor list) is no unknown tool, and a tool is judged by its recorded kind
+    (red-team round 3, 2026-12-11: a list call in the drain made its completion count as a change, and the
+    failure was wrongly final). Such a
     failure also releases the request (`settleTaken`'s `released`): its hash and cards leave
     `pool.answered` and the record's `answered`/`answeredBy`/`answeredAt`, so the identical retry runs.
     Red-team 2026-12-11: it was recorded as a taken cut, and the advertised retry got a 409.
@@ -4762,6 +4777,10 @@ provider:
 | A "send now" hold recorded updated instruction files agy never read (red-team round 2, 2026-12-11) | "Instruction files": a hold is no receipt; recorded once agy took the prompt in. |
 | A steer signal sent at the end of one turn opened a steer point in the next; "[Request interrupted by user]" typed by the person was removed from their message (red-team round 2, 2026-12-11) | Same entry, *Steering and Esc*. |
 | agy ran in the router's copy of a remote SSH session's folder; a PDF or `@` file was dropped without a word; a failure after reads alone said files may have changed; the phone's gauge showed agy's call spend as its context (audit 2026-12-11) | Same entry: *Another computer*, *Attachments*, *Failures*, *Context gauge*. |
+| A worker notification counted as read as soon as its request reached the router, before routing: an Esc, an upstream error or agy refusing before it took the prompt suppressed the reports for good (red-team round 3, 2026-12-11) | §4d-iii *Background workers*, "Accepted is not read": read at the answer's first success header (any provider after fallback), on an agy route once agy took the prompt in; a request that fails before that leaves the reports held and offered again. |
+| A poll that went out while the mod's submit was pending came back after the engine accepted it, with the same offer and nothing waited on: the mod let the new hold go and submitted the notification a second time (red-team round 3, 2026-12-11) | Same entry: `confirm` judges only the holds whose jobs that poll named. |
+| A worker notification joined to Claude Code's summary lost the summary when agy could not reopen its session and the conversation replayed (red-team round 3, 2026-12-11) | Same entry: a replay tells the summary, then the reports (`noticeSummary`). |
+| agy's `update_steps` call during the watchdog drain was not recorded, so its completion counted as an unknown tool and the failure was wrongly final (red-team round 3, 2026-12-11) | *Failures*: the drain records call ids and kinds as the main loop does. |
 
 ### Router-owned automatic updates (2026-10-21)
 
