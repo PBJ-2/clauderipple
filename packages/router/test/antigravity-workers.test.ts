@@ -556,6 +556,56 @@ test("eagerDelegation detects ClaudeRipple eager notes from reminder, system cha
   );
 });
 
+/** The newest user message's first block exactly as the Claude app (2.1.335) sends it (bodyripple session f2fb5745, its first request). */
+const HOOK_LABELLED_NOTE = "<system-reminder>\nprompt.submit hook additional context: ClaudeRipple: delegate everything except judgment and final review to ripple:auto.\n</system-reminder>";
+
+test("eagerDelegation reads the note after Claude Code's hook label, in the base and the mode form", () => {
+  const labelled = (note: string) => [{ role: "user", content: [{ type: "text", text: note }, { type: "text", text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n</system-reminder>" }, { type: "text", text: "12월에 질문을 만들어서 등록하자" }] }];
+  assert.deepEqual(eagerDelegation({ messages: labelled(HOOK_LABELLED_NOTE) }), {});
+  assert.deepEqual(eagerDelegation({ messages: labelled(HOOK_LABELLED_NOTE.replace("ClaudeRipple:", "ClaudeRipple mode Burn GPT:")) }), { mode: "Burn GPT" });
+  assert.deepEqual(eagerDelegation({ messages: labelled(HOOK_LABELLED_NOTE.replace("prompt.submit", "UserPromptSubmit")) }), {}, "another hook's label");
+  assert.equal(extractTask(labelled(HOOK_LABELLED_NOTE)), "12월에 질문을 만들어서 등록하자", "the note is never the task");
+  // A standalone context block with the label (no reminder around it) is detected and dropped too.
+  const bare = [{ role: "user", content: [{ type: "text", text: "Check tests" }, { type: "text", text: "prompt.submit hook additional context: ClaudeRipple: delegate everything except judgment and final review to ripple:auto." }] }];
+  assert.deepEqual(eagerDelegation({ messages: bare }), {});
+  assert.equal(extractTask(bare), "Check tests");
+  // The person's own words quoting the label are still not the note.
+  assert.equal(eagerDelegation({ messages: [{ role: "user", content: "prompt.submit hook additional context: ClaudeRipple: delegate everything except judgment and final review to ripple:auto." }] }), undefined);
+  assert.equal(eagerDelegation({ messages: [{ role: "user", content: [{ type: "text", text: "see: prompt.submit hook additional context: ClaudeRipple: delegate everything except judgment and final review to ripple:auto." }, { type: "text", text: "x" }] }] }), undefined);
+});
+
+test("a hook-labelled eager note reaches agy and the start line says eager=1", async () => {
+  const dir = workdir();
+  const bridge = new WorkerBridge();
+  const lines: string[] = [];
+  class Captured extends Logger {
+    override line(level: "info" | "warn" | "error", msg: string): void {
+      lines.push(msg);
+    }
+  }
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, new Captured(null, 1e6, 1, false), pool, { timings: FAST, workers: bridge });
+  try {
+    const msg1 = { role: "user", content: [{ type: "text", text: HOOK_LABELLED_NOTE }, { type: "text", text: "Audit auth" }] };
+    const r1 = await serve(adapter, makeRequest(dir, "", { messages: [msg1] }), { who: { session: "s-label" } });
+    assert.equal(r1.outcome.status, 200);
+    const r2 = await serve(adapter, makeRequest(dir, "", { messages: [msg1, { role: "assistant", content: r1.text }, { role: "user", content: "Follow up" }] }), { who: { session: "s-label" } });
+    assert.equal(r2.outcome.status, 200);
+    const starts = lines.filter((line) => /: start /.test(line));
+    assert.equal(starts.length, 2);
+    assert.match(starts[0]!, / eager=1 /);
+    assert.doesNotMatch(starts[1]!, /eager=/);
+    const prompts = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string }).filter((entry) => typeof entry.prompt === "string").map((entry) => entry.prompt!);
+    assert.match(prompts[0]!, /^\[ClaudeRipple: the person wants you to delegate\./);
+    assert.match(prompts[0]!, /Audit auth$/);
+    assert.ok(!prompts[0]!.includes("hook additional context"), "Claude Code's label never reaches agy");
+    assert.equal(prompts[1], "Follow up");
+  } finally {
+    await pool.close();
+    bridge.close();
+  }
+});
+
 test("Main session forwards eager delegation directive to agy, keeps warm continuity across toggles, and skips subagents", async () => {
   const dir = workdir();
   const bridge = new WorkerBridge();

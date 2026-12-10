@@ -2140,7 +2140,7 @@ export class AntigravityAgentAdapter {
       const earlierImages: ContentBlock[] = replay && !compaction ? steeredImages(json.messages) : [];
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...earlierImages, ...(compaction ? [] : !replay && sendNow ? sendNow.images : work.images)];
       const toldNote = told ? ` instructions=${instructions!.files.length}${instructions!.updated ? " updated" : ""}` : "";
-      this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote} cwd=${cwd}`);
+      this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote}${eagerLine ? " eager=1" : ""} cwd=${cwd}`);
 
       // agy reports `usage_update.used` once per prompt, when the prompt ends (measured 2026-12-09, agy
       // 1.5.x, Gemini 4 Hydrogen: 14180 after the first prompt, 14291 after the second; `used` is the

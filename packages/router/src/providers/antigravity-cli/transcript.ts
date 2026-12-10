@@ -26,9 +26,13 @@ export const LADDER_LINE = /^\s*<!-- clauderipple-ladder \S+ -->[ \t]*\r?\n?/gm;
 // "Set model to …" output) rides in the next user message. It was handed to agy as part of the task
 // on the first turn after a switch (2026-12-09); it is the app's bookkeeping, not the person's words.
 export const LOCAL_COMMAND = /<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
-// ClaudeRipple's own per-prompt eager-delegation note (packages/mod/hooks/modes.ts).
-const EAGER_NOTE = /(?:^|\n)[ \t]*ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.[ \t]*(?:$|\r?\n)/;
-const EAGER_NOTE_EXACT = /^ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.$/;
+// ClaudeRipple's own per-prompt eager-delegation note (packages/mod/hooks/modes.ts). Claude Code 2.1.335
+// labels hook context by its hook: "<system-reminder>\nprompt.submit hook additional context:
+// ClaudeRipple: delegate …\n</system-reminder>" (a desktop app session, 2026-12-10), so the note may
+// follow that label on its line; requiring it at the line's start, agy never heard it.
+const HOOK_LABEL = String.raw`(?:[A-Za-z][\w.:-]{0,60} hook additional context:[ \t]*)?`;
+const EAGER_NOTE = new RegExp(String.raw`(?:^|\n)[ \t]*${HOOK_LABEL}ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.[ \t]*(?:$|\r?\n)`);
+const EAGER_NOTE_EXACT = new RegExp(String.raw`^${HOOK_LABEL}ClaudeRipple(?: mode ([^\r\n]{1,60}))?: delegate everything except judgment and final review to ripple:auto\.$`);
 
 /** One normalised message: a role and its text, the way both a digest and a replay see it. */
 export type Turn = { role: "user" | "assistant"; text: string };
