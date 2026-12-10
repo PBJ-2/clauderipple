@@ -1531,6 +1531,32 @@ test("a stalled session/resume stops agy and fails unwritten, never trying sessi
   }
 });
 
+test("a refused session/resume (rate limit) is not kept as the conversation's warm session; the next turn reopens it", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]));
+  await first.pool.close();
+  const { adapter, pool } = rig({}, new BindingStore(bindingsFile(home)));
+  fs.writeFileSync(path.join(state, "resume-rate-limited"), "");
+  try {
+    const history = [user("hello"), assistant(answer(opened.text))];
+    const refused = await serve(adapter, request(cwd, [...history, user("next")]));
+    assert.notEqual(refused.status, 200);
+    const binding = new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"));
+    assert.equal(binding?.agySessionId, info(opened.text).sessionId, "the disk binding stays");
+    fs.rmSync(path.join(state, "resume-rate-limited"));
+    const before = agyLog().length;
+    const again = await serve(adapter, request(cwd, [...history, user("next")]));
+    assert.equal(again.status, 200, again.text);
+    const two = info(again.text);
+    assert.deepEqual([two.sessionId, two.replay], [info(opened.text).sessionId, false]);
+    assert.ok(agyLog().slice(before).some((e) => e.method === "session/resume"), "reopened, not taken as warm");
+    assert.notEqual(two.opened, undefined);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("the dashboard probe bounds a stalled session/new", async () => {
   fs.writeFileSync(path.join(state, "stall-new"), "");
   const saved = agentProbeTiming.setupMs;

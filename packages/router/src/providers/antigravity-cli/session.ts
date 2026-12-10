@@ -353,7 +353,12 @@ export class AgySession {
         this.opening(response ?? {});
         return;
       } catch (error) {
-        if (signal?.aborted || error instanceof AgySetupStalled || isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
+        // A refusal (sign-in, rate limit), a stall or a client that left: the session is not open on
+        // this process, so it does not claim to hold it (a process kept by its id would be taken as warm).
+        if (signal?.aborted || error instanceof AgySetupStalled || isAcpAuthError(error) || rateLimitEvidence(error)) {
+          this.sessionId = undefined;
+          throw error;
+        }
         if (this.conn.signal.aborted) break;
       }
     }

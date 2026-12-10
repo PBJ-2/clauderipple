@@ -2825,7 +2825,8 @@ export class AntigravityAgentAdapter {
         // A setup request agy never answered (stalled, or the client left while it waited) leaves the
         // process in a state nobody knows: it is stopped and the conversation loses its live session
         // (the record stays, and the next turn reopens or replays).
-        const abandoned = !prompting && (error instanceof AgySetupStalled || signal.aborted);
+        // A process whose session never opened (a refused restore) holds nothing to keep warm.
+        const abandoned = !prompting && (error instanceof AgySetupStalled || signal.aborted || !session.sessionId);
         if (session.alive && !abandoned) this.pool.done(key, session);
         else this.pool.kill(key, session);
       }

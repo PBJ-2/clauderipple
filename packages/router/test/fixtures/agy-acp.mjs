@@ -377,6 +377,11 @@ async function plainAgent() {
         }
         // A CLI that hangs while resuming: never answers while the marker file exists.
         if (method === "session/resume" && fs.existsSync(path.join(state, "stall-resume"))) break;
+        // A CLI whose account is rate limited: it refuses to reopen the session (not "not found").
+        if (fs.existsSync(path.join(state, "resume-rate-limited"))) {
+          fail(id, { code: -32603, message: "RESOURCE_EXHAUSTED", data: { reason: "RATE_LIMIT_EXCEEDED" } });
+          break;
+        }
         if (method === "session/resume" && fs.existsSync(path.join(state, "resume-unavailable"))) {
           fail(id, { code: -32601, message: "Method not found" });
           break;
