@@ -2651,7 +2651,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         sendJson(res, result.status, result.body);
         return;
       }
-      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end") {
+      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end" || pathname === "/api/mod/worker-jobs/delivered") {
         // Antigravity main-session worker delegation: the mod polls queued worker jobs for its
         // session, claims each before spawning `$.agent.spawn`, and posts the consumed report back.
         res.setHeader("cache-control", "no-store");
@@ -2672,6 +2672,18 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const ended = bridge.endSession(session);
           if (ended) deps.log.info(`agy workers: session ${session.slice(0, 8)} ended; ${ended} worker(s) cancelled`);
           sendJson(res, 200, { ended });
+          return;
+        }
+        if (pathname === "/api/mod/worker-jobs/delivered") {
+          // The engine accepted the mod's worker notification (`deliver`), whatever model runs the session:
+          // its reports are not offered again (workers.ts `submitted`).
+          if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          let raw: { session?: unknown; jobs?: unknown } | undefined;
+          try { raw = JSON.parse((await readBody(req, 8192, new Error("worker job body too large"))).toString("utf8")) as typeof raw; }
+          catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          const jobs = raw?.jobs;
+          if (!sessionOk(raw?.session) || !Array.isArray(jobs) || !jobs.length || jobs.length > 32 || !jobs.every(jobIdOk)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          sendJson(res, 200, { marked: bridge.submitted(raw.session, jobs) });
           return;
         }
         if (pathname === "/api/mod/worker-jobs") {

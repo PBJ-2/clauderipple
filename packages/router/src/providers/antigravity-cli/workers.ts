@@ -98,8 +98,12 @@ export function workersFile(home: string): string {
   return path.join(home, "antigravity-agent", "workers.json");
 }
 
-/** A finished worker whose report agy has not been given yet (by a wait, a steer, or a notification turn). */
-type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number };
+/**
+ * A finished worker whose report agy has not been given yet (by a wait, a steer, or a notification turn).
+ * `submitted`: when the engine accepted the mod's notification naming it, whatever model the session runs
+ * now; it is not offered or steered again, and an agy turn reading that notification still tells it.
+ */
+type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number; submitted?: number };
 
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
@@ -245,13 +249,41 @@ export class WorkerBridge {
     return { jobs: offers, cancelled, ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}) };
   }
 
-  /** The reports of `session` agy has not been given, oldest first, none a wait of agy's is on now. */
+  /**
+   * The reports of `session` agy has not been given, oldest first: none a wait of agy's is on now, none
+   * whose notification the engine already took (`submitted`).
+   */
   private pending(session: string): Undelivered[] {
     const map = this.undelivered.get(session);
     if (!map) return [];
     const now = Date.now();
     for (const [id, item] of map) if (now - item.at > UNDELIVERED_MAX_MS) map.delete(id);
-    return [...map.values()].filter((item) => !this.waited.get(item.jobId)).sort((a, b) => a.at - b.at);
+    return [...map.values()].filter((item) => !item.submitted && !this.waited.get(item.jobId)).sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * The engine accepted the mod's notification naming `jobs` (the mod's `/api/mod/worker-jobs/delivered`),
+   * whatever model the session runs: the model that runs it reads the reports there (Claude reads the
+   * plugin's framed message as it reads its own background agents' notifications). They are not offered
+   * again; an agy turn that reads the notification still tells them and marks them delivered, and a later
+   * agy turn after another model's is told them by the conversation's delta. How many it marked.
+   */
+  submitted(session: string, jobs: readonly string[]): number {
+    const map = this.undelivered.get(session);
+    if (!map) return 0;
+    const now = Date.now();
+    let marked = 0;
+    for (const id of jobs) {
+      const item = map.get(id);
+      if (!item || item.submitted) continue;
+      item.submitted = now;
+      marked++;
+    }
+    if (marked) {
+      if (this.offers.get(session)?.jobs.split(",").some((id) => jobs.includes(id))) this.offers.delete(session);
+      this.persist();
+    }
+    return marked;
   }
 
   /**
@@ -673,7 +705,7 @@ export class WorkerBridge {
       if (!outcome || typeof outcome.ok !== "boolean" || typeof outcome.status !== "string" || typeof outcome.text !== "string") continue;
       let map = this.undelivered.get(raw.session);
       if (!map) { map = new Map(); this.undelivered.set(raw.session, map); }
-      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at });
+      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at, ...(typeof raw.submitted === "number" ? { submitted: raw.submitted } : {}) });
     }
     for (const raw of Array.isArray(saved.jobs) ? saved.jobs as Record<string, unknown>[] : []) {
       const offer = raw?.offer as WorkerJobOffer | undefined;

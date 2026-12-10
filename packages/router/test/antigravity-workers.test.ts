@@ -617,6 +617,61 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
   }
 });
 
+test("a notification the engine accepted is not offered again, whatever model ran it; an agy turn reading it still tells agy (red-team 2026-12-11)", async () => {
+  const bridge = new WorkerBridge({ offerAgainMs: 0 });
+  const admin = await startAdmin({
+    config: () => ({ ...DEFAULTS, admin: { ...DEFAULTS.admin, port: 0 } }),
+    configErrors: () => [],
+    configFile: path.join(home, "config.json"),
+    log,
+    stats: () => ({ inFlight: 0, messagesInFlight: 0, started: Date.now(), completed: 0, failed: 0 }),
+    health: () => 0,
+    version: "0.0.0-test",
+    requests: new RequestLog(path.join(home, "logs", "requests.jsonl")),
+    workerBridge: bridge,
+  });
+  const base = `http://127.0.0.1:${admin.port}`;
+  const finish = (session: string, description: string): string => {
+    const { jobId } = bridge.start(session, { description, task: "x" }, bridge.sessionSignal(session));
+    bridge.poll(session);
+    bridge.claim(jobId, session);
+    bridge.complete(jobId, session, { ok: true, status: "completed", text: `REPORT:${description}` });
+    return jobId;
+  };
+  const ack = (session: string, jobs: unknown) => fetch(`${base}/api/mod/worker-jobs/delivered`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session, jobs }) });
+  const pool = new AgyPool(new BindingStore(bindingsFile(home)), { idleMs: 60_000, maxIdle: 8 });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, workers: bridge });
+  try {
+    // agy delegated; the person switched to Claude; the worker finished. The mod's submit ran on Claude.
+    const onClaude = finish("s-sw", "Audit");
+    const offered = bridge.poll("s-sw").deliver!;
+    assert.ok(offered);
+    assert.equal((await ack("s-sw", ["nope"])).status, 400);
+    assert.equal((await ack("s-sw", [onClaude])).status, 200);
+    // Not offered again, not under a new key either (offerAgainMs 0).
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(bridge.poll("s-sw").deliver, undefined);
+    assert.equal(bridge.poll("s-sw").waiting, undefined);
+    assert.equal(bridge.dueForSteer("s-sw"), undefined, "not steered into a later agy turn either");
+
+    // On agy: the engine took the mod's message (acknowledged), then agy's turn reads it and is told the report.
+    const onAgy = finish("s-agy", "Review");
+    const text = bridge.poll("s-agy").deliver!.text;
+    assert.equal((await ack("s-agy", [onAgy])).status, 200);
+    const cwd = workdir();
+    const out = await serve(adapter, makeRequest(cwd, `The ripple plugin sent a message: ${text}`), { who: { session: "s-agy" } });
+    assert.equal(out.outcome.status, 200, out.text);
+    assert.doesNotMatch(out.outcome.note ?? "", /already given/);
+    const logged = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string });
+    assert.match(logged.filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /Worker 'Review' finished \(completed\): REPORT:Review/);
+    assert.equal(bridge.noticeFor("s-agy", [onAgy]), undefined, "delivered once agy took it in");
+  } finally {
+    await pool.close();
+    admin.close();
+    bridge.close();
+  }
+});
+
 test("a wait_workers response lost on its way to agy does not use up the report: the retry gets it", async () => {
   const bridge = new WorkerBridge({ noModGraceMs: 200 });
   const mcp = await openWorkerMcp({ bridge, session: "s-lost", cwd: "/work", waitMs: 2_000 });

@@ -85,6 +85,12 @@ export function parseBridgeDelivery(raw: unknown): { deliver?: { key: string; te
   return { ...(ok ? { deliver: { key: deliver.key as string, text: deliver.text as string } } : {}), waiting: obj.waiting === true }
 }
 
+/** The jobs a worker notification names (its tag's `jobs`), for the mod's word that the engine took it. */
+export function noticeJobs(text: string): string[] {
+  const match = /^<ripple-worker-results jobs="([^"]+)">/.exec(text)
+  return match ? match[1]!.split(',').filter(id => JOB_ID.test(id)) : []
+}
+
 /**
  * Format the prompt handed to `$.agent.spawn(...)` so the mod's own `on('agent.spawn')` →
  * `requestPick` routes it with the exact same tier, domain, standing pin, model-reason check,

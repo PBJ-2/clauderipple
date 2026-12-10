@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
+import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2644,6 +2644,39 @@ async function sendWorkerResult($: EngineInterface, admin: string, jobId: string
   return false
 }
 
+/** The router's word that a worker notification entered the session, kept to send again if the router was not reached. */
+const unsentDeliveryAcks = new Map<string, { body: string; since: number; retryAt: number }>()
+
+/** Tells the router the engine accepted the notification naming these jobs (`/api/mod/worker-jobs/delivered`). */
+async function ackDelivery($: EngineInterface, admin: string, session: string, text: string): Promise<void> {
+  const jobs = noticeJobs(text)
+  if (!jobs.length) return
+  const body = JSON.stringify({ session, jobs })
+  const key = `${session}:${jobs.join(',')}`
+  try {
+    const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/delivered`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+    // 404: a router that predates the word; 400: nothing it can use. Neither is sent again.
+    if (reply.status === 200 || reply.status === 400 || reply.status === 404) { unsentDeliveryAcks.delete(key); return }
+  } catch { /* sent again below */ }
+  const now = await $.clock.now()
+  unsentDeliveryAcks.set(key, { body, since: unsentDeliveryAcks.get(key)?.since ?? now, retryAt: now + 2_000 })
+  while (unsentDeliveryAcks.size > 40) unsentDeliveryAcks.delete(unsentDeliveryAcks.keys().next().value!)
+}
+
+async function flushDeliveryAcks($: EngineInterface, admin: string): Promise<void> {
+  if (!unsentDeliveryAcks.size) return
+  const now = await $.clock.now()
+  for (const [key, item] of [...unsentDeliveryAcks]) {
+    if (now - item.since > 10 * 60_000) { unsentDeliveryAcks.delete(key); continue }
+    if (now < item.retryAt) continue
+    try {
+      const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/delivered`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: item.body })
+      if (reply.status === 200 || reply.status === 400 || reply.status === 404) unsentDeliveryAcks.delete(key)
+      else item.retryAt = now + 2_000
+    } catch { item.retryAt = now + 5_000 }
+  }
+}
+
 async function flushUnsentWorkerResults($: EngineInterface, admin: string): Promise<void> {
   if (!unsentWorkerResults.size) return
   const now = await $.clock.now()
@@ -2803,7 +2836,7 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && !nativeLive && workerDeliveryUntil === 0) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0) return
   workerJobsPolling = true
   try {
     const now = await $.clock.now()
@@ -2813,6 +2846,7 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     if (!session) return
     const admin = await adminUrl($)
     await flushUnsentWorkerResults($, admin)
+    await flushDeliveryAcks($, admin)
     const active: string[] = []
     // Each running worker's tool-call count, the router's sign of progress: it gives a worker up only
     // after a long stretch with none, never for running long (router workers.ts `stallMs`).
@@ -2862,7 +2896,14 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     if (deliver && !submittedDeliveries.has(deliver.key)) {
       submittedDeliveries.add(deliver.key)
       while (submittedDeliveries.size > 64) submittedDeliveries.delete(submittedDeliveries.values().next().value!)
-      void $.prompt.submit({ text: deliver.text }).catch(error => report($, 'worker notification', error))
+      const offered = deliver
+      void $.prompt.submit({ text: offered.text }).then(async sent => {
+        // Accepted by the engine, whatever model runs the session now: that model reads the reports (Claude
+        // reads the plugin's framed message as its own background agents' notifications), so the router
+        // offers them no more. Before, only an agy turn reading it told the router, and after a switch to
+        // Claude the same reports were offered again under new keys for ever (red-team 2026-12-11).
+        if (!('drop' in sent && sent.drop !== undefined)) await ackDelivery($, admin, session, offered.text)
+      }).catch(error => report($, 'worker notification', error))
     }
     if (deliver) workerDeliveryUntil = now + 60_000
     workerJobsRetryAt = 0
