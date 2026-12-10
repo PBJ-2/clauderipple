@@ -31,7 +31,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { finishedAnswer, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -1734,16 +1734,36 @@ test("a silent turn whose finished answer is in agy's transcript ends normally w
   }
 });
 
+test("a silent turn never gets the previous turn's finished answer from agy's transcript", async () => {
+  const { adapter, pool } = planRig({ watchdogMs: 300, settleMs: 150 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("finished silently")], { stream: true }));
+    assert.equal(answer(first.text), "Here is the full final answer.");
+    // The next turn, in the same agy session, at once: agy records nothing of it, and its transcript still ends
+    // on the first turn's finished answer (its input stamped within the same second or two).
+    const before = prompts().length;
+    const silent = await serve(adapter, request(cwd, [user("finished silently"), assistant(answer(first.text)), user("silent")]));
+    assert.equal(prompts().length, before + 1);
+    assert.equal(silent.status, 529, silent.text);
+    assert.doesNotMatch(silent.text, /full final answer/);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("agy's transcript counts as finished only for the newest prompt's last response, done, with text and no tool call", () => {
   const brain = fs.mkdtempSync(path.join(root, "brain-unit-"));
   const write = (steps: Record<string, unknown>[]) => {
     fs.mkdirSync(path.join(brain, "s", ".system_generated", "logs"), { recursive: true });
     fs.writeFileSync(path.join(brain, "s", ".system_generated", "logs", "transcript_full.jsonl"), steps.map((s) => JSON.stringify(s)).join("\n"));
   };
-  const since = Date.parse("2026-12-09T09:15:16.400Z");
+  const since = 0;
   const input = { type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: "2026-12-09T09:15:16Z" };
   const final = { type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", created_at: "2026-12-09T09:28:20Z", content: "Done." };
   assert.equal(finishedAnswer(brain, "missing", since), undefined);
+  assert.equal(transcriptMark(brain, "missing"), 0);
   write([input, { ...final, content: "", tool_calls: [{}] }, { type: "GENERIC", status: "RUNNING" }, final]);
   assert.equal(finishedAnswer(brain, "s", since), "Done.");
   write([input, final, { type: "SYSTEM_MESSAGE", source: "SYSTEM", status: "DONE" }]);
@@ -1752,10 +1772,20 @@ test("agy's transcript counts as finished only for the newest prompt's last resp
   assert.equal(finishedAnswer(brain, "s", since), undefined, "a response with a tool call is not the end");
   write([input, final, { ...input, created_at: "2026-12-09T09:30:00Z" }]);
   assert.equal(finishedAnswer(brain, "s", since), undefined, "a newer prompt has no answer yet");
-  write([input, final]);
-  assert.equal(finishedAnswer(brain, "s", Date.parse("2026-12-09T09:20:00Z")), undefined, "an earlier prompt's answer");
   write([input, { ...final, status: "RUNNING" }]);
   assert.equal(finishedAnswer(brain, "s", since), undefined);
+  // The previous prompt's answer, recorded before the new prompt went out (the same second, even), is never the new one's.
+  const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  write([{ ...input, created_at: now }, { ...final, created_at: now }]);
+  const mark = transcriptMark(brain, "s");
+  assert.ok(mark > 0);
+  assert.equal(finishedAnswer(brain, "s", mark), undefined, "an earlier prompt's answer");
+  const file = path.join(brain, "s", ".system_generated", "logs", "transcript_full.jsonl");
+  fs.appendFileSync(file, `\n${JSON.stringify({ ...final, content: "More of the old turn." })}`);
+  assert.equal(finishedAnswer(brain, "s", mark), undefined, "an old turn's step written after the mark, with no input of the new prompt");
+  fs.appendFileSync(file, `\n${JSON.stringify({ ...input, created_at: now })}\n${JSON.stringify({ ...final, content: "The new answer." })}`);
+  assert.equal(finishedAnswer(brain, "s", mark), "The new answer.", "the new prompt's input past the mark, then its answer");
+  assert.equal(finishedAnswer(brain, "s", mark + 1_000_000), undefined, "a transcript shorter than the mark was rewritten");
   assert.equal(unstreamed("Thinking. Here is the", "Here is the full answer."), " full answer.");
   assert.equal(unstreamed("Here is the full answer.", "Here is the full answer."), "");
   assert.equal(unstreamed("", "Here is the full answer."), "Here is the full answer.");

@@ -1568,38 +1568,56 @@ export function agyBrainDir(home = os.homedir()): string {
   return path.join(home, ".gemini", "antigravity-cli", "brain");
 }
 
+/** agy's own step-per-line transcript of a session. */
+function agyTranscriptFile(brain: string, sessionId: string): string {
+  return path.join(brain, sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+}
+
+/** Where agy's transcript of a session ends now (its length in bytes; 0 when there is none yet): taken as a prompt is sent. */
+export function transcriptMark(brain: string, sessionId: string | undefined): number {
+  if (!sessionId) return 0;
+  try {
+    return fs.statSync(agyTranscriptFile(brain, sessionId)).size;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * agy's finished answer to its newest prompt, as agy's own transcript recorded it
  * (`<brain>/<session>/.system_generated/logs/transcript_full.jsonl`, one step per line: `type`
  * USER_INPUT / PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE, `source`, `status`, `created_at` to the
  * second, `content`, `tool_calls`; read from agy 1.5.x brains, 2026-12-09). It is the newest
  * PLANNER_RESPONSE when that is the model's, DONE, with text and no tool call, after a USER_INPUT
- * recorded no earlier than `since` (the prompt's start). Undefined otherwise, or when the file cannot
- * be read. On 2026-12-09 agy recorded such an answer (step 144, DONE) while background tasks it started
- * still showed RUNNING, and never ended the ACP prompt: the turn failed 10 minutes later as silent.
+ * recorded **after `mark`** (`transcriptMark`, the file's length when the prompt was sent: agy appends
+ * a step per line, so everything past it is this prompt's). Undefined otherwise, or when the file
+ * cannot be read or is shorter than the mark (rewritten). On 2026-12-09 agy recorded such an answer
+ * (step 144, DONE) while background tasks it started still showed RUNNING, and never ended the ACP
+ * prompt: the turn failed 10 minutes later as silent. A time bound (a USER_INPUT no earlier than the
+ * prompt, to the second) let a previous prompt's answer through when the new prompt went out within a
+ * second or two of it and agy had recorded nothing of it yet (red-team 2026-12-11).
  */
-export function finishedAnswer(brain: string, sessionId: string, since: number): string | undefined {
+export function finishedAnswer(brain: string, sessionId: string, mark: number): string | undefined {
   let raw: string;
   try {
-    raw = fs.readFileSync(path.join(brain, sessionId, ".system_generated", "logs", "transcript_full.jsonl"), "utf8");
+    const all = fs.readFileSync(agyTranscriptFile(brain, sessionId));
+    if (all.length < mark) return undefined;
+    raw = all.subarray(mark).toString("utf8");
   } catch {
     return undefined;
   }
-  // created_at has whole seconds: the prompt's own input may read up to a second before it was sent.
-  const from = Math.floor(since / 1000) * 1000 - 1000;
   let asked = false;
   let last: { source?: unknown; status?: unknown; content?: unknown; tool_calls?: unknown } | undefined;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
-    let step: { type?: unknown; created_at?: unknown } & NonNullable<typeof last>;
+    let step: { type?: unknown } & NonNullable<typeof last>;
     try {
       step = JSON.parse(line);
     } catch {
       continue;
     }
     if (step.type === "USER_INPUT") {
-      const at = typeof step.created_at === "string" ? Date.parse(step.created_at) : NaN;
-      asked = Number.isFinite(at) && at >= from;
+      asked = true;
       last = undefined;
     } else if (step.type === "PLANNER_RESPONSE") last = step;
   }

@@ -41,7 +41,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, commandDetail, finishedAnswer, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  agyBrainDir, agySteps, commandDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -3070,8 +3070,8 @@ export class AntigravityAgentAdapter {
     // (red-team round 3, 2026-12-10).
     let gen = 0;
     let launched = 0;
-    /** When the newest prompt was sent: agy's transcript records its input from then on (`finishedAnswer`). */
-    let launchedAt = Date.now();
+    /** Where agy's transcript ended as the newest prompt was sent: its input is recorded past it (`finishedAnswer`). */
+    let launchedMark = 0;
     const running = new Set<number>();
     // Settled when agy's prompts have all ended either way: a question still waiting then has no prompt to answer.
     let ended = Promise.withResolvers<void>();
@@ -3081,7 +3081,7 @@ export class AntigravityAgentAdapter {
     const failedGens = new Set<number>();
     const launch = (prompt: ContentBlock[]): number => {
       const mine = ++launched;
-      launchedAt = Date.now();
+      launchedMark = transcriptMark(this.brain, session.sessionId);
       gen = mine;
       if (endedDone) {
         ended = Promise.withResolvers<void>();
@@ -3424,7 +3424,7 @@ export class AntigravityAgentAdapter {
           // while the prompt's end never came (2026-12-09: the answer recorded at 18:28, the turn failed as
           // silent at 18:38). The answer's unsent part goes out and the turn ends normally; agy's prompt is
           // cancelled below as for any silent turn.
-          const late = event === "timeout" && session.sessionId ? finishedAnswer(this.brain, session.sessionId, launchedAt) : undefined;
+          const late = event === "timeout" && session.sessionId ? finishedAnswer(this.brain, session.sessionId, launchedMark) : undefined;
           if (late !== undefined) {
             flush();
             const rest = unstreamed(reply.text, late);
