@@ -1095,6 +1095,8 @@ export class AntigravityAgentAdapter {
    * the router has one; a guard that cannot be written is logged once and left out.
    */
   private startAgy(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, options: { elicitation?: boolean } = {}): Promise<AgySession> {
+    // The provider allows agy's own subagents: no guard (§4d-iii "Native subagents").
+    if (this.cfg.nativeSubagents === true) return AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...options, nativeSubagents: true });
     let guard: string | undefined;
     if (this.guard) {
       guard = ensureGuard(this.guard);
@@ -1700,7 +1702,7 @@ export class AntigravityAgentAdapter {
     const ensureMcp = async (target: AgySession): Promise<AgyMcpServer[]> => {
       const servers: AgyMcpServer[] = [];
       if (wantsWorkers()) {
-        if (!target.workerMcp) target.attachWorkerMcp(await openWorkerMcp({ bridge: this.workers!, session: work.who.session!, cwd }));
+        if (!target.workerMcp) target.attachWorkerMcp(await openWorkerMcp({ bridge: this.workers!, session: work.who.session!, cwd, nativeSubagents: target.nativeSubagents }));
         servers.push(target.workerMcp!.config);
       }
       if (wantsRelay()) {
@@ -2108,7 +2110,8 @@ export class AntigravityAgentAdapter {
       if (continuing && binding) {
         reply.startInput = binding.used ?? 0;
         session = this.pool.take(key!);
-        if (session && session.sessionId === binding.agySessionId && session.cwd === cwd) {
+        // A warm process started under the other native-subagents setting is restarted to follow it.
+        if (session && session.sessionId === binding.agySessionId && session.cwd === cwd && session.nativeSubagents === (this.cfg.nativeSubagents === true)) {
           replay = false;
           label = "continuing warm session";
         } else {
@@ -2251,7 +2254,7 @@ export class AntigravityAgentAdapter {
       // A replay (the session was lost) hears the summary with the message, as it came.
       const task = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : work.task;
       const eager = !compaction && wantsWorkers() ? eagerDelegation(json) : undefined;
-      const eagerLine = eager ? eagerDelegationPrompt(eager) : undefined;
+      const eagerLine = eager ? eagerDelegationPrompt(eager, session.nativeSubagents) : undefined;
       // In its own session agy is given the router's summary request alone (and where the part it
       // summarises ends, when that is not all it holds): it holds the conversation.
       // Relayed results agy never received come first, in the router's words (`relayNow`; none for a
@@ -2354,6 +2357,8 @@ export class AntigravityAgentAdapter {
           return true;
         },
       });
+      // Whose agents panel lists agy's own subagents of this process (native-subagents.ts).
+      session.owner = work.who.session;
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost, steerHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
@@ -3773,7 +3778,14 @@ export class AntigravityAgentAdapter {
             if (update.status === "completed" && (update as { name?: unknown }).name === NATIVE_SUBAGENT_TOOL && !nativeSeen.has(update.toolCallId)) {
               nativeSeen.add(update.toolCallId);
               const role = (update.rawInput as { Role?: unknown } | undefined)?.Role;
-              this.log.warn(`agy ${this.name}: agy started a subagent of its own${typeof role === "string" ? ` (${role.slice(0, 80)})` : ""}; it runs outside the worker rules and the Agents list`);
+              const named = typeof role === "string" ? ` (${role.slice(0, 80)})` : "";
+              // Allowed (the provider's `nativeSubagents`): the mod's agents panel lists it from agy's brain folder.
+              const parent = session.sessionId;
+              if (session.nativeSubagents && parent && session.owner && this.workers) {
+                this.workers.native.note(session.owner, parent, this.name, this.brain);
+                void session.exit.then(() => this.workers?.native.ended(parent));
+                this.log.info(`agy ${this.name}: agy started a subagent of its own${named}; listed in the agents panel`);
+              } else this.log.warn(`agy ${this.name}: agy started a subagent of its own${named}; it runs outside the worker rules and the Agents list`);
             }
             const plan = userFacingPlanFile(update.rawInput);
             if (plan) plans.set(update.toolCallId, plan);

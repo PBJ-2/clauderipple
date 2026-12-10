@@ -1310,10 +1310,17 @@ export function eagerDelegation(json: { messages?: unknown }): EagerDelegation |
   return undefined;
 }
 
-/** Per-turn orchestrator directive handed to `agy` while ClaudeRipple eager delegation is on. */
-export function eagerDelegationPrompt(eager: EagerDelegation): string {
+/**
+ * Per-turn orchestrator directive handed to `agy` while ClaudeRipple eager delegation is on.
+ * `nativeSubagents`: agy's own subagents are allowed in its process (ARCHITECTURE §4d-iii "Native
+ * subagents"); the person's workers still come first.
+ */
+export function eagerDelegationPrompt(eager: EagerDelegation, nativeSubagents = false): string {
   const prefix = eager.mode ? `ClaudeRipple mode ${eager.mode}` : "ClaudeRipple";
-  return `[${prefix}: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]`;
+  const own = nativeSubagents
+    ? "Delegate through these tools first: they follow the worker rules the person set. Start subagents of your own only when the person asks for them."
+    : "Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.";
+  return `[${prefix}: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. ${own}]`;
 }
 
 const PRIMARY_CWD = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/gm;

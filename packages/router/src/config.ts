@@ -276,6 +276,13 @@ export type AntigravityCliProvider = ProviderLabel & {
    * an id with another route, with agy's context window and thought levels.
    */
   models?: ProviderModel[];
+  /**
+   * Allow agy's own subagents (`invoke_subagent`, its orchestrator models' way of working). Off (the
+   * default, anything but `true`): the router's guard refuses them and agy is told to delegate through
+   * the person's workers. On: no guard, agy is told its own are allowed but the person's workers come
+   * first, and each one it starts is listed in the mod's agents panel (ARCHITECTURE §4d-iii "Native subagents").
+   */
+  nativeSubagents?: boolean;
 };
 
 export type CommandCodeProvider = ProviderLabel & {
@@ -1091,6 +1098,7 @@ export function validate(c: Config): string[] {
       }
     } else if (p.type === "antigravity-cli") {
       if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli)) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.nativeSubagents !== undefined && typeof p.nativeSubagents !== "boolean") errors.push(`provider ${name}: nativeSubagents must be true or false`);
       if (p.models !== undefined) {
         if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
         // `providerFor` would turn such a model into a model wire, and this provider has none.

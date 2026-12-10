@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bridgeSpawnModelArg, buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType } from "../../packages/mod/hooks/worker-bridge.ts";
+import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
 
 test("parseBridgePoll keeps valid jobs for the current session and drops malformed or other-session rows", () => {
   const validId = "wk_0123456789abcdef";
@@ -67,4 +67,51 @@ test("bridgeSpawnModelArg keeps only Agent-tool enum aliases and omits concrete/
   assert.equal(bridgeSpawnModelArg("gpt-5.4-mini@low", "codex-5-4-mini"), undefined);
   assert.equal(bridgeSpawnModelArg("claude-sonnet-4-6@medium", "claude-sonnet-work"), undefined);
   assert.equal(bridgeSpawnModelArg("anthropic#f952fac6:claude-sonnet-4-6@high", "ripple:auto"), undefined);
+});
+
+// ---- Antigravity's own subagents (the poll's `native`) ----------------------------------------------
+
+const CHILD = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const running = { id: CHILD, parent: "p", provider: "agy", role: "File Counter", typeName: "self", model: "gemini-4-hydrogen", effort: "low", state: "running", startedAt: 1_000, tools: 1, step: "Reading a.txt", prompt: "Count the lines of a.txt." };
+
+test("parseBridgeNative keeps well-formed records and drops the rest", () => {
+  assert.deepEqual(parseBridgeNative({ jobs: [] }), []);
+  const parsed = parseBridgeNative({ native: [running, { ...running, id: "../x" }, { ...running, state: "odd" }, { ...running, startedAt: "soon" }, "junk"] });
+  assert.deepEqual(parsed, [{ id: CHILD, provider: "agy", role: "File Counter", typeName: "self", model: "gemini-4-hydrogen", effort: "low", state: "running", startedAt: 1_000, tools: 1, step: "Reading a.txt", prompt: "Count the lines of a.txt." }]);
+});
+
+test("a native subagent becomes an agent record of its own, running then done with its report", () => {
+  const [live] = parseBridgeNative({ native: [running] });
+  const rec = nativeAgentRec(live!);
+  assert.equal(rec.id, NATIVE_PREFIX + CHILD);
+  assert.ok(isNativeAgent(rec.id));
+  assert.equal(isNativeAgent("agent-123"), false);
+  assert.deepEqual({ description: rec.description, type: rec.type, model: rec.model, effort: rec.effort, provider: rec.provider, state: rec.state, now: rec.now, tools: rec.tools, endedAt: rec.endedAt }, {
+    description: "File Counter", type: "antigravity:self", model: "gemini-4-hydrogen", effort: "low", provider: "agy", state: "running", now: "Reading a.txt", tools: 1, endedAt: undefined,
+  });
+  assert.deepEqual(nativeTalk(rec), [
+    { kind: "prompt", text: "Count the lines of a.txt." },
+    { kind: "tool", id: rec.id + ":step", tool: "agy", detail: "Reading a.txt", state: "running" },
+  ]);
+
+  // Added once, then replaced as the router reads it again; unchanged, nothing is written.
+  const other = { id: "worker-1", state: "running", startedAt: 5, cost: 0 } as const;
+  assert.equal(withNativeAgents([other], [], 2_000), undefined);
+  const added = withNativeAgents([other], [live!], 2_000);
+  assert.deepEqual(added?.map((a) => a.id), ["worker-1", rec.id]);
+  assert.equal(withNativeAgents(added!, [live!], 3_000), undefined);
+  // A running one the router no longer lists ended unseen (the router restarted with agy's processes).
+  const lost = withNativeAgents(added!, [], 3_000)!;
+  assert.deepEqual(lost.map((a) => [a.id, a.state, a.endedAt, a.now]), [["worker-1", "running", undefined, undefined], [rec.id, "killed", 3_000, undefined]]);
+  assert.equal(withNativeAgents(lost, [], 4_000), undefined);
+  const [done] = parseBridgeNative({ native: [{ ...running, state: "done", endedAt: 9_000, step: undefined, report: "a.txt: 3 lines" }] });
+  const after = withNativeAgents(added!, [done!], 9_500)!;
+  const finished = after.find((a) => a.id === rec.id)!;
+  assert.equal(finished.state, "done");
+  assert.equal(finished.endedAt, 9_000);
+  assert.equal(finished.now, undefined);
+  assert.deepEqual(nativeTalk(finished), [{ kind: "prompt", text: "Count the lines of a.txt." }, { kind: "text", text: "a.txt: 3 lines" }]);
+  // Stopped by agy (a cancel, or its process ended) reads as killed.
+  const [stopped] = parseBridgeNative({ native: [{ ...running, state: "stopped", endedAt: 4_000 }] });
+  assert.equal(nativeAgentRec(stopped!).state, "killed");
 });

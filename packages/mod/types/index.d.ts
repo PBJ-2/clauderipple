@@ -367,6 +367,11 @@ export type AgentRec = {
   tools?: number
   /** Coordinator deliveries, newest 20, anchored after the transcript rows visible at receipt. */
   instructions?: { text: string; after: number; ordinal: number }[]
+  /**
+   * One of Antigravity's own subagents (agy's `invoke_subagent`), read by the router from agy's files
+   * (worker-bridge.ts `nativeAgentRec`): no conversation of the engine's, so the pane draws these.
+   */
+  native?: { prompt?: string; report?: string }
 }
 
 /**

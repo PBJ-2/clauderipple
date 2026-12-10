@@ -5191,11 +5191,14 @@ function openAntigravityCliProviderForm(options) {
   // A session model is chosen in the app's picker: without this box the form saved the models and
   // none of them reached the picker (2026-12-09, Neon missing after an app restart).
   const pickerInput = el("input", { type: "checkbox", checked: existing ? modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id)) : true });
+  // agy's own subagents (`invoke_subagent`): off unless ticked; the router refuses them while off (ARCHITECTURE §4d-iii).
+  const nativeInput = el("input", { type: "checkbox", checked: Boolean(existing && existing.nativeSubagents === true) });
   const form = el("div", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
     inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
     el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
     probeButton, result, modelArea,
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [nativeInput, el("span", { text: t("providers.agyNativeSubagents") })]), el("small", { text: t("providers.agyNativeSubagentsHelp") })]),
     el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
     pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
   ].filter(Boolean));
@@ -5208,8 +5211,8 @@ function openAntigravityCliProviderForm(options) {
     const providerName = existing ? options.name : uniqueName(typedName, next.providers);
     const saved = existing && (next.providers[options.name] || existing);
     const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
-    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models")) : {};
-    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels };
+    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models" && key !== "nativeSubagents")) : {};
+    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels, ...(nativeInput.checked ? { nativeSubagents: true } : {}) };
     applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
     applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), true);
     saveButton.disabled = true;

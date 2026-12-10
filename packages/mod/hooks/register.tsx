@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { bridgeSpawnModelArg, buildBridgePrompt, parseBridgePoll, resolveBridgeSubagentType, type BridgeJobOffer } from './worker-bridge'
+import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2584,6 +2584,8 @@ const pendingBridges: PendingBridgeRoute[] = []
 const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
 let workerJobsPolling = false
 let workerJobsRetryAt = 0
+/** One of Antigravity's own subagents ran at the last poll: polling goes on past the turn until it ends. */
+let nativeLive = false
 
 async function heldBridgeRoute($: EngineInterface, agentId: string): Promise<PendingBridgeRoute | undefined> {
   if (!pendingBridges.length) return undefined
@@ -2784,7 +2786,7 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && !nativeLive) return
   workerJobsPolling = true
   try {
     const now = await $.clock.now()
@@ -2801,7 +2803,15 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
     if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
     if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }
-    const { jobs, cancelled } = parseBridgePoll(JSON.parse(response.text), session)
+    const polled: unknown = JSON.parse(response.text)
+    const { jobs, cancelled } = parseBridgePoll(polled, session)
+    // Antigravity's own subagents (its provider's `nativeSubagents`), as the router read them from agy's files.
+    const natives = parseBridgeNative(polled)
+    nativeLive = natives.some(n => n.state === 'running')
+    if (withNativeAgents(await read($, agents), natives, now)) {
+      await update($, agents, list => retainAgents(withNativeAgents(list, natives, now) ?? list))
+      await countAgents($)
+    }
     for (const jobId of cancelled) {
       const rec = bridgedByJob.get(jobId)
       if (rec) {
@@ -3119,7 +3129,8 @@ function agentsActions($: EngineInterface): AgentsActions {
     // with the tree as the agent adds to it until the person scrolls away (UiScrollTarget). A
     // surface that cannot scroll leaves it where it is.
     open: async id => {
-      try {
+      // One of Antigravity's own subagents has no view of the app's: it is read here.
+      if (!isNativeAgent(id)) try {
         const viewed = await $.ui.view({ agentId: id })
         if (!viewed.deny) return
         await report($, 'agents view', viewed.deny)
@@ -3151,6 +3162,11 @@ async function agentTalk($: EngineInterface, id: string, record?: AgentRec): Pro
   // An instruction received after the agent ended still changes what its conversation shows.
   const key = record ? `${record.state}:${record.endedAt ?? 0}:${record.tools}:${record.instructions?.length ?? 0}` : 'unknown'
   if (record && record.state !== 'running' && agentTalkCache?.id === id && agentTalkCache.key === key) return agentTalkCache.talk
+  // Antigravity's own subagent: what the router read of it from agy's files, not an engine conversation.
+  if (isNativeAgent(id)) {
+    const rec = record ?? (await read($, agents)).find(a => a.id === id)
+    return rec ? { entries: nativeTalk(rec) } : { entries: [] }
+  }
   try {
     const found = await $.session.messages({ agentId: id })
     if (!Array.isArray(found)) return { deny: found.deny }

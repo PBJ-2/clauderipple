@@ -2662,7 +2662,7 @@ is the router's own question card (AskUserQuestion, "Questions" below), which Cl
 
 **Hard rule: no Claude Code text in agy's system position.** Google answers 429 when Claude Code's
 system prompt sits in agy's agent instructions (measured 2026-12-08, §4d-iv). The router spawns plain
-`agy acp` (since 2026-12-10 with one `--add-dir` naming its guard folder, "Native subagents" below)
+`agy acp` (since 2026-12-10 with one `--add-dir` naming its guard folder unless the provider allows agy's own subagents, "Native subagents" below)
 — no custom agent file, no `--agent`, no `_meta…systemPrompt`, no `--sandbox`, no
 `--include-default-customizations=false`, no `--dangerously-skip-permissions` — and sends only
 user-position prompts. Claude Code's system prompt and tool definitions are discarded. (Probe
@@ -2846,7 +2846,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-09); the session then takes `accept-edits` instead (logged as a warning, not asked for `auto`
   again by that process) and the turn runs — the router still allows what agy asks, as in `auto`. A
   refusal that is a stall, or a client that left, still fails as any setup request does.
-- **Native subagents (2026-12-10, `guard.ts`).** agy can start subagents of its own (`invoke_subagent`,
+- **Native subagents (2026-12-10, `guard.ts`; allowable per provider since 2026-12-11,
+  `native-subagents.ts`).** Refused by default as below; the provider's `nativeSubagents: true`
+  (dashboard: the Antigravity agent form's checkbox) allows them, further down. agy can start subagents of its own (`invoke_subagent`,
   agy 1.5.28) on a model it picks, outside the person's worker rules (the dashboard ladder), and the
   Claude app's Agents list never shows them: a red-team review asked of a main session ran as an agy
   subagent on `gemini-4-neon-high` (its transcript's every model call), invisible to the owner. *Measured*
@@ -2873,6 +2875,53 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   MCP → `/api/mod/worker-jobs` → the mod's `$.agent.spawn`) are real Claude Code subagents: the mod
   records each in its `agents` list when it spawns it (register.tsx `runBridgedWorkerJob`) and ends
   it on `turn.complete`, so they are listed in the Agents pane like any subagent.
+  **Allowed (`nativeSubagents: true`, off unless exactly `true`; config validation rejects a
+  non-boolean).** The owner (2026-12-10): a blanket block is wrong — agy has orchestration of its own
+  (its picker offers `gemini-pro-orchestrator`, `-neon`, `-argon`) and the person may want it; when
+  used, its subagents must be visible and checkable. On, `startAgy` starts plain `agy acp` (no
+  `--add-dir`, the guard folder is not written) and marks the process (`AgySession.nativeSubagents`);
+  the worker MCP's first instruction becomes "Delegate through these tools first … Your own subagents
+  (`invoke_subagent`) are allowed in this session; start them only when the person asks for them",
+  its tool descriptions "Prefer this to a subagent of your own", and the eager-delegation note ends
+  "Delegate through these tools first … Start subagents of your own only when the person asks for
+  them" (workers.ts `workerMcpInstructions`/`workerMcpTools`, transcript.ts `eagerDelegationPrompt`).
+  All three follow the process, not the config at the moment: a warm process started under the other
+  setting is killed at the next turn and the conversation's agy session restored in a new one
+  (resume, no replay). *Measured* (agy 1.5.28, Gemini 4 Hydrogen low, two runs 2026-12-10, temp
+  folder): `brain/<parent>/.system_generated/subagents/<child>.json` appears 0.1–0.3 s after the
+  call: `{conversationId, subagentDescriptor: {typeName ("self"), role}, state, spawnStepIndex,
+  workspaceUris}`; its `state` stays `SUBAGENT_STATE_ALIVE` after the child goes idle and after a
+  cancel, so it says nothing of whether it runs. The child's `brain/<child>/.system_generated/logs/
+  transcript_full.jsonl` gets one line per finished step: step 0 `SYSTEM_MESSAGE` wrapping the
+  parent's prompt (`content=<prompt>`); `PLANNER_RESPONSE` lines with `model` (agy's id plus the
+  thought level, `gemini-4-hydrogen-low`), token counts and either `tool_calls` (`[{name, args:
+  {…, toolSummary}}]`) or `content`; `GENERIC` lines are tool results. A `PLANNER_RESPONSE` with words
+  and no tool call is the child going idle (its turn done). The parent's `messages/<id>.json` holds
+  what the child sent with `send_message` (`sender` = the child) and, when it sent nothing, agy's
+  "Subagent <child> has gone idle. This was the subagent's most recent response: …" (`sender:
+  "system"`, `sourceMetadata.conversationId` = the child); a cancel or the process closing writes
+  "[Notice] All your subagents and background tasks have been stopped …" (no child named). The
+  parent's prompt does not end until its children report (one child: 28 s turn; two in parallel:
+  26 s). **Visibility.** When an allowed `invoke_subagent` completes, the turn notes the agy session
+  for the Claude Code session (`AgySession.owner`, set before each prompt) in `WorkerBridge.native`
+  (`NativeSubagentWatch`); the process's exit marks it ended. The mod's `/api/mod/worker-jobs` poll
+  then carries `native: [...]` (absent for a session with none noted): per child its id, parent,
+  provider, role, typeName, model and effort (split from agy's id), state (`running`; `done` on the
+  idle step; `stopped` when the cancel notice or the process end comes after its last step, 2 s
+  slack), startedAt/endedAt (spawn record mtime or first step; transcript mtime), tool calls, its
+  latest `toolSummary` while running, the prompt and the report (its last message to the parent, else
+  the idle notice, else its last words; 4,000 characters each), newest 24. Nothing watches between
+  polls: each poll reads the folder, the transcript incrementally from its last offset (1 MiB per
+  poll at most). The mod (worker-bridge.ts `parseBridgeNative`/`withNativeAgents`) keeps each as an
+  agent record `agy:<child>` (type `antigravity:<typeName>`, stopped → `killed`, `native: {prompt,
+  report}`), polls on past the turn while one runs, and settles a running one the router no longer
+  lists as killed (a router restart takes agy's processes with it). Opened in the pane it is not
+  asked of `$.ui.view` or `$.session.messages` (no engine conversation): the pane draws the prompt,
+  the running step and the report (`nativeTalk`). **Not in the Claude app's own Agents list:** that
+  list holds the engine's subagents only; the mod API can spawn a real subagent (`$.agent.spawn`,
+  which runs a model turn) or register an agent *type* (`$.agent.register`), but cannot add a row for
+  work done outside the engine, and a stand-in subagent would spend a model turn to show it. Inside
+  the ToS line: nothing of Claude Code's goes to agy; the router reads agy's own files.
 - **Concurrency.** A per-conversation lock: a second request for the same key waits (a client retry
   while the first settles). A client that disconnects gets `session/cancel` (a notification); the prompt
   must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live

@@ -5,6 +5,9 @@
 // via `$.agent.spawn(...)`, consumes its `agent.report` so no stray `<task-notification>` enters
 // the main chat, and posts the final report back to `/api/mod/worker-jobs/result`.
 
+import type { AgentRec, AgentState } from '../types'
+import type { AgentEntry } from './ui/view'
+
 export type BridgeTier = 'light' | 'standard' | 'hard' | 'max'
 export type BridgeDomain = 'general' | 'ui' | 'backend' | 'review'
 
@@ -128,4 +131,142 @@ export function bridgeSpawnModelArg(model: string | undefined, subagentType: str
   if (SPAWN_MODEL_ALIASES.has(base)) return base as BridgeSpawnModelAlias
   const claude = /^claude-(sonnet|opus|haiku|fable)(?:-|$)/.exec(base)
   return claude ? claude[1] as BridgeSpawnModelAlias : undefined
+}
+
+// ---- Antigravity's own subagents ------------------------------------------------------------------
+// With the Antigravity provider's `nativeSubagents` on, agy may start subagents of its own. They are
+// not Claude Code subagents: the router reads them from agy's own files and lists them with the poll
+// (`native`, packages/router/src/providers/antigravity-cli/native-subagents.ts). The mod keeps each
+// as an agent record whose id carries NATIVE_PREFIX, so no engine event or call ever names it.
+
+/** The id prefix of a record of one of agy's own subagents. */
+export const NATIVE_PREFIX = 'agy:'
+
+export type BridgeNative = {
+  id: string
+  provider: string
+  role: string
+  typeName: string
+  model?: string
+  effort?: string
+  state: 'running' | 'done' | 'stopped'
+  startedAt: number
+  endedAt?: number
+  tools: number
+  step?: string
+  prompt?: string
+  report?: string
+}
+
+const NATIVE_ID = /^[A-Za-z0-9-]{1,80}$/
+const NATIVE_STATES = new Set(['running', 'done', 'stopped'])
+
+function text(value: unknown, max: number): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined
+}
+
+function time(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+}
+
+/** Validate the poll's `native` list (absent when the router has none for the session). */
+export function parseBridgeNative(raw: unknown): BridgeNative[] {
+  const list = asObject(raw).native
+  if (!Array.isArray(list)) return []
+  const out: BridgeNative[] = []
+  for (const item of list.slice(0, 50)) {
+    const row = asObject(item)
+    if (typeof row.id !== 'string' || !NATIVE_ID.test(row.id)) continue
+    if (typeof row.state !== 'string' || !NATIVE_STATES.has(row.state)) continue
+    const startedAt = time(row.startedAt)
+    if (startedAt === undefined) continue
+    const endedAt = time(row.endedAt)
+    const model = text(row.model, 120)
+    const effort = text(row.effort, 20)
+    const step = text(row.step, 200)
+    const prompt = text(row.prompt, 8000)
+    const report = text(row.report, 8000)
+    out.push({
+      id: row.id,
+      provider: text(row.provider, 120) ?? '',
+      role: text(row.role, 240) ?? '',
+      typeName: text(row.typeName, 80) ?? '',
+      state: row.state as BridgeNative['state'],
+      startedAt,
+      tools: typeof row.tools === 'number' && Number.isFinite(row.tools) && row.tools >= 0 ? Math.floor(row.tools) : 0,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(step ? { step } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(report ? { report } : {}),
+    })
+  }
+  return out
+}
+
+/** One of agy's own subagents as an agent record: stopped reads as killed, as the pane colours it. */
+export function nativeAgentRec(n: BridgeNative): AgentRec {
+  const state: AgentState = n.state === 'stopped' ? 'killed' : n.state
+  const native = { ...(n.prompt ? { prompt: n.prompt } : {}), ...(n.report ? { report: n.report } : {}) }
+  return {
+    id: NATIVE_PREFIX + n.id,
+    description: n.role || n.typeName || 'Antigravity',
+    type: n.typeName ? 'antigravity:' + n.typeName : 'antigravity',
+    model: n.model ?? '',
+    state,
+    startedAt: n.startedAt,
+    ...(n.endedAt !== undefined && state !== 'running' ? { endedAt: n.endedAt } : {}),
+    ...(state === 'running' && n.step ? { now: n.step } : {}),
+    cost: 0,
+    ...(n.provider ? { provider: n.provider } : {}),
+    ...(n.effort ? { effort: n.effort } : {}),
+    tools: n.tools,
+    native,
+  }
+}
+
+/**
+ * The agent list with agy's own subagents as the router last listed them: each listed one replaces
+ * its record (or is added). A finished record the router no longer lists stays as it was; a running
+ * one it no longer lists ended unseen (the router restarted, and agy's processes with it), so it is
+ * killed at `now`. Undefined when nothing changed, so the store is not written each second.
+ */
+export function withNativeAgents(list: readonly AgentRec[], natives: readonly BridgeNative[], now: number): AgentRec[] | undefined {
+  const next = [...list]
+  let changed = false
+  const listed = new Set<string>()
+  for (const n of natives) {
+    const rec = nativeAgentRec(n)
+    listed.add(rec.id)
+    const at = next.findIndex(a => a.id === rec.id)
+    if (at < 0) { next.push(rec); changed = true; continue }
+    if (JSON.stringify(next[at]) !== JSON.stringify(rec)) { next[at] = rec; changed = true }
+  }
+  for (let i = 0; i < next.length; i++) {
+    const rec = next[i]!
+    if (rec.state !== 'running' || !isNativeAgent(rec.id) || listed.has(rec.id)) continue
+    const { now: _step, ...rest } = rec
+    next[i] = { ...rest, state: 'killed', endedAt: now }
+    changed = true
+  }
+  return changed ? next : undefined
+}
+
+/** Whether an agent record is one of agy's own subagents. */
+export function isNativeAgent(id: string): boolean {
+  return id.startsWith(NATIVE_PREFIX)
+}
+
+/**
+ * What the pane shows of one of agy's own subagents when opened: what it was asked, the step it is
+ * on while it runs, and its last words to agy (the pane draws a finished agent's last words as its
+ * answer). agy keeps the rest in its own files.
+ */
+export function nativeTalk(rec: AgentRec): AgentEntry[] {
+  const out: AgentEntry[] = []
+  if (rec.native?.prompt) out.push({ kind: 'prompt', text: rec.native.prompt })
+  if (rec.state === 'running' && rec.now) out.push({ kind: 'tool', id: rec.id + ':step', tool: 'agy', detail: rec.now, state: 'running' })
+  if (rec.native?.report) out.push({ kind: 'text', text: rec.native.report })
+  return out
 }
