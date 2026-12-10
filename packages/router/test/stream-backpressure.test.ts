@@ -45,7 +45,7 @@ test("a keepalive is skipped while the client is backpressured, and after the re
 
 // An OpenAI-compatible vendor that streams text for as long as its socket takes writes, counting what it sent.
 const CHUNK = "x".repeat(16 * 1024);
-const EVENTS = 600;
+const EVENTS = 1500;
 let sent = 0;
 const upstream = http.createServer((req, res) => {
   req.resume();
@@ -84,7 +84,7 @@ test("a client that stops reading pauses the upstream read; resuming it delivers
   response.pause(); // the consumer is slow: it takes nothing
   await delay(800);
   const whileStalled = sent;
-  // Socket buffers on three hops (upstream out, our read, client in) hold some megabytes; the stream is 9.6 MB.
+  // Socket buffers on three hops (upstream out, our read, client in) hold some megabytes; the stream is 24 MB, since Linux CI runners buffer about 7 MB (456 of 600 events, 2026-12-11).
   assert.ok(whileStalled < EVENTS * 0.7, `the upstream was read ${whileStalled} of ${EVENTS} events while nobody was reading`);
   await delay(300);
   assert.equal(sent, whileStalled, "and it stays where it is: no read goes on behind a stalled client");
