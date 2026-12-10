@@ -165,11 +165,103 @@ function cardText(message: Message, questions: ReadonlyMap<string, readonly stri
   return lines.join("\n");
 }
 
+/** How much of a native tool call's input, its result, and a background agent's report a transcript keeps. */
+const TOOL_INPUT_MAX = 300;
+const TOOL_RESULT_MAX = 2_000;
+const AGENT_REPORT_MAX = 4_000;
+
+/** `text` cut to `max` characters, saying how much was left out. */
+function bounded(text: string, max: number): string {
+  const clean = text.trim();
+  if (clean.length <= max) return clean;
+  let head = clean.slice(0, max);
+  if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+  return `${head} […${clean.length - head.length} more characters]`;
+}
+
+/** The fields of a tool call's input that say what it did (a command, a file, a pattern, a task), else its input as JSON. */
+function callSummary(input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const fields = input as Record<string, unknown>;
+  const named = ["description", "command", "file_path", "path", "pattern", "url", "query", "prompt"]
+    .filter((key) => typeof fields[key] === "string" && (fields[key] as string).trim())
+    .map((key) => `${key}: ${(fields[key] as string).trim()}`);
+  const text = named.length ? named.join("; ") : JSON.stringify(input);
+  return bounded(text.replace(/\s+/g, " "), TOOL_INPUT_MAX);
+}
+
+/** A tool result's text: its text parts, `[image]` for each image, without Claude Code's reminders. */
+function resultText(content: unknown): string {
+  const parts = typeof content === "string" ? [content]
+    : Array.isArray(content) ? content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : part?.type === "image" ? "[image]" : "")) : [];
+  return parts.join("\n").replace(REMINDER, "").trim();
+}
+
+/**
+ * The tool work a message holds that ran in Claude Code itself (any call that is not the router's card),
+ * as text in the router's own words: what the assistant ran, and what came back, each bounded. A replay
+ * tells it so the work done before a switch to agy is not lost; it is context, never a call agy makes.
+ */
+function nativeToolText(message: Message, tools: ReadonlyMap<string, string>): string {
+  if (!Array.isArray(message.content)) return "";
+  const lines: string[] = [];
+  for (const block of message.content as (Block & { id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
+    if (message.role === "assistant" && block?.type === "tool_use" && !isRouterToolId(block.id)) {
+      const summary = callSummary(block.input);
+      lines.push(`The assistant ran the tool ${typeof block.name === "string" ? block.name : "(unnamed)"}${summary ? ` (${summary})` : ""}.`);
+    } else if (message.role === "user" && block?.type === "tool_result" && !isRouterToolId(block.tool_use_id)) {
+      const name = tools.get(block.tool_use_id as string) ?? "a tool";
+      const text = resultText(block.content);
+      lines.push(block.is_error === true ? `${name} failed${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : "."}` : `${name} returned${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : " nothing."}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/** Every native tool call's name by its id, for its result's line. */
+function toolNames(messages: unknown): Map<string, string> {
+  const names = new Map<string, string>();
+  if (!Array.isArray(messages)) return names;
+  for (const message of messages as Message[]) {
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content as { type?: unknown; id?: unknown; name?: unknown }[]) {
+      if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") names.set(block.id, block.name);
+    }
+  }
+  return names;
+}
+
+const TASK_NOTIFICATION = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+const tagIn = (body: string, tag: string): string | undefined => new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(body)?.[1]?.trim();
+
+/**
+ * A background agent's end as Claude Code reports it (`<task-notification>`, in a message of its own, often
+ * `system`): only its summary, status and report, in the router's words; Claude Code's notes around it are not told.
+ */
+function notificationText(message: Message): string {
+  const raw = blocksOf(message.content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n");
+  const lines: string[] = [];
+  for (const match of raw.matchAll(TASK_NOTIFICATION)) {
+    const body = match[1]!;
+    const summary = tagIn(body, "summary");
+    const status = tagIn(body, "status");
+    const result = tagIn(body, "result");
+    lines.push(`A background agent${summary ? ` (${bounded(summary, TOOL_INPUT_MAX)})` : ""} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`);
+  }
+  return lines.join("\n");
+}
+
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
-function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>): Turn | undefined {
-  const turn = normaliseMessage(message);
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, string> = new Map()): Turn | undefined {
   const m = message as Message | null;
-  const carded = m && (m.role === "user" || m.role === "assistant") ? cardText(m, questions, relayed) : "";
+  // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
+  // (measured 2026-12-09): told on the person's side of the transcript.
+  if (m?.role === "system") {
+    const notified = notificationText(m);
+    return notified ? { role: "user", text: notified } : undefined;
+  }
+  const turn = normaliseMessage(message);
+  const carded = m && (m.role === "user" || m.role === "assistant") ? [cardText(m, questions, relayed), nativeToolText(m, tools)].filter(Boolean).join("\n") : "";
   // The person's words Claude Code handed over mid-turn (`queuedWords`), which `normaliseMessage` drops with its reminders.
   const queued = m?.role === "user" ? queuedWords([m])?.text : undefined;
   const cards = [carded, ...(queued ? [`The person added while you were working: ${queued}`] : [])].filter(Boolean).join("\n");
@@ -188,7 +280,8 @@ export function shownHistory(messages: unknown): Turn[] {
   if (at <= 0) return [];
   const questions = cardQuestions(messages);
   const relayed = relayCalls(messages);
-  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions, relayed)).filter((turn): turn is Turn => !!turn);
+  const tools = toolNames(messages);
+  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions, relayed, tools)).filter((turn): turn is Turn => !!turn);
 }
 
 /**
@@ -302,7 +395,7 @@ export function compactionParts(messages: unknown, shown = false): { prefix: Tur
   const rest = { role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] };
   // The relayed calls' tools come from the whole request: a result in this message answers a call made
   // before it (red-team 2026-12-10: without them its artifact link and version were lost).
-  const before = shown ? shownMessage(rest, cardQuestions(messages), relayCalls(messages)) : normaliseMessage(rest);
+  const before = shown ? shownMessage(rest, cardQuestions(messages), relayCalls(messages), toolNames(messages)) : normaliseMessage(rest);
   return { prefix: [...(shown ? shownHistory(messages) : historyOf(messages)), ...(before ? [before] : [])], instruction };
 }
 

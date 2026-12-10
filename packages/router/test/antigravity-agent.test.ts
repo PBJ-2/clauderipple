@@ -466,6 +466,39 @@ test("the main session's turns continue one agy session; a rewound history repla
   }
 });
 
+test("a switch to agy replays the tool work Claude did, in the router's words and bounded, never as calls", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const long = "x".repeat(5_000);
+    const messages = [
+      user("look at the data"),
+      { role: "assistant", content: [{ type: "text", text: "Checking." }, { type: "tool_use", id: "toolu_01bash", name: "Bash", input: { command: "ls data", description: "List the data" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01bash", content: "a.csv\nb.csv\n<system-reminder>SECRET-REMINDER</system-reminder>" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01read", name: "Read", input: { file_path: "/d/a.csv" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01read", content: [{ type: "text", text: long }] }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01agent", name: "Agent", input: { description: "Audit the channel", prompt: "Find how inquiries are tagged" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01agent", content: "Async agent launched successfully." }] },
+      { role: "system", content: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nSECRET-CLAUDE-NOTE\n\n<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"Audit the channel\" finished</summary>\n<result>The repo does no channel tagging.</result>\n</task-notification>" },
+      assistant("The data has two files and no channel tags."),
+      user("what do you think"),
+    ];
+    const served = await serve(adapter, request(cwd, messages));
+    assert.equal(served.status, 200, served.text);
+    const prompt = prompts().at(-1)!.prompt!;
+    assert.match(prompt, /^Earlier in this conversation/);
+    assert.match(prompt, /Assistant: Checking\.\n\nThe assistant ran the tool Bash \(description: List the data; command: ls data\)\./);
+    assert.match(prompt, /User: Bash returned: a\.csv\nb\.csv/);
+    assert.match(prompt, /Read returned: x{2000} \[…3000 more characters\]/, "a long result is bounded");
+    assert.match(prompt, /The assistant ran the tool Agent \(description: Audit the channel; prompt: Find how inquiries are tagged\)/);
+    assert.match(prompt, /User: A background agent \(Agent "Audit the channel" finished\) ended: completed\. Its report: The repo does no channel tagging\./);
+    assert.doesNotMatch(prompt, /SECRET-REMINDER|SECRET-CLAUDE-NOTE|SYSTEM NOTIFICATION|SECRET-SYSTEM-PROMPT|SECRET_TOOL_DEFINITION/);
+    assert.match(prompt, /Now: what do you think$/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a replay says why: working directory, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
