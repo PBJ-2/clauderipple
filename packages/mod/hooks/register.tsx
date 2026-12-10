@@ -3575,10 +3575,12 @@ export const register: Register = on => {
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
-    // A message the person sent while the turn runs (Enter, not "wait its turn"): on an Antigravity agent, whose turn
-    // makes no tool call for Claude Code to hand it over at, the router is told to open one (§4d-iii "Steering").
+    // A message the person sent while the turn runs: on an Antigravity agent, whose turn makes no tool call for Claude
+    // Code to hand it over at, the router is told to open one (§4d-iii "Steering"). Queued messages too: Claude takes
+    // a queued message at its next tool call, and the desktop app queues a message typed mid-turn ("send now" shown),
+    // so signalling only `wait: false` left it stuck behind agy's worker wait (owner, 2026-12-11).
     // Not a command; never the words themselves. Told without waiting; the prompt goes on as before.
-    if (e.turnId && e.wait === false && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
+    if (e.turnId && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
       void signalAgySteer($, e.turnId).catch(() => undefined)
     }
     // Whether the person's latest input carried an image (a phone launch from this session declines while it did).
