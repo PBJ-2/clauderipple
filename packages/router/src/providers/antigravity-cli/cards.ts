@@ -378,9 +378,17 @@ const flat = (text: string, max: number): string => {
 
 const PERMISSION_ASK = "Allow Antigravity to ";
 
+/**
+ * What a card whose text is streamed above it adds to its question: the phone shows a long reply as a
+ * preview with "Show all" (packages/remote: 400 characters of a text past 32 KiB; the app's own
+ * expander past 1,200 characters or 12 lines), and Allow authorizes all of it.
+ */
+export const SHOW_ALL_NOTE = 'On the phone, tap "Show all" if it is cut off.';
+
 /** What a permission card's question asks to do ("run: ls -la"), or undefined for any other question. */
 export function permissionAction(question: string): string | undefined {
-  return question.startsWith(PERMISSION_ASK) && question.endsWith("?") ? question.slice(PERMISSION_ASK.length, -1) : undefined;
+  const asked = question.endsWith(` ${SHOW_ALL_NOTE}`) ? question.slice(0, -SHOW_ALL_NOTE.length - 1) : question;
+  return asked.startsWith(PERMISSION_ASK) && asked.endsWith("?") ? asked.slice(PERMISSION_ASK.length, -1) : undefined;
 }
 
 /** What a permission request would do, in a few words (progress lines and logs only, never the card): its command, else its file, else agy's title. */
@@ -450,8 +458,9 @@ export function permissionShown(request: RequestPermissionRequest, known: { kind
   const where = path && oneLine(path) ? ` ${path}` : "";
   // The size is checked on what would be shown before any of it is fenced: a text past the limit is
   // denied without being built (`fenced` scans the whole text).
+  // The question says the text above is the whole of it, and how to see it all on the phone.
   const shown = (question: string, size: number, detail: () => string): { question: string; detail?: string; tooLarge?: true } =>
-    size > PERMISSION_SHOW_MAX ? { question, tooLarge: true } : { question, detail: detail() };
+    size > PERMISSION_SHOW_MAX ? { question, tooLarge: true } : { question: `${question} ${SHOW_ALL_NOTE}`, detail: detail() };
   const command = typeof raw.CommandLine === "string" && raw.CommandLine.trim() ? raw.CommandLine : undefined;
   if (command !== undefined) {
     // Where it runs, and anything else agy gave that changes how it runs (an environment, a timeout):
@@ -461,29 +470,32 @@ export function permissionShown(request: RequestPermissionRequest, known: { kind
     const extra = Object.keys(settings).length ? JSON.stringify(settings, null, 2) : "";
     const inFolder = cwd !== undefined ? ` in ${cwd}` : "";
     if (!extra && oneLine(command) && command === command.trim()) return { question: `${PERMISSION_ASK}run${inFolder}: ${command}?` };
-    return shown(`${PERMISSION_ASK}run the command shown above${inFolder}?`, command.length + extra.length, () =>
+    // Its size, so a preview cut short does not pass for the whole command.
+    const lines = command.replace(/\n$/, "").split("\n").length;
+    const size = lines > 1 ? `${lines}-line` : `${command.length}-character`;
+    return shown(`${PERMISSION_ASK}run the ${size} command shown in full above${cwd !== undefined ? `, in ${cwd}` : ""}?`, command.length + extra.length, () =>
       `Antigravity asks to run this command${inFolder}:\n\n${fenced(command, "sh")}${extra ? `\n\nwith these settings:\n\n${fenced(extra, "json")}` : ""}`);
   }
   const diffs = (Array.isArray(call?.content) ? call.content : []).filter((item): item is { type: "diff"; path: string; oldText?: string | null; newText: string } => (item as { type?: unknown })?.type === "diff");
   if (diffs.length) {
     const texts = diffs.map((diff) => diffText(diff));
     const size = texts.reduce((sum, text) => sum + text.length, 0);
-    return shown(`${PERMISSION_ASK}${action}${diffs.length === 1 ? where : " the files"} as shown above?`, size, () =>
+    return shown(`${PERMISSION_ASK}${action}${diffs.length === 1 ? where : " the files"} as shown in full above?`, size, () =>
       `Antigravity asks to ${action}:\n\n${diffs.map((diff, at) => `${typeof diff.path === "string" ? diff.path : "(no path)"}\n\n${fenced(texts[at]!, "diff")}`).join("\n\n")}`);
   }
   const input = Object.fromEntries(Object.entries(raw).filter(([field]) => field !== "toolSummary"));
   if (typeof input.Content === "string") {
     const content = input.Content;
-    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, content.length, () => `Antigravity asks to ${action}${where ? ` ${path}` : ""} with this content:\n\n${fenced(content)}`);
+    return shown(`${PERMISSION_ASK}${action}${where} as shown in full above?`, content.length, () => `Antigravity asks to ${action}${where ? ` ${path}` : ""} with this content:\n\n${fenced(content)}`);
   }
   if (Object.keys(input).some((field) => field !== "Path" && field !== "TargetFile")) {
     const json = JSON.stringify(input, null, 2);
-    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, json.length, () => `Antigravity asks to ${action}:\n\n${fenced(json, "json")}`);
+    return shown(`${PERMISSION_ASK}${action}${where} as shown in full above?`, json.length, () => `Antigravity asks to ${action}:\n\n${fenced(json, "json")}`);
   }
   // Nothing but a file or a title: that is all agy said it would do.
   const subject = path ?? (typeof call?.title === "string" && call.title.trim() ? call.title : "an action");
   if (oneLine(subject)) return { question: `${PERMISSION_ASK}${action}: ${subject}?` };
-  return shown(`${PERMISSION_ASK}${action} as shown above?`, subject.length, () => `Antigravity asks to ${action}:\n\n${fenced(subject)}`);
+  return shown(`${PERMISSION_ASK}${action} as shown in full above?`, subject.length, () => `Antigravity asks to ${action}:\n\n${fenced(subject)}`);
 }
 
 /** Whether the request's AskUserQuestion takes a `preview` per option (Claude Code 2.1.339's does, measured in a real request). */

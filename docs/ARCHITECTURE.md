@@ -3335,18 +3335,24 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   were cut at 299 characters with their whitespace collapsed, and edits showed only the path): a
   command goes into the question verbatim only when it is one line of at most 200 characters with no
   control characters and no edge spaces; otherwise the question is "Allow Antigravity to run the
-  command shown above?" and the reply streams the whole command, unchanged, in a code fence longer than
-  any backtick run it holds, right above the card. **Where it runs is part of what is allowed**
+  37-line command shown in full above? On the phone, tap "Show all" if it is cut off." (a one-line
+  command is sized in characters) and the reply streams the whole command, unchanged, in a code fence
+  longer than any backtick run it holds, right above the card. Every streamed form's question carries
+  that phone note (`SHOW_ALL_NOTE`; red-team 2026-12-10: the phone shows a long reply as a 400-character
+  preview, so a command's hidden tail could be allowed unseen). packages/remote is not changed for it:
+  its event lines are capped at 64 KiB and a text past 32 KiB already travels as a blob the phone loads
+  on "Show all", so a command of up to 100,000 characters cannot ride inline without changing the
+  frame caps; the note and the size in the question are the mitigation. **Where it runs is part of what is allowed**
   (red-team 2026-12-10: agy's tool call carried `{CommandLine, Cwd}` but its permission request only
   `{CommandLine}`, and the card dropped the folder): the request's `rawInput` is read over what agy's
   tool calls of the same id said, so the folder shows inline ("Allow Antigravity to run in <cwd>: npm
-  run build?") or beside the streamed command ("…shown above in <cwd>?"); any other field that changes
+  run build?") or beside the streamed command ("…shown in full above, in <cwd>?"); any other field that changes
   how it runs (an environment, a timeout, a daemon flag) forces the streamed form and is listed under the
   command as JSON. Only agy's own notes on it (`toolSummary`, `WaitMsBeforeAsync`, `SafeToAutoRun`) are
   left out. An edit shows agy's own change — its ACP `diff`
   content (measured on agy 1.5.27's request: `{type: "diff", path, oldText?, newText}`) as `-` old and
   `+` new lines per file, else the file's new `Content`, else agy's whole tool input as JSON — above
-  "Allow Antigravity to edit <file> as shown above?"; only a request naming nothing but a file or a title
+  "Allow Antigravity to edit <file> as shown in full above?" (with the phone note); only a request naming nothing but a file or a title
   asks "…: <it>?" alone. Measured in a real Claude Code 2.1.339 request (the app's launch flags): its
   AskUserQuestion options take a `preview` ("rendered when this option is focused"); where the
   request's schema offers it each option carries the same full text, but the reply text stays, since

@@ -26,7 +26,7 @@ import {
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
-  agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, takesPreview,
+  agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
@@ -3547,7 +3547,10 @@ test("a permission card authorizes only what the person sees: a long command and
   const request = (toolCall: Record<string, unknown>) => ({ ...LS_REQUEST, toolCall: { toolCallId: "x", title: "t", ...toolCall } });
   // A long, multi-line command: shown verbatim (lines, spacing, backticks) above the card, which points at it.
   const long = permissionShown(request({ kind: "execute", rawInput: { CommandLine: LONG_COMMAND } }));
-  assert.equal(long.question, "Allow Antigravity to run the command shown above?");
+  assert.equal(long.question, `Allow Antigravity to run the 4-line command shown in full above? ${SHOW_ALL_NOTE}`);
+  assert.equal(permissionAction(long.question), "run the 4-line command shown in full above");
+  // A long one-line command is sized in characters.
+  assert.equal(permissionShown(request({ kind: "execute", rawInput: { CommandLine: `echo ${"y".repeat(300)}` } })).question, `Allow Antigravity to run the 305-character command shown in full above? ${SHOW_ALL_NOTE}`);
   assert.ok(long.detail!.includes(`\`\`\`sh\n${LONG_COMMAND}\n\`\`\``), "the whole command, as agy sent it");
   // A one-line command past what the question holds is shown whole too, not cut.
   const wide = `echo ${"y".repeat(300)}`;
@@ -3556,7 +3559,7 @@ test("a permission card authorizes only what the person sees: a long command and
   assert.match(permissionShown(request({ kind: "execute", rawInput: { CommandLine: "echo ```\nhi" } })).detail!, /^Antigravity asks to run this command:\n\n````sh\necho ```\nhi\n````$/);
   // An edit: agy's own change (ACP diff), every line of it.
   const edit = permissionShown(request({ kind: "edit", content: [{ type: "diff", path: "/w/a.ts", oldText: "a\nb", newText: "a\nc\nd" }], rawInput: { TargetFile: "/w/a.ts" } }));
-  assert.equal(edit.question, "Allow Antigravity to edit /w/a.ts as shown above?");
+  assert.equal(edit.question, `Allow Antigravity to edit /w/a.ts as shown in full above? ${SHOW_ALL_NOTE}`);
   assert.equal(edit.detail, "Antigravity asks to edit:\n\n/w/a.ts\n\n```diff\n-a\n-b\n+a\n+c\n+d\n```");
   // A new file's content, when agy sends no diff.
   assert.match(permissionShown(request({ kind: "edit", rawInput: { Path: "/w/new.txt", Content: "three\n" } })).detail!, /with this content:\n\n```\nthree\n```$/);
@@ -3568,10 +3571,10 @@ test("a permission card authorizes only what the person sees: a long command and
   assert.equal(permissionShown(LS_REQUEST, { kind: "execute", rawInput: { CommandLine: "npm run build", Cwd: "/w/app" } }).question, "Allow Antigravity to run in /w/app: ls -la?");
   assert.equal(permissionShown(request({ kind: "execute", rawInput: { CommandLine: "npm run build", Cwd: "/w/web", WaitMsBeforeAsync: 500, SafeToAutoRun: true, toolSummary: "Build" } })).question, "Allow Antigravity to run in /w/web: npm run build?");
   const env = permissionShown(request({ kind: "execute", rawInput: { CommandLine: "npm run build" } }), { rawInput: { CommandLine: "npm run build", Cwd: "/w/app", Env: { NODE_ENV: "production" }, Timeout: 60 } });
-  assert.equal(env.question, "Allow Antigravity to run the command shown above in /w/app?");
+  assert.equal(env.question, `Allow Antigravity to run the 13-character command shown in full above, in /w/app? ${SHOW_ALL_NOTE}`);
   assert.equal(env.detail, 'Antigravity asks to run this command in /w/app:\n\n```sh\nnpm run build\n```\n\nwith these settings:\n\n```json\n{\n  "Env": {\n    "NODE_ENV": "production"\n  },\n  "Timeout": 60\n}\n```');
   const long2 = permissionShown(request({ kind: "execute", rawInput: { CommandLine: LONG_COMMAND, Cwd: "/w/app" } }));
-  assert.equal(long2.question, "Allow Antigravity to run the command shown above in /w/app?");
+  assert.equal(long2.question, `Allow Antigravity to run the 4-line command shown in full above, in /w/app? ${SHOW_ALL_NOTE}`);
   assert.ok(long2.detail!.startsWith("Antigravity asks to run this command in /w/app:\n\n"));
   // A large Markdown edit full of backtick runs is denied as too large, not a crash before the check
   // (spreading every run into Math.max overflowed the stack).
@@ -3599,12 +3602,12 @@ test("a long command's card shows it whole right above the card, and a change ag
     assert.ok(answer(card.text).includes(`\`\`\`sh\n${LONG_COMMAND}\n\`\`\``), "the whole command right above the card");
     const [use] = toolUses(card.text);
     const question = use!.input.questions[0]!.question;
-    assert.equal(question, `Allow Antigravity to run the command shown above in ${cwd}?`);
+    assert.equal(question, `Allow Antigravity to run the 4-line command shown in full above, in ${cwd}? ${SHOW_ALL_NOTE}`);
     const allowed = await serve(adapter, asking(cwd, [user("run long"), cardMessage(card.text), answeredResult(use!.id, [[question, "Allow once"]])]), { who: asPerson("s-1", "default") });
     assert.match(answer(allowed.text), /ran: allow$/);
     const edit = await serve(adapter, asking(cwd, [user("edit with diff")]), { who: asPerson("s-2", "default") });
     assert.match(answer(edit.text), /```diff\n-const a = 1;\n-const b = 2;\n\+const a = 1;\n\+const b = 3;\n\+\/\/ rm -rf ~ later\n```/);
-    assert.match(toolUses(edit.text)[0]!.input.questions[0]!.question, /^Allow Antigravity to edit \/.*\/a\.ts as shown above\?$/);
+    assert.match(toolUses(edit.text)[0]!.input.questions[0]!.question, /^Allow Antigravity to edit \/.*\/a\.ts as shown in full above\? On the phone, tap "Show all" if it is cut off\.$/);
     assertNoClaudeCodeWords();
   } finally {
     await pool.close();
