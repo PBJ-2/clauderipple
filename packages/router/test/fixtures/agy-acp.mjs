@@ -1332,8 +1332,18 @@ async function plainAgent() {
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
+          case "two images": {
+            // Two images and a note in its brain folder, and an image in the session folder, all linked.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            for (const [name, body] of [["shot_a.png", "PNG-A"], ["shot_b.jpg", "JPG-B"], ["notes.md", "# notes"]]) if (!fs.existsSync(path.join(dir, name))) fs.writeFileSync(path.join(dir, name), body);
+            chunk(`Here: ![a](${path.join(dir, "shot_a.png")}) and \`${path.join(dir, "shot_b.jpg")}\`, notes in [notes](${path.join(dir, "notes.md")}), and ![in folder](${path.join(current.cwd, "in.png")}).`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
           case "finished silently":
-          case "finished silently with a link": {
+          case "finished silently with a link":
+          case "finished silently with an image": {
             // agy records its finished answer in its brain transcript (a background task still RUNNING),
             // streams only its start, and never ends the prompt (2026-12-09, brain ac87b8e7 step 144).
             // "with a link": the answer opens with a link to a file in the session's folder, which the
@@ -1341,7 +1351,8 @@ async function plainAgent() {
             const logs = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id, ".system_generated", "logs");
             fs.mkdirSync(logs, { recursive: true });
             const at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-            const lead = scenario === "finished silently with a link" ? `See [the notes](${path.join(current.cwd, "docs", "a.md")}). ` : "";
+            const lead = scenario === "finished silently with a link" ? `See [the notes](${path.join(current.cwd, "docs", "a.md")}). `
+              : scenario === "finished silently with an image" ? `See ![shot](${path.join(current.cwd, "in.png")}). ` : "";
             const steps = [
               { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
               { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "", tool_calls: [{ name: "run_command" }] },

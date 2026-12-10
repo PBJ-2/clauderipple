@@ -1783,7 +1783,7 @@ test("a deliverable agy linked in its brain folder is linked as its copy in the 
     const served = await serve(adapter, json);
     assert.equal(served.status, 200, served.text);
     const copy = path.join(scratch, "agy-deliverables", "vip_real_01_phone_wide.png");
-    assert.equal(answer(served.text), `Done: ![phone](${copy})`);
+    assert.match(answer(served.text), new RegExp(`^Done: !\\[phone\\]\\(${copy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} "[^"]*vip_real_01_phone_wide\\.png"\\)$`));
     assert.equal(fs.readFileSync(copy, "utf8"), "PNG");
     // Replayed later, agy hears the file's name, never the scratchpad.
     const replay = request(cwd, [user("deliverable"), assistant(answer(served.text)), user("what next")]);
@@ -1791,8 +1791,118 @@ test("a deliverable agy linked in its brain folder is linked as its copy in the 
     pool.store.update(binding, pool.store.get(binding)!.agySessionId, { historyDigest: "lost" });
     await serve(adapter, replay);
     const told = JSON.stringify(agyLog());
-    assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png\)/);
+    assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png "[^"]*\/vip_real_01_phone_wide\.png"\)/);
     assert.ok(!told.includes(scratch), "the scratchpad never reaches agy");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+const SEND_FILE_DEF = { name: "SendUserFile", input_schema: { type: "object" } };
+type FileUse = { id: string; name: string; input: { files: string[]; status: string; display: string; caption?: string } };
+
+test("agy's answer ends with one SendUserFile of the images it linked, which Claude Code runs; its result ends the turn, agy not told", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(root, "scratch-")));
+  const scratchLine = { type: "text", text: ` - Scratchpad directory: ${scratch}` };
+  const make = (messages: unknown[], tools: unknown[] = [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }, SEND_FILE_DEF]) => {
+    const json = request(cwd, messages, { stream: true, tools });
+    (json.system as unknown[]).push(scratchLine);
+    return json;
+  };
+  try {
+    const first = await serve(adapter, make([user("two images")]));
+    assert.equal(first.status, 200, first.text);
+    assert.equal(stopReason(first.text), "tool_use");
+    const uses = toolUses(first.text) as unknown as FileUse[];
+    assert.equal(uses.length, 1);
+    const copies = path.join(scratch, "agy-deliverables");
+    assert.equal(uses[0]!.name, "SendUserFile");
+    assert.deepEqual(uses[0]!.input.files, [path.join(copies, "shot_a.png"), path.join(copies, "shot_b.jpg"), path.join(cwd, "in.png")], "both copies and the folder's own image; not the note");
+    assert.equal(uses[0]!.input.status, "normal");
+    assert.equal(uses[0]!.input.display, "render");
+    // The answer's links point at the copies, with the original path kept as the title.
+    assert.match(answer(first.text), /!\[a\]\([^ )]*agy-deliverables\/shot_a\.png "[^"]*shot_a\.png"\)/);
+    const prompted = prompts().length;
+    // Claude Code ran it: its result ends the turn, agy is not prompted, and the result never reaches agy.
+    const result = { role: "user", content: [{ type: "tool_result", tool_use_id: uses[0]!.id, content: "Files sent to the user." }] };
+    const second = await serve(adapter, make([user("two images"), cardMessage(first.text), result]));
+    assert.equal(second.status, 200, second.text);
+    assert.equal(stopReason(second.text), "end_turn");
+    assert.equal(prompts().length, prompted, "agy not prompted for the result");
+    assert.ok(!JSON.stringify(agyLog()).includes("Files sent to the user"));
+    // The next message runs as usual: no "history changed" replay for the card and its result.
+    const third = await serve(adapter, make([user("two images"), cardMessage(first.text), result, assistant(""), user("thanks")]));
+    assert.equal(third.status, 200, third.text);
+    assert.equal(prompts().at(-1)!.prompt, "thanks", "the session went on, no replay");
+    // The same images are not handed again in this conversation.
+    const fourth = await serve(adapter, make([user("two images"), cardMessage(first.text), result, assistant(""), user("thanks"), assistant(answer(third.text)), user("two images")]));
+    const again = toolUses(fourth.text) as unknown as FileUse[];
+    assert.ok(again.every((use) => use.name !== "SendUserFile"), "unchanged images are not sent twice");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("without SendUserFile among the tools, agy's images are only linked", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("two images")], { stream: true }));
+    assert.equal(served.status, 200, served.text);
+    assert.equal(stopReason(served.text), "end_turn");
+    assert.deepEqual(toolUses(served.text), []);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("the router's SendUserFile reads on the phone as Claude's own: the remote host takes its files and caption", async () => {
+  const { sessionFileTool } = await import("../../remote/src/images.ts");
+  const { sendFileCall } = await import("../src/providers/antigravity-cli/cards.ts");
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"));
+  const call = sendFileCall([path.join(cwd, "in.png")]);
+  const shown = sessionFileTool(call.name, call.input as Record<string, unknown>, { cwd }, () => "blob-1");
+  assert.equal(shown.files?.length, 1);
+  assert.equal(shown.files![0]!.status, "ready");
+  assert.equal(shown.files![0]!.name, "in.png");
+  assert.match(shown.summary ?? "", /in\.png/);
+});
+
+test("a recovered answer's images go out as at a normal end", async () => {
+  const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  try {
+    const served = await serve(adapter, request(cwd, [user("finished silently with an image")], { stream: true, tools: [SEND_FILE_DEF] }));
+    assert.equal(served.status, 200, served.text);
+    assert.equal(stopReason(served.text), "tool_use");
+    assert.deepEqual((toolUses(served.text) as unknown as FileUse[]).map((use) => [use.name, use.input.files]), [["SendUserFile", [path.join(cwd, "in.png")]]]);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a new message instead of the images card's result drops the card quietly; agy's session goes on", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  const tools = [SEND_FILE_DEF];
+  try {
+    const first = await serve(adapter, request(cwd, [user("two images")], { stream: true, tools }));
+    assert.equal(stopReason(first.text), "tool_use");
+    const started = agyLog().filter((line) => line.event === "start").length;
+    const next = await serve(adapter, request(cwd, [user("two images"), cardMessage(first.text), user("what next")], { stream: true, tools }));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(prompts().at(-1)!.prompt, "what next");
+    assert.equal(agyLog().filter((line) => line.event === "start").length, started, "agy was not restarted");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();

@@ -105,6 +105,11 @@ export class AgyPool {
    */
   readonly planShown = new Set<string>();
   /**
+   * The images each conversation's answers handed to the app (`SendUserFile`), by path, with the size and
+   * time they had then (kept while the router runs): one is handed again only once it changed.
+   */
+  readonly filesShown = new Map<string, Map<string, string>>();
+  /**
    * Conversations Claude Code compacted while their agy turn held the session (a task card out), so the
    * summary was written in a throwaway session and agy's own context was not compacted, by conversation
    * key (kept while the router runs). Until agy's own `/compact` runs in that session (at the end of the

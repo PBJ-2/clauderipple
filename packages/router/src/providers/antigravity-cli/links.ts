@@ -28,6 +28,17 @@ type Parsed = { kind: "none" } | { kind: "hold" } | { kind: "ok"; end: number; t
 const NONE: Parsed = { kind: "none" };
 const HOLD: Parsed = { kind: "hold" };
 
+/**
+ * A link target the app opens: `rel` its href's path, `full` as agy wrote it; a copy's (deliverables.ts)
+ * also `label`, the name it reads as, and `original`, the file it was copied from.
+ */
+type Target = { rel: string; full: string; label?: string; original?: string };
+
+/** A copy's link title: the path of the file it was copied from, which outlives the copy (the scratchpad is cleared on reboot). */
+function titleOf(target: Target): string {
+  return target.original ? ` "${target.original.replace(/["\\]/g, "\\$&")}"` : "";
+}
+
 export class LinkRewriter {
   private held = "";
   /** The open fenced code block's marker, if the stream is inside one. */
@@ -285,7 +296,9 @@ export class LinkRewriter {
     const core = /^`([^`]*)`$/.exec(label)?.[1] ?? label;
     const named = target.label ?? target.rel;
     const shown = core === dest || core === target.full ? (core === label ? named : `\`${named}\``) : label;
-    return { kind: "ok", end, text: `[${shown}](${href}${buf.slice(destEnd, end)}` };
+    // A copy's link keeps the file's own path as its title (unless agy gave one): the copy is temporary.
+    const rest = buf.slice(destEnd, end);
+    return { kind: "ok", end, text: `[${shown}](${href}${rest.trim() === ")" ? `${titleOf(target)})` : rest}` };
   }
 
   /**
@@ -311,7 +324,7 @@ export class LinkRewriter {
     const target = this.relative(content);
     if (!target?.label) return NONE;
     const href = hrefOf(target.rel);
-    return href ? { kind: "ok", end: e, text: `[\`${target.label}\`](${href})` } : NONE;
+    return href ? { kind: "ok", end: e, text: `[\`${target.label}\`](${href}${titleOf(target)})` } : NONE;
   }
 
   /** `<file://…>`: the URL in angle brackets, a link of its own kind. */
@@ -346,7 +359,7 @@ export class LinkRewriter {
     const href = target ? hrefOf(target.rel) : undefined;
     if (!target || !href) return { kind: "ok", end, text: original };
     const label = (target.label ?? target.rel).replace(/[[\]\\]/g, "\\$&");
-    return { kind: "ok", end, text: `[${label}](${href})` };
+    return { kind: "ok", end, text: `[${label}](${href}${titleOf(target)})` };
   }
 
   /**
@@ -354,7 +367,7 @@ export class LinkRewriter {
    * `:line`, `:line:col` and `#fragment` kept), else undefined. `full` is the target decoded, as agy
    * wrote the path and the suffix.
    */
-  private relative(target: string): { rel: string; full: string; label?: string } | undefined {
+  private relative(target: string): Target | undefined {
     let s = target.trim();
     let url = false;
     if (/^file:\/\//i.test(s)) {
@@ -391,14 +404,18 @@ export class LinkRewriter {
       return undefined;
     };
     const rel = inRoot(abs);
-    if (rel !== undefined) return { rel: `${rel}${line}${hash}`, full: `${file}${line}${hash}` };
+    if (rel !== undefined) {
+      this.deliverables?.linked(abs);
+      return { rel: `${rel}${line}${hash}`, full: `${file}${line}${hash}` };
+    }
     // One of agy's own files (its brain folder), which the app cannot open there: linked as its copy in a
     // folder the app opens. A copy inside the folder (the git-ignored fallback) is relative like any file.
     const copy = this.deliverables?.copy(abs);
     if (!copy) return undefined;
+    this.deliverables!.linked(copy);
     const copyRel = inRoot(copy);
     const shown = copyRel ?? (this.win ? copy.replaceAll("\\", "/") : copy);
-    return { rel: `${shown}${line}${hash}`, full: `${file}${line}${hash}`, label: `${copyRel ?? lib.basename(copy)}${line}` };
+    return { rel: `${shown}${line}${hash}`, full: `${file}${line}${hash}`, label: `${copyRel ?? lib.basename(copy)}${line}`, original: abs };
   }
 }
 

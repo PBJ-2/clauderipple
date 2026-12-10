@@ -37,6 +37,7 @@ import {
   agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
+  imageFiles, isFileToolId, sendFileCall, SEND_FILE_TOOL,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -795,6 +796,11 @@ type Asked = {
    */
   listOnly?: true;
   /**
+   * The app's `SendUserFile` with the images agy's answer linked, after the answer (§4d-iii
+   * "Rendering"): its result goes nowhere, and no result in time drops it quietly, the turn over.
+   */
+  images?: true;
+  /**
    * A list card's, asked once its result is overdue: settles once agy can go no further without Claude
    * Code — its prompts are all over (`over`), or it waits on a question or permission request (`person`)
    * or an app tool call (`app`) queued behind the card (red-team round 2, 2026-12-10).
@@ -1380,7 +1386,7 @@ export class AntigravityAgentAdapter {
       // (a question answered, a task card, an app call, a steer point): the result is the card's, and the
       // words go to agy's prompt as a steer. Beside a refusal or the plan's cards (agy's prompt is over)
       // they are the person's new message, as typed words are.
-      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId));
+      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId) || isFileToolId(result.toolUseId));
       // Claude Code's "send now" while the steer point waits: its result request, aborted before the router
       // had it, comes again with the person's new words joined on and no interrupt note. The result is the
       // point's, and the words steer agy as the queued ones do (`steerWords`), never a new message.
@@ -1448,6 +1454,15 @@ export class AntigravityAgentAdapter {
     const planWrite = record?.planWrite;
     const planWritten = planWrite && !resume && !own && !images.length ? taskResults.find((reply) => reply.toolUseId === planWrite.id) : undefined;
     if (planWritten) return this.latePlanWrite(res, json, model, planWritten, record!);
+    // The result of agy's images card (the app's SendUserFile) whose turn is gone (withdrawn, a restart):
+    // agy's answer was over when it went out, so the turn just ends; agy is not run, nor told of it.
+    const shownLate = !who.compaction && !resume && !own && !images.length && !taskResults.length && cardReplies(json.messages, isFileToolId).length > 0 && !relayFound.length;
+    if (shownLate && !answersToolCalls(json.messages)) {
+      const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
+      reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
+      this.log.info(`agy ${this.name}: the app showed agy's images after its turn was over; the turn ends, agy not run`);
+      return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's images shown after its turn was over; agy not run" };
+    }
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
     // The person's verdict on a plan card whose turn is gone (a router restart, the card withdrawn): agy
     // is told it in the router's words. A refusal with nothing to say ends here, agy not run.
@@ -1834,6 +1849,28 @@ export class AntigravityAgentAdapter {
     // agy's calls of the Claude app's tools go out as Claude Code's own tool calls in a main session's turn
     // (never a worker's or a compaction's); the MCP server only offers a tool whose real one the request has.
     const relayHost = (): boolean => !compaction && !work.who.agentId && !!key;
+    // The images agy's answer linked are shown in the conversation with the app's SendUserFile, in a main
+    // session's turn whose request offers it (the desktop app's); not in plan mode, where the tool could
+    // ask the person. Each image once per conversation, again only once it changed.
+    const imagesHost = (): (() => string[]) | undefined => {
+      if (compaction || work.who.agentId || !key || !deliverables || mode === "plan") return undefined;
+      if (!offeredTools(json).has(SEND_FILE_TOOL)) return undefined;
+      const conversation = key;
+      const linked = deliverables;
+      return () => {
+        let shownFiles = this.pool.filesShown.get(conversation);
+        if (!shownFiles) this.pool.filesShown.set(conversation, shownFiles = new Map());
+        const fresh: string[] = [];
+        for (const file of imageFiles(linked.files)) {
+          let version: string;
+          try { const stat = fs.statSync(file); version = `${stat.size}:${Math.trunc(stat.mtimeMs)}`; } catch { continue; }
+          if (shownFiles.get(file) === version) continue;
+          shownFiles.set(file, version);
+          fresh.push(file);
+        }
+        return fresh;
+      };
+    };
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
     // task tool (TodoWrite, or TaskCreate and TaskUpdate, or the desktop app's `update_plan`); elsewhere it
     // stays the thinking block's checklist.
@@ -2410,7 +2447,7 @@ export class AntigravityAgentAdapter {
       });
       // Whose agents panel lists agy's own subagents of this process (native-subagents.ts).
       session.owner = work.who.session;
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost, steerHost);
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
@@ -2429,7 +2466,7 @@ export class AntigravityAgentAdapter {
         const heldFor = asked.held;
         const toolUseId = ids.at(-1) ?? "";
         const asks = asked.mapping?.questions.length ?? 0;
-        const what = heldFor ? "the turn (its client left with a message of the person's queued)" : asked.steerPoint ? "a steer point for the person's queued message" : asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
+        const what = heldFor ? "the turn (its client left with a message of the person's queued)" : asked.steerPoint ? "a steer point for the person's queued message" : asked.images ? `agy's images (${asked.calls.map((call) => (call.input as { files: string[] }).files.length).join("")} via SendUserFile)` : asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
@@ -2578,6 +2615,11 @@ export class AntigravityAgentAdapter {
           // after the card held agy's prompt open, and the turn with it, for good). Only then may a
           // graceful restart go ahead, and not for an app call, which is work in flight: while agy works,
           // the turn is active (red-team round 2: the timeout alone let a restart cut a running build).
+          // agy's answer is over: its images not shown in time are dropped quietly, the turn ending as it is.
+          if (asked.images) {
+            void pending.abandon(`no result for the images card in ${Math.round(waitMs / 1000)} s`, true);
+            return;
+          }
           if (asked.listOnly) {
             this.log.warn(`agy ${this.name}: no result for agy's task list card (${toolUseId}) in ${Math.round(waitMs / 1000)} s; the card is dropped and agy's turn goes on`);
             void (asked.stuck?.() ?? asked.ended.then(() => "over" as const)).then((why) => {
@@ -2629,7 +2671,7 @@ export class AntigravityAgentAdapter {
           }
           if (kept) this.pool.done(key, current);
           else this.pool.kill(key, current);
-          const card = heldFor ? "the held turn" : asked.steerPoint ? "agy's steer point" : auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : asked.relay ? `agy's ${asked.relay.tool} call` : "agy's question";
+          const card = heldFor ? "the held turn" : asked.steerPoint ? "agy's steer point" : asked.images ? "agy's images card" : auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : asked.relay ? `agy's ${asked.relay.tool} call` : "agy's question";
           this.log.info(`agy ${this.name}: ${card} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `${card} withdrawn: ${woke.reason}` };
         }
@@ -2986,6 +3028,8 @@ export class AntigravityAgentAdapter {
     relayHost: () => boolean = () => false,
     /** Where the person's mid-turn messages can reach agy (a main session's turn): §4d-iii "Steering". */
     steerHost: () => SteerHost | undefined = () => undefined,
+    /** The images of agy's answer still to show with the app's SendUserFile (a main session's turn that offers it). */
+    imagesHost: () => (() => string[]) | undefined = () => undefined,
   ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
@@ -3361,6 +3405,29 @@ export class AntigravityAgentAdapter {
         rest();
       }
     };
+    /**
+     * The images agy's answer linked, shown in the conversation as Claude's are: the app's SendUserFile,
+     * a real call Claude Code runs and records (the phone draws it from the transcript). After the
+     * answer, its last card; `then` is the turn's end once Claude Code ran it. Withdrawn (a new message,
+     * a Stop, no result in time), the turn ends as it is: nothing of agy's is cancelled for it.
+     */
+    const imagesCard = (then: () => Promise<TurnEnd>): Asked | undefined => {
+      const take = imagesHost();
+      if (!take) return undefined;
+      reply.flush();
+      const files = take();
+      if (!files.length) return undefined;
+      shown = undefined;
+      reply.endStep();
+      return {
+        kind: "question", calls: [sendFileCall(files)], auto: true, images: true, respond: () => {}, ended: ended.promise,
+        resume: (next, nextSignal) => {
+          reply = next;
+          signal = nextSignal;
+          return nextSignal.aborted ? Promise.resolve({ kind: "cancelled", settled: true }) : then();
+        },
+      };
+    };
     // A card's result goes on reading, into the reply and signal of the request that brings it.
     const resume = (next: Reply, nextSignal: AbortSignal): Promise<TurnEnd> => {
       reply = next;
@@ -3514,7 +3581,11 @@ export class AntigravityAgentAdapter {
           }
           if (event === "aborted") return { kind: "cancelled", settled };
           if (!settled) session.kill();
-          if (late !== undefined) return { kind: "done", answer: { stopReason: "end_turn" } };
+          if (late !== undefined) {
+            // Its images are shown as at a normal end.
+            const over: TurnEnd = { kind: "done", answer: { stopReason: "end_turn" } };
+            return imagesCard(() => Promise.resolve(over)) ?? over;
+          }
           return { kind: "failed", error: new AgyStalled("agy silent") };
         }
         if ("steer" in event) {
@@ -3595,7 +3666,7 @@ export class AntigravityAgentAdapter {
             // steers, unless that prompt fails first (then a later turn's message is not this one's).
             let failedNext = false;
             if (held.haves.length) void session.nextMessage().then((heard) => { if (heard && !failedNext) for (const have of held.haves) have(); });
-            const after = await this.prompt(session, next, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost);
+            const after = await this.prompt(session, next, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
             if (after.kind === "failed") failedNext = true;
             return after.kind === "done" ? { kind: "done", answer: addAnswers(first, after.answer) } : after;
           }
@@ -3643,7 +3714,7 @@ export class AntigravityAgentAdapter {
                     end();
                     if (afterSignal.aborted) return { kind: "cancelled", settled: true };
                     const again = (words: string): Promise<TurnEnd> =>
-                      this.prompt(session, [{ type: "text", text: words }], after, afterSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost);
+                      this.prompt(session, [{ type: "text", text: words }], after, afterSignal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
                     if (verdict.kind === "approved") {
                       await host.approve(afterSignal);
                       return again(approvedPrompt(verdict.edited));
@@ -3656,7 +3727,8 @@ export class AntigravityAgentAdapter {
               },
             };
           }
-          return { kind: "done", answer: finished };
+          const over: TurnEnd = { kind: "done", answer: finished };
+          return imagesCard(() => Promise.resolve(over)) ?? over;
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
         if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {

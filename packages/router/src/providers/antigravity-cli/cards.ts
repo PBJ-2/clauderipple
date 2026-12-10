@@ -31,10 +31,49 @@ export function isTaskToolId(id: unknown): boolean {
 /**
  * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
  * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts),
- * a steer point (`toolu_agys_`).
+ * a steer point (`toolu_agys_`), the images of agy's answer handed to the app (`toolu_agyf_`).
  */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtprs]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtprsf]_/.test(id);
+}
+
+// ---- agy's images shown in the conversation (§4d-iii "Rendering") -----------------------------
+//
+// Claude hands an image it made to the app with the app's `SendUserFile`, which the desktop app draws
+// in the conversation and the phone (packages/remote `sessionFileTool`) reads from the transcript. agy
+// cannot call it: at the end of agy's answer the router does, a real tool_use Claude Code runs and
+// records like Claude's own, with the images the answer linked. Its result goes nowhere: agy never
+// called it and is never told of it.
+
+const FILE_MARK = "agyf_";
+
+/** The app's tool that shows files in the conversation (offered by the desktop app; the phone draws its record). */
+export const SEND_FILE_TOOL = "SendUserFile";
+/** Image files the app draws inline; svg shows as a file card on the phone and is not counted toward the cap. */
+const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
+const VECTOR = /\.svg$/i;
+/** The most images of one answer handed over in one call. */
+export const SEND_FILE_MAX = 8;
+
+export function fileToolId(): string {
+  return `toolu_${FILE_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isFileToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${FILE_MARK}`);
+}
+
+/** The image files among `files` (absolute paths, in the answer's order): at most `SEND_FILE_MAX` raster images, svgs beside them. */
+export function imageFiles(files: readonly string[]): string[] {
+  const raster = files.filter((file) => RASTER.test(file)).slice(0, SEND_FILE_MAX);
+  const vector = files.filter((file) => VECTOR.test(file)).slice(0, SEND_FILE_MAX);
+  return files.filter((file) => raster.includes(file) || vector.includes(file));
+}
+
+/** The call that shows agy's images in the conversation, captioned in the router's words (the files' names). */
+export function sendFileCall(files: readonly string[]): ToolCall {
+  const names = files.map((file) => file.split(/[\\/]/).pop()!).join(", ");
+  return { id: fileToolId(), name: SEND_FILE_TOOL, input: { files: [...files], status: "normal", display: "render", caption: `Antigravity's images: ${names}` } };
 }
 
 // ---- Steer points (§4d-iii "Steering") ---------------------------------------------------------

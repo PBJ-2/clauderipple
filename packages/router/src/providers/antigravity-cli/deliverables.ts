@@ -56,6 +56,20 @@ export class Deliverables {
   private readonly home: string;
   /** Whether `dest` may be used, asked once at the first copy (the cwd fallback's git check). */
   private allowed: (() => boolean) | boolean;
+  /** Files the answer linked that the app can open (in the session folder, or copied), in order: what its image card shows. */
+  private readonly shown: string[] = [];
+
+  /** A file the answer linked, at a path the app opens (`LinkRewriter`): noted for the images shown after the answer. */
+  linked(file: string): void {
+    if (this.shown.includes(file)) return;
+    try { if (!fs.statSync(file).isFile()) return; } catch { return; }
+    this.shown.push(file);
+  }
+
+  /** The files linked so far (`linked`), each once. */
+  get files(): readonly string[] {
+    return this.shown;
+  }
 
   constructor(dest: string, options: { openable?: readonly string[]; home?: string; allowed?: (() => boolean) | boolean } = {}) {
     this.dest = dest;
@@ -80,7 +94,11 @@ export class Deliverables {
       const real = fs.realpathSync.native(source);
       if (secretPath(real, this.home)) return undefined;
       const realOf = (dir: string): string => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
-      if (this.openable.some((dir) => within(dir, source) || within(realOf(dir), real))) return undefined;
+      if (this.openable.some((dir) => within(dir, source) || within(realOf(dir), real))) {
+        // Opened where it is: linked as it is, and shown with the answer's images.
+        this.linked(source);
+        return undefined;
+      }
       if (typeof this.allowed === "function") this.allowed = this.allowed();
       if (!this.allowed) return undefined;
       fs.mkdirSync(this.dest, { recursive: true, mode: 0o700 });

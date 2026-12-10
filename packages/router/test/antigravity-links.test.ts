@@ -228,18 +228,18 @@ test("a link to a local file outside the session's folders links its copy in the
       for (let i = 0; i < text.length; i += cut) parts.push(links.feed(text.slice(i, i + cut)));
       return parts.join("") + links.flush();
     };
-    assert.equal(say(`Here: ![phone](${shot}) and [notes](${path.join(r.cwd, "a.md")}).`), `Here: ![phone](${copy}) and [notes](a.md).`);
+    assert.equal(say(`Here: ![phone](${shot}) and [notes](${path.join(r.cwd, "a.md")}).`), `Here: ![phone](${copy} "${shot}") and [notes](a.md).`);
     assert.equal(fs.readFileSync(copy, "utf8"), "PNG-1", "the copy is there");
-    assert.equal(say(`file://${shot}`), `[vip_real_01_phone_wide.png](${copy})`, "a bare file:// URL too");
-    assert.equal(say(`<file://${shot}>`), `[vip_real_01_phone_wide.png](${copy})`, "an autolink");
-    assert.equal(say(`[${shot}](file://${shot})`), `[vip_real_01_phone_wide.png](${copy})`);
-    assert.equal(say(`Saved to \`${shot}\`.`), `Saved to [\`vip_real_01_phone_wide.png\`](${copy}).`, "a path in backticks");
+    assert.equal(say(`file://${shot}`), `[vip_real_01_phone_wide.png](${copy} "${shot}")`, "a bare file:// URL too");
+    assert.equal(say(`<file://${shot}>`), `[vip_real_01_phone_wide.png](${copy} "${shot}")`, "an autolink");
+    assert.equal(say(`[${shot}](file://${shot})`), `[vip_real_01_phone_wide.png](${copy} "${shot}")`);
+    assert.equal(say(`Saved to \`${shot}\`.`), `Saved to [\`vip_real_01_phone_wide.png\`](${copy} "${shot}").`, "a path in backticks");
     assert.equal(say(`Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`), `Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`, "other code spans as they are");
     // Not keyed on agy's brain folder: a file in any other folder outside the session is copied too.
     const elsewhere = path.join(r.root, "Downloads", "report.md");
     fs.mkdirSync(path.dirname(elsewhere));
     fs.writeFileSync(elsewhere, "REPORT");
-    assert.equal(say(`[report](${elsewhere})`), `[report](${path.join(r.scratch, "agy-deliverables", "report.md")})`);
+    assert.equal(say(`[report](${elsewhere})`), `[report](${path.join(r.scratch, "agy-deliverables", "report.md")} "${elsewhere}")`);
     assert.equal(fs.readFileSync(path.join(r.scratch, "agy-deliverables", "report.md"), "utf8"), "REPORT");
     // A file the app opens already (the scratchpad) is linked as it is.
     const own = path.join(r.scratch, "notes.md");
@@ -252,7 +252,7 @@ test("a link to a local file outside the session's folders links its copy in the
     const other = path.join(r.brain, "another-conversation", "vip_real_01_phone_wide.png");
     fs.mkdirSync(path.dirname(other), { recursive: true });
     fs.writeFileSync(other, "OTHER");
-    const named = /\]\(([^)]+)\)/.exec(say(`[y](${other})`))![1]!;
+    const named = /\]\(([^) ]+)[ )]/.exec(say(`[y](${other})`))![1]!;
     assert.match(path.basename(named), /^vip_real_01_phone_wide-[0-9a-f]{8}\.png$/);
     assert.equal(fs.readFileSync(named, "utf8"), "OTHER");
     assert.equal(fs.readFileSync(copy, "utf8"), "PNG-2-longer", "not clobbered");
@@ -297,7 +297,7 @@ test("the scratchpad is read from Claude Code's environment text only; without o
     fs.writeFileSync(path.join(r.cwd, ".gitignore"), ".agy-artifacts/\n");
     execFileSync("git", ["init", "-q", r.cwd]);
     const links = new LinkRewriter(r.cwd, deliverablesFor([], r.cwd));
-    assert.equal(links.feed(`[x](${shot})`) + links.flush(), "[x](.agy-artifacts/x.png)");
+    assert.equal(links.feed(`[x](${shot})`) + links.flush(), `[x](.agy-artifacts/x.png "${shot}")`);
     // agy is told only the copy's name, never the scratchpad.
     assert.equal(withoutDeliverablePaths(`See ![p](${r.scratch}/agy-deliverables/x.png) and file://${r.scratch}/agy-deliverables/y.md`), "See ![p](x.png) and y.md");
   } finally {
