@@ -499,6 +499,21 @@ async function plainAgent() {
             update({ sessionUpdate: "tool_call_update", toolCallId: "t12", status: "completed" });
             setTimeout(() => { chunk("Tests pass."); done(); }, 600);
             break;
+          case "links": {
+            // agy's answer links files by absolute path and file:// URL, the links cut across chunks;
+            // its thought mentions one too (never rewritten); a progress line cuts a third link short.
+            const at = current.cwd;
+            thought(`Check [the plan](${at}/docs/plan.md) first.`);
+            chunk(`Open [the doc](file://${at}/do`);
+            chunk("cs/my%20x.html) or [the code](");
+            chunk(`${at}/src/a.ts:7) and file://${at}/b`);
+            chunk(".md.\nOutside: [hosts](/etc/hosts), [web](https://example.com/a), ");
+            chunk(`\`${at}/code.md\`, [cut](${at}/c`);
+            update({ sessionUpdate: "tool_call", toolCallId: "t30", title: "Read c.md", kind: "read", status: "completed" });
+            chunk(`.md)\n${info()}`);
+            done();
+            break;
+          }
           case "think tool think text":
             // agy reasons (in chunks) before its first tool, again after it, and once more before the answer.
             thought("Let me ");

@@ -2996,7 +2996,28 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   byte: a streamed turn whose agy only thought before a refusal (quota, give-up notice) ends in an
   in-stream error instead of an unwritten failure for the ladder (a buffered turn still goes to the
   ladder). Quota and sign-in refusals arrive before any model output, so in practice no thought has
-  preceded them. Usage, command, config and mode updates are not rendered. **Live step (2026-12-09).** The
+  preceded them. Usage, command, config and mode updates are not rendered.
+  **File links (2026-12-10).** agy links a file by absolute path or `file://` URL, which the Claude app
+  answers with an "open this file?" dialog; Claude's own links are markdown, relative to the session
+  folder (`[name](docs/x.html)`, optional `:line`), and open in the side file pane. `Reply` therefore
+  rewrites the links of the **text** stream (`links.ts`, `LinkRewriter`; never the thinking stream, never
+  a compaction's summary) that point inside the turn's cwd (its real path counts too; a Windows cwd takes
+  `C:\…` and `file:///C:/…`): a markdown target that is an absolute path or a `file://` URL becomes the
+  relative path (`:line`, `:line:col` and `#fragment` kept; a label that is the target itself, also in
+  backticks, reads as the new path), and a bare `file://…` URL or `<file://…>` becomes `[rel](rel)` (a
+  bare relative path would not be a link). `file://` URLs are percent-decoded, so Korean and spaces
+  survive. A relative path with a space or a parenthesis is written `<…>`, CommonMark's destination form,
+  which keeps it a link (the percent-encoded form would reach the app's file handler encoded); not
+  checked in the app itself, whose renderer is not in the installed bundle. Other paths are plain, as
+  Claude writes them. Left alone: http(s) and other links, paths outside cwd (`..` included), relative
+  links, inline code, fenced code blocks (not indented ones) and anything that is not a link. Text
+  arrives cut anywhere, so only a tail that may still become a link (an open `[…](…`, a `file://` URL not
+  yet ended, a partial `file://`, a possible fence line) is held back: never ordinary text, never more
+  than 2,048 characters. It is settled when a thought, a progress line, a question card or the turn's
+  end comes (an unfinished link is then plain text). **`reply.text` is the rewritten text** (plus the
+  raw held tail until settled; `flush` runs before the digest is taken), because that is what Claude
+  Code sends back as the assistant turn, so the warm-continuation digest matches.
+  **Live step (2026-12-09).** The
   Claude app shows a thinking block only as "thinking…", so a 2.5-minute turn looked idle. A main-session
   turn (not a worker's, not a compaction) also keeps its current step — the last progress line, a plan's
   first open entry — in memory by `X-Claude-Code-Session-Id` (`progress.ts`); the answer's own text
