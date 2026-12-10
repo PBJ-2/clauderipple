@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
+import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2596,8 +2596,8 @@ let workerJobsRetryAt = 0
  * or the router said reports wait for a turn's end, so a notification may be offered (§4d-iii "Workers").
  */
 let workerDeliveryUntil = 0
-/** The worker notifications submitted, by the router's offer key, so one is never submitted twice. */
-const submittedDeliveries = new Set<string>()
+/** The worker notifications by the router's offer key: one the engine accepted is never submitted again, a dropped one is retried. */
+const deliveries = new DeliveryLedger()
 /** One of Antigravity's own subagents ran at the last poll: polling goes on past the turn until it ends. */
 let nativeLive = false
 
@@ -2893,18 +2893,25 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     // submit waits for the session to be idle. The router tells agy the reports in its own words.
     const { deliver, waiting } = parseBridgeDelivery(polled)
     if (waiting) workerDeliveryUntil = now + 60_000
-    if (deliver && !submittedDeliveries.has(deliver.key)) {
-      submittedDeliveries.add(deliver.key)
-      while (submittedDeliveries.size > 64) submittedDeliveries.delete(submittedDeliveries.values().next().value!)
+    // Submitted only once the engine accepts it: after an Esc the engine drops a plugin's submissions until
+    // the person types, and a dropped one marked submitted was never tried again (red-team 2026-12-11). It is
+    // tried again on later polls, with a backoff (`DeliveryLedger`); the router keeps offering it meanwhile.
+    if (deliver && deliveries.take(deliver.key, now)) {
       const offered = deliver
       void $.prompt.submit({ text: offered.text }).then(async sent => {
+        const accepted = !('drop' in sent && sent.drop !== undefined)
+        deliveries.settle(offered.key, accepted, await $.clock.now())
         // Accepted by the engine, whatever model runs the session now: that model reads the reports (Claude
         // reads the plugin's framed message as its own background agents' notifications), so the router
         // offers them no more. Before, only an agy turn reading it told the router, and after a switch to
         // Claude the same reports were offered again under new keys for ever (red-team 2026-12-11).
-        if (!('drop' in sent && sent.drop !== undefined)) await ackDelivery($, admin, session, offered.text)
-      }).catch(error => report($, 'worker notification', error))
+        if (accepted) await ackDelivery($, admin, session, offered.text)
+      }).catch(async error => {
+        deliveries.settle(offered.key, false, await $.clock.now())
+        await report($, 'worker notification', error)
+      })
     }
+    if (deliveries.retrying()) workerDeliveryUntil = now + 60_000
     if (deliver) workerDeliveryUntil = now + 60_000
     workerJobsRetryAt = 0
   } catch {

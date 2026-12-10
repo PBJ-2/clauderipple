@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { DeliveryLedger, deliveryBackoffMs, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
 import { WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
 
 test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
@@ -24,6 +24,24 @@ test("noticeJobs reads the jobs a notification names, for the mod's word that th
   assert.deepEqual(noticeJobs('<ripple-worker-results jobs="wk_0123456789abcdef,wk_fedcba9876543210">\nx\n</ripple-worker-results>'), ["wk_0123456789abcdef", "wk_fedcba9876543210"]);
   assert.deepEqual(noticeJobs("hello"), []);
   assert.deepEqual(noticeJobs('<ripple-worker-results jobs="bad,wk_0123456789abcdef">'), ["wk_0123456789abcdef"]);
+});
+
+test("a notification the engine dropped is tried again with a backoff; one it accepted never again (red-team 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", 0), true);
+  assert.equal(ledger.take("dl_a", 1), false, "not while its submit is under way");
+  // After an Esc the engine drops the plugin's submit until the person types.
+  ledger.settle("dl_a", false, 10);
+  assert.equal(ledger.retrying(), true);
+  assert.equal(ledger.take("dl_a", 10 + 1_999), false, "backing off");
+  assert.equal(ledger.take("dl_a", 10 + 2_000), true, "tried again");
+  ledger.settle("dl_a", false, 3_000);
+  assert.equal(ledger.take("dl_a", 3_000 + 3_999), false, "the backoff doubles");
+  assert.equal(ledger.take("dl_a", 3_000 + 4_000), true);
+  ledger.settle("dl_a", true, 8_000);
+  assert.equal(ledger.retrying(), false);
+  assert.equal(ledger.take("dl_a", 1e9), false, "accepted: never submitted again");
+  assert.deepEqual([1, 2, 3, 6, 7, 20].map(deliveryBackoffMs), [2_000, 4_000, 8_000, 60_000, 60_000, 60_000]);
 });
 
 test("33 finished reports go out as a batch of 32 the mod accepts, then the last one (red-team 2026-12-11)", () => {

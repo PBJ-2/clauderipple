@@ -92,6 +92,52 @@ export function noticeJobs(text: string): string[] {
 }
 
 /**
+ * The mod's bookkeeping of the router's worker notifications (`deliver`). A key counts as submitted only
+ * once the engine accepted it. One the engine dropped (after an Esc it drops plugin submissions until the
+ * person types; a hook may refuse one) or whose submit threw is tried again on a later poll, after a
+ * backoff that doubles from 2 s to 60 s. While a submit is under way (it waits for idle) the key is not
+ * submitted again.
+ */
+export class DeliveryLedger {
+  private readonly accepted = new Set<string>()
+  private readonly tries = new Map<string, { inFlight: boolean; attempts: number; retryAt: number }>()
+
+  /** Whether `key` is to be submitted now; if so it is marked under way. */
+  take(key: string, now: number): boolean {
+    if (this.accepted.has(key)) return false
+    const tried = this.tries.get(key)
+    if (tried && (tried.inFlight || now < tried.retryAt)) return false
+    this.tries.delete(key)
+    this.tries.set(key, { inFlight: true, attempts: tried?.attempts ?? 0, retryAt: 0 })
+    while (this.tries.size > 64) this.tries.delete(this.tries.keys().next().value!)
+    return true
+  }
+
+  /** The engine's answer to the submit of `key`: accepted (it entered, or was queued), or not (dropped, threw). */
+  settle(key: string, accepted: boolean, now: number): void {
+    const tried = this.tries.get(key)
+    if (accepted) {
+      this.tries.delete(key)
+      this.accepted.add(key)
+      while (this.accepted.size > 64) this.accepted.delete(this.accepted.values().next().value!)
+      return
+    }
+    const attempts = (tried?.attempts ?? 0) + 1
+    this.tries.set(key, { inFlight: false, attempts, retryAt: now + deliveryBackoffMs(attempts) })
+  }
+
+  /** Whether a refused notification waits to be tried again (polling goes on meanwhile). */
+  retrying(): boolean {
+    return [...this.tries.values()].some(t => !t.inFlight)
+  }
+}
+
+/** How long after the `attempts`-th refused submit of a notification the next try waits: 2 s, doubling, at most 60 s. */
+export function deliveryBackoffMs(attempts: number): number {
+  return Math.min(60_000, 2_000 * 2 ** Math.max(0, attempts - 1))
+}
+
+/**
  * Format the prompt handed to `$.agent.spawn(...)` so the mod's own `on('agent.spawn')` →
  * `requestPick` routes it with the exact same tier, domain, standing pin, model-reason check,
  * availability ladder, and `worker-picks.jsonl` telemetry as native Claude main sessions.
