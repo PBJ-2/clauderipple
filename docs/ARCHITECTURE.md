@@ -2853,12 +2853,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   acknowledged (digest not `null`), same cwd, current normaliser, and the summarised part is one of
   those prefixes, runs **in the bound session** (warm, or resumed; label `compaction in the
   conversation's own session (…)`), in agy's `default` mode with every permission denied and nothing
-  claimed: agy is told Claude Code's instruction alone — plus, when the part is shorter than what agy
-  holds, `Summarise the conversation only up to and including your reply / my message that begins "…"
-  (the one right after my message / your reply that begins "…" and followed by N more messages before
-  this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message before from the
-  summarised part; an opening alone, such as "Continue", could name several messages) — and writes
-  the summary from its own memory. **A session that began with a replay** (a conversation switched to
+  claimed. **Of all the session holds**, agy's own `/compact` writes the summary (below, "agy's own
+  summary"). **Of an older part only**, agy is told the router's summary request (`summaryRequest`,
+  below), preceded by `Summarise the conversation only up to and including your reply / my message
+  that begins "…" (the one right after my message / your reply that begins "…" and followed by N more
+  messages before this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message
+  before from the summarised part; an opening alone, such as "Continue", could name several messages),
+  and writes the summary from its own memory; `/compact` would summarise the kept messages too and drop
+  them from agy's own context. **A session that began with a replay** (a conversation switched to
   agy with history) got that history and the turn's message as ONE prompt, so a cut inside it, or right
   after it, cannot be named in agy's terms ("your reply" would be a reply quoted in the replay, and its
   messages would be counted one by one; round-2 review, 2026-12-10). The record keeps the chain digest
@@ -2871,21 +2873,51 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   that began without history, and absent on a record written before the field: that record cannot say
   how its session began, so every partial compaction of it goes to the throwaway path too (round-3
   review, 2026-12-10). The throwaway prompt is built from `compactionParts` as well, so the person's
-  last message, when Claude Code merged it with the instruction, stays in the transcript. The answer goes to Claude
-  Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
-  advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
-  goes on and remembers; it takes seconds) and records
-  `compacted: {base, expect, head}` — the chain digest of the summarised part, of all the session held,
-  and the summary's opening (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace
-  collapsed, 160 chars). Summary first, then `/compact`: the summary is written with agy's full,
-  uncompacted memory and reaches Claude Code without waiting for agy's own compaction, and agy's compacted
-  context includes the summary it gave; `/compact` alone returns no text, so it cannot be the answer.
-  **`/compact` is bounded at 60 s (`compactMs`)**, not by the turn's 10-minute watchdog: it holds the
-  conversation's lock, and the person's next message waited behind a stalled one up to 10 minutes and
-  could then fail busy (409). Past the bound it is cancelled. One that agy answers (a stop reason, even
-  `cancelled`) while its process still runs leaves agy's session going on uncompacted with the summary
-  in it, so the record is marked `compacted` as usual and the next turn continues it (logged `/compact
-  failed after the summary (…); the session goes on uncompacted`). Any other end makes what that session
+  last message, when Claude Code merged it with the instruction, stays in the transcript.
+  **No Claude Code compaction text reaches agy (2026-12-10).** Google's Antigravity terms (§6) forbid
+  using agy as "a raw model proxy for an external agent loop or inference backend", and Google answered
+  429 to agy prompts that carried Claude Code's text (2026-12-08). The router reads only the person's
+  /compact argument out of Claude Code's instruction (`personCompactInstructions`: the text after
+  "Additional Instructions:", up to the closing "REMINDER: Do NOT call any tools", as 2.1.339 builds it,
+  read from its binary). Tests assert that no prompt the scripted agy receives carries "Your task is to
+  create a detailed summary of" or that reminder. Claude Code needs only that the answer hold one
+  `<summary>` block (2.1.339 fails a reply without one: "Failed to generate conversation summary - the
+  model's reply has no <summary> block"; an `<analysis>` block is dropped).
+  **agy's own summary.** agy's `/compact` (an advertised command; agy 1.5.27 over ACP, measured
+  2026-12-10) streams no text but writes one step to its conversation database
+  (`~/.gemini/antigravity-cli/conversations/<id>.db`, read-only as for model calls): `step_type` 23,
+  status 3, whose `step_payload` field 30 holds the summary (30.5, `<summary>…</summary>`) and the
+  person's requests agy keeps (30.30, each `{1: text}`, oldest first, the `/compact` last; all 15 of a
+  15-turn probe were kept). `/compact <instructions>` follows them (a probe told "Only keep the project
+  codename" kept just that), so the person's argument goes there, on one line. The router notes the
+  database's highest step, runs `/compact` under the conversation's lock, reads the newest finished
+  step 23 after it (`agyCheckpoint`, retried for 2 s), and answers Claude Code with `agySummary`: the
+  kept requests (the `/compact`, the router's own summary requests, and a replay's history dropped; each
+  cut at 4,000 chars) as "The person's requests so far, in their own words, oldest first", then agy's
+  summary without its notes to itself (the opening "RESUMING MY OWN TASK IN PROGRESS. …" line and the
+  closing "RESUME RULES …" about agy's own tools), as one `<summary>` block. No summary request goes to
+  agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
+  head}` — the chain digest of the summarised part, of all the session held, and the summary's opening
+  (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). On a
+  15-turn, 30k-token conversation `/compact` took 9.7 s with 2,768 output tokens; Claude Code's prompt
+  in the same session took 17.3 s with 5,212, for a summary of the same substance (the comparison is in
+  `ClaudeRipple-QA-data/antigravity-agent-2026-12-09/compaction-quality.md`). **When it gives none**
+  (no database file, a step not written, an empty or unclosed summary, or `/compact` failing as below),
+  the summary is written from the transcript in a throwaway session (below; label `compaction; agy's own
+  /compact in the conversation's session gave no summary (…)`); a session whose `/compact` was answered
+  still holds the conversation, so its record gets the `compacted` mark with that summary's opening and
+  the next turn continues it. A client that leaves during `/compact` gets nothing; the record stands
+  (the session holds the same conversation, compacted or not). **For an older part only**, the answer
+  goes to Claude Code (`reply.done`); **then**, still under the lock, the router sends `/compact` and
+  records `compacted` the same way: the summary is written with agy's full memory, and agy's compacted
+  context includes the summary it gave.
+  **`/compact` is bounded at 180 s (`compactMs`; 60 s before it wrote the summary)**, not by the turn's
+  10-minute watchdog: it holds the conversation's lock, and the person's next message waited behind a
+  stalled one up to 10 minutes and could then fail busy (409); Claude's own compactions through the
+  router take 50 to 125 s. Past the bound it is cancelled. After a summary written on request, one that
+  agy answers (a stop reason, even `cancelled`) while its process still runs leaves agy's session going
+  on uncompacted with the summary in it, so the record is marked `compacted` as usual and the next turn
+  continues it (logged `/compact failed after the summary (…); the session goes on uncompacted`). Any other end makes what that session
   holds unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`; logged
   `… the conversation's next turn replays`) and the next turn replays instead of reopening it: one that
   does not settle within `settleMs` (agy is stopped), one whose process exits or whose connection is
@@ -2913,9 +2945,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   session that cannot be reopened, or a conversation still busy
   after 60 s (`compactionWaitMs`; usually only the previous turn's last seconds, so a compaction waits
   that long and never fails busy) — a fresh agy session (same cwd, `default` mode, every permission
-  denied) whose single prompt is "Conversation to summarize:" + the replay transcript + Claude Code's
-  instruction; the binding is untouched, and the next turn, whose history starts with the summary,
-  replays (`compacted`).
+  denied) whose single prompt is "Conversation to summarize:" + the replay transcript + the router's
+  summary request (`compactionPrompt`); the binding is untouched, and the next turn, whose history
+  starts with the summary, replays (`compacted`). Replaying the transcript into a fresh session and
+  running `/compact` there was not adopted: agy would keep the whole transcript as one "request" and
+  summarise a pasted transcript, at the cost of a second pass. **The router's summary request**
+  (`summaryRequest`) is written from what a continuation needs, not from Claude Code's prompt: a handover
+  note "between <summary> and </summary>", no tools, under seven headings — requests and intent (the
+  person's own words where the wording matters), decisions and constraints (rules quoted exactly), files,
+  code and commands, errors and fixes, pending tasks, last work, next step (quoting the latest request,
+  none invented) — then the person's own /compact instructions, which take precedence. On the 15-turn
+  transcript it kept everything Claude Code's prompt did (same comparison file).
 - **Rendering.** Anthropic content blocks (streamed or buffered), `stop_reason: end_turn`, no
   `tool_use` except the question card ("Questions", `stop_reason: tool_use`); `max_tokens` is ignored. agy's message chunks are appended as text as they come
   (`reply.text`, and so the history digest, holds only these). Progress goes into **unsigned `thinking`
