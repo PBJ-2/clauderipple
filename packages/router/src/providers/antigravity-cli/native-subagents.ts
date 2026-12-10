@@ -62,6 +62,8 @@ const REPORT_MAX = 4000;
 const STEP_MAX = 120;
 /** Subagents listed per Claude Code session, newest kept. */
 const MAX_LISTED = 24;
+/** How long after a child ended its report may still come from the parent's messages (`read`). */
+const REPORT_GRACE_MS = 10_000;
 /** Parent sessions remembered per Claude Code session, and Claude Code sessions remembered. */
 const MAX_PARENTS = 16;
 const MAX_OWNERS = 200;
@@ -284,13 +286,20 @@ export class NativeSubagentWatch {
         found.push({ parent, file, cache });
       }
     }
-    const newest = found.sort((a, b) => b.cache.spawnedAt - a.cache.spawnedAt).slice(0, MAX_LISTED);
+    // The newest MAX_LISTED, and every older one not known to be finished: a running child is never left
+    // out, or the mod would settle it as killed while it runs (red-team round 2, 2026-12-11). An older
+    // record never read is read once to learn which it is; a finished one past the newest is not read again.
+    const wanted = found.sort((a, b) => b.cache.spawnedAt - a.cache.spawnedAt).filter((entry, at) => at < MAX_LISTED || !entry.cache.final);
     const out: NativeSubagent[] = [];
     for (const parent of parents) {
-      const mine = newest.filter((entry) => entry.parent === parent);
+      const mine = wanted.filter((entry) => entry.parent === parent);
       if (mine.length) out.push(...this.read(parent, mine));
     }
-    return out.sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_LISTED);
+    // Only the finished are capped: every running child, then the newest finished up to MAX_LISTED in all.
+    const newestFirst = (a: NativeSubagent, b: NativeSubagent): number => b.startedAt - a.startedAt;
+    const running = out.filter((rec) => rec.state === "running");
+    const finished = out.filter((rec) => rec.state !== "running").sort(newestFirst).slice(0, Math.max(0, MAX_LISTED - running.length));
+    return [...running, ...finished].sort(newestFirst);
   }
 
   private read(parent: Parent, entries: readonly { file: string; cache: ChildCache }[]): NativeSubagent[] {
@@ -350,11 +359,16 @@ export class NativeSubagentWatch {
         ...(t?.prompt ? { prompt: t.prompt } : {}),
         ...(report?.trim() ? { report: bound(report, REPORT_MAX) } : {}),
       };
+      // A report taken from the child's own last words is final only once the parent's message about it
+      // was read, or `REPORT_GRACE_MS` passed since it ended: agy writes that message (the child's
+      // `send_message`, or its idle notice) a moment after the child's last step, and a record cached
+      // before then kept the fallback for good (red-team round 2, 2026-12-11).
+      const reportSettled = !!message || Date.now() - (endedAt ?? lastAt) >= REPORT_GRACE_MS;
       // A transcript read only in part (over READ_CHUNK) is not finished being read.
-      if (state !== "running" && t && t.offset === t.size) {
+      if (reportSettled && state !== "running" && t && t.offset === t.size) {
         cache.final = record;
         cache.finalSize = t.size;
-      } else if (state !== "running" && !t) {
+      } else if (reportSettled && state !== "running" && !t) {
         cache.final = record;
         cache.finalSize = 0;
       }

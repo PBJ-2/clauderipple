@@ -220,7 +220,7 @@ test("a stop notice from before a child was spawned does not mark it stopped", (
   assert.equal(watch.list("s-1")[0]?.state, "stopped");
 });
 
-test("finished children are not read again each poll, and only the newest 24 spawn records are read at all", () => {
+test("finished children are not read again each poll, and past the newest 24 a finished one is read once, then not again", () => {
   const watch = new NativeSubagentWatch();
   watch.note("s-1", PARENT, "agy", brain);
   const base = Date.now() / 1000 - 1000;
@@ -232,6 +232,8 @@ test("finished children are not read again each poll, and only the newest 24 spa
     fs.utimesSync(path.join(brain, PARENT, ".system_generated", "subagents", `${id}.json`), base + i, base + i);
     step(id, FIRST);
     step(id, { ...IDLE, content: `report ${i}` });
+    // Ended long ago: no report is still to come from the parent's messages.
+    fs.utimesSync(path.join(brain, id, ".system_generated", "logs", "transcript_full.jsonl"), base + i, base + i);
   }
   const reads: string[] = [];
   const original = fs.readFileSync;
@@ -243,13 +245,13 @@ test("finished children are not read again each poll, and only the newest 24 spa
     const first = watch.list("s-1");
     assert.equal(first.length, 24);
     assert.ok(first.every((rec) => rec.state === "done"));
+    assert.ok(!first.some((rec) => rec.id === ids[0] || rec.id === ids[1]), "the two oldest finished are not listed");
     const spawnReads = reads.filter((file) => file.includes(`${path.sep}subagents${path.sep}`));
-    assert.equal(spawnReads.length, 24, "only the newest 24 spawn records are read");
-    assert.ok(!spawnReads.some((file) => file.includes(ids[0]!) || file.includes(ids[1]!)), "the two oldest are not read");
+    assert.equal(spawnReads.length, 26, "each spawn record is read once, to learn whether it runs");
     reads.length = 0;
     const second = watch.list("s-1");
     assert.deepEqual(second, first);
-    assert.deepEqual(reads, [], "a finished child's records are not read again");
+    assert.deepEqual(reads, [], "a finished child's records are not read again, listed or not");
     // Woken again (its transcript grew): read again.
     step(ids[25]!, { ...CALL, step_index: 6 });
     const third = watch.list("s-1");
@@ -257,6 +259,47 @@ test("finished children are not read again each poll, and only the newest 24 spa
   } finally {
     (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = original;
   }
+});
+
+test("a running child older than the newest 24 is still listed: only finished ones are capped", () => {
+  const watch = new NativeSubagentWatch();
+  const parent = "33333333-2222-4333-8444-555555555555";
+  watch.note("s-1", parent, "agy", brain);
+  const base = Date.now() / 1000 - 1000;
+  const ids: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const id = `dddddddd-dddd-4ddd-8ddd-${String(i).padStart(12, "0")}`;
+    ids.push(id);
+    spawnChild(parent, id, `Child ${i}`);
+    fs.utimesSync(path.join(brain, parent, ".system_generated", "subagents", `${id}.json`), base + i, base + i);
+    step(id, FIRST);
+    // The two oldest still run (a long build); the rest finished long ago.
+    if (i >= 2) {
+      step(id, { ...IDLE, content: `report ${i}` });
+      fs.utimesSync(path.join(brain, id, ".system_generated", "logs", "transcript_full.jsonl"), base + i, base + i);
+    } else step(id, CALL);
+  }
+  for (let poll = 0; poll < 2; poll++) {
+    const listed = watch.list("s-1");
+    assert.equal(listed.length, 24);
+    const running = listed.filter((rec) => rec.state === "running").map((rec) => rec.id).sort();
+    assert.deepEqual(running, [ids[0], ids[1]], "both running children listed");
+    assert.ok(listed.some((rec) => rec.id === ids[29]) && !listed.some((rec) => rec.id === ids[7]), "the newest 22 finished fill the rest");
+  }
+});
+
+test("a child's report from its own last words is not kept as final while the parent's message about it may still come", () => {
+  const watch = new NativeSubagentWatch();
+  const parent = "44444444-2222-4333-8444-555555555555";
+  const child = "eeeeeeee-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  watch.note("s-1", parent, "agy", brain);
+  spawnChild(parent, child, "Reporter");
+  step(child, FIRST);
+  step(child, { ...IDLE, content: "my last words" });
+  assert.equal(watch.list("s-1")[0]?.report, "my last words", "the fallback while nothing else is there");
+  // agy writes the child's message a moment after its last step.
+  message(parent, "m1", { sender: child, timestamp: new Date().toISOString(), content: "the real report" });
+  assert.equal(watch.list("s-1")[0]?.report, "the real report");
 });
 
 test("agy's model ids split from their thought level", () => {
