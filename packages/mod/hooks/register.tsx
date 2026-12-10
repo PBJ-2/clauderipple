@@ -3864,6 +3864,22 @@ export const register: Register = on => {
     }
   })
   on('session.compact', async ($, e, next) => {
+    // An Antigravity agent session never gets an ahead-of-time summary, inside a turn or out of one.
+    // Claude Code writes one at about 80% of the threshold and installs it later: at the threshold, or
+    // when a turn starts after the 1h cache TTL lapsed with at least 200K in context ("compacted because
+    // the prompt cache expired"). The router cannot tell that request from a real compaction, so it ran
+    // agy's own /compact in the live session at about 304K, and the stored summary was installed hours
+    // later at 274K, well under 400K, making the router replay into a fresh agy session (MAMBO
+    // 06499602, 12-10). The threshold's own `auto` and a manual /compact still go through the router's
+    // in-session /compact; they just wait for it instead of finding it ready.
+    if (e.trigger === 'precompute' && !e.agentId) {
+      try {
+        if (await onAgyModel($)) {
+          await $.ui.log('ClaudeRipple: precompute skipped, an Antigravity agent session compacts only when it must', { to: 'debug' })
+          return { skip: 'an Antigravity agent session compacts only when it must' }
+        }
+      } catch (error) { await report($, 'session.compact agy precompute', error) }
+    }
     // Claude Code's idle compaction fires about 54 minutes after the last activity, while the main chat
     // sits idle, and its summary would replace the cache keep-warm keeps (it pings at about 56). A
     // headless session (the Code tab) writes the summary through a `precompute`; an interactive
