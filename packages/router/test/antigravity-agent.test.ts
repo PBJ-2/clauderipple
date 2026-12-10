@@ -3902,6 +3902,25 @@ test("a permission mode switched while a card is open is agy's before its turn g
   }
 });
 
+test("a fresh turn carrying the mod's plan report and no plan-mode reminder runs agy in plan mode", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]), { who: asPerson("s-1", "plan") });
+    assert.equal(first.status, 200, first.text);
+    assert.deepEqual(modesSet(), ["plan"], "the report alone puts agy in plan mode");
+    // The same with a card to ask on: still plan, not the mode a default or accept-edits report would give.
+    const asked = await serve(adapter, asking(cwd, [user("run ls")]), { who: asPerson("s-2", "plan") });
+    assert.equal(modesSet().at(-1), "plan");
+    assert.equal(stopReason(asked.text), "tool_use", "plan mode's command asks the person");
+    // Leaving plan mode (another report, no reminder) is the next turn's mode again.
+    await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), user("again")]), { who: asPerson("s-1", "bypassPermissions") });
+    assert.equal(modesSet().at(-1), "auto");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a switch into plan mode that agy refuses does not resume agy in its looser mode: its turn is cancelled and the response says so", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

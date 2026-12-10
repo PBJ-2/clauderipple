@@ -1330,7 +1330,10 @@ export class AntigravityAgentAdapter {
     const compaction = "compaction" in work;
     /** A compaction agy does in the conversation's own session (decided once the conversation is locked). */
     let inSession = false;
-    const plan = !compaction && planModeActive(json);
+    // Plan mode is Claude Code's plan-mode reminder on the request, or the mod's report of `plan` (what a
+    // switch into plan mode mid-turn went by; a fresh turn that carries the same report and no reminder
+    // would otherwise run in `auto`, red-team 2026-12-10).
+    const plan = !compaction && (planModeActive(json) || work.who.permissionMode === "plan");
     // Where Claude Code's card can ask the person (a main session whose request offers AskUserQuestion),
     // agy runs in the mode their Claude Code permission mode asks for, as the mod reported it: `default`
     // asks before edits and commands, `acceptEdits` before commands (`agyModeFor`); otherwise, or with

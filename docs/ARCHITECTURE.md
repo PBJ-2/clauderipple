@@ -3356,7 +3356,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the mode no longer asks) before the result is handed back. **A switch into plan mode** (the mod's
   report, or Claude Code's plan-mode reminder on the result's request) sets agy's `plan` mode, and the
   turn stays in it (red-team 2026-12-10, round 2: agy in `accept-edits` with a command card open, the
-  person switched to plan mode and denied the command, and agy went on in `accept-edits`). No report or
+  person switched to plan mode and denied the command, and agy went on in `accept-edits`). The same
+  report counts for a **fresh turn**: the mod's `plan` is treated like Claude Code's plan reminder when
+  the turn's mode is chosen (a later turn carrying the report and no reminder used to configure `auto`,
+  red-team 2026-12-10, final round). No report or
   a plan-mode turn changes nothing, and agy refusing a switch to a looser (or equal) mode leaves its
   mode, logged (red-team 2026-12-10: the mode the running prompt was configured with held for the
   whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `auto` < `accept-edits` <
