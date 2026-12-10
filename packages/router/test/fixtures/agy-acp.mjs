@@ -403,6 +403,10 @@ async function plainAgent() {
           fail(id, { code: -32603, message: "Auto mode is not available: it needs the OS terminal sandbox, which could not be started" });
           break;
         }
+        if (params.modeId === "plan" && fs.existsSync(path.join(state, "no-plan"))) {
+          fail(id, { code: -32603, message: "Plan mode is not available right now" });
+          break;
+        }
         current.mode = params.modeId;
         answer(id, {});
         update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });

@@ -33,7 +33,7 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
@@ -2008,9 +2008,13 @@ export class AntigravityAgentAdapter {
         // switched into plan mode (the mod's report, or Claude Code's plan-mode reminder on the request):
         // a denied command must not leave agy editing (red-team 2026-12-10). Plan mode is the plan card's
         // to leave, so a turn in it stays in it; no word from the mod changes nothing (never more allowed
-        // than before). agy refusing the switch leaves its mode as it was.
+        // than before). agy refusing a switch to a looser mode leaves its mode as it was; one to a
+        // stricter mode (plan above all) that fails must not leave agy in the looser one, editing the
+        // files the person just stopped it from touching: agy is not resumed, its turn is cancelled and
+        // the response ends on a line saying so (red-team 2026-12-10).
         const personMode = work.who.permissionMode;
         const intoPlan = personMode === "plan" || planModeActive(json);
+        let modeFailed: AgyMode | undefined;
         if (!compaction && mode !== "plan" && !asked.plan && (personMode !== undefined || intoPlan)) {
           const wanted: AgyMode = intoPlan ? "plan" : asksPerson() ? agyModeFor(personMode) : "auto";
           if (wanted !== mode) {
@@ -2019,9 +2023,26 @@ export class AntigravityAgentAdapter {
               this.log.info(`agy ${this.name}: the person's permission mode is now ${personMode}; agy's mode ${mode} → ${wanted} for the rest of the turn`);
               mode = wanted;
             } catch (error) {
-              this.log.warn(`agy ${this.name}: agy's mode could not be set to ${wanted} mid-turn (${detailOf(error)}); it stays ${mode}`);
+              const stricter = MODE_STRICTNESS[wanted] > MODE_STRICTNESS[mode];
+              this.log.warn(`agy ${this.name}: agy's mode could not be set to ${wanted} mid-turn (${detailOf(error)}); ${stricter ? `it is stricter than ${mode}, so agy's turn is cancelled` : `it stays ${mode}`}`);
+              // A client that left meanwhile is the cancelled turn's own end below, not this line's.
+              if (stricter && !signal.aborted) modeFailed = wanted;
             }
           }
+        }
+        if (modeFailed) {
+          // The card's result is still the card's (a task card's goes into the book); agy gets nothing of it.
+          if (auto) asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
+          asked.respond({ action: "cancel" });
+          const stop = new AbortController();
+          stop.abort(new Error(`agy's mode could not be changed to ${modeFailed}`));
+          const after = await asked.resume(reply, stop.signal);
+          if (!(after.kind === "cancelled" && after.settled && current.alive)) this.pool.kill(key, current);
+          const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
+          reply.push(`${gap}${modeNotChanged(modeFailed)}\n`);
+          label = `${label}; agy's mode could not be changed to ${modeFailed}`;
+          end = { kind: "done", answer: { stopReason: "end_turn" } };
+          continue;
         }
         if (auto) {
           // Claude Code ran the task card; an error result (a tool it refused) changes nothing for agy.

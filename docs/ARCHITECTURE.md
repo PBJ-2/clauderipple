@@ -3357,8 +3357,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   report, or Claude Code's plan-mode reminder on the result's request) sets agy's `plan` mode, and the
   turn stays in it (red-team 2026-12-10, round 2: agy in `accept-edits` with a command card open, the
   person switched to plan mode and denied the command, and agy went on in `accept-edits`). No report or
-  a plan-mode turn changes nothing, and agy refusing the switch leaves its mode, logged (red-team
-  2026-12-10: the mode the running prompt was configured with held for the whole turn). *Card:* each request is one AskUserQuestion
+  a plan-mode turn changes nothing, and agy refusing a switch to a looser (or equal) mode leaves its
+  mode, logged (red-team 2026-12-10: the mode the running prompt was configured with held for the
+  whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `auto` < `accept-edits` <
+  `default` < `plan`; above all the switch into plan) does not leave agy in the looser one — it could
+  edit the files the person just stopped it from touching: agy is not resumed, the open permission is
+  answered as denied and its turn cancelled (`session/cancel`, settled as an abandoned card's turn is),
+  and the response ends on a line saying Antigravity could not be switched into that mode and its turn
+  was stopped (`modeNotChanged`). The reply text is the turn's history as usual, so the binding stays
+  usable and the next message continues the same agy session (red-team 2026-12-10, final round). *Card:* each request is one AskUserQuestion
   question, "Allow Antigravity to run: <command>?" (header `Permission`), with agy's options.
   **The person sees exactly what Allow authorizes** (`permissionShown`; red-team 2026-12-10: commands
   were cut at 299 characters with their whitespace collapsed, and edits showed only the path): a

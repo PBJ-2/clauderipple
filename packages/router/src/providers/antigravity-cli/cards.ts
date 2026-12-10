@@ -430,6 +430,14 @@ export const PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "accept
  * can ask them: `default` asks before edits and commands, `acceptEdits` before commands (agy's
  * `accept-edits`); anything else, or no word from the mod, runs as before (`auto`).
  */
+export const MODE_STRICTNESS = { auto: 0, "accept-edits": 1, default: 2, plan: 3 } as const;
+
+/** What the person reads when agy's mode could not be changed to the stricter one their Claude Code mode asks for: agy's turn was stopped. */
+export function modeNotChanged(mode: keyof typeof MODE_STRICTNESS): string {
+  const name = mode === "plan" ? "plan mode" : mode === "default" ? "its mode that asks before edits and commands" : mode === "accept-edits" ? "its mode that asks before commands" : "auto mode";
+  return `Antigravity could not be switched into ${name} to match your Claude Code permission mode, so its turn was stopped before it did anything more. Send your message again to continue.`;
+}
+
 export function agyModeFor(permissionMode: string | undefined): "auto" | "default" | "accept-edits" {
   return permissionMode === "default" ? "default" : permissionMode === "acceptEdits" ? "accept-edits" : "auto";
 }

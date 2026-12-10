@@ -3902,6 +3902,38 @@ test("a permission mode switched while a card is open is agy's before its turn g
   }
 });
 
+test("a switch into plan mode that agy refuses does not resume agy in its looser mode: its turn is cancelled and the response says so", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("run ls twice")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "acceptEdits") });
+    const [use] = toolUses(card.text);
+    assert.deepEqual(modesSet(), ["accept-edits"]);
+    // The person switched to plan mode and denied the command; agy cannot enter plan mode.
+    fs.writeFileSync(path.join(state, "no-plan"), "");
+    const history = [...first, cardMessage(card.text), answeredResult(use!.id, [[lsQuestion(cwd), "Deny"]])];
+    const stopped = await serve(adapter, asking(cwd, history), { who: asPerson("s-1", "plan") });
+    assert.equal(stopped.status, 200, stopped.text);
+    assertBlocksWellFormed(stopped.text);
+    assert.equal(stopReason(stopped.text), "end_turn");
+    assert.match(answer(stopped.text), /could not be switched into plan mode.*turn was stopped/);
+    const log = agyLog();
+    assert.ok(log.some((e) => e.method === "session/cancel"), "agy's turn was cancelled");
+    assert.deepEqual(permissions(), ["deny"], "the pending command was denied and agy asked for nothing after it");
+    assert.equal(log.filter((e) => e.method === "session/set_mode" && (e as { modeId?: string }).modeId === "plan").length, 1, "plan was asked for once");
+    assert.equal(log.filter((e) => e.method === "session/prompt").length, 1, "agy was given no prompt after the switch failed");
+    // The binding stays usable: the next message continues the same agy session, in a mode that can be set.
+    fs.rmSync(path.join(state, "no-plan"));
+    const next = await serve(adapter, asking(cwd, [...history, assistant(answer(stopped.text)), user("hello again")]), { who: asPerson("s-1", "acceptEdits") });
+    assert.equal(next.status, 200, next.text);
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "one agy session throughout");
+    assert.ok(!agyLog().some((e) => e.method === "session/load" || e.method === "session/resume"), "continued in place, not reopened or replayed");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a note in the card's Other box denies the command and reaches agy after its prompt, in our words; the turn's usage is both prompts'", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
