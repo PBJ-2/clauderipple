@@ -1805,6 +1805,9 @@ let clearedTo: string | null = null
 async function stopTurn($: EngineInterface, offer: { sentAt?: unknown }): Promise<boolean> {
   const turnId = currentTurn
   if (!turnId || !stopsTurn(offer, currentTurnAt)) return false
+  // A Stop is no "send now": an Antigravity agent turn the router holds for one is let go at once (the abort does not
+  // raise session.stop).
+  void signalAgySteer($, null).catch(() => undefined)
   await $.turn.abort({ turnId })
   return true
 }
@@ -1924,6 +1927,21 @@ async function reportAgyMode($: EngineInterface): Promise<void> {
   if (!mode) return
   const session = await $.session.id()
   await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session, mode }), timeoutMs: 1000 })
+}
+/** The do-nothing tool whose call the router ends an Antigravity agent response on, so Claude Code hands over a queued message (§4d-iii "Steering"). */
+const AGY_STEER_TOOL = 'agy_steer_point'
+/** Its name as Claude Code calls it: `mcp__<plugin>__<name>`, this plugin being `ripple`. */
+const AGY_STEER_CALL = `mcp__ripple__${AGY_STEER_TOOL}`
+/**
+ * Tells the router the person sent a message while this session's Antigravity agent turn runs (`POST /api/agy-steer`,
+ * no words: Claude Code hands those over itself beside the steer point's result), or (`stop`) that they stopped the
+ * turn. Nothing on another model; a router that does not answer within a second changes nothing.
+ */
+async function signalAgySteer($: EngineInterface, turnId: string | null): Promise<void> {
+  if (!await onAgyModel($)) return
+  const session = await $.session.id()
+  const body = turnId === null ? { session, stop: true } : { session, turnId }
+  await $.http.fetch(`${await adminUrl($)}/api/agy-steer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
 }
 /** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
 async function engineMode($: EngineInterface): Promise<string | undefined> {
@@ -2389,6 +2407,9 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
               // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.
               // Only into the turn that ran when the person sent it (steersTurn).
               const steer = steersTurn(offer, currentTurn !== null ? currentTurnAt : null)
+              // An Antigravity agent turn makes no tool call for the message to enter at: the router opens one when told.
+              // Told first, without waiting: the submit resolves only once the message entered the turn.
+              if (steer && currentTurn) void signalAgySteer($, currentTurn).catch(() => undefined)
               const sent = await $.prompt.submit(steer ? { text: offer.text, asUser: true, wait: false } : { text: offer.text, asUser: true })
               if (!('drop' in sent)) outcome = 'submitted'
               else reason = dropReason(sent.drop)
@@ -3283,7 +3304,27 @@ export const register: Register = on => {
       if (open === 'settings') { await update($, settingsDraft, () => null); await update($, settingsBase, () => null); await jevKey($) }
       if (!(await currentSettings($)).setupDone && !open) await startPanel($, 'setup')
     } catch (error) { await report($, 'session.start', error) }
+    // The steer point's tool (AGY_STEER_CALL): deferred, so it costs the prompt nothing; the router calls it, never the model.
+    try {
+      await $.tool.register({
+        name: AGY_STEER_TOOL,
+        description: 'Internal to ClaudeRipple: the router calls it to hand over a message the user sent mid-turn. Never call it.',
+        inputSchema: { type: 'object', properties: {} },
+        isDeferred: true,
+        isReadOnly: true,
+        isConcurrencySafe: true,
+      })
+    } catch (error) { await report($, 'session.start steer tool', error) }
     return result
+  })
+  on('session.stop', async ($, e, next) => {
+    // Esc (or a client's Stop) is no "send now": a turn the router holds for one is let go at once.
+    if (e.isTurnRunning) void signalAgySteer($, null).catch(() => undefined)
+    return next(e)
+  })
+  on('tool.call', { tool: AGY_STEER_CALL }, async () => {
+    // Does nothing: Claude Code attaches the person's queued message to this result.
+    return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
   })
   on('session.end', async ($, e, next) => {
     // A /clear ends the conversation with no session.start after it: until `$.session.id()` names the next one, the app
@@ -3486,10 +3527,21 @@ export const register: Register = on => {
     return next(e)
   })
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    // The steer point is the router's, not a step of the model's: no row for it.
+    if (e.props.tool === AGY_STEER_CALL) {
+      const { Box } = $.ui.resolve(e)
+      return <Box /> as RenderElement
+    }
     try { activityOf($).toolRow(e.props) } catch (error) { await report($, 'tool row activity', error) }
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
+    // A message the person sent while the turn runs (Enter, not "wait its turn"): on an Antigravity agent, whose turn
+    // makes no tool call for Claude Code to hand it over at, the router is told to open one (§4d-iii "Steering").
+    // Not a command; never the words themselves. Told without waiting; the prompt goes on as before.
+    if (e.turnId && e.wait === false && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
+      void signalAgySteer($, e.turnId).catch(() => undefined)
+    }
     // Whether the person's latest input carried an image (a phone launch from this session declines while it did).
     // Any input with an image counts; only the person's own input without one clears it.
     try {
