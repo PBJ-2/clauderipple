@@ -31,7 +31,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { finishedAnswer, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -1599,6 +1599,48 @@ test("a turn on which agy says nothing for the watchdog window is cancelled and 
   } finally {
     await pool.close();
   }
+});
+
+test("a silent turn whose finished answer is in agy's transcript ends normally with the unsent part, not as silent", async () => {
+  const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
+  const cwd = workdir();
+  try {
+    const finished = await serve(adapter, request(cwd, [user("finished silently")], { stream: true }));
+    assert.equal(finished.status, 200, finished.text);
+    assert.equal(stopReason(finished.text), "end_turn");
+    assert.equal(answer(finished.text), "Here is the full final answer.", "the streamed start, then only the rest");
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"), "agy's unended prompt is cancelled");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("agy's transcript counts as finished only for the newest prompt's last response, done, with text and no tool call", () => {
+  const brain = fs.mkdtempSync(path.join(root, "brain-unit-"));
+  const write = (steps: Record<string, unknown>[]) => {
+    fs.mkdirSync(path.join(brain, "s", ".system_generated", "logs"), { recursive: true });
+    fs.writeFileSync(path.join(brain, "s", ".system_generated", "logs", "transcript_full.jsonl"), steps.map((s) => JSON.stringify(s)).join("\n"));
+  };
+  const since = Date.parse("2026-12-09T09:15:16.400Z");
+  const input = { type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: "2026-12-09T09:15:16Z" };
+  const final = { type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", created_at: "2026-12-09T09:28:20Z", content: "Done." };
+  assert.equal(finishedAnswer(brain, "missing", since), undefined);
+  write([input, { ...final, content: "", tool_calls: [{}] }, { type: "GENERIC", status: "RUNNING" }, final]);
+  assert.equal(finishedAnswer(brain, "s", since), "Done.");
+  write([input, final, { type: "SYSTEM_MESSAGE", source: "SYSTEM", status: "DONE" }]);
+  assert.equal(finishedAnswer(brain, "s", since), "Done.", "a notice after it is no more work of the model's");
+  write([input, { ...final, tool_calls: [{ name: "run_command" }] }]);
+  assert.equal(finishedAnswer(brain, "s", since), undefined, "a response with a tool call is not the end");
+  write([input, final, { ...input, created_at: "2026-12-09T09:30:00Z" }]);
+  assert.equal(finishedAnswer(brain, "s", since), undefined, "a newer prompt has no answer yet");
+  write([input, final]);
+  assert.equal(finishedAnswer(brain, "s", Date.parse("2026-12-09T09:20:00Z")), undefined, "an earlier prompt's answer");
+  write([input, { ...final, status: "RUNNING" }]);
+  assert.equal(finishedAnswer(brain, "s", since), undefined);
+  assert.equal(unstreamed("Thinking. Here is the", "Here is the full answer."), " full answer.");
+  assert.equal(unstreamed("Here is the full answer.", "Here is the full answer."), "");
+  assert.equal(unstreamed("", "Here is the full answer."), "Here is the full answer.");
 });
 
 test("a failure after agy started a tool is final, buffered or streamed; before that it is unwritten for the ladder (R2)", async () => {

@@ -41,7 +41,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
+  agyBrainDir, agySteps, commandDetail, finishedAnswer, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -3056,6 +3056,8 @@ export class AntigravityAgentAdapter {
     // (red-team round 3, 2026-12-10).
     let gen = 0;
     let launched = 0;
+    /** When the newest prompt was sent: agy's transcript records its input from then on (`finishedAnswer`). */
+    let launchedAt = Date.now();
     const running = new Set<number>();
     // Settled when agy's prompts have all ended either way: a question still waiting then has no prompt to answer.
     let ended = Promise.withResolvers<void>();
@@ -3065,6 +3067,7 @@ export class AntigravityAgentAdapter {
     const failedGens = new Set<number>();
     const launch = (prompt: ContentBlock[]): number => {
       const mine = ++launched;
+      launchedAt = Date.now();
       gen = mine;
       if (endedDone) {
         ended = Promise.withResolvers<void>();
@@ -3403,6 +3406,18 @@ export class AntigravityAgentAdapter {
           return { kind: "question", calls: [], auto: true, held: hold, respond: () => {}, ended: ended.promise, resume, steer };
         }
         if (event === "aborted" || event === "timeout") {
+          // Silent past the watchdog, agy may have finished all the same: its transcript holds the answer
+          // while the prompt's end never came (2026-12-09: the answer recorded at 18:28, the turn failed as
+          // silent at 18:38). The answer's unsent part goes out and the turn ends normally; agy's prompt is
+          // cancelled below as for any silent turn.
+          const late = event === "timeout" && session.sessionId ? finishedAnswer(this.brain, session.sessionId, launchedAt) : undefined;
+          if (late !== undefined) {
+            flush();
+            const rest = unstreamed(reply.text, late);
+            this.log.warn(`agy ${this.name}: agy silent ${Math.round(this.timings.watchdogMs / 1000)}s, but its transcript holds its finished answer (${rest.length} of ${late.trim().length} chars not yet sent); the turn ends with it`);
+            // A whole answer after other text of the turn starts on a paragraph of its own.
+            if (rest) say(rest === late.trim() && reply.text.trim() ? `\n\n${rest}` : rest);
+          }
           // A client that left, not held for "send now" (or a held turn let go): its delegated workers stop
           // now, as agy is cancelled (a disconnect that may be "send now" left them running).
           if (event === "aborted") steering?.released(signal.reason);
@@ -3429,6 +3444,7 @@ export class AntigravityAgentAdapter {
           }
           if (event === "aborted") return { kind: "cancelled", settled };
           if (!settled) session.kill();
+          if (late !== undefined) return { kind: "done", answer: { stopReason: "end_turn" } };
           return { kind: "failed", error: new AgyStalled("agy silent") };
         }
         if ("steer" in event) {

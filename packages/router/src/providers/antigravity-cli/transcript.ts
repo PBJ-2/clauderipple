@@ -1373,6 +1373,57 @@ export function agyBrainDir(home = os.homedir()): string {
   return path.join(home, ".gemini", "antigravity-cli", "brain");
 }
 
+/**
+ * agy's finished answer to its newest prompt, as agy's own transcript recorded it
+ * (`<brain>/<session>/.system_generated/logs/transcript_full.jsonl`, one step per line: `type`
+ * USER_INPUT / PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE, `source`, `status`, `created_at` to the
+ * second, `content`, `tool_calls`; read from agy 1.5.x brains, 2026-12-09). It is the newest
+ * PLANNER_RESPONSE when that is the model's, DONE, with text and no tool call, after a USER_INPUT
+ * recorded no earlier than `since` (the prompt's start). Undefined otherwise, or when the file cannot
+ * be read. On 2026-12-09 agy recorded such an answer (step 144, DONE) while background tasks it started
+ * still showed RUNNING, and never ended the ACP prompt: the turn failed 10 minutes later as silent.
+ */
+export function finishedAnswer(brain: string, sessionId: string, since: number): string | undefined {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(brain, sessionId, ".system_generated", "logs", "transcript_full.jsonl"), "utf8");
+  } catch {
+    return undefined;
+  }
+  // created_at has whole seconds: the prompt's own input may read up to a second before it was sent.
+  const from = Math.floor(since / 1000) * 1000 - 1000;
+  let asked = false;
+  let last: { source?: unknown; status?: unknown; content?: unknown; tool_calls?: unknown } | undefined;
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let step: { type?: unknown; created_at?: unknown } & NonNullable<typeof last>;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (step.type === "USER_INPUT") {
+      const at = typeof step.created_at === "string" ? Date.parse(step.created_at) : NaN;
+      asked = Number.isFinite(at) && at >= from;
+      last = undefined;
+    } else if (step.type === "PLANNER_RESPONSE") last = step;
+  }
+  if (!asked || !last || last.source !== "MODEL" || last.status !== "DONE") return undefined;
+  if (Array.isArray(last.tool_calls) && last.tool_calls.length) return undefined;
+  return typeof last.content === "string" && last.content.trim() ? last.content : undefined;
+}
+
+/** The part of `answer` not already at the end of `streamed` (what the reply sent of it so far). */
+export function unstreamed(streamed: string, answer: string): string {
+  const whole = answer.trim();
+  if (!whole || streamed.includes(whole)) return "";
+  const tail = streamed.slice(-whole.length);
+  for (let k = Math.min(tail.length, whole.length); k > 0; k--) {
+    if (tail.endsWith(whole.slice(0, k))) return whole.slice(k);
+  }
+  return whole;
+}
+
 /** Kinds that only look: allowed in plan mode. */
 const LOOKING = new Set(["read", "search", "fetch"]);
 
