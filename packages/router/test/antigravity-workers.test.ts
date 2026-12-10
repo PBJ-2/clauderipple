@@ -183,6 +183,8 @@ test("openWorkerMcp rejects cross-origin/GET, validates schema, and executes sin
     assert.match(String(init.result?.instructions ?? ""), /delegate_worker/);
     // Must not contain Claude Code system prompt wording.
     assert.doesNotMatch(String(init.result?.instructions ?? ""), /Claude Code/i);
+    // agy's own subagents bypass the person's worker rules: the instructions say to delegate here only.
+    assert.match(String(init.result?.instructions ?? ""), /^All delegation in this session goes through these tools: they follow the worker rules the person set\. Do not start subagents of your own \(`invoke_subagent`\)/);
 
     const bad = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "", task: "x" } });
     assert.equal(bad.error?.code, -32602);
@@ -546,11 +548,11 @@ test("eagerDelegation detects ClaudeRipple eager notes from reminder, system cha
   // Prompt formatting
   assert.equal(
     eagerDelegationPrompt({}),
-    "[ClaudeRipple: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself.]",
+    "[ClaudeRipple: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
   );
   assert.equal(
     eagerDelegationPrompt({ mode: "Burn GPT" }),
-    "[ClaudeRipple mode Burn GPT: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself.]",
+    "[ClaudeRipple mode Burn GPT: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
   );
 });
 

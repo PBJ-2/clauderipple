@@ -310,7 +310,10 @@ async function plainAgent() {
   const levels = (model) => (model.startsWith("claude") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
   const file = (id) => path.join(state, "sessions", `${id}.json`);
   log({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() });
-  if (process.argv.slice(2).some((arg) => arg !== "acp")) log({ violation: `flags ${process.argv.slice(2).join(" ")}` });
+  // `acp`, and only the router's guard folder (guard.ts) with `--add-dir`, holding its hook file.
+  const args = process.argv.slice(2);
+  const guarded = args.length === 3 && args[1] === "--add-dir" && /[\\/]antigravity-agent[\\/]guard$/.test(args[2]) && fs.existsSync(path.join(args[2], ".agents", "hooks.json"));
+  if (args[0] !== "acp" || (args.length !== 1 && !guarded)) log({ violation: `flags ${args.join(" ")}` });
 
   let current; // { id, cwd, model, effort, mode, prompts, opened }
   const save = () => fs.writeFileSync(file(current.id), JSON.stringify({ cwd: current.cwd, prompts: current.prompts }));

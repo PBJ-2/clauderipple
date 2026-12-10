@@ -58,6 +58,7 @@ import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitle
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
+import { guardDir } from "./providers/antigravity-cli/guard.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
@@ -637,7 +638,7 @@ export class Proxy {
     this.agyBindings ??= new BindingStore(bindingsFile(this.deps.home), warn);
     let pool = this.agyPools.get(name);
     if (!pool) this.agyPools.set(name, pool = new AgyPool(this.agyBindings, { idleMs: timings.idleMs, maxIdle: timings.maxIdle }, warn));
-    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
+    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, guard: guardDir(this.deps.home), ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }

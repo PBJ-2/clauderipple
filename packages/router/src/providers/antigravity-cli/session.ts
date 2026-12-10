@@ -1,6 +1,7 @@
 // One `agy acp` process holding one Antigravity agent session (ARCHITECTURE §4d-iii).
 //
-// The agent runs unmodified: plain `agy acp`, no custom agent file, no `--agent`, no `--sandbox`, and
+// The agent runs unmodified: plain `agy acp` (plus the router's guard folder with `--add-dir`,
+// guard.ts), no custom agent file, no `--agent`, no `--sandbox`, and
 // nothing ever set in a system position (`_meta…systemPrompt`). Only user-position prompts go in.
 // The process runs in the Claude Code session's own working directory with the router's environment
 // less its credentials (`agyEnvironment`), in its own process group so a kill takes the tools it
@@ -78,6 +79,11 @@ export type StartOptions = {
    * has no card to show.
    */
   elicitation?: boolean;
+  /**
+   * The router's guard folder (guard.ts), added to agy's workspace with `--add-dir`: its hook
+   * refuses agy's own subagents. Absent, plain `agy acp`.
+   */
+  guard?: string;
 };
 
 /** What `nearestLevel` clamps against: agy's thought levels in order. */
@@ -215,7 +221,7 @@ export class AgySession {
     signal.throwIfAborted();
     // One process runs one turn at a time, so its id names the turn running in it (restart-wait.ts).
     const turnId = randomUUID();
-    const child = spawn(cli, ["acp"], {
+    const child = spawn(cli, options.guard ? ["acp", "--add-dir", options.guard] : ["acp"], {
       cwd, env: { ...env, [AGY_TURN_ENV]: turnId }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       // Its own process group (POSIX), so a kill stops the tools it started too.
       detached: process.platform !== "win32",

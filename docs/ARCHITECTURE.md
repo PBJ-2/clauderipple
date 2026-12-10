@@ -2662,7 +2662,8 @@ is the router's own question card (AskUserQuestion, "Questions" below), which Cl
 
 **Hard rule: no Claude Code text in agy's system position.** Google answers 429 when Claude Code's
 system prompt sits in agy's agent instructions (measured 2026-12-08, §4d-iv). The router spawns plain
-`agy acp` — no custom agent file, no `--agent`, no `_meta…systemPrompt`, no `--sandbox`, no
+`agy acp` (since 2026-12-10 with one `--add-dir` naming its guard folder, "Native subagents" below)
+— no custom agent file, no `--agent`, no `_meta…systemPrompt`, no `--sandbox`, no
 `--include-default-customizations=false`, no `--dangerously-skip-permissions` — and sends only
 user-position prompts. Claude Code's system prompt and tool definitions are discarded. (Probe
 2026-12-09: plain `agy acp` with user-position prompts draws no 429 and keeps continuity.)
@@ -2844,6 +2845,33 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-09); the session then takes `accept-edits` instead (logged as a warning, not asked for `auto`
   again by that process) and the turn runs — the router still allows what agy asks, as in `auto`. A
   refusal that is a stall, or a client that left, still fails as any setup request does.
+- **Native subagents (2026-12-10, `guard.ts`).** agy can start subagents of its own (`invoke_subagent`,
+  agy 1.5.28) on a model it picks, outside the person's worker rules (the dashboard ladder), and the
+  Claude app's Agents list never shows them: a red-team review asked of a main session ran as an agy
+  subagent on `gemini-4-neon-high` (its transcript's every model call), invisible to the owner. *Measured*
+  (hydrogen, 2026-12-10): the call reaches the parent's ACP stream as `tool_call` `{name:
+  "invoke_subagent", title: "Run invoke_subagent", kind: "other", rawInput: {Prompt, Role,
+  TypeName}}`, completed ~20 ms later with no content and no conversation id; the subagent's replies
+  never appear in ACP (agy keeps them in `brain/<parent>/.system_generated/{subagents,messages}/` and
+  the child's `logs/transcript_full.jsonl`). The ACP config has no switch (model, thought_level,
+  mode only); `default` mode asks no permission for it; `agy acp` takes no `--settings`. A
+  `session/cancel` on sight stops it but ends the whole prompt. What holds: agy's documented
+  `PreToolUse` hook in a workspace folder's `.agents/hooks.json` — and a folder given with
+  `--add-dir` counts. The router keeps `<router home>/antigravity-agent/guard/.agents/hooks.json`
+  (written when missing or different, 0700/0600) whose hook, matcher `invoke_subagent`, prints
+  `{"decision":"deny","reason":…}` (`printf` under `sh -c`; `echo` under `cmd /c`, Windows not yet
+  measured), and starts every agy process (main, worker, compaction) with `--add-dir` that folder;
+  the dashboard probe stays plain. Measured: the call fails at once with "tool call denied by
+  pre-tool hook: <reason>", no subagent is registered, agy goes on with its turn; the failure shows
+  as the call's ✗ line. The reason is our words, a tool result: subagents are off, delegate through
+  `delegate_worker`/`delegate_workers` (they follow the person's worker rules), else do the work
+  yourself. The worker MCP's instructions and tool descriptions, and the eager-delegation note, say
+  the same. No global agy setting and nothing in the person's project changes. A guard folder that
+  cannot be written is logged once and processes start plain; an `invoke_subagent` that completes
+  anyway is logged (`agy started a subagent of its own …`). **Workers through the bridge** (`ripple`
+  MCP → `/api/mod/worker-jobs` → the mod's `$.agent.spawn`) are real Claude Code subagents: the mod
+  records each in its `agents` list when it spawns it (register.tsx `runBridgedWorkerJob`) and ends
+  it on `turn.complete`, so they are listed in the Agents pane like any subagent.
 - **Concurrency.** A per-conversation lock: a second request for the same key waits (a client retry
   while the first settles). A client that disconnects gets `session/cancel` (a notification); the prompt
   must then end within 20 s (`cancelled` or a normal end), else that agy process is killed and the live

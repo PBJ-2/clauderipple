@@ -400,6 +400,7 @@ export class WorkerBridge {
 // ---- Loopback HTTP MCP server for `agy acp` ----------------------------------------------------
 
 const WORKER_MCP_INSTRUCTIONS = [
+  "All delegation in this session goes through these tools: they follow the worker rules the person set. Do not start subagents of your own (`invoke_subagent`); they are refused here.",
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
   "If a worker call returns entries with `status: running` and a `job_id`, call `wait_workers` with those `job_ids` to keep waiting for their results.",
@@ -424,12 +425,12 @@ const SINGLE_WORKER_SCHEMA = {
 const WORKER_MCP_TOOLS = [
   {
     name: WORKER_TOOL_SINGLE,
-    description: "Delegate one self-contained task to an auxiliary ClaudeRipple worker and return its final report.",
+    description: "Delegate one self-contained task to an auxiliary ClaudeRipple worker and return its final report. Use this, not a subagent of your own: it follows the worker rules the person set.",
     inputSchema: SINGLE_WORKER_SCHEMA,
   },
   {
     name: WORKER_TOOL_PARALLEL,
-    description: "Run multiple independent tasks in parallel across ClaudeRipple workers and return all reports together.",
+    description: "Run multiple independent tasks in parallel across ClaudeRipple workers and return all reports together. Use this, not subagents of your own: it follows the worker rules the person set.",
     inputSchema: {
       type: "object",
       properties: {

@@ -45,6 +45,7 @@ import {
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
+import { ensureGuard, NATIVE_SUBAGENT_TOOL } from "./guard.ts";
 import { DEFAULT_MCP_WAIT_MS, isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
 import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
@@ -918,8 +919,12 @@ export class AntigravityAgentAdapter {
   private readonly conversations: string;
   /** agy's artifact folder, the one place it may write while Claude Code is in plan mode. */
   private readonly brain: string;
+  /** The router's guard folder (guard.ts) every agy process gets with `--add-dir`; none in tests. */
+  private readonly guard: string | undefined;
+  /** The guard folder could not be written: logged once, and processes start without it. */
+  private guardWarned = false;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string; guard?: string } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
@@ -929,7 +934,24 @@ export class AntigravityAgentAdapter {
     this.workers = options.workers;
     this.conversations = options.conversations ?? agyConversationsDir();
     this.brain = options.brain ?? agyBrainDir();
+    this.guard = options.guard;
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
+  }
+
+  /**
+   * One `agy acp` process, with the guard folder that refuses agy's own subagents (guard.ts) when
+   * the router has one; a guard that cannot be written is logged once and left out.
+   */
+  private startAgy(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, options: { elicitation?: boolean } = {}): Promise<AgySession> {
+    let guard: string | undefined;
+    if (this.guard) {
+      guard = ensureGuard(this.guard);
+      if (!guard && !this.guardWarned) {
+        this.guardWarned = true;
+        this.log.warn(`agy ${this.name}: the guard folder ${this.guard} could not be written; agy's own subagents are not refused`);
+      }
+    }
+    return AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...options, ...(guard ? { guard } : {}) });
   }
 
   /** The agy turns in progress on this provider (kept by its pool, which outlives an adapter rebuilt by a config save). */
@@ -1804,7 +1826,7 @@ export class AntigravityAgentAdapter {
           label = "continuing warm session";
         } else {
           if (session) this.pool.kill(key, session);
-          session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { elicitation: asksMain });
+          session = await this.startAgy(cli, cwd, env, signal, { elicitation: asksMain });
           this.pool.adopt(key!, session);
           const mcpServers = await ensureMcp(session);
           try {
@@ -1820,7 +1842,7 @@ export class AntigravityAgentAdapter {
               inSession = false;
               key = undefined;
               compactFrom = undefined;
-              session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+              session = await this.startAgy(cli, cwd, env, signal);
               await session.create(signal);
               label = "compaction; the conversation's agy session could not be reopened";
             } else {
@@ -1830,12 +1852,12 @@ export class AntigravityAgentAdapter {
           }
         }
       } else if (!compaction) {
-        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { elicitation: asksMain && !!key });
+        session = await this.startAgy(cli, cwd, env, signal, { elicitation: asksMain && !!key });
         const mcpServers = await ensureMcp(session);
         await session.create(signal, mcpServers);
         if (key) this.pool.adopt(key, session);
       } else {
-        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+        session = await this.startAgy(cli, cwd, env, signal);
         await session.create(signal);
       }
       if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
@@ -1911,7 +1933,7 @@ export class AntigravityAgentAdapter {
         inSession = false;
         key = undefined;
         compactFrom = undefined;
-        session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs);
+        session = await this.startAgy(cli, cwd, env, signal);
         await session.create(signal);
         turn.id = session.turnId;
         this.pool.hold(session);
@@ -2446,6 +2468,8 @@ export class AntigravityAgentAdapter {
     const events = new Events();
     const seen = new Map<string, string>();
     const failed = new Set<string>();
+    /** agy's own subagent calls that ran (not refused by the guard), each logged once. */
+    const nativeSeen = new Set<string>();
     // What agy's tool calls said of each call, recorded as they arrive (before the queue is read), so
     // a permission request that does not repeat the kind or files is judged by them.
     const known = new Map<string, KnownCall>();
@@ -2943,6 +2967,13 @@ export class AntigravityAgentAdapter {
               break;
             }
             sighted(update.toolCallId, update.kind, update.title, update.rawInput, update.locations);
+            // agy's own subagent got past the guard (none written, or an agy that names it otherwise):
+            // it runs on a model of agy's choosing, outside the person's worker rules. Said, never hidden.
+            if (update.status === "completed" && (update as { name?: unknown }).name === NATIVE_SUBAGENT_TOOL && !nativeSeen.has(update.toolCallId)) {
+              nativeSeen.add(update.toolCallId);
+              const role = (update.rawInput as { Role?: unknown } | undefined)?.Role;
+              this.log.warn(`agy ${this.name}: agy started a subagent of its own${typeof role === "string" ? ` (${role.slice(0, 80)})` : ""}; it runs outside the worker rules and the Agents list`);
+            }
             const plan = userFacingPlanFile(update.rawInput);
             if (plan) plans.set(update.toolCallId, plan);
             if (update.status === "failed" && !failed.has(update.toolCallId)) {

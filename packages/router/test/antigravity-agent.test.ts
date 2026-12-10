@@ -41,6 +41,7 @@ import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
 import { probeAntigravityCli } from "../src/admin.ts";
 import { decide, resolve } from "../src/routing.ts";
 import { syncAgentFiles } from "../src/agents.ts";
+import { ensureGuard, guardDir, guardHooks, NATIVE_SUBAGENT_REFUSAL, NATIVE_SUBAGENT_TOOL } from "../src/providers/antigravity-cli/guard.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -4103,5 +4104,66 @@ test("a permission answered after a router restart cut its turn tells agy, in ou
     assert.equal(prompts().at(-1)!.prompt, `Your request to run in ${cwd}: ls -la lapsed before my answer (Allow once) reached you, so it did not run. Ask again if you still need it.`);
   } finally {
     await second.pool.close();
+  }
+});
+
+// ---- Native subagents (guard.ts) ----------------------------------------------------------------
+
+test("the guard's hook refuses only agy's own subagent call, and its command prints agy's decision", () => {
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    const hooks = JSON.parse(guardHooks(platform)) as Record<string, { PreToolUse: { matcher: string; hooks: { type: string; command: string; timeout: number }[] }[] }>;
+    const groups = hooks["clauderipple-no-native-subagents"]!.PreToolUse;
+    assert.deepEqual(groups.map((g) => g.matcher), [NATIVE_SUBAGENT_TOOL]);
+    assert.equal(groups[0]!.hooks.length, 1);
+    assert.equal(groups[0]!.hooks[0]!.type, "command");
+  }
+  // Nothing either shell reads specially: the refusal goes inside sh's single quotes and cmd's echo.
+  assert.doesNotMatch(NATIVE_SUBAGENT_REFUSAL, /['"%&|<>^`$\\]/);
+  assert.doesNotMatch(NATIVE_SUBAGENT_REFUSAL, /Claude Code/);
+  const windows = JSON.parse(guardHooks("win32"))["clauderipple-no-native-subagents"].PreToolUse[0].hooks[0].command as string;
+  assert.deepEqual(JSON.parse(windows.replace(/^echo /, "")), { decision: "deny", reason: NATIVE_SUBAGENT_REFUSAL });
+  if (process.platform !== "win32") {
+    // Run as agy runs it (`sh -c`): the output is exactly the decision agy parses.
+    const posix = JSON.parse(guardHooks(process.platform))["clauderipple-no-native-subagents"].PreToolUse[0].hooks[0].command as string;
+    const printed = execFileSync("sh", ["-c", posix], { input: "{}", encoding: "utf8" });
+    assert.deepEqual(JSON.parse(printed), { decision: "deny", reason: NATIVE_SUBAGENT_REFUSAL });
+  }
+});
+
+test("the guard folder is written once, rewritten when it differs, and reported unwritable", () => {
+  const dir = guardDir(path.join(root, `guard-home-${++counter}`));
+  assert.match(dir, /[\\/]antigravity-agent[\\/]guard$/);
+  const file = path.join(dir, ".agents", "hooks.json");
+  assert.equal(ensureGuard(dir), dir);
+  assert.equal(fs.readFileSync(file, "utf8"), guardHooks());
+  const written = fs.statSync(file).mtimeMs;
+  assert.equal(ensureGuard(dir), dir);
+  assert.equal(fs.statSync(file).mtimeMs, written, "unchanged content is not rewritten");
+  fs.writeFileSync(file, "{}");
+  assert.equal(ensureGuard(dir), dir);
+  assert.equal(fs.readFileSync(file, "utf8"), guardHooks());
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ["hooks.json"], "no temporary file left");
+  // A path under a plain file cannot be a folder.
+  const blocker = path.join(root, `blocker-${++counter}`);
+  fs.writeFileSync(blocker, "");
+  assert.equal(ensureGuard(path.join(blocker, "guard")), undefined);
+});
+
+test("with a guard, every agy process gets the router's guard folder and nothing else", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const guard = guardDir(home);
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, conversations: conversationsDir, guard });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    assert.equal(first.status, 200);
+    const starts = agyLog().filter((e) => e.event === "start");
+    assert.ok(starts.length >= 1);
+    assert.ok(starts.every((e) => JSON.stringify(e.argv) === JSON.stringify(["acp", "--add-dir", guard])), JSON.stringify(starts));
+    assert.equal(fs.readFileSync(path.join(guard, ".agents", "hooks.json"), "utf8"), guardHooks());
+    assert.equal(agyLog().filter((e) => e.violation).length, 0, JSON.stringify(agyLog().filter((e) => e.violation)));
+  } finally {
+    await pool.close();
   }
 });
