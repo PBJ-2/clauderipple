@@ -426,6 +426,12 @@ async function plainAgent() {
         current.prompts.push(text);
         save();
         log({ prompt: text, images, model: current.model, effort: current.effort, mode: current.mode, sessionId: current.id });
+        // agy exits as a prompt arrives, before it reports anything of it (once: the marker file goes).
+        if (fs.existsSync(path.join(state, "exit-on-prompt"))) {
+          fs.rmSync(path.join(state, "exit-on-prompt"));
+          process.stdout.write("", () => process.exit(1));
+          break;
+        }
         // `/compact <instructions>` is agy's /compact too.
         const scenario = /^\/compact\b/.test(text) ? "/compact" : text.trim().split("\n").at(-1).trim();
         running = { id, scenario };

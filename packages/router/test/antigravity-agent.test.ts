@@ -2545,6 +2545,31 @@ test("an answer after a router restart cut the waiting turn resumes the same agy
   }
 });
 
+test("a late answer agy exits before taking in stays answerable: its resend resumes the card's session, not a 409", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const late = asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])]);
+    fs.writeFileSync(path.join(state, "exit-on-prompt"), "");
+    const failed = await serve(second.adapter, late);
+    assert.notEqual(failed.status, 200);
+    assert.equal(binding(second.store, "main\0s-1")?.question, use!.id, "the open card's id is still on the record");
+    assert.ok(!binding(second.store, "main\0s-1")?.answered?.includes(use!.id), "not recorded as taken");
+    const again = await serve(second.adapter, structuredClone(late));
+    assert.equal(again.status, 200, "handed to agy, not refused");
+    assert.match(again.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+    assert.ok(binding(second.store, "main\0s-1")?.answered?.includes(use!.id), "taken once agy had it");
+    assert.equal(binding(second.store, "main\0s-1")?.question, undefined);
+  } finally {
+    await second.pool.close();
+  }
+});
+
 test("an answer to an open card after a compaction and a router restart still resumes the card's agy session", async () => {
   const cwd = workdir();
   const first = rig();

@@ -3103,7 +3103,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   while the card waited replayed it into a fresh session before. *Resent requests:* Claude Code resends
   a request whose response it lost, and agy never gets an answer twice. The request a card went out on,
   resent exactly (`messagesHash`), gets the same card again (same id, text and questions). A card's
-  answer is recorded as taken the moment agy is given it (`pool.answered`, per conversation, cleared
+  answer is recorded as taken the moment agy is given it — a late answer, which goes as a prompt, is
+  marked running at once (a resend waits) but recorded only once agy shows it took the prompt in
+  (`onDelivered`, or its answer or next question), and its claim keeps the card's `question` id until
+  then: agy exiting before that leaves the answer answerable and the session findable, where it had
+  been recorded at once and every resend got a final 409 (review, 2026-12-10) — (`pool.answered`, per conversation, cleared
   when the next turn starts; the ids also on the record, `answered`, the conversation's last 64 kept
   through later claims); the
   same answer sent again waits while that turn runs, then gets what it got — the next card while that
