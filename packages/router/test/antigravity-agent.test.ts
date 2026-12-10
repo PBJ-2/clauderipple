@@ -782,6 +782,31 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
   }
 });
 
+test("an in-session compaction whose client leaves mid-summary is not compacted, and its record no longer claims the session matches", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    // The summary streams ("slow" never ends on its own) and the client goes away.
+    const cut = await serve(adapter, request(cwd, [...h1, user("slow")], { stream: true }), { who: { session: "s-1", compaction: true }, abortAfterMs: 300 });
+    assert.equal(cut.outcome.status, 0);
+    assert.match(cut.outcome.note, /client closed/);
+    assert.equal(prompts().at(-1)!.prompt, "slow", "the summary request went to the conversation's own session");
+    assert.equal(prompts().at(-1)!.sessionId, one.sessionId);
+    assert.equal(agyLog().filter((e) => e.prompt === "/compact").length, 0, "agy's own /compact is not run for a summary nobody got");
+    const record = binding(store, "main\0s-1")!;
+    assert.deepEqual([record.agySessionId, record.historyDigest, record.chain, record.compacted], [one.sessionId, null, undefined, undefined]);
+    // The conversation as Claude Code still has it: the session holds a summary exchange it does not, so it replays.
+    const next = await serve(adapter, request(cwd, [...h1, user("next")]));
+    assert.equal(info(next.text).replay, true);
+    assert.notEqual(info(next.text).sessionId, one.sessionId);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a compaction while the conversation's turn runs waits for it briefly, then writes the summary in a throwaway session; a turn that ends in time is compacted in place", async () => {
   const { adapter, store, pool } = rig({ compactionWaitMs: 300 });
   const cwd = workdir();

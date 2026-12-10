@@ -968,6 +968,18 @@ export class AntigravityAgentAdapter {
       const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
       store.update(key, session.sessionId, { interrupted: digestTurns(withoutTrailingReplies([...work.history, ...(newest ? [newest] : [])])) });
     };
+    /**
+     * An in-session compaction whose summary Claude Code never got (the client left, agy failed): its
+     * session now holds a summary request and part of an answer that no history Claude Code sends will
+     * have, so the record stops claiming any conversation and the next turn replays. agy's `/compact` is
+     * not run for it.
+     */
+    /** The answer went to a client still there (for a compaction, the summary Claude Code adopts). */
+    let summaryOut = false;
+    const forgetCompaction = (): void => {
+      if (!inSession || !prompting || summaryOut || !key || !session?.sessionId) return;
+      store.update(key, session.sessionId, { historyDigest: null, chain: undefined, compacted: undefined });
+    };
     try {
       if (!cli) throw Object.assign(new Error("agy not found"), { code: "ENOENT" });
       if (lockKey && compaction) {
@@ -1139,7 +1151,10 @@ export class AntigravityAgentAdapter {
         onDone: () => reply.endStep(),
       });
       const end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; });
-      if (end.kind !== "done") markInterrupted();
+      if (end.kind !== "done") {
+        markInterrupted();
+        forgetCompaction();
+      }
       if (end.kind === "cancelled") {
         if (end.settled && session.alive) this.pool.done(key, session);
         else this.pool.kill(key, session);
@@ -1160,8 +1175,11 @@ export class AntigravityAgentAdapter {
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
       const handed = handedTokens(blocks);
       const shown = contextUsage(session.used, reply.text, before + handed, handed);
+      // A client that left as agy finished never gets the summary: not compacted, as if cut.
+      if (signal.aborted) forgetCompaction();
+      else summaryOut = true;
       reply.done(shown);
-      if (inSession && key && compactFrom) {
+      if (inSession && key && compactFrom && summaryOut) {
         // Claude Code has its summary; now agy compacts its own context (`/compact`, measured on agy
         // 1.5.27: no text, the session goes on and remembers). The conversation's next turn, whose
         // history is that summary and the turns it left out, continues this session (`compacted`).
@@ -1193,7 +1211,10 @@ export class AntigravityAgentAdapter {
         note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {
-      if (prompting) markInterrupted();
+      if (prompting) {
+        markInterrupted();
+        forgetCompaction();
+      }
       if (session) {
         // A setup request agy never answered (stalled, or the client left while it waited) leaves the
         // process in a state nobody knows: it is stopped and the conversation loses its live session

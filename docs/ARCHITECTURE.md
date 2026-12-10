@@ -2870,7 +2870,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the next turn continues it (logged `/compact failed after the summary (…); the session goes on
   uncompacted`). One that does not settle within `settleMs` is stopped; what that session holds is then
   unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`) and the next
-  turn replays.
+  turn replays. **A summary Claude Code never gets** — the client leaves (or agy fails) while it
+  streams, or right as agy finishes — runs no `/compact`, and since the session now holds a summary
+  request and part of an answer that no history will carry, its record is cleared the same way
+  (`forgetCompaction`; the in-session compaction is otherwise never claimed). **Precompute:** Claude
+  Code may write a summary ahead and never adopt it (`trigger: 'precompute'`; the mod skips the idle
+  one for agy sessions, §3b). The router cannot tell such a request from a real one: the class header
+  only names the query source (`compaction`, §3c), the prompt is Claude Code's same summary prompt, and
+  the trigger is only in the mod's `session.compact` event (read from the code, not measured on the
+  wire). So an in-turn precompute
+  that is never adopted still compacts the session (its record keeps the digest, so the next turn,
+  whose history is not compacted, continues that session with agy's context compacted).
   **The next turn** continues that session without replay (log `… after agy's compaction`) when its
   history opens with Claude Code's summary message containing that opening and the turns after it chain
   from `base` to `expect` (`continuesCompaction`), i.e. exactly the kept-verbatim turns; a summary that
