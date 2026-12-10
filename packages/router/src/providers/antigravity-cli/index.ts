@@ -43,7 +43,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, commandDetail, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
+  agyBrainDir, agySteps, attachedNote, attachments, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -997,6 +997,26 @@ const CARRY_ON = "Carry on with your task where you left off. Your previous turn
 /** How a continued session is told a mid-turn message of the person's that never reached it (`Binding.steerPending`). */
 export const STEER_UNTOLD = "The person added while you were working (it did not reach you before your turn was interrupted): ";
 
+/** Where documents the person attached are put for agy to read: the router host's temp folder, owner-only. */
+export const ATTACHMENTS_DIR = path.join(os.tmpdir(), "clauderipple-agy-attachments");
+
+/**
+ * Puts attached documents on disk for agy (`attachments`), named by their content's hash (the same
+ * document is one file), readable by the router's user only. Returns their paths.
+ */
+export function saveDocuments(documents: readonly { mediaType: string; data: Buffer }[], dir = ATTACHMENTS_DIR): string[] {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return documents.map((document) => {
+    const file = path.join(dir, `${crypto.createHash("sha256").update(document.data).digest("hex").slice(0, 24)}${documentExtension(document.mediaType)}`);
+    if (!fs.existsSync(file)) {
+      const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(temp, document.data, { mode: 0o600, flag: "wx" });
+      fs.renameSync(temp, file);
+    }
+    return file;
+  });
+}
+
 /**
  * What agy is told for Claude Code's "send now" resend of a turn that was cut: only the words the person
  * added (the session holds the rest), and, in the router's words, that the turn was cut.
@@ -1537,7 +1557,25 @@ export class AntigravityAgentAdapter {
       this.log.info(`agy ${this.name}: the person did not approve agy's plan and said nothing more; the turn ends, agy not run`);
       return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's plan not approved; nothing to tell agy, agy not run" };
     }
-    const task = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
+    // A new message of the person's: its `@` files and documents go to agy as paths on this host, in the
+    // router's words; one agy cannot take is refused, by name, before anything runs.
+    const fresh = !resume && !who.compaction && !planTask && !answered && !relayed && !taskResults.length && !noticed;
+    const attached = fresh ? attachments(json.messages) : undefined;
+    if (attached?.unsupported.length) {
+      return this.refuse(res, 400, "invalid_request_error",
+        `Antigravity agent: ${attached.unsupported.join(", ")} cannot be handed to Antigravity, so nothing was run. Remove it, or save it as a file and reference it with @.`,
+        "unsupported attachment");
+    }
+    const attachedPaths = [...(attached?.files ?? [])];
+    if (attached?.documents.length) {
+      try {
+        attachedPaths.push(...saveDocuments(attached.documents));
+      } catch (error) {
+        return this.refuse(res, 500, "api_error", `Antigravity agent: the attached document could not be saved for Antigravity (${detailOf(error)}), so nothing was run.`, "attachment not saved");
+      }
+    }
+    const base = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
+    const task = attachedPaths.length ? [base, attachedNote(attachedPaths)].filter(Boolean).join("\n\n") : base;
     if (!task && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
     // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in

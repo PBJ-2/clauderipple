@@ -8,10 +8,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import crypto from "node:crypto";
 import {
   AgentProgress,
   AgyPool,
   AntigravityAgentAdapter,
+  ATTACHMENTS_DIR,
   agyEnvironment,
   answeredTask,
   classifyAgyFailure,
@@ -2989,6 +2991,34 @@ test("a session on another computer (a remote SSH host) is refused even when the
     assert.equal(sessionPlatform([{ type: "text", text: "# Environment\n - Primary working directory: /w\n - Platform: linux\n - Shell: bash" }]), "linux");
     const local = await serve(adapter, on(process.platform));
     assert.equal(local.status, 200, local.text);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an @ file and an attached PDF reach agy as paths on the host, in the router's words; an attachment agy cannot take is refused by name (audit 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const pdf = Buffer.from("%PDF-1.4 test");
+  try {
+    const message = { role: "user", content: [
+      { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: {"file_path":"${cwd}/notes.md"}\n</system-reminder>` },
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") }, title: "report" },
+      { type: "text", text: "summarise these" },
+    ] };
+    const served = await serve(adapter, request(cwd, [message]));
+    assert.equal(served.status, 200, served.text);
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    const saved = path.join(ATTACHMENTS_DIR, `${crypto.createHash("sha256").update(pdf).digest("hex").slice(0, 24)}.pdf`);
+    assert.equal(told, `summarise these\n\nThe person attached these files. Read them from disk:\n- ${cwd}/notes.md\n- ${saved}`);
+    assert.deepEqual(fs.readFileSync(saved), pdf);
+    assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+    assert.doesNotMatch(told, /Read tool/, "Claude Code's note never reaches agy");
+    const before = agyLog().length;
+    const refused = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: "look" }, { type: "document", source: { type: "url", url: "https://example.com/x.pdf" } }] }]));
+    assert.equal(refused.status, 400);
+    assert.match(refused.text, /a document \(url source\) cannot be handed to Antigravity/);
+    assert.equal(agyLog().length, before, "agy not run");
   } finally {
     await pool.close();
   }

@@ -1060,6 +1060,63 @@ function acpImage(block: Block): AcpImage | undefined {
 }
 
 /** The newest user message's images, as ACP image blocks (base64 sources only). */
+/** What the newest user message attaches besides its text and images (`attachments`). */
+export type Attachments = {
+  /** Files the person referenced (`@file`): their paths on the session's host. */
+  files: string[];
+  /** Documents attached whole (a PDF): their bytes, to be put on disk for agy. */
+  documents: { mediaType: string; data: Buffer; title?: string }[];
+  /** Attachments agy cannot be handed, each named for the person. */
+  unsupported: string[];
+};
+
+// Claude Code's own note for a file the person referenced with `@`: the read it made for them, in a
+// reminder of its own. Only the path is taken from it; its words never reach agy.
+const FILE_REFERENCE = /<system-reminder>\s*Called the Read tool with the following input: (\{[^\n]*\})\s*<\/system-reminder>/g;
+
+/**
+ * The newest user message's attachments other than images: `@` file references (the path Claude Code's
+ * note names), documents (`document` blocks: base64 or plain text), and any other block a person's
+ * message can carry that agy cannot take, named (audit 2026-12-11: a PDF and `@` files were dropped
+ * without a word, the file note being stripped with Claude Code's reminders).
+ */
+export function attachments(messages: unknown): Attachments {
+  const out: Attachments = { files: [], documents: [], unsupported: [] };
+  const at = newestUserIndex(messages);
+  if (at < 0) return out;
+  for (const block of blocksOf((messages as Message[])[at]!.content) as (Block & { source?: { type?: unknown; media_type?: unknown; data?: unknown }; title?: unknown })[]) {
+    if (block.type === "text" && typeof block.text === "string") {
+      for (const match of block.text.matchAll(FILE_REFERENCE)) {
+        try {
+          const file = (JSON.parse(match[1]!) as { file_path?: unknown }).file_path;
+          if (typeof file === "string" && path.isAbsolute(file) && !out.files.includes(file)) out.files.push(file);
+        } catch { /* not a reference */ }
+      }
+    } else if (block.type === "document") {
+      const source = block.source;
+      const title = typeof block.title === "string" && block.title.trim() ? block.title.trim() : undefined;
+      if (source?.type === "base64" && typeof source.data === "string" && typeof source.media_type === "string") {
+        out.documents.push({ mediaType: source.media_type, data: Buffer.from(source.data, "base64"), ...(title ? { title } : {}) });
+      } else if (source?.type === "text" && typeof source.data === "string") {
+        out.documents.push({ mediaType: "text/plain", data: Buffer.from(source.data, "utf8"), ...(title ? { title } : {}) });
+      } else out.unsupported.push(title ? `the document "${title}"` : `a document (${typeof source?.type === "string" ? source.type : "unknown"} source)`);
+    } else if (typeof block.type === "string" && !["text", "image", "tool_result", "tool_use", "thinking", "redacted_thinking"].includes(block.type)) {
+      out.unsupported.push(`an attachment of type ${block.type}`);
+    }
+  }
+  return out;
+}
+
+/** The file name extension for a document's media type: what agy reads it as. */
+export function documentExtension(mediaType: string): string {
+  return mediaType === "application/pdf" ? ".pdf" : mediaType.startsWith("text/") ? (mediaType === "text/markdown" ? ".md" : ".txt") : ".bin";
+}
+
+/** The router's words telling agy which files the person attached, by their paths on this host. */
+export function attachedNote(paths: readonly string[]): string {
+  return `The person attached ${paths.length === 1 ? "this file" : "these files"}. Read ${paths.length === 1 ? "it" : "them"} from disk:\n${paths.map((file) => `- ${file}`).join("\n")}`;
+}
+
 export function taskImages(messages: unknown): AcpImage[] {
   const at = newestUserIndex(messages);
   if (at < 0) return [];
