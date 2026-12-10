@@ -836,7 +836,7 @@ export function eagerDelegation(json: { messages?: unknown }): EagerDelegation |
 /** Per-turn orchestrator directive handed to `agy` while ClaudeRipple eager delegation is on. */
 export function eagerDelegationPrompt(eager: EagerDelegation): string {
   const prefix = eager.mode ? `ClaudeRipple mode ${eager.mode}` : "ClaudeRipple";
-  return `[${prefix}: delegate everything except judgment and final review to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for parallel independent tasks).]`;
+  return `[${prefix}: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself.]`;
 }
 
 const PRIMARY_CWD = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/gm;
