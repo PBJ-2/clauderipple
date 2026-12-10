@@ -1734,6 +1734,19 @@ test("a silent turn whose finished answer is in agy's transcript ends normally w
   }
 });
 
+test("a recovered answer whose file link was rewritten as it streamed adds only its unsent part", async () => {
+  const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
+  const cwd = workdir();
+  try {
+    const finished = await serve(adapter, request(cwd, [user("finished silently with a link")], { stream: true }));
+    assert.equal(finished.status, 200, finished.text);
+    assert.equal(answer(finished.text), "See [the notes](docs/a.md). Here is the full final answer.", "the link rewritten once, the answer not repeated");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("a silent turn never gets the previous turn's finished answer from agy's transcript", async () => {
   const { adapter, pool } = planRig({ watchdogMs: 300, settleMs: 150 });
   const cwd = workdir();

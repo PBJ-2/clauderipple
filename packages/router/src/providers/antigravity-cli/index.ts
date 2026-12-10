@@ -258,6 +258,8 @@ function errorBody(type: string, message: string): string {
 class Reply {
   /** The text streamed so far (rewritten links included), without the tail a possible link still holds back. */
   private streamed = "";
+  /** Everything pushed, as it came (links not rewritten). */
+  private raw = "";
   /** Rewrites the answer's links into the folder to Claude's own form (links.ts); none for a compaction's summary. */
   private readonly links: LinkRewriter | undefined;
   bytes = 0;
@@ -346,9 +348,18 @@ class Reply {
     return this.streamed + (this.links?.pending ?? "");
   }
 
+  /**
+   * The answer's text as agy wrote it, before its links were rewritten: what a text agy recorded itself
+   * (its transcript's finished answer) is compared with.
+   */
+  get rawText(): string {
+    return this.raw;
+  }
+
   /** The answer's own text. */
   push(piece: string): void {
     if (!piece) return;
+    this.raw += piece;
     // The answer's text took the step away.
     this.onStep?.(null);
     this.say(this.links ? this.links.feed(piece) : piece);
@@ -3427,7 +3438,8 @@ export class AntigravityAgentAdapter {
           const late = event === "timeout" && session.sessionId ? finishedAnswer(this.brain, session.sessionId, launchedMark) : undefined;
           if (late !== undefined) {
             flush();
-            const rest = unstreamed(reply.text, late);
+            // Compared as agy wrote both: what went out had its links rewritten, the transcript's answer has not.
+            const rest = unstreamed(reply.rawText, late);
             this.log.warn(`agy ${this.name}: agy silent ${Math.round(this.timings.watchdogMs / 1000)}s, but its transcript holds its finished answer (${rest.length} of ${late.trim().length} chars not yet sent); the turn ends with it`);
             // A whole answer after other text of the turn starts on a paragraph of its own.
             if (rest) say(rest === late.trim() && reply.text.trim() ? `\n\n${rest}` : rest);

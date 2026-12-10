@@ -1323,20 +1323,24 @@ async function plainAgent() {
             })();
             break;
           }
-          case "finished silently": {
+          case "finished silently":
+          case "finished silently with a link": {
             // agy records its finished answer in its brain transcript (a background task still RUNNING),
             // streams only its start, and never ends the prompt (2026-12-09, brain ac87b8e7 step 144).
+            // "with a link": the answer opens with a link to a file in the session's folder, which the
+            // router rewrites in what it streams.
             const logs = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id, ".system_generated", "logs");
             fs.mkdirSync(logs, { recursive: true });
             const at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+            const lead = scenario === "finished silently with a link" ? `See [the notes](${path.join(current.cwd, "docs", "a.md")}). ` : "";
             const steps = [
               { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
               { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "", tool_calls: [{ name: "run_command" }] },
               { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "RUNNING", created_at: at, content: "Tool is running as a background task with task id task-2" },
-              { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "Here is the full final answer." },
+              { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: `${lead}Here is the full final answer.` },
             ];
             fs.writeFileSync(path.join(logs, "transcript_full.jsonl"), steps.map((step) => JSON.stringify(step)).join("\n") + "\n");
-            chunk("Here is the");
+            chunk(`${lead}Here is the`);
             break;
           }
           case "delegate workers then steer": {
