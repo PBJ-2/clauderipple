@@ -2665,7 +2665,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           if (activeRaw.length > 1) { sendJson(res, 400, { error: "invalid active list" }); return; }
           const activeIds = activeRaw[0] ? activeRaw[0].split(",").filter(Boolean) : [];
           if (activeIds.length > 32 || activeIds.some((id) => !jobIdOk(id))) { sendJson(res, 400, { error: "invalid active list" }); return; }
-          sendJson(res, 200, bridge.poll(session, activeIds));
+          // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
+          sendJson(res, 200, bridge.native.has(session) ? { ...bridge.poll(session, activeIds), native: bridge.native.list(session) } : bridge.poll(session, activeIds));
           return;
         }
         if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }

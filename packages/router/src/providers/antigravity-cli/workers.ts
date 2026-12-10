@@ -19,6 +19,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
+import { NativeSubagentWatch } from "./native-subagents.ts";
 
 export const WORKER_MCP_NAME = "ripple";
 export const WORKER_TOOL_SINGLE = "delegate_worker";
@@ -134,6 +135,8 @@ export class WorkerBridge {
   private readonly lastSeen = new Map<string, number>();
   private readonly cancelled = new Map<string, Map<string, number>>();
   private closed = false;
+  /** agy's own subagents per Claude Code session, listed with the mod's poll (native-subagents.ts). */
+  readonly native = new NativeSubagentWatch();
 
   constructor(options: WorkerBridgeOptions = {}) {
     this.opts = { ...DEFAULT_BRIDGE_OPTIONS, ...options };
@@ -399,8 +402,17 @@ export class WorkerBridge {
 
 // ---- Loopback HTTP MCP server for `agy acp` ----------------------------------------------------
 
-const WORKER_MCP_INSTRUCTIONS = [
-  "All delegation in this session goes through these tools: they follow the worker rules the person set. Do not start subagents of your own (`invoke_subagent`); they are refused here.",
+/**
+ * What agy is told of its own subagents (`invoke_subagent`, ARCHITECTURE §4d-iii "Native
+ * subagents"): refused by the router's guard unless the provider allows them (`nativeSubagents`).
+ * Allowed, the person's workers still come first; agy's own are for when the person asks for them.
+ */
+const DELEGATION_LINE = {
+  refused: "All delegation in this session goes through these tools: they follow the worker rules the person set. Do not start subagents of your own (`invoke_subagent`); they are refused here.",
+  allowed: "Delegate through these tools first: they follow the worker rules the person set. Your own subagents (`invoke_subagent`) are allowed in this session; start them only when the person asks for them.",
+} as const;
+
+const WORKER_MCP_INSTRUCTIONS_REST = [
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
   "If a worker call returns entries with `status: running` and a `job_id`, call `wait_workers` with those `job_ids` to keep waiting for their results.",
@@ -408,6 +420,11 @@ const WORKER_MCP_INSTRUCTIONS = [
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
 ].join("\n");
+
+/** The worker MCP server's instructions, with agy's own subagents refused or allowed. */
+export function workerMcpInstructions(nativeSubagents = false): string {
+  return `${nativeSubagents ? DELEGATION_LINE.allowed : DELEGATION_LINE.refused}\n${WORKER_MCP_INSTRUCTIONS_REST}`;
+}
 
 const SINGLE_WORKER_SCHEMA = {
   type: "object",
@@ -463,6 +480,18 @@ const WORKER_MCP_TOOLS = [
     },
   },
 ] as const;
+
+/**
+ * The worker MCP server's tools. With agy's own subagents allowed (`nativeSubagents`) the delegating
+ * tools are preferred to them rather than the only way.
+ */
+export function workerMcpTools(nativeSubagents = false): readonly Record<string, unknown>[] {
+  if (!nativeSubagents) return WORKER_MCP_TOOLS;
+  return WORKER_MCP_TOOLS.map((tool) => ({
+    ...tool,
+    description: tool.description.replace("Use this, not a subagent of your own", "Prefer this to a subagent of your own").replace("Use this, not subagents of your own", "Prefer this to subagents of your own"),
+  }));
+}
 
 function parseWorkerSpec(raw: unknown, cwd: string | undefined): { spec: WorkerSpec } | { error: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "Worker arguments must be an object." };
@@ -554,10 +583,13 @@ export type WorkerMcpHandle = {
 /**
  * Open a per-`AgySession` loopback HTTP MCP server advertising `delegate_worker`,
  * `delegate_workers`, and `wait_workers`. Stays alive across warm turns on the same `AgySession`
- * and closes when the session closes or is killed.
+ * and closes when the session closes or is killed. `nativeSubagents`: the process may start agy's
+ * own subagents (no guard), which the instructions and tool descriptions then allow.
  */
-export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string; waitMs?: number }): Promise<WorkerMcpHandle> {
+export async function openWorkerMcp(options: { bridge: WorkerBridge; session: string; cwd?: string; waitMs?: number; nativeSubagents?: boolean }): Promise<WorkerMcpHandle> {
   const { bridge, session, cwd } = options;
+  const instructions = workerMcpInstructions(options.nativeSubagents);
+  const tools = workerMcpTools(options.nativeSubagents);
   const waitMs = options.waitMs ?? DEFAULT_MCP_WAIT_MS;
   const endpoint = `/${crypto.randomUUID()}`;
   let currentTurn: WorkerMcpTurn | undefined;
@@ -602,7 +634,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
               protocolVersion: "2025-11-25",
               capabilities: { tools: {} },
               serverInfo: { name: "clauderipple-workers", version: VERSION },
-              instructions: WORKER_MCP_INSTRUCTIONS,
+              instructions,
             },
           });
           return;
@@ -611,7 +643,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           send({ result: {} });
           return;
         case "tools/list":
-          send({ result: { tools: WORKER_MCP_TOOLS } });
+          send({ result: { tools } });
           return;
         case "tools/call": {
           const name = parsed.params?.name;

@@ -569,6 +569,14 @@ async function plainAgent() {
             update({ sessionUpdate: "usage_update", used: 140, size: sizes[current.model] });
             done({ inputTokens: 100, cachedReadTokens: 40, outputTokens: 7, totalTokens: 147 });
             break;
+          case "native subagent":
+            // agy starts a subagent of its own, as agy 1.5.28 reports it (measured 2026-12-10): a
+            // tool_call named invoke_subagent, completed ~20 ms later with no content.
+            update({ sessionUpdate: "tool_call", toolCallId: "t60", title: "Run invoke_subagent", name: "invoke_subagent", kind: "other", status: "in_progress", rawInput: { Prompt: "Count the lines of a.txt.", Role: "File Counter", TypeName: "self" } });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "t60", title: "Run invoke_subagent", name: "invoke_subagent", kind: "other", status: "completed", rawInput: { Prompt: "Count the lines of a.txt.", Role: "File Counter", TypeName: "self" } });
+            chunk("The subagent reported 3 lines.");
+            done();
+            break;
           case "tool then think":
             // A command runs to completion, then agy reasons silently before it answers.
             update({ sessionUpdate: "tool_call", toolCallId: "t12", title: "Run npm test", kind: "execute", status: "in_progress" });

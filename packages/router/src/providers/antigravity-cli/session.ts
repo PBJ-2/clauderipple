@@ -84,6 +84,11 @@ export type StartOptions = {
    * refuses agy's own subagents. Absent, plain `agy acp`.
    */
   guard?: string;
+  /**
+   * The provider allows agy's own subagents (`nativeSubagents`): started without the guard, and what
+   * agy is told of delegation says so (ARCHITECTURE §4d-iii "Native subagents").
+   */
+  nativeSubagents?: boolean;
 };
 
 /** What `nearestLevel` clamps against: agy's thought levels in order. */
@@ -149,6 +154,10 @@ export class AgySession {
   private readonly setupMs: number;
   /** This process's `AGY_TURN_ENV` value: the turn it runs, as what agy runs can name it. */
   readonly turnId: string;
+  /** agy's own subagents may run in this process (`StartOptions.nativeSubagents`). */
+  nativeSubagents = false;
+  /** The Claude Code session this process's turns are for, whose agents panel lists agy's own subagents. */
+  owner: string | undefined;
 
   private constructor(cwd: string, child: ChildProcess, conn: Connection, setupMs: number, turnId: string) {
     this.cwd = cwd;
@@ -251,6 +260,7 @@ export class AgySession {
       .onNotification("session/update", ({ params }) => session?.notified(params));
     const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
     session = new AgySession(cwd, child, conn, setupMs, turnId);
+    session.nativeSubagents = options.nativeSubagents === true;
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
     child.once("error", (error) => conn.close(error));
