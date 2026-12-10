@@ -169,12 +169,15 @@ export class AgyPool {
    * is let go at once (its agy cancelled), and the signals are forgotten. So is a turn whose steer point
    * is out, waiting for a result Claude Code no longer sends: agy is cancelled now, not at the point's
    * deadline, and the conversation as Claude Code holds it continues the session (as at that deadline).
+   * Any other card agy's turn waits behind (its task list, a question, a plan, a permission, a relayed
+   * call) is withdrawn the same way: with Claude, a stop ends the turn whatever is on screen, so agy's
+   * prompt and its workers are cancelled now, not left working behind the card until its deadline.
    */
   steerStop(key: string): Promise<void> | undefined {
     this.steers.delete(key);
     const open = this.questions.get(key);
     if (open?.held) return open.abandon("the person stopped the turn", false);
-    if (open?.steerPoint) return open.abandon("the person stopped the turn", true);
+    if (open) return open.abandon("the person stopped the turn", true);
     return undefined;
   }
 

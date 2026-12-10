@@ -3523,6 +3523,26 @@ test("a task list card dropped for want of its result leaves the turn active whi
   }
 });
 
+test("a Stop while agy's task list card is out cancels agy's prompt at once, not after the card's wait", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0, questionMs: 30_000 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, appTasking(cwd, [user("task list then build")]));
+    assert.equal(stopReason(first.text), "tool_use");
+    const key = conversationKey("agy", "main\0s-1");
+    assert.ok(pool.questions.get(key), "the task card is open");
+    const started = Date.now();
+    assert.notEqual(pool.steerStop(key), undefined, "the stop reached the open task card");
+    assert.ok(await until(() => pool.turns.size === 0), "the turn ended");
+    assert.ok(Date.now() - started < 3_000, "no wait for the card's deadline");
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"), "agy's prompt was cancelled");
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.ok(!agyLog().some((e) => (e as { buildDone?: boolean }).buildDone), "agy did not go on working behind the card");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task call Claude Code refuses holds back only itself: the other entries' statuses still go out", async () => {
   // The default gap: the first list, then the final one. Claude Code refuses the whole first card, then
   // every create of "Create b.txt"; the final list's creates and their statuses must still reach it.
