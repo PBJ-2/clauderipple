@@ -793,6 +793,45 @@ test("a compaction the bound session holds is written in that session, agy compa
   }
 });
 
+test("a compaction of all of it that keeps agy's last reply after the summary continues the session; an edited kept reply still replays (2026-12-10, session d81e58f0)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    const second = await serve(adapter, request(cwd, [...h1, user("again")]));
+    const h2 = [...h1, user("again"), assistant(answer(second.text))];
+    // Claude Code summarises all of it (agy's own /compact)…
+    const compact = await serve(adapter, request(cwd, [...h2, user(COMPACT_INSTRUCTION)], { stream: true }), { who: { session: "s-1", compaction: true } });
+    assert.match(compact.outcome.note, /agy's own \/compact wrote the summary/);
+    // …and Claude Code 2.1.341 still keeps the last reply verbatim after the summary, the person's next
+    // message after it: [summary, that reply, next] (the captured requests' shape).
+    const kept = [user(summaryMessage(answer(compact.text))), assistant(answer(second.text))];
+    const third = await serve(adapter, request(cwd, [...kept, user("next")]));
+    const three = info(third.text);
+    assert.deepEqual([three.sessionId, three.replay, three.compacted], [one.sessionId, false, 1]);
+    assert.match(third.outcome.note, /continuing warm session after agy's compaction /);
+    assert.equal(prompts().at(-1)!.prompt, "next", "agy is told only the new message");
+  } finally {
+    await pool.close();
+  }
+  // The same, but the kept reply is not the one agy gave: replayed.
+  const edited = rig();
+  try {
+    const first = await serve(edited.adapter, request(cwd, [user("hello")]), { who: { session: "s-2" } });
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    const compact = await serve(edited.adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)], { stream: true }), { who: { session: "s-2", compaction: true } });
+    assert.match(compact.outcome.note, /agy's own \/compact wrote the summary/);
+    const kept = [user(summaryMessage(answer(compact.text))), assistant("an answer agy never gave")];
+    const next = await serve(edited.adapter, request(cwd, [...kept, user("next")]), { who: { session: "s-2" } });
+    assert.equal(info(next.text).replay, true);
+    assert.match(next.outcome.note, /replaying/);
+  } finally {
+    await edited.pool.close();
+  }
+});
+
 test("an in-session compaction reopens a conversation's closed session; the compacted conversation then continues it after a router restart", async () => {
   const cwd = workdir();
   const first = rig();

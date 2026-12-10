@@ -2059,7 +2059,7 @@ export class AntigravityAgentAdapter {
         // (that summary, then the turns it left out) is the one the session holds. A summary that kept
         // no earlier turn arrives joined with the person's message: agy is told only theirs.
         const opening = binding?.compacted && !work.history.length ? compactedOpening(json.messages) : undefined;
-        if (binding && !resuming && binding.compacted && binding.cwd === cwd && binding.historyDigest !== null && continuesCompaction(opening ? [opening.summary] : work.history, binding.compacted)) {
+        if (binding && !resuming && binding.compacted && binding.cwd === cwd && binding.historyDigest !== null && continuesCompaction(opening ? [opening.summary] : work.history, binding.compacted, binding.chain)) {
           afterCompaction = " after agy's compaction";
           openingTask = opening?.task;
         }

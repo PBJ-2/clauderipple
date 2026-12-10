@@ -459,12 +459,25 @@ export type CompactionMark = {
  * Whether `history` is Claude Code's conversation after the compaction `mark` records: it opens with
  * Claude Code's summary message carrying that summary, and the turns after it are exactly the ones the
  * summary left out (kept verbatim), so the agy session already holds all of it.
+ *
+ * Claude Code may also keep, after the summary, the most recent turns the summary covered: 2.1.341
+ * kept the last assistant reply after a summary of the whole conversation (session d81e58f0,
+ * 2026-12-10, twice: `[summary, that reply, the person's next message]`), and the turns were read as
+ * new, so the session agy had just compacted was replayed. Such an overlap is the last `k` turns of
+ * the summarised part itself: their links from the record's prefix digest `k` turns before `base`
+ * (`chain`, the record's `chainTail`) must give `base` exactly, so an edited turn still fails.
  */
-export function continuesCompaction(history: readonly Turn[], mark: CompactionMark): boolean {
+export function continuesCompaction(history: readonly Turn[], mark: CompactionMark, chain: readonly string[] = []): boolean {
   const first = history[0];
   if (!first || first.role !== "user" || !COMPACTED.test(first.text) || !mark.head) return false;
   if (!collapse(first.text).includes(mark.head)) return false;
-  return chainOf(history.slice(1), mark.base) === mark.expect;
+  const after = history.slice(1);
+  if (chainOf(after, mark.base) === mark.expect) return true;
+  const at = chain.lastIndexOf(mark.base);
+  for (let k = 1; at >= 0 && k <= Math.min(at, after.length); k++) {
+    if (chainOf(after.slice(0, k), chain[at - k]) === mark.base && chainOf(after.slice(k), mark.base) === mark.expect) return true;
+  }
+  return false;
 }
 
 /**
