@@ -3439,6 +3439,25 @@ test("agy's question behind an unanswered task list card: a late result brings t
   }
 });
 
+test("a task list card dropped for want of its result leaves the turn active while agy still works: a restart waits for it", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0, taskCardMs: 100, questionMs: 300 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, appTasking(cwd, [user("task list then build")]));
+    assert.equal(stopReason(first.text), "tool_use");
+    // Past the card's wait, agy's build still runs.
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!agyLog().some((e) => (e as { buildDone?: boolean }).buildDone));
+    assert.deepEqual([restartReport([...pool.turns], null, Date.now()).agyTurns, [...pool.turns].map((turn) => !!turn.waiting)], [1, [false]]);
+    // agy's prompt over, nothing more of agy's to wait for: the restart may go ahead, and the turn is let go.
+    assert.ok(await until(() => [...pool.turns].some((turn) => turn.waiting)), "agy's prompt over");
+    assert.ok(agyLog().some((e) => (e as { buildDone?: boolean }).buildDone));
+    assert.ok(await until(() => pool.turns.size === 0), "the turn was let go");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task call Claude Code refuses holds back only itself: the other entries' statuses still go out", async () => {
   // The default gap: the first list, then the final one. Claude Code refuses the whole first card, then
   // every create of "Create b.txt"; the final list's creates and their statuses must still reach it.

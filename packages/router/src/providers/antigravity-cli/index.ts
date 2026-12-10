@@ -2464,13 +2464,14 @@ export class AntigravityAgentAdapter {
           // Code — its prompt over, or a question, permission request or app tool call of its queued behind
           // the card, which only the card's result lets out — the turn is let go after as long as a
           // question waits: nothing else would ever end it (red-team round 2, 2026-12-10: a question asked
-          // after the card held agy's prompt open, and the turn with it, for good). A turn left so lets a
-          // graceful restart go ahead.
+          // after the card held agy's prompt open, and the turn with it, for good). Only then may a
+          // graceful restart go ahead, and not for an app call, which is work in flight: while agy works,
+          // the turn is active (red-team round 2: the timeout alone let a restart cut a running build).
           if (asked.listOnly) {
             this.log.warn(`agy ${this.name}: no result for agy's task list card (${toolUseId}) in ${Math.round(waitMs / 1000)} s; the card is dropped and agy's turn goes on`);
-            turn.waiting = true;
             void (asked.stuck?.() ?? asked.ended.then(() => "over" as const)).then((why) => {
               if (woken) return;
+              if (why !== "app") turn.waiting = true;
               const what = why === "over" ? "agy's prompt over" : why === "person" ? "agy's question or permission request waiting behind it" : "agy's call to the app's tools waiting behind it";
               this.log.warn(`agy ${this.name}: agy can go no further until the task list card (${toolUseId}) is answered (${what}); its turn is let go in ${Math.round(this.timings.questionMs / 60_000)} min if no result comes`);
               lateDrop = setTimeout(() => void pending.abandon(`no result for the task list card, and ${what} for ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);

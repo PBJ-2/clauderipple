@@ -25,6 +25,9 @@ export type AgyTurnInfo = {
    * Set while the turn waits for the person to answer agy's question, plan or permission card in Claude
    * Code (2026-12-10): agy is not working, and nobody may answer for up to 30 minutes. Never set for a
    * call of agy's to the Claude app's tools: Claude Code is running it and agy's turn goes on after it.
+   * Nor for the app's task list card whose result did not come while agy still works (a long build):
+   * only once agy's prompt is over, or its question or permission request waits behind that card
+   * (red-team round 2, 2026-12-10).
    */
   waiting?: boolean;
 };

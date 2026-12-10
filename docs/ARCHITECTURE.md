@@ -3346,7 +3346,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   over, or a question, permission request or app tool call of its queued behind the card (asked after
   the card went out) — the turn is let go after `questionMs`: agy's question holds its prompt open, so
   waiting for the prompt's end alone held the turn for good (red-team round 2, 2026-12-10). `turn.waiting`
-  turns true at the timeout (a graceful restart may go ahead). A result after a router restart
+  turns true only then, and not for an app tool call (work in flight): while agy still works (a long
+  build) the turn counts as active and a graceful restart waits for it (red-team round 2: setting it at
+  the timeout let a restart cut agy mid-build). A result after a router restart
   (no turn waits) resumes the interrupted agy session told, in the router's words, "Carry on with your
   task where you left off. …" (`CARRY_ON`). The replay transcript ignores these cards.
 - **Plan approval (2026-12-10, `cards.ts`).** agy's plan goes out as **Claude Code's own plan approval
@@ -3832,7 +3834,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   for its whole 30 minutes, and nothing is lost by cutting it — the pool's close withdraws the
   question, and the answer given after the restart reaches the same agy session as text. The same holds
   for a plan or permission card; never for an app-tool call ("App tools"), which counts as an active
-  turn: Claude Code is running the tool and agy's turn goes on after it (red-team 2026-12-10). The drain's
+  turn: Claude Code is running the tool and agy's turn goes on after it (red-team 2026-12-10). An
+  unanswered `update_plan` card counts as active while agy still works, and as waiting only once agy can
+  go no further without its result ("Task list"; red-team round 2, 2026-12-10). The drain's
   log phrase names such a turn "(waiting for the person's answer)". Updates do not wait: the installer's restart (`install`, which
   `update` and the router's auto-update run) never did, and the menu-bar app runs `restart --force`
   for its update, its failure recovery and its "Restart router" item, because it shows the CLI's
