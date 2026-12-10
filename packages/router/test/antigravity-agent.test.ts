@@ -3748,15 +3748,31 @@ test("a permission mode switched while a card is open is agy's before its turn g
     const auto = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card3.text), answeredResult(use3!.id, [[lsQuestion(cwd), "Allow once"]])]), { who: asPerson("s-2", "auto") });
     assert.equal(stopReason(auto.text), "end_turn");
     assert.match(answer(auto.text), /ran: allow, allow$/);
-    // No word from the mod, or plan mode, changes nothing: never more allowed than before.
+    // No word from the mod changes nothing: never more allowed than before.
     const before = modesAsked().length;
-    for (const [session, switched] of [["s-3", undefined], ["s-4", "plan"]] as const) {
-      const card4 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson(session, "default") });
-      const [use4] = toolUses(card4.text);
-      const kept = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card4.text), answeredResult(use4!.id, [[lsQuestion(cwd), "Allow once"]])]), { who: asPerson(session, switched) });
-      assert.equal(stopReason(kept.text), "tool_use", "still asks");
-    }
+    const card4 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson("s-3", "default") });
+    const [use4] = toolUses(card4.text);
+    const kept = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card4.text), answeredResult(use4!.id, [[lsQuestion(cwd), "Allow once"]])]), { who: asPerson("s-3") });
+    assert.equal(stopReason(kept.text), "tool_use", "still asks");
     assert.equal(modesAsked().length, before);
+    // A switch into plan mode (red-team 2026-12-10): agy in accept-edits, a command card open, the person
+    // switches to plan mode and denies it. agy goes on in its plan mode, not editing; its next command
+    // still asks the person, and the switch holds for the rest of the turn.
+    for (const [session, report, reminder] of [["s-4", "plan", false], ["s-5", undefined, true]] as const) {
+      const card5 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson(session, "acceptEdits") });
+      const [use5] = toolUses(card5.text);
+      const result = answeredResult(use5!.id, [[lsQuestion(cwd), "Deny"]]) as { role: string; content: unknown[] };
+      // Claude Code's own plan-mode reminder on the result's message, where the mod said nothing.
+      const message = reminder ? { ...result, content: [...result.content, { type: "text", text: "<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet.</system-reminder>" }] } : result;
+      const planned = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card5.text), message]), { who: asPerson(session, report) });
+      assert.equal(modesAsked().at(-1), "plan", "agy is in its plan mode before its turn goes on");
+      assert.equal(stopReason(planned.text), "tool_use", "its next command still asks");
+      const [use6] = toolUses(planned.text);
+      const ended = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card5.text), message, cardMessage(planned.text), answeredResult(use6!.id, [[`Allow Antigravity to run in ${cwd}: pwd?`, "Deny"]])]), { who: asPerson(session, "acceptEdits") });
+      assert.equal(stopReason(ended.text), "end_turn");
+      assert.equal(modesAsked().at(-1), "plan", "a turn in plan mode stays in it");
+    }
+    assert.equal(permissions().slice(-4).join(), "deny,deny,deny,deny");
   } finally {
     await pool.close();
   }

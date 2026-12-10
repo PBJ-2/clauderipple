@@ -3336,8 +3336,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
   any card is open) is agy's before its turn goes on: the request that brings the card's result reports
   the new mode, and agy's ACP mode is set to the same mapping (`default` ↔ `accept-edits`, `auto` once
-  the mode no longer asks) before the result is handed back; no report, a switch into plan mode, or a
-  plan-mode turn changes nothing, and agy refusing the switch leaves its mode, logged (red-team
+  the mode no longer asks) before the result is handed back. **A switch into plan mode** (the mod's
+  report, or Claude Code's plan-mode reminder on the result's request) sets agy's `plan` mode, and the
+  turn stays in it (red-team 2026-12-10, round 2: agy in `accept-edits` with a command card open, the
+  person switched to plan mode and denied the command, and agy went on in `accept-edits`). No report or
+  a plan-mode turn changes nothing, and agy refusing the switch leaves its mode, logged (red-team
   2026-12-10: the mode the running prompt was configured with held for the whole turn). *Card:* each request is one AskUserQuestion
   question, "Allow Antigravity to run: <command>?" (header `Permission`), with agy's options.
   **The person sees exactly what Allow authorizes** (`permissionShown`; red-team 2026-12-10: commands

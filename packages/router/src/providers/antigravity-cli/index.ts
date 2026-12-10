@@ -1951,12 +1951,15 @@ export class AntigravityAgentAdapter {
         watch = this.watchCalls(current, false, onCall);
         // The person may have switched Claude Code's permission mode while the card was open (Shift+Tab):
         // the request that brings the result reports it, and agy's mode follows before its turn goes on
-        // — `default` ↔ `accept-edits`, and `auto` once their mode no longer asks. Plan mode is the plan
-        // card's to leave; no word from the mod, or a switch into plan mode, changes nothing (never more
-        // allowed than before). agy refusing the switch leaves its mode as it was.
+        // — `default` ↔ `accept-edits`, `auto` once their mode no longer asks, and agy's `plan` once they
+        // switched into plan mode (the mod's report, or Claude Code's plan-mode reminder on the request):
+        // a denied command must not leave agy editing (red-team 2026-12-10). Plan mode is the plan card's
+        // to leave, so a turn in it stays in it; no word from the mod changes nothing (never more allowed
+        // than before). agy refusing the switch leaves its mode as it was.
         const personMode = work.who.permissionMode;
-        if (!compaction && mode !== "plan" && !asked.plan && personMode !== undefined && personMode !== "plan") {
-          const wanted: AgyMode = asksPerson() ? agyModeFor(personMode) : "auto";
+        const intoPlan = personMode === "plan" || planModeActive(json);
+        if (!compaction && mode !== "plan" && !asked.plan && (personMode !== undefined || intoPlan)) {
+          const wanted: AgyMode = intoPlan ? "plan" : asksPerson() ? agyModeFor(personMode) : "auto";
           if (wanted !== mode) {
             try {
               await current.configure(agyModel, effort, wanted, signal);
