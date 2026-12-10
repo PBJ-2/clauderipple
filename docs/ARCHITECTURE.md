@@ -2994,9 +2994,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   second `restart --force` or an install runs during it; when the router that answers is no longer the
   one it waited for (`pid` changed: another restart replaced it), it stops without restarting again.
   `--force` skips the wait. A look that fails (no answer, a timeout) is not "no turn": it is looked at
-  again, and after 3 failures in a row the restart goes ahead only when nothing answers the router's
-  `/api/status` either (it is down); a router that answers but whose turns cannot be read is **not**
-  restarted ("! not restarted: … `clauderipple restart --force` restarts anyway", exit 1). A router
+  again, and after 3 failures in a row the restart goes ahead only when the router's admin port
+  **refuses the connection** (`probeListening`: nothing listens, it is down); a router that still takes
+  connections but whose turns cannot be read is **not** restarted ("! not restarted: … `clauderipple
+  restart --force` restarts anyway", exit 1). A status that times out is a slow router, not a down one
+  (round-2 review, 2026-12-10: the check was `/api/status` answering within 3 s, so a router too busy to
+  answer either look was restarted into its turns, on every router version). A router
   from before the endpoint (0.12.75 and earlier) answers a 404, or a 200 that is not its report
   (0.12.75 answers any unknown GET with its dashboard page; non-JSON → `probeRestart` "missing", JSON
   without a numeric `agyTurns` → the same). It is asked what it can say instead
@@ -3010,7 +3013,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   ("the running router … cannot report its Antigravity agent turns … Run `clauderipple restart --force`
   when no Antigravity agent turn is running", exit 1), except one listing no `antigravity-cli` provider
   (nor the retired `agy acp` route): the count (2026-09-11) is older than the agent (2026-12-07), so
-  such a router never ran an agy turn. The CLI of that morning restarted such a router at
+  such a router never ran an agy turn. An older router's `/api/status` can take longer than the 3 s look:
+  once a look has shown an older router, a status that does not answer ("legacy-unknown"), or a failed
+  look at it, is unknown, not a failure that ends the wait. It is looked at again up to the same 30
+  minutes ("could not read the running router's (an older version) model calls in progress; looking
+  again…"); it ends early only when the admin port refuses connections (down: restarted), and still
+  unknown at the cap it is **not** restarted (`agy-unreadable`, the `--force` advice above). The CLI of that morning restarted such a router at
   once and so cut a live turn in the drain. Only `clauderipple restart` waits or refuses: the installer's
   and the app's restarts are unchanged (below). **A restart agy runs (2026-12-10)**
   — the person asks agy to run `clauderipple restart` — used to wait for its own turn, which cannot

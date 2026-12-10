@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { renderUnit, unitName, unitPath, unitOwnership, installAgent, startAgent, restartAgent, stopAgent, removeAgent, agentState } from "../src/systemd.ts";
 import { desktopClaudeCodeDirs, latestDesktopClaude } from "../src/claude-auth.ts";
 import { configLibraryDir } from "../src/picker.ts";
-import { probeRestart, readRestartState, waitForAgyTurns } from "../src/router-state.ts";
+import { probeListening, probeRestart, readRestartState, waitForAgyTurns } from "../src/router-state.ts";
 import { restartRouter } from "../src/supervisor.ts";
 
 const cli = path.resolve(import.meta.dirname, "../src/index.ts");
@@ -324,7 +324,7 @@ test("an older router's 404 or unrecognised 200 is asked its model calls in prog
       "no count and no Antigravity agent provider: a router older than the count, which never ran an agy turn");
     assert.deepEqual(readRestartState(home, () => "missing", undefined, status(1, { acp: { type: "google", url: "agy acp" } })), { agyTurns: 1, pid: 41, turns: "", legacy: true }, "the retired agy acp route ran turns too");
     assert.equal(readRestartState(home, () => "missing", undefined, status(undefined)), "unsupported", "a status without the count cannot say");
-    assert.equal(readRestartState(home, () => "missing", undefined, () => null), null, "a status that does not answer is a failed look");
+    assert.equal(readRestartState(home, () => "missing", undefined, () => null), "legacy-unknown", "an older router's status that does not answer: its calls are unknown");
     assert.equal(readRestartState(home, () => null, undefined, () => { throw new Error("not asked"); }), null, "no answer stays a failed look");
     assert.deepEqual(readRestartState(home, () => ({ agyTurns: 0, pid: 5, turns: "" }), undefined, () => { throw new Error("not asked"); }), { agyTurns: 0, pid: 5, turns: "" });
     // The whole restart against a router that answers the dashboard page: it waits for the calls, then restarts.
@@ -352,6 +352,77 @@ test("an older router's 404 or unrecognised 200 is asked its model calls in prog
     });
     assert.deepEqual([refused, restarted], ["agy-unsupported", 1]);
   } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// Round-2 review (2026-12-10): an older router's /api/status can take longer than the 3 s look. Those
+// looks counted as failures, and the status timing out once more read as "down", so the restart went
+// ahead into the turn the router was serving.
+test("an older router whose model calls cannot be read is looked at again until the cap, then not restarted; only a refused connection is down", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-legacy-unknown-"));
+  try {
+    const statusSeq = (seq: Array<number | null>) => (url: string) => {
+      assert.match(url, /\/api\/status$/);
+      const next = seq.length > 1 ? seq.shift()! : seq[0]!;
+      return next === null ? null : { version: "0.12.75", pid: 41, providers: {}, stats: { messagesInFlight: next } };
+    };
+    const legacyLook = (seq: Array<number | null>) => { const status = statusSeq(seq); return () => readRestartState(home, () => "missing", undefined, status); };
+    // Calls in progress, then six looks the status does not answer in time, then none: restarted once they end.
+    let restarted = 0;
+    const restart = () => { restarted++; return "drained" as const; };
+    const said: string[] = [];
+    let asked = 0;
+    const waited = restartRouter({ onProgress: (m) => said.push(m), home }, {
+      readState: legacyLook([1, null, null, null, null, null, null, 0]),
+      restart,
+      agyWait: { ...virtualWait(), answers: () => { asked++; return true; } },
+    });
+    assert.deepEqual([waited, restarted], ["drained", 1]);
+    assert.equal(asked, 2, "asked whether it still takes connections after every third unknown look");
+    assert.ok(said.some((m) => /^could not read the running router's \(an older version\) model calls in progress; looking again… \d+s \(up to 30 min; `clauderipple restart --force` restarts now\)$/.test(m)), said.join("\n"));
+    // The /api/restart look failing as well, once the router is known to be an older one, is unknown too.
+    const mixed = [{ agyTurns: 1, pid: 41, turns: "", legacy: true as const }, null, null, null, null, { agyTurns: 0, pid: 41, turns: "", legacy: true as const }];
+    assert.equal(restartRouter({ home }, { readState: () => mixed.shift()!, restart, agyWait: { ...virtualWait(), answers: () => true } }), "drained");
+    assert.equal(restarted, 2);
+    // Unknown until the cap: not restarted, with the --force advice.
+    const capped: string[] = [];
+    const refused = restartRouter({ onProgress: (m) => capped.push(m), home }, { readState: legacyLook([2, null]), restart, agyWait: { ...virtualWait(), answers: () => true } });
+    assert.deepEqual([refused, restarted], ["agy-unreadable", 2]);
+    assert.equal(capped.at(-1), "could not read the running router's (an older version) model calls in progress for 30 min (2 were in progress); not restarting, so as not to cut an Antigravity agent turn. `clauderipple restart --force` restarts anyway");
+    // A router that refuses connections runs nothing: restarted.
+    assert.equal(restartRouter({ home }, { readState: legacyLook([1, null]), restart, agyWait: { ...virtualWait(), answers: () => false } }), "drained");
+    assert.equal(restarted, 3);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("whether the router still answers: a status that times out still does, only a refused connection does not; restart uses that", async () => {
+  const { spawn } = await import("node:child_process");
+  // A router stand-in that takes the connection and never answers (an older router's slow status).
+  const router = spawn(process.execPath, ["-e", `require("node:http").createServer(() => {}).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`], { stdio: ["ignore", "pipe", "ignore"] });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-listening-"));
+  try {
+    const port = await new Promise<number>((resolve) => router.stdout.once("data", (chunk: Buffer) => resolve(Number(String(chunk).trim()))));
+    assert.equal(probeListening(`http://127.0.0.1:${port}/api/status`, 300), true, "slow, not down");
+    const closed = net.createServer();
+    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+    const gone = (closed.address() as net.AddressInfo).port;
+    await new Promise((resolve) => closed.close(resolve));
+    assert.equal(probeListening(`http://127.0.0.1:${gone}/api/status`, 300), false, "nothing listens");
+    // The whole restart against it: its calls cannot be read and it never answers its status, yet it is
+    // not taken for down (the default `answers` probe, on this home's admin port).
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ admin: { port } }));
+    let restarted = 0;
+    const result = restartRouter({ home }, {
+      readState: () => "legacy-unknown",
+      restart: () => { restarted++; return "drained"; },
+      agyWait: { ...virtualWait(), waitMs: 40_000, pollMs: 20_000 },
+    });
+    assert.deepEqual([result, restarted], ["agy-unreadable", 0]);
+  } finally {
+    router.kill();
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

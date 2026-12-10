@@ -187,10 +187,12 @@ export type RestartState = {
 
 /**
  * One look at the router's turns: the state; "unsupported" when the router reports neither its turns
- * (`GET /api/restart`) nor the model calls in progress that hold them (`legacyRestartState`); null when
- * the look failed (no answer, a timeout, an error status).
+ * (`GET /api/restart`) nor the model calls in progress that hold them (`legacyRestartState`);
+ * "legacy-unknown" when a router from before `GET /api/restart` was asked its model calls in progress
+ * and did not answer (an older router's `/api/status` can take longer than the look's deadline); null
+ * when the look failed (no answer, a timeout, an error status).
  */
-export type RestartLook = RestartState | "unsupported" | null;
+export type RestartLook = RestartState | "unsupported" | "legacy-unknown" | null;
 
 /**
  * One read of the restart endpoint, in a child process like probeStatus; "missing" when the router has
@@ -214,6 +216,26 @@ export const probeRestart: RestartProbe = (url, timeoutMs) => {
     return (error as { status?: unknown }).status === MISSING_EXIT ? "missing" : null;
   }
 };
+
+/** Exit code of the connect probe's child for a refused connection. */
+const REFUSED_EXIT = 4;
+
+/**
+ * Whether anything still takes connections at `url`: false only when the connection is refused (nothing
+ * listens on the port). A timeout, an error status or any other failure is true: a router whose admin
+ * API is slow or hung is still running, and so may still be serving a turn. In a child process like
+ * probeStatus.
+ */
+export function probeListening(url: string, timeoutMs: number): boolean {
+  try {
+    const rt = runtime();
+    const script = `const refused = (e) => [e?.cause, ...(e?.cause?.errors ?? [])].some((c) => c?.code === "ECONNREFUSED"); fetch(${JSON.stringify(url)}, {signal: AbortSignal.timeout(${timeoutMs})}).then(() => process.exit(0), (e) => process.exit(refused(e) ? ${REFUSED_EXIT} : 0));`;
+    execFileSync(rt.node, ["-e", script], { env: { ...process.env, ...rt.env }, stdio: "ignore", windowsHide: true, timeout: timeoutMs + 1_000 });
+    return true;
+  } catch (error) {
+    return (error as { status?: unknown }).status !== REFUSED_EXIT;
+  }
+}
 
 /**
  * `exclude`: the agy turn this restart runs in, when agy runs it (`AGY_TURN_ENV`, set by the router on
@@ -239,11 +261,11 @@ export function readRestartState(home: string = homeDir(), probe: RestartProbe =
  * in the dashboard leaves the agy turn it was serving running. Without the count, a status listing no
  * Antigravity agent provider (`antigravity-cli`, or the retired `agy acp` route) is 0: the count
  * (2026-09-11) is older than the agent (2026-12-07), so such a router never ran an agy turn; one that
- * lists one is "unsupported". null when the look failed.
+ * lists one is "unsupported". "legacy-unknown" when the status did not answer (a timeout, a failure).
  */
 export function legacyRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartLook {
   const status = probe(`${adminUrl(home)}/api/status`, 3_000);
-  if (!status) return null;
+  if (!status) return "legacy-unknown";
   const pidNumber = Number(status.pid);
   const pid = Number.isSafeInteger(pidNumber) && pidNumber > 0 ? pidNumber : null;
   const inFlight = (status.stats as { messagesInFlight?: unknown } | undefined)?.messagesInFlight;
@@ -277,7 +299,10 @@ export type AgyWaitOptions = {
   pollMs?: number;
   now?: () => number;
   sleep?: (ms: number) => void;
-  /** Whether anything answers the router's status, asked once the looks have failed AGY_LOOK_FAILURES times. */
+  /**
+   * Whether the router still takes connections (`probeListening`: false only when the connection is
+   * refused; a timeout is true), asked once the looks have failed AGY_LOOK_FAILURES times in a row.
+   */
   answers?: () => boolean;
 };
 
@@ -289,8 +314,13 @@ export type AgyWaitOptions = {
  * service operation) runs meanwhile. A turn that starts after the last look is cut by the drain.
  *
  * A failed look is not "no turn": it is looked at again, and after AGY_LOOK_FAILURES in a row the
- * wait ends "down" when nothing answers the router's status (the restart then brings it back) and
- * "unreadable" otherwise (the caller does not restart; `--force` does).
+ * wait ends "down" when the router refuses connections (nothing listens; the restart then brings it
+ * back) and "unreadable" otherwise (the caller does not restart; `--force` does).
+ *
+ * A router from before `GET /api/restart` (once a look has shown one, or "legacy-unknown") whose model
+ * calls in progress cannot be read is not "none" either: an older router's `/api/status` can take longer
+ * than a look's deadline while it serves a turn. It is looked at again until AGY_WAIT_MS, ending "down"
+ * only when it refuses connections, and "unreadable" if it is still unknown at the cap.
  */
 export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptions = {}): AgyWaitEnd {
   const now = opts.now ?? Date.now;
@@ -305,6 +335,8 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
   let seen = 0;
   let toldSelf = false;
   let toldLegacy = false;
+  /** The router answering is one from before `GET /api/restart`: a failed look at it is "legacy-unknown". */
+  let legacy = false;
   let next: RestartLook | undefined;
   for (;;) {
     const state = next !== undefined ? next : readState();
@@ -313,6 +345,27 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
       // The previous behaviour, restarting at once, cut whatever agy turn ran (the drain gives it 90 s).
       opts.onProgress?.("the running router (an older version) cannot report its Antigravity agent turns; not restarting, so as not to cut one. Run `clauderipple restart --force` when no Antigravity agent turn is running");
       return "unsupported";
+    }
+    if (state === "legacy-unknown" || (state === null && legacy)) {
+      // Round-2 review, 2026-12-10: these looks counted as failures, and the router's status timing out
+      // as well then read as "down" and restarted it into the turns it was serving.
+      legacy = true;
+      if (++failures % AGY_LOOK_FAILURES === 0 && !(opts.answers?.() ?? true)) {
+        opts.onProgress?.("the router does not answer; restarting");
+        return "down";
+      }
+      const elapsed = now() - t0;
+      if (elapsed >= waitMs) {
+        opts.onProgress?.(`could not read the running router's (an older version) model calls in progress for ${minutes} min${seen ? ` (${seen} were in progress)` : ""}; not restarting, so as not to cut an Antigravity agent turn. \`clauderipple restart --force\` restarts anyway`);
+        return "unreadable";
+      }
+      const s = Math.floor(elapsed / 1000);
+      if (lastTick < 0 || s - lastTick >= 5) {
+        lastTick = s;
+        opts.onProgress?.(`could not read the running router's (an older version) model calls in progress; looking again… ${s}s (up to ${minutes} min; \`clauderipple restart --force\` restarts now)`);
+      }
+      sleep(Math.min(pollMs, waitMs - elapsed));
+      continue;
     }
     if (state === null) {
       if (++failures >= AGY_LOOK_FAILURES) {
@@ -333,6 +386,7 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
       continue;
     }
     failures = 0;
+    if (state.legacy) legacy = true;
     const turns = state.agyTurns;
     if (state.self && !toldSelf) {
       toldSelf = true;

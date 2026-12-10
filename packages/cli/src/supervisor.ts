@@ -9,7 +9,7 @@ import * as launchd from "./launchd.ts";
 import * as schtasks from "./schtasks.ts";
 import * as systemd from "./systemd.ts";
 import type { AgentRemove, AgentRestart, AgentStart, AgentStop, Ownership } from "./ownership.ts";
-import { type AgyWaitOptions, type RestartLook, type RouterIdentity, adminUrl, awaitIdentity, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
+import { type AgyWaitOptions, type RestartLook, type RouterIdentity, adminUrl, awaitIdentity, probeListening, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
 import { runtime } from "./runtime.ts";
 import { windowsPowerShellEnv } from "./windows-powershell.ts";
 
@@ -430,7 +430,9 @@ export function restartRouter(
   if (!force) {
     const end = waitForAgyTurns(deps.readState ?? (() => readRestartState(home)), {
       ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-      answers: () => probeRouter(home, { expectedPid: null }).state !== "absent",
+      // Down only when the connection is refused: a status that times out is a slow router, which may
+      // be serving a turn (probeRouter's "absent" counts a timeout as nobody).
+      answers: () => probeListening(`${adminUrl(home)}/api/status`, 3_000),
       ...deps.agyWait,
     });
     if (end === "replaced") return "replaced";
