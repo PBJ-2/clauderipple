@@ -3309,6 +3309,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   are theirs whatever they start with, unless they are one of the phone's two fixed sentences
   (red-team 2026-12-10, round 2: "Error handling needs to cover timeouts" ended the turn). Esc and new words (or any other message) withdraw
   it as a question; the new message tells agy "I didn't approve your plan." before the person's words.
+  **Words or images beside any result of a card that runs without the person** — a task card, the
+  plan's Write — or of the plan card itself withdraw the card too, even when the result is a success,
+  and the new message runs with the person's words alone (Claude Code's interrupt note dropped); only a
+  question card's successful answer keeps its words for agy (red-team 2026-12-10, round 2: a saved
+  plan's Write result that arrived with the person's new words was taken as the card's, ExitPlanMode
+  went out and the words were dropped).
   A verdict after a router restart (no turn waits) resumes the interrupted session with the same words,
   or answers the empty end without running agy. **A verdict stays recoverable until agy has its
   prompt** (the question cards' late-answer rule): agy exiting while the plan card waits withdraws the

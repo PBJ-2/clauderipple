@@ -1013,7 +1013,14 @@ export class AntigravityAgentAdapter {
     if (waiting) {
       const mine = cardReplies(json.messages).filter((reply) => waiting.ids.includes(reply.toolUseId));
       const result = mine.find((reply) => reply.toolUseId === waiting.toolUseId) ?? mine[0];
-      if (result && !(result.isError && sent)) {
+      // Words or images beside a card's result mean the person stopped it and wrote: the card is
+      // withdrawn and the new message runs. That holds for a refusal, and for any result of a card that
+      // runs without the person (a task card, the plan's Write before its approval card) or the plan
+      // card itself, whose verdict the new message carries (red-team 2026-12-10: a saved plan's Write
+      // result beside new words was taken as the card's, so the words were dropped). A question card's
+      // answer keeps its words for agy.
+      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId));
+      if (result && !(sent && (result.isError || unattended))) {
         const answered = waiting.answer(res, json, who, mine);
         if (answered) return answered;
       } else {
@@ -1048,7 +1055,9 @@ export class AntigravityAgentAdapter {
     // approval card's own result is the person's verdict, `planReply` below).
     const taskResults = who.compaction ? [] : cardReplies(json.messages, (id) => isTaskToolId(id) || isPlanToolId(id)).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
-    const own = resume ? undefined : answered ?? extractTask(json.messages);
+    // Beside a task card's or the plan Write's result, the person's words are theirs alone: Claude
+    // Code's interrupt note from the Esc that stopped the card is not (as for the other cards' words).
+    const own = resume ? undefined : answered ?? (taskResults.length ? personText(json.messages) || undefined : extractTask(json.messages));
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
     // The person's verdict on a plan card whose turn is gone (a router restart, the card withdrawn): agy
     // is told it in the router's words. A refusal with nothing to say ends here, agy not run.

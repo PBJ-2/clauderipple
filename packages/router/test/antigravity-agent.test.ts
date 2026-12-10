@@ -3479,6 +3479,35 @@ test("a resent plan card request gets the same card; Esc and new words tell agy 
   }
 });
 
+test("Esc between the plan's Write and its approval card: the person's new words run, not the card", async () => {
+  // Claude Code saved the plan, the person pressed Esc before the approval card and wrote: the Write's
+  // successful result arrives joined with their words (red-team 2026-12-10, round 2: taken as the card's
+  // result, so ExitPlanMode went out and the words were dropped).
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const write = await serve(adapter, planning(cwd, first));
+    const [use] = planUses(write.text);
+    assert.equal(use?.name, "Write");
+    const joined = { role: "user", content: [
+      ...writeResult(use!).content,
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "use SQLite instead" },
+    ] };
+    const next = await serve(adapter, planning(cwd, [...first, cardMessage(write.text), joined]));
+    assert.equal(next.status, 200, next.text);
+    assert.deepEqual(planUses(next.text), [], "no approval card");
+    assert.equal(prompts().at(-1)!.prompt, "use SQLite instead");
+    assert.equal(info(next.text).replay, false, "the same agy session");
+    assert.equal(pool.questions.size, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("a plan approved after a router restart cut its turn resumes the same agy session, told to implement it", async () => {
   const cwd = workdir();
   const file = path.join(root, "plans", `p-${++counter}.md`);
