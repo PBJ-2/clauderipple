@@ -3083,7 +3083,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Esc on the card and a new message (`is_error` result plus words, or an image alone, which goes to
   agy with "I closed your question…"), any other message, the card's answer routed to another model
   (the person switched models with the card open: the proxy withdraws it without the digest, the
-  record stays interrupted; before, agy sat waiting with the conversation locked), 30 minutes
+  record stays interrupted; before, agy sat waiting with the conversation locked; only a real turn
+  does — a compaction or a side request on its own slot carrying the result is no model switch and
+  leaves the card open, review 2026-12-10), 30 minutes
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
   `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
   Claude Code holds, so the new message continues the same session warm, told "I closed your question

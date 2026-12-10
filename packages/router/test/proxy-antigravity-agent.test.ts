@@ -211,6 +211,33 @@ test("the answer to agy's open card going to another model withdraws the card's 
   }
 });
 
+test("a compaction or side request carrying the card's result on another model leaves agy's card open", async () => {
+  const up = await fallbackServer();
+  const r = await rig({ agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  try {
+    const first = [{ role: "user", content: "ask" }];
+    const card = await r.send("agy-gemini-4-neon", { messages: first, extraTools: [ask] });
+    const message = JSON.parse(card.body) as { content: { type: string; id?: string }[] };
+    const use = message.content.find((block) => block.type === "tool_use")!;
+    const withResult = (text: string) => [...first,
+      { role: "assistant", content: message.content.filter((block) => block.type !== "thinking") },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content: 'Your questions have been answered: "Which color should I use?"="red". You can now continue with these answers in mind.' }, { type: "text", text }] }];
+    // Claude Code compacts on another model (its compaction slot), the card's result in the transcript.
+    const compacted = await r.send("m2", { requestClass: "compaction", extraTools: [ask], messages: withResult("Your task is to create a detailed summary of the conversation so far.") });
+    assert.equal(compacted.status, 200, compacted.body);
+    const side = await r.send("m2", { requestClass: "side_reply", extraTools: [ask], messages: withResult("What did you ask?") });
+    assert.equal(side.status, 200, side.body);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(r.proxy.agyTurns().length, 1, "the card's agy turn still waits for its answer");
+    const elicited = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { elicitation?: unknown }).filter((e) => "elicitation" in e);
+    assert.deepEqual(elicited, [], "agy was not told cancel");
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
 test("each model call agy makes is a request-log row of its own, and the turn's row counts none of their tokens again", async () => {
   const r = await rig({ agy: agy() });
   try {

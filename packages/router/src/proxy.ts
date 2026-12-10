@@ -1578,8 +1578,11 @@ export class Proxy {
       }
       // The answer to an Antigravity agent's question card going to another model (the person switched
       // models while the card was open): the card's agy turn is withdrawn now, not left waiting for its
-      // 30-minute deadline with the conversation locked (§4d-iii "Questions").
-      if (pathname === "/v1/messages" && json && !(route && cfg.providers[route.provider] && providerFor(cfg.providers[route.provider]!, route.model).type === "antigravity-cli")) {
+      // 30-minute deadline with the conversation locked (§4d-iii "Questions"). Only a real turn does:
+      // Claude Code's compaction (it may compact with the card open, the result in its transcript) and
+      // its side requests go to their own slots without any model switch.
+      const realTurn = kind === "turn" && requestClass !== "auxiliary" && requestClass !== "side_reply";
+      if (pathname === "/v1/messages" && json && realTurn && !(route && cfg.providers[route.provider] && providerFor(cfg.providers[route.provider]!, route.model).type === "antigravity-cli")) {
         this.withdrawAgyCards(json);
       }
       /** The request before any target rewrote it, kept only when a Google target may hand the turn back. */
