@@ -3018,7 +3018,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   process's id). The CLI sends it as `GET /api/restart?exclude=<id>`; the router leaves that turn out of
   `agyTurns` and `turns` and adds `excluded` (how many it left out; `restartReport`), and the CLI says
   once "this restart runs inside an Antigravity agent turn: it does not wait for that turn, which the
-  restart cuts; it waits for the others", waits for the others only, and restarts. An agy process a
+  restart cuts; it waits for the others", waits for the others only, and restarts. Known limit
+  (accepted 2026-12-10): the id is the agy process's, not one turn's, so a background command left by
+  an earlier turn A that runs `clauderipple restart` while turn B runs in the same process leaves B out,
+  and the restart cuts B without waiting for it. An agy process a
   router from before this started has no id, so the first restart after upgrading from such a router
   still waits for itself (`--force` does not). A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
   once** and only logs the agy turns it may cut: a router-side wait (tried in 74340b02) was killed
