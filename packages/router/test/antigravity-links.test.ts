@@ -197,6 +197,7 @@ test("a Windows folder: file:///C:/… and C:\\… paths inside it become relati
 // ---- agy's deliverables: a link to its brain folder becomes a link to a copy the app can open ------
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -300,6 +301,80 @@ test("the scratchpad is read from Claude Code's environment text only; without o
     assert.equal(links.feed(`[x](${shot})`) + links.flush(), `[x](.agy-artifacts/x.png "${shot}")`);
     // agy is told only the copy's name, never the scratchpad.
     assert.equal(withoutDeliverablePaths(`See ![p](${r.scratch}/agy-deliverables/x.png) and file://${r.scratch}/agy-deliverables/y.md`), "See ![p](x.png) and y.md");
+  } finally {
+    r.done();
+  }
+});
+
+test("the copier never overwrites a file it did not make, and refuses a copies folder that is a link", () => {
+  const r = deliverableRig();
+  try {
+    const home = path.join(r.root, "home");
+    fs.mkdirSync(home);
+    const shot = path.join(r.conv, "chart.png");
+    fs.writeFileSync(shot, "AGY");
+    // The person's own file of the same name in a git-ignored `.agy-artifacts/`: no origin record.
+    const dest = path.join(r.cwd, ".agy-artifacts");
+    fs.mkdirSync(dest);
+    fs.writeFileSync(path.join(dest, "chart.png"), "MINE");
+    const copies = new Deliverables(dest, { home });
+    const copy = copies.copy(shot)!;
+    assert.equal(fs.readFileSync(path.join(dest, "chart.png"), "utf8"), "MINE", "kept");
+    assert.match(path.basename(copy), /^chart-[0-9a-f]{8}\.png$/);
+    assert.equal(fs.readFileSync(copy, "utf8"), "AGY");
+    // Copied again from the same source: the same name, refreshed.
+    fs.writeFileSync(shot, "AGY-2");
+    assert.equal(copies.copy(shot), copy);
+    assert.equal(fs.readFileSync(copy, "utf8"), "AGY-2");
+    // The hashed name taken by an unrecorded file too: no copy, nothing overwritten.
+    const other = path.join(r.conv, "sub", "notes.md");
+    fs.mkdirSync(path.dirname(other));
+    fs.writeFileSync(other, "AGY-NOTES");
+    fs.writeFileSync(path.join(dest, "notes.md"), "MINE-1");
+    const hashed = `notes-${crypto.createHash("sha256").update(fs.realpathSync(other)).digest("hex").slice(0, 8)}.md`;
+    fs.writeFileSync(path.join(dest, hashed), "MINE-2");
+    assert.equal(copies.copy(other), undefined);
+    assert.equal(fs.readFileSync(path.join(dest, "notes.md"), "utf8"), "MINE-1");
+    assert.equal(fs.readFileSync(path.join(dest, hashed), "utf8"), "MINE-2");
+    // A copies folder that is a link into the project: nothing is written through it.
+    const project = path.join(r.root, "elsewhere");
+    fs.mkdirSync(project);
+    const linked = path.join(r.scratch, "agy-deliverables");
+    fs.symlinkSync(project, linked);
+    assert.equal(new Deliverables(linked, { home }).copy(shot), undefined);
+    assert.deepEqual(fs.readdirSync(project), []);
+  } finally {
+    r.done();
+  }
+});
+
+test("credential files and folders are never copied: cloud and cluster logins, id_* keys, credentials, service-account keys, keystores, cookies", () => {
+  const r = deliverableRig();
+  try {
+    const home = path.join(r.root, "home");
+    fs.mkdirSync(home);
+    const copies = new Deliverables(path.join(r.scratch, "agy-deliverables"), { openable: [r.scratch], home });
+    const secrets = [
+      path.join(home, ".aws", "credentials"), path.join(home, ".aws", "config"), path.join(home, ".config", "gcloud", "application_default_credentials.json"),
+      path.join(home, ".config", "gcloud", "configurations", "config_default"), path.join(home, ".azure", "msal_token_cache.json"),
+      path.join(home, ".kube", "config"), path.join(home, ".docker", "config.json"), path.join(home, ".netrc"), path.join(home, ".npmrc"),
+      path.join(home, ".pypirc"), path.join(home, ".gnupg", "pubring.kbx"), path.join(r.root, "keys", "id_rsa"), path.join(r.root, "keys", "id_ed25519.pub"),
+      path.join(r.root, "app", "credentials.json"), path.join(r.root, "app", "aws-credentials.txt"), path.join(r.root, "app", "my-service-account.json"),
+      path.join(r.root, "app", "release.keystore"), path.join(home, "Library", "Application Support", "Google", "Chrome", "Default", "Cookies"),
+      path.join(home, "Library", "Application Support", "Arc", "User Data", "Default", "Cookies-journal"), path.join(home, "Library", "Cookies", "Cookies.binarycookies"),
+    ];
+    for (const file of secrets) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "secret");
+    }
+    // A service account's key under any name, told by its content.
+    const disguised = path.join(r.root, "app", "firebase-admin.json");
+    fs.writeFileSync(disguised, JSON.stringify({ type: "service_account", project_id: "p", private_key: "-----BEGIN PRIVATE KEY-----" }));
+    for (const file of [...secrets, disguised]) assert.equal(copies.copy(file), undefined, file);
+    // An ordinary JSON deliverable is still copied.
+    const data = path.join(r.conv, "results.json");
+    fs.writeFileSync(data, JSON.stringify({ rows: [1, 2] }));
+    assert.equal(copies.copy(data), path.join(r.scratch, "agy-deliverables", "results.json"));
   } finally {
     r.done();
   }

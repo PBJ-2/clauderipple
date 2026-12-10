@@ -30,19 +30,55 @@ export const DELIVERABLE_MAX_BYTES = 50 * 1024 * 1024;
 /** Which copy came from which source, by copy name (kept in the copies' folder). */
 const ORIGINS = ".origins.json";
 /** Key and certificate files, by extension: never copied. */
-const SECRET_EXTENSIONS = new Set([".pem", ".p8", ".p12", ".jks", ".key"]);
+const SECRET_EXTENSIONS = new Set([".pem", ".p8", ".p12", ".jks", ".key", ".keystore"]);
+/**
+ * Folders and files under the home folder that hold credentials: keys, keychains, the owner's key
+ * store, ClaudeRipple's own config, and the usual cloud, cluster, registry and package-manager logins
+ * (red-team round 2, 2026-12-11).
+ */
+const SECRET_PLACES = [
+  ".ssh", path.join("Library", "Keychains"), path.join("Documents", "앱 키 보관"), ".clauderipple",
+  ".aws", path.join(".config", "gcloud"), ".azure", ".kube", path.join(".docker", "config.json"), ".netrc", ".npmrc", ".pypirc", ".gnupg",
+  path.join("Library", "Cookies"),
+];
+/** File names that say what they hold: SSH keys (`id_rsa`, `id_ed25519`…), anything named credentials, a service account's key. */
+const SECRET_NAMES = [/^id_/i, /credential/i, /service[-_ ]?account.*\.json$/i];
+/** How much of a JSON file is read to tell a service account's key (its `"private_key"`). */
+const SNIFF_BYTES = 1024 * 1024;
 
 function within(root: string, file: string): boolean {
   const rel = path.relative(root, file);
   return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-/** Whether `file` is in a secret place: keys, keychains, the owner's key store, ClaudeRipple's own config, any `.env`. */
+/**
+ * Whether `file` is in a secret place (`SECRET_PLACES`, any `.env`), is named as one (`SECRET_NAMES`),
+ * is a key or certificate by its extension, or is a browser's cookie store under Application Support.
+ */
 export function secretPath(file: string, home = os.homedir()): boolean {
-  const places = [".ssh", path.join("Library", "Keychains"), path.join("Documents", "앱 키 보관"), ".clauderipple"].map((dir) => path.join(home, dir));
+  const places = SECRET_PLACES.map((dir) => path.join(home, dir));
   if (places.some((dir) => file === dir || within(dir, file))) return true;
   if (file.split(/[\\/]/).some((part) => part.includes(".env"))) return true;
+  const name = path.basename(file);
+  if (SECRET_NAMES.some((pattern) => pattern.test(name))) return true;
+  if (/^Cookies\b/i.test(name) && within(path.join(home, "Library", "Application Support"), file)) return true;
   return SECRET_EXTENSIONS.has(path.extname(file).toLowerCase());
+}
+
+/** Whether a JSON file reads as a key (a Google service account's, or any with a `"private_key"`): never copied. */
+function keyJson(file: string): boolean {
+  if (path.extname(file).toLowerCase() !== ".json") return false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const buffer = Buffer.alloc(SNIFF_BYTES);
+    const read = fs.readSync(fd, buffer, 0, SNIFF_BYTES, 0);
+    return /"private_key"\s*:|"type"\s*:\s*"service_account"/.test(buffer.subarray(0, read).toString("utf8"));
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /**
@@ -92,7 +128,7 @@ export class Deliverables {
       const stat = fs.lstatSync(source);
       if (!stat.isFile() || stat.size > DELIVERABLE_MAX_BYTES) return undefined;
       const real = fs.realpathSync.native(source);
-      if (secretPath(real, this.home)) return undefined;
+      if (secretPath(real, this.home) || keyJson(real)) return undefined;
       const realOf = (dir: string): string => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
       if (this.openable.some((dir) => within(dir, source) || within(realOf(dir), real))) {
         // Opened where it is: linked as it is, and shown with the answer's images.
@@ -102,32 +138,47 @@ export class Deliverables {
       if (typeof this.allowed === "function") this.allowed = this.allowed();
       if (!this.allowed) return undefined;
       fs.mkdirSync(this.dest, { recursive: true, mode: 0o700 });
+      // The copies' folder must be a real folder, not a link to one: written through a link, a copy (and
+      // the origins file) would land wherever it points, a project's tree included (red-team round 2,
+      // 2026-12-11).
+      if (!fs.lstatSync(this.dest).isDirectory()) return undefined;
       const destReal = fs.realpathSync.native(this.dest);
       // A copy linked again is already where the app opens it.
       if (within(destReal, real)) return undefined;
       const originsFile = path.join(destReal, ORIGINS);
       let origins: Record<string, string> = {};
       try { origins = JSON.parse(fs.readFileSync(originsFile, "utf8")) as Record<string, string>; } catch { /* none yet */ }
+      if (typeof origins !== "object" || origins === null || Array.isArray(origins)) origins = {};
+      const present = (name: string): fs.Stats | undefined => { try { return fs.lstatSync(path.join(destReal, name)); } catch { return undefined; } };
+      // Only a file this copier made from the same source is ever replaced: a name another source holds,
+      // or a file there with no origin record (the person's own, in a git-ignored `.agy-artifacts/`), is
+      // kept, and this copy takes the source's short hash after its stem (red-team round 2, 2026-12-11:
+      // a file without a record was overwritten).
       let name = path.basename(real);
-      if (origins[name] !== undefined && origins[name] !== real) {
+      if (origins[name] !== real && (origins[name] !== undefined || present(name))) {
         const ext = path.extname(name);
         name = `${name.slice(0, name.length - ext.length)}-${crypto.createHash("sha256").update(real).digest("hex").slice(0, 8)}${ext}`;
+        if (origins[name] !== real && present(name)) return undefined;
       }
       const target = path.join(destReal, name);
-      let current: fs.Stats | undefined;
-      try { current = fs.lstatSync(target); } catch { /* not copied yet */ }
+      const current = present(name);
       // Never written through a link or over something that is not a file.
       if (current && !current.isFile()) return undefined;
       // Copied again when the source changed since.
       if (!current || current.size !== stat.size || Math.trunc(current.mtimeMs) !== Math.trunc(stat.mtimeMs)) {
         const temp = path.join(destReal, `.${name}.${process.pid}.tmp`);
-        fs.copyFileSync(real, temp);
+        fs.rmSync(temp, { force: true });
+        fs.copyFileSync(real, temp, fs.constants.COPYFILE_EXCL);
         fs.utimesSync(temp, stat.atime, stat.mtime);
         fs.renameSync(temp, target);
       }
       if (origins[name] !== real) {
         origins[name] = real;
-        fs.writeFileSync(originsFile, JSON.stringify(origins), { mode: 0o600 });
+        // Written whole and renamed: never through a link at the origins file's name.
+        const temp = path.join(destReal, `${ORIGINS}.${process.pid}.tmp`);
+        fs.rmSync(temp, { force: true });
+        fs.writeFileSync(temp, JSON.stringify(origins), { mode: 0o600, flag: "wx" });
+        fs.renameSync(temp, originsFile);
       }
       return target;
     } catch {
