@@ -3080,6 +3080,45 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     from the router's task cards and Claude Code's results in the request's history (`taskBookFrom`, in
     order, keys as `matchEntries` made them), and `planShownIn` restores whether the app's list was shown.
     Before, a restarted router created every task again and sent `first_task`.
+- **Audit batch 2 and red-team round 2 (2026-12-11).** Beside the mode mapping, deliverables and images
+  card above:
+  - *Edits.* Measured with agy 1.5 and Gemini 4 Hydrogen (low effort, a temp folder): `write_file` and
+    `edit_file` end with ACP `diff` content `{path, oldText?, newText}` (`oldText` absent for a new
+    file; for an overwrite it was the whole old file). Advertising the client `fs` capability changed
+    nothing: agy sent no `fs/*` request and wrote the files itself. A finished edit adds `↳ <file>: N
+    added, M removed` and its changed lines (`-`/`+`, 12 a file) under its line in the thinking block
+    (`editDetail`); no Claude Code tool call is made up. **No undo:** agy writes the files itself, so an
+    undo would be the router overwriting them outside agy's session.
+  - *Background commands.* Measured the same way: a command agy runs with `WaitMsBeforeAsync` and no
+    `IsDaemon` keeps agy's prompt open until it ends (25 s; agy then reports it). With `IsDaemon: true`
+    the prompt ends at once and the call stays `in_progress`; the job runs in a process group of its
+    own and outlives agy's (killing agy's group left it running, re-parented to init). The process is
+    kept `backgroundMs` (2 h) as before. **Not done:** tracking such a job past the prompt, a stop
+    control and the phone's job list.
+  - *Attachments.* A `@` file reference (Claude Code's reminder "Called the Read tool with the following
+    input: {file_path}") is told to agy as its path; a `document` block (base64 or text) is saved
+    owner-only to `<tmp>/clauderipple-agy-attachments/<sha256:24><ext>` and told the same way, in the
+    router's words (`attachedNote`; the reminder itself never reaches agy). Any other attachment (a URL
+    document, an unknown block) is refused by name, 400, agy not run.
+  - *Another computer.* A session whose environment block names a platform other than the router's
+    (` - Platform: linux` on a macOS router: a remote SSH host) is refused before its folder is looked
+    at; a folder of the same path on the router host is never used. A remote host on the router's own
+    platform is not told apart (its tunnel reaches the same port).
+  - *Failures.* Tools are told apart by ACP kind: `read`, `search`, `fetch`, `think` only look
+    (`changesThings`). A failure after looking alone says nothing was changed and leaves Claude Code
+    free to retry (no `x-should-retry: false`); after any other tool or a card, as before.
+  - *Context gauge.* The turn's (and a card's) request-log row records `context`, agy's context as the
+    response's usage told Claude Code; the phone's gauge reads it and skips agy's per-call rows, which
+    carry what each call spent.
+  - *Native subagents.* Only finished children are capped at 24; every running one is listed. A report
+    taken from the child's last words is not cached as final until the parent's message about it was
+    read or 10 s passed since the child ended.
+  - *Workers.* A job routed to agy counts the adapter's activity for its agent id as progress
+    (`WorkerBridge.activity`; the mod's poll sends `agents=jobId:agentId`), so a long agy step is not
+    taken for a stall.
+  - *Steering and Esc.* A steer signal naming another Claude Code turn than the running one opens no
+    steer point (`steerTurn`). After an Esc only Claude Code's own stop note *block* is dropped; the
+    same words inside the person's text reach agy as typed.
 - **Permissions (plan-mode-only mapping).** In agy's `auto` mode safe commands run unasked; agy still
   sends `session/request_permission` for some actions, which the router answers `allow_once` (never
   "always"), logs, and shows as a `✓ allowed:` line — nobody can answer inside Claude Code, Paseo's
@@ -3337,9 +3376,15 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   not keyed on agy's brain path — is copied into `<scratchpad>/agy-deliverables/` (`deliverables.ts`;
   the scratchpad as Claude Code's environment text names it, read on the router's side only) and points
   at the copy, titled with the original path (the scratchpad is cleared on reboot). A changed source is
-  copied again; another file of the same name gets `-<hash8>`. Never copied: links, files over 50 MB,
-  `~/.ssh`, `~/Library/Keychains`, `~/Documents/앱 키 보관`, `~/.clauderipple`, any `.env` path,
-  `*.pem|p8|p12|jks|key`. Without a scratchpad the copy goes to `<cwd>/.agy-artifacts/` only if git
+  copied again; another file of the same name gets `-<hash8>`, and so does one whose name is taken by a
+  file the copier has no origin record of (it never overwrites a file it did not make; the copy goes to
+  a temp file, then is renamed; a copies folder that is a link is refused; red-team round 2,
+  2026-12-11). Never copied: links, files over 50 MB, `~/.ssh`, `~/Library/Keychains`,
+  `~/Documents/앱 키 보관`, `~/.clauderipple`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
+  `~/.docker/config.json`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.gnupg`, browser cookie stores,
+  any `.env` path, `*.pem|p8|p12|jks|key|keystore`, names starting `id_` or holding `credential`,
+  service-account JSON, and any `.json` whose first MiB holds `"private_key"` or
+  `"type": "service_account"`. Without a scratchpad the copy goes to `<cwd>/.agy-artifacts/` only if git
   ignores it; else the link stays. A replay tells agy only the copy's name. **Images in the conversation
   (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
   and the phone reads from the transcript (packages/remote `sessionFileTool`). At the end of agy's answer
@@ -3349,7 +3394,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the request offers the tool and the mode is not plan. Claude Code runs and records it as Claude's own;
   its result ends the turn and never reaches agy (a late one ends the turn, agy not run); a new message,
   a Stop or no result in `taskCardMs` drops it quietly, agy's session untouched; an image goes again in
-  the same conversation only once it changed. Not verified: whether the phone host accepts the current
+  the same conversation only once it changed, and counts as shown only once the app's result for it
+  was not an error. A message the person queued beside the card's result is agy's next prompt (a
+  steer), and a summary-only compaction while the card is out continues the turn as for a task card
+  (red-team round 2, 2026-12-11). Not verified: whether the phone host accepts the current
   scratchpad layout (`<tmp>/claude-<uid>/s/<12 digits>/scratchpad`); it serves only cwd, added folders
   and `<tmp>/claude-<uid>/<slug>/<session id>`, so a scratchpad copy may show there as a refused file
   card, as Claude's own scratchpad files do.
@@ -3703,15 +3751,19 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Claude Code 2.1.339's request is the same in `default`, `acceptEdits`, `bypassPermissions`, `auto`
   and `dontAsk` (same `messages`, `system` and `tools` sizes and headers but the session id; only plan
   mode has its reminder). *Mode:* the mod's
-  `turn.step` hook, for a main, non-fork step on an `agy-` model, POSTs `{session, mode}` (the engine's
+  `turn.step` hook, for a main, non-fork step on any model (an `agy-` model each step; any other model,
+  which a Model Links route may still send to agy, once per mode and turn, again after 5 min or after a
+  report the router did not take; `modeReportDue`, audit 2026-12-11), POSTs `{session, mode}` (the engine's
   `mode` state, the same value the phone inbox reports) to `POST /api/agy-permission-mode` (admin port,
   same-origin, 1 KiB, session `[\w-]{1,100}`, mode one of Claude Code's six; 1 s timeout, a failure
   only logged) before `next(request)`; the proxy keeps it per session in memory (newest 500, valid
   10 min) and hands it to main, non-subagent agy turns. Where a card can ask (main session, the request
-  offers AskUserQuestion, not a compaction), `default` runs agy in `default` and `acceptEdits` in
-  `accept-edits` (`agyModeFor`); any other mode, no report (an older mod, the router restarted since),
-  a worker or no AskUserQuestion runs `auto` as before — **never more allowed than before**. A plan the
-  person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
+  offers AskUserQuestion, not a compaction), `bypassPermissions` and `auto` run agy in `auto`,
+  `acceptEdits` in `accept-edits`, and `default`, `dontAsk`, an unknown mode and **no report** (an older
+  mod, the router restarted since) in `default` (`agyModeFor`, **fails closed**, audit 2026-12-11:
+  no report and `dontAsk` used to run `auto`, approving everything). Under `dontAsk` what would ask is
+  denied with no card (`deniesAsks`), as Claude Code denies it. A worker or no AskUserQuestion runs
+  `auto` as before. A plan the person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
   any card is open) is agy's before its turn goes on: the request that brings the card's result reports
   the new mode, and agy's ACP mode is set to the same mapping (`default` ↔ `accept-edits`, `auto` once
   the mode no longer asks) before the result is handed back. **A switch into plan mode** (the mod's
@@ -4606,6 +4658,13 @@ provider:
 | A delegated worker was cancelled when agy's turn ended, so agy had to block in its wait for as long as its workers ran (owner, 2026-12-11) | §4d-iii *Background workers*: workers live as long as the session; reports come back as a steer or one mod-submitted notification turn, kept across a router restart. |
 | A SendUserFile from the session's scratchpad (`<tmp>/claude-<uid>/s/<digits>/scratchpad`, agy's deliverable copies included) never reached the phone (2026-12-11) | packages/remote images.ts `verifiedScratchpad`: the scratchpad the transcript's `environment` attachment records, verified by shape and ownership, is a root; a tool call's path never is. |
 | Each Esc followed by a new message replayed the whole conversation (200k–770k tokens, uncached) into a fresh agy session (router.log 12-11 00:56:08) | "resuming the interrupted turn", *A new message after Esc*: the cut session continues with a note of the stop and the message. |
+| A Model Links route keeping a Claude id ran agy in `auto` (the mod reported the mode for `agy-` ids only), and `dontAsk` mapped to `auto`: agy approved everything (audit 2026-12-11) | "Permission prompts": the mod reports for every main request; no report, an unknown mode or `dontAsk` never runs `auto`. |
+| The images card dropped a message queued beside its result, a summary-only compaction while it was out failed the turn, and a refused image was never offered again (red-team round 2, 2026-12-11) | "Rendering", *Images in the conversation*. |
+| The deliverables copier overwrote a file it had not made and followed a copies folder that was a link; cloud and package-manager credentials were copyable (red-team round 2, 2026-12-11) | "Rendering", *Deliverables*. |
+| A running native child older than the newest 24 was dropped from the list (the mod settled it as killed); a fallback report was cached before agy wrote the real one (red-team round 2, 2026-12-11) | "Audit batch 2 and red-team round 2", *Native subagents*. |
+| A worker routed to agy was taken for stalled while agy worked (red-team round 2, 2026-12-11) | Same entry, *Workers*. |
+| A steer signal sent at the end of one turn opened a steer point in the next; "[Request interrupted by user]" typed by the person was removed from their message (red-team round 2, 2026-12-11) | Same entry, *Steering and Esc*. |
+| agy ran in the router's copy of a remote SSH session's folder; a PDF or `@` file was dropped without a word; a failure after reads alone said files may have changed; the phone's gauge showed agy's call spend as its context (audit 2026-12-11) | Same entry: *Another computer*, *Attachments*, *Failures*, *Context gauge*. |
 
 ### Router-owned automatic updates (2026-10-21)
 
