@@ -3291,9 +3291,24 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `accept-edits` (`agyModeFor`); any other mode, no report (an older mod, the router restarted since),
   a worker or no AskUserQuestion runs `auto` as before — **never more allowed than before**. A plan the
   person approves leaves plan mode for the same mapping. *Card:* each request is one AskUserQuestion
-  question, "Allow Antigravity to run: <command>?" (header `Permission`, `edit: <file>` for an edit),
-  with agy's options as Claude Code's labels (Allow once / Deny; Allow always / Deny always when agy
-  offers them) and the card's own "Other" box for a note; agy's `request_permission` stays unanswered
+  question, "Allow Antigravity to run: <command>?" (header `Permission`), with agy's options.
+  **The person sees exactly what Allow authorizes** (`permissionShown`; red-team 2026-12-10: commands
+  were cut at 299 characters with their whitespace collapsed, and edits showed only the path): a
+  command goes into the question verbatim only when it is one line of at most 200 characters with no
+  control characters and no edge spaces; otherwise the question is "Allow Antigravity to run the
+  command shown above?" and the reply streams the whole command, unchanged, in a code fence longer than
+  any backtick run it holds, right above the card. An edit shows agy's own change — its ACP `diff`
+  content (measured on agy 1.5.27's request: `{type: "diff", path, oldText?, newText}`) as `-` old and
+  `+` new lines per file, else the file's new `Content`, else agy's whole tool input as JSON — above
+  "Allow Antigravity to edit <file> as shown above?"; only a request naming nothing but a file or a title
+  asks "…: <it>?" alone. Measured in a real Claude Code 2.1.339 request (the app's launch flags): its
+  AskUserQuestion options take a `preview` ("rendered when this option is focused"); where the
+  request's schema offers it each option carries the same full text, but the reply text stays, since
+  the app's and the phone's cards may not render it (packages/remote keeps only label and description).
+  Past 100,000 characters (`PERMISSION_SHOW_MAX`) nothing is shown in part: the request is denied, with
+  a progress line saying it was too large to show for approval. Progress lines and logs keep a short
+  subject. agy's options carry Claude Code's labels (Allow once / Deny; Allow always / Deny always
+  when agy offers them), beside the card's own "Other" box for a note; agy's `request_permission` stays unanswered
   while the turn waits exactly as for a question (same ids `toolu_agyq_`, resend, Esc, deadline,
   restart report). The person's option goes back as agy's `optionId`; a note, Esc, a withdrawn card or a
   refused tool result denies. A note is told to agy after its prompt ends, in the router's words

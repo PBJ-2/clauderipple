@@ -33,7 +33,7 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
@@ -611,9 +611,10 @@ export type AgentRequest = {
 
 type TurnEvent =
   | { update: SessionNotification["update"] }
-  | { permission: RequestPermissionRequest; decision: PermissionDecision }
+  /** `unshown`: denied because what it would do is too large to show the person in full. */
+  | { permission: RequestPermissionRequest; decision: PermissionDecision; unshown?: true }
   /** A permission request for the person to answer on Claude Code's card; agy waits for `respond`. */
-  | { permission: RequestPermissionRequest; decision: "ask"; respond: (choice: PermissionChoice) => void }
+  | { permission: RequestPermissionRequest; decision: "ask"; respond: (choice: PermissionChoice) => void; card: { mapping: QuestionMapping; deny: string; detail?: string } }
   | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
   | { answer: PromptResponse }
   | { error: unknown };
@@ -1370,10 +1371,10 @@ export class AntigravityAgentAdapter {
     // A main session's agy may ask the person (its `ask_question`), shown as Claude Code's own card
     // when the request being answered offers AskUserQuestion; a worker or a compaction has no card.
     const asksMain = !work.who.agentId;
-    const canAsk = (): { textQuestions: boolean } | undefined => {
+    const canAsk = (): { textQuestions: boolean; previews: boolean } | undefined => {
       if (compaction || work.who.agentId || !key) return undefined;
       const tool = askTool(json.tools);
-      return tool ? { textQuestions: rendersTextQuestions(tool) } : undefined;
+      return tool ? { textQuestions: rendersTextQuestions(tool), previews: takesPreview(tool) } : undefined;
     };
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
     // task tool (TodoWrite, or TaskCreate and TaskUpdate); elsewhere it stays the thinking block's checklist.
@@ -2119,7 +2120,7 @@ export class AntigravityAgentAdapter {
    */
   private async prompt(
     session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => Decision,
-    onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean } | undefined = () => undefined,
+    onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
   ): Promise<TurnEnd> {
@@ -2205,10 +2206,17 @@ export class AntigravityAgentAdapter {
         onDelivered();
         const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {});
         if (typeof decision === "object") {
-          // The person decides on Claude Code's card; agy waits for the choice.
-          if (canAsk() && permissionCard(request)) {
+          // The person decides on Claude Code's card; agy waits for the choice. What it would do that is
+          // too large to show them in full is denied: Allow must not authorize more than they saw.
+          const host = canAsk();
+          const card = host ? permissionCard(request, known.get(request.toolCall?.toolCallId ?? "") ?? {}, host.previews) : undefined;
+          if (card && "tooLarge" in card) {
+            events.push({ permission: request, decision: "deny", unshown: true });
+            return "deny";
+          }
+          if (card) {
             const choice = Promise.withResolvers<PermissionChoice>();
-            events.push({ permission: request, decision: "ask", respond: choice.resolve });
+            events.push({ permission: request, decision: "ask", respond: choice.resolve, card });
             return choice.promise;
           }
           events.push({ permission: request, decision: decision.ask });
@@ -2461,11 +2469,18 @@ export class AntigravityAgentAdapter {
             // Claude Code's own card asks the person; their choice goes back as agy's option.
             const request = event.permission;
             const respondTo = event.respond;
-            const card = permissionCard(request)!;
+            const card = event.card;
             const subject = permissionSubject(request);
             const id = request.toolCall?.toolCallId;
             shown = undefined;
             reply.endStep();
+            // What the question cannot hold verbatim (a long or multi-line command, a change) is shown in
+            // full right above the card: the person allows exactly what they see. The card's `preview`
+            // shows it too where it renders one, but the app's and the phone's cards may not.
+            if (card.detail) {
+              const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
+              reply.push(`${gap}${card.detail}\n\n`);
+            }
             let line: string | undefined;
             let allowed = false;
             return {
@@ -2496,6 +2511,10 @@ export class AntigravityAgentAdapter {
             const id = event.permission.toolCall?.toolCallId;
             reply.stepped(`✓ allowed: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, id && seen.has(id) ? stepOf(id) : null);
             shown = id;
+          } else if (event.unshown) {
+            this.log.info(`agy ${this.name}: denied ${title}: too large to show the person in full (over ${PERMISSION_SHOW_MAX} characters)`);
+            reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)} (too large to show in full for approval)`, null);
+            shown = undefined;
           } else {
             this.log.info(`agy ${this.name}: denied ${title} (${session.currentMode} mode)`);
             reply.stepped(`✗ denied: ${String(title).replace(/\s+/g, " ").slice(0, 200)}`, null);

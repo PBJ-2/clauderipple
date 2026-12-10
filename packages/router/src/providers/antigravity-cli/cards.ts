@@ -383,7 +383,7 @@ export function permissionAction(question: string): string | undefined {
   return question.startsWith(PERMISSION_ASK) && question.endsWith("?") ? question.slice(PERMISSION_ASK.length, -1) : undefined;
 }
 
-/** What a permission request would do, in a few words: its command, else its file, else agy's title. */
+/** What a permission request would do, in a few words (progress lines and logs only, never the card): its command, else its file, else agy's title. */
 export function permissionSubject(request: RequestPermissionRequest): string {
   const call = request.toolCall;
   const raw = (call?.rawInput ?? {}) as { CommandLine?: unknown; Path?: unknown; TargetFile?: unknown };
@@ -393,30 +393,107 @@ export function permissionSubject(request: RequestPermissionRequest): string {
 }
 
 /**
+ * The most the reply shows of what a permission request would do (its command, its change); past it the
+ * request is denied rather than shown cut, since "Allow" must never authorize more than the person saw.
+ */
+export const PERMISSION_SHOW_MAX = 100_000;
+/** The longest command the card's question itself holds, verbatim: one line, no control characters. */
+const INLINE_MAX = 200;
+
+/** `text` in a Markdown code fence longer than any run of backticks it holds, so it shows verbatim. */
+function fenced(text: string, lang = ""): string {
+  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}${lang}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
+}
+
+/** A change agy supplied (ACP `diff` content), as old lines then new lines; a new file's lines all `+`. */
+function diffText(diff: { oldText?: unknown; newText?: unknown }): string {
+  const lines = (text: string, mark: string): string[] => text.split("\n").map((line) => `${mark}${line}`);
+  const old = typeof diff.oldText === "string" ? lines(diff.oldText, "-") : [];
+  return [...old, ...lines(typeof diff.newText === "string" ? diff.newText : "", "+")].join("\n");
+}
+
+const oneLine = (text: string): boolean => text.length <= INLINE_MAX && !/[\u0000-\u001f\u007f]/.test(text);
+
+/**
+ * Exactly what a permission request would do, as the card's question and, where the question cannot
+ * hold it verbatim, the full text shown above the card (`detail`, Markdown): a command whole and
+ * unchanged (lines and spacing kept), each change agy supplied (its ACP `diff` content, else the file's
+ * new content), else agy's whole tool input. Nothing is cut or collapsed: what "Allow" authorizes is
+ * what the person sees. `tooLarge` when that text is past `PERMISSION_SHOW_MAX`: the request is
+ * denied, not shown in part. `known`: what agy's tool calls said of the same call.
+ */
+export function permissionShown(request: RequestPermissionRequest, known: { kind?: unknown; rawInput?: unknown } = {}): { question: string; detail?: string; tooLarge?: true } {
+  const call = request.toolCall;
+  const kind = String(call?.kind ?? known.kind ?? "");
+  const raw = (call?.rawInput ?? known.rawInput ?? {}) as Record<string, unknown>;
+  const action = ACTIONS[kind] ?? "do";
+  const path = [raw.Path, raw.TargetFile, (call?.locations as { path?: unknown }[] | undefined)?.[0]?.path]
+    .find((value): value is string => typeof value === "string" && !!value.trim());
+  const where = path && oneLine(path) ? ` ${path}` : "";
+  const shown = (question: string, detail: string): { question: string; detail: string; tooLarge?: true } =>
+    detail.length > PERMISSION_SHOW_MAX ? { question, detail, tooLarge: true } : { question, detail };
+  const command = typeof raw.CommandLine === "string" && raw.CommandLine.trim() ? raw.CommandLine : undefined;
+  if (command !== undefined) {
+    if (oneLine(command) && command === command.trim()) return { question: `${PERMISSION_ASK}run: ${command}?` };
+    return shown(`${PERMISSION_ASK}run the command shown above?`, `Antigravity asks to run this command:\n\n${fenced(command, "sh")}`);
+  }
+  const diffs = (Array.isArray(call?.content) ? call.content : []).filter((item): item is { type: "diff"; path: string; oldText?: string | null; newText: string } => (item as { type?: unknown })?.type === "diff");
+  if (diffs.length) {
+    const detail = diffs.map((diff) => `${typeof diff.path === "string" ? diff.path : "(no path)"}\n\n${fenced(diffText(diff), "diff")}`).join("\n\n");
+    return shown(`${PERMISSION_ASK}${action}${diffs.length === 1 ? where : " the files"} as shown above?`, `Antigravity asks to ${action}:\n\n${detail}`);
+  }
+  const input = Object.fromEntries(Object.entries(raw).filter(([field]) => field !== "toolSummary"));
+  if (typeof input.Content === "string") {
+    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, `Antigravity asks to ${action}${where ? ` ${path}` : ""} with this content:\n\n${fenced(input.Content)}`);
+  }
+  if (Object.keys(input).some((field) => field !== "Path" && field !== "TargetFile")) {
+    return shown(`${PERMISSION_ASK}${action}${where} as shown above?`, `Antigravity asks to ${action}:\n\n${fenced(JSON.stringify(input, null, 2), "json")}`);
+  }
+  // Nothing but a file or a title: that is all agy said it would do.
+  const subject = path ?? (typeof call?.title === "string" && call.title.trim() ? call.title : "an action");
+  if (oneLine(subject)) return { question: `${PERMISSION_ASK}${action}: ${subject}?` };
+  return shown(`${PERMISSION_ASK}${action} as shown above?`, `Antigravity asks to ${action}:\n\n${fenced(subject)}`);
+}
+
+/** Whether the request's AskUserQuestion takes a `preview` per option (Claude Code 2.1.339's does, measured in a real request). */
+export function takesPreview(tool: unknown): boolean {
+  const option = (tool as { input_schema?: { properties?: { questions?: { items?: { properties?: { options?: { items?: { properties?: Record<string, unknown> } } } } } } } } | undefined)
+    ?.input_schema?.properties?.questions?.items?.properties?.options?.items?.properties;
+  return !!option && typeof option === "object" && "preview" in option;
+}
+
+/**
  * agy's permission request as one AskUserQuestion question, "Allow Antigravity to run: <command>?",
  * with agy's own options, each labelled in Claude Code's words (agy 1.5.27 offers `allow` and `deny`
  * only: Allow once / Deny); the card's own "Other" box takes a note, which denies and is told to agy
- * after its prompt. Undefined when the request has no option to allow or none to refuse, more than the
- * card holds, or two that would read the same.
+ * after its prompt. What the question cannot hold verbatim is `detail`, which the reply shows in full
+ * right above the card, and each option's `preview` too where the card takes one (`preview`).
+ * `{tooLarge}` when that is too large to show: the request is denied, never shown in part. Undefined
+ * when the request has no option to allow or none to refuse, more than the card holds, or two that
+ * would read the same.
  */
-export function permissionCard(request: RequestPermissionRequest): { mapping: QuestionMapping; deny: string } | undefined {
-  const call = request.toolCall;
+export function permissionCard(request: RequestPermissionRequest, known: { kind?: unknown; rawInput?: unknown } = {}, preview = false): { mapping: QuestionMapping; deny: string; detail?: string } | { tooLarge: true; deny: string } | undefined {
   const options = Array.isArray(request.options) ? request.options : [];
   const reject = options.filter((option) => option.kind === "reject_once" || option.kind === "reject_always");
   const deny = reject.find((option) => option.kind === "reject_once") ?? reject[0];
   if (!deny || !options.some((option) => option.kind === "allow_once" || option.kind === "allow_always") || options.length > 4) return undefined;
-  const question = `${PERMISSION_ASK}${ACTIONS[String(call?.kind ?? "")] ?? "do"}: ${permissionSubject(request)}?`;
+  const shown = permissionShown(request, known);
+  if (shown.tooLarge) return { tooLarge: true, deny: deny.optionId };
+  const question = shown.question;
   const labels = new Map<string, string>();
   const asked: AskQuestion = { question, header: "Permission", options: [], multiSelect: false };
   for (const option of options) {
     const label = OPTION_LABELS[option.kind] ?? flat(option.name || option.optionId, 40);
     if (labels.has(label)) return undefined;
     labels.set(label, option.optionId);
-    asked.options!.push({ label, description: OPTION_NOTES[option.kind] ?? "" });
+    asked.options!.push({ label, description: OPTION_NOTES[option.kind] ?? "", ...(preview && shown.detail ? { preview: shown.detail } : {}) });
   }
   return {
     mapping: { questions: [asked], fields: [{ question, field: "permission", kind: "choice", options: [...labels].map(([label, value]) => ({ label, value })), other: "note" }] },
     deny: deny.optionId,
+    ...(shown.detail ? { detail: shown.detail } : {}),
   };
 }
 

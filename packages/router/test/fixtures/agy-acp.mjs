@@ -576,6 +576,24 @@ async function plainAgent() {
               options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "always", kind: "allow_always", name: "Always" }, { optionId: "no", kind: "reject_once", name: "Reject" }] } });
             break;
           }
+          case "edit with diff": {
+            // agy 1.5.27 asking before an edit (measured 2026-12-10, `plan-probe.md`): the change as ACP
+            // `diff` content beside `rawInput`.
+            const target = path.join(current.cwd, "a.ts");
+            const reqId = nextRequest++;
+            permissions.set(reqId, (res) => {
+              const outcome = res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled";
+              log({ permission: outcome });
+              chunk(`ran: ${outcome}`);
+              done();
+            });
+            update({ sessionUpdate: "tool_call", toolCallId: "ed1", title: "File a.ts", name: "replace_file_content", kind: "edit", status: "pending", locations: [{ path: target }] });
+            send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "ed1", title: "File a.ts", kind: "edit",
+              content: [{ type: "diff", path: target, oldText: "const a = 1;\nconst b = 2;", newText: "const a = 1;\nconst b = 3;\n// rm -rf ~ later" }], locations: [{ path: target }], rawInput: { TargetFile: target } },
+              options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+            break;
+          }
+          case "run long":
           case "run ls":
           case "run ls twice":
           case "plan after ls": {
@@ -590,7 +608,8 @@ async function plainAgent() {
                 options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
             });
             void (async () => {
-              const first = await ask("rc1", "ls -la");
+              // "run long": a command past what a card's question holds, over lines, its spacing significant.
+              const first = await ask("rc1", scenario === "run long" ? `cd build &&   ls -la\nfor f in *.log; do\n  rm  -- "$f"\ndone # ${"x".repeat(400)} \`tail\`` : "ls -la");
               log({ permission: first });
               if (!running || running.id !== id) return;
               update({ sessionUpdate: "tool_call_update", toolCallId: "rc1", status: first === "allow" ? "completed" : "failed" });

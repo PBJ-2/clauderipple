@@ -38,7 +38,7 @@ export function isQuestionToolId(id: unknown): boolean {
 export const DECIDE_LABEL = "Let Antigravity decide";
 export const SKIP_LABEL = "Skip this question";
 
-export type AskOption = { label: string; description: string };
+export type AskOption = { label: string; description: string; /** Shown when the option is focused, where the card takes it (a permission card's full command or change). */ preview?: string };
 /** One question of Claude Code's AskUserQuestion input; `kind: "text"` only where the host renders it. */
 export type AskQuestion = { question: string; header: string; options?: AskOption[]; multiSelect?: boolean; kind?: "text" };
 

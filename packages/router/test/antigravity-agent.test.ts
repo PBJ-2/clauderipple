@@ -26,7 +26,7 @@ import {
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
-  agyModeFor, permissionAction, permissionCard, permissionChoice,
+  agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
@@ -3521,14 +3521,15 @@ const asPerson = (session: string, permissionMode?: string): AgentRequest => ({ 
 
 test("permission card helpers: agy's mode for the person's, agy's request as one question, the person's choice back", () => {
   assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", undefined].map(agyModeFor), ["default", "accept-edits", "auto", "auto", "auto", "auto", "auto"]);
-  const card = permissionCard(LS_REQUEST)!;
+  const card = permissionCard(LS_REQUEST) as Exclude<ReturnType<typeof permissionCard>, { tooLarge: true } | undefined>;
   assert.equal(card.deny, "deny");
+  assert.equal(card.detail, undefined, "a short one-line command is the question itself");
   assert.deepEqual(card.mapping.questions, [{ question: LS_QUESTION, header: "Permission", multiSelect: false, options: [{ label: "Allow once", description: "This time only" }, { label: "Deny", description: "Antigravity does not do it" }] }]);
   assert.deepEqual(card.mapping.fields[0], { question: LS_QUESTION, field: "permission", kind: "choice", options: [{ label: "Allow once", value: "allow" }, { label: "Deny", value: "deny" }], other: "note" });
   assert.equal(permissionAction(LS_QUESTION), "run: ls -la");
   assert.equal(permissionAction("Which color should I use?"), undefined);
   // A file edit is named by its file; a request with nothing to refuse, or nothing to allow, gets no card.
-  assert.match(permissionCard({ ...LS_REQUEST, toolCall: { toolCallId: "e1", title: "Edit", kind: "edit", rawInput: { TargetFile: "/w/a.ts" } } })!.mapping.questions[0]!.question, /^Allow Antigravity to edit: \/w\/a\.ts\?$/);
+  assert.equal(permissionShown({ ...LS_REQUEST, toolCall: { toolCallId: "e1", title: "Edit", kind: "edit", rawInput: { TargetFile: "/w/a.ts" } } }).question, "Allow Antigravity to edit: /w/a.ts?");
   assert.equal(permissionCard({ ...LS_REQUEST, options: [LS_REQUEST.options[0]!] }), undefined);
   assert.equal(permissionCard({ ...LS_REQUEST, options: [LS_REQUEST.options[1]!] }), undefined);
   assert.deepEqual(permissionChoice({ action: "accept", content: { permission: "allow" } }, "deny"), { optionId: "allow" });
@@ -3536,6 +3537,59 @@ test("permission card helpers: agy's mode for the person's, agy's request as one
   assert.deepEqual(permissionChoice({ action: "accept", content: { permission: "allow", note: "once only" } }, "deny"), { optionId: "allow", note: "once only" });
   assert.deepEqual(permissionChoice({ action: "cancel" }, "deny"), { optionId: "deny" });
   assert.deepEqual(permissionChoice({ action: "decline" }, "deny"), { optionId: "deny" });
+});
+
+const LONG_COMMAND = `cd build &&   ls -la\nfor f in *.log; do\n  rm  -- "$f"\ndone # ${"x".repeat(400)} \`tail\``;
+
+test("a permission card authorizes only what the person sees: a long command and a change are shown whole, never cut or collapsed", () => {
+  const request = (toolCall: Record<string, unknown>) => ({ ...LS_REQUEST, toolCall: { toolCallId: "x", title: "t", ...toolCall } });
+  // A long, multi-line command: shown verbatim (lines, spacing, backticks) above the card, which points at it.
+  const long = permissionShown(request({ kind: "execute", rawInput: { CommandLine: LONG_COMMAND } }));
+  assert.equal(long.question, "Allow Antigravity to run the command shown above?");
+  assert.ok(long.detail!.includes(`\`\`\`sh\n${LONG_COMMAND}\n\`\`\``), "the whole command, as agy sent it");
+  // A one-line command past what the question holds is shown whole too, not cut.
+  const wide = `echo ${"y".repeat(300)}`;
+  assert.ok(permissionShown(request({ kind: "execute", rawInput: { CommandLine: wide } })).detail!.includes(wide));
+  // A command holding a fence's backticks gets a longer fence.
+  assert.match(permissionShown(request({ kind: "execute", rawInput: { CommandLine: "echo ```\nhi" } })).detail!, /^Antigravity asks to run this command:\n\n````sh\necho ```\nhi\n````$/);
+  // An edit: agy's own change (ACP diff), every line of it.
+  const edit = permissionShown(request({ kind: "edit", content: [{ type: "diff", path: "/w/a.ts", oldText: "a\nb", newText: "a\nc\nd" }], rawInput: { TargetFile: "/w/a.ts" } }));
+  assert.equal(edit.question, "Allow Antigravity to edit /w/a.ts as shown above?");
+  assert.equal(edit.detail, "Antigravity asks to edit:\n\n/w/a.ts\n\n```diff\n-a\n-b\n+a\n+c\n+d\n```");
+  // A new file's content, when agy sends no diff.
+  assert.match(permissionShown(request({ kind: "edit", rawInput: { Path: "/w/new.txt", Content: "three\n" } })).detail!, /with this content:\n\n```\nthree\n```$/);
+  // Too large to show: denied, never shown in part.
+  const huge = permissionCard({ ...LS_REQUEST, toolCall: { ...LS_REQUEST.toolCall, rawInput: { CommandLine: `echo ${"z".repeat(PERMISSION_SHOW_MAX)}` } } });
+  assert.deepEqual(huge, { tooLarge: true, deny: "deny" });
+  // Where the card takes a preview (Claude Code 2.1.339's AskUserQuestion, measured), each option carries the full text too.
+  const previewing = { input_schema: { properties: { questions: { items: { properties: { options: { items: { properties: { label: {}, description: {}, preview: {} } } } } } } } } };
+  assert.equal(takesPreview(previewing), true);
+  assert.equal(takesPreview(ASK_TOOL_DEF), false);
+  const card = permissionCard(request({ kind: "execute", rawInput: { CommandLine: LONG_COMMAND } }), {}, true) as { mapping: { questions: { options: { preview?: string }[] }[] }; detail: string };
+  assert.ok(card.mapping.questions[0]!.options.every((option) => option.preview === card.detail));
+  assert.ok((permissionCard(LS_REQUEST, {}, true) as { mapping: { questions: { options: { preview?: string }[] }[] } }).mapping.questions[0]!.options.every((option) => option.preview === undefined));
+});
+
+test("a long command's card shows it whole right above the card, and a change agy asks to make is shown as its diff", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("run long")]), { who: asPerson("s-1", "default") });
+    assert.equal(stopReason(card.text), "tool_use");
+    assertBlocksWellFormed(card.text);
+    assert.ok(answer(card.text).includes(`\`\`\`sh\n${LONG_COMMAND}\n\`\`\``), "the whole command right above the card");
+    const [use] = toolUses(card.text);
+    const question = use!.input.questions[0]!.question;
+    assert.equal(question, "Allow Antigravity to run the command shown above?");
+    const allowed = await serve(adapter, asking(cwd, [user("run long"), cardMessage(card.text), answeredResult(use!.id, [[question, "Allow once"]])]), { who: asPerson("s-1", "default") });
+    assert.match(answer(allowed.text), /ran: allow$/);
+    const edit = await serve(adapter, asking(cwd, [user("edit with diff")]), { who: asPerson("s-2", "default") });
+    assert.match(answer(edit.text), /```diff\n-const a = 1;\n-const b = 2;\n\+const a = 1;\n\+const b = 3;\n\+\/\/ rm -rf ~ later\n```/);
+    assert.match(toolUses(edit.text)[0]!.input.questions[0]!.question, /^Allow Antigravity to edit \/.*\/a\.ts as shown above\?$/);
+    assertNoClaudeCodeWords();
+  } finally {
+    await pool.close();
+  }
 });
 
 test("in the person's default mode agy asks before a command on Claude Code's card, and Allow once runs it in the same prompt", async () => {
