@@ -25,6 +25,8 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
+import { isRouterToolId, isTaskToolId, noteCreated, offeredTools, taskCalls, taskChanges, taskStatus, taskTools, todoCall } from "../src/providers/antigravity-cli/cards.ts";
+import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
@@ -2899,6 +2901,256 @@ test("a single question whose agy message only counts the questions is asked by 
     const answered = await serve(adapter, asking(cwd, [user("ask generic"), cardMessage(card.text), answeredResult(use!.id, [[TARGET, "production"]])]));
     assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
     assert.equal(stopReason(answered.text), "end_turn");
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- agy's task list as Claude Code's task card (§4d-iii "Task list") ----------------------------
+
+const TODO_TOOL_DEF = { name: "TodoWrite", description: "Update the todo list", input_schema: { type: "object" } };
+/** Claude Code's deferred-tools notice as 2.1.339 sends it with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` (a `system` message). */
+const DEFERRED_TASKS = { role: "system", content: [{ type: "text", text: "The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nExitPlanMode\nMcpTaskCheck: When the user asks how a background MCP task is going, use it.\nTaskCreate\nTaskGet\nTaskList\nTaskStop\nTaskUpdate\nWebFetch\n\nAvailable agent types for the Agent tool:\n- claude: Catch-all." }] };
+const tasking = (cwd: string, messages: unknown[], extra: Record<string, unknown> = {}) => asking(cwd, messages, { tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }, ASK_TOOL_DEF, TODO_TOOL_DEF], ...extra });
+/** Claude Code's own words after a TodoWrite: they never reach agy. */
+const TODO_RESULT = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress.";
+type TaskUse = { id: string; name: string; input: { todos?: { content: string; status: string }[]; subject?: string; taskId?: string; status?: string } };
+const taskUses = (text: string): TaskUse[] => toolUses(text) as unknown as TaskUse[];
+const resultsFor = (uses: { id: string }[], text: (use: TaskUse) => string = () => TODO_RESULT, isError = false) =>
+  ({ role: "user", content: uses.map((use) => ({ type: "tool_result", tool_use_id: use.id, content: text(use as TaskUse), ...(isError ? { is_error: true } : {}) })) });
+const todoStatuses = (use: TaskUse | undefined) => use?.input.todos?.map((todo) => `${todo.content}:${todo.status}`);
+
+/** Serve a task-list turn card by card, each card's result answered by `result`, until it ends; the responses and the messages Claude Code then holds. */
+async function followCards(adapter: AntigravityAgentAdapter, cwd: string, first: unknown[], make: typeof tasking = tasking, result: (uses: TaskUse[]) => unknown = (uses) => resultsFor(uses), who?: AgentRequest) {
+  let messages = first;
+  const served: Served[] = [];
+  for (let i = 0; i < 12; i++) {
+    const one = await serve(adapter, make(cwd, messages), who ? { who } : {});
+    assertBlocksWellFormed(one.text);
+    served.push(one);
+    if (stopReason(one.text) !== "tool_use") break;
+    messages = [...messages, cardMessage(one.text), result(taskUses(one.text))];
+  }
+  return { served, messages };
+}
+
+test("task card helpers: the offered task tools, agy's statuses in Claude Code's words, TaskCreate ids and the calls a change needs", () => {
+  assert.deepEqual([...offeredTools({ tools: [{ name: "Bash" }, { name: "TodoWrite" }] })], ["Bash", "TodoWrite"]);
+  const deferred = offeredTools({ tools: [{ name: "Bash" }], messages: [{ role: "user", content: "hi" }, DEFERRED_TASKS] });
+  assert.ok(["TaskCreate", "TaskUpdate", "McpTaskCheck", "ExitPlanMode"].every((name) => deferred.has(name)));
+  assert.ok(!deferred.has("Available"), "the list ends at the blank line");
+  // The person's own words are not Claude Code's notice.
+  assert.ok(!offeredTools({ messages: [{ role: "user", content: DEFERRED_TASKS.content }] }).has("TaskCreate"));
+  assert.equal(taskTools(new Set(["TodoWrite", "TaskCreate", "TaskUpdate"])), "todo");
+  assert.equal(taskTools(new Set(["TaskCreate", "TaskUpdate"])), "tasks");
+  assert.equal(taskTools(new Set(["TaskCreate"])), undefined);
+  assert.equal(taskTools(new Set(["Bash", "AskUserQuestion"])), undefined);
+  assert.deepEqual(["done", "completed", "in_progress", "pending", "odd"].map(taskStatus), ["completed", "completed", "in_progress", "pending", "pending"]);
+  const todo = todoCall([{ title: "A", status: "done" }, { title: "B", status: "in_progress" }]);
+  assert.ok(isTaskToolId(todo.id) && isRouterToolId(todo.id) && !isQuestionToolId(todo.id));
+  assert.deepEqual(todo.input, { todos: [{ content: "A", status: "completed", activeForm: "A" }, { content: "B", status: "in_progress", activeForm: "B" }] });
+  // TaskCreate / TaskUpdate: create first, statuses once Claude Code named the ids, deletes for entries agy dropped.
+  const book: TaskBook = new Map();
+  const steps = [{ title: "A", status: "in_progress" }, { title: "B", status: "pending" }];
+  assert.equal(taskChanges(steps, book), true);
+  const created = taskCalls(steps, book);
+  assert.deepEqual(created.map((call) => [call.name, (call.input as { subject: string }).subject]), [["TaskCreate", "A"], ["TaskCreate", "B"]]);
+  noteCreated(created, new Map([[created[0]!.id, { text: "Task #7 created successfully: A", isError: false }], [created[1]!.id, { text: "No such tool available: TaskCreate", isError: true }]]), book);
+  assert.deepEqual([...book], [["A", { id: "7", status: "pending" }]], "an entry not created is forgotten, so it is offered again");
+  assert.equal(taskChanges(steps, book), true);
+  const next = taskCalls(steps, book);
+  assert.deepEqual(next.map((call) => [call.name, call.input]), [["TaskUpdate", { taskId: "7", status: "in_progress" }], ["TaskCreate", { subject: "B", description: "B", activeForm: "B" }]]);
+  noteCreated(next, new Map([[next[1]!.id, { text: "Task #8 created successfully: B", isError: false }]]), book);
+  assert.equal(taskChanges(steps, book), false);
+  assert.deepEqual(taskCalls([{ title: "B", status: "done" }], book).map((call) => call.input), [{ taskId: "7", status: "deleted" }, { taskId: "8", status: "completed" }]);
+});
+
+test("agy's task list becomes Claude Code's TodoWrite card at each change, and the result resumes the same agy turn", async () => {
+  const { adapter, pool, store } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const { served, messages } = await followCards(adapter, cwd, [user("task list")]);
+    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "tool_use", "tool_use", "end_turn"]);
+    assert.deepEqual(served.map((one) => taskUses(one.text).map((use) => use.name)), [["TodoWrite"], ["TodoWrite"], ["TodoWrite"], ["TodoWrite"], []]);
+    assert.deepEqual(served.slice(0, 4).map((one) => todoStatuses(taskUses(one.text)[0])), [
+      ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"],
+      ["Create a.txt:completed", "Create b.txt:in_progress", "Show both:pending"],
+      ["Create a.txt:completed", "Create b.txt:completed", "Show both:in_progress"],
+      ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"],
+    ]);
+    assert.ok(served.slice(0, 4).every((one) => taskUses(one.text).every((use) => isTaskToolId(use.id))));
+    // agy's words stay where it said them: each card after the text before it, never inside it.
+    assert.deepEqual(served.map((one) => answer(one.text)), ["", "Creating a.txt.", " Now b.txt.", "", " All done."]);
+    assert.deepEqual(served.map((one) => one.outcome.stopReason), ["tool_use", "tool_use", "tool_use", "tool_use", "end_turn"]);
+    assert.ok(served.slice(0, 4).every((one) => /agy's task list \(TodoWrite\) sent as a task card/.test(one.outcome.note!)));
+    // The list is the card, not the thinking block's checklist as well.
+    assert.ok(served.every((one) => !/☐|☑/.test(progress(one.text))));
+    assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
+    assert.equal(pool.turns.size, 0);
+    assert.equal(pool.questions.size, 0);
+    assert.ok(!agyLog().some((e) => /Todos have been modified|TodoWrite/.test(JSON.stringify(e))), "neither the tool nor Claude Code's words reach agy");
+    assert.ok(!agyLog().some((e) => e.violation));
+    // The turn's split responses add up to the conversation Claude Code holds: the next turn is warm.
+    const next = await serve(adapter, tasking(cwd, [...messages, assistant(answer(served.at(-1)!.text)), user("hello")]));
+    const two = info(next.text);
+    assert.deepEqual([two.replay, two.turns], [false, 2]);
+    assert.match(next.outcome.note!, /continuing warm session/);
+    assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("task cards are coalesced: a list that changes again within the gap waits, and the last list goes out before the turn ends", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { served } = await followCards(adapter, cwd, [user("task list")]);
+    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "end_turn"]);
+    assert.deepEqual(todoStatuses(taskUses(served[0]!.text)[0]), ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"]);
+    assert.deepEqual(todoStatuses(taskUses(served[1]!.text)[0]), ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"]);
+    assert.equal(answer(served[1]!.text), "Creating a.txt. Now b.txt. All done.");
+    assert.equal(answer(served[2]!.text), "");
+    assert.equal(prompts().length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an error result for a task card does not stop agy's turn", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const { served } = await followCards(adapter, cwd, [user("task list")], tasking, (uses) => resultsFor(uses, () => "<tool_use_error>Error: No such tool available: TodoWrite.</tool_use_error>", true));
+    assert.equal(served.length, 5);
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    assert.equal(answer(served.at(-1)!.text), " All done.");
+    assert.ok(agyLog().some((e) => (e as { taskListDone?: boolean }).taskListDone));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("TaskCreate and TaskUpdate where Claude Code offers them: created once, statuses set by the ids it gave", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  let n = 0;
+  const ids = new Map<string, string>();
+  const created = (use: TaskUse) => {
+    if (use.name === "TaskCreate") {
+      ids.set(String(++n), use.input.subject!);
+      return `Task #${n} created successfully: ${use.input.subject}`;
+    }
+    return `Updated task #${use.input.taskId} status`;
+  };
+  try {
+    const make = (dir: string, messages: unknown[]) => asking(dir, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+    const { served } = await followCards(adapter, cwd, [user("task list")], make, (uses) => resultsFor(uses, created));
+    const calls = served.flatMap((one) => taskUses(one.text).map((use) => use.name === "TaskCreate" ? `create ${use.input.subject}` : `#${use.input.taskId} ${use.input.status}`));
+    assert.deepEqual(calls.filter((call) => call.startsWith("create")), ["create Create a.txt", "create Create b.txt", "create Show both"], "each entry created once");
+    // The statuses end where agy's list ends.
+    const last = new Map<string, string>();
+    for (const call of calls) if (call.startsWith("#")) last.set(call.split(" ")[0]!, call.split(" ")[1]!);
+    assert.deepEqual([...last].sort(), [["#1", "completed"], ["#2", "completed"], ["#3", "completed"]]);
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    assert.equal(prompts().length, 1);
+    assert.ok(!agyLog().some((e) => /created successfully|TaskCreate/.test(JSON.stringify(e))));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("no task card for a worker, or where Claude Code offers no task tool: the checklist as before", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const worker = await serve(adapter, tasking(cwd, [user("task list")]), { who: { session: "s-1", agentId: "a-1" } });
+    assert.equal(stopReason(worker.text), "end_turn");
+    assert.deepEqual(toolUses(worker.text), []);
+    assert.match(progress(worker.text), /☑ Create a\.txt/);
+    // The owner's Claude Code today: AskUserQuestion, no task tool (measured on 2.1.339).
+    const plain = await serve(adapter, asking(cwd, [user("task list")]), { who: { session: "s-2" } });
+    assert.equal(stopReason(plain.text), "end_turn");
+    assert.deepEqual(toolUses(plain.text), []);
+    assert.equal(answer(plain.text), "Creating a.txt. Now b.txt. All done.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a resent task card request gets the same card; a resent result is not handed to agy twice", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("task list")];
+    const card = await serve(adapter, tasking(cwd, first));
+    const again = await serve(adapter, tasking(cwd, first));
+    assert.deepEqual(taskUses(again.text).map((use) => use.id), taskUses(card.text).map((use) => use.id), "the same card, the same ids");
+    assert.match(again.outcome.note!, /sent again for a resent request; agy not run/);
+    const withResult = [...first, cardMessage(card.text), resultsFor(taskUses(card.text))];
+    const second = await serve(adapter, tasking(cwd, withResult));
+    assert.equal(stopReason(second.text), "tool_use");
+    // The result request again: the card it got, again.
+    const resent = await serve(adapter, tasking(cwd, withResult));
+    assert.deepEqual(taskUses(resent.text).map((use) => use.id), taskUses(second.text).map((use) => use.id));
+    const end = await serve(adapter, tasking(cwd, [...withResult, cardMessage(second.text), resultsFor(taskUses(second.text))]));
+    assert.equal(stopReason(end.text), "end_turn");
+    assert.equal(prompts().length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("Esc while a task card is out and a new message cancels agy's turn and runs the message in the same agy session", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, tasking(cwd, [user("task list")]));
+    const [use] = taskUses(card.text);
+    const interrupted = { role: "user", content: [
+      { type: "tool_result", tool_use_id: use!.id, is_error: true, content: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, tasking(cwd, [user("task list"), cardMessage(card.text), interrupted]));
+    assert.equal(next.status, 200);
+    const two = info(next.text);
+    assert.deepEqual([two.replay, two.turns], [false, 2], "the same agy session, warm");
+    assert.equal(prompts().at(-1)!.prompt, "hello");
+    assert.equal(pool.questions.size, 0);
+    assert.ok(!agyLog().some((e) => (e as { taskListDone?: boolean }).taskListDone), "the cancelled turn never finished");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a task card's result after a router restart cut its turn resumes the same agy session, told to carry on in our words", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, tasking(cwd, [user("task list")]));
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const resumed = await serve(second.adapter, tasking(cwd, [user("task list"), cardMessage(card.text), resultsFor(taskUses(card.text))]));
+    assert.equal(resumed.status, 200, "neither declined nor dropped");
+    assert.match(resumed.outcome.note!, /resuming the interrupted turn/);
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.match(prompts().at(-1)!.prompt!, /^Carry on with your task where you left off\./);
+    assert.ok(!agyLog().some((e) => /Todos have been modified/.test(JSON.stringify(e))));
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("a question after a task card is its own card; both resume the one agy prompt", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const answerCard = (uses: TaskUse[]) => uses[0]?.name === "AskUserQuestion" ? answeredResult(uses[0].id, [[COLOR, "red"]]) : resultsFor(uses);
+    const { served } = await followCards(adapter, cwd, [user("task list then ask")], tasking, answerCard);
+    const names = served.map((one) => taskUses(one.text).map((use) => use.name).join(","));
+    assert.deepEqual(names, ["TodoWrite", "TodoWrite", "TodoWrite", "AskUserQuestion", "TodoWrite", ""]);
+    assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "1" } }]);
+    assert.equal(prompts().length, 1);
   } finally {
     await pool.close();
   }

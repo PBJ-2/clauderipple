@@ -59,7 +59,7 @@ import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile } from "./providers/antigravity-cli/bindings.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
-import { questionReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
+import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
@@ -685,9 +685,9 @@ export class Proxy {
     return this.grok(name, cfg).usage();
   }
 
-  /** Withdraw the agy question cards whose answers `json` carries to a model other than the Antigravity agent. */
+  /** Withdraw the agy cards (questions, task lists) whose results `json` carries to a model other than the Antigravity agent. */
   private withdrawAgyCards(json: Record<string, unknown>): void {
-    const ids = questionReplies(json.messages).map((reply) => reply.toolUseId);
+    const ids = cardReplies(json.messages).map((reply) => reply.toolUseId);
     if (!ids.length) return;
     for (const pool of this.agyPools.values()) {
       for (const id of ids) void pool.withdrawQuestion(id, "its answer went to another model");

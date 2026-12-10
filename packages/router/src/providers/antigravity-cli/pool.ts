@@ -18,11 +18,19 @@ export type Lock = { release(): void };
 export class AgyBusy extends Error {}
 
 /**
- * A turn suspended on agy's question, its conversation still locked, waiting for the person's answer
- * in Claude Code's question card (the adapter's `PendingQuestion`). `abandon` withdraws the question
- * and settles the turn: the person moved on, its deadline passed, or the router stops.
+ * A turn suspended on one of the router's cards, its conversation still locked: agy's question waiting
+ * for the person's answer in Claude Code's question card, or agy's task list waiting for Claude Code to
+ * run its task card (the adapter's `PendingQuestion`). `toolUseId` is the card's last call, `ids` all
+ * of them. `abandon` withdraws the card and settles the turn: the person moved on, its deadline passed,
+ * or the router stops.
  */
-export type QuestionWait = { readonly toolUseId: string; abandon(reason: string, acknowledge: boolean): Promise<void> };
+export type QuestionWait = { readonly toolUseId: string; readonly ids: readonly string[]; abandon(reason: string, acknowledge: boolean): Promise<void> };
+
+/**
+ * A conversation's Claude Code task list as the router last set it with TaskCreate / TaskUpdate: agy's
+ * entry titles, the id Claude Code gave each, and the status last set (cards.ts `TaskBook`).
+ */
+export type TaskBook = Map<string, { id?: string; status: "pending" | "in_progress" | "completed" }>;
 
 /**
  * What became of a question card's answer once agy took it (the adapter's turn records it): still
@@ -55,6 +63,8 @@ export class AgyPool {
   readonly questions = new Map<string, QuestionWait>();
   /** The question cards agy took an answer for in each conversation's current or last turn, by conversation key, then card id. */
   readonly answered = new Map<string, Map<string, AnsweredCard>>();
+  /** Each conversation's Claude Code task list as TaskCreate / TaskUpdate set it, by conversation key (kept while the router runs). */
+  readonly taskBooks = new Map<string, TaskBook>();
 
   /**
    * Withdraw the open question card `toolUseId`, whose answer went to another model (the person
@@ -62,7 +72,7 @@ export class AgyPool {
    * the record stays interrupted. Undefined when no turn of this pool waits on that card.
    */
   withdrawQuestion(toolUseId: string, reason: string): Promise<void> | undefined {
-    for (const question of this.questions.values()) if (question.toolUseId === toolUseId) return question.abandon(reason, false);
+    for (const question of this.questions.values()) if (question.ids.includes(toolUseId)) return question.abandon(reason, false);
     return undefined;
   }
 

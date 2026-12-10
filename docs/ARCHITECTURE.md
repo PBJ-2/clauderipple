@@ -2988,7 +2988,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   "• Run update_steps"; it is rendered like a plan (`Plan:` then `☑`/`☐` lines, once per changed list),
   its live step the first entry `in_progress`, else the first pending one, cleared when all are done.
   A list whose boxes read the same but whose entry in progress moved (`in_progress` and `pending` are
-  both `☐`) is not shown again; only its live step follows. It does not count as agy acting.
+  both `☐`) is not shown again; only its live step follows. It does not count as agy acting. Where the
+  request offers a task tool the list is Claude Code's own task card instead (see "Task list" below).
   **Thoughts (2026-12-09).** agy's `agent_thought_chunk` text streams into the same thinking block, in
   arrival order with the progress lines (chunks of one thought run together; a thought after a line, or a
   line after a thought, starts a new line; blank space leading a thought is dropped), so the app's
@@ -3175,6 +3176,40 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   descriptions accepted), sent its result (after one refused `thread: continue`), agy's same prompt
   answered "You chose blue.", and `--resume` with a new message continued the warm session (13,526
   cached). Esc, the deadline, a restart and a disconnect are covered by the fixture tests only.
+- **Task list (2026-12-10, `cards.ts`).** agy's task list is drawn as **Claude Code's own task card**
+  where the request offers one, with the question card's suspend/resume. *Measured* (agy 1.5.27,
+  Gemini 4 Hydrogen, `plan-probe.md` in the QA data folder): the list is only `update_steps` tool calls
+  (`name: "update_steps"`, the whole list each time, its `tool_call_update` repeating it), one before
+  each step's tool call, agy's text between them ending before the next call; no ACP `plan` update was
+  sent. Claude Code 2.1.339 and the app's 2.1.335 (a recording endpoint, the app's own launch flags):
+  **no task tool is offered by default** — `tools` has none, the deferred-tools notice (a `system`
+  message, "The following deferred tools are now available via ToolSearch. …", one name per line) has
+  none, and a `TodoWrite` or `TaskCreate` call is refused "No such tool available: … disabled for this
+  session". Only `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` adds TaskCreate / TaskGet / TaskList / TaskUpdate to
+  the notice (deferred tools run when called; TaskCreate answers `Task #N created successfully: <subject>`;
+  TodoWrite stays disabled). The running app sets no such variable, and none of the last 5 days' 1,094
+  local transcripts holds a task tool call: **for the owner today the card is inert** and the list stays
+  the checklist above. *Card:* in a main session (never a worker or a compaction) whose request offers
+  `TodoWrite` (in `tools` or the notice), the whole list as `TodoWrite {todos: [{content, status,
+  activeForm}]}` (agy's `done` → `completed`); offering only `TaskCreate` and `TaskUpdate`, a create per
+  new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
+  entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). Ids `toolu_agyt_<24
+  hex>`. A card goes out when the list changed (entries or statuses) and at least `taskCardGapMs` (3 s)
+  passed since the last, at a boundary of agy's output — its `update_steps` call, or later its next
+  tool call, permission request or question (put back at the queue's front and read after the card) —
+  never inside a run of its text; a change still unshown when agy's prompt ends goes out then, and the
+  end is read again after it (the last response is then agy's remaining text, possibly none). The
+  response ends `stop_reason: tool_use` and the turn waits exactly as for a question, except that **agy
+  is not held**: it works on, its reports queue for the result's request, and `turn.waiting` stays false
+  (a graceful restart waits for it). *Result:* Claude Code runs the card at once; its result, an error
+  included (a tool it refused), resumes the turn — nothing of it reaches agy except TaskCreate's ids.
+  The digest, usage rows and resends work as for a question card (tool blocks drop out of the history;
+  the request a card went out on, resent, gets the same card and ids; a result already taken gets the
+  recorded outcome). Esc and a new message, any other message, the result routed to another model, or
+  no result in `taskCardMs` (2 min) cancel agy's turn as a withdrawn question does; agy's prompt ending
+  while the card is out does not (that end is read after the result). A result after a router restart
+  (no turn waits) resumes the interrupted agy session told, in the router's words, "Carry on with your
+  task where you left off. …" (`CARRY_ON`). The replay transcript ignores these cards.
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform

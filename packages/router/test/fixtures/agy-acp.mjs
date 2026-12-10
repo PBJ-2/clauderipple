@@ -212,6 +212,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
 // "ask", "ask twice", "ask many", "ask generic", "ask then crash", "ask slowly" (agy's question: `elicitation/create` when the client advertises it);
+// "task list", "task list then ask" (agy's `update_steps` list as it works, paced);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -738,6 +739,57 @@ async function plainAgent() {
             update({ sessionUpdate: "tool_call", toolCallId: "u3", title: "Run update_steps", kind: "other", status: "completed", rawInput: steps(["done", "done", "done"]) });
             chunk("stepped");
             done();
+            break;
+          }
+          case "task list":
+          case "task list then ask": {
+            // agy 1.5.27 working through a task list (measured 2026-12-10, `plan-probe.md`): the whole list
+            // in an `update_steps` call (its update repeats it) before each step's tool call, its text
+            // between them, and the last list before its closing words. Paced, as agy is.
+            const list = (statuses) => ({ steps: [["Create a.txt", statuses[0]], ["Create b.txt", statuses[1]], ["Show both", statuses[2]]].map(([title, status]) => ({ status, title })) });
+            let n = 0;
+            const steps = (statuses) => {
+              const toolCallId = `us${++n}`;
+              const rawInput = list(statuses);
+              update({ sessionUpdate: "tool_call", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "in_progress", rawInput });
+              update({ sessionUpdate: "tool_call_update", toolCallId, title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput });
+            };
+            const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+            const gone = () => !running || running.id !== id;
+            void (async () => {
+              steps(["in_progress", "pending", "pending"]);
+              chunk("Creating a.txt.");
+              await pause(30);
+              update({ sessionUpdate: "tool_call", toolCallId: "tw1", title: "Write a.txt", kind: "edit", status: "completed" });
+              await pause(30);
+              if (gone()) return;
+              steps(["done", "in_progress", "pending"]);
+              chunk(" Now b.txt.");
+              await pause(30);
+              update({ sessionUpdate: "tool_call", toolCallId: "tw2", title: "Write b.txt", kind: "edit", status: "completed" });
+              await pause(30);
+              if (gone()) return;
+              steps(["done", "done", "in_progress"]);
+              update({ sessionUpdate: "tool_call", toolCallId: "tw3", title: "Run cat a.txt b.txt", kind: "execute", status: "completed" });
+              await pause(30);
+              if (gone()) return;
+              if (scenario === "task list then ask" && elicitation) {
+                const answer = await new Promise((resolve) => {
+                  const reqId = nextRequest++;
+                  permissions.set(reqId, resolve);
+                  send({ id: reqId, method: "elicitation/create", params: { sessionId: current.id, toolCallId: "ask1", mode: "form", message: "Which color should I use?", requestedSchema: { type: "object", properties: {
+                    q1: { type: "string", title: "Which color should I use?", oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] },
+                    q1_other: { type: "string", title: "Other" },
+                  } } } });
+                });
+                log({ elicitation: answer ?? null });
+                if (gone()) return;
+              }
+              steps(["done", "done", "done"]);
+              chunk(" All done.");
+              log({ taskListDone: true });
+              done({ inputTokens: 40, outputTokens: 9 });
+            })();
             break;
           }
           case "update steps moved": {

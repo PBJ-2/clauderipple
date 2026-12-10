@@ -28,13 +28,14 @@ import { googleRetryDelayMs } from "../google/index.ts";
 import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
-import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait } from "./pool.ts";
+import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait, type TaskBook } from "./pool.ts";
 import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
+import { isTaskToolId, listKey, noteCreated, offeredTools, taskCalls, taskChanges, taskTools, todoCall, type Step, type TaskTools, type ToolCall } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
@@ -565,9 +566,16 @@ export type AgentTimings = {
    * question is withdrawn (agy itself sets no deadline: one held 240 s was still answered, 2026-12-09).
    */
   questionMs: number;
+  /** The least time between two task cards of one turn: a list that changes sooner waits for a later boundary. */
+  taskCardGapMs: number;
+  /**
+   * How long a turn waits for Claude Code to send the result of a task card (it runs one at once).
+   * Past that the card is withdrawn and agy's turn cancelled, as when the person stops the turn.
+   */
+  taskCardMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000, taskCardGapMs: 3_000, taskCardMs: 2 * 60_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -607,6 +615,11 @@ class Events {
     this.items.push(event);
     this.wake.resolve();
   }
+  /** Put an event back at the front: it is read again first (a card went out before it). */
+  unshift(event: TurnEvent): void {
+    this.items.unshift(event);
+    this.wake.resolve();
+  }
   async next(ms: number, signal: AbortSignal): Promise<TurnEvent | "timeout" | "aborted"> {
     if (signal.aborted) return "aborted";
     if (!this.items.length) {
@@ -634,43 +647,58 @@ type TurnEnd =
   | Asked;
 
 /**
- * agy asked the person a question that Claude Code's card can show: the prompt is still running, agy
- * waits for `respond`, and `resume` reads the rest of the turn into another reply (the response to the
- * request that brings the answer).
+ * The turn ends this response on one of the router's cards, which Claude Code runs itself; `resume`
+ * reads the rest of the turn into another reply (the response to the request that brings the card's
+ * result). A question card (`mapping`): agy asked the person, its prompt waits for `respond`. A task
+ * card (`auto`): agy's task list changed; agy works on meanwhile, and Claude Code sends the card's
+ * result at once (`results`).
  */
 type Asked = {
   kind: "question";
-  request: ElicitRequest;
-  mapping: QuestionMapping;
+  /** The card's tool calls: one AskUserQuestion for a question; TodoWrite, or TaskCreate / TaskUpdate calls, for a task list. */
+  calls: ToolCall[];
+  /** A question's mapping back onto agy's schema; none for a task card. */
+  mapping?: QuestionMapping;
+  /** A card Claude Code runs at once, with no one to answer it (a task card). */
+  auto?: true;
   respond(answer: ElicitResponse): void;
+  /** Claude Code's results for the card's calls, by call id (a task card reads the ids TaskCreate gave). */
+  results?(results: ReadonlyMap<string, QuestionReply>): void;
   resume(reply: Reply, signal: AbortSignal): Promise<TurnEnd>;
   /** Settled when agy's prompt ends (answered, failed, or agy exited): the question has no one left to answer. */
   ended: Promise<void>;
 };
 
+/** A request that can show agy's task list as a task card: which task tools it offers, and the conversation's list (TaskCreate's ids). */
+type TaskHost = { tools: TaskTools; book: TaskBook };
+
 /** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
 type Segment = { deliver(outcome: AgyOutcome): void; fail(error: unknown): void };
 
-/** What wakes a turn waiting on the person's answer. */
+/** What wakes a turn waiting on a card's result. */
 type Wake =
-  | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; response: ElicitResponse; segment: Segment }
+  | { kind: "answer"; res: http.ServerResponse; json: Record<string, unknown>; who: AgentRequest; replies: QuestionReply[]; segment: Segment }
   | { kind: "abandon"; reason: string; acknowledge: boolean };
 
 /**
- * A turn suspended on agy's question (pool `questions`): its card's id, how the answers map back onto
- * agy's schema, and how it is woken. `answer` is undefined once the turn was woken already.
+ * A turn suspended on one of the router's cards (pool `questions`): its calls' ids, how a question's
+ * answers map back onto agy's schema, and how it is woken. `answer` is undefined once the turn was
+ * woken already.
  */
 type PendingQuestion = QuestionWait & {
-  readonly mapping: QuestionMapping;
+  readonly mapping?: QuestionMapping;
   /** `messagesHash` of the request whose response carried the card: the same request again is a retry. */
   readonly askedBy: string;
-  answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, response: ElicitResponse): Promise<AgyOutcome> | undefined;
+  answer(res: http.ServerResponse, json: Record<string, unknown>, who: AgentRequest, replies: QuestionReply[]): Promise<AgyOutcome> | undefined;
   /** The card's response written again (the same id, text and questions) for a retry whose first response was lost. */
   reissue(res: http.ServerResponse, json: Record<string, unknown>): AgyOutcome;
 };
 
 /** How many answered cards' ids a conversation's record keeps (`Binding.answered`). */
 const ANSWERED_KEEP = 64;
+
+/** What agy is told when a task card's result arrives after its turn was cut, in the router's own words. */
+const CARRY_ON = "Carry on with your task where you left off. Your previous turn was interrupted before it finished: check what already ran before repeating any step.";
 
 /** `pool.answered`'s key for a request whose answer was taken, by its messages' hash (card ids never look like it). */
 const requestKey = (hash: string): string => `request:${hash}`;
@@ -856,12 +884,12 @@ export class AntigravityAgentAdapter {
    * the old result rides along as history (2026-12-10 review: the new message got the old reply or a 409).
    */
   private async sentBefore(res: http.ServerResponse, json: Record<string, unknown>, model: string, key: string, fresh: boolean): Promise<AgyOutcome | undefined> {
-    const replies = questionReplies(json.messages);
+    const replies = cardReplies(json.messages);
     const started = Date.now();
     for (;;) {
       const waiting = this.pool.questions.get(key) as PendingQuestion | undefined;
       // The open card's own answer is the turn's to take.
-      if (waiting && replies.some((reply) => reply.toolUseId === waiting.toolUseId)) return undefined;
+      if (waiting && replies.some((reply) => waiting.ids.includes(reply.toolUseId))) return undefined;
       if (waiting && waiting.askedBy === messagesHash(json.messages)) return waiting.reissue(res, json);
       // The same messages again are a resend however much of the person's own they carry. Other messages
       // that carry the person's words beside a taken answer are a new turn, and the answer is history.
@@ -892,7 +920,7 @@ export class AntigravityAgentAdapter {
         continue;
       }
       if (taken.kind === "asked") {
-        if (waiting?.toolUseId === taken.next) return waiting.reissue(res, json);
+        if (waiting?.ids.includes(taken.next)) return waiting.reissue(res, json);
         return this.answeredBefore(res, "agy then asked another question, which is no longer open");
       }
       if (taken.kind === "cut") return this.answeredBefore(res, taken.reason);
@@ -935,10 +963,10 @@ export class AntigravityAgentAdapter {
     }
     const waiting = conversation ? this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined : undefined;
     if (waiting) {
-      const result = questionReplies(json.messages).find((reply) => reply.toolUseId === waiting.toolUseId);
+      const mine = cardReplies(json.messages).filter((reply) => waiting.ids.includes(reply.toolUseId));
+      const result = mine.find((reply) => reply.toolUseId === waiting.toolUseId) ?? mine[0];
       if (result && !(result.isError && sent)) {
-        // A refusal Claude Code returns on its own (a permission rule, no one to ask) is a decline; agy goes on.
-        const answered = waiting.answer(res, json, who, result.isError ? { action: "decline" } : answerFor(waiting.mapping, result.text));
+        const answered = waiting.answer(res, json, who, mine);
         if (answered) return answered;
       } else {
         await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
@@ -966,8 +994,13 @@ export class AntigravityAgentAdapter {
     const replies = all.filter((reply) => !consumed(reply.toolUseId));
     const took = all.filter((reply) => consumed(reply.toolUseId)).map((reply) => reply.toolUseId);
     const answered = replies.length ? answeredTask(replies, personText(json.messages), cardQuestions(json.messages)) : undefined;
-    const task = resume ? resumeTask(resume) : answered ?? extractTask(json.messages);
+    // A task card's result whose turn is gone (the router restarted, the card was withdrawn): nothing of
+    // the person's to tell agy, so it is told, in the router's words, to carry on where it was cut.
+    const taskResults = who.compaction ? [] : cardReplies(json.messages, isTaskToolId).filter((reply) => !consumed(reply.toolUseId));
     const images = taskImages(json.messages);
+    const own = resume ? undefined : answered ?? extractTask(json.messages);
+    const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
+    const task = resume ? resumeTask(resume) : own ?? carryOn;
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
     // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in
@@ -1014,7 +1047,7 @@ export class AntigravityAgentAdapter {
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
     const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered ? { resume: true } : {}), ...(replies.length ? { cards: replies.map((reply) => reply.toolUseId) } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || carryOn ? { resume: true } : {}), ...(replies.length || taskResults.length ? { cards: [...replies, ...taskResults].map((reply) => reply.toolUseId) } : {}) }, who.onCall);
   }
 
   /**
@@ -1261,6 +1294,16 @@ export class AntigravityAgentAdapter {
       if (compaction || work.who.agentId || !key) return undefined;
       const tool = askTool(json.tools);
       return tool ? { textQuestions: rendersTextQuestions(tool) } : undefined;
+    };
+    // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
+    // task tool (TodoWrite, or TaskCreate and TaskUpdate); elsewhere it stays the thinking block's checklist.
+    const taskCard = (): TaskHost | undefined => {
+      if (compaction || work.who.agentId || !key) return undefined;
+      const tools = taskTools(offeredTools(json));
+      if (!tools) return undefined;
+      let book = this.pool.taskBooks.get(key);
+      if (!book) this.pool.taskBooks.set(key, book = new Map());
+      return { tools, book };
     };
     /** The calls already reported on the rows of earlier requests of this turn (a question's card). */
     let earlier: RequestUsage | undefined;
@@ -1643,19 +1686,25 @@ export class AntigravityAgentAdapter {
         onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
       });
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk);
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, () => { delivered = true; recordTaken(); }, canAsk, taskCard);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
-      // agy asked the person and Claude Code can show the card: it ends this request's response as a
-      // tool call, and the turn waits — its conversation still locked, agy's prompt still open — for the
-      // request that brings the answer, whose response the rest of the turn becomes.
+      // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code
+      // can show it as its task card: it ends this request's response as tool calls, and the turn waits —
+      // its conversation still locked, agy's prompt still open — for the request that brings the card's
+      // result, whose response the rest of the turn becomes. A task card does not hold agy up: it works
+      // on meanwhile, and what it reports is read into that response.
       while (end.kind === "question") {
         const asked = end;
         const current = session;
-        const toolUseId = questionToolId();
-        // The person has been asked: from here the turn is never handed to another model.
+        const auto = !!asked.auto;
+        const ids = asked.calls.map((call) => call.id);
+        const toolUseId = ids.at(-1)!;
+        const asks = asked.mapping?.questions.length ?? 0;
+        const what = auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : "agy's open question";
+        // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
-        reply.toolUse(toolUseId, ASK_TOOL, { questions: asked.mapping.questions });
+        for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
         const handedNow = handedTokens(blocks);
         const cardText = reply.text;
         const cardUsage = contextUsage(current.used, reply.text, before + handedNow, handedNow);
@@ -1674,7 +1723,7 @@ export class AntigravityAgentAdapter {
         if (cardCalls) earlier = addUsage(earlier, cardCalls.sum);
         const card: AgyOutcome = {
           status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls),
-          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; agy asked ${asked.mapping.questions.length} question(s), waiting for the person's answer`,
+          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${auto ? `${what} sent as a task card, waiting for its result` : `agy asked ${asks} question(s), waiting for the person's answer`}`,
         };
         if (signal.aborted || res.destroyed) {
           // The card did not reach Claude Code: the question is withdrawn and the turn ends as a cut one.
@@ -1701,22 +1750,24 @@ export class AntigravityAgentAdapter {
         };
         const pending: PendingQuestion = {
           toolUseId,
-          mapping: asked.mapping,
+          ids,
+          ...(asked.mapping ? { mapping: asked.mapping } : {}),
           askedBy,
-          answer: (answerRes, answerJson, who, response) => {
+          answer: (answerRes, answerJson, who, replies) => {
             const next = Promise.withResolvers<AgyOutcome>();
-            if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, response, segment: { deliver: next.resolve, fail: next.reject } })) return undefined;
+            if (!wake({ kind: "answer", res: answerRes, json: answerJson, who, replies, segment: { deliver: next.resolve, fail: next.reject } })) return undefined;
             // Taken at once, so the same answer sent again meanwhile is recognised (`sentBefore`).
-            take([toolUseId], current.sessionId!, answerJson.messages);
+            take(ids, current.sessionId!, answerJson.messages);
             return next.promise;
           },
           reissue: (againRes, againJson) => {
+            // The same card, the same ids: Claude Code holds one card whichever response reached it.
             const again = new Reply(againRes, againJson.stream === true, model, this.timings, () => {});
             if (cardText) again.push(cardText);
-            again.toolUse(toolUseId, ASK_TOOL, { questions: asked.mapping.questions });
+            for (const call of asked.calls) again.toolUse(call.id, call.name, call.input);
             again.done(cardUsage, "tool_use");
-            this.log.info(`agy ${this.name}: agy's open question (card ${toolUseId}) sent again for a resent request; agy not run`);
-            return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `agy's open question (card ${toolUseId}) sent again for a resent request; agy not run` };
+            this.log.info(`agy ${this.name}: ${what} (card ${toolUseId}) sent again for a resent request; agy not run`);
+            return { status: 200, bytes: again.bytes, stopReason: "tool_use", messageId: again.messageId, note: `${what} (card ${toolUseId}) sent again for a resent request; agy not run` };
           },
           abandon: (reason, acknowledge) => {
             wake({ kind: "abandon", reason, acknowledge });
@@ -1724,13 +1775,16 @@ export class AntigravityAgentAdapter {
           },
         };
         this.pool.questions.set(questionKey, pending);
-        turn.waiting = true;
-        const deadline = setTimeout(() => void pending.abandon(`no answer in ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
-        // agy's prompt ended while the card is open (agy crashed or exited): no prompt is left for the
+        // A turn waiting on the person lets a graceful restart go ahead; a task card's result comes at once.
+        turn.waiting = !auto;
+        const waitMs = auto ? this.timings.taskCardMs : this.timings.questionMs;
+        const deadline = setTimeout(() => void pending.abandon(auto ? `no result for the task card in ${Math.round(waitMs / 1000)} s` : `no answer in ${Math.round(waitMs / 60_000)} min`, true), waitMs);
+        // agy's prompt ended while the question is open (agy crashed or exited): no prompt is left for the
         // answer, so the card is withdrawn without taking Claude Code's digest — the record stays
-        // interrupted, and the answer, when it comes, resumes this agy session as a late one.
-        void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
-        this.log.info(`agy ${this.name}: agy asked the person ${asked.mapping.questions.length} question(s) (card ${toolUseId}); the turn waits for the answer`);
+        // interrupted, and the answer, when it comes, resumes this agy session as a late one. agy's turn
+        // going on (and ending) while a task card is out is expected: the result request reads it.
+        if (!auto) void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
+        this.log.info(`agy ${this.name}: ${auto ? `${what} sent as a task card` : `agy asked the person ${asks} question(s)`} (card ${toolUseId}); the turn waits for the ${auto ? "card's result" : "answer"}`);
         // An answer this part of the turn carried got this card in reply.
         settleTaken({ kind: "asked", next: toolUseId });
         segment.deliver(card);
@@ -1750,8 +1804,8 @@ export class AntigravityAgentAdapter {
           }
           if (kept) this.pool.done(key, current);
           else this.pool.kill(key, current);
-          this.log.info(`agy ${this.name}: agy's question withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
-          return { status: 0, bytes: 0, note: `agy's question withdrawn: ${woke.reason}` };
+          this.log.info(`agy ${this.name}: ${auto ? "agy's task card" : "agy's question"} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
+          return { status: 0, bytes: 0, note: `${auto ? "agy's task card" : "agy's question"} withdrawn: ${woke.reason}` };
         }
         // The answer: the rest of the turn is this request's response. The card is no longer open.
         store.update(questionKey, current.sessionId!, { question: undefined });
@@ -1775,9 +1829,19 @@ export class AntigravityAgentAdapter {
         reply.startInput = current.used ?? before + handedNow;
         follow(reply);
         watch = this.watchCalls(current, false, onCall);
-        asked.respond(woke.response);
-        if (!label.endsWith("; after the person's answer")) label = `${label}; after the person's answer`;
-        this.log.info(`agy ${this.name}: the person answered agy's question (${woke.response.action}); the turn goes on`);
+        if (auto) {
+          // Claude Code ran the task card; an error result (a tool it refused) changes nothing for agy.
+          asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
+          if (!label.endsWith("; after a task card")) label = `${label}; after a task card`;
+          this.log.info(`agy ${this.name}: the task card's result came${woke.replies.some((one) => one.isError) ? " (an error, ignored)" : ""}; the turn goes on`);
+        } else {
+          // A refusal Claude Code returns on its own (a permission rule, no one to ask) is a decline; agy goes on.
+          const result = woke.replies.find((one) => one.toolUseId === toolUseId);
+          const response: ElicitResponse = !result || result.isError ? { action: "decline" } : answerFor(asked.mapping!, result.text);
+          asked.respond(response);
+          if (!label.endsWith("; after the person's answer")) label = `${label}; after the person's answer`;
+          this.log.info(`agy ${this.name}: the person answered agy's question (${response.action}); the turn goes on`);
+        }
         end = await asked.resume(reply, signal);
       }
       // The text's last link, if it was cut by the end, is settled before the digest below reads it.
@@ -1931,6 +1995,7 @@ export class AntigravityAgentAdapter {
   private async prompt(
     session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => PermissionDecision,
     onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean } | undefined = () => undefined,
+    taskCard: () => TaskHost | undefined = () => undefined,
   ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
@@ -1955,6 +2020,17 @@ export class AntigravityAgentAdapter {
     const stepCalls = new Set<string>();
     let lastChecklist: string | undefined;
     let lastLive = -1;
+    /**
+     * agy's newest task list, and the list the last task card showed and when. A card goes out when the
+     * list changed and at least `taskCardGapMs` passed since the last, at a boundary of agy's output
+     * (its `update_steps` call, its next tool call, permission request or question), never inside a
+     * stretch of its text; a change still unshown when the prompt ends goes out then.
+     */
+    let steps: Step[] | undefined;
+    let cardedKey: string | undefined;
+    let cardedAt = 0;
+    /** Task cards sent at the prompt's end in a row: TaskCreate's ids come one card before the statuses. */
+    let finalCards = 0;
     /** Commands whose output lines were shown. */
     const detailed = new Set<string>();
     /** A command was left running in the background; commands that may go async and have not settled. */
@@ -2060,8 +2136,37 @@ export class AntigravityAgentAdapter {
         reply.endStep();
       }
     };
-    // The reading of agy's reports, until the prompt ends or agy asks a question the card shows
-    // (`resume` goes on reading, into the reply and signal of the request that brings the answer).
+    // A card's result goes on reading, into the reply and signal of the request that brings it.
+    const resume = (next: Reply, nextSignal: AbortSignal): Promise<TurnEnd> => {
+      reply = next;
+      signal = nextSignal;
+      return reading();
+    };
+    /**
+     * The task card due now, if any: the list changed since the last card, and (`final` aside) the last
+     * card is `taskCardGapMs` old. Undefined where the request offers no task tool.
+     */
+    const taskCardDue = (final: boolean): Asked | undefined => {
+      const host = steps ? taskCard() : undefined;
+      if (!host || !steps) return undefined;
+      const changed = host.tools === "todo" ? listKey(steps) !== cardedKey : taskChanges(steps, host.book);
+      if (!changed) return undefined;
+      if (final ? finalCards >= 3 : Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
+      const calls = host.tools === "todo" ? [todoCall(steps)] : taskCalls(steps, host.book);
+      if (!calls.length) return undefined;
+      cardedKey = listKey(steps);
+      cardedAt = Date.now();
+      if (final) finalCards++;
+      flush();
+      shown = undefined;
+      reply.endStep();
+      return {
+        kind: "question", calls, auto: true, respond: () => {}, ended: ended.promise, resume,
+        ...(host.tools === "tasks" ? { results: (results: ReadonlyMap<string, QuestionReply>) => noteCreated(calls, results, host.book) } : {}),
+      };
+    };
+    // The reading of agy's reports, until the prompt ends or agy asks a question the card shows, or its
+    // task list goes out as a task card.
     const read = async (): Promise<TurnEnd> => {
       for (;;) {
         const event = await events.next(this.timings.watchdogMs, signal);
@@ -2103,7 +2208,21 @@ export class AntigravityAgentAdapter {
           flush();
           if (stop === "refusal") return { kind: "failed", error: new AgyStopped("Antigravity declined this prompt.") };
           if (stop === "cancelled") return { kind: "failed", error: new AgyStopped("Antigravity cancelled the turn.") };
+          // The list as agy left it goes out before the turn ends; the end is read again after it.
+          const card = taskCardDue(true);
+          if (card) {
+            events.unshift(event);
+            return card;
+          }
           return { kind: "done", answer: event.answer };
+        }
+        // A boundary of agy's output: a task list change that waited goes out before it.
+        if ("permission" in event || "question" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
+          const card = taskCardDue(false);
+          if (card) {
+            events.unshift(event);
+            return card;
+          }
         }
         if ("permission" in event) {
           const title = event.permission.toolCall?.title ?? seen.get(event.permission.toolCall?.toolCallId ?? "") ?? "an action";
@@ -2131,12 +2250,8 @@ export class AntigravityAgentAdapter {
             reply.endStep();
             const respond = event.respond;
             return {
-              kind: "question", request: event.question, mapping, respond, ended: ended.promise,
-              resume: (next, nextSignal) => {
-                reply = next;
-                signal = nextSignal;
-                return reading();
-              },
+              kind: "question", calls: [{ id: questionToolId(), name: ASK_TOOL, input: { questions: mapping.questions } }],
+              mapping, respond, ended: ended.promise, resume,
             };
           }
           // No card here (a worker, a request without AskUserQuestion, a question the card cannot
@@ -2167,10 +2282,17 @@ export class AntigravityAgentAdapter {
           case "tool_call_update": {
             // agy's task list is a checklist like an ACP plan, not a tool line; it changes nothing, so
             // it does not count as agy acting. Its later updates (completion) add nothing.
-            const steps = agySteps(update as { title?: unknown; rawInput?: unknown; name?: unknown });
-            if (steps || stepCalls.has(update.toolCallId)) {
+            const listed = agySteps(update as { title?: unknown; rawInput?: unknown; name?: unknown });
+            if (listed || stepCalls.has(update.toolCallId)) {
               stepCalls.add(update.toolCallId);
-              const list = steps ? stepsChecklist(steps) : undefined;
+              // Where the request offers a task tool, the list is Claude Code's task card instead.
+              if (listed && taskCard()) {
+                steps = listed;
+                const card = taskCardDue(false);
+                if (card) return card;
+                break;
+              }
+              const list = listed ? stepsChecklist(listed) : undefined;
               if (list && list.lines.join("\n") !== lastChecklist) {
                 lastChecklist = list.lines.join("\n");
                 lastLive = list.live;

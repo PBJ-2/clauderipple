@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { StepInfo } from "./progress.ts";
 import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
+import { isRouterToolId } from "./cards.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
@@ -514,28 +515,33 @@ export function taskImages(messages: unknown): { type: "image"; mimeType: string
 
 /**
  * Whether the newest user turn returns tool results: another model's agent loop in progress, not a
- * task. A result for one of the router's own question cards (an id `isQuestionToolId` names) is the
- * person's answer to agy, not a tool loop.
+ * task. A result for one of the router's own cards (a question card, a task card: `isRouterToolId`)
+ * is the person's answer to agy or Claude Code running the card, not a tool loop.
  */
 export function answersToolCalls(messages: unknown): boolean {
   const at = newestUserIndex(messages);
   if (at < 0) return false;
   const content = (messages as Message[])[at]!.content;
-  return Array.isArray(content) && content.some((block: Block & { tool_use_id?: unknown }) => block?.type === "tool_result" && !isQuestionToolId(block.tool_use_id));
+  return Array.isArray(content) && content.some((block: Block & { tool_use_id?: unknown }) => block?.type === "tool_result" && !isRouterToolId(block.tool_use_id));
 }
 
-/** One result Claude Code returned for a router question card: its id, whether it is an error (a refusal), and its text. */
+/** One result Claude Code returned for a router card: its id, whether it is an error (a refusal), and its text. */
 export type QuestionReply = { toolUseId: string; isError: boolean; text: string };
 
 /** The newest user turn's results for the router's question cards (`isQuestionToolId`). */
 export function questionReplies(messages: unknown): QuestionReply[] {
+  return cardReplies(messages, isQuestionToolId);
+}
+
+/** The newest user turn's results for any of the router's own cards (`isRouterToolId`), or those `which` names. */
+export function cardReplies(messages: unknown, which: (id: unknown) => boolean = isRouterToolId): QuestionReply[] {
   const at = newestUserIndex(messages);
   if (at < 0) return [];
   const content = (messages as Message[])[at]!.content;
   if (!Array.isArray(content)) return [];
   const out: QuestionReply[] = [];
   for (const block of content as (Block & { tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
-    if (block?.type !== "tool_result" || !isQuestionToolId(block.tool_use_id)) continue;
+    if (block?.type !== "tool_result" || !which(block.tool_use_id)) continue;
     const text = typeof block.content === "string" ? block.content
       : Array.isArray(block.content) ? block.content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
     out.push({ toolUseId: block.tool_use_id as string, isError: block.is_error === true, text: text.trim() });
