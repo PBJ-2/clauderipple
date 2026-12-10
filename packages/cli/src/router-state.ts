@@ -189,10 +189,12 @@ export type RestartState = {
  * One look at the router's turns: the state; "unsupported" when the router reports neither its turns
  * (`GET /api/restart`) nor the model calls in progress that hold them (`legacyRestartState`);
  * "legacy-unknown" when a router from before `GET /api/restart` was asked its model calls in progress
- * and did not answer (an older router's `/api/status` can take longer than the look's deadline); null
- * when the look failed (no answer, a timeout, an error status).
+ * and did not answer (an older router's `/api/status` can take longer than the look's deadline);
+ * "foreign" when what holds the admin port answers `/api/status` as something that is not a ClaudeRipple
+ * router (404, not JSON, or JSON without a router's fields); null when the look failed (no answer, a
+ * timeout, an error status).
  */
-export type RestartLook = RestartState | "unsupported" | "legacy-unknown" | null;
+export type RestartLook = RestartState | "unsupported" | "legacy-unknown" | "foreign" | null;
 
 /**
  * One read of the restart endpoint, in a child process like probeStatus; "missing" when the router has
@@ -214,6 +216,39 @@ export const probeRestart: RestartProbe = (url, timeoutMs) => {
     return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : "missing";
   } catch (error) {
     return (error as { status?: unknown }).status === MISSING_EXIT ? "missing" : null;
+  }
+};
+
+/**
+ * Whether a parsed `/api/status` is a ClaudeRipple router's: it reports its installation id (0.12.15 and
+ * later; `probeRouter` reads the same key) or its home (older), or the stats and providers every router
+ * reports. Any other JSON object is some other service's.
+ */
+export function isRouterStatus(status: Record<string, unknown>): boolean {
+  const object = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v);
+  return "installId" in status || typeof status.home === "string" || (object(status.stats) && object(status.providers));
+}
+
+/** Exit code of the foreign probe's child for an answer that is not a router's. */
+const FOREIGN_EXIT = 5;
+
+/**
+ * Whether what answers at `url` (`/api/status`) is plainly not a ClaudeRipple router: a 404, a 200 that is
+ * not JSON, or JSON that is not a router's status. A refusal, a timeout, an error status or any other
+ * failure is false: a router that is slow or busy is still a router. In a child process like probeStatus.
+ * Injected in tests.
+ */
+export type ForeignProbe = (url: string, timeoutMs: number) => boolean;
+
+export const probeForeign: ForeignProbe = (url, timeoutMs) => {
+  try {
+    const rt = runtime();
+    // The router's own identity check, repeated in the child: a status without any of these is not one.
+    const script = `fetch(${JSON.stringify(url)}, {signal: AbortSignal.timeout(${timeoutMs})}).then(async r => { if (r.status === 404) process.exit(${FOREIGN_EXIT}); if (!r.ok) process.exit(1); const text = await r.text(); let s; try { s = JSON.parse(text); } catch { process.exit(${FOREIGN_EXIT}); } const o = (v) => v !== null && typeof v === "object" && !Array.isArray(v); if (!o(s) || !("installId" in s || typeof s.home === "string" || (o(s.stats) && o(s.providers)))) process.exit(${FOREIGN_EXIT}); process.exit(0); }).catch(() => process.exit(1));`;
+    execFileSync(rt.node, ["-e", script], { env: { ...process.env, ...rt.env }, stdio: "ignore", windowsHide: true, timeout: timeoutMs + 1_000 });
+    return false;
+  } catch (error) {
+    return (error as { status?: unknown }).status === FOREIGN_EXIT;
   }
 };
 
@@ -241,12 +276,12 @@ export function probeListening(url: string, timeoutMs: number): boolean {
  * `exclude`: the agy turn this restart runs in, when agy runs it (`AGY_TURN_ENV`, set by the router on
  * every agy process): the router leaves that turn out, since the restart cuts it.
  */
-export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart, exclude: string | undefined = process.env[AGY_TURN_ENV] || undefined, status: StatusProbe = probeStatus): RestartLook {
+export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart, exclude: string | undefined = process.env[AGY_TURN_ENV] || undefined, status: StatusProbe = probeStatus, foreign: ForeignProbe = probeForeign): RestartLook {
   const state = probe(`${adminUrl(home)}/api/restart${exclude ? `?exclude=${encodeURIComponent(exclude)}` : ""}`, 3_000);
   if (!state) return null;
   // A 200 that is not the router's report of its turns: a router from before the endpoint, asked what
   // it can say instead.
-  if (state === "missing" || typeof state.agyTurns !== "number") return legacyRestartState(home, status);
+  if (state === "missing" || typeof state.agyTurns !== "number") return legacyRestartState(home, status, foreign);
   const pid = Number(state.pid);
   const base = { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
   return { agyTurns: state.agyTurns, ...base, ...(typeof state.excluded === "number" && state.excluded > 0 ? { self: true as const } : {}) };
@@ -263,9 +298,13 @@ export function readRestartState(home: string = homeDir(), probe: RestartProbe =
  * (2026-09-11) is older than the agent (2026-12-07), so such a router never ran an agy turn; one that
  * lists one is "unsupported". "legacy-unknown" when the status did not answer (a timeout, a failure).
  */
-export function legacyRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartLook {
-  const status = probe(`${adminUrl(home)}/api/status`, 3_000);
-  if (!status) return "legacy-unknown";
+export function legacyRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus, foreign: ForeignProbe = probeForeign): RestartLook {
+  const url = `${adminUrl(home)}/api/status`;
+  const status = probe(url, 3_000);
+  // Another service on the port answers `/api/restart` with a 404 as an older router does, so the status
+  // says which this is: a router's status always carries its fields, and a 404 or a page never does.
+  if (!status) return foreign(url, 3_000) ? "foreign" : "legacy-unknown";
+  if (!isRouterStatus(status)) return "foreign";
   const pidNumber = Number(status.pid);
   const pid = Number.isSafeInteger(pidNumber) && pidNumber > 0 ? pidNumber : null;
   const inFlight = (status.stats as { messagesInFlight?: unknown } | undefined)?.messagesInFlight;
@@ -288,10 +327,11 @@ export const AGY_LOOK_FAILURES = 3;
  * turns still running; "replaced": the router that had them is no longer the one answering (another
  * restart replaced it meanwhile); "unsupported": a router that reports neither its turns nor the model
  * calls that hold them, so a restart could cut a live turn (the caller does not restart; `--force`
- * does); "down": the looks kept failing and nothing answers the router's status either; "unreadable":
+ * does); "foreign": something that is not a ClaudeRipple router holds the admin port (nothing to wait on,
+ * and a restart would not free the port); "down": the looks kept failing and nothing answers the router's status either; "unreadable":
  * the looks kept failing while the router still answers, so a restart could cut a live turn.
  */
-export type AgyWaitEnd = "clear" | "cap" | "replaced" | "unsupported" | "down" | "unreadable";
+export type AgyWaitEnd = "clear" | "cap" | "replaced" | "unsupported" | "down" | "unreadable" | "foreign";
 
 export type AgyWaitOptions = {
   onProgress?: (msg: string) => void;
@@ -346,6 +386,10 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
       opts.onProgress?.("the running router (an older version) cannot report its Antigravity agent turns; not restarting, so as not to cut one. Run `clauderipple restart --force` when no Antigravity agent turn is running");
       return "unsupported";
     }
+    if (state === "foreign") {
+      opts.onProgress?.("the admin port is held by something that is not the ClaudeRipple router (its /api/status is not a router's); not restarting. Free the port or change `admin.port` in config.json, then run `clauderipple start`");
+      return "foreign";
+    }
     if (state === "legacy-unknown" || (state === null && legacy)) {
       // Round-2 review, 2026-12-10: these looks counted as failures, and the router's status timing out
       // as well then read as "down" and restarted it into the turns it was serving.
@@ -356,6 +400,11 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
       }
       const elapsed = now() - t0;
       if (elapsed >= waitMs) {
+        // The router may have exited since the last look that was asked: refused now is down, not unreadable.
+        if (!(opts.answers?.() ?? true)) {
+          opts.onProgress?.("the router does not answer; restarting");
+          return "down";
+        }
         opts.onProgress?.(`could not read the running router's (an older version) model calls in progress for ${minutes} min${seen ? ` (${seen} were in progress)` : ""}; not restarting, so as not to cut an Antigravity agent turn. \`clauderipple restart --force\` restarts anyway`);
         return "unreadable";
       }

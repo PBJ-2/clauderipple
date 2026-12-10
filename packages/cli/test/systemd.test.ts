@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { renderUnit, unitName, unitPath, unitOwnership, installAgent, startAgent, restartAgent, stopAgent, removeAgent, agentState } from "../src/systemd.ts";
 import { desktopClaudeCodeDirs, latestDesktopClaude } from "../src/claude-auth.ts";
 import { configLibraryDir } from "../src/picker.ts";
-import { probeListening, probeRestart, readRestartState, waitForAgyTurns } from "../src/router-state.ts";
+import { probeForeign, probeListening, probeRestart, readRestartState, waitForAgyTurns } from "../src/router-state.ts";
 import { restartRouter } from "../src/supervisor.ts";
 
 const cli = path.resolve(import.meta.dirname, "../src/index.ts");
@@ -324,7 +324,7 @@ test("an older router's 404 or unrecognised 200 is asked its model calls in prog
       "no count and no Antigravity agent provider: a router older than the count, which never ran an agy turn");
     assert.deepEqual(readRestartState(home, () => "missing", undefined, status(1, { acp: { type: "google", url: "agy acp" } })), { agyTurns: 1, pid: 41, turns: "", legacy: true }, "the retired agy acp route ran turns too");
     assert.equal(readRestartState(home, () => "missing", undefined, status(undefined)), "unsupported", "a status without the count cannot say");
-    assert.equal(readRestartState(home, () => "missing", undefined, () => null), "legacy-unknown", "an older router's status that does not answer: its calls are unknown");
+    assert.equal(readRestartState(home, () => "missing", undefined, () => null, () => false), "legacy-unknown", "an older router's status that does not answer: its calls are unknown");
     assert.equal(readRestartState(home, () => null, undefined, () => { throw new Error("not asked"); }), null, "no answer stays a failed look");
     assert.deepEqual(readRestartState(home, () => ({ agyTurns: 0, pid: 5, turns: "" }), undefined, () => { throw new Error("not asked"); }), { agyTurns: 0, pid: 5, turns: "" });
     // The whole restart against a router that answers the dashboard page: it waits for the calls, then restarts.
@@ -367,7 +367,7 @@ test("an older router whose model calls cannot be read is looked at again until 
       const next = seq.length > 1 ? seq.shift()! : seq[0]!;
       return next === null ? null : { version: "0.12.75", pid: 41, providers: {}, stats: { messagesInFlight: next } };
     };
-    const legacyLook = (seq: Array<number | null>) => { const status = statusSeq(seq); return () => readRestartState(home, () => "missing", undefined, status); };
+    const legacyLook = (seq: Array<number | null>) => { const status = statusSeq(seq); return () => readRestartState(home, () => "missing", undefined, status, () => false); };
     // Calls in progress, then six looks the status does not answer in time, then none: restarted once they end.
     let restarted = 0;
     const restart = () => { restarted++; return "drained" as const; };
@@ -425,6 +425,72 @@ test("whether the router still answers: a status that times out still does, only
     router.kill();
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+// Red team, 2026-12-10: the router was stopped and another service held the admin port, answering 404 on
+// /api/restart and /api/status. That read as an older router whose calls cannot be read, so the restart
+// waited 30 minutes and refused.
+test("a service that is not the router on the admin port is named at once, not waited on for 30 minutes", async () => {
+  const { spawn } = await import("node:child_process");
+  const code = `require("node:http").createServer((req, res) => {
+    if (req.url === "/page/api/status") { res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>other</title>"); return; }
+    if (req.url === "/json/api/status") { res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true })); return; }
+    if (req.url === "/busy/api/status") { res.writeHead(503).end(); return; }
+    if (req.url === "/router/api/status") { res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ version: "0.12.75", pid: 41, providers: {}, stats: { messagesInFlight: 1 } })); return; }
+    if (req.url === "/home/api/status") { res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ home: "/x" })); return; }
+    res.writeHead(404).end();
+  }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`;
+  const router = spawn(process.execPath, ["-e", code], { stdio: ["ignore", "pipe", "ignore"] });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-foreign-"));
+  try {
+    const port = await new Promise<number>((resolve) => router.stdout.once("data", (chunk: Buffer) => resolve(Number(String(chunk).trim()))));
+    const at = (p: string) => `http://127.0.0.1:${port}${p}/api/status`;
+    assert.equal(probeForeign(at(""), 3_000), true, "404");
+    assert.equal(probeForeign(at("/page"), 3_000), true, "a 200 that is not JSON");
+    assert.equal(probeForeign(at("/json"), 3_000), true, "JSON without a router's fields");
+    assert.equal(probeForeign(at("/busy"), 3_000), false, "an error status is a failed look, not a stranger");
+    assert.equal(probeForeign(at("/router"), 3_000), false, "an older router's status");
+    assert.equal(probeForeign(at("/home"), 3_000), false);
+    const closed = net.createServer();
+    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+    const gone = (closed.address() as net.AddressInfo).port;
+    await new Promise((resolve) => closed.close(resolve));
+    assert.equal(probeForeign(at("").replace(String(port), String(gone)), 3_000), false, "refused");
+    // The whole restart, with the real probes against this home's admin port: not waited on, not restarted.
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ admin: { port } }));
+    let restarted = 0;
+    const said: string[] = [];
+    let slept = 0;
+    const result = restartRouter({ home, onProgress: (m) => said.push(m) }, {
+      readState: () => readRestartState(home, () => "missing", undefined),
+      restart: () => { restarted++; return "drained"; },
+      agyWait: { ...virtualWait(), sleep: () => { slept++; } },
+    });
+    assert.deepEqual([result, restarted, slept], ["foreign-port", 0, 0]);
+    assert.equal(said.length, 1);
+    assert.match(said[0]!, /^the admin port is held by something that is not the ClaudeRipple router/);
+    // A status that is JSON but not a router's, with the router's restart look answering "missing" as well.
+    assert.equal(readRestartState(home, () => "missing", undefined, () => ({ ok: true })), "foreign");
+    assert.equal(readRestartState(home, () => "missing", undefined, () => ({ installId: null, pid: null })) !== "foreign", true, "a router that reports no identity yet is still a router");
+    // A router that really is older keeps its wait: its status is JSON with its fields.
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, () => ({ version: "0.12.75", pid: 41, providers: {}, stats: { messagesInFlight: 2 } })), { agyTurns: 2, pid: 41, turns: "", legacy: true });
+  } finally {
+    router.kill();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("an older router unreadable up to the cap that has exited by then is down, not unreadable", () => {
+  // It refuses connections only once the cap has passed, so only the look at the deadline can see it.
+  let clock = 0;
+  const wait = { now: () => clock, sleep: (ms: number) => { clock += ms; } };
+  const said: string[] = [];
+  const end = waitForAgyTurns(() => "legacy-unknown", { onProgress: (m) => said.push(m), waitMs: 60_000, pollMs: 6_000, ...wait, answers: () => clock < 60_000 });
+  assert.equal(end, "down");
+  assert.match(said.at(-1)!, /^the router does not answer; restarting$/);
+  // Still answering at the deadline: unreadable, as before.
+  clock = 0;
+  assert.equal(waitForAgyTurns(() => "legacy-unknown", { waitMs: 60_000, pollMs: 6_000, ...wait, answers: () => true }), "unreadable");
 });
 
 test("the wait for agy turns ends at its cap and then restarts, saying it cuts them", () => {

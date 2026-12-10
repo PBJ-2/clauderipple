@@ -847,9 +847,10 @@ async function dispatchCommand(): Promise<void> {
         r === "replaced" ? "✓ router already restarted by another restart while this one waited"
         : r === "agy-unreadable" ? "! not restarted: whether Antigravity agent turns are running could not be read. `clauderipple restart --force` restarts anyway"
         : r === "agy-unsupported" ? "! not restarted: the running router cannot report its Antigravity agent turns. Run `clauderipple restart --force` when no Antigravity agent turn is running"
+        : r === "foreign-port" ? "! not restarted: something else holds the router's admin port (see above)"
         : describeRestart(r),
       );
-      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown" || r === "agy-unreadable" || r === "agy-unsupported") process.exitCode = 1;
+      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown" || r === "agy-unreadable" || r === "agy-unsupported" || r === "foreign-port") process.exitCode = 1;
       break;
     }
     case "stop": {
