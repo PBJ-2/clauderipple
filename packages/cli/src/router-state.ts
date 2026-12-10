@@ -235,24 +235,25 @@ export function readRestartState(home: string = homeDir(), probe: RestartProbe =
  * its `/api/status` `stats.messagesInFlight`, the `/v1/messages` calls its proxy is serving. An agy turn
  * is one such call from its start to its end, and OpenAI ingress refuses the Antigravity agent, so the
  * count holds every agy turn: waiting for it to reach 0 never cuts one, though it also waits for other
- * models' calls. A router whose status lists no Antigravity agent provider (`antigravity-cli`, or the
- * retired `agy acp` route) runs no agy turn: 0. "unsupported" when it answers without the count; null
- * when the look failed.
+ * models' calls. A positive count is waited for whatever providers the status lists: a provider removed
+ * in the dashboard leaves the agy turn it was serving running. Without the count, a status listing no
+ * Antigravity agent provider (`antigravity-cli`, or the retired `agy acp` route) is 0: the count
+ * (2026-09-11) is older than the agent (2026-12-07), so such a router never ran an agy turn; one that
+ * lists one is "unsupported". null when the look failed.
  */
 export function legacyRestartState(home: string = homeDir(), probe: StatusProbe = probeStatus): RestartLook {
   const status = probe(`${adminUrl(home)}/api/status`, 3_000);
   if (!status) return null;
   const pidNumber = Number(status.pid);
   const pid = Number.isSafeInteger(pidNumber) && pidNumber > 0 ? pidNumber : null;
+  const inFlight = (status.stats as { messagesInFlight?: unknown } | undefined)?.messagesInFlight;
+  if (typeof inFlight === "number" && Number.isFinite(inFlight)) return { agyTurns: Math.max(0, inFlight), pid, turns: "", legacy: true };
   const providers = status.providers !== null && typeof status.providers === "object" ? Object.values(status.providers as Record<string, unknown>) : undefined;
   const agy = providers === undefined || providers.some((p) => {
     const provider = p as { type?: unknown; url?: unknown } | null;
     return provider?.type === "antigravity-cli" || provider?.url === "agy acp";
   });
-  if (!agy) return { agyTurns: 0, pid, turns: "", legacy: true };
-  const inFlight = (status.stats as { messagesInFlight?: unknown } | undefined)?.messagesInFlight;
-  if (typeof inFlight !== "number" || !Number.isFinite(inFlight)) return "unsupported";
-  return { agyTurns: Math.max(0, inFlight), pid, turns: "", legacy: true };
+  return agy ? "unsupported" : { agyTurns: 0, pid, turns: "", legacy: true };
 }
 
 /** The longest `clauderipple restart` waits for Antigravity agent turns before it restarts anyway. */

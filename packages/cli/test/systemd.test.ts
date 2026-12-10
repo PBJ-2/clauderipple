@@ -317,8 +317,11 @@ test("an older router's 404 or unrecognised 200 is asked its model calls in prog
     assert.deepEqual(readRestartState(home, () => "missing", undefined, status(2)), legacy);
     assert.deepEqual(readRestartState(home, () => ({ ok: true }), undefined, status(2)), legacy, "JSON that is not the report");
     assert.deepEqual(readRestartState(home, () => ({ agyTurns: "2" }), undefined, status(2)), legacy);
-    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(5, { claude: { type: "anthropic" }, gpt: { type: "chatgpt" } })), { agyTurns: 0, pid: 41, turns: "", legacy: true },
-      "no Antigravity agent provider: no agy turn to wait for");
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(5, { claude: { type: "anthropic" }, gpt: { type: "chatgpt" } })), { agyTurns: 5, pid: 41, turns: "", legacy: true },
+      "calls in progress are waited for even with no Antigravity agent provider listed: one removed in the dashboard leaves its turn running");
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(0, { claude: { type: "anthropic" } })), { agyTurns: 0, pid: 41, turns: "", legacy: true });
+    assert.deepEqual(readRestartState(home, () => "missing", undefined, status(undefined, { claude: { type: "anthropic" } })), { agyTurns: 0, pid: 41, turns: "", legacy: true },
+      "no count and no Antigravity agent provider: a router older than the count, which never ran an agy turn");
     assert.deepEqual(readRestartState(home, () => "missing", undefined, status(1, { acp: { type: "google", url: "agy acp" } })), { agyTurns: 1, pid: 41, turns: "", legacy: true }, "the retired agy acp route ran turns too");
     assert.equal(readRestartState(home, () => "missing", undefined, status(undefined)), "unsupported", "a status without the count cannot say");
     assert.equal(readRestartState(home, () => "missing", undefined, () => null), null, "a status that does not answer is a failed look");

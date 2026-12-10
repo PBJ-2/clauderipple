@@ -3003,10 +3003,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (`legacyRestartState`, 2026-12-10): its `/api/status` `stats.messagesInFlight`, every `/v1/messages`
   call its proxy serves. An agy turn is one such call from start to end and OpenAI ingress refuses the
   agent, so waiting for 0 never cuts an agy turn, though it waits for other models' calls too (same
-  30-minute cap, "waiting for N model call(s) in progress…"); a status listing no `antigravity-cli`
-  provider (nor the retired `agy acp` route) counts 0. A status without the count is **not** restarted
+  30-minute cap, "waiting for N model call(s) in progress…"). A positive count is waited for whatever
+  providers the status lists (round-2 review, 2026-12-10: the CLI of that morning counted 0 when no
+  `antigravity-cli` provider was listed, and a provider removed in the dashboard leaves the agy turn it
+  serves running). A status without the count is **not** restarted
   ("the running router … cannot report its Antigravity agent turns … Run `clauderipple restart --force`
-  when no Antigravity agent turn is running", exit 1). The CLI of that morning restarted such a router at
+  when no Antigravity agent turn is running", exit 1), except one listing no `antigravity-cli` provider
+  (nor the retired `agy acp` route): the count (2026-09-11) is older than the agent (2026-12-07), so
+  such a router never ran an agy turn. The CLI of that morning restarted such a router at
   once and so cut a live turn in the drain. Only `clauderipple restart` waits or refuses: the installer's
   and the app's restarts are unchanged (below). **A restart agy runs (2026-12-10)**
   — the person asks agy to run `clauderipple restart` — used to wait for its own turn, which cannot
