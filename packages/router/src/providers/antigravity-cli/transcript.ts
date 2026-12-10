@@ -844,7 +844,9 @@ export function sessionDelta(history: readonly Turn[], chain: readonly string[] 
 }
 
 /** Claude Code's note that the person stopped a turn, as a transcript agy reads tells it. */
-const STOP_NOTES = /\[Request interrupted by user(?: for tool use)?\]/g;
+// A paragraph of its own (Claude Code's note is a block of its own, and blocks join with a blank line):
+// the same words inside the person's sentence are left as they wrote them.
+const STOP_NOTES = /(?<=^|\n\n)\[Request interrupted by user(?: for tool use)?\](?=\n\n|$)/g;
 const STOPPED_HERE = "(The person stopped the turn here.)";
 
 /**
@@ -1418,14 +1420,33 @@ export function cardReplyAnywhere(messages: unknown, id: string): QuestionReply 
 /** Claude Code's own notes when the person stops a turn (Esc), which are not words of theirs. */
 const INTERRUPTED = /\[Request interrupted by user(?: for tool use)?\]/g;
 
+/**
+ * Whether a block is Claude Code's own stop note: a text block that is nothing but "[Request
+ * interrupted by user]" (or "… for tool use"), reminders aside. Claude Code writes it as a block of its
+ * own; the same words inside the person's text are theirs (red-team round 2, 2026-12-11: they were
+ * removed from the person's message wherever they stood).
+ */
+function stopNoteBlock(block: Block): boolean {
+  return block.type === "text" && typeof block.text === "string" && ONLY_STOP_NOTE.test(block.text.replace(REMINDER, ""));
+}
+
+/** The newest user message's blocks without Claude Code's stop notes. */
+function newestWithoutStopNotes(messages: unknown): Block[] | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  return blocksOf((messages as Message[])[at]!.content).filter((block) => !stopNoteBlock(block));
+}
+
 /** The newest user turn's own text (`extractTask`), without Claude Code's interrupt notes: what the person typed. */
 export function personText(messages: unknown): string {
-  return (extractTask(messages) ?? "").replace(INTERRUPTED, "").trim();
+  const blocks = newestWithoutStopNotes(messages);
+  return blocks ? userText(blocks) : "";
 }
 
 /** Whether the newest user turn carries Claude Code's interrupt note: the person stopped the turn (Esc), not a "send now". */
 export function interruptNoted(messages: unknown): boolean {
-  return new RegExp(INTERRUPTED.source).test(extractTask(messages) ?? "");
+  const at = newestUserIndex(messages);
+  return at >= 0 && blocksOf((messages as Message[])[at]!.content).some(stopNoteBlock);
 }
 
 /** How much replayed history a prompt carries, counted from the end. */

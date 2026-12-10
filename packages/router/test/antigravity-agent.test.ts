@@ -1682,6 +1682,23 @@ test("a new message after the person stopped the turn continues the same session
   }
 });
 
+test("after an Esc only Claude Code's own stop note block is dropped: the same words inside the person's message reach agy as they typed them", async () => {
+  const cwd = workdir();
+  const { adapter, pool } = rig({ settleMs: 400 });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]));
+    const history = [user("hello"), assistant(answer(opened.text))];
+    await serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300 });
+    const words = "Why does the log say [Request interrupted by user] after I press Esc?";
+    const next = await serve(adapter, request(cwd, [...history, user("slow"), assistant("working"), { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }, { type: "text", text: words }] }]));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(info(next.text).replay, false);
+    assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, `(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)\n\n${words}`);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a new message after a turn cut before agy took it in continues the session, told the message it may never have had (2026-12-11)", async () => {
   const cwd = workdir();
   const { adapter, pool } = rig({ settleMs: 400 });

@@ -1004,8 +1004,9 @@ export const STEER_UNTOLD = "The person added while you were working (it did not
 /** The person's new message after they stopped agy's turn, as the continued session hears it: the router's note of the stop first. */
 export function afterStopTask(words: string): string {
   const note = "(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)";
-  // Claude Code's own stop note, joined onto the message, is told in the router's words above instead.
-  const own = words.replace(/\[Request interrupted by user(?: for tool use)?\]/g, "").trim();
+  // Claude Code's own stop note is told in the router's words above instead: the caller passes the
+  // person's words without its note blocks (`personText`), never with the same words they typed removed.
+  const own = words.trim();
   return own ? `${note}\n\n${own}` : note;
 }
 
@@ -2471,7 +2472,7 @@ export class AntigravityAgentAdapter {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
-      const plainTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task) : work.task;
+      const plainTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : work.task;
       // A continued session whose conversation changed is told what changed first, in the router's words.
       const continued = !compaction && !replay ? changed : undefined;
       const task = continued ? continued.note(plainTask) : plainTask;
