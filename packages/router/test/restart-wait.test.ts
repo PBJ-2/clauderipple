@@ -21,3 +21,12 @@ test("a restart run inside an agy turn leaves that turn out of the report and sa
   assert.deepEqual(restartReport([other], 7, 5_000, "turn-own"), { agyTurns: 1, pid: 7, turns: "worker e5f6a7b8 4s", excluded: 0 }, "its turn already ended");
   assert.equal(AGY_TURN_ENV, "CLAUDERIPPLE_AGY_TURN");
 });
+
+test("a turn waiting for the person's answer to agy's question is not waited for, only counted as a question", () => {
+  const asking = { ...turn("main", 0, "a1b2c3d4-0000"), id: "turn-ask", waiting: true };
+  const busy = { ...turn("worker", 1_000, "e5f6a7b8-0000"), id: "turn-busy" };
+  assert.deepEqual(restartReport([asking, busy], 7, 5_000), { agyTurns: 1, pid: 7, turns: "worker e5f6a7b8 4s", questions: 1 });
+  assert.deepEqual(restartReport([asking], 7, 5_000, "turn-ask"), { agyTurns: 0, pid: 7, turns: "", excluded: 1 }, "an excluded turn is not also a question");
+  // The drain's log names it as waiting.
+  assert.equal(describeTurns([asking], 5_000), "main a1b2c3d4 5s (waiting for the person's answer)");
+});

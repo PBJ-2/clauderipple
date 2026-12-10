@@ -19,19 +19,33 @@ export const AGY_TURN_ENV = "CLAUDERIPPLE_AGY_TURN";
  * One agy turn in progress: who it serves and since when; `id`, the `AGY_TURN_ENV` value of the
  * process running it, once it has one.
  */
-export type AgyTurnInfo = { kind: "main" | "worker" | "compaction"; session?: string; provider: string; since: number; id?: string };
+export type AgyTurnInfo = {
+  kind: "main" | "worker" | "compaction"; session?: string; provider: string; since: number; id?: string;
+  /**
+   * Set while the turn waits for the person to answer agy's question in Claude Code's card (2026-12-10):
+   * agy is not working, and nobody may answer for up to 30 minutes.
+   */
+  waiting?: boolean;
+};
 
 /**
  * What `GET /api/restart` reports. With `exclude`, the turn whose id it is is left out of the count
  * and the phrase, and `excluded` says how many were (0 when that turn no longer runs): its own
  * restart cuts it, so the restart must not wait for it. A router that does not know `exclude` never
  * sends `excluded`, which is how the CLI tells it apart.
+ *
+ * A turn waiting for the person's answer (`waiting`) is not counted either: a restart would otherwise
+ * wait on a person who may be away, and nothing of it is lost — the answer the person gives after the
+ * restart reaches agy as the next message of the same agy session. `questions` says how many such
+ * turns the restart cuts.
  */
-export type RestartReport = { agyTurns: number; pid: number | null; turns: string; excluded?: number };
+export type RestartReport = { agyTurns: number; pid: number | null; turns: string; excluded?: number; questions?: number };
 
 export function restartReport(turns: readonly AgyTurnInfo[], pid: number | null, now: number, exclude?: string): RestartReport {
-  const counted = exclude ? turns.filter((turn) => turn.id !== exclude) : [...turns];
-  return { agyTurns: counted.length, pid, turns: describeTurns(counted, now), ...(exclude ? { excluded: turns.length - counted.length } : {}) };
+  const present = exclude ? turns.filter((turn) => turn.id !== exclude) : [...turns];
+  const counted = present.filter((turn) => !turn.waiting);
+  const questions = present.length - counted.length;
+  return { agyTurns: counted.length, pid, turns: describeTurns(counted, now), ...(exclude ? { excluded: turns.length - present.length } : {}), ...(questions ? { questions } : {}) };
 }
 
 function age(ms: number): string {
@@ -41,5 +55,5 @@ function age(ms: number): string {
 
 /** The turns as one log phrase: "main a1b2c3d4 3m12s, worker a1b2c3d4 40s". */
 export function describeTurns(turns: readonly AgyTurnInfo[], now: number): string {
-  return turns.map((turn) => `${turn.kind}${turn.session ? ` ${turn.session.slice(0, 8)}` : ""} ${age(now - turn.since)}`).join(", ");
+  return turns.map((turn) => `${turn.kind}${turn.session ? ` ${turn.session.slice(0, 8)}` : ""} ${age(now - turn.since)}${turn.waiting ? " (waiting for the person's answer)" : ""}`).join(", ");
 }
