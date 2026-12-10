@@ -206,6 +206,20 @@ test("agy's idle notice is the report of a child that sent no message; a cancel 
   assert.equal(second.list("s-1")[0]?.state, "running");
 });
 
+test("a stop notice from before a child was spawned does not mark it stopped", () => {
+  const watch = new NativeSubagentWatch();
+  watch.note("s-1", PARENT, "agy", brain);
+  // The person stopped the previous turn (agy's notice), and the next turn spawned a child at once.
+  message(PARENT, "m-old", { sender: "system", timestamp: new Date(Date.now() - 500).toISOString(), content: "[Notice] All your subagents and background tasks have been stopped due to user force cancellation." });
+  spawnChild(PARENT, CHILD, "Fresh");
+  step(CHILD, FIRST);
+  step(CHILD, CALL);
+  assert.equal(watch.list("s-1")[0]?.state, "running", "the old notice is not this child's");
+  // A notice after it stops it.
+  message(PARENT, "m-new", { sender: "system", timestamp: new Date(Date.now() + 1000).toISOString(), content: "[Notice] All your subagents and background tasks have been stopped due to user force cancellation." });
+  assert.equal(watch.list("s-1")[0]?.state, "stopped");
+});
+
 test("agy's model ids split from their thought level", () => {
   assert.deepEqual(splitAgyModel("gemini-4-hydrogen-low"), { model: "gemini-4-hydrogen", effort: "low" });
   assert.deepEqual(splitAgyModel("gemini-4-neon-xhigh"), { model: "gemini-4-neon", effort: "xhigh" });

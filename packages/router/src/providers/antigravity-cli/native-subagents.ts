@@ -279,8 +279,9 @@ export class NativeSubagentWatch {
       const lastAt = Math.round(t?.mtimeMs || cache.spawnedAt);
       let state: NativeSubagentState = t?.idle ? "done" : "running";
       let endedAt: number | undefined = t?.idle ? lastAt : undefined;
-      // agy stopped its subagents (a cancel), or the process they ran in ended, after its last step.
-      const stopped = [stoppedAt, parent.endedAt].filter((at): at is number => at !== undefined && at + 2000 >= lastAt);
+      // agy stopped its subagents (a cancel), or the process they ran in ended, after its last step, and
+      // after the child was spawned: an earlier stop was another child's (red-team 2026-12-11).
+      const stopped = [stoppedAt, parent.endedAt].filter((at): at is number => at !== undefined && at > cache.spawnedAt && at + 2000 >= lastAt);
       if (state === "running" && stopped.length) {
         state = "stopped";
         endedAt = Math.min(...stopped);
