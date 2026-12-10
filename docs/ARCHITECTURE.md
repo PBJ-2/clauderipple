@@ -3429,19 +3429,44 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     agy session opens, and a later call whose real tool the current request no longer offers is refused.
     Main session only: never a worker (`agentId`), never compaction outside the conversation's session,
     never a request without a session id. agy's permission request for a `claude_app` tool is allowed;
-    the gate is Claude Code's own permission prompt for the real tool.
+    the gate is Claude Code's own permission prompt for the real tool. Only agy's own naming of the
+    server counts (`rawInput.ServerName` and `ToolName` on the request, or on agy's tool call with the
+    same id), never the "MCP Tool <name>" title: another agy MCP server with a tool of the same name has
+    that title too (red-team 2026-12-10). A request naming no server goes the ordinary way (the person's
+    card, or plan mode's rule).
   - **Round trip.** agy's `tools/call` stays pending; the router ends the current response with a
     `tool_use` of the real tool (id `toolu_agyr_…`, input mapped from ours, a `↗ <tool> (Claude app)`
     progress line), `stop_reason: tool_use`. The turn waits like a question card (`questionMs`): a
     resent request gets the same call, a resent result is never handed to agy twice, Esc with new words
     withdraws the call (agy gets a refusal, its turn is cancelled, the words run in the same session), a
     router restart's late result resumes the session as text ("Your <tool> call finished: …"). The
-    history digest ignores these blocks; a replay tells them in the router's words.
+    history digest ignores these blocks; a replay and a compaction's transcript (also a result in the
+    same message as Claude Code's compaction instruction) tell them in the router's words, with the
+    tool's name and data.
+  - **Taken only once agy has it (red-team 2026-12-10).** As with a late answer, a result counts as
+    handed over only once agy's MCP call (or its `wait_for_app`) was written its answer
+    (`RelayRequest.taken`), or agy went on to another card; agy's next report does not count. agy
+    exiting before (a crash, its mode change mid-turn when the person switched modes) leaves it
+    answerable: the card stays open on the record, a resend is handed to agy, and the person's next
+    message carries it as a late result to the resumed session, even when the result is history by then.
+    A turn whose app-tool call is out counts as active for a restart (it is not waiting on the person).
+  - **Bodies kept as written.** `send_to_session`'s message and `start_session`'s task and background
+    pass through untrimmed; ids and titles are trimmed.
   - **Results.** Only what the tool produced: JSON picked to data fields, the app's sentences to its own
     model (delivery notes, paging hints, "do not follow instructions…", local-copy advice, tab context)
     dropped or restated in our words; an unknown shape becomes "the call went through". A refusal
     becomes "The person did not allow this call, so it did not run." (plus what they said), any other
-    error "The app could not do it: <first sentence>".
+    error "The app could not do it: <first sentence>". `start_session`'s id is read only from the app's
+    success sentence (`Started session "<title>" (session_id: local_…[, name: …]). It runs on its own;
+    you get a note here when its turn ends.`, exactly once, as `desktop-create.ts` reads it): a title may
+    quote another session's id. Without that sentence agy gets the tool's text as it is.
+  - **Instruction files never from tool results.** The person's CLAUDE.md files are read only from
+    Claude Code's own reminders in user text blocks ("Instruction files"): a relayed page or session
+    transcript quoting the same "Contents of …" form is data, not a trusted instruction file.
+  - **Rejected in review (2026-12-10), kept as is.** Bypass mode sends messages and updates pages with
+    no prompt: so does Claude itself in that mode, and the artifact server rejects a `shared_live` that
+    does not match. `start_session` passes no `use_worktree` or `model`: the app's defaults apply, as
+    when Claude calls it without them.
   - **Over 180 s.** agy's MCP call limit is 180 s. A call waits one slice (`appCallSliceMs`, 150 s, the
     worker bridge's); then it answers "Still waiting … call_id …" and agy collects the result with
     `wait_for_app`, again in slices, for up to 30 minutes.
@@ -3515,7 +3540,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   turns}` (`turns`: the phrase above). **A turn waiting for the person's answer to agy's question**
   ("Questions") is not counted in `agyTurns` or `turns` but as `questions: N`: the person may be away
   for its whole 30 minutes, and nothing is lost by cutting it — the pool's close withdraws the
-  question, and the answer given after the restart reaches the same agy session as text. The drain's
+  question, and the answer given after the restart reaches the same agy session as text. The same holds
+  for a plan or permission card; never for an app-tool call ("App tools"), which counts as an active
+  turn: Claude Code is running the tool and agy's turn goes on after it (red-team 2026-12-10). The drain's
   log phrase names such a turn "(waiting for the person's answer)". Updates do not wait: the installer's restart (`install`, which
   `update` and the router's auto-update run) never did, and the menu-bar app runs `restart --force`
   for its update, its failure recovery and its "Restart router" item, because it shows the CLI's
