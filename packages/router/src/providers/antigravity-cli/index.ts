@@ -33,7 +33,7 @@ import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlan, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
   toolSummary, withoutTrailingReplies, type Turn,
 } from "./transcript.ts";
@@ -639,6 +639,9 @@ type PendingQuestion = QuestionWait & {
   reissue(res: http.ServerResponse, json: Record<string, unknown>): AgyOutcome;
 };
 
+/** How many answered cards' ids a conversation's record keeps (`Binding.answered`). */
+const ANSWERED_KEEP = 64;
+
 /** A request's messages, hashed exactly: a client's retry of a request sends them unchanged. */
 function messagesHash(messages: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(messages ?? null)).digest("hex");
@@ -813,8 +816,13 @@ export class AntigravityAgentAdapter {
    * It gets what the first one got — the card again, the turn's recorded reply — or, where that cannot
    * be given again (the turn was cut, the router restarted), an honest refusal. agy never gets the
    * answer twice: what it did with it is not run again. Undefined for any other request.
+   *
+   * `fresh`: the request carries words or images of the person's beside the answer. That is a new turn
+   * in the same conversation, never a resend: after the person stops the turn an answer started, Claude
+   * Code joins the answer's message, its interrupt note and the next message into one user message, so
+   * the old result rides along as history (2026-12-10 review: the new message got the old reply or a 409).
    */
-  private async sentBefore(res: http.ServerResponse, json: Record<string, unknown>, model: string, key: string): Promise<AgyOutcome | undefined> {
+  private async sentBefore(res: http.ServerResponse, json: Record<string, unknown>, model: string, key: string, fresh: boolean): Promise<AgyOutcome | undefined> {
     const replies = questionReplies(json.messages);
     const started = Date.now();
     for (;;) {
@@ -822,6 +830,7 @@ export class AntigravityAgentAdapter {
       // The open card's own answer is the turn's to take.
       if (waiting && replies.some((reply) => reply.toolUseId === waiting.toolUseId)) return undefined;
       if (waiting && waiting.askedBy === messagesHash(json.messages)) return waiting.reissue(res, json);
+      if (fresh) return undefined;
       const taken = replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean);
       if (!taken) {
         const record = this.pool.store.get(key);
@@ -880,17 +889,17 @@ export class AntigravityAgentAdapter {
     // with the card still open — withdraws the question: agy's turn is cancelled and settles, and this
     // message then runs in the same agy session.
     const conversation = who.compaction ? undefined : this.conversationOf(who);
+    // What the person sent beside a card's result: words, or an image alone.
+    const sent = !!personText(json.messages) || taskImages(json.messages).length > 0;
     // A retry of a request whose response was lost — the one that brought a card's answer, or the one
     // a card went out on — is answered from what that request got, never handed to agy again.
     if (conversation) {
-      const again = await this.sentBefore(res, json, model, this.keyOf(conversation));
+      const again = await this.sentBefore(res, json, model, this.keyOf(conversation), sent);
       if (again) return again;
     }
     const waiting = conversation ? this.pool.questions.get(this.keyOf(conversation)) as PendingQuestion | undefined : undefined;
     if (waiting) {
       const result = questionReplies(json.messages).find((reply) => reply.toolUseId === waiting.toolUseId);
-      // What the person sent beside a closed card: words, or an image alone.
-      const sent = !!personText(json.messages) || taskImages(json.messages).length > 0;
       if (result && !(result.isError && sent)) {
         // A refusal Claude Code returns on its own (a permission rule, no one to ask) is a decline; agy goes on.
         const answered = waiting.answer(res, json, who, result.isError ? { action: "decline" } : answerFor(waiting.mapping, result.text));
@@ -912,7 +921,14 @@ export class AntigravityAgentAdapter {
     // The person's answer to a question of agy's whose turn is gone (the router restarted, the question
     // was withdrawn) reaches agy as text, with anything they wrote beside it. A turn a restart cut left
     // its record marked interrupted, so the same agy session is resumed for it (`resume`).
-    const replies = who.compaction ? [] : questionReplies(json.messages);
+    // An answer agy already took that rides beside the person's new message (`sentBefore`'s `fresh`) is
+    // history: agy is not told it again, and a replay tells it as the transcript tells any card.
+    const key = conversation ? this.keyOf(conversation) : undefined;
+    const record = key ? this.pool.store.get(key) : undefined;
+    const consumed = (id: string): boolean => !!key && (!!this.pool.answered.get(key)?.has(id) || !!record?.answered?.includes(id));
+    const all = who.compaction ? [] : questionReplies(json.messages);
+    const replies = all.filter((reply) => !consumed(reply.toolUseId));
+    const took = all.filter((reply) => consumed(reply.toolUseId)).map((reply) => reply.toolUseId);
     const answered = replies.length ? answeredTask(replies, personText(json.messages), cardQuestions(json.messages)) : undefined;
     const task = resume ? resumeTask(resume) : answered ?? extractTask(json.messages);
     const images = taskImages(json.messages);
@@ -960,7 +976,9 @@ export class AntigravityAgentAdapter {
       const prompt = compactionPrompt(shown ? shown.prefix : shownHistory(json.messages), personal);
       return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}), ...(personal ? { personal } : {}) }, who.onCall);
     }
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: shownHistory(json.messages), who, ...(resume || answered ? { resume: true } : {}), ...(replies.length ? { cards: replies.map((reply) => reply.toolUseId) } : {}) }, who.onCall);
+    const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
+    const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered ? { resume: true } : {}), ...(replies.length ? { cards: replies.map((reply) => reply.toolUseId) } : {}) }, who.onCall);
   }
 
   /**
@@ -1155,7 +1173,10 @@ export class AntigravityAgentAdapter {
     const claim = (record: Binding): boolean => {
       // agy's title names the conversation, whichever agy session holds it now.
       const title = record.title ?? store.get(key!)?.title;
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), lastUsed: Date.now() })) return true;
+      // The cards whose answers agy took stay known for the conversation: an old answer riding beside
+      // a later message is history, and one resent alone is never handed over again.
+      const answered = (record.answered ?? store.get(key!)?.answered)?.slice(-ANSWERED_KEEP);
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -1206,7 +1227,7 @@ export class AntigravityAgentAdapter {
       const changed = Promise.withResolvers<void>();
       taking = { ids, changed };
       for (const id of ids) taken().set(id, { kind: "running", changed: changed.promise });
-      store.update(lockKey, sessionId, { answered: [...new Set([...(store.get(lockKey)?.answered ?? []), ...ids])] });
+      store.update(lockKey, sessionId, { answered: [...new Set([...(store.get(lockKey)?.answered ?? []), ...ids])].slice(-ANSWERED_KEEP) });
     };
     const settleTaken = (state: Exclude<AnsweredCard, { kind: "running" }>): void => {
       if (!taking) return;

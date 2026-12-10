@@ -3104,11 +3104,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   a request whose response it lost, and agy never gets an answer twice. The request a card went out on,
   resent exactly (`messagesHash`), gets the same card again (same id, text and questions). A card's
   answer is recorded as taken the moment agy is given it (`pool.answered`, per conversation, cleared
-  when the next turn starts; the ids also on the record, `answered`, dropped by the next claim); the
+  when the next turn starts; the ids also on the record, `answered`, the conversation's last 64 kept
+  through later claims); the
   same answer sent again waits while that turn runs, then gets what it got — the next card while that
   one is still open, or the turn's recorded reply — and otherwise (the turn was cut, the next card is
   gone, the router restarted since) a 409 `x-should-retry: false` that says it was already handed to
-  agy and is not again. Before, it withdrew the open card or replayed the answer into agy.
+  agy and is not again. Before, it withdrew the open card or replayed the answer into agy. **Only a
+  request with nothing new is a resend:** one whose newest user message also holds the person's words
+  or an image is a new turn in the same conversation. After the person stops the turn an answer
+  started, before agy wrote anything, Claude Code joins the answer's message, its interrupt note and
+  the next message into one user message, so the taken answer rides along; it is history then — agy
+  is not told it again, and a replay tells it as `The person answered: …` (`newestCardsShown`). Before
+  (review, 2026-12-10) the new message got the old reply or a 409 and never reached agy.
   *No card* — a worker, a request without AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
   the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339

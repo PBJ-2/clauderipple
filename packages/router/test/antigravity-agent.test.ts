@@ -2394,6 +2394,45 @@ test("the same answer sent twice at once is handed to agy once, and both request
   }
 });
 
+test("a new message riding beside an answer agy already took is a new turn, not a resend; the answer stays history", async () => {
+  const cwd = workdir();
+  const first = rig();
+  // The person answers, then stops the turn before agy wrote anything: Claude Code joins the answer,
+  // its interrupt note and the next message into one user message.
+  const card = await serve(first.adapter, asking(cwd, [user("ask slowly")]));
+  const [use] = toolUses(card.text);
+  const answer1 = answeredResult(use!.id, [[COLOR, "blue"]]);
+  const stopped = await serve(first.adapter, asking(cwd, [user("ask slowly"), cardMessage(card.text), answer1]), { abortAfterMs: 150 });
+  assert.equal(stopped.outcome.status, 0);
+  assert.deepEqual(elicitations(), [{ action: "accept", content: { q1: "2" } }]);
+  const joined = (...extra: unknown[]) => ({ role: "user", content: [...answer1.content, { type: "text", text: "[Request interrupted by user]" }, ...extra] });
+  try {
+    const next = await serve(first.adapter, asking(cwd, [user("ask slowly"), cardMessage(card.text), joined({ type: "text", text: "hello" })]));
+    assert.equal(next.status, 200, "neither the old reply nor a 409");
+    assert.doesNotMatch(next.outcome.note!, /resent answer/);
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /hello$/, "the new message reaches agy");
+    assert.doesNotMatch(told, /My answer to your question/, "the answer is not handed to agy again");
+    assert.match(told, /The person answered: "Which color should I use\?": blue/, "a replay still tells it as history");
+    assert.equal(elicitations().length, 1);
+    // The answer resent alone is still a resend: not handed to agy again.
+    const again = await serve(first.adapter, asking(cwd, [user("ask slowly"), cardMessage(card.text), answer1]));
+    assert.equal(again.status, 409);
+  } finally {
+    await first.pool.close();
+  }
+  // After a restart, an image beside the old answer is a new turn as well.
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const image = await serve(second.adapter, asking(cwd, [user("ask slowly"), cardMessage(card.text), joined({ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } })]));
+    assert.equal(image.status, 200);
+    assert.equal(prompts().at(-1)!.images, 1);
+    assert.doesNotMatch(prompts().at(-1)!.prompt!, /My answer to your question/);
+  } finally {
+    await second.pool.close();
+  }
+});
+
 test("Esc on the card and a new message cancels agy's question and runs the message in the same agy session", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

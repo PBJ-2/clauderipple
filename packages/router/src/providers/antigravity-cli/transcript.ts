@@ -164,6 +164,21 @@ export function shownHistory(messages: unknown): Turn[] {
   return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions)).filter((turn): turn is Turn => !!turn);
 }
 
+/**
+ * The newest user message's results for the cards `ids`, as a transcript tells them (`cardText`):
+ * an answer agy already took that rides beside the person's next message, which a replay must still
+ * tell. Undefined when there is none.
+ */
+export function newestCardsShown(messages: unknown, ids: readonly string[]): Turn | undefined {
+  const at = newestUserIndex(messages);
+  if (at < 0) return undefined;
+  const content = (messages as Message[])[at]!.content;
+  if (!Array.isArray(content)) return undefined;
+  const results = (content as (Block & { tool_use_id?: unknown })[]).filter((block) => block?.type === "tool_result" && ids.includes(block.tool_use_id as string));
+  const text = results.length ? cardText({ role: "user", content: results } as Message, cardQuestions(messages)) : "";
+  return text ? { role: "user", text } : undefined;
+}
+
 export function digestTurns(turns: readonly Turn[]): string {
   return crypto.createHash("sha256").update(JSON.stringify(turns.map((turn) => [turn.role, turn.text]))).digest("hex");
 }
