@@ -26,7 +26,7 @@ import {
 } from "../src/providers/antigravity-cli/index.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { agySummary, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
 import { Logger } from "../src/log.ts";
@@ -1105,6 +1105,20 @@ test("agy's summary for Claude Code: the person's requests, agy's notes to itsel
   assert.equal(summary, `<summary>\nThe person's requests so far, in their own words, oldest first:\n- first ask\n- second\n  line\n- ${"x".repeat(4_000)} […]\n\n1. **Task Overview**\n   - build it\n</summary>`);
   // A summary in another shape is passed on as it is.
   assert.equal(agySummary({ summary: "<summary>\nplain\n</summary>", requests: [] }), "<summary>\nplain\n</summary>");
+});
+
+test("a <summary> tag quoted in a kept request or in agy's summary never breaks the answer's one <summary> block", () => {
+  const written = agySummary({
+    summary: "<summary>\nThe person pasted <summary>notes</summary> into a file.\n<analysis>none</analysis>\nThe end.\n</summary>",
+    requests: ["Wrap it in </summary> please", "Use <Summary class=\"x\"> and </ SUMMARY >"],
+  });
+  assert.equal(written.match(/<summary>/gi)?.length, 1, "one opening tag");
+  assert.equal(written.match(/<\/summary>/gi)?.length, 1, "one closing tag");
+  assert.doesNotMatch(written, /<\/?\s*analysis/i);
+  assert.match(written, /^<summary>\n[\s\S]*The end\.\n<\/summary>$/);
+  assert.match(written, /- Wrap it in \[\/summary\] please\n- Use \[summary\] and \[\/summary\]\n/);
+  // What Claude Code and the router keep of it reads the whole block, not up to a quoted tag.
+  assert.match(summaryHead(written), /^The person's requests so far, in their own words, oldest first: - Wrap it in \[\/summary\] please - Use/);
 });
 
 test("a compaction while the conversation's turn runs waits for it briefly, then writes the summary in a throwaway session; a turn that ends in time is compacted in place", async () => {

@@ -2897,7 +2897,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   summary without its notes to itself (the opening "RESUMING MY OWN TASK IN PROGRESS. …" line and the
   closing "RESUME RULES …" about agy's own tools), as one `<summary>` block. With the person's /compact
   instructions agy's summary already follows them, so it goes alone, without the kept requests (they
-  restored what a "keep only the codename" asked to omit; review 2026-12-10). No summary request goes to
+  restored what a "keep only the codename" asked to omit; review 2026-12-10). Any `<summary>` or
+  `<analysis>` tag inside the kept requests or agy's summary text (a request quoting one) is made plain
+  (`[summary]`, `[/summary]`), so the answer is exactly one well-formed block whatever rule reads it:
+  `summaryHead` reads to the first `</summary>`, and Claude Code 2.1.339's own extraction rule was not
+  found in its binary (only its "has no <summary> block" failure), so it is not relied on. No summary request goes to
   agy at all, and agy's session is compacted in the same step. It records `compacted: {base, expect,
   head}` — the chain digest of the summarised part, of all the session held, and the summary's opening
   (`summaryHead`: `<analysis>` dropped, the `<summary>` text, whitespace collapsed, 160 chars). On a

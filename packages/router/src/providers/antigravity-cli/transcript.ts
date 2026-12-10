@@ -359,6 +359,17 @@ export function inSessionCompactionPrompt(personal: string | undefined, cut?: Co
 // Code; the requests agy keeps beside the summary (the summary's "user requests above") are added.
 const AGY_RESUMING = /^RESUMING MY OWN TASK IN PROGRESS\.[^\n]*\n/;
 const AGY_RULES = /\n\s*RESUME RULES\b[\s\S]*$/;
+/**
+ * Text with its `<summary>` and `<analysis>` tags (opening or closing, any case or attributes) made
+ * plain (`[summary]`, `[/summary]`): inside the router's one `<summary>` block, a person's request or
+ * agy's summary quoting such a tag would end the block early or open another, and a reader of the
+ * answer — Claude Code's extraction (its exact rule was not found in 2.1.339's binary), `summaryHead` —
+ * would then read only part of it.
+ */
+function neutralTags(text: string): string {
+  return text.replace(/<(\/?)\s*(summary|analysis)\b[^>]*>/gi, (_, slash: string, tag: string) => `[${slash}${tag.toLowerCase()}]`);
+}
+
 /** How much of one kept request goes into the summary: a replayed history is not the person's words. */
 const REQUEST_MAX_CHARS = 4_000;
 
@@ -370,13 +381,13 @@ const REQUEST_MAX_CHARS = 4_000;
  * person asked to leave out.
  */
 export function agySummary(checkpoint: { summary: string; requests: readonly string[] }, options: { requests?: boolean } = {}): string {
-  let body = checkpoint.summary.replace(/^<summary>\s*/, "").replace(/\s*<\/summary>$/, "");
-  body = body.replace(AGY_RESUMING, "").replace(AGY_RULES, "").trim();
+  let body = checkpoint.summary.replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
+  body = neutralTags(body.replace(AGY_RESUMING, "").replace(AGY_RULES, "").trim());
   const requests = checkpoint.requests
     .map((request) => {
       // A session opened by a replay got the history and the message as one prompt: the message is its own.
       const own = request.startsWith(REPLAY_HEAD) ? request.slice(request.lastIndexOf(REPLAY_NOW) + REPLAY_NOW.length) : request;
-      const text = own.trim();
+      const text = neutralTags(own.trim());
       return text.length > REQUEST_MAX_CHARS ? `${text.slice(0, REQUEST_MAX_CHARS)} […]` : text;
     })
     // Not the person's: agy's own command, and a summary the router asked for at an earlier compaction.
