@@ -2797,7 +2797,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   forgotten 7 days after last use) holds `{agySessionId, cwd, model, historyDigest, used, lastUsed}`,
   and since 2026-12-10 `chain` and `compacted` (Compaction, below).
   History = every message before the newest user message, normalised with exactly the task's stripping
-  for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped.
+  for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped
+  (from the digest only: a replay tells them, "Claude parity" below).
   Same cwd and `digest(history) === historyDigest` → **continue**: the task alone goes to the
   bound session. Anything else (no binding, a rewind or an edit, an interrupted turn, a cwd change, a
   failed restore) → a **fresh** agy session whose prompt replays the history as text: "Earlier in this
@@ -2885,6 +2886,56 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   client that leaves while it waits, stops that agy process and drops the live binding (the record
   stays); a stall fails the request unwritten (504, nothing was sent, so a fallback may take it). The
   dashboard probe uses the same bound.
+- **Claude parity (2026-12-11 audit).** Nine gaps where an agy turn behaved worse than a Claude turn:
+  - *Retries.* An ordinary request is remembered by its exact messages (`requestKey(messagesHash)` in
+    `pool.answered`, `answeredBy` on the record) once agy took it in, as a card's answer is. Claude Code's
+    identical retry waits for it while it runs, gets the recorded reply once it finished (also when its
+    client left just as agy finished), and is refused after a cut or a router restart (409,
+    `x-should-retry: false`, "this request was already handed to agy, and …"). A prompt agy never took in
+    leaves the retry free. Before, a retry after a finished turn replayed ("history changed") and one
+    after a cut replayed as "previous turn interrupted": agy ran its commands and edits again.
+  - *Stop.* `steerStop` withdraws whatever card agy's turn waits behind (task list, `update_plan`,
+    question, plan, permission, relayed call, steer point), as at its deadline: agy is told the card was
+    cancelled, its prompt cancelled, its workers stopped, and the conversation as Claude Code holds it
+    continues the session. Before, only a held turn and a steer point were let go; behind a list-only
+    card agy worked on for up to 30 min after the person's Esc. A plain socket close is unchanged.
+  - *Replay of Claude's tool work.* `shownHistory` tells every native tool call (any id that is not
+    the router's) in the router's words: "The assistant ran the tool Bash (command: …)." and "Bash
+    returned: …", inputs bounded to 300 characters, results to 2,000, reminders removed; and Claude
+    Code's `<task-notification>` (a `system` message of its own) only as "A background agent (summary)
+    ended: status. Its report: …" (4,000). Nothing becomes a call, and the digest (`historyOf`) is
+    unchanged. Evidence: Claude session 64e1fabb handed to agy session 714e3a9b on 2026-12-09 with 13
+    tool results; agy's 8,343-character opening prompt had none.
+  - *A finished answer whose prompt never ended.* At the watchdog, before failing the turn as silent,
+    `finishedAnswer` reads agy's own transcript (`<brain>/<session>/.system_generated/logs/
+    transcript_full.jsonl`): when the newest prompt's (a USER_INPUT no earlier than the prompt, to the
+    second) last PLANNER_RESPONSE is the model's, DONE, with text and no tool call, its unsent part
+    (`unstreamed`) goes out and the turn ends `end_turn`; agy's prompt is still cancelled. Evidence:
+    brain ac87b8e7 step 144 (DONE, 1,687 chars) at 18:28:20 KST on 2026-12-09 with background tasks still
+    RUNNING; the turn failed as "agy silent 600s" at 18:38. Not checked earlier than the watchdog: in the
+    same transcript a mid-turn response without a tool call was followed by more work 65 s later.
+  - *Worker reports.* `WorkerBridge.waitFor` reads finished reports without taking them; they stay
+    readable by job id for `resultRetentionMs` (10 min), so a wait response lost on its way to agy does
+    not use the report up: the retry gets it again.
+  - *The person's message while agy waits on its workers.* agy takes a steer at its next step, and a
+    `wait_workers` call (or `delegate_worker(s)`' waiting part) blocks up to 150 s. When the router hands
+    the person's words to agy's running prompt (`steer`), every such wait returns at once
+    (`WorkerMcpHandle.interruptWaits`) with its workers' state and a line in the router's words: answer
+    the person first, the workers keep running, call `wait_workers` later. Workers are never touched.
+    The mod signals at a human Enter mid-turn (`wait: false`, Steering below). In the reported case
+    (saju-app, 2026-12-10 23:50 KST) the message was queued during Claude Code's compaction, after the
+    last `wait_workers`; no steer signal is logged by the router, so whether the mod sent one is unknown.
+  - *A refused restore.* `restore` clears the session id when agy refuses `session/resume`/`load`
+    (sign-in, rate limit, stall, abort), and a process whose session never opened is stopped, not
+    pooled. Before, the next turn took that process as the warm session and its prompt failed. The disk
+    binding stays.
+  - *A model switch at the plan's approval.* The answering request's model and effort travel with the
+    card's answer (`Wake.chosen`); a plan verdict applies them before the approved prompt. Mid-prompt
+    answers leave agy's running prompt alone.
+  - *The task list across a restart.* When the pool holds no book for the conversation, it is rebuilt
+    from the router's task cards and Claude Code's results in the request's history (`taskBookFrom`, in
+    order, keys as `matchEntries` made them), and `planShownIn` restores whether the app's list was shown.
+    Before, a restarted router created every task again and sent `first_task`.
 - **Permissions (plan-mode-only mapping).** In agy's `auto` mode safe commands run unasked; agy still
   sends `session/request_permission` for some actions, which the router answers `allow_once` (never
   "always"), logs, and shows as a `✓ allowed:` line — nobody can answer inside Claude Code, Paseo's
@@ -4359,6 +4410,15 @@ provider:
 | A message the person typed while an Antigravity agent turn ran sat in Claude Code's queue until the whole turn ended (an agy turn makes no tool call, and Claude Code hands a queued message over only beside a tool result), and its "send now" replayed the whole conversation into a fresh agy session: Claude Code aborted the request and resent it with the queued words joined onto its message, which the router read as "previous turn interrupted; replaying" (2026-12-10) | §4d-iii "Steering": the mod tells the router of a mid-turn message (`POST /api/agy-steer`, no words) and the router ends the response on a steer point (the mod's do-nothing tool), whose result brings the message; only the person's words and images go to agy, as a second `session/prompt` into its running prompt. A "send now" resend of the cut request is recognised (`Binding.cut`, `addedAfter`) and continues the same agy session with only what was added: into the running prompt while the turn is held for it (`sendNowMs`), warm after a cut. A merged resend never replays. |
 | An Antigravity agent conversation compacted twice in a row and then replayed, cancelling agy's turn and its two delegated workers (2026-12-10, session 23f5de54): a continuation after a task card told Claude Code 493k for agy's 273k (`message_delta` `input_tokens: 0` keeps `message_start`'s estimate), Claude Code autocompacted while the app's `update_plan` card was out (summary in a throwaway session, agy's context untouched), the next response told agy's whole context again and Claude Code compacted at once, and the request after that — the summary alone — was taken as the person's new message | §4d-iii "Compaction" ("While a card is out", "The request after it is no new message") and "Rendering" usage: the delta's `input_tokens` is never 0 while the context is not; a compaction while a card is out leaves agy's own `/compact` owed, run in the session at the end of the turn that goes on, and until then Claude Code is told the size of what it sent; the summary alone while a task card is out continues the turn as the card's result, never withdrawing it. |
 | A conversation agy had just compacted itself (its own `/compact`, a summary of all of it) replayed into a fresh session on the next turn, twice (2026-12-10, session d81e58f0, `compacted; replaying`): Claude Code kept agy's last reply verbatim after the summary, and the router read that reply as a new turn | §4d-iii "Compaction" ("The next turn"): turns after the summary that are the summarised part's own last turns (their links from the record's chain give `base` exactly) are the overlap, not new; an edited one still replays. |
+| Claude Code's identical retry of an ordinary agy request (its response lost, or cut) was handed to agy again: replayed as "history changed" or "previous turn interrupted", repeating commands and edits (2026-12-11 audit) | §4d-iii "Claude parity" (*Retries*): an ordinary request is remembered by its exact messages once agy took it in; its retry gets the recorded reply or a 409 saying agy already had it, never a second run. |
+| The person's Esc while agy's task list card was out reached nothing: agy and its workers went on for up to 30 min (2026-12-11 audit) | §4d-iii "Claude parity" (*Stop*): `steerStop` withdraws any open card and cancels agy's prompt and workers at once. |
+| A switch from Claude to agy dropped Claude's tool work: 13 tool results in the request, none in agy's opening prompt (Claude session 64e1fabb → agy session 714e3a9b, 2026-12-09) | §4d-iii "Claude parity" (*Replay of Claude's tool work*): native calls, results and background agents' reports are told in the router's words, bounded; never Claude Code's own text, never as calls. |
+| agy recorded its final answer (brain ac87b8e7 step 144, 18:28 KST 2026-12-09) and never ended the prompt; the turn failed 10 minutes later as "agy silent 600s" (529) and the answer was lost | §4d-iii "Claude parity" (*A finished answer whose prompt never ended*): at the watchdog, agy's transcript is read and a finished answer is delivered (its unsent part) instead of a failure. |
+| A worker report was taken out of the bridge before the wait response carrying it was written; a lost response left agy's retry with "missing" (2026-12-11 audit) | §4d-iii "Claude parity" (*Worker reports*): reports are read, not taken, for their retention window. |
+| A message the person sent while agy sat in `wait_workers` could wait up to 150 s per call (2026-12-11 audit) | §4d-iii "Claude parity" (*The person's message while agy waits on its workers*): handing the words to agy ends the wait at once; the workers run on. |
+| A refused restore (rate limit, sign-in) left the process pooled as the conversation's warm session; the next turn's prompt failed (2026-12-11 audit) | §4d-iii "Claude parity" (*A refused restore*): the session id is cleared on refusal and the process stopped; the disk binding stays. |
+| A /model switch at the plan's approval ran the implementation on the old model (2026-12-11 audit) | §4d-iii "Claude parity" (*A model switch at the plan's approval*): the verdict's request sets agy's model and effort first. |
+| A router restart forgot the task book: the next list created every task again and the app's list restarted as `first_task` (2026-12-11 audit) | §4d-iii "Claude parity" (*The task list across a restart*): the book is rebuilt from the history's task cards and results. |
 
 ### Router-owned automatic updates (2026-10-21)
 
