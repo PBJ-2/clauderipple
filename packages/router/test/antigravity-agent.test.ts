@@ -2086,6 +2086,10 @@ const answeredResult = (id: string, pairs: [string, string][]) => ({ role: "user
 type Elicited = { elicitation?: { action: string; content?: Record<string, unknown> } | null; capabilities?: { elicitation?: unknown } | null };
 const elicitations = () => (agyLog() as (LogEntry & Elicited)[]).filter((e) => "elicitation" in e).map((e) => e.elicitation);
 const COLOR = "Which color should I use?";
+/** Claude Code's own sentences around a card's result (its instructions to its model) never reach agy. */
+const assertNoClaudeCodeWords = (): void => {
+  for (const entry of agyLog()) assert.doesNotMatch(JSON.stringify(entry), /questions have been answered|continue with these answers|Read the answers carefully|The user answered|tool use was rejected/);
+};
 
 test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claude Code's answer back", () => {
   const color = { message: COLOR, requestedSchema: { type: "object", properties: { q1: { type: "string", title: COLOR, oneOf: [{ const: "1", title: "red" }, { const: "2", title: "blue" }] }, q1_other: { type: "string", title: "Other" } } } };
@@ -2135,7 +2139,13 @@ test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claud
   assert.match((mapElicitation({ message: "m", requestedSchema: { properties: { q1: { type: "object" } } } }, false) as { unfit: string }).unfit, /cannot ask/);
   assert.equal(questionText(color), `${COLOR}\n1. red\n2. blue`);
   // The answer that outlived its turn, as agy is told it.
-  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: "x" }], "also y"), "My answer to your question: x\n\nalso y");
+  // In the router's own words: the questions and answers only, never Claude Code's sentences around them.
+  const questions = new Map([["t", [COLOR, "Which size?"]]]);
+  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: `The user answered: "${COLOR}"="red" notes: darker please. Read the answers carefully — they may request clarification.` }], "also y", questions),
+    `My answer to your question:\n"${COLOR}": red (note: darker please)\n"Which size?": no answer\n\nalso y`);
+  assert.equal(answeredTask([{ toolUseId: "u", isError: false, text: `Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.` }], ""),
+    `My answer to your question:\n"${COLOR}": blue`, "a card whose questions are unknown: the quoted pairs alone");
+  assert.equal(answeredTask([{ toolUseId: "t", isError: false, text: "something else" }], "", questions), "I answered your question, but the answer could not be passed on to you. Ask me again if you still need it.");
   assert.equal(answeredTask([{ toolUseId: "t", isError: true, text: "rejected" }], ""), "I closed your question without answering it.");
 });
 
@@ -2252,7 +2262,8 @@ test("an unanswered question is withdrawn at its deadline, and a later answer st
     const late = await serve(adapter, asking(cwd, [user("ask"), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]));
     assert.equal(late.status, 200);
     assert.match(late.outcome.note!, /continuing warm session/);
-    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="red". You can now continue with these answers in mind.`);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": red`);
+    assertNoClaudeCodeWords();
   } finally {
     await pool.close();
   }
@@ -2271,7 +2282,8 @@ test("an answer after a router restart cut the waiting turn resumes the same agy
     assert.equal(answered.status, 200, "neither declined nor dropped");
     assert.match(answered.outcome.note!, /resuming the interrupted turn/);
     assert.ok(agyLog().some((e) => e.method === "session/resume"));
-    assert.equal(prompts().at(-1)!.prompt, `My answer to your question: Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.`);
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+    assertNoClaudeCodeWords();
     assert.equal(info(answered.text).turns, 2);
     assert.ok(one);
   } finally {

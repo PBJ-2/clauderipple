@@ -216,6 +216,43 @@ export function parseAnswers(text: string, questions: readonly string[]): Map<st
   return out;
 }
 
+/**
+ * The questions each of the router's own cards asked in a conversation, by card id: read from the
+ * AskUserQuestion calls Claude Code keeps in its assistant messages.
+ */
+export function cardQuestions(messages: unknown): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (!Array.isArray(messages)) return out;
+  for (const message of messages as { role?: unknown; content?: unknown }[]) {
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content as { type?: unknown; id?: unknown; input?: unknown }[]) {
+      if (block?.type !== "tool_use" || !isQuestionToolId(block.id)) continue;
+      const asked = (block.input as { questions?: unknown } | undefined)?.questions;
+      if (!Array.isArray(asked)) continue;
+      out.set(block.id as string, asked.map((q: { question?: unknown } | null) => str(q?.question)).filter((q): q is string => !!q));
+    }
+  }
+  return out;
+}
+
+/**
+ * The person's answers in Claude Code's result for a card, in the router's own words — one line per
+ * question, `"Q": A` with any note — and never Claude Code's own sentences around them. With the
+ * card's questions unknown (a compaction dropped its message), the quoted `"Q"="A"` pairs are read as
+ * they stand. Empty when no answer can be read.
+ */
+export function answerLines(text: string, questions: readonly string[]): string[] {
+  if (questions.length) {
+    const parsed = parseAnswers(text, questions);
+    if (!parsed.size) return [];
+    return questions.map((question) => {
+      const got = parsed.get(question);
+      return got ? `"${question}": ${got.answer}${got.notes ? ` (note: ${got.notes})` : ""}` : `"${question}": no answer`;
+    });
+  }
+  return [...text.matchAll(/"([^"\n]+)"="([^"\n]*)"/g)].map(([, question, answer]) => `"${question}": ${answer}`);
+}
+
 /** Whether a multi-select answer names `label` as one of its comma-separated choices. */
 function takeLabel(rest: string, label: string): string | undefined {
   const parts = rest.split(", ");

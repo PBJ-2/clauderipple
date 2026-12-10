@@ -30,7 +30,7 @@ import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyConversationDb, agyConversationsDir, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type QuestionWait } from "./pool.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
-import { answerFor, ASK_TOOL, askTool, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
+import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, personText, questionReplies, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
@@ -638,13 +638,17 @@ type TurnWork =
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
- * gone (a router restart cut it, or it was withdrawn): Claude Code's result text for each card, and
- * whatever the person wrote beside it.
+ * gone (a router restart cut it, or it was withdrawn): each card's answers in the router's own words
+ * (`answerLines`; `questions` are the cards' questions by id, `cardQuestions`), and whatever the
+ * person wrote beside them. Claude Code's result text itself never reaches agy: it carries Claude
+ * Code's own instructions to its model.
  */
-export function answeredTask(replies: readonly QuestionReply[], typed: string): string {
-  const parts = replies.map((reply) => reply.isError || !reply.text
-    ? "I closed your question without answering it."
-    : `My answer to your question: ${reply.text}`);
+export function answeredTask(replies: readonly QuestionReply[], typed: string, questions: ReadonlyMap<string, readonly string[]> = new Map()): string {
+  const parts = replies.map((reply) => {
+    if (reply.isError || !reply.text) return "I closed your question without answering it.";
+    const lines = answerLines(reply.text, questions.get(reply.toolUseId) ?? []);
+    return lines.length ? `My answer to your question:\n${lines.join("\n")}` : "I answered your question, but the answer could not be passed on to you. Ask me again if you still need it.";
+  });
   return [...parts, ...(typed ? [typed] : [])].join("\n\n");
 }
 
@@ -825,7 +829,7 @@ export class AntigravityAgentAdapter {
     // was withdrawn) reaches agy as text, with anything they wrote beside it. A turn a restart cut left
     // its record marked interrupted, so the same agy session is resumed for it (`resume`).
     const replies = who.compaction ? [] : questionReplies(json.messages);
-    const answered = replies.length ? answeredTask(replies, personText(json.messages)) : undefined;
+    const answered = replies.length ? answeredTask(replies, personText(json.messages), cardQuestions(json.messages)) : undefined;
     const task = resume ? resumeTask(resume) : answered ?? extractTask(json.messages);
     const images = taskImages(json.messages);
     if (!task && !images.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");

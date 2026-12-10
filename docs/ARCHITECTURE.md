@@ -3043,8 +3043,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Claude Code holds, so the new message continues the same session warm, told "I closed your question
   without answering it." before the person's words. A late answer, or one after a router restart (the
   pool's close withdraws without that digest; the record stays interrupted), is not dropped: it goes to
-  the same agy session as text, "My answer to your question: <Claude Code's result>", resumed as an
-  interrupted turn. A compaction while the question waits does not wait for it (throwaway transcript
+  the same agy session as text in the router's own words, `My answer to your question:` and one line
+  per question, `"Q": A (note: N)` (`"Q": no answer` for a skipped one), resumed as an interrupted
+  turn. Claude Code's result text itself never goes: its sentences around the answers ("You can now
+  continue…", "Read the answers carefully…") are Claude Code's instructions to its model. The
+  questions come from the card's AskUserQuestion call in the history; without it (compacted away) the
+  quoted `"Q"="A"` pairs are read as they stand, and an answer that cannot be read is said to be lost. A compaction while the question waits does not wait for it (throwaway transcript
   summary); the answer after it still continues the turn. *No card* — a worker, a request without
   AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
