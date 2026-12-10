@@ -99,9 +99,8 @@ const I18N = {
     "providers.agyAgent": "Antigravity 에이전트",
     "providers.agyAgentHelp": "공식 Antigravity CLI(agy)로 Gemini와 Claude 모델을 세션이나 워커에서 사용합니다. 사용하려면 이 컴퓨터에서 agy로 로그인해 주세요.",
     "providers.agyFormHelp": "세션이나 워커의 각 턴을 작업 폴더에서 Antigravity 자체 에이전트(`agy acp`)로 실행합니다. Antigravity는 자체 프롬프트와 도구로 작업하며, CLAUDE.md 대신 AGENTS.md나 GEMINI.md를 읽습니다. 작업 단계는 답변에 한 줄씩 간략히 표시됩니다. 아티팩트, 사이드바, 승인 같은 Claude 앱 도구는 사용할 수 없으며, 수정한 내용은 작업 폴더에 바로 반영됩니다. 라우터를 실행하는 컴퓨터에서 `agy`로 로그인해 주세요.",
-    // DRAFT (not final): Korean copy pending the owner's review, see ClaudeRipple-QA-data/briefs/agy-native-subagents-copy.md
     "providers.agyNativeSubagents": "Antigravity 자체 서브에이전트 허용",
-    "providers.agyNativeSubagentsHelp": "기본값은 꺼짐입니다. 켜면 Antigravity가 오케스트레이터 모델처럼 자체 서브에이전트를 실행할 수 있습니다. 이 서브에이전트는 워커 규칙이 아니라 Antigravity가 고른 모델로 실행됩니다. 실행된 서브에이전트는 리플 에이전트 패널에서 역할, 모델, 상태, 경과 시간, 보고 내용을 확인할 수 있으며, Claude 앱의 에이전트 목록에는 표시되지 않습니다. 위임 모드가 켜져 있으면 워커에 먼저 맡기도록 안내합니다.",
+    "providers.agyNativeSubagentsHelp": "기본값은 꺼짐입니다. 이 설정을 켜면 Antigravity가 자체 서브에이전트를 실행할 수 있으며, 이때 모델은 사용자의 워커 규칙을 따르지 않고 Antigravity가 직접 선택합니다. 실행된 서브에이전트는 Claude 앱의 에이전트 목록에 표시되지 않으며, 리플 에이전트 패널에서 역할, 모델, 상태, 경과 시간, 보고 내용을 확인할 수 있습니다. 위임 모드가 켜져 있으면 Antigravity에게 워커에 먼저 맡기도록 안내합니다.",
     "providers.agySignInFirst": "이 컴퓨터에 agy가 설치되어 있지 않거나 agy에 로그인되어 있지 않습니다. agy를 설치하고 `agy`를 한 번 실행해 로그인한 뒤 다시 확인해 주세요.",
     "providers.googleKeyHelp": "aistudio.google.com/apikey에서 발급받을 수 있습니다. 무료 등급은 입력한 내용이 제품 개선에 활용될 수 있으므로 민감한 코드에는 유료 키 사용을 권장합니다.",
     "providers.googleAntigravity": "Antigravity 로그인",
