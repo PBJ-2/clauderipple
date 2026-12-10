@@ -1582,6 +1582,52 @@ test("Claude Code's resume note after a cut turn continues the session that was 
   }
 });
 
+test("a new message after the person stopped the turn continues the same session, told of the stop; also after a restart", async () => {
+  const cwd = workdir();
+  const first = rig({ settleMs: 400 });
+  const stopNote = { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] };
+  const opened = await serve(first.adapter, request(cwd, [user("hello")]));
+  const one = info(opened.text);
+  const history = [user("hello"), assistant(answer(opened.text))];
+  // The person stops the turn while agy works (Esc), then writes a new message.
+  const cut = await serve(first.adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300 });
+  assert.equal(cut.outcome.status, 0);
+  const next = await serve(first.adapter, request(cwd, [...history, user("slow"), assistant("working"), stopNote, user("do this instead")]));
+  assert.equal(next.status, 200, next.text);
+  assert.deepEqual([info(next.text).sessionId, info(next.text).replay], [one.sessionId, false], "no replay: the cut session carries on");
+  assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)\n\ndo this instead");
+  assert.match(next.outcome.note, /new message after the person stopped the turn \(continuing warm session\)/);
+  // Stopped again, then the router restarts: the new message reopens the same session.
+  const history2 = [...history, user("slow"), assistant("working"), stopNote, user("do this instead"), assistant(answer(next.text))];
+  await serve(first.adapter, request(cwd, [...history2, user("slow")], { stream: true }), { abortAfterMs: 300 });
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    // Claude Code may join its stop note onto the new message.
+    const after = await serve(second.adapter, request(cwd, [...history2, user("slow"), { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }, { type: "text", text: "and then this" }] }]));
+    assert.equal(after.status, 200, after.text);
+    assert.deepEqual([info(after.text).sessionId, info(after.text).opened, info(after.text).replay], [one.sessionId, "resumed", false]);
+    assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)\n\nand then this", "Claude Code's stop note is not passed on");
+  } finally {
+    await second.pool.close();
+  }
+});
+
+test("a new message after a turn cut before agy took it in still replays", async () => {
+  const cwd = workdir();
+  const { adapter, pool } = rig({ settleMs: 400 });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]));
+    const history = [user("hello"), assistant(answer(opened.text))];
+    await serve(adapter, request(cwd, [...history, user("silent")], { stream: true }), { abortAfterMs: 300 });
+    const next = await serve(adapter, request(cwd, [...history, user("silent"), user("[Request interrupted by user]"), user("try again")]));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(info(next.text).replay, true, "the task may never have reached agy");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a turn cut before agy said anything of its prompt is not resumed: the resume note replays the original task", async () => {
   const cwd = workdir();
   const { adapter, pool } = rig({ settleMs: 400 });
@@ -3066,7 +3112,8 @@ test("a new message riding beside an answer agy already took is a new turn, not 
     const told = prompts().at(-1)!.prompt!;
     assert.match(told, /hello$/, "the new message reaches agy");
     assert.doesNotMatch(told, /My answer to your question/, "the answer is not handed to agy again");
-    assert.match(told, /The person answered: "Which color should I use\?": blue/, "a replay still tells it as history");
+    // agy took the answer in before the stop, so its session goes on (no replay), told of the stop.
+    assert.match(told, /^\(The person stopped your previous turn before it finished\.[^)]*\)\n\nhello$/);
     assert.equal(elicitations().length, 1);
     // The answer resent alone is still a resend: not handed to agy again.
     const again = await serve(first.adapter, asking(cwd, [user("ask slowly"), cardMessage(card.text), answer1]));

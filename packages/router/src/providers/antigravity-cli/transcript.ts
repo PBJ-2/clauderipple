@@ -748,6 +748,20 @@ export function withoutTrailingReplies(turns: readonly Turn[]): Turn[] {
   return turns.slice(0, end);
 }
 
+/** A user turn that is only Claude Code's note that the person stopped the turn (Esc). */
+const ONLY_STOP_NOTE = /^(?:\s*\[Request interrupted by user[^\]]*\])+\s*$/;
+
+/**
+ * The history without what a stopped turn left after its message: its partial reply (text; a tool
+ * exchange leaves no turn) and Claude Code's "[Request interrupted by user]" notes. What a turn the
+ * person stopped (Esc) had, up to its own message, when `turns` is the history of the message after it.
+ */
+export function withoutStoppedReply(turns: readonly Turn[]): Turn[] {
+  let end = turns.length;
+  while (end > 0 && (turns[end - 1]!.role === "assistant" || ONLY_STOP_NOTE.test(turns[end - 1]!.text))) end--;
+  return turns.slice(0, end);
+}
+
 // ---- The person's instruction files (2026-12-10) -----------------------------------------------
 //
 // agy must follow the person's CLAUDE.md files as Claude does (owner, 2026-12-10). Claude Code 2.1.339

@@ -44,7 +44,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -969,6 +969,14 @@ export const STEER_UNTOLD = "The person added while you were working (it did not
  * What agy is told for Claude Code's "send now" resend of a turn that was cut: only the words the person
  * added (the session holds the rest), and, in the router's words, that the turn was cut.
  */
+/** The person's new message after they stopped agy's turn, as the continued session hears it: the router's note of the stop first. */
+export function afterStopTask(words: string): string {
+  const note = "(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)";
+  // Claude Code's own stop note, joined onto the message, is told in the router's words above instead.
+  const own = words.replace(/\[Request interrupted by user(?: for tool use)?\]/g, "").trim();
+  return own ? `${note}\n\n${own}` : note;
+}
+
 export function sendNowTask(words: string): string {
   const note = "(I sent this while you were working, which interrupted your previous turn before it finished. Check what already ran before repeating any step.)";
   return words ? `${words}\n\n${note}` : note;
@@ -2132,6 +2140,8 @@ export class AntigravityAgentAdapter {
       let openingTask: string | undefined;
       /** What Claude Code's "send now" resend of the cut turn added (`addedAfter`): all agy is handed of its message. */
       let sendNow: { text: string; images: ContentBlock[] } | undefined;
+      /** The person's new message after they stopped the cut turn: it continues that turn's session, told of the stop. */
+      let afterStop = false;
       if (!compaction) {
         digest = digestTurns(work.history);
         binding = key ? store.get(key) : undefined;
@@ -2150,6 +2160,17 @@ export class AntigravityAgentAdapter {
         if (binding && !resuming && binding.historyDigest === null && binding.cut && binding.cwd === cwd && binding.cut.history === digest && !work.cards?.length) {
           sendNow = addedAfter(binding.cut.blocks, json.messages);
           if (sendNow) resuming = true;
+        }
+        // The person's new message after they stopped the turn (Esc), as Claude goes on after Esc: the
+        // session that was cut holds the conversation and the work done on it, so it continues with the
+        // message and a note of the stop, not a replay of everything into a new one (owner, 2026-12-11:
+        // each Esc then a message replayed 200k–770k tokens uncached, and agy lost its own context). The
+        // conversation is the cut turn's up to its message (its partial reply and Claude Code's stop
+        // notes aside). Only a turn agy took in is marked `interrupted`; a cut before that still replays.
+        if (binding && !resuming && !work.resume && binding.historyDigest === null && !!binding.interrupted && binding.cwd === cwd && !work.cards?.length &&
+            binding.interrupted === digestTurns(withoutStoppedReply(work.history))) {
+          afterStop = true;
+          resuming = true;
         }
         // After agy compacted its own session for Claude Code's compaction, the compacted conversation
         // (that summary, then the turns it left out) is the one the session holds. A summary that kept
@@ -2239,6 +2260,7 @@ export class AntigravityAgentAdapter {
         await session.create(signal);
       }
       if (sendNow && !replay) label = `"send now" resend of the interrupted turn (${label})`;
+      if (afterStop && !replay) label = `new message after the person stopped the turn (${label})`;
       else if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
       if (!replay) label += switched + afterCompaction;
       if (inSession) label = `compaction in the conversation's own session (${label})`;
@@ -2340,7 +2362,7 @@ export class AntigravityAgentAdapter {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
-      const task = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : work.task;
+      const task = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task) : work.task;
       const eager = !compaction && wantsWorkers() ? eagerDelegation(json) : undefined;
       const eagerLine = eager ? eagerDelegationPrompt(eager, session.nativeSubagents) : undefined;
       // In its own session agy is given the router's summary request alone (and where the part it
