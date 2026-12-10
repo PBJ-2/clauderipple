@@ -180,6 +180,25 @@ async function steerPoint(adapter: AntigravityAgentAdapter, pool: AgyPool, cwd: 
   return { point, id: uses[0]!.id, messages: [first, cardMessage(point.text)] };
 }
 
+test("a steer signal naming an earlier Claude Code turn opens no steer point in the running one; one naming it does", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    let late: boolean | undefined;
+    // The turn streams for 300 ms; the signal of the turn before it arrives 100 ms in.
+    const quiet = await serve(adapter, request(cwd, [user("turn env")]), { who: { session: "s-1", turnId: "turn-2" }, onStarted: () => { setTimeout(() => { late = pool.steerSignal(MAIN, "turn-1"); }, 100); } });
+    assert.equal(late, false, "the late signal is not this turn's");
+    assert.equal(stopReason(quiet.text), "end_turn", quiet.text);
+    assert.deepEqual(toolUses(quiet.text), []);
+    let heard: boolean | undefined;
+    const point = await serve(adapter, request(cwd, [user("turn env"), assistant(answer(quiet.text)), user("slow")]), { who: { session: "s-1", turnId: "turn-3" }, onStarted: () => { setTimeout(() => { heard = pool.steerSignal(MAIN, "turn-3"); }, 100); } });
+    assert.equal(heard, true);
+    assert.equal(stopReason(point.text), "tool_use", point.text);
+  } finally {
+    await pool.close();
+  }
+});
+
 // ---- Units -------------------------------------------------------------------------------------
 
 test("only the person's words between Claude Code's fixed sentences are read, and an unclosed wrapper reads as nothing", () => {

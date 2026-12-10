@@ -2198,6 +2198,8 @@ export class AntigravityAgentAdapter {
         }
       } else if (lockKey) {
         lock = await this.pool.lock(lockKey, signal, this.timings.lockWaitMs);
+        // A steer signal is this turn's only when it names this Claude Code turn (or names none).
+        if (!work.who.agentId) this.pool.steerTurn(lockKey, work.who.turnId);
         // While this main turn runs, a worker's report goes to agy as a steer, not as a notification turn.
         if (!work.who.agentId && work.who.session && this.workers) {
           busyFor = work.who.session;

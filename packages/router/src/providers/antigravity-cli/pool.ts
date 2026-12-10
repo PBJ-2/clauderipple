@@ -120,6 +120,8 @@ export class AgyPool {
   readonly compactOwed = new Set<string>();
   /** The mod's steer signals for conversations whose turn runs, by conversation key. */
   private readonly steers = new Map<string, SteerSignal>();
+  /** The Claude Code turn each conversation's running main turn belongs to (`steerTurn`), by conversation key. */
+  private readonly turnIds = new Map<string, string>();
 
   /**
    * The person sent a message while the conversation's turn runs (the mod's `POST /api/agy-steer`): the
@@ -128,6 +130,12 @@ export class AgyPool {
    */
   steerSignal(key: string, turnId?: string): boolean {
     if (!this.locks.has(key)) return false;
+    // A signal naming another Claude Code turn than the one running is late: the mod posts it without
+    // waiting, so one sent at the end of the last turn may arrive once the next has begun, and would open
+    // a steer point there for a message that turn never queued (red-team round 2, 2026-12-11). A signal
+    // or a turn whose id is unknown (an older mod) counts as before.
+    const running = this.turnIds.get(key);
+    if (turnId !== undefined && running !== undefined && running !== turnId) return false;
     const signal = this.steers.get(key) ?? { at: 0, count: 0, covered: 0 };
     signal.at = Date.now();
     signal.count++;
@@ -173,9 +181,16 @@ export class AgyPool {
     return this.steers.has(key) && this.steers.get(key)!.at > 0;
   }
 
+  /** The Claude Code turn the conversation's running main turn belongs to, as the mod named it (`AgentRequest.turnId`). */
+  steerTurn(key: string, turnId: string | undefined): void {
+    if (turnId === undefined) this.turnIds.delete(key);
+    else this.turnIds.set(key, turnId);
+  }
+
   /** The turn ended: its signals go with it. */
   steerClear(key: string): void {
     this.steers.delete(key);
+    this.turnIds.delete(key);
   }
 
   /**
@@ -194,7 +209,7 @@ export class AgyPool {
    */
   steerStop(key: string, turnId?: string): Promise<void> | undefined {
     const open = this.questions.get(key);
-    const running = open?.turnId ?? this.steers.get(key)?.turnId;
+    const running = open?.turnId ?? this.turnIds.get(key) ?? this.steers.get(key)?.turnId;
     if (turnId !== undefined && running !== undefined && running !== turnId) return undefined;
     this.steers.delete(key);
     if (open?.held) return open.abandon("the person stopped the turn", false);
