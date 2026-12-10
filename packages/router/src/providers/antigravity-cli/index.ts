@@ -636,7 +636,7 @@ type PendingQuestion = QuestionWait & {
 /** What a turn does: Claude Code's compaction, or the person's task with its history. */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string } }
-  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true };
+  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[] };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -876,7 +876,7 @@ export class AntigravityAgentAdapter {
       const prompt = shown ? compactionPrompt(shown.prefix, shown.instruction) : compactionPrompt(shownHistory(json.messages), task ?? "");
       return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}) }, who.onCall);
     }
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: shownHistory(json.messages), who, ...(resume || answered ? { resume: true } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: shownHistory(json.messages), who, ...(resume || answered ? { resume: true } : {}), ...(replies.length ? { cards: replies.map((reply) => reply.toolUseId) } : {}) }, who.onCall);
   }
 
   /**
@@ -1196,6 +1196,9 @@ export class AntigravityAgentAdapter {
         // the cut message, the partial reply aside). Anything else after a cut still replays.
         resuming = !!binding && !!work.resume && binding.historyDigest === null && binding.cwd === cwd &&
           !!binding.interrupted && binding.interrupted === digestTurns(withoutTrailingReplies(work.history));
+        // The answer to the card this session left open continues it whatever the history now says:
+        // Claude Code may have compacted it while the card waited, and the router restarted since.
+        if (binding && !resuming && binding.question && binding.cwd === cwd && work.cards?.includes(binding.question)) resuming = true;
         // After agy compacted its own session for Claude Code's compaction, the compacted conversation
         // (that summary, then the turns it left out) is the one the session holds. A summary that kept
         // no earlier turn arrives joined with the person's message: agy is told only theirs.
@@ -1381,9 +1384,11 @@ export class AntigravityAgentAdapter {
           continue;
         }
         // A restart from here on loses agy's open prompt: the answer given after it continues this agy
-        // session as text (`answeredTask`, resumed as an interrupted turn).
+        // session as text (`answeredTask`, resumed as an interrupted turn). The card's id is kept on the
+        // record, so that answer finds this session even after Claude Code compacted the history.
         markInterrupted();
         const questionKey = key!;
+        store.update(questionKey, current.sessionId!, { question: toolUseId });
         const wait = Promise.withResolvers<Wake>();
         let woken = false;
         const wake = (why: Wake): boolean => {
@@ -1434,7 +1439,8 @@ export class AntigravityAgentAdapter {
           this.log.info(`agy ${this.name}: agy's question withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `agy's question withdrawn: ${woke.reason}` };
         }
-        // The answer: the rest of the turn is this request's response.
+        // The answer: the rest of the turn is this request's response. The card is no longer open.
+        store.update(questionKey, current.sessionId!, { question: undefined });
         res = woke.res;
         json = woke.json;
         // The turn's own work object (made for it by `handle`) now describes the answering request.

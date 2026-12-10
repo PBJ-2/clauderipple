@@ -2331,6 +2331,30 @@ test("an answer after a router restart cut the waiting turn resumes the same agy
   }
 });
 
+test("an answer to an open card after a compaction and a router restart still resumes the card's agy session", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  // Claude Code compacts while the card is open (written from the transcript), then the router restarts.
+  await serve(first.adapter, request(cwd, [user("ask"), cardMessage(card.text), user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+  await first.pool.close();
+  assert.equal(binding(first.store, "main\0s-1")?.question, use!.id, "the open card is on the record");
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const compacted = [user(summaryMessage("The person asked for a color.")), cardMessage(card.text), answeredResult(use!.id, [[COLOR, "blue"]])];
+    const answered = await serve(second.adapter, asking(cwd, compacted));
+    assert.equal(answered.status, 200);
+    assert.match(answered.outcome.note!, /resuming the interrupted turn/);
+    assert.equal(info(answered.text).replay, false, "not replayed into a fresh session");
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+    assert.equal(binding(second.store, "main\0s-1")?.question, undefined, "a new turn claimed the session");
+  } finally {
+    await second.pool.close();
+  }
+});
+
 test("a client that leaves as the card goes out withdraws the question and cuts the turn", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

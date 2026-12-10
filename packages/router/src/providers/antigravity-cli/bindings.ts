@@ -44,6 +44,12 @@ export type Binding = {
    * this field, which cannot say; a partial compaction of it is written from the transcript.
    */
   opening?: string | null;
+  /**
+   * The id of agy's question card this session's turn left open (`toolu_agyq_…`), until it is answered
+   * or another turn claims the session: an answer carrying it resumes this session even when Claude
+   * Code's history no longer matches (it compacted meanwhile) and the router restarted.
+   */
+  question?: string;
   lastUsed: number;
 };
 

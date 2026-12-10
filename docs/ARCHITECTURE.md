@@ -3055,7 +3055,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   continue…", "Read the answers carefully…") are Claude Code's instructions to its model. The
   questions come from the card's AskUserQuestion call in the history; without it (compacted away) the
   quoted `"Q"="A"` pairs are read as they stand, and an answer that cannot be read is said to be lost. A compaction while the question waits does not wait for it (throwaway transcript
-  summary); the answer after it still continues the turn. *No card* — a worker, a request without
+  summary); the answer after it still continues the turn. The open card's id is kept on the record
+  (`question`, cleared when it is answered or another turn claims the session), so its answer resumes
+  that agy session even when the history no longer matches — a compaction and then a router restart
+  while the card waited replayed it into a fresh session before. *No card* — a worker, a request without
   AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
   options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
   the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339
