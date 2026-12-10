@@ -408,6 +408,34 @@ test("a worktree-isolated subagent runs in its worktree, not the session's folde
   }
 });
 
+test("a worker notification counts as read when a request carries it to the session's model, on a Claude route too; the engine queuing it is not that (red-team round 2, 2026-12-11)", async () => {
+  const up = await fallbackServer();
+  const r = await rig({ compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } }, { claude: { provider: "compat", model: "m2" } });
+  const bridge = r.proxy.workerBridge;
+  try {
+    const { jobId } = bridge.start("s-n", { description: "Audit", task: "x" }, bridge.sessionSignal("s-n"));
+    bridge.poll("s-n");
+    bridge.claim(jobId, "s-n");
+    bridge.complete(jobId, "s-n", { ok: true, status: "completed", text: "fine" });
+    const offered = bridge.poll("s-n", [], new Map(), new Map(), []).deliver!;
+    // The engine queued the mod's submit; the person's Esc dropped it before it ran: offered again.
+    bridge.queued("s-n", [jobId]);
+    assert.deepEqual(bridge.poll("s-n", [], new Map(), new Map(), [jobId]).queued, [jobId]);
+    assert.ok(bridge.poll("s-n", [], new Map(), new Map(), []).deliver, "no longer held: offered again");
+    // This time it ran, on a Claude model: its request reached the router.
+    const wire = `The ripple plugin sent a message:\n${offered.text}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns — it starts this turn in the user's place. Address the message above.`;
+    const sent = await r.send("claude", { session: "s-n", messages: [{ role: "user", content: [{ type: "text", text: wire }] }] });
+    assert.equal(sent.status, 200, sent.body);
+    const after = bridge.poll("s-n", [], new Map(), new Map(), [jobId]);
+    assert.deepEqual(after.queued, [], "read: the mod lets it go");
+    assert.equal(after.deliver, undefined);
+    assert.equal(bridge.poll("s-n", [], new Map(), new Map(), []).deliver, undefined, "never offered again");
+  } finally {
+    await r.stop();
+    up.close();
+  }
+});
+
 test("Claude Code's side requests are declined unwritten: the slot's fallback answers, and agy never runs", async () => {
   const up = await fallbackServer();
   const r = await rig(

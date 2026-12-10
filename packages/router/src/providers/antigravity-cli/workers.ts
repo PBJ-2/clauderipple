@@ -100,10 +100,13 @@ export function workersFile(home: string): string {
 
 /**
  * A finished worker whose report agy has not been given yet (by a wait, a steer, or a notification turn).
- * `submitted`: when the engine accepted the mod's notification naming it, whatever model the session runs
- * now; it is not offered or steered again, and an agy turn reading that notification still tells it.
+ * `queued`: since when the engine holds the mod's notification naming it, accepted but not yet a turn (the
+ * mod's `/delivered`, re-asserted by each poll's `queued` list); not offered or steered meanwhile, and
+ * offerable again once the mod no longer holds it (the engine dropped it: an Esc clears its queue).
+ * `submitted`: when a request carrying that notification reached the router, whatever model the session runs
+ * (its model reads it); it is not offered or steered again, and an agy turn reading it still tells it.
  */
-type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number; submitted?: number };
+type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number; queued?: number; submitted?: number };
 
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
@@ -226,13 +229,17 @@ export class WorkerBridge {
    * Record a mod poll for `session` and return queued offers plus any cancelled ids to drop; with them,
    * once the session is idle, the notification of the workers that ended unseen (`deliver`), which the
    * mod submits as a turn; `waiting` while such reports wait for the running turn.
+   *
+   * `held`: the jobs whose notification the engine holds for the mod now (accepted, not yet a turn); given, the
+   * answer's `queued` lists those among them still waiting to reach the model, so the mod lets the rest go.
    */
-  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map(), agents: ReadonlyMap<string, string> = new Map()): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true } {
+  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map(), agents: ReadonlyMap<string, string> = new Map(), held?: readonly string[]): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true; queued?: string[] } {
     const now = Date.now();
     this.touch(session, now);
     this.noteAgents(session, agents);
     this.noteProgress(session, marks, now);
     this.pruneCancelled(session, now);
+    const queued = held ? this.noteHeld(session, held, now) : undefined;
     const offers: WorkerJobOffer[] = [];
     for (const entry of this.jobs.values()) {
       if (entry.offer.session === session && entry.state === "queued") offers.push(entry.offer);
@@ -246,27 +253,73 @@ export class WorkerBridge {
       }
     }
     const deliver = this.offer(session, now);
-    return { jobs: offers, cancelled, ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}) };
+    return { jobs: offers, cancelled, ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}), ...(queued ? { queued } : {}) };
   }
 
   /**
    * The reports of `session` agy has not been given, oldest first: none a wait of agy's is on now, none
-   * whose notification the engine already took (`submitted`).
+   * whose notification the engine holds (`queued`) or a request already carried (`submitted`).
    */
   private pending(session: string): Undelivered[] {
     const map = this.undelivered.get(session);
     if (!map) return [];
     const now = Date.now();
     for (const [id, item] of map) if (now - item.at > UNDELIVERED_MAX_MS) map.delete(id);
-    return [...map.values()].filter((item) => !item.submitted && !this.waited.get(item.jobId)).sort((a, b) => a.at - b.at);
+    return [...map.values()].filter((item) => !item.submitted && !item.queued && !this.waited.get(item.jobId)).sort((a, b) => a.at - b.at);
   }
 
   /**
-   * The engine accepted the mod's notification naming `jobs` (the mod's `/api/mod/worker-jobs/delivered`),
-   * whatever model the session runs: the model that runs it reads the reports there (Claude reads the
-   * plugin's framed message as it reads its own background agents' notifications). They are not offered
-   * again; an agy turn that reads the notification still tells them and marks them delivered, and a later
-   * agy turn after another model's is told them by the conversation's delta. How many it marked.
+   * The engine accepted the mod's notification naming `jobs` (the mod's `/api/mod/worker-jobs/delivered`):
+   * it holds it, queued or about to start a turn. That is no reading: the reports are not offered or steered
+   * meanwhile, so the notification is not submitted twice, but stay the mod's to re-offer until a request
+   * carrying them reaches the router (`submitted`). If the engine drops it (an Esc clears its queue), the mod
+   * stops listing it as held and the next poll offers it again (red-team round 2, 2026-12-11: acceptance was
+   * taken as delivery, and a queued notification an Esc dropped was never offered again). How many it marked.
+   */
+  queued(session: string, jobs: readonly string[]): number {
+    const map = this.undelivered.get(session);
+    if (!map) return 0;
+    const now = Date.now();
+    let marked = 0;
+    for (const id of jobs) {
+      const item = map.get(id);
+      if (!item || item.submitted || item.queued) continue;
+      item.queued = now;
+      marked++;
+    }
+    if (marked) {
+      if (this.offers.get(session)?.jobs.split(",").some((id) => jobs.includes(id))) this.offers.delete(session);
+      this.persist();
+    }
+    return marked;
+  }
+
+  /**
+   * The mod's poll names the jobs whose notification the engine holds for it now (`held`): each is queued,
+   * and one queued before that the mod no longer holds is offerable again. The jobs among `held` still
+   * waiting to reach the model, which the mod keeps holding (the rest it lets go).
+   */
+  private noteHeld(session: string, held: readonly string[], now: number): string[] {
+    const map = this.undelivered.get(session);
+    if (!map) return [];
+    const holding = new Set(held);
+    let changed = false;
+    for (const item of map.values()) {
+      if (item.submitted) continue;
+      if (holding.has(item.jobId) && !item.queued) { item.queued = now; changed = true; }
+      else if (!holding.has(item.jobId) && item.queued) { delete item.queued; changed = true; }
+    }
+    if (changed) this.persist();
+    return held.filter((id) => { const item = map.get(id); return !!item && !item.submitted; });
+  }
+
+  /**
+   * A request carrying the mod's notification naming `jobs` reached the router (the proxy reads it in every
+   * main request's newest user message, whatever model answers it; the agy adapter too): the model that runs
+   * the session reads the reports there (Claude reads the plugin's framed message as it reads its own
+   * background agents' notifications). They are not offered again; an agy turn that reads the notification
+   * still tells them and marks them delivered, and a later agy turn after another model's is told them by
+   * the conversation's delta. How many it marked.
    */
   submitted(session: string, jobs: readonly string[]): number {
     const map = this.undelivered.get(session);
@@ -277,6 +330,7 @@ export class WorkerBridge {
       const item = map.get(id);
       if (!item || item.submitted) continue;
       item.submitted = now;
+      delete item.queued;
       marked++;
     }
     if (marked) {
@@ -728,7 +782,7 @@ export class WorkerBridge {
       if (!outcome || typeof outcome.ok !== "boolean" || typeof outcome.status !== "string" || typeof outcome.text !== "string") continue;
       let map = this.undelivered.get(raw.session);
       if (!map) { map = new Map(); this.undelivered.set(raw.session, map); }
-      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at, ...(typeof raw.submitted === "number" ? { submitted: raw.submitted } : {}) });
+      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at, ...(typeof raw.queued === "number" ? { queued: raw.queued } : {}), ...(typeof raw.submitted === "number" ? { submitted: raw.submitted } : {}) });
     }
     for (const raw of Array.isArray(saved.jobs) ? saved.jobs as Record<string, unknown>[] : []) {
       const offer = raw?.offer as WorkerJobOffer | undefined;

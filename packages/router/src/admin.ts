@@ -2677,15 +2677,16 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           return;
         }
         if (pathname === "/api/mod/worker-jobs/delivered") {
-          // The engine accepted the mod's worker notification (`deliver`), whatever model runs the session:
-          // its reports are not offered again (workers.ts `submitted`).
+          // The engine accepted the mod's worker notification (`deliver`): it holds it, queued. Its reports are
+          // not offered again while it does; they count as read only once a request carries them (workers.ts
+          // `queued`, `submitted`).
           if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
           let raw: { session?: unknown; jobs?: unknown } | undefined;
           try { raw = JSON.parse((await readBody(req, 8192, new Error("worker job body too large"))).toString("utf8")) as typeof raw; }
           catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
           const jobs = raw?.jobs;
           if (!sessionOk(raw?.session) || !Array.isArray(jobs) || !jobs.length || jobs.length > 32 || !jobs.every(jobIdOk)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
-          sendJson(res, 200, { marked: bridge.submitted(raw.session, jobs) });
+          sendJson(res, 200, { marked: bridge.queued(raw.session, jobs) });
           return;
         }
         if (pathname === "/api/mod/worker-jobs") {
@@ -2715,7 +2716,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
             const match = /^(wk_[a-f0-9]{16}):([A-Za-z0-9_-]{1,100})$/.exec(item);
             if (match && agents.size < 32) agents.set(match[1]!, match[2]!);
           }
-          const polled = bridge.poll(session, activeIds, marks, agents);
+          // The jobs whose notification the engine holds for the mod now (`queued=<jobId>,…`), a newer mod's:
+          // one it no longer holds is offered again. Unreadable items are skipped, never a refused poll.
+          const heldRaw = params.get("queued");
+          const held = heldRaw === null ? undefined : heldRaw.split(",").filter((id) => jobIdOk(id)).slice(0, 64);
+          const polled = bridge.poll(session, activeIds, marks, agents, held);
           // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
           sendJson(res, 200, bridge.native.has(session) ? { ...polled, native: bridge.native.list(session) } : polled);
           return;

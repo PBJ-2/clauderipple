@@ -55,6 +55,7 @@ import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
 import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, sweepAttachments, WorkerBridge, workersFile, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { workerNoticeOf } from "./providers/antigravity-cli/transcript.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile, conversationKey as agyConversationKey } from "./providers/antigravity-cli/bindings.ts";
@@ -1356,6 +1357,13 @@ export class Proxy {
       if (pathname === "/v1/messages") {
         const conversation = requestConversationKey(json, record.session, typeof agentId === "string" ? agentId : undefined);
         if (conversation) record.conversation = conversation;
+        // The mod's notification of finished workers has become a turn: this request carries it to the session's
+        // model, whichever answers. Only now are its reports read (workers.ts `submitted`); the engine accepting
+        // the submit was not that (red-team round 2, 2026-12-11: an Esc dropped a queued one for good).
+        if (!subagent && record.session) {
+          const notice = workerNoticeOf(json.messages);
+          if (notice) this.workerBridge.submitted(record.session, notice.jobs);
+        }
         // The Antigravity agent runs in the session's folder. A request names its own (Claude Code
         // 2.1.339's subagents included); for one that names none and says nothing of a worktree, the
         // folder a session's main request names is kept, once per session, whatever model answers it.

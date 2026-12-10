@@ -85,26 +85,47 @@ export function parseBridgeDelivery(raw: unknown): { deliver?: { key: string; te
   return { ...(ok ? { deliver: { key: deliver.key as string, text: deliver.text as string } } : {}), waiting: obj.waiting === true }
 }
 
+/**
+ * The router's answer to the poll's `queued` list: the held jobs it still waits to see reach the model; undefined
+ * from a router that does not answer it (the mod then lets nothing go on its word).
+ */
+export function parseBridgeQueued(raw: unknown): string[] | undefined {
+  const list = asObject(raw).queued
+  return Array.isArray(list) ? list.filter((id): id is string => typeof id === 'string' && JOB_ID.test(id)) : undefined
+}
+
 /** The jobs a worker notification names (its tag's `jobs`), for the mod's word that the engine took it. */
 export function noticeJobs(text: string): string[] {
   const match = /^<ripple-worker-results jobs="([^"]+)">/.exec(text)
   return match ? match[1]!.split(',').filter(id => JOB_ID.test(id)) : []
 }
 
+/** How long the session must sit idle beside a notification the engine accepted, never started, before it counts as dropped. */
+export const DELIVERY_IDLE_GRACE_MS = 10_000
+
 /**
- * The mod's bookkeeping of the router's worker notifications (`deliver`). A key counts as submitted only
- * once the engine accepted it. One the engine dropped (after an Esc it drops plugin submissions until the
- * person types; a hook may refuse one) or whose submit threw is tried again on a later poll, after a
- * backoff that doubles from 2 s to 60 s. While a submit is under way (it waits for idle) the key is not
- * submitted again.
+ * The mod's bookkeeping of the router's worker notifications (`deliver`). One the engine dropped at once (after
+ * an Esc it drops plugin submissions until the person types; a hook may refuse one) or whose submit threw is
+ * tried again on a later poll, after a backoff that doubles from 2 s to 60 s. While a submit is under way (it
+ * waits for idle) the key is not submitted again.
+ *
+ * One the engine accepted is *held*: queued, or starting a turn. Accepting is no reading (red-team round 2,
+ * 2026-12-11: a queued notification an Esc dropped before it ran was never offered again), so a held one is
+ * named to the router on each poll (`heldJobs`) and let go when the router says a request carried it to the
+ * model, or it was delivered another way (`confirm`). Meanwhile no notification naming any of its jobs is
+ * submitted again, under any key. One the engine dropped from its queue never starts: once the session has sat
+ * idle beside it for `DELIVERY_IDLE_GRACE_MS` it is let go (`release`), the router offers it again, and it
+ * may be taken again.
  */
 export class DeliveryLedger {
-  private readonly accepted = new Set<string>()
+  private readonly held = new Map<string, { jobs: string[]; since: number }>()
   private readonly tries = new Map<string, { inFlight: boolean; attempts: number; retryAt: number }>()
 
-  /** Whether `key` is to be submitted now; if so it is marked under way. */
-  take(key: string, now: number): boolean {
-    if (this.accepted.has(key)) return false
+  /** Whether the notification `key` naming `jobs` is to be submitted now; if so it is marked under way. */
+  take(key: string, jobs: readonly string[], now: number): boolean {
+    if (this.held.has(key)) return false
+    const holding = new Set(this.heldJobs())
+    if (jobs.some(id => holding.has(id))) return false
     const tried = this.tries.get(key)
     if (tried && (tried.inFlight || now < tried.retryAt)) return false
     this.tries.delete(key)
@@ -113,22 +134,57 @@ export class DeliveryLedger {
     return true
   }
 
-  /** The engine's answer to the submit of `key`: accepted (it entered, or was queued), or not (dropped, threw). */
-  settle(key: string, accepted: boolean, now: number): void {
+  /** The engine's answer to the submit of `key`: accepted (it entered, or was queued) and held, or not (dropped, threw). */
+  settle(key: string, jobs: readonly string[], accepted: boolean, now: number): void {
     const tried = this.tries.get(key)
     if (accepted) {
       this.tries.delete(key)
-      this.accepted.add(key)
-      while (this.accepted.size > 64) this.accepted.delete(this.accepted.values().next().value!)
+      this.held.set(key, { jobs: [...jobs], since: now })
+      while (this.held.size > 32) this.held.delete(this.held.keys().next().value!)
       return
     }
     const attempts = (tried?.attempts ?? 0) + 1
     this.tries.set(key, { inFlight: false, attempts, retryAt: now + deliveryBackoffMs(attempts) })
   }
 
+  /** The jobs of every notification the engine holds, for the poll's `queued` list. */
+  heldJobs(): string[] {
+    return [...new Set([...this.held.values()].flatMap(item => item.jobs))]
+  }
+
+  /**
+   * The router's answer to a poll that named the held jobs: those of them it still waits to see reach the
+   * model. A held notification none of whose jobs it lists was read (or delivered another way, or its session
+   * ended) and is let go.
+   */
+  confirm(waiting: readonly string[]): void {
+    const still = new Set(waiting)
+    for (const [key, item] of [...this.held]) if (!item.jobs.some(id => still.has(id))) this.held.delete(key)
+  }
+
+  /**
+   * Held notifications beside which the session has been idle (no main turn) since `idleSince` for the grace:
+   * the engine dropped them, as an idle engine starts what it holds at once. Let go, so the router offers them
+   * again and they may be taken again. The keys let go.
+   */
+  release(idleSince: number, now: number, graceMs = DELIVERY_IDLE_GRACE_MS): string[] {
+    const out: string[] = []
+    for (const [key, item] of [...this.held]) {
+      if (now - Math.max(idleSince, item.since) < graceMs) continue
+      this.held.delete(key)
+      out.push(key)
+    }
+    return out
+  }
+
   /** Whether a refused notification waits to be tried again (polling goes on meanwhile). */
   retrying(): boolean {
     return [...this.tries.values()].some(t => !t.inFlight)
+  }
+
+  /** Whether the engine holds a notification the router has not yet seen read (polling goes on meanwhile). */
+  holding(): boolean {
+    return this.held.size > 0
   }
 }
 

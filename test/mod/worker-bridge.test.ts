@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DeliveryLedger, deliveryBackoffMs, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { DELIVERY_IDLE_GRACE_MS, DeliveryLedger, deliveryBackoffMs, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
 import { WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
 
 test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
@@ -26,22 +26,81 @@ test("noticeJobs reads the jobs a notification names, for the mod's word that th
   assert.deepEqual(noticeJobs('<ripple-worker-results jobs="bad,wk_0123456789abcdef">'), ["wk_0123456789abcdef"]);
 });
 
-test("a notification the engine dropped is tried again with a backoff; one it accepted never again (red-team 2026-12-11)", () => {
+const JOB_A = "wk_0123456789abcdef";
+const JOB_B = "wk_fedcba9876543210";
+
+test("a notification the engine dropped is tried again with a backoff; one it accepted is held, not submitted again (red-team 2026-12-11)", () => {
   const ledger = new DeliveryLedger();
-  assert.equal(ledger.take("dl_a", 0), true);
-  assert.equal(ledger.take("dl_a", 1), false, "not while its submit is under way");
+  assert.equal(ledger.take("dl_a", [JOB_A], 0), true);
+  assert.equal(ledger.take("dl_a", [JOB_A], 1), false, "not while its submit is under way");
   // After an Esc the engine drops the plugin's submit until the person types.
-  ledger.settle("dl_a", false, 10);
+  ledger.settle("dl_a", [JOB_A], false, 10);
   assert.equal(ledger.retrying(), true);
-  assert.equal(ledger.take("dl_a", 10 + 1_999), false, "backing off");
-  assert.equal(ledger.take("dl_a", 10 + 2_000), true, "tried again");
-  ledger.settle("dl_a", false, 3_000);
-  assert.equal(ledger.take("dl_a", 3_000 + 3_999), false, "the backoff doubles");
-  assert.equal(ledger.take("dl_a", 3_000 + 4_000), true);
-  ledger.settle("dl_a", true, 8_000);
+  assert.equal(ledger.take("dl_a", [JOB_A], 10 + 1_999), false, "backing off");
+  assert.equal(ledger.take("dl_a", [JOB_A], 10 + 2_000), true, "tried again");
+  ledger.settle("dl_a", [JOB_A], false, 3_000);
+  assert.equal(ledger.take("dl_a", [JOB_A], 3_000 + 3_999), false, "the backoff doubles");
+  assert.equal(ledger.take("dl_a", [JOB_A], 3_000 + 4_000), true);
+  ledger.settle("dl_a", [JOB_A], true, 8_000);
   assert.equal(ledger.retrying(), false);
-  assert.equal(ledger.take("dl_a", 1e9), false, "accepted: never submitted again");
+  assert.equal(ledger.take("dl_a", [JOB_A], 8_500), false, "accepted: held, not submitted again");
   assert.deepEqual([1, 2, 3, 6, 7, 20].map(deliveryBackoffMs), [2_000, 4_000, 8_000, 60_000, 60_000, 60_000]);
+});
+
+test("an accepted notification is held until the router sees it read; one the engine dropped from its queue is offered again (red-team round 2, 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", [JOB_A, JOB_B], 0), true);
+  ledger.settle("dl_a", [JOB_A, JOB_B], true, 100);
+  assert.equal(ledger.holding(), true);
+  assert.deepEqual(ledger.heldJobs(), [JOB_A, JOB_B]);
+  // Held: no notification naming any of its jobs goes again, under its key or a new one.
+  assert.equal(ledger.take("dl_a", [JOB_A, JOB_B], 1e6), false);
+  assert.equal(ledger.take("dl_b", [JOB_B], 1e6), false, "no double delivery while the engine holds it");
+  // A turn ran (the session was not idle) and ended at 5 000: idle only since then.
+  assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS - 1), [], "within the grace");
+  ledger.confirm([JOB_A, JOB_B]);
+  assert.equal(ledger.holding(), true, "the router still waits on it");
+  // Idle past the grace beside it: the engine dropped it (an Esc cleared its queue). Let go, it may go again.
+  assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS), ["dl_a"]);
+  assert.equal(ledger.holding(), false);
+  assert.equal(ledger.take("dl_c", [JOB_A, JOB_B], 20_000), true, "offered again, taken again");
+  ledger.settle("dl_c", [JOB_A, JOB_B], true, 20_000);
+  // The router saw a request carry it to the model: no job still waited on, so it is let go.
+  ledger.confirm([]);
+  assert.equal(ledger.holding(), false);
+});
+
+test("router and mod together: the queued notification is not offered while held, offered again once dropped, and let go once read", () => {
+  const bridge = new WorkerBridge({ offerAgainMs: 0 });
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, bridge.sessionSignal("s"));
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const ledger = new DeliveryLedger();
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), [])))).deliver!;
+  assert.equal(ledger.take(first.key, noticeJobs(first.text), 0), true);
+  ledger.settle(first.key, noticeJobs(first.text), true, 0);
+  assert.equal(bridge.queued("s", [jobId]), 1, "the mod's word that the engine took it");
+  const holding = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  assert.equal(parseBridgeDelivery(holding).deliver, undefined, "held: not offered again, not under a new key either");
+  assert.deepEqual(parseBridgeQueued(holding), [jobId]);
+  assert.equal(bridge.dueForSteer("s"), undefined, "nor steered into an agy turn");
+  // The person pressed Esc before it ran; the session sat idle beside it.
+  ledger.release(0, DELIVERY_IDLE_GRACE_MS);
+  const again = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  const offered = parseBridgeDelivery(again).deliver!;
+  assert.ok(offered, "offered again");
+  assert.equal(ledger.take(offered.key, noticeJobs(offered.text), DELIVERY_IDLE_GRACE_MS), true);
+  ledger.settle(offered.key, noticeJobs(offered.text), true, DELIVERY_IDLE_GRACE_MS);
+  bridge.queued("s", [jobId]);
+  // The turn ran: its request carried the notification through the router.
+  assert.equal(bridge.submitted("s", [jobId]), 1);
+  const read = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  assert.deepEqual(parseBridgeQueued(read), []);
+  ledger.confirm(parseBridgeQueued(read)!);
+  assert.equal(ledger.holding(), false);
+  assert.equal(parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), [])))).deliver, undefined, "read: never offered again");
+  bridge.close();
 });
 
 test("33 finished reports go out as a batch of 32 the mod accepts, then the last one (red-team 2026-12-11)", () => {

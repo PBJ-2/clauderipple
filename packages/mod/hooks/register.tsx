@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
+import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2596,8 +2596,13 @@ let workerJobsRetryAt = 0
  * or the router said reports wait for a turn's end, so a notification may be offered (§4d-iii "Workers").
  */
 let workerDeliveryUntil = 0
-/** The worker notifications by the router's offer key: one the engine accepted is never submitted again, a dropped one is retried. */
+/**
+ * The worker notifications by the router's offer key: one the engine accepted is held (not submitted again)
+ * until the router sees it read, or the idle session shows the engine dropped it; a refused one is retried.
+ */
 const deliveries = new DeliveryLedger()
+/** When the main loop's last turn ended (the session idle since then, while `currentTurn` is null). */
+let mainIdleSince = 0
 /** One of Antigravity's own subagents ran at the last poll: polling goes on past the turn until it ends. */
 let nativeLive = false
 
@@ -2836,7 +2841,7 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding()) return
   workerJobsPolling = true
   try {
     const now = await $.clock.now()
@@ -2862,7 +2867,13 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
       const agent = rec.agentId ? known.get(rec.agentId) : undefined
       if (agent) progress.push(`${jobId}:${agent.tools ?? 0}`)
     }
-    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}${running.length ? `&agents=${encodeURIComponent(running.join(','))}` : ''}`
+    // A notification the engine accepted but never started while the session sat idle was dropped (an Esc clears
+    // the engine's queue): let go, so the router offers it again (red-team round 2, 2026-12-11).
+    if (currentTurn === null) deliveries.release(mainIdleSince, now)
+    // The jobs whose notification the engine holds now, every poll: the router keeps them from being offered
+    // again meanwhile, and offers again any it was told of that is no longer held.
+    const held = deliveries.heldJobs()
+    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}${running.length ? `&agents=${encodeURIComponent(running.join(','))}` : ''}&queued=${encodeURIComponent(held.join(','))}`
     const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
     if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
     if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }
@@ -2893,25 +2904,28 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     // submit waits for the session to be idle. The router tells agy the reports in its own words.
     const { deliver, waiting } = parseBridgeDelivery(polled)
     if (waiting) workerDeliveryUntil = now + 60_000
+    // The held notifications the router no longer waits on were read (a request carried them), or went another way.
+    const waitingOn = parseBridgeQueued(polled)
+    if (waitingOn) deliveries.confirm(waitingOn)
     // Submitted only once the engine accepts it: after an Esc the engine drops a plugin's submissions until
     // the person types, and a dropped one marked submitted was never tried again (red-team 2026-12-11). It is
     // tried again on later polls, with a backoff (`DeliveryLedger`); the router keeps offering it meanwhile.
-    if (deliver && deliveries.take(deliver.key, now)) {
+    const offeredJobs = deliver ? noticeJobs(deliver.text) : []
+    if (deliver && deliveries.take(deliver.key, offeredJobs, now)) {
       const offered = deliver
       void $.prompt.submit({ text: offered.text }).then(async sent => {
         const accepted = !('drop' in sent && sent.drop !== undefined)
-        deliveries.settle(offered.key, accepted, await $.clock.now())
-        // Accepted by the engine, whatever model runs the session now: that model reads the reports (Claude
-        // reads the plugin's framed message as its own background agents' notifications), so the router
-        // offers them no more. Before, only an agy turn reading it told the router, and after a switch to
-        // Claude the same reports were offered again under new keys for ever (red-team 2026-12-11).
+        deliveries.settle(offered.key, offeredJobs, accepted, await $.clock.now())
+        // Accepted is only held (queued, or starting a turn): the router keeps the reports from being offered
+        // again meanwhile, and counts them read only once a request carries them to the session's model,
+        // whichever it is (red-team round 2, 2026-12-11: an Esc dropped a queued one, and it was never offered again).
         if (accepted) await ackDelivery($, admin, session, offered.text)
       }).catch(async error => {
-        deliveries.settle(offered.key, false, await $.clock.now())
+        deliveries.settle(offered.key, offeredJobs, false, await $.clock.now())
         await report($, 'worker notification', error)
       })
     }
-    if (deliveries.retrying()) workerDeliveryUntil = now + 60_000
+    if (deliveries.retrying() || deliveries.holding()) workerDeliveryUntil = now + 60_000
     if (deliver) workerDeliveryUntil = now + 60_000
     workerJobsRetryAt = 0
   } catch {
@@ -3806,7 +3820,7 @@ export const register: Register = on => {
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId && currentTurn === e.turnId) currentTurn = null
+    if (!e.agentId && currentTurn === e.turnId) { currentTurn = null; mainIdleSince = await $.clock.now() }
     try { activityOf($).turnComplete(e.turnId, e.isAborted, e.agentId) } catch (error) { await report($, 'turn.complete activity', error) }
     try {
       if (!e.agentId && tidy?.turnId === e.turnId) {

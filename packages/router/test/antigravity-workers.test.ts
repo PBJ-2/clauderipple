@@ -674,7 +674,7 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
   }
 });
 
-test("a notification the engine accepted is not offered again, whatever model ran it; an agy turn reading it still tells agy (red-team 2026-12-11)", async () => {
+test("a notification the engine holds is not offered again until it is dropped, nor once read, whatever model ran it; an agy turn reading it still tells agy (red-team 2026-12-11, round 2)", async () => {
   const bridge = new WorkerBridge({ offerAgainMs: 0 });
   const admin = await startAdmin({
     config: () => ({ ...DEFAULTS, admin: { ...DEFAULTS.admin, port: 0 } }),
@@ -705,11 +705,16 @@ test("a notification the engine accepted is not offered again, whatever model ra
     assert.ok(offered);
     assert.equal((await ack("s-sw", ["nope"])).status, 400);
     assert.equal((await ack("s-sw", [onClaude])).status, 200);
-    // Not offered again, not under a new key either (offerAgainMs 0).
+    // While the engine holds it, not offered again, not under a new key either (offerAgainMs 0).
     await new Promise((r) => setTimeout(r, 5));
-    assert.equal(bridge.poll("s-sw").deliver, undefined);
-    assert.equal(bridge.poll("s-sw").waiting, undefined);
+    assert.equal(bridge.poll("s-sw", [], new Map(), new Map(), [onClaude]).deliver, undefined);
+    assert.equal(bridge.poll("s-sw", [], new Map(), new Map(), [onClaude]).waiting, undefined);
     assert.equal(bridge.dueForSteer("s-sw"), undefined, "not steered into a later agy turn either");
+    // Accepted is not read: the engine dropped it from its queue (an Esc), the mod no longer holds it, offered again.
+    assert.ok(bridge.poll("s-sw", [], new Map(), new Map(), []).deliver);
+    // Read once a request carries it (the proxy's word, whatever model answers): never offered again.
+    bridge.submitted("s-sw", [onClaude]);
+    assert.equal(bridge.poll("s-sw", [], new Map(), new Map(), []).deliver, undefined);
 
     // On agy: the engine took the mod's message (acknowledged), then agy's turn reads it and is told the report.
     const onAgy = finish("s-agy", "Review");
