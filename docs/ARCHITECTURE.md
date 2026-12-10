@@ -3234,7 +3234,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `TodoWrite` (in `tools` or the notice), the whole list as `TodoWrite {todos: [{content, status,
   activeForm}]}` (agy's `done` → `completed`); offering only `TaskCreate` and `TaskUpdate`, a create per
   new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
-  entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). **The book changes only
+  entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). agy's steps carry no
+  id, so an entry is its title and, for a repeated title, its place among its namesakes (`entryKeys`;
+  red-team 2026-12-10: two steps titled "Run tests" shared one entry and the second create's id
+  replaced the first's); a place in the whole list would mis-map every entry after an inserted step. **The book changes only
   by Claude Code's successful results** (`noteResults`: a create booked under the id it gave, a status
   set, a delete removed); a call it refused, or a card that never came back (Esc, a withdrawn card),
   leaves the book as Claude Code's list really is, so the change is still owed. A list whose card had a

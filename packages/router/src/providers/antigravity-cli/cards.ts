@@ -32,8 +32,8 @@ export function isRouterToolId(id: unknown): boolean {
   return typeof id === "string" && /^toolu_agy[qtp]_/.test(id);
 }
 
-/** One tool call the router hands Claude Code to run. */
-export type ToolCall = { id: string; name: string; input: unknown };
+/** One tool call the router hands Claude Code to run; a TaskCreate's `entry` is its step's key in the task book (`entryKeys`). */
+export type ToolCall = { id: string; name: string; input: unknown; entry?: string };
 
 // ---- Which tools the request offers ------------------------------------------------------------
 
@@ -109,29 +109,48 @@ export function todoCall(steps: readonly Step[]): ToolCall {
  */
 export function taskCalls(steps: readonly Step[], book: TaskBook): ToolCall[] {
   const calls: ToolCall[] = [];
-  const titles = new Set(steps.map((step) => step.title));
-  for (const [title, known] of book) {
-    if (titles.has(title) || !known.id) continue;
+  const keys = entryKeys(steps);
+  const held = new Set(keys);
+  for (const [entry, known] of book) {
+    if (held.has(entry) || !known.id) continue;
     calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status: "deleted" } });
   }
-  for (const step of steps) {
+  steps.forEach((step, at) => {
     const status = taskStatus(step.status);
-    const known = book.get(step.title);
+    const entry = keys[at]!;
+    const known = book.get(entry);
     if (!known) {
-      calls.push({ id: taskToolId(), name: "TaskCreate", input: { subject: step.title, description: step.title, activeForm: step.title } });
-      continue;
+      calls.push({ id: taskToolId(), name: "TaskCreate", input: { subject: step.title, description: step.title, activeForm: step.title }, entry });
+      return;
     }
     if (known.id && known.status !== status) calls.push({ id: taskToolId(), name: "TaskUpdate", input: { taskId: known.id, status } });
-  }
+  });
   return calls;
+}
+
+/**
+ * Each step's entry in the book: its title, and for a title the list repeats, its place among the
+ * steps of that title (`Run tests`, then `Run tests` `\0` `2`). agy's steps carry no id; their place
+ * among their namesakes survives a step added or dropped elsewhere, where a place in the whole list
+ * would not (red-team 2026-12-10: two steps titled "Run tests" were one entry, so the second create's
+ * id replaced the first's).
+ */
+export function entryKeys(steps: readonly Step[]): string[] {
+  const seen = new Map<string, number>();
+  return steps.map((step) => {
+    const n = (seen.get(step.title) ?? 0) + 1;
+    seen.set(step.title, n);
+    return n === 1 ? step.title : `${step.title}\u0000${n}`;
+  });
 }
 
 /** Whether `taskCalls` would call anything: an entry to create, delete, or set a status on. */
 export function taskChanges(steps: readonly Step[], book: TaskBook): boolean {
-  const titles = new Set(steps.map((step) => step.title));
-  for (const [title, known] of book) if (!titles.has(title) && known.id) return true;
-  return steps.some((step) => {
-    const known = book.get(step.title);
+  const keys = entryKeys(steps);
+  const held = new Set(keys);
+  for (const [entry, known] of book) if (!held.has(entry) && known.id) return true;
+  return steps.some((step, at) => {
+    const known = book.get(keys[at]!);
     return !known || (!!known.id && known.status !== taskStatus(step.status));
   });
 }
@@ -150,7 +169,7 @@ export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<str
     const ok = !!result && !result.isError;
     if (call.name === "TaskCreate") {
       const match = ok ? CREATED.exec(result!.text.trim()) : null;
-      if (match?.[1]) book.set((call.input as { subject: string }).subject, { id: match[1], status: "pending" });
+      if (match?.[1]) book.set(call.entry ?? (call.input as { subject: string }).subject, { id: match[1], status: "pending" });
       else all = false;
       continue;
     }

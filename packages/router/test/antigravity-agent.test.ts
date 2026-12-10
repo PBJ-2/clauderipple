@@ -2969,6 +2969,22 @@ test("task card helpers: the offered task tools, agy's statuses in Claude Code's
   assert.deepEqual(taskCalls([{ title: "B", status: "done" }], book).map((call) => call.input), [{ taskId: "7", status: "deleted" }, { taskId: "8", status: "completed" }]);
 });
 
+test("two steps with the same title are two tasks: each keeps its own id and status", () => {
+  const book: TaskBook = new Map();
+  const steps = [{ title: "Run tests", status: "done" }, { title: "Fix the bug", status: "in_progress" }, { title: "Run tests", status: "pending" }];
+  const created = taskCalls(steps, book);
+  assert.deepEqual(created.map((call) => [call.name, (call.input as { subject: string }).subject]), [["TaskCreate", "Run tests"], ["TaskCreate", "Fix the bug"], ["TaskCreate", "Run tests"]]);
+  noteResults(created, new Map(created.map((call, at) => [call.id, { text: `Task #${at + 1} created successfully: ${(call.input as { subject: string }).subject}`, isError: false }])), book);
+  assert.equal(book.size, 3, "the second create does not replace the first");
+  const statuses = taskCalls(steps, book);
+  assert.deepEqual(statuses.map((call) => call.input), [{ taskId: "1", status: "completed" }, { taskId: "2", status: "in_progress" }]);
+  noteResults(statuses, new Map(statuses.map((call) => [call.id, { text: "Updated", isError: false }])), book);
+  assert.equal(taskChanges(steps, book), false);
+  // The second run starts: only its own task moves; dropping it deletes that one alone.
+  assert.deepEqual(taskCalls([steps[0]!, steps[1]!, { title: "Run tests", status: "in_progress" }], book).map((call) => call.input), [{ taskId: "3", status: "in_progress" }]);
+  assert.deepEqual(taskCalls([steps[0]!, steps[1]!], book).map((call) => call.input), [{ taskId: "3", status: "deleted" }]);
+});
+
 test("the task book changes only by Claude Code's successful results: a refused or interrupted update is sent again", () => {
   const book: TaskBook = new Map([["A", { id: "7", status: "pending" }], ["B", { id: "8", status: "pending" }]]);
   const steps = [{ title: "A", status: "in_progress" }];
