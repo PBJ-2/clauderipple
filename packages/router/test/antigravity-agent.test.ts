@@ -499,6 +499,43 @@ test("a replay says why: working directory, interrupted turn, normaliser, compac
   }
 });
 
+test("agy's links into the session folder reach Claude Code relative, and the history digest holds the text it sends back (2026-12-10)", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const stream of [true, false]) {
+      const session = stream ? "s-links-stream" : "s-links-buffered";
+      const who = { session };
+      const first = await serve(adapter, request(cwd, [user("links")], { stream }), { who });
+      assert.equal(first.status, 200);
+      const text = answer(first.text);
+      const body = text.slice(0, text.lastIndexOf("{")).trimEnd();
+      assert.equal(body, [
+        "Open [the doc](<docs/my x.html>) or [the code](src/a.ts:7) and [b.md](b.md).",
+        `Outside: [hosts](/etc/hosts), [web](https://example.com/a), \`${cwd}/code.md\`, [cut](${cwd}/c.md)`,
+      ].join("\n"), "relative links in Claude's form; others as agy wrote them; text split across chunks and by a progress line");
+      // The thought is agy's own: not rewritten.
+      assert.match(progress(first.text), new RegExp(`\\[the plan\\]\\(${cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/docs/plan\\.md\\)`));
+      assert.equal(agyLog().filter((e) => e.violation).length, 0);
+      if (stream) assertBlocksWellFormed(first.text);
+      // Claude Code sends the rewritten text back as the assistant's turn: the same session continues, nothing replayed.
+      const one = info(first.text);
+      const second = await serve(adapter, request(cwd, [user("links"), assistant(text), user("again")], { stream }), { who });
+      const two = info(second.text);
+      assert.deepEqual([two.sessionId, two.turns, two.replay], [one.sessionId, 2, false], "the digest holds the rewritten text");
+      assert.match(second.outcome.note, /continuing warm session/);
+      assert.equal(binding(store, `main\0${session}`)?.agySessionId, one.sessionId);
+      // The text as agy wrote it is not what Claude Code holds: it would be a different history.
+      const raw = text.replace("(<docs/my x.html>)", `(file://${cwd}/docs/my%20x.html)`);
+      assert.notEqual(raw, text);
+      const third = await serve(adapter, request(cwd, [user("links"), assistant(raw), user("again")], { stream }), { who });
+      assert.equal(info(third.text).replay, true, "a history that differs from the rewritten text replays");
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a model or effort switch mid-conversation continues the same agy session on the new model (2026-12-10)", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();

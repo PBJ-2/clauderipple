@@ -29,6 +29,7 @@ import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait } from "./pool.ts";
+import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionDecision } from "./session.ts";
@@ -236,7 +237,10 @@ function errorBody(type: string, message: string): string {
  * is still an unwritten HTTP error the proxy can hand to a fallback.
  */
 class Reply {
-  text = "";
+  /** The text streamed so far (rewritten links included), without the tail a possible link still holds back. */
+  private streamed = "";
+  /** Rewrites the answer's links into the folder to Claude's own form (links.ts); none for a compaction's summary. */
+  private readonly links: LinkRewriter | undefined;
   bytes = 0;
   private open = false;
   /** The open streamed block's kind and index; `blocks` is the whole reply in order (the buffered body). */
@@ -258,7 +262,9 @@ class Reply {
   /** Told the turn's current step as each progress line goes out, and null once the step is over (its tool settled, or agy writes its answer). */
   onStep: ((live: { line: string; step?: StepInfo } | null) => void) | undefined;
 
-  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void) {
+  /** `linkRoot`: the turn's folder, which the links of the answer's text are made relative to. */
+  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void, linkRoot?: string) {
+    this.links = linkRoot ? new LinkRewriter(linkRoot) : undefined;
     this.res = res;
     this.stream = stream;
     this.model = model;
@@ -313,16 +319,36 @@ class Reply {
     this.kind = null;
   }
 
+  /**
+   * The answer's own text (the history digest's): what was streamed, as the client holds it, and the
+   * raw tail a possible link still holds back (`flush` settles it).
+   */
+  get text(): string {
+    return this.streamed + (this.links?.pending ?? "");
+  }
+
   /** The answer's own text. */
   push(piece: string): void {
     if (!piece) return;
-    this.text += piece;
     // The answer's text took the step away.
     this.onStep?.(null);
-    this.append("text", piece);
+    this.say(this.links ? this.links.feed(piece) : piece);
+  }
+
+  /** Settle the text a possible link holds back: the answer's text is over, or something else comes next. */
+  flush(): void {
+    if (this.links) this.say(this.links.flush());
+  }
+
+  private say(text: string): void {
+    if (!text) return;
+    this.streamed += text;
+    this.append("text", text);
   }
 
   private append(kind: "text" | "thinking", piece: string): void {
+    // A thought or a progress line ends the text before it: a link cut by it is not a link.
+    if (kind === "thinking") this.flush();
     const last = this.blocks.at(-1);
     if (last && last.type === kind) {
       if (last.type === "text") last.text += piece;
@@ -383,6 +409,7 @@ class Reply {
    * line starts on a new line. Never answer text (`text`, the history digest, stays the answer's).
    */
   thought(piece: string): void {
+    if (piece) this.flush();
     const last = this.blocks.at(-1);
     const continuing = last?.type === "thinking";
     // A thought that opens a block, or follows a progress line, has no use for the blank space agy leads with.
@@ -394,6 +421,7 @@ class Reply {
   }
 
   private report(lines: string[], step: string | undefined, info?: StepInfo): void {
+    this.flush();
     const last = this.blocks.at(-1);
     // A thought may already end on a line break; a progress line never leaves a blank one.
     const continuing = last?.type === "thinking" && !last.thinking.endsWith("\n");
@@ -416,6 +444,7 @@ class Reply {
    * `ask_question` as AskUserQuestion). The open block is closed first; the call is one whole block.
    */
   toolUse(id: string, name: string, input: unknown): void {
+    this.flush();
     this.blocks.push({ type: "tool_use", id, name, input });
     this.onStep?.(null);
     if (!this.stream) return;
@@ -437,6 +466,7 @@ class Reply {
    * `stopReason` is `tool_use` when the reply ends on the router's question card.
    */
   done(usage: { input: number; output: number; cached?: number }, stopReason: "end_turn" | "tool_use" = "end_turn"): void {
+    this.flush();
     this.stop();
     const out = { input_tokens: usage.input, output_tokens: usage.output, cache_read_input_tokens: usage.cached ?? 0, cache_creation_input_tokens: 0 };
     if (this.stream) {
@@ -1214,7 +1244,9 @@ export class AntigravityAgentAdapter {
     const onTurnDisconnect = (): void => { turnWorkers.abort(signal.reason); };
     signal.addEventListener("abort", onTurnDisconnect, { once: true });
     const opened = (): void => this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
-    let reply = new Reply(res, json.stream === true, model, this.timings, opened);
+    // The answer's links into the folder are written the way Claude's are (relative); a compaction's summary is not an answer.
+    const linkRoot = compaction ? undefined : cwd;
+    let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
@@ -1739,7 +1771,7 @@ export class AntigravityAgentAdapter {
         res.on("close", onClose);
         signal = answering.signal;
         signal.addEventListener("abort", onTurnDisconnect, { once: true });
-        reply = new Reply(res, json.stream === true, model, this.timings, opened);
+        reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
         reply.startInput = current.used ?? before + handedNow;
         follow(reply);
         watch = this.watchCalls(current, false, onCall);
@@ -1748,6 +1780,8 @@ export class AntigravityAgentAdapter {
         this.log.info(`agy ${this.name}: the person answered agy's question (${woke.response.action}); the turn goes on`);
         end = await asked.resume(reply, signal);
       }
+      // The text's last link, if it was cut by the end, is settled before the digest below reads it.
+      reply.flush();
       if (end.kind !== "done") {
         markInterrupted();
         forgetCompaction();

@@ -1,0 +1,362 @@
+// The links in the Antigravity agent's answer (ARCHITECTURE §4d-iii "Rendering"). agy links a file with
+// its absolute path or a file:// URL; Claude Code's desktop app answers such a link with an "open this
+// file?" dialog, where Claude's own links (markdown, relative to the session folder, an optional
+// `:line`) open the side file pane. `LinkRewriter` turns the links of one answer that point inside the
+// turn's folder into Claude's form as the text streams:
+//   - a markdown link whose target is an absolute path or a file:// URL: `[x](/proj/docs/a.md)` becomes
+//     `[x](docs/a.md)`;
+//   - a bare `file://…` URL becomes a markdown link of the relative path: `[docs/a.md](docs/a.md)`
+//     (a bare relative path would not be a link at all); so does `<file://…>`.
+// Everything else is left as it is: http(s) links, paths outside the folder, code spans and fenced code
+// blocks, and text that is not a link. A target with a space or a parenthesis goes in `<…>`, the form
+// CommonMark gives a destination that has them, so the link stays a link (the percent-encoded form
+// would reach the app's file handler encoded).
+//
+// Text arrives in pieces cut anywhere. `feed` returns what is settled and holds back only a tail that
+// may still become a link (an open `[…](…`, a `file://…` URL not yet ended, a partial `file://`): never
+// ordinary text, and never more than `LIMIT` characters (a candidate that long is not a link). `flush`
+// settles what is held at the end of a block.
+
+import path from "node:path";
+import fs from "node:fs";
+
+/** The longest stretch a possible link may hold back; a longer candidate is plain text. */
+const LIMIT = 2048;
+
+type Parsed = { kind: "none" } | { kind: "hold" } | { kind: "ok"; end: number; text: string };
+const NONE: Parsed = { kind: "none" };
+const HOLD: Parsed = { kind: "hold" };
+
+export class LinkRewriter {
+  private held = "";
+  /** The open fenced code block's marker, if the stream is inside one. */
+  private fence: { ch: string; len: number } | null = null;
+  /** The length of the backtick run that opened the inline code span the stream is inside (0: none). */
+  private span = 0;
+  /** The last character settled; a newline before anything is said (the text starts a line). */
+  private prev = "\n";
+  private readonly win: boolean;
+  private readonly roots: string[];
+
+  constructor(cwd: string) {
+    this.win = /^[A-Za-z]:[\\/]/.test(cwd);
+    const roots = [cwd];
+    try {
+      const real = fs.realpathSync(cwd);
+      if (real !== cwd) roots.push(real);
+    } catch { /* the folder is only compared by name */ }
+    this.roots = roots;
+  }
+
+  /** What `feed` holds back, raw. */
+  get pending(): string {
+    return this.held;
+  }
+
+  /** The piece's settled text; a possible link at its end waits for the next piece. */
+  feed(piece: string): string {
+    return this.run(this.held + piece, false);
+  }
+
+  /** Settle what is held (the block is over) and start the next block fresh. */
+  flush(): string {
+    const out = this.run(this.held, true);
+    this.held = "";
+    this.fence = null;
+    this.span = 0;
+    this.prev = "\n";
+    return out;
+  }
+
+  private run(buf: string, final: boolean): string {
+    const out: string[] = [];
+    const n = buf.length;
+    const emit = (s: string): void => {
+      if (!s) return;
+      out.push(s);
+      this.prev = s[s.length - 1]!;
+    };
+    const before = (i: number): string => i > 0 ? buf[i - 1]! : this.prev;
+    let i = 0;
+    this.held = "";
+    const hold = (at: number): void => { this.held = buf.slice(at); };
+    while (i < n) {
+      if (this.fence) {
+        const nl = buf.indexOf("\n", i);
+        if (before(i) !== "\n") {
+          // Inside a line of the block.
+          if (nl < 0) { emit(buf.slice(i)); i = n; break; }
+          emit(buf.slice(i, nl + 1));
+          i = nl + 1;
+          continue;
+        }
+        if (nl < 0 && !final) {
+          const part = buf.slice(i);
+          // A line that may still turn out to be the closing fence waits for its end.
+          if (/^ {0,3}[`~]*[ \t]*$/.test(part)) { hold(i); break; }
+          emit(part);
+          i = n;
+          break;
+        }
+        const line = nl < 0 ? buf.slice(i) : buf.slice(i, nl);
+        const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+        if (closing && closing[1]![0] === this.fence.ch && closing[1]!.length >= this.fence.len) this.fence = null;
+        emit(nl < 0 ? line : `${line}\n`);
+        i = nl < 0 ? n : nl + 1;
+        continue;
+      }
+      const c = buf[i]!;
+      if (before(i) === "\n" && (c === " " || c === "`" || c === "~")) {
+        const rest = buf.slice(i);
+        const open = /^ {0,3}(`{3,}|~{3,})/.exec(rest);
+        if (open) {
+          if (open[0].length === rest.length && !final) { hold(i); break; }
+          this.fence = { ch: open[1]![0]!, len: open[1]!.length };
+          this.span = 0;
+          emit(open[0]);
+          i += open[0].length;
+          continue;
+        }
+        // Up to three spaces and fewer than three fence characters: the fence may still come.
+        if (!final && /^ {0,3}(`{0,2}|~{0,2})$/.test(rest)) { hold(i); break; }
+      }
+      if (c === "\n") {
+        // A blank line ends the paragraph, and an inline code span with it.
+        if (before(i) === "\n") this.span = 0;
+        emit("\n");
+        i++;
+        continue;
+      }
+      if (c === "`") {
+        let e = i;
+        while (e < n && buf[e] === "`") e++;
+        if (e === n && !final) { hold(i); break; }
+        const len = e - i;
+        if (this.span === 0) this.span = len;
+        else if (len === this.span) this.span = 0;
+        emit(buf.slice(i, e));
+        i = e;
+        continue;
+      }
+      if (this.span > 0) {
+        // Inside inline code: everything up to the next backtick or line break is left alone.
+        let e = i + 1;
+        while (e < n && buf[e] !== "`" && buf[e] !== "\n") e++;
+        emit(buf.slice(i, e));
+        i = e;
+        continue;
+      }
+      if (c === "\\") {
+        if (i + 1 >= n && !final) { hold(i); break; }
+        emit(buf.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (c === "[") {
+        const link = this.link(buf, i, final);
+        if (link.kind === "hold") { hold(i); break; }
+        if (link.kind === "ok") { emit(link.text); i = link.end; continue; }
+        emit(c);
+        i++;
+        continue;
+      }
+      if (c === "<") {
+        const auto = this.autolink(buf, i, final);
+        if (auto.kind === "hold") { hold(i); break; }
+        if (auto.kind === "ok") { emit(auto.text); i = auto.end; continue; }
+        emit(c);
+        i++;
+        continue;
+      }
+      if (c === "f" && !/[A-Za-z0-9_]/.test(before(i))) {
+        const bare = this.bare(buf, i, final);
+        if (bare.kind === "hold") { hold(i); break; }
+        if (bare.kind === "ok") { emit(bare.text); i = bare.end; continue; }
+        emit(c);
+        i++;
+        continue;
+      }
+      // Plain text up to the next character that may start something.
+      let e = i + 1;
+      while (e < n && !"\n`\\[<f".includes(buf[e]!)) e++;
+      emit(buf.slice(i, e));
+      i = e;
+    }
+    return out.join("");
+  }
+
+  /** A markdown link `[label](target "title")` at `i`, its target rewritten when it points into the folder. */
+  private link(buf: string, i: number, final: boolean): Parsed {
+    const n = buf.length;
+    const stuck = (): Parsed => final || n - i > LIMIT ? NONE : HOLD;
+    let j = i + 1;
+    let depth = 1;
+    while (j < n) {
+      if (j - i > LIMIT) return NONE;
+      const c = buf[j]!;
+      if (c === "\\") { j += 2; continue; }
+      if (c === "\n" && buf[j + 1] === "\n") return NONE;
+      if (c === "`") {
+        // A code span in the label: its brackets are not the label's.
+        let e = j;
+        while (e < n && buf[e] === "`") e++;
+        const len = e - j;
+        let k = e;
+        let closed = -1;
+        while (k < n) {
+          const at = buf.indexOf("`", k);
+          if (at < 0) break;
+          let end = at;
+          while (end < n && buf[end] === "`") end++;
+          if (end === n && !final) break;
+          if (end - at === len) { closed = end; break; }
+          k = end;
+        }
+        if (closed < 0) return stuck();
+        j = closed;
+        continue;
+      }
+      if (c === "[") depth++;
+      else if (c === "]" && --depth === 0) break;
+      j++;
+    }
+    if (j >= n) return stuck();
+    if (j + 1 >= n) return stuck();
+    if (buf[j + 1] !== "(") return NONE;
+
+    let p = j + 2;
+    while (p < n && (buf[p] === " " || buf[p] === "\t")) p++;
+    if (p >= n) return stuck();
+    let dest: string;
+    let destEnd: number;
+    if (buf[p] === "<") {
+      let q = p + 1;
+      while (q < n && buf[q] !== ">" && buf[q] !== "\n" && buf[q] !== "<") { if (buf[q] === "\\") q++; q++; }
+      if (q >= n) return stuck();
+      if (buf[q] !== ">") return NONE;
+      dest = buf.slice(p + 1, q);
+      destEnd = q + 1;
+    } else {
+      let q = p;
+      let parens = 0;
+      while (q < n) {
+        const c = buf[q]!;
+        if (c === "\\") { q += 2; continue; }
+        if (/\s/.test(c)) break;
+        if (c === "(") parens++;
+        else if (c === ")") { if (parens === 0) break; parens--; }
+        q++;
+      }
+      if (q >= n) return stuck();
+      dest = buf.slice(p, q);
+      destEnd = q;
+    }
+    let r = destEnd;
+    while (r < n && (buf[r] === " " || buf[r] === "\t")) r++;
+    if (r >= n) return stuck();
+    if (buf[r] === "\"" || buf[r] === "'" || buf[r] === "(") {
+      const close = buf[r] === "(" ? ")" : buf[r]!;
+      let q = r + 1;
+      while (q < n && buf[q] !== close) { if (buf[q] === "\\") q++; q++; }
+      if (q >= n) return stuck();
+      r = q + 1;
+      while (r < n && (buf[r] === " " || buf[r] === "\t")) r++;
+      if (r >= n) return stuck();
+    }
+    if (buf[r] !== ")") return NONE;
+    const end = r + 1;
+    const whole = buf.slice(i, end);
+    const target = this.relative(dest);
+    if (!target) return { kind: "ok", end, text: whole };
+    const href = hrefOf(target.rel);
+    if (!href) return { kind: "ok", end, text: whole };
+    // A label that is the target itself (also in backticks) reads as the new path.
+    const label = buf.slice(i + 1, j);
+    const core = /^`([^`]*)`$/.exec(label)?.[1] ?? label;
+    const shown = core === dest || core === target.full ? (core === label ? target.rel : `\`${target.rel}\``) : label;
+    return { kind: "ok", end, text: `[${shown}](${href}${buf.slice(destEnd, end)}` };
+  }
+
+  /** `<file://…>`: the URL in angle brackets, a link of its own kind. */
+  private autolink(buf: string, i: number, final: boolean): Parsed {
+    const n = buf.length;
+    const head = "<file://";
+    if (!buf.startsWith(head, i)) return !final && n - i < head.length && head.startsWith(buf.slice(i)) ? HOLD : NONE;
+    let q = i + head.length;
+    while (q < n && buf[q] !== ">" && !/[\s<]/.test(buf[q]!)) q++;
+    if (q >= n) return final || n - i > LIMIT ? NONE : HOLD;
+    if (buf[q] !== ">") return NONE;
+    return this.asLink(buf.slice(i + 1, q), q + 1, buf.slice(i, q + 1));
+  }
+
+  /** A bare `file://…` URL. */
+  private bare(buf: string, i: number, final: boolean): Parsed {
+    const n = buf.length;
+    const head = "file://";
+    if (!buf.startsWith(head, i)) return !final && n - i < head.length && head.startsWith(buf.slice(i)) ? HOLD : NONE;
+    let q = i + head.length;
+    while (q < n && !/[\s<>"'`)\]*\\]/.test(buf[q]!)) q++;
+    if (q >= n && !final) return n - i > LIMIT ? NONE : HOLD;
+    // Sentence punctuation after the URL is not part of it.
+    let end = q;
+    while (end > i + head.length && ".,;:!?".includes(buf[end - 1]!)) end--;
+    return this.asLink(buf.slice(i, end), end, buf.slice(i, end));
+  }
+
+  /** The URL as `[rel](rel)`, or the text it was when it points outside the folder. */
+  private asLink(url: string, end: number, original: string): Parsed {
+    const target = this.relative(url);
+    const href = target ? hrefOf(target.rel) : undefined;
+    if (!target || !href) return { kind: "ok", end, text: original };
+    const label = target.rel.replace(/[[\]\\]/g, "\\$&");
+    return { kind: "ok", end, text: `[${label}](${href})` };
+  }
+
+  /**
+   * The folder-relative form of an absolute path or file:// URL that points inside the folder (its
+   * `:line`, `:line:col` and `#fragment` kept), else undefined. `full` is the target decoded, as agy
+   * wrote the path and the suffix.
+   */
+  private relative(target: string): { rel: string; full: string } | undefined {
+    let s = target.trim();
+    let url = false;
+    if (/^file:\/\//i.test(s)) {
+      s = s.slice(7);
+      if (!s.startsWith("/")) {
+        const slash = s.indexOf("/");
+        const host = slash < 0 ? s : s.slice(0, slash);
+        if (slash < 0 || (host !== "" && host.toLowerCase() !== "localhost")) return undefined;
+        s = s.slice(slash);
+      }
+      if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
+      url = true;
+    } else if (!/^(\/|[A-Za-z]:[\\/])/.test(s)) return undefined;
+    // Any other scheme (http:, mailto:) never gets here; a `?query` belongs to a URL only.
+    const split = (url ? /^([^#?]*)([#?].*)?$/s : /^([^#]*)(#.*)?$/s).exec(s);
+    if (!split) return undefined;
+    let file = split[1]!;
+    const hash = split[2] ?? "";
+    const line = /:\d+(?::\d+)?$/.exec(file)?.[0] ?? "";
+    if (line) file = file.slice(0, -line.length);
+    if (url || /%[0-9a-f]{2}/i.test(file)) {
+      try { file = decodeURIComponent(file); } catch { if (url) return undefined; }
+    }
+    if (!file) return undefined;
+    const lib = this.win ? path.win32 : path.posix;
+    if (this.win !== /^[A-Za-z]:/.test(file)) return undefined;
+    const abs = lib.normalize(file);
+    for (const root of this.roots) {
+      const rel = lib.relative(root, abs);
+      if (!rel || rel === ".." || rel.startsWith(`..${lib.sep}`) || lib.isAbsolute(rel)) continue;
+      const slashed = this.win ? rel.replaceAll("\\", "/") : rel;
+      return { rel: `${slashed}${line}${hash}`, full: `${file}${line}${hash}` };
+    }
+    return undefined;
+  }
+}
+
+/** The link target for a relative path: plain, or in `<…>` when it has a space or a parenthesis. */
+function hrefOf(rel: string): string | undefined {
+  if (/[<>\n\r]/.test(rel)) return undefined;
+  return /[\s()]/.test(rel) ? `<${rel}>` : rel;
+}
