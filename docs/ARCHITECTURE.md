@@ -3240,9 +3240,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   replaced the first's); a place in the whole list would mis-map every entry after an inserted step. **The book changes only
   by Claude Code's successful results** (`noteResults`: a create booked under the id it gave, a status
   set, a delete removed); a call it refused, or a card that never came back (Esc, a withdrawn card),
-  leaves the book as Claude Code's list really is, so the change is still owed. A list whose card had a
-  refused call is not sent again until agy's list changes (no card loop on a tool that keeps refusing);
-  that change sends everything still owed (red-team 2026-12-10: the book recorded changes when the card
+  leaves the book as Claude Code's list really is, so the change is still owed. A refused call is not
+  sent again until agy's list changes (no card loop on a tool that keeps refusing), but only that call
+  is held back, by what it does (`callKey`: the entry a create makes, the task and status an update
+  sets); the list's other calls still go out (red-team 2026-12-10, round 2: one refused create held back
+  the whole list, so a task created beside it never got its status); a change of the list sends
+  everything still owed (red-team 2026-12-10: the book recorded changes when the card
   went out, so a refused or interrupted update left the app's list wrong for good). Ids `toolu_agyt_<24
   hex>`. A card goes out when the list changed (entries or statuses) and at least `taskCardGapMs` (3 s)
   passed since the last, at a boundary of agy's output — its `update_steps` call, or later its next

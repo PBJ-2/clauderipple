@@ -33,8 +33,8 @@ import { LinkRewriter } from "./links.ts";
 import { stepLine, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, approvedPrompt, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
-  planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskChanges, taskTools, todoCall,
+  agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, PLAN_CLOSED, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -2183,8 +2183,8 @@ export class AntigravityAgentAdapter {
      */
     let steps: Step[] | undefined;
     let cardedKey: string | undefined;
-    /** The list whose task card Claude Code refused part of (TaskCreate / TaskUpdate), if the last one was. */
-    let refusedKey: string | undefined;
+    /** The TaskCreate / TaskUpdate calls Claude Code refused for agy's current list, by `callKey`. */
+    let refused: { key: string; calls: Set<string> } | undefined;
     let cardedAt = 0;
     /** Task cards sent at the prompt's end in a row: TaskCreate's ids come one card before the statuses. */
     let finalCards = 0;
@@ -2343,14 +2343,16 @@ export class AntigravityAgentAdapter {
     const taskCardDue = (final: boolean): Asked | undefined => {
       const host = steps ? taskCard() : undefined;
       if (!host || !steps) return undefined;
-      // A list whose TaskCreate / TaskUpdate calls Claude Code refused is not sent again until agy's
-      // list changes: the book holds only what went through, so that change sends what is still owed.
+      // A TaskCreate / TaskUpdate call Claude Code refused is not sent again until agy's list changes
+      // (no card loop on a tool that keeps refusing); the list's other calls still go out. The book holds
+      // only what went through, so a change of the list sends everything still owed.
       const key = listKey(steps);
-      const changed = host.tools === "todo" ? key !== cardedKey : key !== refusedKey && taskChanges(steps, host.book);
+      const held = refused?.key === key ? refused.calls : undefined;
+      const owed = host.tools === "tasks" ? taskCalls(steps, host.book).filter((call) => !held?.has(callKey(call))) : [];
+      const changed = host.tools === "todo" ? key !== cardedKey : owed.length > 0;
       if (!changed) return undefined;
       if (final ? finalCards >= 3 : Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
-      const calls = host.tools === "todo" ? [todoCall(steps)] : taskCalls(steps, host.book);
-      if (!calls.length) return undefined;
+      const calls = host.tools === "todo" ? [todoCall(steps)] : owed;
       cardedKey = key;
       cardedAt = Date.now();
       if (final) finalCards++;
@@ -2359,7 +2361,13 @@ export class AntigravityAgentAdapter {
       reply.endStep();
       return {
         kind: "question", calls, auto: true, respond: () => {}, ended: ended.promise, resume,
-        ...(host.tools === "tasks" ? { results: (results: ReadonlyMap<string, QuestionReply>) => { refusedKey = noteResults(calls, results, host.book) ? undefined : key; } } : {}),
+        ...(host.tools === "tasks" ? {
+          results: (results: ReadonlyMap<string, QuestionReply>) => {
+            const failed = new Set(refused?.key === key ? refused.calls : []);
+            noteResults(calls, results, host.book, failed);
+            refused = failed.size ? { key, calls: failed } : undefined;
+          },
+        } : {}),
       };
     };
     // The reading of agy's reports, until the prompt ends or agy asks a question the card shows, or its

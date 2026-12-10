@@ -158,11 +158,22 @@ export function taskChanges(steps: readonly Step[], book: TaskBook): boolean {
 const CREATED = /^Task #(\S+) created successfully: ([\s\S]*)$/;
 
 /**
+ * A task call by what it does, not its id (which is new on every card): the entry a TaskCreate makes, the
+ * task and status a TaskUpdate sets. A call Claude Code refused is held back by this key until agy's
+ * list changes; the list's other calls still go out (red-team 2026-12-10: one refused call held back the
+ * whole list, so a task created beside it never got its status).
+ */
+export function callKey(call: ToolCall): string {
+  const input = call.input as { subject?: unknown; taskId?: unknown; status?: unknown };
+  return call.name === "TaskCreate" ? `create\0${call.entry ?? String(input.subject)}` : `${call.name}\0${String(input.taskId)}\0${String(input.status)}`;
+}
+
+/**
  * Book what Claude Code's results (by call id) say it did: an entry created under the id it gave, a
  * status set, an entry deleted. A call refused or without a result changes nothing, so the next change
  * of agy's list sends it again. Whether every call went through.
  */
-export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<string, { text: string; isError: boolean }>, book: TaskBook): boolean {
+export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<string, { text: string; isError: boolean }>, book: TaskBook, refused?: Set<string>): boolean {
   let all = true;
   for (const call of calls) {
     const result = results.get(call.id);
@@ -170,12 +181,16 @@ export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<str
     if (call.name === "TaskCreate") {
       const match = ok ? CREATED.exec(result!.text.trim()) : null;
       if (match?.[1]) book.set(call.entry ?? (call.input as { subject: string }).subject, { id: match[1], status: "pending" });
-      else all = false;
+      else {
+        all = false;
+        refused?.add(callKey(call));
+      }
       continue;
     }
     if (call.name !== "TaskUpdate") continue;
     if (!ok) {
       all = false;
+      refused?.add(callKey(call));
       continue;
     }
     const { taskId, status } = call.input as { taskId: string; status: string };

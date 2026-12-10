@@ -3099,6 +3099,44 @@ test("TaskCreate and TaskUpdate where Claude Code offers them: created once, sta
   }
 });
 
+test("a task call Claude Code refuses holds back only itself: the other entries' statuses still go out", async () => {
+  // The default gap: the first list, then the final one. Claude Code refuses the whole first card, then
+  // every create of "Create b.txt"; the final list's creates and their statuses must still reach it.
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  let n = 0;
+  let cards = 0;
+  const subjects = new Map<string, string>();
+  const statuses = new Map<string, string>();
+  const result = (uses: TaskUse[]) => {
+    cards++;
+    return {
+      role: "user", content: uses.map((use) => {
+        if (cards === 1 || (use.name === "TaskCreate" && use.input.subject === "Create b.txt")) return { type: "tool_result", tool_use_id: use.id, content: "<tool_use_error>Refused</tool_use_error>", is_error: true };
+        if (use.name === "TaskCreate") {
+          const id = String(++n);
+          subjects.set(id, use.input.subject!);
+          statuses.set(id, "pending");
+          return { type: "tool_result", tool_use_id: use.id, content: `Task #${id} created successfully: ${use.input.subject}` };
+        }
+        statuses.set(use.input.taskId!, use.input.status!);
+        return { type: "tool_result", tool_use_id: use.id, content: `Updated task #${use.input.taskId} status` };
+      }),
+    };
+  };
+  try {
+    const make = (dir: string, messages: unknown[]) => asking(dir, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+    const { served } = await followCards(adapter, cwd, [user("task list")], make, result);
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    assert.deepEqual([...statuses].map(([id, status]) => `${subjects.get(id)}:${status}`).sort(), ["Create a.txt:completed", "Show both:completed"]);
+    // The refused create is not sent again and again for the same list.
+    const creates = served.flatMap((one) => taskUses(one.text)).filter((use) => use.name === "TaskCreate" && use.input.subject === "Create b.txt");
+    assert.equal(creates.length, 2, "once per list");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("no task card for a worker, or where Claude Code offers no task tool: the checklist as before", async () => {
   const { adapter, pool } = rig({ taskCardGapMs: 0 });
   const cwd = workdir();
