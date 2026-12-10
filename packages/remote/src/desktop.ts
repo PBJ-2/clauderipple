@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { deliveredFiles, EventLog, imageBlobId } from "./eventlog.ts";
 import { creationDateToFileTime, parseFileTime, processCommands, processSnapshot, sameFileTime, type ProcessSnapshot } from "./processes.ts";
-import { fileImages, messageContent, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
+import { fileImages, messageContent, rememberScratchpad, scratchpadOf, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
 import { narrationBody } from "./narration.ts";
 import { artifactOf } from "./artifact.ts";
 import { PERMISSION_MODES, type BackgroundTask, type Delivery, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
@@ -472,8 +472,14 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   const r = record(line);
   const bodies: EventBody[] = [];
   if (!r) return { at: null, bodies };
-  // The session's own temp folder (pasted images, scratchpad) is derived from its id (images.ts).
-  const scope = { cwd, sessionId: str(r.sessionId) };
+  // The scratchpad the CLI recorded for this session (its `environment` attachment), noted before any
+  // skip below: a re-read after a restart must learn it again even when the line was emitted before.
+  const attached = r.type === "attachment" ? object(r.attachment) : null;
+  if (attached?.type === "environment" && str(r.sessionId)) rememberScratchpad(str(r.sessionId), object(attached.snapshot)?.scratchpadDirectory);
+  // The session's own temp folder (pasted images) is derived from its id, its scratchpad read from its
+  // transcript (images.ts); never from a path a tool call names.
+  const scratchpad = scratchpadOf(str(r.sessionId));
+  const scope = { cwd, sessionId: str(r.sessionId), ...(scratchpad ? { scratchpad } : {}) };
   const sidechain = r.isSidechain === true;
   if (sidechain && !subs?.allowSidechain) return { at: null, bodies };
   const state = subs?.state;

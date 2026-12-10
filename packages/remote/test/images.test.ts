@@ -426,6 +426,34 @@ test("a SendUserFile from the engine's own temp folder under another project slu
   assert.deepEqual(wrong.bodies[0]?.kind === "assistant" && wrong.bodies[0].files?.map(file => file.status), ["blocked"]);
 });
 
+// The CLI's scratchpad (2.1.33x) is `<tmp>/claude-<uid>/s/<digits>/scratchpad`, named by nothing the
+// session id derives; the transcript's `environment` attachment records it (2026-12-11, agy's copied
+// deliverables in the scratchpad never reached the phone).
+test("a SendUserFile from the scratchpad the session's transcript recorded reaches the phone; a scratchpad named only by a tool call does not", { skip: process.platform === "win32" }, t => {
+  const { cwd, log, sink } = fixture(t);
+  const root = path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
+  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true })); }
+  if (!fs.existsSync(path.join(root, "s"))) { fs.mkdirSync(path.join(root, "s"), { mode: 0o700 }); t.after(() => fs.rmSync(path.join(root, "s"), { recursive: true, force: true })); }
+  const id = "2a2b2c2d-2222-4333-8444-955566667777", other = "2a2b2c2d-2222-4333-8444-900000000000";
+  const pad = path.join(root, "s", `9${String(process.pid).padStart(11, "0")}`, "scratchpad");
+  const stranger = path.join(root, "s", `8${String(process.pid).padStart(11, "0")}`, "scratchpad");
+  t.after(() => { fs.rmSync(path.dirname(pad), { recursive: true, force: true }); fs.rmSync(path.dirname(stranger), { recursive: true, force: true }); });
+  for (const dir of [pad, stranger]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(pad, "report.png"), png);
+  fs.writeFileSync(path.join(stranger, "other.png"), png);
+  const send = (session: string, files: string[]) => transcriptEvents(JSON.stringify({ type: "assistant", uuid: `a-${session}-${files.length}`, sessionId: session, message: { content: [{ type: "tool_use", id: "send", name: "SendUserFile", input: { files } }] } }), cwd, summarize, sink);
+  const statuses = (parsed: ReturnType<typeof send>) => parsed.bodies[0]?.kind === "assistant" ? log.append(parsed.bodies[0]).kind === "assistant" && parsed.bodies[0].tools?.[0]?.files?.map(file => file.status) : undefined;
+  // Before the host read the session's environment record: refused.
+  assert.deepEqual(statuses(send(id, [path.join(pad, "report.png")])), ["blocked"]);
+  // The environment attachment, as the CLI writes it at the session's start.
+  transcriptEvents(JSON.stringify({ type: "attachment", uuid: "env", sessionId: id, attachment: { type: "environment", snapshot: { workingDirectory: cwd, scratchpadDirectory: pad } } }), cwd, summarize, sink);
+  assert.deepEqual(statuses(send(id, [path.join(pad, "report.png"), path.join(stranger, "other.png")])), ["ready", "blocked"]);
+  // Another session, and a scratchpad outside the CLI's shape, are not given it.
+  assert.deepEqual(statuses(send(other, [path.join(pad, "report.png")])), ["blocked"]);
+  transcriptEvents(JSON.stringify({ type: "attachment", uuid: "env2", sessionId: other, attachment: { type: "environment", snapshot: { scratchpadDirectory: path.dirname(pad) } } }), cwd, summarize, sink);
+  assert.deepEqual(statuses(send(other, [path.join(pad, "report.png")])), ["blocked"]);
+});
+
 test("a Read of a picture reaches the timeline as the tool result's image, for the row thumbnail", t => {
   const { cwd, log, sink } = fixture(t);
   const call = transcriptEvents(JSON.stringify({ type: "assistant", uuid: "a1", message: { content: [{ type: "tool_use", id: "read", name: "Read", input: { file_path: "/x/shot.png" } }] } }), cwd, summarize, sink);

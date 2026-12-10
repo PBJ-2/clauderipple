@@ -160,6 +160,45 @@ export function claudeSessionTemp(scope: SessionFileScope): string[] {
     } catch { return []; }
   });
 }
+/**
+ * The scratchpad Claude Code gives a session, `<tmp>/claude-<uid>/s/<digits>/scratchpad` (CLI 2.1.33x),
+ * named by nothing the session id derives: the CLI records it in the session's own transcript, in its
+ * `environment` attachment (`snapshot.scratchpadDirectory`). Trusted only as that shape, under a
+ * `claude-<uid>` folder this user owns that nobody else can write to, every folder down to it this user's
+ * and none a link. Not on Windows, whose temp layout differs (no such folder measured there).
+ */
+export function verifiedScratchpad(dir: unknown): string | undefined {
+  if (typeof dir !== "string" || process.platform === "win32") return undefined;
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  const match = /^(\/private\/tmp|\/tmp)\/claude-(\d+)\/s\/(\d{6,24})\/scratchpad$/.exec(dir);
+  if (!match || Number(match[2]) !== uid) return undefined;
+  const base = path.join(match[1]!, `claude-${uid}`);
+  try {
+    const top = fs.lstatSync(base);
+    if (!top.isDirectory() || top.uid !== uid || (top.mode & 0o022) !== 0) return undefined;
+    for (const sub of [path.join(base, "s"), path.join(base, "s", match[3]!), dir]) {
+      const stat = fs.lstatSync(sub);
+      if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o022) !== 0) return undefined;
+    }
+    return dir;
+  } catch { return undefined; }
+}
+/** Each session's scratchpad as its transcript recorded it (`rememberScratchpad`), by session id. */
+const scratchpads = new Map<string, string>();
+/** Note a session's scratchpad from its transcript's `environment` attachment, once it is verified. */
+export function rememberScratchpad(sessionId: string, dir: unknown): void {
+  if (!SESSION_ID.test(sessionId)) return;
+  const verified = verifiedScratchpad(dir);
+  if (!verified) return;
+  scratchpads.delete(sessionId);
+  scratchpads.set(sessionId, verified);
+  while (scratchpads.size > 500) scratchpads.delete(scratchpads.keys().next().value!);
+}
+/** The scratchpad a session's transcript recorded, if the host has read and verified it. */
+export function scratchpadOf(sessionId: string | undefined): string | undefined {
+  return sessionId ? scratchpads.get(sessionId) : undefined;
+}
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
