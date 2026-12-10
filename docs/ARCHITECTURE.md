@@ -3045,8 +3045,10 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   without an answer (`questionMs`), or a client gone before the card was written → agy is told
   `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
   Claude Code holds, so the new message continues the same session warm, told "I closed your question
-  without answering it." before the person's words. A late answer, or one after a router restart (the
-  pool's close withdraws without that digest; the record stays interrupted), is not dropped: it goes to
+  without answering it." before the person's words. agy's prompt ending while the card is open (agy
+  crashed or exited) withdraws it too, without that digest: no prompt is left for the answer. A late
+  answer, or one after a router restart or such an end (the pool's close withdraws without that
+  digest; the record stays interrupted), is not dropped: it goes to
   the same agy session as text in the router's own words, `My answer to your question:` and one line
   per question, `"Q": A (note: N)` (`"Q": no answer` for a skipped one), resumed as an interrupted
   turn. Claude Code's result text itself never goes: its sentences around the answers ("You can now

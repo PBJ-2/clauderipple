@@ -211,7 +211,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 // Scenarios, by the prompt's last line: "tool", "tool fail", "permission", "tool then quota",
 // "quota", "model quota", "rate", "gave up", "neon gives up", "slow", "stuck", "silent", "crash",
 // "plan steps", "usage", "calls", "calls live", "calls two models", "calls partial", "calls garbage", "calls cancelled",
-// "ask", "ask twice", "ask many", "ask generic" (agy's question: `elicitation/create` when the client advertises it);
+// "ask", "ask twice", "ask many", "ask generic", "ask then crash" (agy's question: `elicitation/create` when the client advertises it);
 // anything else answers one JSON line describing the session (`info`).
 //
 // With $RIPPLE_TEST_AGY_CONVERSATIONS set, each session also keeps a conversation database there as
@@ -740,7 +740,8 @@ async function plainAgent() {
           case "ask":
           case "ask twice":
           case "ask many":
-          case "ask generic": {
+          case "ask generic":
+          case "ask then crash": {
             // agy's ask_question (agy 1.5.27, measured 2026-12-09): with elicitation advertised it is an
             // `elicitation/create` request in form mode, one `q1` per question as a titled single choice
             // beside a free-text `q1_other`; without it, the question as chat text and the turn ends.
@@ -770,6 +771,8 @@ async function plainAgent() {
               done();
               break;
             }
+            // agy dies while its question waits for the person.
+            if (scenario === "ask then crash") setTimeout(() => process.stdout.write("", () => process.exit(1)), 150);
             void (async () => {
               const first = scenario === "ask generic"
                 ? await elicit("The agent has 1 question.", target)

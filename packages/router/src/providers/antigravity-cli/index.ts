@@ -612,6 +612,8 @@ type Asked = {
   mapping: QuestionMapping;
   respond(answer: ElicitResponse): void;
   resume(reply: Reply, signal: AbortSignal): Promise<TurnEnd>;
+  /** Settled when agy's prompt ends (answered, failed, or agy exited): the question has no one left to answer. */
+  ended: Promise<void>;
 };
 
 /** Which request a turn's outcome is written for: the first, then each request that brings an answer. */
@@ -1407,6 +1409,10 @@ export class AntigravityAgentAdapter {
         this.pool.questions.set(questionKey, pending);
         turn.waiting = true;
         const deadline = setTimeout(() => void pending.abandon(`no answer in ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
+        // agy's prompt ended while the card is open (agy crashed or exited): no prompt is left for the
+        // answer, so the card is withdrawn without taking Claude Code's digest — the record stays
+        // interrupted, and the answer, when it comes, resumes this agy session as a late one.
+        void asked.ended.then(() => void pending.abandon("agy's prompt ended while its question waited", false));
         this.log.info(`agy ${this.name}: agy asked the person ${asked.mapping.questions.length} question(s) (card ${toolUseId}); the turn waits for the answer`);
         segment.deliver(card);
         const woke = await wait.promise;
@@ -1655,7 +1661,9 @@ export class AntigravityAgentAdapter {
         return answer.promise;
       },
     };
-    session.prompt(blocks).then((answer) => events.push({ answer }), (error) => events.push({ error }));
+    // Settled when agy's prompt ends either way: a question still waiting then has no prompt to answer.
+    const ended = Promise.withResolvers<void>();
+    session.prompt(blocks).then((answer) => events.push({ answer }), (error) => events.push({ error })).finally(() => ended.resolve());
     // The tool whose line the band's live step currently shows; any other step replaces it.
     let shown: string | undefined;
     // What the live step says of a tool: agy's own short summary when it gave one, else its title
@@ -1778,7 +1786,7 @@ export class AntigravityAgentAdapter {
             reply.endStep();
             const respond = event.respond;
             return {
-              kind: "question", request: event.question, mapping, respond,
+              kind: "question", request: event.question, mapping, respond, ended: ended.promise,
               resume: (next, nextSignal) => {
                 reply = next;
                 signal = nextSignal;

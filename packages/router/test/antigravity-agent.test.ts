@@ -2270,6 +2270,25 @@ test("Esc on the card and an image alone withdraws agy's question and hands agy 
   }
 });
 
+test("agy dying while its question waits withdraws the card; the answer then resumes the same agy session as a late one", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const card = await serve(adapter, asking(cwd, [user("ask then crash")]));
+    const [use] = toolUses(card.text);
+    assert.ok(use);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.deepEqual([pool.turns.size, pool.questions.size], [0, 0], "no turn left waiting on a dead prompt");
+    const answered = await serve(adapter, asking(cwd, [user("ask then crash"), cardMessage(card.text), answeredResult(use.id, [[COLOR, "blue"]])]));
+    assert.equal(answered.status, 200);
+    assert.match(answered.outcome.note!, /resuming the interrupted turn/);
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(prompts().at(-1)!.prompt, `My answer to your question:\n"${COLOR}": blue`);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("an unanswered question is withdrawn at its deadline, and a later answer still reaches the same agy session", async () => {
   const { adapter, pool, store } = rig({ questionMs: 300 });
   const cwd = workdir();
