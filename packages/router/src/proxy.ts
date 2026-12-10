@@ -54,7 +54,7 @@ import { CommandCodeUsage } from "./providers/command-code/usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import { GrokAdapter } from "./providers/grok/index.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
-import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, WorkerBridge, workersFile, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
+import { AGENT_TIMINGS, AgentProgress, AgyPool, AntigravityAgentAdapter, isTitleRequest, sweepAttachments, WorkerBridge, workersFile, type AgentTimings, type AgyCall, type AgyOutcome } from "./providers/antigravity-cli/index.ts";
 import { callRecord } from "./providers/antigravity-cli/generations.ts";
 import type { AgyTurnInfo } from "./restart-wait.ts";
 import { BindingStore, bindingsFile, conversationKey as agyConversationKey } from "./providers/antigravity-cli/bindings.ts";
@@ -871,6 +871,9 @@ export class Proxy {
     this.deps = deps;
     // Kept in the router home: a restart loses neither a running worker nor a report agy has not had.
     this.workerBridge = new WorkerBridge({ file: workersFile(deps.home) });
+    // Documents staged for agy by sessions whose end was never heard, a day or more ago, go now.
+    const swept = sweepAttachments();
+    if (swept) deps.log.info(`agy: removed ${swept} session folder(s) of staged attachments older than a day`);
     this.reconcileConfig(deps.config());
     this.claudeAccounts = new ClaudeAccountAuthPool({
       home: deps.home,

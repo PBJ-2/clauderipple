@@ -1002,21 +1002,88 @@ export const STEER_UNTOLD = "The person added while you were working (it did not
 /** Where documents the person attached are put for agy to read: the router host's temp folder, owner-only. */
 export const ATTACHMENTS_DIR = path.join(os.tmpdir(), "clauderipple-agy-attachments");
 
+/** How long a session's staged documents may outlive it when its end was never heard (swept at router start). */
+export const ATTACHMENTS_MAX_AGE_MS = 24 * 60 * 60_000;
+
+/** The session folder name for a request that names no Claude Code session. */
+const NO_SESSION = "(no session)";
+
+/** Whether `stat` is owned by the router's user (always, where the platform has no user ids). */
+const ownedByMe = (stat: fs.Stats): boolean => typeof process.getuid !== "function" || stat.uid === process.getuid();
+
 /**
- * Puts attached documents on disk for agy (`attachments`), named by their content's hash (the same
- * document is one file), readable by the router's user only. Returns their paths.
+ * A folder of the router's own: made owner-only if missing; one that exists must be a real folder (not a
+ * link) of the router's user, and is made owner-only. Anything else is refused: the temp folder may be
+ * shared with other users, who could have put a folder or link there first.
  */
-export function saveDocuments(documents: readonly { mediaType: string; data: Buffer }[], dir = ATTACHMENTS_DIR): string[] {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+function ownFolder(dir: string): void {
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || !ownedByMe(stat)) throw new Error(`${dir} is not a folder of this user's`);
+  if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
+}
+
+/** The owner-only folder a Claude Code session's documents are staged in (`saveDocuments`). */
+export function attachmentsDirOf(session: string, root = ATTACHMENTS_DIR): string {
+  return path.join(root, crypto.createHash("sha256").update(session).digest("hex").slice(0, 24));
+}
+
+/**
+ * Puts attached documents on disk for agy (`attachments`) in the session's own folder, named by their
+ * content's hash (the same document is one file), readable by the router's user only (0700 folders, 0600
+ * files). A name already there is reused only when it is a regular file of the router's user with the
+ * document's size; anything else there gets the document under a new name. Returns their paths.
+ */
+export function saveDocuments(documents: readonly { mediaType: string; data: Buffer }[], session: string, root = ATTACHMENTS_DIR): string[] {
+  ownFolder(root);
+  const dir = attachmentsDirOf(session, root);
+  ownFolder(dir);
   return documents.map((document) => {
-    const file = path.join(dir, `${crypto.createHash("sha256").update(document.data).digest("hex").slice(0, 24)}${documentExtension(document.mediaType)}`);
-    if (!fs.existsSync(file)) {
-      const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(temp, document.data, { mode: 0o600, flag: "wx" });
-      fs.renameSync(temp, file);
-    }
+    const name = crypto.createHash("sha256").update(document.data).digest("hex").slice(0, 24);
+    const extension = documentExtension(document.mediaType);
+    let file = path.join(dir, `${name}${extension}`);
+    let there: fs.Stats | undefined;
+    try { there = fs.lstatSync(file); } catch { there = undefined; }
+    if (there && there.isFile() && ownedByMe(there) && there.size === document.data.length) return file;
+    if (there) file = path.join(dir, `${name}-${crypto.randomBytes(6).toString("hex")}${extension}`);
+    const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(temp, document.data, { mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, file);
     return file;
   });
+}
+
+/** The session ended (its end, or the person's /clear): its staged documents go. Whether a folder was removed. */
+export function dropAttachments(session: string, root = ATTACHMENTS_DIR): boolean {
+  const dir = attachmentsDirOf(session, root);
+  try {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || !ownedByMe(stat)) return false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * At router start: session folders not written to for `maxAgeMs` go (a session whose end was never heard:
+ * the router was down, the app quit). Only folders of the router's user in a root of its own. How many.
+ */
+export function sweepAttachments(root = ATTACHMENTS_DIR, maxAgeMs = ATTACHMENTS_MAX_AGE_MS, now = Date.now()): number {
+  let swept = 0;
+  try {
+    const top = fs.lstatSync(root);
+    if (!top.isDirectory() || !ownedByMe(top)) return 0;
+    for (const entry of fs.readdirSync(root)) {
+      const dir = path.join(root, entry);
+      try {
+        const stat = fs.lstatSync(dir);
+        if (!ownedByMe(stat) || now - stat.mtimeMs <= maxAgeMs) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        swept++;
+      } catch { /* gone meanwhile */ }
+    }
+  } catch { /* no root yet */ }
+  return swept;
 }
 
 /**
@@ -1568,17 +1635,9 @@ export class AntigravityAgentAdapter {
         `Antigravity agent: ${attached.unsupported.join(", ")} cannot be handed to Antigravity, so nothing was run. Remove it, or save it as a file and reference it with @.`,
         "unsupported attachment");
     }
-    const attachedPaths = [...(attached?.files ?? [])];
-    if (attached?.documents.length) {
-      try {
-        attachedPaths.push(...saveDocuments(attached.documents));
-      } catch (error) {
-        return this.refuse(res, 500, "api_error", `Antigravity agent: the attached document could not be saved for Antigravity (${detailOf(error)}), so nothing was run.`, "attachment not saved");
-      }
-    }
     const task = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
-    const attachedLine = attachedPaths.length ? attachedNote(attachedPaths) : undefined;
-    if (!task && !attachedLine && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
+    const attaches = !!attached?.files.length || !!attached?.documents.length;
+    if (!task && !attaches && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
     // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in
     // a worktree whose path cannot be read, or whose worktree cannot be told, is refused: falling back
@@ -1612,6 +1671,17 @@ export class AntigravityAgentAdapter {
         cwd ? `The Antigravity agent runs on the router host; this session's folder (${cwd}) is not on it. Nothing was run.` : "Antigravity agent: no working directory was found in the session's environment block; nothing was run.",
         cwd ? "working directory not on the router host" : "no working directory");
     }
+    // Documents go on disk only now, for a request that runs: a refused one (another host, no folder)
+    // staged nothing (red-team 2026-12-11). Each session's own owner-only folder, removed with the session.
+    const attachedPaths = [...(attached?.files ?? [])];
+    if (attached?.documents.length) {
+      try {
+        attachedPaths.push(...saveDocuments(attached.documents, who.session ?? NO_SESSION));
+      } catch (error) {
+        return this.refuse(res, 500, "api_error", `Antigravity agent: the attached document could not be saved for Antigravity (${detailOf(error)}), so nothing was run.`, "attachment not saved");
+      }
+    }
+    const attachedLine = attachedPaths.length ? attachedNote(attachedPaths) : undefined;
     const cli = findAgy(this.cfg.cli);
     const history = historyOf(json.messages);
     if (who.compaction) {

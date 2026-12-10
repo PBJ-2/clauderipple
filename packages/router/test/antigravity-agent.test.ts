@@ -14,6 +14,10 @@ import {
   AgyPool,
   AntigravityAgentAdapter,
   ATTACHMENTS_DIR,
+  attachmentsDirOf,
+  dropAttachments,
+  saveDocuments,
+  sweepAttachments,
   agyEnvironment,
   answeredTask,
   classifyAgyFailure,
@@ -3091,13 +3095,14 @@ test("an @ file and an attached PDF reach agy as paths on the host, in the route
       { type: "document", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") }, title: "report" },
       { type: "text", text: "summarise these" },
     ] };
-    const served = await serve(adapter, request(cwd, [message]));
+    const served = await serve(adapter, request(cwd, [message]), { who: { session: "s-att-pdf" } });
     assert.equal(served.status, 200, served.text);
     const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
-    const saved = path.join(ATTACHMENTS_DIR, `${crypto.createHash("sha256").update(pdf).digest("hex").slice(0, 24)}.pdf`);
+    const saved = path.join(attachmentsDirOf("s-att-pdf"), `${crypto.createHash("sha256").update(pdf).digest("hex").slice(0, 24)}.pdf`);
     assert.equal(told, `summarise these\n\nThe person attached these files. Read them from disk:\n- ${cwd}/notes.md\n- ${saved}`);
     assert.deepEqual(fs.readFileSync(saved), pdf);
     assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+    assert.ok(dropAttachments("s-att-pdf"));
     assert.doesNotMatch(told, /Read tool/, "Claude Code's note never reaches agy");
     const before = agyLog().length;
     const refused = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: "look" }, { type: "document", source: { type: "url", url: "https://example.com/x.pdf" } }] }]));
@@ -3106,6 +3111,75 @@ test("an @ file and an attached PDF reach agy as paths on the host, in the route
     assert.equal(agyLog().length, before, "agy not run");
   } finally {
     await pool.close();
+  }
+});
+
+test("attached documents are staged only for a request that runs, in an owner-only folder of the session's, gone with it (red-team 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const pdf = Buffer.from(`%PDF-1.4 ${crypto.randomBytes(8).toString("hex")}`);
+  const session = `s-att-${crypto.randomBytes(4).toString("hex")}`;
+  const dir = attachmentsDirOf(session);
+  const message = { role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") } }, { type: "text", text: "read it" }] };
+  const other = process.platform === "linux" ? "darwin" : "linux";
+  try {
+    // Refused (the session runs on another computer): nothing staged.
+    const remote = request(cwd, [message]);
+    (remote.system as { text: string }[])[1]!.text += `\n - Platform: ${other}`;
+    assert.equal((await serve(adapter, remote, { who: { session } })).status, 400);
+    assert.equal(fs.existsSync(dir), false, "a refused request staged nothing");
+    // Run: staged in the session's own folder, 0700, the file 0600.
+    assert.equal((await serve(adapter, request(cwd, [message]), { who: { session } })).status, 200);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(ATTACHMENTS_DIR).mode & 0o777, 0o700);
+    const [file] = fs.readdirSync(dir);
+    assert.equal(fs.statSync(path.join(dir, file!)).mode & 0o777, 0o600);
+    // The session's end (or /clear) removes the folder.
+    assert.equal(dropAttachments(session), true);
+    assert.equal(fs.existsSync(dir), false);
+  } finally {
+    dropAttachments(session);
+    await pool.close();
+  }
+});
+
+test("a staged document's name already taken by a link or another file gets a new name; the sweep removes folders older than a day (red-team 2026-12-11)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-att-"));
+  try {
+    const data = Buffer.from("%PDF-1.4 x");
+    const dir = attachmentsDirOf("s", root);
+    const [first] = saveDocuments([{ mediaType: "application/pdf", data }], "s", root);
+    assert.equal(path.dirname(first!), dir);
+    assert.deepEqual(saveDocuments([{ mediaType: "application/pdf", data }], "s", root), [first], "the same document, the same file");
+    // Someone put a link where the next document's name goes.
+    const other = Buffer.from("%PDF-1.4 other");
+    const target = path.join(root, "elsewhere");
+    fs.writeFileSync(target, "untouched");
+    const name = path.join(dir, `${crypto.createHash("sha256").update(other).digest("hex").slice(0, 24)}.pdf`);
+    fs.symlinkSync(target, name);
+    const [renamed] = saveDocuments([{ mediaType: "application/pdf", data: other }], "s", root);
+    assert.notEqual(renamed, name);
+    assert.deepEqual(fs.readFileSync(renamed!), other);
+    assert.equal(fs.readFileSync(target, "utf8"), "untouched");
+    // A file of the wrong size there is not reused either.
+    fs.writeFileSync(first!, "short");
+    const [fresh] = saveDocuments([{ mediaType: "application/pdf", data }], "s", root);
+    assert.notEqual(fresh, first);
+    assert.deepEqual(fs.readFileSync(fresh!), data);
+    // A root that is a link is refused.
+    const linked = path.join(root, "linked-root");
+    fs.symlinkSync(root, linked);
+    assert.throws(() => saveDocuments([{ mediaType: "application/pdf", data }], "t", linked), /not a folder of this user's/);
+    // The sweep at router start: a folder not written to for a day goes; a recent one stays.
+    const old = attachmentsDirOf("old", root);
+    saveDocuments([{ mediaType: "application/pdf", data }], "old", root);
+    const dayAgo = (Date.now() - 25 * 60 * 60_000) / 1000;
+    fs.utimesSync(old, dayAgo, dayAgo);
+    assert.equal(sweepAttachments(root), 1);
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(dir), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

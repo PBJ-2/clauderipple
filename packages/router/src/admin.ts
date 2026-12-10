@@ -99,7 +99,7 @@ import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/lo
 import { GROK_AUTH_HINT, grokAuthPath, grokHome, readGrokToken, sharedGrokAuth } from "./providers/grok/auth.ts";
 import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from "./providers/grok/catalog.ts";
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
-import { findAgy } from "./providers/antigravity-cli/index.ts";
+import { dropAttachments, findAgy } from "./providers/antigravity-cli/index.ts";
 import { probeAgyAgent } from "./providers/antigravity-cli/probe.ts";
 import { PERMISSION_MODES } from "./providers/antigravity-cli/cards.ts";
 import type { AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
@@ -2671,6 +2671,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           if (!sessionOk(session)) { sendJson(res, 400, { error: "invalid session" }); return; }
           const ended = bridge.endSession(session);
           if (ended) deps.log.info(`agy workers: session ${session.slice(0, 8)} ended; ${ended} worker(s) cancelled`);
+          // The documents the person attached in it, staged for agy, go with it.
+          if (dropAttachments(session)) deps.log.info(`agy: session ${session.slice(0, 8)} ended; its staged attachments were removed`);
           sendJson(res, 200, { ended });
           return;
         }
