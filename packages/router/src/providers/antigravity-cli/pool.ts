@@ -41,6 +41,8 @@ export type QuestionWait = {
    */
   readonly task?: true;
   readonly listOnly?: true;
+  /** The mod's id of the Claude Code turn the card went out in, when the mod reported one (`AgentRequest.turnId`). */
+  readonly turnId?: string;
   abandon(reason: string, acknowledge: boolean): Promise<void>;
 };
 
@@ -48,10 +50,10 @@ export type QuestionWait = {
  * The mod's word that the person sent a message while the conversation's agy turn runs (Claude Code
  * queues it until a tool result): `at`, when the last came; `count`, how many came this turn (each
  * signal's number); `covered`, how many of them a delivered steer answered; `listener`, the running
- * prompt's, which opens a steer point for a signal not yet covered. Kept until the turn ends or the
- * person stops it.
+ * prompt's, which opens a steer point for a signal not yet covered; `turnId`, the Claude Code turn the
+ * last signal named. Kept until the turn ends or the person stops it.
  */
-type SteerSignal = { at: number; count: number; covered: number; listener?: ((count: number) => void) | undefined };
+type SteerSignal = { at: number; count: number; covered: number; turnId?: string; listener?: ((count: number) => void) | undefined };
 
 /**
  * A conversation's Claude Code task list as the router last set it with TaskCreate / TaskUpdate: agy's
@@ -113,11 +115,12 @@ export class AgyPool {
    * running prompt opens a steer point for it now, or as soon as it listens. Nothing when no turn of
    * the conversation runs: Claude Code then sends the message as a turn of its own.
    */
-  steerSignal(key: string): boolean {
+  steerSignal(key: string, turnId?: string): boolean {
     if (!this.locks.has(key)) return false;
     const signal = this.steers.get(key) ?? { at: 0, count: 0, covered: 0 };
     signal.at = Date.now();
     signal.count++;
+    if (turnId !== undefined) signal.turnId = turnId;
     this.steers.set(key, signal);
     signal.listener?.(signal.count);
     return true;
@@ -172,10 +175,17 @@ export class AgyPool {
    * Any other card agy's turn waits behind (its task list, a question, a plan, a permission, a relayed
    * call) is withdrawn the same way: with Claude, a stop ends the turn whatever is on screen, so agy's
    * prompt and its workers are cancelled now, not left working behind the card until its deadline.
+   *
+   * `turnId`: the Claude Code turn the person stopped, as the mod names it. A card that went out in
+   * another turn is left alone, and so are the signals: the mod sends the stop without waiting, so it
+   * may arrive after the next turn has begun and put out a card of its own (red-team 2026-12-11). A
+   * stop naming no turn (an older mod), or a card whose turn is unknown, is handled as before.
    */
-  steerStop(key: string): Promise<void> | undefined {
-    this.steers.delete(key);
+  steerStop(key: string, turnId?: string): Promise<void> | undefined {
     const open = this.questions.get(key);
+    const running = open?.turnId ?? this.steers.get(key)?.turnId;
+    if (turnId !== undefined && running !== undefined && running !== turnId) return undefined;
+    this.steers.delete(key);
     if (open?.held) return open.abandon("the person stopped the turn", false);
     if (open) return open.abandon("the person stopped the turn", true);
     return undefined;

@@ -3748,6 +3748,38 @@ test("a Stop while agy's task list card is out cancels agy's prompt at once, not
   }
 });
 
+test("a Stop the mod names for an earlier turn leaves the next turn's card alone; one for the card's own turn, or naming none, withdraws it", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0, questionMs: 30_000 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, appTasking(cwd, [user("task list then build")]), { who: { session: "s-1", turnId: "turn-B" } });
+    assert.equal(stopReason(first.text), "tool_use");
+    const key = conversationKey("agy", "main\0s-1");
+    assert.equal(pool.questions.get(key)?.turnId, "turn-B", "the card notes the turn it went out in");
+    // The person's Esc on turn A, sent without waiting, arrives after turn B put its card out.
+    assert.equal(pool.steerStop(key, "turn-A"), undefined, "a late stop of another turn is not this card's");
+    assert.ok(pool.questions.get(key), "the card is still open");
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was not cancelled");
+    assert.notEqual(pool.steerStop(key, "turn-B"), undefined, "the stop of the card's own turn reaches it");
+    assert.ok(await until(() => pool.turns.size === 0), "the turn ended");
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"));
+  } finally {
+    await pool.close();
+  }
+  // A stop that names no turn (an older mod), or a card whose turn is unknown, is handled as before.
+  const again = rig({ taskCardGapMs: 0, questionMs: 30_000 });
+  try {
+    const card = await serve(again.adapter, appTasking(workdir(), [user("task list then build")]), { who: { session: "s-2" } });
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    const key = conversationKey("agy", "main\0s-2");
+    assert.ok(again.pool.questions.get(key), "the task card is open");
+    assert.equal(again.pool.questions.get(key)?.turnId, undefined);
+    assert.notEqual(again.pool.steerStop(key, "turn-A"), undefined, "a card of no known turn is withdrawn by any stop");
+  } finally {
+    await again.pool.close();
+  }
+});
+
 test("after a router restart the task book is rebuilt from the history: Claude Code's tasks are updated, never created again", async () => {
   const first = rig();
   const cwd = workdir();

@@ -208,6 +208,25 @@ test("the permission mode the mod reported for a session makes agy ask before a 
   }
 });
 
+test("the turn the mod reported travels with the request: a late Stop of the turn before leaves the new turn's card out", async () => {
+  const r = await rig({ agy: agy() });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  try {
+    r.proxy.notePermissionMode("s-turns", undefined, "turn-B");
+    const card = await r.send("agy-gemini-4-neon", { messages: [{ role: "user", content: "ask" }], extraTools: [ask], session: "s-turns" });
+    assert.equal((JSON.parse(card.body) as { stop_reason: string }).stop_reason, "tool_use", card.body);
+    assert.equal(r.proxy.agyTurns().length, 1, "the card's turn waits");
+    assert.equal(r.proxy.noteAgySteer("s-turns", true, "turn-A"), false, "turn A's late stop is not heard by turn B's card");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(r.proxy.agyTurns().length, 1, "the card is still out");
+    assert.equal(r.proxy.noteAgySteer("s-turns", true, "turn-B"), true);
+    for (let i = 0; i < 100 && r.proxy.agyTurns().length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(r.proxy.agyTurns().length, 0, "turn B's own stop withdraws it");
+  } finally {
+    await r.stop();
+  }
+});
+
 test("the answer to agy's open card going to another model withdraws the card's agy turn at once", async () => {
   const up = await fallbackServer();
   const r = await rig({ agy: agy(), compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${up.port}`, models: [{ id: "m2" }] } });

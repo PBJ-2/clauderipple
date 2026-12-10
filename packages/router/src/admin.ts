@@ -251,9 +251,9 @@ export type AdminDeps = {
    */
   restartState?: (exclude?: string) => RestartReport;
   /** The mod's report of a Claude Code session's permission mode, before an Antigravity agent request (`POST /api/agy-permission-mode`). */
-  notePermissionMode?: (session: string, mode: string) => void;
-  /** The mod's word that the person sent a message mid-turn, or stopped the turn (`POST /api/agy-steer`): whether a turn heard it. */
-  noteAgySteer?: (session: string, stop: boolean) => boolean;
+  notePermissionMode?: (session: string, mode: string | undefined, turnId?: string) => void;
+  /** The mod's word that the person sent a message mid-turn, or stopped the turn (`POST /api/agy-steer`), and which turn: whether a turn heard it. */
+  noteAgySteer?: (session: string, stop: boolean, turnId?: string) => boolean;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -2548,7 +2548,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
       }
       if (pathname === "/api/agy-permission-mode") {
         // The mod's word on a session's Claude Code permission mode, just before an Antigravity agent
-        // request (the request itself does not say): `{session, mode}`, a mode Claude Code names.
+        // request (the request itself does not say): `{session, mode, turnId}`, a mode Claude Code names
+        // and the Claude Code turn the request belongs to (either may be absent, not both; an older mod
+        // sends no turnId).
         res.setHeader("cache-control", "no-store");
         if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
         if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
@@ -2556,18 +2558,21 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const tooLarge = new Error("permission mode body too large");
         try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
         catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "permission mode too large" : "invalid permission mode" }); return; }
-        const { session, mode } = (raw ?? {}) as { session?: unknown; mode?: unknown };
-        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || typeof mode !== "string" || !PERMISSION_MODES.has(mode)) {
+        const { session, mode, turnId } = (raw ?? {}) as { session?: unknown; mode?: unknown; turnId?: unknown };
+        const modeOk = mode === undefined || (typeof mode === "string" && PERMISSION_MODES.has(mode));
+        const turnOk = turnId === undefined || (typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100);
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !modeOk || !turnOk || (mode === undefined && turnId === undefined)) {
           sendJson(res, 400, { error: "invalid permission mode" }); return;
         }
-        deps.notePermissionMode?.(session, mode);
+        deps.notePermissionMode?.(session, mode as string | undefined, turnId as string | undefined);
         sendJson(res, 200, { ok: true });
         return;
       }
       if (pathname === "/api/agy-steer") {
         // The mod's word that the person sent a message while the session's Antigravity agent turn runs
         // (`{session, turnId}`: the router opens a steer point for it), or stopped that turn (`{session,
-        // stop: true}`). No words of the person's come this way: Claude Code hands them over itself.
+        // stop: true, turnId}`; an older mod names no turn). No words of the person's come this way:
+        // Claude Code hands them over itself.
         res.setHeader("cache-control", "no-store");
         if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
         if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
@@ -2576,11 +2581,12 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
         catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "steer too large" : "invalid steer" }); return; }
         const { session, turnId, stop } = (raw ?? {}) as { session?: unknown; turnId?: unknown; stop?: unknown };
-        const signal = typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100 && stop === undefined;
-        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !(signal || (stop === true && turnId === undefined))) {
+        const turn = typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100;
+        const signal = turn && stop === undefined;
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !(signal || (stop === true && (turnId === undefined || turn)))) {
           sendJson(res, 400, { error: "invalid steer" }); return;
         }
-        const heard = deps.noteAgySteer?.(session, stop === true) ?? false;
+        const heard = deps.noteAgySteer?.(session, stop === true, turn ? turnId as string : undefined) ?? false;
         sendJson(res, 200, { ok: true, heard });
         return;
       }

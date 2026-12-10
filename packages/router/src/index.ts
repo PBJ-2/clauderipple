@@ -388,8 +388,8 @@ proxy
       modelCatalog: () => loadModelCatalog(),
       shutdown: () => beginDrain("shutdown requested"),
       restartState: (exclude) => restartReport(proxy.agyTurns(), process.pid, Date.now(), exclude),
-      notePermissionMode: (session, mode) => proxy.notePermissionMode(session, mode),
-      noteAgySteer: (session, stop) => proxy.noteAgySteer(session, stop),
+      notePermissionMode: (session, mode, turnId) => proxy.notePermissionMode(session, mode, turnId),
+      noteAgySteer: (session, stop, turnId) => proxy.noteAgySteer(session, stop, turnId),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {

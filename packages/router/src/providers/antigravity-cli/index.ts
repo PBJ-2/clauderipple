@@ -658,6 +658,12 @@ export type AgentRequest = {
    * before the request (`default`, `acceptEdits`, …); absent when the mod said nothing.
    */
   permissionMode?: string;
+  /**
+   * The Claude Code turn this request belongs to, as the ClaudeRipple mod reported it just before the
+   * request (its `turnId`); absent when the mod said nothing (an older mod). A card notes it, so a Stop
+   * that names another turn leaves the card alone (`AgyPool.steerStop`).
+   */
+  turnId?: string;
 };
 
 type TurnEvent =
@@ -2465,6 +2471,8 @@ export class AntigravityAgentAdapter {
           ids,
           ...(asked.mapping ? { mapping: asked.mapping } : {}),
           askedBy,
+          // The mod's turn this card went out in: a Stop the mod names another turn for is not this card's.
+          ...(work.who.turnId ? { turnId: work.who.turnId } : {}),
           ...(asked.steerPoint ? { steerPoint: true as const } : {}),
           ...(!heldFor && auto && isTaskToolId(toolUseId) ? { task: true as const } : {}),
           ...(asked.listOnly ? { listOnly: true as const } : {}),

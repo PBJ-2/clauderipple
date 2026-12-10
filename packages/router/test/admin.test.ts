@@ -2773,29 +2773,30 @@ test("GET /api/restart?exclude= hands the restart's own agy turn to the report, 
 });
 
 test("POST /api/agy-permission-mode passes a session's Claude Code permission mode on, and refuses anything else", async () => {
-  const noted: [string, string][] = [];
+  const noted: [string, string | undefined, string | undefined][] = [];
   await withAdmin(
     makeCfg(),
     async ({ port }) => {
       const post = (body: string, headers: Record<string, string> = {}) =>
         fetch(`${base()}:${port}/api/agy-permission-mode`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
       assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "default" }))).status, 200);
-      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "acceptEdits" }))).status, 200);
-      for (const bad of [{ session: "s", mode: "yolo" }, { session: "../x", mode: "default" }, { session: "s".repeat(101), mode: "default" }, { mode: "default" }, null]) {
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "acceptEdits", turnId: "turn-1" }))).status, 200);
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", turnId: "turn-2" }))).status, 200, "the turn alone, when the engine serves no mode");
+      for (const bad of [{ session: "s", mode: "yolo" }, { session: "../x", mode: "default" }, { session: "s".repeat(101), mode: "default" }, { mode: "default" }, { session: "s" }, { session: "s", turnId: "" }, { session: "s", mode: "default", turnId: "t".repeat(101) }, null]) {
         assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
       }
       assert.equal((await post("not json")).status, 400);
       assert.equal((await post(JSON.stringify({ session: "s", mode: "default", pad: "x".repeat(2000) }))).status, 413);
       assert.equal((await post(JSON.stringify({ session: "s", mode: "default" }), { origin: "https://evil.example" })).status, 403);
       assert.equal((await fetch(`${base()}:${port}/api/agy-permission-mode`)).status, 404);
-      assert.deepEqual(noted, [["3f2a-session_1", "default"], ["3f2a-session_1", "acceptEdits"]]);
+      assert.deepEqual(noted, [["3f2a-session_1", "default", undefined], ["3f2a-session_1", "acceptEdits", "turn-1"], ["3f2a-session_1", undefined, "turn-2"]]);
     },
-    { notePermissionMode: (session, mode) => void noted.push([session, mode]) },
+    { notePermissionMode: (session, mode, turnId) => void noted.push([session, mode, turnId]) },
   );
 });
 
 test("POST /api/agy-steer passes the mod's mid-turn signal or stop on, carrying no words, and refuses anything else", async () => {
-  const noted: [string, boolean][] = [];
+  const noted: [string, boolean, string | undefined][] = [];
   await withAdmin(
     makeCfg(),
     async ({ port }) => {
@@ -2804,17 +2805,18 @@ test("POST /api/agy-steer passes the mod's mid-turn signal or stop on, carrying 
       const signal = await post(JSON.stringify({ session: "3f2a-session_1", turnId: "turn-1" }));
       assert.equal(signal.status, 200);
       assert.deepEqual(await signal.json(), { ok: true, heard: true });
-      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", stop: true }))).status, 200);
-      for (const bad of [{ session: "s" }, { session: "s", turnId: "" }, { session: "s", turnId: "t".repeat(101) }, { session: "../x", turnId: "t" }, { session: "s", turnId: "t", stop: true }, { session: "s", stop: false }, { turnId: "t" }, null]) {
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", stop: true }))).status, 200, "an older mod's stop names no turn");
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", stop: true, turnId: "turn-1" }))).status, 200, "the stop of a named turn");
+      for (const bad of [{ session: "s" }, { session: "s", turnId: "" }, { session: "s", turnId: "t".repeat(101) }, { session: "../x", turnId: "t" }, { session: "s", turnId: "", stop: true }, { session: "s", turnId: 3, stop: true }, { session: "s", stop: false }, { turnId: "t" }, null]) {
         assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
       }
       assert.equal((await post("not json")).status, 400);
       assert.equal((await post(JSON.stringify({ session: "s", turnId: "t", pad: "x".repeat(2000) }))).status, 413);
       assert.equal((await post(JSON.stringify({ session: "s", turnId: "t" }), { origin: "https://evil.example" })).status, 403);
       assert.equal((await fetch(`${base()}:${port}/api/agy-steer`)).status, 404);
-      assert.deepEqual(noted, [["3f2a-session_1", false], ["3f2a-session_1", true]]);
+      assert.deepEqual(noted, [["3f2a-session_1", false, "turn-1"], ["3f2a-session_1", true, undefined], ["3f2a-session_1", true, "turn-1"]]);
     },
-    { noteAgySteer: (session, stop) => { noted.push([session, stop]); return true; } },
+    { noteAgySteer: (session, stop, turnId) => { noted.push([session, stop, turnId]); return true; } },
   );
 });
 

@@ -386,6 +386,8 @@ export class Proxy {
    * just before each Antigravity agent request (§4d-iii "Permission prompts"); memory only.
    */
   private readonly permissionModes = new Map<string, { mode: string; at: number }>();
+  /** Claude Code session id → the turn the mod said its next Antigravity agent request belongs to (`AgentRequest.turnId`); memory only. */
+  private readonly modTurns = new Map<string, { turnId: string; at: number }>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -701,23 +703,33 @@ export class Proxy {
   }
 
   /** The mod's word on a session's permission mode (`POST /api/agy-permission-mode`). The newest 500 sessions are kept. */
-  notePermissionMode(session: string, mode: string): void {
-    this.permissionModes.delete(session);
-    this.permissionModes.set(session, { mode, at: Date.now() });
-    while (this.permissionModes.size > 500) this.permissionModes.delete(this.permissionModes.keys().next().value!);
+  notePermissionMode(session: string, mode: string | undefined, turnId?: string): void {
+    const remember = <T>(map: Map<string, T>, value: T): void => {
+      map.delete(session);
+      map.set(session, value);
+      while (map.size > 500) map.delete(map.keys().next().value!);
+    };
+    if (mode !== undefined) remember(this.permissionModes, { mode, at: Date.now() });
+    if (turnId !== undefined) remember(this.modTurns, { turnId, at: Date.now() });
+  }
+
+  /** The turn the mod reported for a session's request, in the last 10 minutes (it reports just before every request). */
+  private modTurnOf(session: string): string | undefined {
+    const seen = this.modTurns.get(session);
+    return seen && Date.now() - seen.at < 10 * 60_000 ? seen.turnId : undefined;
   }
 
   /**
    * The mod's word that the person sent a message while the session's Antigravity agent turn runs, or
-   * (`stop`) stopped that turn (`POST /api/agy-steer`, §4d-iii "Steering"). Whether a turn of the
-   * session's main conversation was running to hear it.
+   * (`stop`) stopped that turn (`POST /api/agy-steer`, §4d-iii "Steering"); `turnId`, the Claude Code
+   * turn it concerns. Whether a turn of the session's main conversation was running to hear it.
    */
-  noteAgySteer(session: string, stop: boolean): boolean {
+  noteAgySteer(session: string, stop: boolean, turnId?: string): boolean {
     let heard = false;
     for (const [name, pool] of this.agyPools) {
       const key = agyConversationKey(name, `main\0${session}`);
-      if (stop) heard = pool.steerStop(key) !== undefined || heard;
-      else heard = pool.steerSignal(key) || heard;
+      if (stop) heard = pool.steerStop(key, turnId) !== undefined || heard;
+      else heard = pool.steerSignal(key, turnId) || heard;
     }
     return heard;
   }
@@ -2075,6 +2087,7 @@ export class Proxy {
                 ...(record.conversation ? { conversation: record.conversation } : {}),
                 ...(route.kind === "compaction" ? { compaction: true } : {}),
                 ...(record.session && !subagent && this.permissionModeOf(record.session) ? { permissionMode: this.permissionModeOf(record.session)! } : {}),
+                ...(record.session && !subagent && this.modTurnOf(record.session) ? { turnId: this.modTurnOf(record.session)! } : {}),
                 ...(record.session ? (() => {
                   // A session whose requests no longer carry the environment block (rewound to its start)
                   // and that the router has not seen since it restarted: its own transcript names its folder.

@@ -1807,7 +1807,7 @@ async function stopTurn($: EngineInterface, offer: { sentAt?: unknown }): Promis
   if (!turnId || !stopsTurn(offer, currentTurnAt)) return false
   // A Stop is no "send now": an Antigravity agent turn the router holds for one is let go at once (the abort does not
   // raise session.stop).
-  void signalAgySteer($, null).catch(() => undefined)
+  void signalAgySteer($, turnId, true).catch(() => undefined)
   await $.turn.abort({ turnId })
   return true
 }
@@ -1922,11 +1922,12 @@ async function modeParam($: EngineInterface): Promise<string> {
  * request: the router asks the person on Claude Code's own cards only where that mode asks first. Nothing when the
  * engine serves no mode; a router that does not answer within a second leaves the turn as before.
  */
-async function reportAgyMode($: EngineInterface): Promise<void> {
+async function reportAgyMode($: EngineInterface, turnId: string): Promise<void> {
   const mode = await engineMode($)
-  if (!mode) return
   const session = await $.session.id()
-  await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session, mode }), timeoutMs: 1000 })
+  // The turn goes too: a card the request puts out is that turn's, so a late Stop of an earlier turn leaves it alone.
+  const body = mode ? { session, mode, turnId } : { session, turnId }
+  await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
 }
 /** The do-nothing tool whose call the router ends an Antigravity agent response on, so Claude Code hands over a queued message (§4d-iii "Steering"). */
 const AGY_STEER_TOOL = 'agy_steer_point'
@@ -1935,12 +1936,13 @@ const AGY_STEER_CALL = `mcp__ripple__${AGY_STEER_TOOL}`
 /**
  * Tells the router the person sent a message while this session's Antigravity agent turn runs (`POST /api/agy-steer`,
  * no words: Claude Code hands those over itself beside the steer point's result), or (`stop`) that they stopped the
- * turn. Nothing on another model; a router that does not answer within a second changes nothing.
+ * turn `turnId` (null when the mod saw no turn start: the router then withdraws whatever card is out). Nothing on
+ * another model; a router that does not answer within a second changes nothing.
  */
-async function signalAgySteer($: EngineInterface, turnId: string | null): Promise<void> {
+async function signalAgySteer($: EngineInterface, turnId: string | null, stop = false): Promise<void> {
   if (!await onAgyModel($)) return
   const session = await $.session.id()
-  const body = turnId === null ? { session, stop: true } : { session, turnId }
+  const body = stop ? (turnId === null ? { session, stop: true } : { session, stop: true, turnId }) : { session, turnId }
   await $.http.fetch(`${await adminUrl($)}/api/agy-steer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
 }
 /** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
@@ -3340,7 +3342,8 @@ export const register: Register = on => {
   })
   on('session.stop', async ($, e, next) => {
     // Esc (or a client's Stop) is no "send now": a turn the router holds for one is let go at once.
-    if (e.isTurnRunning) void signalAgySteer($, null).catch(() => undefined)
+    // The turn it stops is named: the signal is not awaited, and the router must not take it for the next turn's.
+    if (e.isTurnRunning) void signalAgySteer($, currentTurn, true).catch(() => undefined)
     return next(e)
   })
   // The steer tool is the router's for an Antigravity agent's main turn alone: no other model's list holds it, and a
@@ -3653,7 +3656,7 @@ export const register: Register = on => {
     // An Antigravity agent turn asks the person on Claude Code's own cards only where their permission mode
     // asks first; the request does not say which mode is on, so the router is told just before it.
     if (!e.agentId && !ownFork && isAgyModel(request.model)) {
-      try { await reportAgyMode($) } catch (error) { await report($, 'turn.step agy mode', error) }
+      try { await reportAgyMode($, e.turnId) } catch (error) { await report($, 'turn.step agy mode', error) }
     }
     // The phone's live line watches the one stream as it passes (desktop-activity.ts `observed`): every chunk once, in
     // order, and the same result, so the routing and accounting around it are unchanged. The mod's own forks are not
