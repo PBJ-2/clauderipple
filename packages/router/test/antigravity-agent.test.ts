@@ -1037,6 +1037,31 @@ test("a compaction the bound session holds is written in that session, agy compa
   }
 });
 
+test("the first message after a compaction that kept nothing keeps its attached files, whoever compacted (red-team 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const reference = { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: {"file_path":"${cwd}/notes.md"}\n</system-reminder>` };
+  try {
+    // agy's own compaction of all of it, then the summary joined with the person's message and an @ file.
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)], { stream: true }), { who: { session: "s-1", compaction: true } });
+    assert.match(compact.outcome.note, /agy's own \/compact wrote the summary/);
+    const opening = { role: "user", content: [{ type: "text", text: summaryMessage(answer(compact.text)) }, reference, ...user("read this").content] };
+    const next = await serve(adapter, request(cwd, [opening]));
+    assert.match(next.outcome.note, /after agy's compaction/);
+    assert.equal(prompts().at(-1)!.prompt, `read this\n\nThe person attached this file. Read it from disk:\n- ${cwd}/notes.md`);
+    // A compaction on Claude's side (the record does not mark one): the same.
+    const other = await serve(adapter, request(cwd, [user("hi")]), { who: { session: "s-2" } });
+    void other;
+    const summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: hi.";
+    await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: summary }, reference, ...user("and this").content] }]), { who: { session: "s-2" } });
+    assert.match(prompts().at(-1)!.prompt!, /\nThe person's message now:\nand this\n\nThe person attached this file\. Read it from disk:\n- .*\/notes\.md$/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a compaction of all of it that keeps agy's last reply after the summary continues the session; an edited kept reply continues it too, told the summary (2026-12-10, session d81e58f0; 2026-12-11)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

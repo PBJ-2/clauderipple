@@ -1067,7 +1067,7 @@ function messagesHash(messages: unknown): string {
  */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
-  | { task: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[] };
+  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[] };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -1576,9 +1576,9 @@ export class AntigravityAgentAdapter {
         return this.refuse(res, 500, "api_error", `Antigravity agent: the attached document could not be saved for Antigravity (${detailOf(error)}), so nothing was run.`, "attachment not saved");
       }
     }
-    const base = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
-    const task = attachedPaths.length ? [base, attachedNote(attachedPaths)].filter(Boolean).join("\n\n") : base;
-    if (!task && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
+    const task = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
+    const attachedLine = attachedPaths.length ? attachedNote(attachedPaths) : undefined;
+    if (!task && !attachedLine && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
     // worktree there) or a worktree notice where Claude Code puts one. A request that says it runs in
     // a worktree whose path cannot be read, or whose worktree cannot be told, is refused: falling back
@@ -1640,7 +1640,7 @@ export class AntigravityAgentAdapter {
     const cardIds = [...replies, ...taskResults].map((reply) => reply.toolUseId);
     const steerTold = !resume && (typed || images.length) && cardIds.length ? cardIds : undefined;
     // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs } : {}) }, who.onCall);
   }
 
   /**
@@ -2569,7 +2569,12 @@ export class AntigravityAgentAdapter {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
-      const plainTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : work.task;
+      const ownTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : work.task;
+      // The message's `@` files and documents, in the router's words, whichever form its text takes: the
+      // person's message split from a compaction's summary lost them (red-team 2026-12-11). Not for a
+      // "send now" resend, whose message the cut turn already handed over.
+      const attachedLine = compaction || (!replay && sendNow) ? undefined : work.attached;
+      const plainTask = attachedLine ? [ownTask, attachedLine].filter(Boolean).join("\n\n") : ownTask;
       // A continued session whose conversation changed is told what changed first, in the router's words.
       const continued = !compaction && !replay ? changed : undefined;
       const task = continued ? continued.note(plainTask) : plainTask;
