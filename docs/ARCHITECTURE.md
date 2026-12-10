@@ -3336,7 +3336,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   command goes into the question verbatim only when it is one line of at most 200 characters with no
   control characters and no edge spaces; otherwise the question is "Allow Antigravity to run the
   command shown above?" and the reply streams the whole command, unchanged, in a code fence longer than
-  any backtick run it holds, right above the card. An edit shows agy's own change — its ACP `diff`
+  any backtick run it holds, right above the card. **Where it runs is part of what is allowed**
+  (red-team 2026-12-10: agy's tool call carried `{CommandLine, Cwd}` but its permission request only
+  `{CommandLine}`, and the card dropped the folder): the request's `rawInput` is read over what agy's
+  tool calls of the same id said, so the folder shows inline ("Allow Antigravity to run in <cwd>: npm
+  run build?") or beside the streamed command ("…shown above in <cwd>?"); any other field that changes
+  how it runs (an environment, a timeout, a daemon flag) forces the streamed form and is listed under the
+  command as JSON. Only agy's own notes on it (`toolSummary`, `WaitMsBeforeAsync`, `SafeToAutoRun`) are
+  left out. An edit shows agy's own change — its ACP `diff`
   content (measured on agy 1.5.27's request: `{type: "diff", path, oldText?, newText}`) as `-` old and
   `+` new lines per file, else the file's new `Content`, else agy's whole tool input as JSON — above
   "Allow Antigravity to edit <file> as shown above?"; only a request naming nothing but a file or a title

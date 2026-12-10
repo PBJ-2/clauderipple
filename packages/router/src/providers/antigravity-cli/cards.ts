@@ -421,6 +421,14 @@ function diffText(diff: { oldText?: unknown; newText?: unknown }): string {
 
 const oneLine = (text: string): boolean => text.length <= INLINE_MAX && !/[\u0000-\u001f\u007f]/.test(text);
 
+const objectOf = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+
+/**
+ * agy's own notes on a command, which do not change what runs: its summary, how long it waits before
+ * reporting the command as running in the background, and its own judgement that it is safe.
+ */
+const COMMAND_NOTES: ReadonlySet<string> = new Set(["toolSummary", "WaitMsBeforeAsync", "SafeToAutoRun"]);
+
 /**
  * Exactly what a permission request would do, as the card's question and, where the question cannot
  * hold it verbatim, the full text shown above the card (`detail`, Markdown): a command whole and
@@ -432,7 +440,10 @@ const oneLine = (text: string): boolean => text.length <= INLINE_MAX && !/[\u000
 export function permissionShown(request: RequestPermissionRequest, known: { kind?: unknown; rawInput?: unknown } = {}): { question: string; detail?: string; tooLarge?: true } {
   const call = request.toolCall;
   const kind = String(call?.kind ?? known.kind ?? "");
-  const raw = (call?.rawInput ?? known.rawInput ?? {}) as Record<string, unknown>;
+  // What agy's tool calls said of the same call, with the request's own fields over it: the request may
+  // repeat only part of the call (measured shape: the call's `{CommandLine, Cwd}`, the request's
+  // `{CommandLine}`), and Allow authorizes the call as agy will run it.
+  const raw = { ...objectOf(known.rawInput), ...objectOf(call?.rawInput) };
   const action = ACTIONS[kind] ?? "do";
   const path = [raw.Path, raw.TargetFile, (call?.locations as { path?: unknown }[] | undefined)?.[0]?.path]
     .find((value): value is string => typeof value === "string" && !!value.trim());
@@ -443,8 +454,15 @@ export function permissionShown(request: RequestPermissionRequest, known: { kind
     size > PERMISSION_SHOW_MAX ? { question, tooLarge: true } : { question, detail: detail() };
   const command = typeof raw.CommandLine === "string" && raw.CommandLine.trim() ? raw.CommandLine : undefined;
   if (command !== undefined) {
-    if (oneLine(command) && command === command.trim()) return { question: `${PERMISSION_ASK}run: ${command}?` };
-    return shown(`${PERMISSION_ASK}run the command shown above?`, command.length, () => `Antigravity asks to run this command:\n\n${fenced(command, "sh")}`);
+    // Where it runs, and anything else agy gave that changes how it runs (an environment, a timeout):
+    // the person sees them beside the command. agy's own notes on it are not part of what runs.
+    const cwd = typeof raw.Cwd === "string" && raw.Cwd.trim() && oneLine(raw.Cwd) ? raw.Cwd : undefined;
+    const settings = Object.fromEntries(Object.entries(raw).filter(([field]) => field !== "CommandLine" && !COMMAND_NOTES.has(field) && !(field === "Cwd" && cwd !== undefined)));
+    const extra = Object.keys(settings).length ? JSON.stringify(settings, null, 2) : "";
+    const inFolder = cwd !== undefined ? ` in ${cwd}` : "";
+    if (!extra && oneLine(command) && command === command.trim()) return { question: `${PERMISSION_ASK}run${inFolder}: ${command}?` };
+    return shown(`${PERMISSION_ASK}run the command shown above${inFolder}?`, command.length + extra.length, () =>
+      `Antigravity asks to run this command${inFolder}:\n\n${fenced(command, "sh")}${extra ? `\n\nwith these settings:\n\n${fenced(extra, "json")}` : ""}`);
   }
   const diffs = (Array.isArray(call?.content) ? call.content : []).filter((item): item is { type: "diff"; path: string; oldText?: string | null; newText: string } => (item as { type?: unknown })?.type === "diff");
   if (diffs.length) {
