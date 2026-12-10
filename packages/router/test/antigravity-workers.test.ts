@@ -303,8 +303,9 @@ test("Plan mode denies edit tools while allowing ripple worker MCP; subagents an
     assert.equal(subRes.outcome.status, 200);
     assert.equal(subRes.text, "NO_MCP");
 
-    // Compaction turn: NO MCP attached
-    const compRes = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-plan", compaction: true } });
+    // Compaction turn: NO MCP attached (the person's /compact argument is the scripted agent's scenario:
+    // it is the one part of Claude Code's instruction agy is given, and it comes last).
+    const compRes = await serve(adapter, makeRequest(dir, "Summarise.\n\nAdditional Instructions:\ndelegate worker"), { who: { session: "s-plan", compaction: true } });
     assert.equal(compRes.outcome.status, 200);
     assert.equal(compRes.text, "NO_MCP");
   } finally {
