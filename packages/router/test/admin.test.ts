@@ -2756,6 +2756,20 @@ test("GET /api/restart reports the agy turns `clauderipple restart` waits for; t
   });
 });
 
+test("GET /api/restart?exclude= hands the restart's own agy turn to the report, which leaves it out", async () => {
+  const asked: (string | undefined)[] = [];
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart?exclude=turn-1`)).json(), { agyTurns: 1, pid: 9, turns: "worker 5s", excluded: 1 });
+      await fetch(`${base()}:${port}/api/restart`);
+      await fetch(`${base()}:${port}/api/restart?exclude=`);
+      assert.deepEqual(asked, ["turn-1", undefined, undefined]);
+    },
+    { restartState: (exclude) => { asked.push(exclude); return { agyTurns: 1, pid: 9, turns: "worker 5s", ...(exclude ? { excluded: 1 } : {}) }; } },
+  );
+});
+
 test("POST /api/shutdown reports 501 when the router supplied no drain hook", async () => {
   await withAdmin(makeCfg(), async ({ port }) => {
     const res = await fetch(`${base()}:${port}/api/shutdown`, { method: "POST" });

@@ -26,6 +26,7 @@ import {
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
+import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
 import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
@@ -781,6 +782,35 @@ test("a compaction while the conversation's turn runs waits for it briefly, then
     assert.match(prompts().at(-2)!.prompt!, /^Summarise the conversation only up to and including your reply that begins "\{/, "the part Claude Code summarises ends before the turn that was running");
   } finally {
     await quick.pool.close();
+  }
+});
+
+test("what agy runs carries its turn's id, which the turn reports, so a restart agy runs can leave its own turn out (2026-12-10)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const previous = process.env[AGY_TURN_ENV];
+  // The router's own environment never passes a stale id on: each process gets its own.
+  process.env[AGY_TURN_ENV] = "from-the-router-env";
+  try {
+    const running = serve(adapter, request(cwd, [user("turn env")]));
+    await new Promise((r) => setTimeout(r, 150));
+    const [turn] = adapter.activeTurns();
+    assert.equal(typeof turn?.id, "string");
+    const first = await running;
+    const seen = (JSON.parse(answer(first.text)) as { turn: string | null }).turn;
+    assert.equal(seen, turn!.id, "agy's environment names the running turn");
+    assert.notEqual(seen, "from-the-router-env");
+    assert.deepEqual(restartReport([turn!], 1, Date.now(), seen!), { agyTurns: 0, pid: 1, turns: "", excluded: 1 });
+    // The next turn of the conversation runs in the same warm process, under the same id.
+    const next = await serve(adapter, request(cwd, [user("turn env"), assistant(answer(first.text)), user("turn env")]));
+    assert.equal((JSON.parse(answer(next.text)) as { turn: string }).turn, seen);
+    // Another conversation's process has its own.
+    const other = await serve(adapter, request(cwd, [user("turn env")]), { who: { session: "s-2" } });
+    assert.notEqual((JSON.parse(answer(other.text)) as { turn: string }).turn, seen);
+  } finally {
+    if (previous === undefined) delete process.env[AGY_TURN_ENV];
+    else process.env[AGY_TURN_ENV] = previous;
+    await pool.close();
   }
 });
 

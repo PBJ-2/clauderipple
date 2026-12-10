@@ -1075,6 +1075,8 @@ export class AntigravityAgentAdapter {
       if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
       if (!replay) label += switched + afterCompaction;
       if (inSession) label = `compaction in the conversation's own session (${label})`;
+      // What agy runs this turn carries this id (`AGY_TURN_ENV`): a restart it runs leaves this turn out.
+      turn.id = session.turnId;
       if (!key) this.pool.hold(session);
       const configured = await session.configure(agyModel, effort, mode, signal);
       if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);

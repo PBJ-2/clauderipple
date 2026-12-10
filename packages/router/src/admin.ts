@@ -56,6 +56,7 @@ import { CredentialPool } from "./pool.ts";
 import { ClaudeAccountAuthPool } from "./providers/anthropic-account-pool.ts";
 import type { ModelHealth, ProviderExhaustion } from "./health.ts";
 import type { Stats } from "./proxy.ts";
+import type { RestartReport } from "./restart-wait.ts";
 import type { RequestLog, RequestRecord } from "./requestlog.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
 import type { WorkerBridge, WorkerOutcomeStatus } from "./providers/antigravity-cli/workers.ts";
@@ -245,8 +246,9 @@ export type AdminDeps = {
    * The Antigravity agent turns in progress, for `GET /api/restart`: `clauderipple restart` waits
    * until there are none before it asks for the drain. `pid` names the process answering, so a
    * restart that waits notices when another one replaced it; `turns` is one phrase for its progress.
+   * `exclude` (`?exclude=<id>`) is the turn a restart run from inside agy belongs to (restart-wait.ts).
    */
-  restartState?: () => { agyTurns: number; pid: number | null; turns: string };
+  restartState?: (exclude?: string) => RestartReport;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -2696,7 +2698,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         return;
       }
       if (pathname === "/api/restart" && method === "GET") {
-        sendJson(res, 200, deps.restartState?.() ?? { agyTurns: 0, pid: null, turns: "" });
+        const exclude = new URL(url, "http://127.0.0.1").searchParams.get("exclude") || undefined;
+        sendJson(res, 200, deps.restartState?.(exclude) ?? { agyTurns: 0, pid: null, turns: "", ...(exclude ? { excluded: 0 } : {}) });
         return;
       }
       if (pathname === "/api/remote" && method === "GET") {

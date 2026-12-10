@@ -7,8 +7,32 @@
 // when that deadline hits is killed without any drain. So `clauderipple restart` waits, before it
 // asks for the drain, polling `GET /api/restart`, which reports these turns.
 
-/** One agy turn in progress: who it serves and since when. */
-export type AgyTurnInfo = { kind: "main" | "worker" | "compaction"; session?: string; provider: string; since: number };
+/**
+ * The variable every `agy acp` process the router starts carries, naming the turn it runs (one
+ * process runs one turn at a time): what agy runs inherits it, so a `clauderipple restart` agy runs
+ * for the person can tell the router which turn is its own (`GET /api/restart?exclude=<id>`) instead
+ * of waiting for itself until the 30-minute cap (2026-12-10).
+ */
+export const AGY_TURN_ENV = "CLAUDERIPPLE_AGY_TURN";
+
+/**
+ * One agy turn in progress: who it serves and since when; `id`, the `AGY_TURN_ENV` value of the
+ * process running it, once it has one.
+ */
+export type AgyTurnInfo = { kind: "main" | "worker" | "compaction"; session?: string; provider: string; since: number; id?: string };
+
+/**
+ * What `GET /api/restart` reports. With `exclude`, the turn whose id it is is left out of the count
+ * and the phrase, and `excluded` says how many were (0 when that turn no longer runs): its own
+ * restart cuts it, so the restart must not wait for it. A router that does not know `exclude` never
+ * sends `excluded`, which is how the CLI tells it apart.
+ */
+export type RestartReport = { agyTurns: number; pid: number | null; turns: string; excluded?: number };
+
+export function restartReport(turns: readonly AgyTurnInfo[], pid: number | null, now: number, exclude?: string): RestartReport {
+  const counted = exclude ? turns.filter((turn) => turn.id !== exclude) : [...turns];
+  return { agyTurns: counted.length, pid, turns: describeTurns(counted, now), ...(exclude ? { excluded: turns.length - counted.length } : {}) };
+}
 
 function age(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

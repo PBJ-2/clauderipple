@@ -555,6 +555,11 @@ async function plainAgent() {
           case "stuck":
             chunk("working");
             break;
+          case "turn env":
+            // What a command agy runs would see of the router's turn id (it inherits agy's environment).
+            chunk(JSON.stringify({ turn: process.env.CLAUDERIPPLE_AGY_TURN ?? null }));
+            setTimeout(() => done(), 300);
+            break;
           case "silent":
             break;
           case "crash":

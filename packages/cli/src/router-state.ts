@@ -18,6 +18,7 @@ import path from "node:path";
 import { ConfigStore, homeDir } from "../../router/src/config.ts";
 import { adminPort } from "../../router/src/admin.ts";
 import { ensureInstallationId, readInstallationId } from "../../router/src/installation-id.ts";
+import { AGY_TURN_ENV } from "../../router/src/restart-wait.ts";
 import { sameHome } from "./ownership.ts";
 import { runtime } from "./runtime.ts";
 
@@ -170,7 +171,14 @@ export type RestartOptions = {
  * "Restarts"): how many run, which process answers (null when it does not say), and the turns as
  * one phrase.
  */
-export type RestartState = { agyTurns: number; pid: number | null; turns: string };
+export type RestartState = {
+  agyTurns: number; pid: number | null; turns: string;
+  /**
+   * This restart runs inside an agy turn (`AGY_TURN_ENV`) that is still running: the router left it out
+   * of `agyTurns`, and the restart will cut it.
+   */
+  self?: true;
+};
 
 /**
  * One look at `GET /api/restart`: the state; "unsupported" when the router does not report turns (a
@@ -202,13 +210,18 @@ export const probeRestart: RestartProbe = (url, timeoutMs) => {
   }
 };
 
-export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart): RestartLook {
-  const state = probe(`${adminUrl(home)}/api/restart`, 3_000);
+/**
+ * `exclude`: the agy turn this restart runs in, when agy runs it (`AGY_TURN_ENV`, set by the router on
+ * every agy process): the router leaves that turn out, since the restart cuts it.
+ */
+export function readRestartState(home: string = homeDir(), probe: RestartProbe = probeRestart, exclude: string | undefined = process.env[AGY_TURN_ENV] || undefined): RestartLook {
+  const state = probe(`${adminUrl(home)}/api/restart${exclude ? `?exclude=${encodeURIComponent(exclude)}` : ""}`, 3_000);
   if (!state) return null;
   // A 200 that is not the router's report of its turns: a router that does not report them.
   if (state === "missing" || typeof state.agyTurns !== "number") return "unsupported";
   const pid = Number(state.pid);
-  return { agyTurns: state.agyTurns, pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
+  const base = { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null, turns: typeof state.turns === "string" ? state.turns : "" };
+  return { agyTurns: state.agyTurns, ...base, ...(typeof state.excluded === "number" && state.excluded > 0 ? { self: true as const } : {}) };
 }
 
 /** The longest `clauderipple restart` waits for Antigravity agent turns before it restarts anyway. */
@@ -257,6 +270,7 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
   let firstPid: number | null | undefined;
   let failures = 0;
   let seen = 0;
+  let toldSelf = false;
   let next: RestartLook | undefined;
   for (;;) {
     const state = next !== undefined ? next : readState();
@@ -285,6 +299,10 @@ export function waitForAgyTurns(readState: () => RestartLook, opts: AgyWaitOptio
     }
     failures = 0;
     const turns = state.agyTurns;
+    if (state.self && !toldSelf) {
+      toldSelf = true;
+      opts.onProgress?.(`this restart runs inside an Antigravity agent turn: it does not wait for that turn, which the restart cuts${turns > 0 ? "; it waits for the others" : ""}`);
+    }
     if (firstPid === undefined) firstPid = state.pid;
     if (firstPid && state.pid && state.pid !== firstPid) {
       opts.onProgress?.("the router was replaced meanwhile (another restart); not restarting it again");

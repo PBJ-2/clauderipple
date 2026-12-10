@@ -7,12 +7,14 @@
 // started with it.
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
 import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
+import { AGY_TURN_ENV } from "../../restart-wait.ts";
 
 /** The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode, `default` for a compaction. */
 export type AgyMode = "auto" | "plan" | "default";
@@ -110,12 +112,15 @@ export class AgySession {
   exited = false;
   readonly exit: Promise<void>;
   private readonly setupMs: number;
+  /** This process's `AGY_TURN_ENV` value: the turn it runs, as what agy runs can name it. */
+  readonly turnId: string;
 
-  private constructor(cwd: string, child: ChildProcess, conn: Connection, setupMs: number) {
+  private constructor(cwd: string, child: ChildProcess, conn: Connection, setupMs: number, turnId: string) {
     this.cwd = cwd;
     this.child = child;
     this.conn = conn;
     this.setupMs = setupMs;
+    this.turnId = turnId;
     this.exit = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) resolve();
       else child.once("exit", () => resolve());
@@ -145,8 +150,10 @@ export class AgySession {
   static async start(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, setupMs = SETUP_TIMEOUT_MS): Promise<AgySession> {
     const { ClientApp, ndJsonStream, PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk");
     signal.throwIfAborted();
+    // One process runs one turn at a time, so its id names the turn running in it (restart-wait.ts).
+    const turnId = randomUUID();
     const child = spawn(cli, ["acp"], {
-      cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      cwd, env: { ...env, [AGY_TURN_ENV]: turnId }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       // Its own process group (POSIX), so a kill stops the tools it started too.
       detached: process.platform !== "win32",
     });
@@ -160,7 +167,7 @@ export class AgySession {
       })
       .onNotification("session/update", ({ params }) => session?.notified(params));
     const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
-    session = new AgySession(cwd, child, conn, setupMs);
+    session = new AgySession(cwd, child, conn, setupMs, turnId);
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
     child.once("error", (error) => conn.close(error));

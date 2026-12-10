@@ -37,7 +37,7 @@ import { syncContextWindows } from "./context-windows.ts";
 import { reconcileIdleCompaction } from "./mod-settings.ts";
 import { applyProcessPriority } from "./process-priority.ts";
 import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
-import { describeTurns } from "./restart-wait.ts";
+import { describeTurns, restartReport } from "./restart-wait.ts";
 
 // Startup timing. Claude Desktop routes *all* its traffic through us in picker mode, so every
 // second before the socket is open is a second the app cannot reach anything (ERR_PROXY_-
@@ -387,10 +387,7 @@ proxy
       image: (req, signal, meta) => proxy.generateImage(req, signal, meta),
       modelCatalog: () => loadModelCatalog(),
       shutdown: () => beginDrain("shutdown requested"),
-      restartState: () => {
-        const turns = proxy.agyTurns();
-        return { agyTurns: turns.length, pid: process.pid, turns: describeTurns(turns, Date.now()) };
-      },
+      restartState: (exclude) => restartReport(proxy.agyTurns(), process.pid, Date.now(), exclude),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {

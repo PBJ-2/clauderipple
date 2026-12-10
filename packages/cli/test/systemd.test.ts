@@ -269,6 +269,44 @@ test("a look at /api/restart tells an older router (404) from a failed look", as
   assert.equal(probeRestart(`http://127.0.0.1:${gone}/api/restart`, 500), null, "nothing answers: a failed look, not an older router");
 });
 
+test("a restart agy runs asks the router to leave its own turn out, waits only for the others, and says the restart cuts it", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-self-"));
+  try {
+    const urls: string[] = [];
+    const look = (report: Record<string, unknown>) => (url: string) => { urls.push(url); return report; };
+    assert.deepEqual(readRestartState(home, look({ agyTurns: 0, pid: 5, turns: "", excluded: 1 }), "turn/1"), { agyTurns: 0, pid: 5, turns: "", self: true });
+    assert.match(urls.at(-1)!, /\/api\/restart\?exclude=turn%2F1$/);
+    assert.deepEqual(readRestartState(home, look({ agyTurns: 1, pid: 5, turns: "main 3s", excluded: 0 }), "turn-1"), { agyTurns: 1, pid: 5, turns: "main 3s" }, "its turn already ended");
+    readRestartState(home, look({ agyTurns: 0, pid: 5, turns: "" }), undefined);
+    assert.match(urls.at(-1)!, /\/api\/restart$/, "outside agy no exclude is sent");
+    // The variable agy's processes carry is what it reads by default.
+    const previous = process.env.CLAUDERIPPLE_AGY_TURN;
+    process.env.CLAUDERIPPLE_AGY_TURN = "turn-env";
+    try {
+      readRestartState(home, look({ agyTurns: 0, pid: 5, turns: "", excluded: 1 }));
+      assert.match(urls.at(-1)!, /\?exclude=turn-env$/);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDERIPPLE_AGY_TURN;
+      else process.env.CLAUDERIPPLE_AGY_TURN = previous;
+    }
+    // Another turn runs, then ends: the restart waits for it alone, then restarts, having said once that it cuts its own.
+    const said: string[] = [];
+    const looks = [{ agyTurns: 1, pid: 5, turns: "worker 40s", excluded: 1 }, { agyTurns: 1, pid: 5, turns: "worker 42s", excluded: 1 }, { agyTurns: 0, pid: 5, turns: "", excluded: 1 }];
+    let restarted = 0;
+    const result = restartRouter({ onProgress: (m) => said.push(m), home }, {
+      readState: () => readRestartState(home, () => looks.shift()!, "turn-1"),
+      restart: () => { restarted++; return "drained"; },
+      agyWait: virtualWait(),
+    });
+    assert.deepEqual([result, restarted, looks.length], ["drained", 1, 0]);
+    assert.equal(said.filter((m) => /runs inside an Antigravity agent turn/.test(m)).length, 1);
+    assert.match(said[0]!, /^this restart runs inside an Antigravity agent turn: it does not wait for that turn, which the restart cuts; it waits for the others$/);
+    assert.ok(said.some((m) => /waiting for 1 Antigravity agent turn\(s\).*worker 40s/.test(m)));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("an older router's 404 or unrecognised 200 restarts without waiting, saying why; only a failed look is retried", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-restart-look-"));
   try {

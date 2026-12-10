@@ -2979,7 +2979,19 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   from before the endpoint is restarted without waiting, saying so: a 404, or a 200 that is not its
   report (2026-12-10: 0.12.75 answers any unknown GET with its dashboard page, and the CLI of that day
   took it for three failed looks and refused to restart; non-JSON → `probeRestart` "missing", JSON
-  without a numeric `agyTurns` → `readRestartState` "unsupported"). A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
+  without a numeric `agyTurns` → `readRestartState` "unsupported"). **A restart agy runs (2026-12-10)**
+  — the person asks agy to run `clauderipple restart` — used to wait for its own turn, which cannot
+  end while its command waits, until the 30-minute cap. Every `agy acp` process the router starts
+  carries `CLAUDERIPPLE_AGY_TURN=<uuid>` (`AGY_TURN_ENV`, set after `agyEnvironment`'s deny-list, so the
+  router's own environment never passes one on); one process runs one turn at a time, so the id names
+  the running turn, which records it (`AgyTurnInfo.id`). What agy runs inherits it (measured live on
+  agy 1.5.27, Gemini 4 Hydrogen: `printenv CLAUDERIPPLE_AGY_TURN` in an `auto`-mode command printed the
+  process's id). The CLI sends it as `GET /api/restart?exclude=<id>`; the router leaves that turn out of
+  `agyTurns` and `turns` and adds `excluded` (how many it left out; `restartReport`), and the CLI says
+  once "this restart runs inside an Antigravity agent turn: it does not wait for that turn, which the
+  restart cuts; it waits for the others", waits for the others only, and restarts. An agy process a
+  router from before this started has no id, so the first restart after upgrading from such a router
+  still waits for itself (`--force` does not). A shutdown request itself (SIGTERM/SIGINT, `POST /api/shutdown`) **drains at
   once** and only logs the agy turns it may cut: a router-side wait (tried in 74340b02) was killed
   undrained by installers that stop the router on their own deadline — the macOS installer's bootout
   (launchd `ExitTimeOut` 120 s), the Windows installer's shutdown request with a hard stop at 100 s
