@@ -1997,8 +1997,10 @@ export class AntigravityAgentAdapter {
           },
         };
         this.pool.questions.set(questionKey, pending);
-        // A turn waiting on the person lets a graceful restart go ahead; a task card's result comes at once.
-        turn.waiting = !auto;
+        // A turn waiting on the person (a question, plan or permission card) lets a graceful restart go
+        // ahead; a task card's result comes at once. A relayed call is work in flight: Claude Code is running
+        // the app's tool and agy's call waits on it, so a restart waits for it too (red-team 2026-12-10).
+        turn.waiting = !auto && !asked.relay;
         const waitMs = auto ? this.timings.taskCardMs : this.timings.questionMs;
         const deadline = setTimeout(() => void pending.abandon(auto ? `no result for the task card in ${Math.round(waitMs / 1000)} s` : `no answer in ${Math.round(waitMs / 60_000)} min`, true), waitMs);
         // agy's prompt ended while the question is open (agy crashed or exited): no prompt is left for the

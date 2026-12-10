@@ -14,6 +14,7 @@ import { offeredTools } from "../src/providers/antigravity-cli/cards.ts";
 import { isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
 import { compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
+import { restartReport } from "../src/restart-wait.ts";
 import type { ProviderModel } from "../src/config.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-relay-"));
@@ -189,7 +190,9 @@ test("round trip: agy's call goes out as Claude Code's own tool call, its result
     assert.deepEqual(use.input, { session_id: "local_target", message: "hello 1" });
     assert.equal(stopReason(card.text), "tool_use");
     assert.match(card.outcome.note!, /agy's send_to_session call \(mcp__ccd_session_mgmt__send_message\) sent to Claude Code/);
-    assert.deepEqual([...pool.turns].map((turn) => turn.waiting), [true]);
+    // Claude Code is running the app's tool and agy's call waits on it: an active turn a restart waits for.
+    assert.deepEqual([...pool.turns].map((turn) => !!turn.waiting), [false]);
+    assert.equal(restartReport([...pool.turns], 1, Date.now()).agyTurns, 1);
     const history = [user("relay send"), cardMessage(card.text), result(use.id, DELIVERED)];
     const rest = await serve(adapter, request(cwd, history));
     assert.equal(answer(rest.text), "perm=yes relay: ok :: Delivery: delivered (the conversation has started on it). message_id: m-123");

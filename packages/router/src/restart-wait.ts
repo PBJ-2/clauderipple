@@ -22,8 +22,9 @@ export const AGY_TURN_ENV = "CLAUDERIPPLE_AGY_TURN";
 export type AgyTurnInfo = {
   kind: "main" | "worker" | "compaction"; session?: string; provider: string; since: number; id?: string;
   /**
-   * Set while the turn waits for the person to answer agy's question in Claude Code's card (2026-12-10):
-   * agy is not working, and nobody may answer for up to 30 minutes.
+   * Set while the turn waits for the person to answer agy's question, plan or permission card in Claude
+   * Code (2026-12-10): agy is not working, and nobody may answer for up to 30 minutes. Never set for a
+   * call of agy's to the Claude app's tools: Claude Code is running it and agy's turn goes on after it.
    */
   waiting?: boolean;
 };
