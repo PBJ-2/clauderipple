@@ -135,6 +135,25 @@ const UNREAD = "The app answered in a form the router does not pass on; the call
 const STARTED_HEAD = "Started session \"";
 const STARTED = /\(session_id: (local_[\w-]{1,94})(?:, name: ([a-z0-9-]{1,40}))?\)\. It runs on its own; you get a note here when its turn ends\./g;
 
+/** A new session's id as the app writes it (`desktop-create.ts`). */
+const LOCAL_ID = /^local_[\w-]{1,94}$/;
+
+/**
+ * start_session's answer without the app's one success sentence (another wording of a later app, two
+ * sentences, an answer in JSON). The app's prose around a start is written to its own model (where the
+ * note arrives, how long to answer, what to tell the user), and a title quoted in it is the caller's
+ * words, so no prose is passed, as for the other tools' unknown shapes (red-team round 2, 2026-12-10).
+ * What is usable is structured: an id in a JSON answer's `session_id` / `sessionId` field, with its
+ * `name`. Nothing of the kind: only that the app reports the start.
+ */
+function startedFallback(text: string): string {
+  const parsed = leadingJson(text)?.value;
+  const fields = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  const id = [fields.session_id, fields.sessionId].find((value): value is string => typeof value === "string" && LOCAL_ID.test(value));
+  const name = typeof fields.name === "string" && /^[a-z0-9-]{1,40}$/.test(fields.name) ? fields.name : undefined;
+  return `The app reports the session was started${id ? ` (session_id: ${id}${name ? `, name: ${name}` : ""})` : ""}.`;
+}
+
 const ARTIFACT_FIELDS =["slug", "version", "url", "title", ["read", "shared_with"], "appliedOver", "seq"] as const;
 
 const TOOLS: readonly RelayTool[] = [
@@ -274,7 +293,8 @@ const TOOLS: readonly RelayTool[] = [
       const task = body(args.task);
       const background = body(args.background);
       if (!title || !task || !background) return { error: "`title`, `task` and `background` are required." };
-      if (background.length < 80) return { error: "`background` must be at least 80 characters." };
+      // Passed as written, but blank space is no background: the minimum counts what is left trimmed.
+      if (background.trim().length < 80) return { error: "`background` must be at least 80 characters." };
       const folder = str(args.folder);
       return { real, input: { initiation: "user_asked", title: title.slice(0, 60), prompt: task, background, context: "fresh", ...(folder ? { cwd: folder } : {}) } };
     },
@@ -283,10 +303,9 @@ const TOOLS: readonly RelayTool[] = [
       // "<title>" (session_id: local_…[, name: …]). It runs on its own; you get a note here when its turn
       // ends.` The title is the caller's words and may itself hold `session_id: local_…`, so only the id
       // followed by the app's whole closing phrase counts, once (red-team 2026-12-10). Anything else is
-      // the tool's text as it is.
-      if (!text.startsWith(STARTED_HEAD)) return cut(text);
-      const found = [...text.matchAll(STARTED)];
-      if (found.length !== 1) return cut(text);
+      // never passed as it is (red-team round 2): only a structured id (`startedFallback`).
+      const found = text.startsWith(STARTED_HEAD) ? [...text.matchAll(STARTED)] : [];
+      if (found.length !== 1) return startedFallback(text);
       const [match] = found as [RegExpExecArray];
       const before = text.slice(STARTED_HEAD.length, match.index);
       const title = before.endsWith("\" ") ? before.slice(0, -2) : undefined;
