@@ -19,6 +19,7 @@
 
 import path from "node:path";
 import fs from "node:fs";
+import type { Deliverables } from "./deliverables.ts";
 
 /** The longest stretch a possible link may hold back; a longer candidate is plain text. */
 const LIMIT = 2048;
@@ -37,8 +38,11 @@ export class LinkRewriter {
   private prev = "\n";
   private readonly win: boolean;
   private readonly roots: string[];
+  /** Where a link to one of agy's brain-folder files is copied so the Claude app can open it (deliverables.ts). */
+  private readonly deliverables: Deliverables | undefined;
 
-  constructor(cwd: string) {
+  constructor(cwd: string, deliverables?: Deliverables) {
+    this.deliverables = deliverables;
     this.win = /^[A-Za-z]:[\\/]/.test(cwd);
     const roots = [cwd];
     try {
@@ -132,6 +136,12 @@ export class LinkRewriter {
         while (e < n && buf[e] === "`") e++;
         if (e === n && !final) { hold(i); break; }
         const len = e - i;
+        if (this.span === 0) {
+          // A code span that is only a path to a file the app cannot open: a link to its copy.
+          const span = this.pathSpan(buf, e, len, final);
+          if (span.kind === "hold") { hold(i); break; }
+          if (span.kind === "ok") { emit(span.text); i = span.end; continue; }
+        }
         if (this.span === 0) this.span = len;
         else if (len === this.span) this.span = 0;
         emit(buf.slice(i, e));
@@ -273,8 +283,35 @@ export class LinkRewriter {
     // A label that is the target itself (also in backticks) reads as the new path.
     const label = buf.slice(i + 1, j);
     const core = /^`([^`]*)`$/.exec(label)?.[1] ?? label;
-    const shown = core === dest || core === target.full ? (core === label ? target.rel : `\`${target.rel}\``) : label;
+    const named = target.label ?? target.rel;
+    const shown = core === dest || core === target.full ? (core === label ? named : `\`${named}\``) : label;
     return { kind: "ok", end, text: `[${shown}](${href}${buf.slice(destEnd, end)}` };
+  }
+
+  /**
+   * A code span opened by `len` backticks ending at `start` whose whole content is an absolute path or
+   * a file:// URL of a file outside the folder that the deliverables copy (`relative`'s `label`): agy
+   * names a file it made that way too. It becomes `` [`name`](copy) ``. Any other span is left alone,
+   * including a path inside the folder (as before).
+   */
+  private pathSpan(buf: string, start: number, len: number, final: boolean): Parsed {
+    if (!this.deliverables) return NONE;
+    const n = buf.length;
+    let k = start;
+    while (k < n && buf[k] !== "`" && buf[k] !== "\n") k++;
+    const content = buf.slice(start, k);
+    const looks = /^(?:\/|[A-Za-z]:[\\/]|file:\/\/)/.test(content) || (!final && k === n && /^(?:|[A-Za-z]:?|[A-Za-z]:[\\/]?|f|fi|fil|file|file:|file:\/?)$/.test(content));
+    if (!looks) return NONE;
+    if (k >= n) return final || n - start > LIMIT ? NONE : HOLD;
+    if (buf[k] === "\n") return NONE;
+    let e = k;
+    while (e < n && buf[e] === "`") e++;
+    if (e === n && !final) return HOLD;
+    if (e - k !== len) return NONE;
+    const target = this.relative(content);
+    if (!target?.label) return NONE;
+    const href = hrefOf(target.rel);
+    return href ? { kind: "ok", end: e, text: `[\`${target.label}\`](${href})` } : NONE;
   }
 
   /** `<file://…>`: the URL in angle brackets, a link of its own kind. */
@@ -308,7 +345,7 @@ export class LinkRewriter {
     const target = this.relative(url);
     const href = target ? hrefOf(target.rel) : undefined;
     if (!target || !href) return { kind: "ok", end, text: original };
-    const label = target.rel.replace(/[[\]\\]/g, "\\$&");
+    const label = (target.label ?? target.rel).replace(/[[\]\\]/g, "\\$&");
     return { kind: "ok", end, text: `[${label}](${href})` };
   }
 
@@ -317,7 +354,7 @@ export class LinkRewriter {
    * `:line`, `:line:col` and `#fragment` kept), else undefined. `full` is the target decoded, as agy
    * wrote the path and the suffix.
    */
-  private relative(target: string): { rel: string; full: string } | undefined {
+  private relative(target: string): { rel: string; full: string; label?: string } | undefined {
     let s = target.trim();
     let url = false;
     if (/^file:\/\//i.test(s)) {
@@ -345,13 +382,23 @@ export class LinkRewriter {
     const lib = this.win ? path.win32 : path.posix;
     if (this.win !== /^[A-Za-z]:/.test(file)) return undefined;
     const abs = lib.normalize(file);
-    for (const root of this.roots) {
-      const rel = lib.relative(root, abs);
-      if (!rel || rel === ".." || rel.startsWith(`..${lib.sep}`) || lib.isAbsolute(rel)) continue;
-      const slashed = this.win ? rel.replaceAll("\\", "/") : rel;
-      return { rel: `${slashed}${line}${hash}`, full: `${file}${line}${hash}` };
-    }
-    return undefined;
+    const inRoot = (target: string): string | undefined => {
+      for (const root of this.roots) {
+        const rel = lib.relative(root, target);
+        if (!rel || rel === ".." || rel.startsWith(`..${lib.sep}`) || lib.isAbsolute(rel)) continue;
+        return this.win ? rel.replaceAll("\\", "/") : rel;
+      }
+      return undefined;
+    };
+    const rel = inRoot(abs);
+    if (rel !== undefined) return { rel: `${rel}${line}${hash}`, full: `${file}${line}${hash}` };
+    // One of agy's own files (its brain folder), which the app cannot open there: linked as its copy in a
+    // folder the app opens. A copy inside the folder (the git-ignored fallback) is relative like any file.
+    const copy = this.deliverables?.copy(abs);
+    if (!copy) return undefined;
+    const copyRel = inRoot(copy);
+    const shown = copyRel ?? (this.win ? copy.replaceAll("\\", "/") : copy);
+    return { rel: `${shown}${line}${hash}`, full: `${file}${line}${hash}`, label: `${copyRel ?? lib.basename(copy)}${line}` };
   }
 }
 

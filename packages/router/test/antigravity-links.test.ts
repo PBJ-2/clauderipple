@@ -193,3 +193,114 @@ test("a Windows folder: file:///C:/… and C:\\… paths inside it become relati
   assert.equal(whole("[a](file:///C:/Users/me/other/a.ts)", cwd), "[a](file:///C:/Users/me/other/a.ts)");
   assert.equal(whole("[a](/Users/me/proj/a.ts)", cwd), "[a](/Users/me/proj/a.ts)");
 });
+
+// ---- agy's deliverables: a link to its brain folder becomes a link to a copy the app can open ------
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Deliverables, DELIVERABLE_MAX_BYTES, deliverablesFor, scratchpadDir, withoutDeliverablePaths } from "../src/providers/antigravity-cli/deliverables.ts";
+
+function deliverableRig() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-deliv-")));
+  const brain = path.join(root, ".gemini", "antigravity-cli", "brain");
+  const conv = path.join(brain, "0f1e2d3c-aaaa-4bbb-8ccc-123456789abc");
+  const cwd = path.join(root, "proj");
+  const scratch = path.join(root, "scratchpad");
+  for (const dir of [conv, cwd, scratch]) fs.mkdirSync(dir, { recursive: true });
+  return { root, brain, conv, cwd, scratch, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+test("a link to a local file outside the session's folders links its copy in the scratchpad; one inside the folder is unchanged", () => {
+  const r = deliverableRig();
+  try {
+    const home = path.join(r.root, "home");
+    fs.mkdirSync(home);
+    const shot = path.join(r.conv, "vip_real_01_phone_wide.png");
+    fs.writeFileSync(shot, "PNG-1");
+    fs.writeFileSync(path.join(r.cwd, "a.md"), "inside");
+    const copies = new Deliverables(path.join(r.scratch, "agy-deliverables"), { openable: [r.scratch], home });
+    const copy = path.join(r.scratch, "agy-deliverables", "vip_real_01_phone_wide.png");
+    const say = (text: string, cut = 7) => {
+      const links = new LinkRewriter(r.cwd, copies);
+      const parts: string[] = [];
+      for (let i = 0; i < text.length; i += cut) parts.push(links.feed(text.slice(i, i + cut)));
+      return parts.join("") + links.flush();
+    };
+    assert.equal(say(`Here: ![phone](${shot}) and [notes](${path.join(r.cwd, "a.md")}).`), `Here: ![phone](${copy}) and [notes](a.md).`);
+    assert.equal(fs.readFileSync(copy, "utf8"), "PNG-1", "the copy is there");
+    assert.equal(say(`file://${shot}`), `[vip_real_01_phone_wide.png](${copy})`, "a bare file:// URL too");
+    assert.equal(say(`<file://${shot}>`), `[vip_real_01_phone_wide.png](${copy})`, "an autolink");
+    assert.equal(say(`[${shot}](file://${shot})`), `[vip_real_01_phone_wide.png](${copy})`);
+    assert.equal(say(`Saved to \`${shot}\`.`), `Saved to [\`vip_real_01_phone_wide.png\`](${copy}).`, "a path in backticks");
+    assert.equal(say(`Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`), `Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`, "other code spans as they are");
+    // Not keyed on agy's brain folder: a file in any other folder outside the session is copied too.
+    const elsewhere = path.join(r.root, "Downloads", "report.md");
+    fs.mkdirSync(path.dirname(elsewhere));
+    fs.writeFileSync(elsewhere, "REPORT");
+    assert.equal(say(`[report](${elsewhere})`), `[report](${path.join(r.scratch, "agy-deliverables", "report.md")})`);
+    assert.equal(fs.readFileSync(path.join(r.scratch, "agy-deliverables", "report.md"), "utf8"), "REPORT");
+    // A file the app opens already (the scratchpad) is linked as it is.
+    const own = path.join(r.scratch, "notes.md");
+    fs.writeFileSync(own, "n");
+    assert.equal(say(`[n](${own})`), `[n](${own})`);
+    // The source changed: copied again. Another file of the same name keeps the first copy's name free.
+    fs.writeFileSync(shot, "PNG-2-longer");
+    say(`[x](${shot})`);
+    assert.equal(fs.readFileSync(copy, "utf8"), "PNG-2-longer");
+    const other = path.join(r.brain, "another-conversation", "vip_real_01_phone_wide.png");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.writeFileSync(other, "OTHER");
+    const named = /\]\(([^)]+)\)/.exec(say(`[y](${other})`))![1]!;
+    assert.match(path.basename(named), /^vip_real_01_phone_wide-[0-9a-f]{8}\.png$/);
+    assert.equal(fs.readFileSync(named, "utf8"), "OTHER");
+    assert.equal(fs.readFileSync(copy, "utf8"), "PNG-2-longer", "not clobbered");
+    // Never copied: secret places, key files, a link (even to a plain file), a directory, a missing or too large file.
+    const secrets = [
+      path.join(home, ".ssh", "id_ed25519"), path.join(home, "Library", "Keychains", "login.keychain-db"),
+      path.join(home, "Documents", "앱 키 보관", "x", "key.json"), path.join(home, ".clauderipple", "config.json"),
+      path.join(r.root, "app", ".env"), path.join(r.root, "app", ".env.local"), path.join(r.root, "app", "AuthKey.p8"),
+      path.join(r.root, "app", "cert.pem"), path.join(r.root, "app", "release.jks"), path.join(r.root, "app", "a.p12"), path.join(r.root, "app", "tls.key"),
+    ];
+    for (const file of secrets) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "secret");
+    }
+    const link = path.join(r.conv, "link.txt");
+    fs.symlinkSync(elsewhere, link);
+    const big = path.join(r.conv, "big.bin");
+    fs.writeFileSync(big, "");
+    fs.truncateSync(big, DELIVERABLE_MAX_BYTES + 1);
+    for (const target of [...secrets, link, r.conv, path.join(r.conv, "missing.png"), big]) assert.equal(say(`[z](${target})`), `[z](${target})`, target);
+    const copied = fs.readdirSync(path.join(r.scratch, "agy-deliverables")).filter((name) => !name.startsWith(".")).sort();
+    assert.deepEqual(copied, ["report.md", "vip_real_01_phone_wide.png", path.basename(named)].sort());
+  } finally {
+    r.done();
+  }
+});
+
+test("the scratchpad is read from Claude Code's environment text only; without one, the git-ignored cwd folder or nothing", () => {
+  const r = deliverableRig();
+  try {
+    const env = `# Environment\n - Primary working directory: ${r.cwd}\n - Scratchpad directory: ${r.scratch} — always use it for temporary files`;
+    assert.equal(scratchpadDir([env]), r.scratch);
+    assert.equal(scratchpadDir([` - Scratchpad directory: ${r.scratch}`]), r.scratch);
+    assert.equal(scratchpadDir([" - Scratchpad directory: /does/not/exist"]), undefined);
+    assert.equal(scratchpadDir(["nothing here"]), undefined);
+    assert.equal(deliverablesFor([env], r.cwd)?.dest, path.join(r.scratch, "agy-deliverables"));
+    const shot = path.join(r.conv, "x.png");
+    fs.writeFileSync(shot, "X");
+    // No scratchpad, a folder git does not ignore: the link is left as it is.
+    assert.equal(deliverablesFor([], r.cwd)?.copy(shot), undefined);
+    // Git-ignored: the copy goes there, and the link is relative like any file in the folder.
+    fs.writeFileSync(path.join(r.cwd, ".gitignore"), ".agy-artifacts/\n");
+    execFileSync("git", ["init", "-q", r.cwd]);
+    const links = new LinkRewriter(r.cwd, deliverablesFor([], r.cwd));
+    assert.equal(links.feed(`[x](${shot})`) + links.flush(), "[x](.agy-artifacts/x.png)");
+    // agy is told only the copy's name, never the scratchpad.
+    assert.equal(withoutDeliverablePaths(`See ![p](${r.scratch}/agy-deliverables/x.png) and file://${r.scratch}/agy-deliverables/y.md`), "See ![p](x.png) and y.md");
+  } finally {
+    r.done();
+  }
+});

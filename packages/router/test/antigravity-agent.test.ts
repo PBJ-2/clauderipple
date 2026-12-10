@@ -1773,6 +1773,32 @@ test("a silent turn whose finished answer is in agy's transcript ends normally w
   }
 });
 
+test("a deliverable agy linked in its brain folder is linked as its copy in the session's scratchpad, which agy is never told", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(root, "scratch-")));
+  try {
+    const json = request(cwd, [user("deliverable")], { stream: true });
+    (json.system as { type: string; text: string }[]).push({ type: "text", text: ` - Scratchpad directory: ${scratch} — always use it for temporary files` });
+    const served = await serve(adapter, json);
+    assert.equal(served.status, 200, served.text);
+    const copy = path.join(scratch, "agy-deliverables", "vip_real_01_phone_wide.png");
+    assert.equal(answer(served.text), `Done: ![phone](${copy})`);
+    assert.equal(fs.readFileSync(copy, "utf8"), "PNG");
+    // Replayed later, agy hears the file's name, never the scratchpad.
+    const replay = request(cwd, [user("deliverable"), assistant(answer(served.text)), user("what next")]);
+    const binding = conversationKey("agy", "main\0s-1");
+    pool.store.update(binding, pool.store.get(binding)!.agySessionId, { historyDigest: "lost" });
+    await serve(adapter, replay);
+    const told = JSON.stringify(agyLog());
+    assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png\)/);
+    assert.ok(!told.includes(scratch), "the scratchpad never reaches agy");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("a recovered answer whose file link was rewritten as it streamed adds only its unsent part", async () => {
   const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();

@@ -30,6 +30,7 @@ import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait, type TaskBook } from "./pool.ts";
 import { LinkRewriter } from "./links.ts";
+import { deliverablesFor, type Deliverables } from "./deliverables.ts";
 import { stepLine, thoughtStep, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
@@ -42,7 +43,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -283,9 +284,12 @@ class Reply {
   /** Told the turn's current step as each progress line goes out, and null once the step is over (its tool settled, or agy writes its answer). */
   onStep: ((live: { line: string; step?: StepInfo } | null) => void) | undefined;
 
-  /** `linkRoot`: the turn's folder, which the links of the answer's text are made relative to. */
-  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void, linkRoot?: string) {
-    this.links = linkRoot ? new LinkRewriter(linkRoot) : undefined;
+  /**
+   * `linkRoot`: the turn's folder, which the links of the answer's text are made relative to;
+   * `deliverables`: where a link to one of agy's own brain-folder files is copied (deliverables.ts).
+   */
+  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void, linkRoot?: string, deliverables?: Deliverables) {
+    this.links = linkRoot ? new LinkRewriter(linkRoot, deliverables) : undefined;
     this.res = res;
     this.stream = stream;
     this.model = model;
@@ -1807,7 +1811,11 @@ export class AntigravityAgentAdapter {
     const opened = (): void => this.log.warn(`agy ${this.name}: no output in ${Math.round(this.timings.holdMs / 1000)} s; opening the stream, so a later failure can no longer go to a fallback`);
     // The answer's links into the folder are written the way Claude's are (relative); a compaction's summary is not an answer.
     const linkRoot = compaction ? undefined : cwd;
-    let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
+    // agy's deliverables (local files outside the folders the app opens) are linked as copies the Claude app
+    // can open: in the session's scratchpad as Claude Code's environment section names it (read here only,
+    // never told to agy).
+    const deliverables = linkRoot ? deliverablesFor(systemTexts(json.system, json.messages), linkRoot) : undefined;
+    let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables);
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
@@ -2666,7 +2674,7 @@ export class AntigravityAgentAdapter {
         res.on("close", onClose);
         signal = answering.signal;
         signal.addEventListener("abort", onTurnDisconnect, { once: true });
-        reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot);
+        reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables);
         reply.startInput = shownUsage(current.used, "", before + handedAll, 0).ctx;
         // The continuation's fresh input is what this request steers in (below), not the turn's prompt again.
         handedSince = 0;

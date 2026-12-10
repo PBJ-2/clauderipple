@@ -1323,6 +1323,15 @@ async function plainAgent() {
             })();
             break;
           }
+          case "deliverable": {
+            // agy saves an image it made into its brain folder and links it in its answer (2026-12-11, saju-app).
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "vip_real_01_phone_wide.png"), "PNG");
+            chunk(`Done: ![phone](${path.join(dir, "vip_real_01_phone_wide.png")})`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
           case "finished silently":
           case "finished silently with a link": {
             // agy records its finished answer in its brain transcript (a background task still RUNNING),

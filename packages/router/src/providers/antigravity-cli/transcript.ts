@@ -13,6 +13,7 @@ import path from "node:path";
 import type { StepInfo } from "./progress.ts";
 import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId, planVerdict } from "./cards.ts";
+import { withoutDeliverablePaths } from "./deliverables.ts";
 import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
@@ -1259,7 +1260,8 @@ export function transcript(turns: readonly Turn[], max = REPLAY_MAX_CHARS): stri
   let size = 0;
   for (let i = turns.length - 1; i >= 0; i--) {
     const label = `${turns[i]!.role === "user" ? "User" : "Assistant"}: `;
-    const text = turns[i]!.text;
+    // A deliverable's copy is linked in the Claude app's scratchpad; agy is told only its name.
+    const text = withoutDeliverablePaths(turns[i]!.text);
     if (size + label.length + text.length + 2 <= max) {
       lines.unshift(label + text);
       size += label.length + text.length + 2;
@@ -1297,6 +1299,16 @@ export function compactionPrompt(history: readonly Turn[], personal?: string, fi
 function textOfSystem(system: unknown): string {
   if (typeof system === "string") return system;
   return Array.isArray(system) ? system.map((block: Block) => (typeof block?.text === "string" ? block.text : "")).join("\n") : "";
+}
+
+/** Claude Code's own system text of a request: its system prompt, then its environment messages (newest first). Never the person's words. */
+export function systemTexts(system: unknown, messages?: unknown): string[] {
+  const list = Array.isArray(messages) ? messages as unknown[] : [];
+  const texts = [textOfSystem(system)];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (isContextMessage(list[i])) texts.push(blocksOf((list[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
+  }
+  return texts;
 }
 
 // Claude Code 2.1.339's session-title request: its system prompt opens "You are naming a coding session
