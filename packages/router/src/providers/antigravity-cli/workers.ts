@@ -741,7 +741,7 @@ const WORKER_MCP_INSTRUCTIONS_REST = [
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
   "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running even after your turn ends.",
-  "When a worker finishes, its report comes to you as a new message, so you may tell the person what is under way and end your turn, or go on with other work. Call `wait_workers` with the `job_ids` only when you need a report before you can continue.",
+  "When a worker finishes, its report comes to you as a new message, so do not wait for it: tell the person what is under way and end your turn, or go on with other work. Call `wait_workers` with the `job_ids` only when you cannot continue without a report.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
@@ -885,7 +885,7 @@ function formatWaitResults(results: readonly WorkerWaitResult[]): { text: string
     if (r.kind === "done") return formatOutcome(r.spec, r.outcome);
     if (r.kind === "running") {
       const secs = Math.max(1, Math.round(r.elapsedMs / 1000));
-      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running in the background. Its report comes to you as a message when it finishes, so you may go on with other work or end your turn now. To wait for it here instead, call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)}.`;
+      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running in the background. Its report will come to you as a new message when it finishes, so there is no need to wait: if you have nothing else to do now, tell the person what is under way and end your turn. Call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)} only if you cannot continue without its report.`;
     }
     return `[${r.jobId}] (status: missing)\nNo active or uncollected worker found with this job_id in the current session.`;
   });

@@ -887,10 +887,11 @@ type SteerHost = {
 };
 
 /** A main turn's view of its session's workers (`SteerHost.workers`). */
-function workerFeed(bridge: WorkerBridge, session: string): NonNullable<SteerHost["workers"]> {
+function workerFeed(bridge: WorkerBridge, session: string, told: readonly string[] = []): NonNullable<SteerHost["workers"]> {
   return {
     listen: (heard) => bridge.listen(session, heard),
-    due: (except) => bridge.dueForSteer(session, except),
+    // Never the reports this turn's own task tells (a notification turn): agy has them in its prompt.
+    due: (except) => bridge.dueForSteer(session, new Set([...except, ...told])),
     delivered: (jobs) => bridge.delivered(session, jobs),
   };
 }
@@ -1990,7 +1991,7 @@ export class AntigravityAgentAdapter {
           return cut ? { cut } : undefined;
         },
         released: (reason) => { if (!turnWorkers.signal.aborted) turnWorkers.abort(reason); },
-        ...(this.workers && work.who.session ? { workers: workerFeed(this.workers, work.who.session) } : {}),
+        ...(this.workers && work.who.session ? { workers: workerFeed(this.workers, work.who.session, "notified" in work ? work.notified : undefined) } : {}),
       };
     };
     /** The calls already reported on the rows of earlier requests of this turn (a question's card). */
@@ -3409,8 +3410,6 @@ export class AntigravityAgentAdapter {
     const unlistenWorkers = steering?.workers?.listen(() => events.push({ workers: true }));
     /** The workers whose reports this prompt steered into agy already (delivered once agy has them). */
     const steeredWorkers = new Set<string>();
-    // Reports that ended before this turn and were not given yet go with its first step too.
-    if (steering?.workers?.due(steeredWorkers)) events.push({ workers: true });
     /** Whether a client that leaves now may hold the turn for "send now" (once per request). */
     let mayHold = true;
     // The tool whose line the band's live step currently shows; any other step replaces it.

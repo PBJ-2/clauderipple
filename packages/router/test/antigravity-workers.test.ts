@@ -335,7 +335,7 @@ test("background workers (2026-12-11): agy ends its turn while two run; both rep
     t1 = await serve(adapter, { ...makeRequest(dir, ""), messages: first }, { who });
     assert.equal(t1.outcome.status, 200);
     assert.match(t1.text, /\[UI check\] \(status: running/);
-    assert.match(t1.text, /its report comes to you as a message when it finishes/i);
+    assert.match(t1.text, /its report will come to you as a new message when it finishes, so there is no need to wait/i);
     assert.equal(claimed.length, 2);
     await new Promise((r) => setTimeout(r, 100));
     assert.ok(bridge.hasInflight("s-bg"), "agy's turn ended; the workers run on");
@@ -369,7 +369,10 @@ test("background workers (2026-12-11): agy ends its turn while two run; both rep
     const t2 = await serve(adapter2, { ...makeRequest(dir, ""), messages: [...first, { role: "assistant", content: t1.text }, { role: "user", content: framed }] }, { who });
     assert.equal(t2.outcome.status, 200, t2.text);
     assert.match(t2.outcome.note ?? "", /continuing resumed session/);
-    const told = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string; sessionId?: string }).filter((e) => e.prompt !== undefined);
+    const logged = fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { prompt?: string; sessionId?: string; steered?: string });
+    // Its own reports are never steered into it again (real agy 2026-12-11: that ended the turn empty).
+    assert.ok(!logged.some((e) => e.steered !== undefined), "no steer in the notification turn");
+    const told = logged.filter((e) => e.prompt !== undefined);
     assert.equal(new Set(told.map((e) => e.sessionId)).size, 1, "one agy session");
     assert.equal(told.at(-1)!.prompt, "Worker 'UI check' finished (completed): UI is fine\n\nWorker 'API check' finished (failed): API broke");
     assert.equal(bridge2.poll("s-bg").deliver, undefined, "delivered: not offered again");
