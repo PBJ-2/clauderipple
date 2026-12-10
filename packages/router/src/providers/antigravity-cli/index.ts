@@ -933,10 +933,11 @@ export class AntigravityAgentAdapter {
     /** The turn's model calls in agy's conversation database, read from just before the prompt. */
     let watch: AgyCallWatch | undefined;
     /**
-     * An in-session compaction: the record before it, the chain digest of what it summarises, and
-     * whether that is only an older part of what the session holds.
+     * An in-session compaction: the record before it, the chain digest of what it summarises, whether
+     * that is only an older part of what the session holds, and how many of the session's messages
+     * follow that part.
      */
-    let compactFrom: { prior: Binding; base: string; partial: boolean } | undefined;
+    let compactFrom: { prior: Binding; base: string; partial: boolean; after: number } | undefined;
     /** Agy's calls as the turn's own row reports them: the count and totals, and an unaccounted rest as its usage. */
     const reported = (calls: CallSummary | undefined, total?: RequestUsage): Pick<AgyOutcome, "calls" | "usage"> => {
       if (!calls) return total ? { usage: total } : {};
@@ -1046,7 +1047,9 @@ export class AntigravityAgentAdapter {
           inSession = true;
           continuing = true;
           key = lockKey;
-          compactFrom = { prior: bound, base, partial: !!bound.chain && bound.chain.at(-1) !== base };
+          // The chain's links are one per normalised message, its last of all the session holds.
+          const after = bound.chain ? bound.chain.length - 1 - bound.chain.indexOf(base) : 0;
+          compactFrom = { prior: bound, base, partial: after > 0, after };
         }
       }
       // Another model (or effort) is set on the same agy session by `configure` below.
@@ -1116,7 +1119,7 @@ export class AntigravityAgentAdapter {
       // In its own session agy is given Claude Code's instruction alone (and where the part it
       // summarises ends, when that is not all it holds): it holds the conversation.
       const promptTask = compaction
-        ? (inSession && compactFrom ? inSessionCompactionPrompt(work.parts!.instruction, compactFrom.partial ? work.parts!.prefix.at(-1) : undefined) : work.compaction)
+        ? (inSession && compactFrom ? inSessionCompactionPrompt(work.parts!.instruction, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
         : eagerLine ? (task ? `${eagerLine}\n\n${task}` : eagerLine) : task;
       const text = compaction ? promptTask : replay ? replayPrompt(work.history, promptTask) : promptTask;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];

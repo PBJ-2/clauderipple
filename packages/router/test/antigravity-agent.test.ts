@@ -24,7 +24,7 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { digestTurns, historyDigestUnder, historyOf, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
 import { Logger } from "../src/log.ts";
@@ -678,7 +678,7 @@ test("a compaction the bound session holds is written in that session, agy compa
       "the conversation's own warm session, told the instruction alone, nothing replayed");
     assert.match(compact.outcome.note, /compaction in the conversation's own session \(continuing warm session\)/);
     const asked = prompts().at(-2)!;
-    assert.equal(asked.prompt, `Summarise the conversation only up to and including my message that begins "again". The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${COMPACT_INSTRUCTION}`);
+    assert.equal(asked.prompt, `Summarise the conversation only up to and including my message that begins "again" (the one right after your reply that begins "${answer(first.text).replace(/\s+/g, " ").trim().slice(0, 120)}" and followed by 1 more message before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${COMPACT_INSTRUCTION}`);
     assert.deepEqual([prompts().at(-1)!.prompt, prompts().at(-1)!.sessionId], ["/compact", one.sessionId], "then agy compacts that session itself");
     const record = binding(store, "main\0s-1")!;
     assert.equal(record.agySessionId, one.sessionId);
@@ -777,6 +777,38 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
     const after = await serve(adapter, request(cwd, [user(summaryMessage(answer(hard.text))), user("again")]));
     assert.notEqual(info(after.text).pid, one.pid, "agy was stopped");
     assert.equal(info(after.text).replay, true, "what the stopped session holds is unknown: replayed");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("the end of a partly summarised conversation is placed by the message before it and the count after it, so a repeated opening is not ambiguous", async () => {
+  // Units: two cuts at messages that both begin "Continue" read differently.
+  const hello = { role: "user" as const, text: "hello" };
+  const r1 = { role: "assistant" as const, text: "first   reply\n" };
+  const go = { role: "user" as const, text: "Continue" };
+  const r2 = { role: "assistant" as const, text: "second reply" };
+  const early = inSessionCompactionPrompt("I", { last: go, before: r1, after: 3 });
+  const late = inSessionCompactionPrompt("I", { last: go, before: r2, after: 1 });
+  assert.equal(early, `Summarise the conversation only up to and including my message that begins "Continue" (the one right after your reply that begins "first reply" and followed by 3 more messages before this request). The messages after it stay in the conversation as they are; leave them out of the summary.\n\nI`);
+  assert.notEqual(early, late);
+  assert.match(late, /\(the one right after your reply that begins "second reply" and followed by 1 more message before this request\)/);
+  assert.match(inSessionCompactionPrompt("I", { last: hello, after: 2 }), /my message that begins "hello" \(the one followed by 2 more messages before this request\)/, "the conversation's first message has none before it");
+  assert.equal(inSessionCompactionPrompt("I"), "I", "all of it: the instruction alone");
+
+  // Through the adapter: hello, Continue, Continue; Claude Code summarises up to the first "Continue".
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    const second = await serve(adapter, request(cwd, [...h1, user("Continue")]));
+    const h2 = [...h1, user("Continue"), assistant(answer(second.text))];
+    await serve(adapter, request(cwd, [...h2, user("Continue")]));
+    const compact = await serve(adapter, request(cwd, [...h1, user("Continue"), user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    assert.equal(compact.status, 200, compact.text);
+    const asked = prompts().at(-2)!.prompt!;
+    assert.ok(asked.startsWith(`Summarise the conversation only up to and including my message that begins "Continue" (the one right after your reply that begins "${answer(first.text).replace(/\s+/g, " ").trim().slice(0, 120)}" and followed by 3 more messages before this request).`), asked);
   } finally {
     await pool.close();
   }

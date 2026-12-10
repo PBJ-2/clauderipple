@@ -2853,8 +2853,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   those prefixes, runs **in the bound session** (warm, or resumed; label `compaction in the
   conversation's own session (…)`), in agy's `default` mode with every permission denied and nothing
   claimed: agy is told Claude Code's instruction alone — plus, when the part is shorter than what agy
-  holds, `Summarise the conversation only up to and including your reply / my message that begins "…"`
-  (`inSessionCompactionPrompt`) — and writes the summary from its own memory. The answer goes to Claude
+  holds, `Summarise the conversation only up to and including your reply / my message that begins "…"
+  (the one right after my message / your reply that begins "…" and followed by N more messages before
+  this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message before from the
+  summarised part; an opening alone, such as "Continue", could name several messages) — and writes
+  the summary from its own memory. The answer goes to Claude
   Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
   advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
   goes on and remembers; it takes seconds) and records

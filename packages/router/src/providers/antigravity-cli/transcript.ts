@@ -208,15 +208,28 @@ export function compactionParts(messages: unknown): { prefix: Turn[]; instructio
 }
 
 /**
- * What agy is told for a compaction in its own session: Claude Code's instruction, and, when Claude
- * Code summarises only an older part of what the session holds, where that part ends (`last`, its last
- * message): the messages after it stay in the conversation verbatim, so the summary leaves them out.
+ * Where an older part of the conversation ends: its last message (`last`), the one before it
+ * (`before`, none when `last` opens the conversation) and how many of the session's messages follow it
+ * (`after`).
  */
-export function inSessionCompactionPrompt(instruction: string, last?: Turn): string {
-  if (!last) return instruction;
-  const opening = collapse(last.text).slice(0, 120);
-  const whose = last.role === "user" ? "my message" : "your reply";
-  return `Summarise the conversation only up to and including ${whose} that begins "${opening}". The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${instruction}`;
+export type CompactionCut = { last: Turn; before?: Turn | undefined; after: number };
+
+/**
+ * What agy is told for a compaction in its own session: Claude Code's instruction, and, when Claude
+ * Code summarises only an older part of what the session holds, where that part ends (`cut`): the
+ * messages after it stay in the conversation verbatim, so the summary leaves them out. A message's
+ * opening alone can name several ("Continue"), so the cut is also placed by the message before it and
+ * by how many follow it.
+ */
+export function inSessionCompactionPrompt(instruction: string, cut?: CompactionCut): string {
+  if (!cut) return instruction;
+  const whose = (turn: Turn): string => (turn.role === "user" ? "my message" : "your reply");
+  const opening = (turn: Turn): string => collapse(turn.text).slice(0, 120);
+  const place = [
+    ...(cut.before ? [`right after ${whose(cut.before)} that begins "${opening(cut.before)}"`] : []),
+    `followed by ${cut.after} more message${cut.after === 1 ? "" : "s"} before this request`,
+  ].join(" and ");
+  return `Summarise the conversation only up to and including ${whose(cut.last)} that begins "${opening(cut.last)}" (the one ${place}). The messages after it stay in the conversation as they are; leave them out of the summary.\n\n${instruction}`;
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
