@@ -43,7 +43,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, attachedNote, attachments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
+  agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -1002,8 +1002,12 @@ export const STEER_UNTOLD = "The person added while you were working (it did not
 /** Where documents the person attached are put for agy to read: the router host's temp folder, owner-only. */
 export const ATTACHMENTS_DIR = path.join(os.tmpdir(), "clauderipple-agy-attachments");
 
-/** How long a session's staged documents may outlive it when its end was never heard (swept at router start). */
-export const ATTACHMENTS_MAX_AGE_MS = 24 * 60 * 60_000;
+/**
+ * How long a session's staged documents are kept after its last use (swept at router start). A session's end
+ * is no sign the person is done with it: Resume switches end one session and bring it back later, so its
+ * folder goes only once no request of it has used it for a week (red-team round 2, 2026-12-11).
+ */
+export const ATTACHMENTS_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 
 /** The session folder name for a request that names no Claude Code session. */
 const NO_SESSION = "(no session)";
@@ -1038,7 +1042,7 @@ export function saveDocuments(documents: readonly { mediaType: string; data: Buf
   ownFolder(root);
   const dir = attachmentsDirOf(session, root);
   ownFolder(dir);
-  return documents.map((document) => {
+  const paths = documents.map((document) => {
     const name = crypto.createHash("sha256").update(document.data).digest("hex").slice(0, 24);
     const extension = documentExtension(document.mediaType);
     let file = path.join(dir, `${name}${extension}`);
@@ -1051,9 +1055,41 @@ export function saveDocuments(documents: readonly { mediaType: string; data: Buf
     fs.renameSync(temp, file);
     return file;
   });
+  usedNow(dir);
+  return paths;
 }
 
-/** The session ended (its end, or the person's /clear): its staged documents go. Whether a folder was removed. */
+/** The folder's time is its last use, which the sweep goes by (a reused file writes nothing). */
+function usedNow(dir: string): void {
+  const now = new Date();
+  try { fs.utimesSync(dir, now, now); } catch { /* gone meanwhile: the next use makes it again */ }
+}
+
+/**
+ * The documents of the conversation's earlier messages, staged again where a later turn still carries them
+ * but their file is gone (a sweep, a temp-folder cleanup, an earlier router's end-of-session removal): agy was
+ * told their paths when they were attached and may read them again now. Each goes back under the name it was
+ * told, its content's hash; a name taken by anything else is left alone. The folder's last use is now. How many.
+ */
+export function restageDocuments(documents: readonly { mediaType: string; data: Buffer }[], session: string, root = ATTACHMENTS_DIR): number {
+  if (!documents.length) return 0;
+  ownFolder(root);
+  const dir = attachmentsDirOf(session, root);
+  ownFolder(dir);
+  let written = 0;
+  for (const document of documents) {
+    const file = path.join(dir, `${crypto.createHash("sha256").update(document.data).digest("hex").slice(0, 24)}${documentExtension(document.mediaType)}`);
+    try { fs.lstatSync(file); continue; } catch { /* missing: staged again below */ }
+    const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(temp, document.data, { mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, file);
+    written++;
+  }
+  usedNow(dir);
+  return written;
+}
+
+/** A session's staged documents removed (tests and manual cleanup; a session's end keeps them). Whether a folder was removed. */
 export function dropAttachments(session: string, root = ATTACHMENTS_DIR): boolean {
   const dir = attachmentsDirOf(session, root);
   try {
@@ -1065,8 +1101,8 @@ export function dropAttachments(session: string, root = ATTACHMENTS_DIR): boolea
 }
 
 /**
- * At router start: session folders not written to for `maxAgeMs` go (a session whose end was never heard:
- * the router was down, the app quit). Only folders of the router's user in a root of its own. How many.
+ * At router start: session folders no request has used for `maxAgeMs` go (their time is their last use:
+ * `saveDocuments`, `restageDocuments`). Only folders of the router's user in a root of its own. How many.
  */
 export function sweepAttachments(root = ATTACHMENTS_DIR, maxAgeMs = ATTACHMENTS_MAX_AGE_MS, now = Date.now()): number {
   let swept = 0;
@@ -1679,6 +1715,17 @@ export class AntigravityAgentAdapter {
         attachedPaths.push(...saveDocuments(attached.documents, who.session ?? NO_SESSION));
       } catch (error) {
         return this.refuse(res, 500, "api_error", `Antigravity agent: the attached document could not be saved for Antigravity (${detailOf(error)}), so nothing was run.`, "attachment not saved");
+      }
+    }
+    // The documents of earlier messages: agy was told their paths then and may read them again in this turn,
+    // so one whose file is gone (swept, the temp folder cleaned) is staged again first, under the same path.
+    // Its folder's last use is now, which keeps the sweep away (red-team round 2, 2026-12-11).
+    if (who.session && !who.compaction) {
+      try {
+        const again = restageDocuments(earlierDocuments(json.messages), who.session);
+        if (again) this.log.info(`agy ${this.name}: ${again} document(s) of earlier messages were gone; staged again for agy`);
+      } catch (error) {
+        this.log.warn(`agy ${this.name}: the documents of earlier messages could not be staged again (${detailOf(error)})`);
       }
     }
     const attachedLine = attachedPaths.length ? attachedNote(attachedPaths) : undefined;

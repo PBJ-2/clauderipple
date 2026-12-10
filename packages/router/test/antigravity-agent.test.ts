@@ -3128,7 +3128,7 @@ test("an @ file and an attached PDF reach agy as paths on the host, in the route
   }
 });
 
-test("attached documents are staged only for a request that runs, in an owner-only folder of the session's, gone with it (red-team 2026-12-11)", async () => {
+test("attached documents are staged only for a request that runs, in an owner-only folder of the session's (red-team 2026-12-11)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
   const pdf = Buffer.from(`%PDF-1.4 ${crypto.randomBytes(8).toString("hex")}`);
@@ -3148,7 +3148,7 @@ test("attached documents are staged only for a request that runs, in an owner-on
     assert.equal(fs.statSync(ATTACHMENTS_DIR).mode & 0o777, 0o700);
     const [file] = fs.readdirSync(dir);
     assert.equal(fs.statSync(path.join(dir, file!)).mode & 0o777, 0o600);
-    // The session's end (or /clear) removes the folder.
+    // Removed only on purpose (a session's end keeps it: Resume brings sessions back).
     assert.equal(dropAttachments(session), true);
     assert.equal(fs.existsSync(dir), false);
   } finally {
@@ -3157,7 +3157,31 @@ test("attached documents are staged only for a request that runs, in an owner-on
   }
 });
 
-test("a staged document's name already taken by a link or another file gets a new name; the sweep removes folders older than a day (red-team 2026-12-11)", () => {
+test("a later turn whose history still carries a document whose staged file is gone stages it again, under the path agy was told (red-team round 2, 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const pdf = Buffer.from(`%PDF-1.4 ${crypto.randomBytes(8).toString("hex")}`);
+  const session = `s-restage-${crypto.randomBytes(4).toString("hex")}`;
+  const message = { role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") } }, { type: "text", text: "read it" }] };
+  const saved = path.join(attachmentsDirOf(session), `${crypto.createHash("sha256").update(pdf).digest("hex").slice(0, 24)}.pdf`);
+  try {
+    const first = await serve(adapter, request(cwd, [message]), { who: { session } });
+    assert.equal(first.status, 200, first.text);
+    assert.ok(fs.existsSync(saved));
+    // The folder is gone (an older router removed it at the session's end, or the temp folder was cleaned).
+    fs.rmSync(attachmentsDirOf(session), { recursive: true, force: true });
+    const next = await serve(adapter, request(cwd, [message, assistant(answer(first.text)), user("what did page 2 say?")]), { who: { session } });
+    assert.equal(next.status, 200, next.text);
+    assert.deepEqual(fs.readFileSync(saved), pdf, "staged again where agy was told it is");
+    assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+    assert.doesNotMatch(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /attached/, "not told again as a new attachment");
+  } finally {
+    dropAttachments(session);
+    await pool.close();
+  }
+});
+
+test("a staged document's name already taken by a link or another file gets a new name; the sweep removes folders unused for a week (red-team 2026-12-11)", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-att-"));
   try {
     const data = Buffer.from("%PDF-1.4 x");
@@ -3184,14 +3208,23 @@ test("a staged document's name already taken by a link or another file gets a ne
     const linked = path.join(root, "linked-root");
     fs.symlinkSync(root, linked);
     assert.throws(() => saveDocuments([{ mediaType: "application/pdf", data }], "t", linked), /not a folder of this user's/);
-    // The sweep at router start: a folder not written to for a day goes; a recent one stays.
+    // The sweep at router start goes by last use, a week (red-team round 2, 2026-12-11): a folder unused for
+    // two days stays (the person may resume that chat), one unused for eight days goes, a recent one stays.
     const old = attachmentsDirOf("old", root);
+    const resting = attachmentsDirOf("resting", root);
     saveDocuments([{ mediaType: "application/pdf", data }], "old", root);
-    const dayAgo = (Date.now() - 25 * 60 * 60_000) / 1000;
-    fs.utimesSync(old, dayAgo, dayAgo);
+    saveDocuments([{ mediaType: "application/pdf", data }], "resting", root);
+    const daysAgo = (days: number): number => (Date.now() - days * 24 * 60 * 60_000) / 1000;
+    fs.utimesSync(old, daysAgo(8), daysAgo(8));
+    fs.utimesSync(resting, daysAgo(2), daysAgo(2));
     assert.equal(sweepAttachments(root), 1);
     assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(resting), true, "unused for two days: kept");
     assert.equal(fs.existsSync(dir), true);
+    // A use marks the folder: saving a document already there (nothing written) is a use too.
+    fs.utimesSync(resting, daysAgo(8), daysAgo(8));
+    saveDocuments([{ mediaType: "application/pdf", data }], "resting", root);
+    assert.equal(sweepAttachments(root), 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1134,10 +1134,24 @@ const FILE_REFERENCE = /<system-reminder>\s*Called the Read tool with the follow
  * without a word, the file note being stripped with Claude Code's reminders).
  */
 export function attachments(messages: unknown): Attachments {
-  const out: Attachments = { files: [], documents: [], unsupported: [] };
   const at = newestUserIndex(messages);
-  if (at < 0) return out;
-  for (const block of blocksOf((messages as Message[])[at]!.content) as (Block & { source?: { type?: unknown; media_type?: unknown; data?: unknown }; title?: unknown })[]) {
+  return at < 0 ? { files: [], documents: [], unsupported: [] } : messageAttachments((messages as Message[])[at]!);
+}
+
+/**
+ * The documents attached to the conversation's user messages before the newest: what agy was told of on
+ * earlier turns, by path, and may read again (`restageDocuments`).
+ */
+export function earlierDocuments(messages: unknown): Attachments["documents"] {
+  if (!Array.isArray(messages)) return [];
+  const at = newestUserIndex(messages);
+  return (messages as Message[]).slice(0, Math.max(0, at)).filter((message) => message?.role === "user").flatMap((message) => messageAttachments(message).documents);
+}
+
+/** One user message's attachments other than images (`attachments`). */
+function messageAttachments(message: Message): Attachments {
+  const out: Attachments = { files: [], documents: [], unsupported: [] };
+  for (const block of blocksOf(message.content) as (Block & { source?: { type?: unknown; media_type?: unknown; data?: unknown }; title?: unknown })[]) {
     if (block.type === "text" && typeof block.text === "string") {
       for (const match of block.text.matchAll(FILE_REFERENCE)) {
         try {

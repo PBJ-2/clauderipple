@@ -871,9 +871,9 @@ export class Proxy {
     this.deps = deps;
     // Kept in the router home: a restart loses neither a running worker nor a report agy has not had.
     this.workerBridge = new WorkerBridge({ file: workersFile(deps.home) });
-    // Documents staged for agy by sessions whose end was never heard, a day or more ago, go now.
+    // Documents staged for agy by sessions no request has used for a week go now.
     const swept = sweepAttachments();
-    if (swept) deps.log.info(`agy: removed ${swept} session folder(s) of staged attachments older than a day`);
+    if (swept) deps.log.info(`agy: removed ${swept} session folder(s) of staged attachments unused for a week`);
     this.reconcileConfig(deps.config());
     this.claudeAccounts = new ClaudeAccountAuthPool({
       home: deps.home,

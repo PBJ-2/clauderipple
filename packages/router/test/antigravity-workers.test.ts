@@ -659,13 +659,15 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
     assert.equal(outcome.ok, true);
     assert.equal(outcome.text, "Suite green");
     assert.equal(outcome.model, "gpt-6.1-sol@high");
-    // The session's end (or /clear) removes the documents staged for agy in it.
+    // The session's end keeps the documents staged for agy in it: Resume switching ends a session the person
+    // comes back to (red-team round 2, 2026-12-11). They go a week after their last use.
     const ending = `s-end-${process.pid}-${Date.now()}`;
     const [staged] = saveDocuments([{ mediaType: "application/pdf", data: Buffer.from("%PDF-1.4 end") }], ending);
     assert.ok(fs.existsSync(staged!));
     const end = await fetch(`${base}/api/mod/worker-jobs/end`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session: ending }) });
     assert.equal(end.status, 200);
-    assert.equal(fs.existsSync(attachmentsDirOf(ending)), false);
+    assert.ok(fs.existsSync(staged!), "kept past the session's end");
+    fs.rmSync(attachmentsDirOf(ending), { recursive: true, force: true });
   } finally {
     admin.close();
     bridge.close();
