@@ -628,6 +628,26 @@ const queuedEarlier = (pool: AgyPool): void => {
   (pool as unknown as { steers: Map<string, { at: number; count: number; covered: number }> }).steers.set(MAIN, { at: Date.now(), count: 1, covered: 1 });
 };
 
+test("a \"send now\" hold is not receipt: updated instruction files agy never took in are not recorded as heard (red-team round 2, 2026-12-11)", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  const files = (rule: string) => ({ role: "user", content: [{ type: "text", text: `<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of /work/app/CLAUDE.md (project instructions, checked into the codebase):\n\n${rule}\n</system-reminder>` }, { type: "text", text: "hello" }] });
+  try {
+    const one = await serve(adapter, request(cwd, [files("RULE: mango")], { stream: false }));
+    assert.equal(one.status, 200, one.text);
+    const heard = store.get(MAIN)?.instructions;
+    assert.ok(heard, "the first turn's files are recorded");
+    // The person edits the file; the next turn's agy says nothing before the client leaves with a message queued.
+    const edited = files("RULE: papaya");
+    setTimeout(() => queuedEarlier(pool), 150);
+    const left = await serve(adapter, request(cwd, [edited, assistant("hi"), user("silent")]), { abortAfterMs: 300 });
+    assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
+    assert.deepEqual(store.get(MAIN)?.instructions, heard, "held, not taken in: the record still holds what agy heard");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("\"send now\" while agy works: the resend's added words steer the same running prompt; no replay, no cancel", async () => {
   const { adapter, pool, store } = rig();
   const cwd = workdir();

@@ -2771,8 +2771,10 @@ export class AntigravityAgentAdapter {
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, (changes) => { acted = true; if (changes) mayHaveChanged = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
-      // So are the instruction files it told.
-      if ((end.kind === "done" || end.kind === "question") && !delivered && key && instructions && session.sessionId) store.update(key, session.sessionId, { instructions: instructions.known });
+      // So are the instruction files it told. Not at a "send now" hold (`held`): the client left and agy has
+      // said nothing of the prompt yet, so it is no receipt; `onDelivered` records them once agy takes it in
+      // (red-team round 2, 2026-12-11: a hold recorded updated files agy never read, and the turn was let go).
+      if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered && key && instructions && session.sessionId) store.update(key, session.sessionId, { instructions: instructions.known });
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
       let cutShort = false;
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code
