@@ -32,7 +32,8 @@ function withDir(fn: (dir: string) => void): void {
   try {
     fn(dir);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    // The log writes off the event loop, so a write can land while the folder is removed (ENOTEMPTY on CI).
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
