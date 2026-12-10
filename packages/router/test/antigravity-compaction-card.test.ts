@@ -235,6 +235,25 @@ test("a compaction that keeps the task card and its result: the turn goes on in 
   }
 });
 
+test("a compaction beside a waiting card whose summary fails leaves no /compact owed: Claude Code still holds the whole conversation", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = user("task list then build");
+    const card = await serve(adapter, request(cwd, [first]));
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    // The throwaway session that would write the summary cannot open (agy signed out meanwhile).
+    process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN = "1";
+    const compact = await serve(adapter, request(cwd, [first, cardMessage(card.text), shown(card.text), user(COMPACT_INSTRUCTION)]), { session: "s-1", compaction: true });
+    delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    assert.notEqual(compact.status, 200, compact.text);
+    assert.equal(pool.compactOwed.has(MAIN), false, "no summary reached Claude Code, so nothing is owed");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    await pool.close();
+  }
+});
+
 test("the 2026-12-10 incident: an autocompact while the app's task list card is out is one compaction; the turn and its workers go on, agy compacts its own context, and the next turn continues the session", async () => {
   const bridge = new WorkerBridge();
   const { adapter, pool, store } = rig({}, bridge);

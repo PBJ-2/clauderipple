@@ -2028,6 +2028,8 @@ export class AntigravityAgentAdapter {
      */
     /** The answer went to a client still there (for a compaction, the summary Claude Code adopts). */
     let summaryOut = false;
+    /** The conversation whose agy `/compact` this compaction leaves owed once its summary is out (`compactOwed`). */
+    let owedFor: string | undefined;
     const forgetCompaction = (): void => {
       if (!inSession || !prompting || summaryOut || !key || !session?.sessionId) return;
       store.update(key, session.sessionId, { historyDigest: null, chain: undefined, compacted: undefined });
@@ -2045,7 +2047,9 @@ export class AntigravityAgentAdapter {
         // compacted again at once).
         const open = this.pool.questions.get(lockKey);
         label = open?.task ? "compaction; the conversation's agy turn works on past its task list card" : "compaction; the conversation's agy turn waits for the person's answer";
-        if (store.get(lockKey)) this.pool.compactOwed.add(lockKey);
+        // Owed only once the summary has reached Claude Code (`owedFor`, at the reply's end): a summary that
+        // failed, or whose client left, compacted nothing, and Claude Code still holds the whole conversation.
+        if (store.get(lockKey)) owedFor = lockKey;
       } else if (lockKey && compaction) {
         // A compaction waits a short while for a turn still holding its conversation (usually that turn's
         // last moments); past that it writes the summary from the transcript in a throwaway session,
@@ -2823,6 +2827,8 @@ export class AntigravityAgentAdapter {
       if (signal.aborted) forgetCompaction();
       else summaryOut = true;
       reply.done(shown);
+      // Claude Code now holds the summary written beside the waiting turn: agy's own /compact is owed from here.
+      if (owedFor && summaryOut) this.pool.compactOwed.add(owedFor);
       if (markAfter && summaryOut) {
         // The conversation's session, whose own /compact gave no summary, still holds the conversation:
         // the next turn, whose history is this summary, continues it.
