@@ -546,11 +546,11 @@ test("eagerDelegation detects ClaudeRipple eager notes from reminder, system cha
   // Prompt formatting
   assert.equal(
     eagerDelegationPrompt({}),
-    "[ClaudeRipple: delegate everything except judgment and final review to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for parallel independent tasks).]",
+    "[ClaudeRipple: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself.]",
   );
   assert.equal(
     eagerDelegationPrompt({ mode: "Burn GPT" }),
-    "[ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for parallel independent tasks).]",
+    "[ClaudeRipple mode Burn GPT: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself.]",
   );
 });
 
@@ -602,7 +602,7 @@ test("Main session forwards eager delegation directive to agy, keeps warm contin
 
     const prompts = readPrompts();
     assert.equal(prompts.length, 3);
-    assert.match(prompts[0]!, /^\[ClaudeRipple mode Burn GPT: delegate everything except judgment and final review to the ripple worker tools/);
+    assert.match(prompts[0]!, /^\[ClaudeRipple mode Burn GPT: the person wants you to delegate\. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools/);
     assert.match(prompts[0]!, /Audit auth$/);
     assert.equal(prompts[1], "Follow up normally");
     assert.equal(prompts[2], "Audit auth");

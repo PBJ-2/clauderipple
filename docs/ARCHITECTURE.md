@@ -2713,6 +2713,40 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   task, so its record stays unmarked and the resume note replays the whole conversation, original task
   included ("turn cut before agy acknowledged its prompt" in the log). Any other resume note replays
   with the note as the task.
+- **Instruction files (2026-12-10, owner decision).** agy follows the person's CLAUDE.md files as Claude
+  does: that is the reason to use it in the Claude Code app. *Measured* (Claude Code 2.1.339 `claude -p`,
+  clean environment, a temp home and project, a local recording endpoint): the files ride in the first
+  user message's first `<system-reminder>`, "Codebase and user instructions are shown below. Be sure to
+  adhere to these instructions. IMPORTANT: … exactly as written.\n\nContents of <path> (<kind>):\n\n<content>"
+  once per file, global `~/.claude/CLAUDE.md`, project `CLAUDE.md`, `CLAUDE.local.md`, then the
+  auto-memory index `MEMORY.md`, whose content Claude Code opens with its own note ("The quoted notes below
+  were saved in earlier conversations …") and quotes line by line with "> ". The five kinds (the four seen
+  plus "organization-managed policy instructions") were read from its binary. A nested CLAUDE.md comes
+  once Claude Code reads a file below it, as a reminder of its own in a later user message,
+  "Contents of <path>:\n\n<content>". (Claude Code refuses to load any CLAUDE.md inside a session
+  scratchpad, "not loading …: it … is in a session's scratchpad", so a probe must live elsewhere.)
+  `instructionFiles` (transcript.ts) reads only paths and contents out of those reminders — the
+  intro, the kind labels and the memory note are Claude Code's text and never reach agy (the 12-08 429s,
+  §6); MEMORY.md is unquoted. agy is told them in the router's words: "The person's standing
+  instructions for this work, from their instruction files. Follow them unless they conflict with what
+  the person asks now:", then "From <path>:" and the content per file, then "(End of the person's
+  instruction files.)", before the task. **Once per agy session:** a new session (first turn, replay,
+  lost session, a throwaway compaction) hears all of them, first in its prompt (before a replay's
+  history); the record keeps `instructions` (path → sha256 of the content) from the claim, so a warm or
+  resumed session after a router restart is not told them again, and a record from before the field is
+  told them once. A file that is new or whose content changed (the person edited CLAUDE.md, a nested one
+  appeared) is told in the next prompt alone, as "The person changed their instruction files. These
+  replace the earlier versions …". A file a later request no longer carries is not withdrawn (a nested
+  one after a compaction). An in-session compaction keeps them in agy's memory; agy's own summary drops
+  that preamble from the kept requests (`withoutInstructions`). They are never history: the digest is
+  unchanged. A worker gets the files its own request carries, in its own session. A request with none
+  (Claude Code did not load them) sends none: the files are not re-read from disk, since Claude Code's
+  choice not to load them (an agent type, a setting, a scratchpad) stands. *Live* (2026-12-10, the repo's
+  `Proxy` on a spare port, real agy Gemini 4 Hydrogen, Claude Code 2.1.339 `claude -p` with a temp home
+  whose CLAUDE.md said "Always end your answer with the word PINEAPPLE." and a project CLAUDE.md "Always
+  start your answer with the word MANGO."): "MANGO 2 + 2 equals 4 PINEAPPLE" (`instructions=2`), and
+  `--continue` "MANGO 3 + 3 equals 6 PINEAPPLE" on the warm session with nothing resent; agy's conversation
+  database held none of Claude Code's wrapper sentences.
 - **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
   block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
   line (an agent prompt naming another checkout cannot move it). The block is read from the system
@@ -3420,7 +3454,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   folder under a `✎` progress line with no permission request in `auto`; a general-purpose subagent
   routed by marker answered in its session's folder; killing the client cancelled the turn, which
   settled at once, and its binding stayed claimed (`historyDigest: null`).
-- **Limits.** agy reads AGENTS.md / GEMINI.md, not CLAUDE.md. Claude-app-only tools (artifacts, the
+- **Limits.** Claude-app-only tools (artifacts, the
   simulator panel, the sidebar, approvals) are not available to agy. Edits land directly in the session's
   folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
   lines and the working state, but no tool rows, file chips, plan or approval cards.

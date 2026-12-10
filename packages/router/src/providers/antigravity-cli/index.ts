@@ -41,7 +41,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, compactedHistory, compactedOpening, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, commandDetail, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine,
-  toolSummary, withoutTrailingReplies, type Turn,
+  toolSummary, withoutTrailingReplies, type Turn, instructionFiles, instructionsPrompt, instructionsToSend,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1109,7 +1109,8 @@ export class AntigravityAgentAdapter {
       // instruction, that message belongs to the transcript. The transcript tells agy's question cards
       // and the person's answers as text; Claude Code's instruction itself never reaches agy.
       const shown = compactionParts(json.messages, true);
-      const prompt = compactionPrompt(shown ? shown.prefix : shownHistory(json.messages), personal);
+      // A throwaway session was told none of the person's instruction files: they come first.
+      const prompt = compactionPrompt(shown ? shown.prefix : shownHistory(json.messages), personal, instructionFiles(json.messages));
       return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}), ...(personal ? { personal } : {}) }, who.onCall);
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
@@ -1736,7 +1737,11 @@ export class AntigravityAgentAdapter {
         const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
         opening = replay ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : null) : binding?.opening;
       }
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), lastUsed: Date.now() }) && !replay) {
+      // The person's instruction files (CLAUDE.md and the like) the request carries: a session agy opened
+      // for this turn hears all of them, a continued one only those new or changed since it last did
+      // (`instructions` on its record). Not history: never part of a digest.
+      const instructions = compaction ? undefined : instructionsToSend(instructionFiles(json.messages), replay ? undefined : binding?.instructions);
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(instructions ? { instructions: instructions.known } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.
@@ -1748,9 +1753,12 @@ export class AntigravityAgentAdapter {
       const promptTask = compaction
         ? (inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? { last: work.parts!.prefix.at(-1)!, before: work.parts!.prefix.at(-2), after: compactFrom.after } : undefined) : work.compaction)
         : eagerLine ? (task ? `${eagerLine}\n\n${task}` : eagerLine) : task;
-      const text = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
+      const body = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
+      const told = instructions?.files.length ? instructionsPrompt(instructions.files, instructions.updated) : "";
+      const text = told ? (body ? `${told}\n\n${body}` : told) : body;
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...(compaction ? [] : work.images)];
-      this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"} cwd=${cwd}`);
+      const toldNote = told ? ` instructions=${instructions!.files.length}${instructions!.updated ? " updated" : ""}` : "";
+      this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote} cwd=${cwd}`);
 
       // agy reports `usage_update.used` once per prompt, when the prompt ends (measured 2026-12-09, agy
       // 1.5.x, Gemini 4 Hydrogen: 14180 after the first prompt, 14291 after the second; `used` is the
