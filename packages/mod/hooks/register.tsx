@@ -3325,9 +3325,15 @@ export const register: Register = on => {
         if (e.model) await update($, modelIs, () => e.model!)
         // A /clear starts an empty chat on the model the app names for it, which need not be the one its requests
         // then run on (an alias, a model the router links on): painting the band paused from that name dimmed a new
-        // session until its first message. The flag a turn or prompt last read from the session's model stands until
-        // the next one reads it again; a resumed or forked chat has its own history, so its model decides at once.
+        // session until its first message. So a /clear reads the session's own model, the source a prompt reads,
+        // instead of the name (picking native Opus and clearing in place un-dims the band at once); a resumed or
+        // forked chat has its own history, so the name it carries decides.
         if (e.source !== 'clear') await update($, paused, () => e.model ? !isCacheSafeModel(e.model) : false)
+        else {
+          let sessionModel: string | null = null
+          try { sessionModel = await $.session.model() } catch (error) { await report($, 'SessionStart model', error) }
+          if (sessionModel) await update($, paused, () => !isCacheSafeModel(sessionModel!))
+        }
       }
       if (['resume', 'fork'].includes(e.source)) {
         const now = await $.clock.now()

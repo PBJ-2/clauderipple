@@ -2190,7 +2190,7 @@ test('a new session whose SessionStart names a model Auto pauses on is not drawn
   await ui.unmount()
 })
 
-test('a /clear keeps the pause the last prompt read from the session model, and a resume reads its own', async ($, on) => {
+test('a /clear takes the pause from the session model as a prompt would, and a resume reads its own', async ($, on) => {
   const b = boundaries(on)
   b.setModel('gpt-6.2-sol')
   http(on)
@@ -2198,6 +2198,14 @@ test('a /clear keeps the pause the last prompt read from the session model, and 
   await submit($)
   const paused = async () => (await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })).text
   expect(await paused()).toContain('"paused": true')
+  // Still on the paused model: a /clear that names Opus does not un-dim the band.
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": true')
+  // Native Opus picked, then /clear in place before any prompt: the new chat is not drawn paused.
+  b.setModel('claude-opus-5-5')
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": false')
+  b.setModel('gpt-6.2-sol')
   await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
   expect(await paused()).toContain('"paused": true')
   await $.classic.SessionStart({ source: 'resume', session_id: 'other-chat', seconds_since_last_response: 120, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' })
