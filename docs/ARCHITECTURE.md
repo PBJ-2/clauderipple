@@ -2656,8 +2656,9 @@ agent over ACP, and calling the CLI as a tool or subagent; Paseo ships exactly t
 when starting an agent"). What it forbids is reusing Antigravity's OAuth outside its runtime and using
 Antigravity as a raw model proxy for an external agent loop (§4d-ii's problem). So every Claude Code
 turn routed here is **one user message to agy's own agent**: agy's system prompt, agent loop and tools
-do the work in the session's working directory; Claude Code receives streamed text and never a
-`tool_use`, and agy's tool calls are never returned to it. Claude Code is only the window.
+do the work in the session's working directory; Claude Code receives streamed text, and agy's tool
+calls are never returned to it. Claude Code is only the window. The one `tool_use` it ever receives
+is the router's own question card (AskUserQuestion, "Questions" below), which Claude Code runs itself.
 
 **Hard rule: no Claude Code text in agy's system position.** Google answers 429 when Claude Code's
 system prompt sits in agy's agent instructions (measured 2026-12-08, §4d-iv). The router spawns plain
@@ -2912,7 +2913,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   instruction; the binding is untouched, and the next turn, whose history starts with the summary,
   replays (`compacted`).
 - **Rendering.** Anthropic content blocks (streamed or buffered), `stop_reason: end_turn`, no
-  `tool_use` ever; `max_tokens` is ignored. agy's message chunks are appended as text as they come
+  `tool_use` except the question card ("Questions", `stop_reason: tool_use`); `max_tokens` is ignored. agy's message chunks are appended as text as they come
   (`reply.text`, and so the history digest, holds only these). Progress goes into **unsigned `thinking`
   blocks** (empty `signature_delta` before the stop, as the ChatGPT translator; `thinking.ts` drops them
   once a session moves to Claude), which the Claude app folds into its thinking section; consecutive
@@ -2996,6 +2997,57 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   counted twice; with no readable call at all the turn is one row with agy's totals as before. Only
   the router's own agy sessions are read (the id agy returned over ACP; the file name must be
   `[A-Za-z0-9_-]{1,128}`). A turn that fails or is cancelled keeps the rows of the calls agy finished.
+- **Questions (2026-12-10, `question.ts`).** agy's `ask_question` is shown as **Claude Code's own
+  AskUserQuestion card** and the answer goes back into the same agy prompt. No Claude Code text or tool
+  definition reaches agy: the router only translates agy's protocol request into a `tool_use` Claude
+  Code runs itself. *Measured* (agy 1.5.27, Gemini 4 Hydrogen, `elicitation-probe.md` in the QA data
+  folder): with `clientCapabilities.elicitation.form` in `initialize`, `ask_question` becomes an
+  `elicitation/create` request (`mode: "form"`, `toolCallId`, `message: "The agent has N questions."`),
+  one `qN` per question — `type: "string"`, the question as `title`, its options as
+  `oneOf [{const: "1", title}, …]` — beside a free-text `qN_other` ("Optional free-form answer to: …");
+  agy's tool demands 2+ options per question (`minItems: 2`; asked for free text it invents two and
+  says "Select Other"). Accepting with both `q1` and `q1_other` filled, agy reads them joined
+  ("blue, blue-banana"); `decline` and `cancel` both read as "User Skipped" per question and the turn
+  goes on to `end_turn`; agy sets no deadline (one held 240 s was answered, 2026-12-09). Without the
+  capability agy writes the question as text and ends its turn. *Card:* a main session's agy process
+  advertises form elicitation (a worker's or a compaction's does not). When the request being answered
+  offers AskUserQuestion and the schema fits (1–4 questions, 2–4 distinct options each), the open block
+  is closed, a `tool_use` AskUserQuestion (id `toolu_agyq_<24 hex>`) is streamed and the response ends
+  `stop_reason: tool_use`; the request's row carries agy's calls so far. Each `qN` is a question (its
+  `description`, else a question-like `title`, else agy's message; a duplicate gets " (n)"), its header
+  the title if ≤12 characters, else the question cut at a word to 11 + "…"; a `qN_other` rides with its
+  choice (Claude Code's own "Other" box); an `array` of choices is `multiSelect`; a boolean is Yes/No;
+  a bare string or number field is a `kind: "text"` question where the host's schema has `kind`, else
+  two options "Let Antigravity decide" / "Skip this question" beside "Other". The turn stays
+  suspended: lock held, agy's prompt open, no watchdog, the conversation's `QuestionWait` in
+  `pool.questions`, the record marked interrupted at `[history, message]`. *Answer:* the next request
+  whose newest user message holds a `tool_result` for that id becomes the rest of the turn (a new
+  message id; its row gets agy's remaining calls). Claude Code 2.1.339's result text (measured with a
+  recording endpoint): `Your questions have been answered: "Q"="A", …. You can now continue with these
+  answers in mind.`, or with a note or a skipped question `The user answered: "Q"="A" notes: N. Read
+  the answers carefully — …`; a multi-select is the labels joined by ", "; "Other" is the typed text.
+  An option's label maps back to its `const`; anything else goes into `qN_other` (a note too); a
+  multi-select is an array, leftovers into its other; "Skip this question" leaves the field out. A
+  result that cannot be read, or an `is_error` one with no new words (a permission rule), is `decline`.
+  After the turn the record's digest is `[history, the person's message, the card's text, …, the last
+  text]`: tool blocks drop out of every history as before, so the next turn continues warm.
+  `answersToolCalls` ignores these ids, so a foreign `tool_result` is still declined. *Withdrawn:*
+  Esc on the card and a new message (`is_error` result plus words), any other message, 30 minutes
+  without an answer (`questionMs`), or a client gone before the card was written → agy is told
+  `cancel`, its prompt is cancelled and settles, and (except a disconnect) the record takes the digest
+  Claude Code holds, so the new message continues the same session warm, told "I closed your question
+  without answering it." before the person's words. A late answer, or one after a router restart (the
+  pool's close withdraws without that digest; the record stays interrupted), is not dropped: it goes to
+  the same agy session as text, "My answer to your question: <Claude Code's result>", resumed as an
+  interrupted turn. A compaction while the question waits does not wait for it (throwaway transcript
+  summary); the answer after it still continues the turn. *No card* — a worker, a request without
+  AskUserQuestion, a schema that does not fit — the question is written into the answer as text (its
+  options numbered) and agy gets `decline`, so its turn goes on. *Measured end to end (2026-12-10):*
+  the repo's proxy on a spare port with real agy (Gemini 4 Hydrogen) and Claude Code 2.1.339
+  `claude -p` (a permission-prompt tool supplying the answer): Claude Code ran the card (empty option
+  descriptions accepted), sent its result (after one refused `thread: continue`), agy's same prompt
+  answered "You chose blue.", and `--resume` with a new message continued the warm session (13,526
+  cached). Esc, the deadline, a restart and a disconnect are covered by the fixture tests only.
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform
@@ -3054,7 +3106,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   undrained by installers that stop the router on their own deadline — the macOS installer's bootout
   (launchd `ExitTimeOut` 120 s), the Windows installer's shutdown request with a hard stop at 100 s
   (`stop-clauderipple.ps1`), systemd's `TimeoutStopSec`. `GET /api/restart` gives `{agyTurns, pid,
-  turns}` (`turns`: the phrase above). Updates do not wait: the installer's restart (`install`, which
+  turns}` (`turns`: the phrase above). **A turn waiting for the person's answer to agy's question**
+  ("Questions") is not counted in `agyTurns` or `turns` but as `questions: N`: the person may be away
+  for its whole 30 minutes, and nothing is lost by cutting it — the pool's close withdraws the
+  question, and the answer given after the restart reaches the same agy session as text. The drain's
+  log phrase names such a turn "(waiting for the person's answer)". Updates do not wait: the installer's restart (`install`, which
   `update` and the router's auto-update run) never did, and the menu-bar app runs `restart --force`
   for its update, its failure recovery and its "Restart router" item, because it shows the CLI's
   answer only when the CLI ends — a 30-minute wait there would be a click with no reaction. A restart
