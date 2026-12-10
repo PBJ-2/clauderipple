@@ -387,7 +387,9 @@ export function agySummary(checkpoint: { summary: string; requests: readonly str
   let body = checkpoint.summary.replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
   body = neutralTags(body.replace(AGY_RESUMING, "").replace(AGY_RULES, "").trim());
   const requests = checkpoint.requests
-    .map((request) => {
+    .map((whole) => {
+      // The person's instruction files the router put first are not a request.
+      const request = withoutInstructions(whole);
       // A session opened by a replay got the history and the message as one prompt: the message is its own.
       const own = request.startsWith(REPLAY_HEAD) ? request.slice(request.lastIndexOf(REPLAY_NOW) + REPLAY_NOW.length) : request;
       const text = neutralTags(own.trim());
@@ -499,6 +501,118 @@ export function withoutTrailingReplies(turns: readonly Turn[]): Turn[] {
   return turns.slice(0, end);
 }
 
+// ---- The person's instruction files (2026-12-10) -----------------------------------------------
+//
+// agy must follow the person's CLAUDE.md files as Claude does (owner, 2026-12-10). Claude Code 2.1.339
+// sends them inside `<system-reminder>`s of user messages (recorded 2026-12-10 with a local recording
+// endpoint and an isolated `claude -p`):
+// - the first user message's block: "Codebase and user instructions are shown below. Be sure to adhere
+//   to these instructions. IMPORTANT: …\n\nContents of <path> (<kind>):\n\n<content>\n\nContents of …",
+//   where <kind> is one of five labels read from its binary (`INSTRUCTION_KINDS`). The auto-memory index
+//   (MEMORY.md) is introduced by a note of Claude Code's ("The quoted notes below were saved in earlier
+//   conversations …") and each of its lines is quoted with "> ";
+// - a nested CLAUDE.md, once Claude Code reads a file below it: a reminder of its own in a later user
+//   message, "Contents of <path>:\n\n<content>".
+// Only each file's path and content reach agy (Google's terms, §6: none of Claude Code's own text —
+// the intro, the kind labels, the memory note — may), in the router's own framing.
+
+const INSTRUCTION_KINDS = [
+  "user's private global instructions for all projects",
+  "project instructions, checked into the codebase",
+  "user's private project instructions, not checked in",
+  "user's auto-memory, persists across conversations",
+  "organization-managed policy instructions",
+];
+const INSTRUCTIONS_INTRO = /^\s*Codebase and user instructions are shown below\./;
+const FILE_HEAD = new RegExp(`^Contents of (.+?) \\((?:${INSTRUCTION_KINDS.map((kind) => kind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\):[ \\t]*$`, "gm");
+const NESTED_FILE = /^\s*Contents of ((?:\/|[A-Za-z]:[\\/])[^\n]*?\.md):[ \t]*\r?\n\r?\n([\s\S]*?)\s*$/;
+const MEMORY_NOTE = /^The quoted notes below were saved in earlier conversations\b[^\n]*(?:\n|$)\s*/;
+
+/** One of the person's instruction files as Claude Code carried it: its path and its own content. */
+export type InstructionFile = { path: string; content: string };
+
+/** A file's content without what Claude Code added: the memory index's note and its "> " quoting. */
+function ownContent(raw: string): string {
+  const content = raw.trim();
+  if (!MEMORY_NOTE.test(content)) return content;
+  return content.replace(MEMORY_NOTE, "").split("\n").map((line) => line.replace(/^> ?/, "")).join("\n").trim();
+}
+
+function filesInReminder(inner: string): InstructionFile[] {
+  if (INSTRUCTIONS_INTRO.test(inner)) {
+    const heads = [...inner.matchAll(FILE_HEAD)];
+    return heads.map((head, i) => {
+      const end = i + 1 < heads.length ? heads[i + 1]!.index : inner.length;
+      return { path: head[1]!.trim(), content: ownContent(inner.slice(head.index + head[0].length, end)) };
+    }).filter((file) => file.content);
+  }
+  const nested = NESTED_FILE.exec(inner);
+  return nested && nested[2]!.trim() ? [{ path: nested[1]!.trim(), content: ownContent(nested[2]!) }] : [];
+}
+
+/**
+ * The person's instruction files a request carries (`<system-reminder>`s of its user messages, tool
+ * results included), each once, in the order first seen, a later copy's content winning. Nothing of
+ * Claude Code's own wording comes with them. Empty when the request carries none (Claude Code chose
+ * not to load them: an agent type that omits them, a disabled setting, a scratchpad folder).
+ */
+export function instructionFiles(messages: unknown): InstructionFile[] {
+  const found = new Map<string, string>();
+  if (!Array.isArray(messages)) return [];
+  const read = (text: string): void => {
+    for (const reminder of text.match(REMINDER) ?? []) {
+      const inner = reminder.replace(/^<system-reminder>/, "").replace(/<\/system-reminder>$/, "");
+      for (const file of filesInReminder(inner)) found.set(file.path, file.content);
+    }
+  };
+  for (const message of messages as Message[]) {
+    if (message?.role !== "user") continue;
+    for (const block of blocksOf(message.content) as (Block & { content?: unknown })[]) {
+      if (block.type === "text" && typeof block.text === "string") read(block.text);
+      else if (block.type === "tool_result") {
+        for (const part of blocksOf(block.content)) if (part.type === "text" && typeof part.text === "string") read(part.text);
+      }
+    }
+  }
+  return [...found].map(([file, content]) => ({ path: file, content }));
+}
+
+/** A short digest of a file's content: what a binding remembers agy was given. */
+export function instructionDigest(content: string): string {
+  return crypto.createHash("sha256").update(content).digest("hex").slice(0, 32);
+}
+
+const INSTRUCTIONS_HEAD = "The person's standing instructions for this work, from their instruction files. Follow them unless they conflict with what the person asks now:";
+const INSTRUCTIONS_UPDATED = "The person changed their instruction files. These replace the earlier versions of the same files; follow them unless they conflict with what the person asks now:";
+const INSTRUCTIONS_END = "(End of the person's instruction files.)";
+
+/** The router's framing of the person's instruction files: all of them, or (`updated`) those that changed. */
+export function instructionsPrompt(files: readonly InstructionFile[], updated = false): string {
+  const body = files.map((file) => `From ${file.path}:\n${file.content}`).join("\n\n");
+  return `${updated ? INSTRUCTIONS_UPDATED : INSTRUCTIONS_HEAD}\n\n${body}\n\n${INSTRUCTIONS_END}`;
+}
+
+/** A prompt with the instruction files it opens with (`instructionsPrompt`) cut off; any other prompt as it is. */
+export function withoutInstructions(prompt: string): string {
+  if (!prompt.startsWith(INSTRUCTIONS_HEAD) && !prompt.startsWith(INSTRUCTIONS_UPDATED)) return prompt;
+  const end = prompt.indexOf(`\n\n${INSTRUCTIONS_END}`);
+  return end < 0 ? prompt : prompt.slice(end + INSTRUCTIONS_END.length + 2).replace(/^\s+/, "");
+}
+
+/**
+ * What of the request's instruction files an agy session is to be told, given what it was told before
+ * (`known`: path → `instructionDigest`, absent for a session that was told none: a new one, a replay,
+ * a record from before this). A new session hears all of them; a continued one only files new or
+ * changed since, marked as updated. `known` comes back with this turn's files merged in: a file a later
+ * request no longer carries (a nested one compacted away) is not withdrawn, and not told again unchanged.
+ */
+export function instructionsToSend(files: readonly InstructionFile[], known: Readonly<Record<string, string>> | undefined): { files: InstructionFile[]; updated: boolean; known: Record<string, string> } {
+  const next: Record<string, string> = { ...known };
+  for (const file of files) next[file.path] = instructionDigest(file.content);
+  if (!known || !Object.keys(known).length) return { files: [...files], updated: false, known: next };
+  return { files: files.filter((file) => known[file.path] !== instructionDigest(file.content)), updated: true, known: next };
+}
+
 /** The newest user message's images, as ACP image blocks (base64 sources only). */
 export function taskImages(messages: unknown): { type: "image"; mimeType: string; data: string }[] {
   const at = newestUserIndex(messages);
@@ -603,8 +717,9 @@ export function replayPrompt(history: readonly Turn[], task: string): string {
  * A compaction's single prompt in a throwaway session: the conversation as text, then the router's
  * request for a summary (`summaryRequest`) with the person's own /compact instructions, if any.
  */
-export function compactionPrompt(history: readonly Turn[], personal?: string): string {
-  return `Conversation to summarize:\n${transcript(history)}\n\n${summaryRequest(personal)}`;
+export function compactionPrompt(history: readonly Turn[], personal?: string, files: readonly InstructionFile[] = []): string {
+  const instructions = files.length ? `${instructionsPrompt(files)}\n\n` : "";
+  return `${instructions}Conversation to summarize:\n${transcript(history)}\n\n${summaryRequest(personal)}`;
 }
 
 function textOfSystem(system: unknown): string {

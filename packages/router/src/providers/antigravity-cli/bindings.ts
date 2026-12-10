@@ -61,6 +61,12 @@ export type Binding = {
    * a request with other messages a new turn, never this one).
    */
   answeredBy?: string[];
+  /**
+   * The person's instruction files (CLAUDE.md and the like) this agy session was told: path →
+   * `instructionDigest` of the content. A continued session is told only files new or changed since;
+   * absent (a record from before 2026-12-10), the next turn tells it all of them.
+   */
+  instructions?: Record<string, string>;
   lastUsed: number;
 };
 
