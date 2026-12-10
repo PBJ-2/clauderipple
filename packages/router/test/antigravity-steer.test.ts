@@ -630,6 +630,45 @@ test("\"send now\" while agy works: the resend's added words steer the same runn
   }
 });
 
+test("the person's message ends agy's wait for its workers at once: the workers run on and are collected later", async () => {
+  const bridge = new WorkerBridge();
+  const { adapter, pool } = rig({}, bridge);
+  const cwd = workdir();
+  const cancelled: string[] = [];
+  const claimed: string[] = [];
+  // The mod: claims each worker and leaves it running until the test finishes it.
+  const mod = setInterval(() => {
+    const polled = bridge.poll("s-1");
+    cancelled.push(...polled.cancelled);
+    for (const job of polled.jobs) if (bridge.claim(job.jobId, "s-1") === "claimed") claimed.push(job.jobId);
+  }, 15);
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd, user("delegate workers then steer"));
+    await waitFor(() => claimed.length === 2);
+    const t0 = Date.now();
+    const served = serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]), { abortAfterMs: 10_000 });
+    const told = (): string[] => agyLog().map((e) => (e as { toolResult?: string }).toolResult).filter((t): t is string => !!t);
+    const heard = await waitFor(() => agyLog().some((e) => (e as { steered?: string }).steered !== undefined), 5_000).then(() => true, () => false);
+    assert.ok(heard && Date.now() - t0 < 3_000, `agy heard the person at once (${Date.now() - t0} ms), not after the wait's 150 s`);
+    assert.equal(told().length, 1);
+    assert.equal(told()[0]!.match(/status: running/g)?.length, 2, told()[0]);
+    assert.match(told()[0]!, /The person has sent you a message while you wait/);
+    // The workers were never touched: they finish now, and agy, waiting again, collects their reports.
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(cancelled, []);
+    for (const job of claimed) assert.equal(bridge.complete(job, "s-1", { ok: true, status: "completed", text: `REPORT ${job}` }), true);
+    const rest = await served;
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.match(answer(rest.text), /heard: also check b/);
+    for (const job of claimed) assert.match(answer(rest.text), new RegExp(`REPORT ${job}`));
+    assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1, "the words reached the same agy session");
+  } finally {
+    clearInterval(mod);
+    await pool.close();
+    bridge.close();
+  }
+});
+
 test("\"send now\" keeps the turn's delegated workers: the hold does not cancel them, and the resent turn goes on with them", async () => {
   const bridge = new WorkerBridge();
   const { adapter, pool } = rig({ sendNowMs: 3_000 }, bridge);

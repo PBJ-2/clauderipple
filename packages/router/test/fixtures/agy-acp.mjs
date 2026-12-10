@@ -458,6 +458,30 @@ async function plainAgent() {
         // prompt ends on its own a moment later (after the milliseconds the file holds, else 200).
         if (running && running.id !== id) {
           const first = running;
+          // Inside a tool call agy has out (a blocking MCP call, "delegate workers then steer"), agy takes
+          // the steer at its next step: once that call returns, then as below.
+          if (first.inTool) {
+            log({ steerWaits: text });
+            first.steerWaits = true;
+            void first.inTool.then(() => {
+              if (running !== first) return;
+              running = undefined;
+              answer(first.id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+              log({ steered: text, images });
+              running = { id, scenario: "steered" };
+              chunk(`heard: ${text}`);
+              if (first.afterSteer) {
+                void first.afterSteer(id);
+                return;
+              }
+              setTimeout(() => {
+                if (running?.id !== id) return;
+                running = undefined;
+                answer(id, { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2 } });
+              }, 50);
+            });
+            break;
+          }
           if (fs.existsSync(path.join(state, "reject-steer"))) {
             const wait = Number(fs.readFileSync(path.join(state, "reject-steer"), "utf8")) || 200;
             log({ steerRejected: text });
@@ -1287,6 +1311,38 @@ async function plainAgent() {
               } catch (err) {
                 chunk(`MCP_ERR:${err instanceof Error ? err.message : String(err)}`);
                 done();
+              }
+            })();
+            break;
+          }
+          case "delegate workers then steer": {
+            // agy delegates two workers and is blocked in the call's wait; a steer meanwhile waits for it.
+            // Once it has the steer, agy answers the person and then waits for the workers again.
+            const server = current.mcpServers?.[0];
+            const me = running;
+            let release;
+            let text = "";
+            const call = async (name, args) => {
+              const res = await fetch(server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+              return (await res.json()).result?.content?.[0]?.text ?? "";
+            };
+            me.inTool = new Promise((r) => { release = r; });
+            me.afterSteer = async (steerId) => {
+              const jobIds = [...new Set([...text.matchAll(/job_id: (wk_[0-9a-f]+)/g)].map((m) => m[1]))];
+              const collected = await call("wait_workers", { job_ids: jobIds });
+              log({ collected });
+              chunk(` collected: ${collected}`);
+              if (running?.id !== steerId) return;
+              running = undefined;
+              answer(steerId, { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2 } });
+            };
+            void (async () => {
+              text = await call("delegate_workers", { workers: [{ description: "UI check", task: "Check UI" }, { description: "API check", task: "Check API" }] });
+              log({ toolResult: text });
+              release();
+              if (running === me && !me.steerWaits) {
+                chunk(`workers: ${text}`);
+                done({ inputTokens: 20, outputTokens: 10 });
               }
             })();
             break;

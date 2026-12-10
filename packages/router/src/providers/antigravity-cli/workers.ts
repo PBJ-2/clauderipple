@@ -551,6 +551,12 @@ export type WorkerMcpHandle = {
   readonly config: AgyMcpServer;
   setTurn(turn: WorkerMcpTurn | undefined): void;
   hasInflight(): boolean;
+  /**
+   * The person's message is on its way to agy: every wait agy is blocked in (`wait_workers`, or the
+   * waiting part of `delegate_worker(s)`) returns now with its workers' state, told to answer the
+   * person first. The workers are never touched. How many waits returned.
+   */
+  interruptWaits(): number;
   close(): void;
 };
 
@@ -565,6 +571,25 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
   const endpoint = `/${crypto.randomUUID()}`;
   let currentTurn: WorkerMcpTurn | undefined;
   let inflight = 0;
+  /** The waits agy is blocked in now, each ended by the person's message (`interruptWaits`). */
+  const waits = new Set<AbortController>();
+  /** Wait for `jobIds` as `bridge.waitFor` does, ended early by the person's message; then the result's text. */
+  const waitAnswer = async (jobIds: readonly string[], waitSignal: AbortSignal): Promise<{ text: string; isError: boolean }> => {
+    const steered = new AbortController();
+    waits.add(steered);
+    try {
+      const results = await bridge.waitFor(session, jobIds, waitMs, AbortSignal.any([waitSignal, steered.signal]));
+      const answer = formatWaitResults(results);
+      const running = results.filter((r) => r.kind === "running").map((r) => r.jobId);
+      if (!steered.signal.aborted || !running.length) return answer;
+      return {
+        text: `${answer.text}\n\n---\n\nThe person has sent you a message while you wait; it comes next. Answer it now. These workers keep running: call \`wait_workers\` with job_ids ${JSON.stringify(running)} later to collect their reports.`,
+        isError: false,
+      };
+    } finally {
+      waits.delete(steered);
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
     if (req.url !== endpoint || req.headers.origin) {
@@ -643,8 +668,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
             inflight++;
             turn?.onStep?.(label, label);
             try {
-              const results = await bridge.waitFor(session, jobIds, waitMs, waitSignal);
-              const { text, isError } = formatWaitResults(results);
+              const { text, isError } = await waitAnswer(jobIds, waitSignal);
               send({ result: { content: [{ type: "text", text }], isError } });
             } finally {
               inflight--;
@@ -690,8 +714,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           turn?.onStep?.(label, short);
           try {
             const started = specs.map((spec) => bridge.start(session, spec, jobSignal));
-            const results = await bridge.waitFor(session, started.map((s) => s.jobId), waitMs, waitSignal);
-            const { text, isError } = formatWaitResults(results);
+            const { text, isError } = await waitAnswer(started.map((s) => s.jobId), waitSignal);
             send({ result: { content: [{ type: "text", text }], isError } });
           } finally {
             inflight--;
@@ -716,6 +739,11 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
     config: { type: "http", name: WORKER_MCP_NAME, url: `http://127.0.0.1:${port}${endpoint}`, headers: [] },
     setTurn(turn) { currentTurn = turn; },
     hasInflight() { return inflight > 0 || bridge.hasInflight(session); },
+    interruptWaits() {
+      const now = [...waits];
+      for (const one of now) one.abort(new Error("the person sent a message"));
+      return now.length;
+    },
     close() {
       currentTurn = undefined;
       server.close();

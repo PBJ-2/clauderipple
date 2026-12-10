@@ -3141,6 +3141,11 @@ export class AntigravityAgentAdapter {
       }
       const earlier = [...running].map((one) => overOf.get(one));
       const mine = launch(blocks);
+      // agy takes a steer at its next step; blocked in a wait for its workers (up to the wait's 150 s),
+      // it would not hear the person until the wait ran out. The wait returns now, its workers running
+      // on, so the words are agy's next step, as a Claude turn hears the person while its workers run.
+      const freed = session.workerMcp?.interruptWaits() ?? 0;
+      if (freed) this.log.info(`agy ${this.name}: the person's message ended ${freed} wait(s) for agy's workers; the workers keep running`);
       steers.set(mine, { blocks, ...(owner ? { have: owner } : {}), ...(again ? { again: true as const } : {}) });
       if (owner) {
         // agy has it once it sends a message for the session after every earlier prompt ended, while this
