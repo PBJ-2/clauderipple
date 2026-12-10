@@ -1,11 +1,12 @@
 {
  "schema": 1,
- "engineVersion": "2.1.335",
- "fullHash": "0473c4145bc63d184095abdbc6a1ab5513095eaa8f621f73a061073bf418e9b7",
+ "engineVersion": "2.1.341",
+ "fullHash": "a0b7b2846db78177960120683c2051fe5249692e134e9efef1a68f2d1bcda56c",
  "consumes": {
   "calls": [
    "agent.list",
    "agent.register",
+   "agent.spawn",
    "clock.after",
    "clock.every",
    "clock.now",
@@ -39,6 +40,7 @@
    "store.set",
    "tool.call",
    "tool.list",
+   "tool.register",
    "turn.abort",
    "ui.close",
    "ui.copy",
@@ -53,6 +55,7 @@
    "ui.view"
   ],
   "events": [
+   "agent.report",
    "agent.spawn",
    "classic.PermissionRequest",
    "classic.SessionStart",
@@ -64,7 +67,9 @@
    "session.end",
    "session.receive",
    "session.start",
+   "session.stop",
    "tool.call",
+   "tool.offer",
    "turn.complete",
    "turn.start",
    "turn.step",
@@ -113,6 +118,12 @@
    "role": "both",
    "members": {
     "()": "(AgentSpec) => Promise<{ agent: string; dispose: (() => Promise<void>) }>"
+   }
+  },
+  "$.agent.spawn": {
+   "role": "both",
+   "members": {
+    "()": "(AgentSpawnArgs) => Promise<AgentSpawnResult>"
    }
   },
   "$.clock.after": {
@@ -200,13 +211,14 @@
   "$.model.complete": {
    "role": "both",
    "members": {
-    "()": "(ModelCompleteRequest, ModelCompleteOptions?) => Promise<ModelCompleteResult>"
+    "()#a5aa013157": "(ModelCompleteRequest | ModelPrefixRequest, ModelCompleteOptions?) => Promise<ModelCompleteResult>",
+    "()#e1448a807d": "(ModelCompleteRequest, ModelCompleteOptions?) => Promise<ModelCompleteResult>"
    }
   },
   "$.model.fork": {
    "role": "both",
    "members": {
-    "()": "(ModelForkRequest) => Promise<ModelForkResult>"
+    "()": "(ModelForkRequest, ModelCompleteOptions?) => Promise<ModelForkResult>"
    }
   },
   "$.process.run": {
@@ -326,6 +338,12 @@
     "()": "() => Promise<ToolInfo[]>"
    }
   },
+  "$.tool.register": {
+   "role": "both",
+   "members": {
+    "()": "(ToolSpec) => Promise<{ dispose: (() => Promise<void>); tool: string }>"
+   }
+  },
   "$.turn.abort": {
    "role": "both",
    "members": {
@@ -441,6 +459,25 @@
     "agentId": "?: string"
    }
   },
+  "AgentReportInput": {
+   "role": "in",
+   "members": {
+    "agentId": ": string",
+    "copiedTo": "?: string[]",
+    "parentAgentId": "?: string",
+    "provider": ": Origin",
+    "status": ": \"completed\" | \"failed\" | \"stopped\"",
+    "subagentType": ": string",
+    "text": ": string"
+   }
+  },
+  "AgentReportResult": {
+   "role": "out",
+   "members": {
+    "|#7d1609f552": "{ consumed?: undefined; review?: \"cleared\" | \"flagged\" | \"none\" | \"off\" | \"refused\" | \"unavailable\"; text: string; warning?: string }",
+    "|#f9be62876e": "{ consumed: string; review?: undefined; text?: undefined; warning?: undefined }"
+   }
+  },
   "AgentRequest": {
    "role": "in",
    "members": {
@@ -448,6 +485,18 @@
     "cacheTtl": "?: \"1h\" | \"5m\"",
     "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\" | number",
     "model": ": string"
+   }
+  },
+  "AgentSpawnArgs": {
+   "role": "out",
+   "members": {
+    "cwd": "?: string",
+    "description": "?: string",
+    "model": "?: string",
+    "name": "?: string",
+    "parentAgentId": "?: string",
+    "prompt": ": string",
+    "subagentType": "?: string"
    }
   },
   "AgentSpawnInput": {
@@ -472,7 +521,7 @@
    }
   },
   "AgentSpawnResult": {
-   "role": "out",
+   "role": "both",
    "members": {
     "|#5de632392c": "{ agentId?: string; deny?: undefined; model: string; teammateId?: string }",
     "|#cb252586c8": "{ agentId?: undefined; deny: string; model?: undefined; teammateId?: undefined }"
@@ -521,7 +570,7 @@
    }
   },
   "ApiMessage": {
-   "role": "in",
+   "role": "both",
    "members": {
     "content": ": ApiContentBlock[]",
     "role": ": \"assistant\" | \"user\""
@@ -852,7 +901,7 @@
   "FsReadOptions": {
    "role": "out",
    "members": {
-    "__@iterator@111": "?: undefined",
+    "__@iterator@126": "?: undefined",
     "as": "?: \"bytes\" | \"text\"",
     "length": "?: number",
     "offset": "?: number"
@@ -861,7 +910,7 @@
   "FsReadTextOptions": {
    "role": "out",
    "members": {
-    "__@iterator@111": "?: undefined",
+    "__@iterator@126": "?: undefined",
     "as": "?: \"text\"",
     "length": "?: number",
     "offset": "?: number"
@@ -955,6 +1004,7 @@
   "McpServerProvenance": {
    "role": "in",
    "members": {
+    "built_in": "?: true",
     "name": ": string",
     "source": ": string"
    }
@@ -985,19 +1035,21 @@
    "role": "out",
    "members": {
     "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"",
+    "from": "?: { agentId?: string; upTo?: string }",
     "maxTokens": "?: number",
     "model": ": string",
-    "prompt": ": ModelTextBlock[] | string",
+    "prompt": ": ApiMessage[] | ModelTextBlock[] | string",
     "schema": "?: Record<string, unknown>",
     "system": "?: ModelTextBlock[] | string",
     "thinking": "?: false | true",
-    "timeoutMs": "?: number"
+    "timeoutMs": "?: number",
+    "tools": "?: ModelTool[]"
    }
   },
   "ModelCompleteResult": {
    "role": "both",
    "members": {
-    "|#3436dc13b3": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
+    "|#42642cd138": "{ content?: ApiContentBlock[]; effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
     "|#9bf973d1fa": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"empty-reply\"; usage: ModelUsage }",
     "|#deb631c3be": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"aborted\"; usage: ModelUsage }",
     "|#e6cb0c0150": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; error: SDKAssistantMessageError; isAnswered: false; model?: string; reason: \"api-error\"; status: null | number; usage: ModelUsage }"
@@ -1013,11 +1065,26 @@
   "ModelForkResult": {
    "role": "both",
    "members": {
-    "|#3436dc13b3": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
     "|#3b3455c7b7": "{ isAnswered: false; reason: \"nothing-to-fork\" }",
+    "|#42642cd138": "{ content?: ApiContentBlock[]; effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: true; isSchemaApplied?: false | true; model?: string; text: string; usage: ModelUsage }",
     "|#9bf973d1fa": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"empty-reply\"; usage: ModelUsage }",
     "|#deb631c3be": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; isAnswered: false; model?: string; reason: \"aborted\"; usage: ModelUsage }",
     "|#e6cb0c0150": "{ effort?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"; error: SDKAssistantMessageError; isAnswered: false; model?: string; reason: \"api-error\"; status: null | number; usage: ModelUsage }"
+   }
+  },
+  "ModelPrefixRequest": {
+   "role": "out",
+   "members": {
+    "effort": "?: \"high\" | \"low\" | \"max\" | \"medium\" | \"xhigh\"",
+    "from": ": object & { agentId?: string; upTo?: string }",
+    "maxTokens": "?: number",
+    "model": "?: string",
+    "prompt": ": ApiMessage[] | ModelTextBlock[] | string",
+    "schema": "?: Record<string, unknown>",
+    "system": "?: ModelTextBlock[] | string",
+    "thinking": "?: false | true",
+    "timeoutMs": "?: number",
+    "tools": "?: ModelTool[]"
    }
   },
   "ModelTextBlock": {
@@ -1025,6 +1092,14 @@
    "members": {
     "cache": "?: true",
     "text": ": string"
+   }
+  },
+  "ModelTool": {
+   "role": "out",
+   "members": {
+    "description": ": string",
+    "inputSchema": ": Record<string, unknown>",
+    "name": ": string"
    }
   },
   "ModelUsage": {
@@ -1826,6 +1901,20 @@
     "cwd": ": string"
    }
   },
+  "SessionStopInput": {
+   "role": "in",
+   "members": {
+    "isTurnRunning": ": false | true",
+    "source": "?: \"session\" | \"system\" | \"user\"",
+    "via": "?: \"client\" | \"terminal\""
+   }
+  },
+  "SessionStopResult": {
+   "role": "out",
+   "members": {
+    "isTurnRunning": ": false | true"
+   }
+  },
   "SessionUsage": {
    "role": "in",
    "members": {
@@ -1873,7 +1962,8 @@
   "SiteView": {
    "role": "out",
    "members": {
-    "agentId": "?: string"
+    "agentId": "?: string",
+    "isScrolledBack": "?: false | true"
    }
   },
   "SkillSource": {
@@ -2075,6 +2165,23 @@
     "tool": "ro: T"
    }
   },
+  "ToolOfferInput": {
+   "role": "in",
+   "members": {
+    "agentId": "?: string",
+    "for": ": \"call\" | \"list\"",
+    "provider": ": Origin",
+    "subagentType": "?: string",
+    "tool": ": string"
+   }
+  },
+  "ToolOfferResult": {
+   "role": "out",
+   "members": {
+    "breakPromptCache": "?: false | true",
+    "isOffered": ": false | true"
+   }
+  },
   "ToolRequestMeta": {
    "role": "both",
    "members": {
@@ -2095,6 +2202,22 @@
     "result": "?: unknown",
     "text": ": string",
     "tool_use_id": ": string"
+   }
+  },
+  "ToolSpec": {
+   "role": "out",
+   "members": {
+    "description": ": string",
+    "inputSchema": "?: Record<string, unknown>",
+    "isConcurrencySafe": "?: true",
+    "isDeferred": "?: false | true",
+    "isDestructive": "?: true",
+    "isReadOnly": "?: true",
+    "name": ": string",
+    "runsCode": "?: true",
+    "searchHint": "?: string",
+    "title": "?: string",
+    "whenToUse": "?: string"
    }
   },
   "ToolUseSummary": {
@@ -2414,6 +2537,13 @@
     "|#b186d2b215": "{ deny?: undefined; value: Value }"
    }
   },
+  "on:agent.report": {
+   "role": "both",
+   "members": {
+    "input": "AgentReportInput",
+    "result": "AgentReportResult"
+   }
+  },
   "on:agent.spawn": {
    "role": "both",
    "members": {
@@ -2491,11 +2621,25 @@
     "result": "SessionStartResult"
    }
   },
+  "on:session.stop": {
+   "role": "both",
+   "members": {
+    "input": "SessionStopInput",
+    "result": "SessionStopResult"
+   }
+  },
   "on:tool.call": {
    "role": "both",
    "members": {
     "input": "ToolCallInput",
     "result": "ToolCallResult<string>"
+   }
+  },
+  "on:tool.offer": {
+   "role": "both",
+   "members": {
+    "input": "ToolOfferInput",
+    "result": "ToolOfferResult"
    }
   },
   "on:turn.complete": {
