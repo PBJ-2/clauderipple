@@ -946,7 +946,9 @@ export class AntigravityAgentAdapter {
    */
   private cutInOpening(binding: Binding, prefix: readonly Turn[], base: string): boolean {
     const { opening, chain } = binding;
-    if (!opening || !chain || chain.at(-1) === base) return false;
+    if (opening === null || !chain || chain.at(-1) === base) return false;
+    // A record from before `opening` cannot say whether its session began with a replay.
+    if (opening === undefined) return true;
     return opening === base || chainOf(prefix.slice(0, -1)) === opening || chain.indexOf(opening) > chain.indexOf(base);
   }
 
@@ -1284,12 +1286,13 @@ export class AntigravityAgentAdapter {
       // whatever happens to it, the session still holds the conversation the record says.
       // A replay hands agy the history and this turn's message as one prompt, which the record keeps
       // (`opening`, for `cutInOpening`); a continued session keeps the one it began with.
-      let opening: string | undefined;
+      // A session that began without history has none (null), unlike an old record's unknown (absent).
+      let opening: string | null | undefined;
       if (!compaction) {
         const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
-        opening = replay ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : undefined) : binding?.opening;
+        opening = replay ? (work.history.length ? chainOf([...work.history, ...(newest ? [newest] : [])]) : null) : binding?.opening;
       }
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening ? { opening } : {}), lastUsed: Date.now() }) && !replay) {
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came.

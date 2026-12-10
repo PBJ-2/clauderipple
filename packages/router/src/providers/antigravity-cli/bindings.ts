@@ -40,8 +40,10 @@ export type Binding = {
    * The session began with a replay: the chain digest of the conversation its first prompt held (the
    * history before that turn and its message), which agy got as ONE prompt of its own. A partial
    * compaction whose end lies in that prompt cannot be named in agy's terms (`cutInOpening`).
+   * Null: the session began without one (a conversation's first turn). Absent: a record written before
+   * this field, which cannot say; a partial compaction of it is written from the transcript.
    */
-  opening?: string;
+  opening?: string | null;
   lastUsed: number;
 };
 

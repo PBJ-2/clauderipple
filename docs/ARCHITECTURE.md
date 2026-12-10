@@ -2867,7 +2867,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   is written in a throwaway session instead (`cutInOpening`; label `compaction; it ends inside the
   replay that opened the conversation's agy session`): simpler than rewording the cut and exact, since
   the transcript is what Claude Code asked to summarise; the next turn then replays, as after any
-  throwaway compaction. A compaction of all of it still runs in place. The answer goes to Claude
+  throwaway compaction. A compaction of all of it still runs in place. `opening` is null for a session
+  that began without history, and absent on a record written before the field: that record cannot say
+  how its session began, so every partial compaction of it goes to the throwaway path too (round-3
+  review, 2026-12-10). The throwaway prompt is built from `compactionParts` as well, so the person's
+  last message, when Claude Code merged it with the instruction, stays in the transcript. The answer goes to Claude
   Code (`reply.done`); **then**, still under the lock, the router sends agy's own `/compact` (an
   advertised command; measured on agy 1.5.27 over ACP, 2026-12-10: no text, a usage report, the session
   goes on and remembers; it takes seconds) and records

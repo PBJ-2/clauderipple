@@ -890,6 +890,51 @@ test("a partial compaction ending inside the replay that opened the session is w
   }
 });
 
+// Round-3 review (2026-12-10): a record written before `opening` existed cannot say whether its session began
+// with a replay; a partial cut might then fall in one, so it goes to a throwaway session. A session that
+// began fresh is known (`opening: null`) and keeps its partial cuts in place.
+test("a partial compaction of a record that does not say how its session began is written in a throwaway session; a whole one stays in place", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  const who = { session: "s-old-record" };
+  try {
+    const replayed = [user("first question"), assistant("an earlier model's reply")];
+    const first = await serve(adapter, request(cwd, [...replayed, user("now on agy")]), { who });
+    const one = info(first.text);
+    const h1 = [...replayed, user("now on agy"), assistant(answer(first.text))];
+    const second = await serve(adapter, request(cwd, [...h1, user("next")]), { who });
+    const h2 = [...h1, user("next"), assistant(answer(second.text))];
+    const third = await serve(adapter, request(cwd, [...h2, user("more")]), { who });
+    const h3 = [...h2, user("more"), assistant(answer(third.text))];
+    assert.equal(typeof binding(store, `main\0${who.session}`)?.opening, "string", "a session that began with a replay records what its first prompt held");
+    // The record as a router from before `opening` wrote it.
+    assert.ok(store.update(conversationKey("agy", `main\0${who.session}`), one.sessionId as string, { opening: undefined }));
+    assert.equal(binding(store, `main\0${who.session}`)?.opening, undefined);
+
+    const partial = await serve(adapter, request(cwd, [...h1, user("next"), user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
+    assert.equal(partial.status, 200, partial.text);
+    assert.equal(info(partial.text).compaction, true, "a throwaway session: agy may not hold that part as messages of its own");
+    assert.notEqual(info(partial.text).sessionId, one.sessionId);
+    assert.match(partial.outcome.note, /compaction; it ends inside the replay/);
+    assert.equal(agyLog().filter((e) => e.prompt === "/compact").length, 0);
+
+    // All of what the session holds: in the conversation's own session, as before.
+    const whole = await serve(adapter, request(cwd, [...h3, user(COMPACT_INSTRUCTION)]), { who: { ...who, compaction: true } });
+    assert.deepEqual([info(whole.text).sessionId, info(whole.text).compaction], [one.sessionId, false]);
+
+    // A session that began on its first turn says so (null): its partial cuts stay in place.
+    const fresh = { session: "s-began-fresh" };
+    const f1 = await serve(adapter, request(cwd, [user("hello")]), { who: fresh });
+    assert.equal(binding(store, `main\0${fresh.session}`)?.opening, null);
+    const g1 = [user("hello"), assistant(answer(f1.text))];
+    await serve(adapter, request(cwd, [...g1, user("again")]), { who: fresh });
+    const kept = await serve(adapter, request(cwd, [...g1, user("again"), user(COMPACT_INSTRUCTION)]), { who: { ...fresh, compaction: true } });
+    assert.deepEqual([info(kept.text).sessionId, info(kept.text).compaction], [info(f1.text).sessionId, false]);
+  } finally {
+    await pool.close();
+  }
+});
+
 // Round-3 review (2026-12-10): Claude Code may merge the person's last message with the compaction
 // instruction in one user message; the transcript a throwaway session gets must hold that message and the
 // instruction must follow it, not sit beside it.
