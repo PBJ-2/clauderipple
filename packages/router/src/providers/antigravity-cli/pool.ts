@@ -32,6 +32,8 @@ export type QuestionWait = {
    * working for a short grace, waiting for Claude Code's "send now" resend, and no card is out.
    */
   readonly held?: true;
+  /** A steer point (§4d-iii "Steering"): the mod's do-nothing tool, which no person answers; a Stop withdraws it at once. */
+  readonly steerPoint?: true;
   abandon(reason: string, acknowledge: boolean): Promise<void>;
 };
 
@@ -130,12 +132,16 @@ export class AgyPool {
 
   /**
    * The person stopped the turn (Esc, the phone's Stop): no "send now" is coming, so a turn held for one
-   * is let go at once (its agy cancelled), and the signals are forgotten.
+   * is let go at once (its agy cancelled), and the signals are forgotten. So is a turn whose steer point
+   * is out, waiting for a result Claude Code no longer sends: agy is cancelled now, not at the point's
+   * deadline, and the conversation as Claude Code holds it continues the session (as at that deadline).
    */
   steerStop(key: string): Promise<void> | undefined {
     this.steers.delete(key);
-    const held = this.questions.get(key);
-    return held?.held ? held.abandon("the person stopped the turn", false) : undefined;
+    const open = this.questions.get(key);
+    if (open?.held) return open.abandon("the person stopped the turn", false);
+    if (open?.steerPoint) return open.abandon("the person stopped the turn", true);
+    return undefined;
   }
 
   /**

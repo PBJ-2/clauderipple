@@ -2239,6 +2239,7 @@ export class AntigravityAgentAdapter {
           ids,
           ...(asked.mapping ? { mapping: asked.mapping } : {}),
           askedBy,
+          ...(asked.steerPoint ? { steerPoint: true as const } : {}),
           ...(heldFor ? {
             held: true as const,
             // Claude Code's "send now": the left request again (the same history), its message with the

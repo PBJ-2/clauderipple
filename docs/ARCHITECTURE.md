@@ -3585,6 +3585,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     tool (`toolu_agys_…`, `stop_reason: tool_use`), treated as a task card: agy is not held and keeps
     working (its updates queue for the next response), `turn.waiting` stays false, the result is waited
     for `steerMs` (30 s), then the point is withdrawn and agy cancelled (acknowledged, as a task card).
+    The mod's stop (Esc, the phone's Stop) while the point is out withdraws it the same way at once
+    (`QuestionWait.steerPoint`, `steerStop`): Claude Code sends no result after a Stop, and agy ran on
+    until the deadline before (red-team round 1, 2026-12-10).
     A signal answered by an earlier steer, or one read after agy's prompt ended, opens nothing.
   - *Steer.* From the result's request only the person's words between Claude Code's fixed opening and
     closing sentences, and the images beside the result, are taken (`queuedWords`); a wrapper that opens

@@ -320,6 +320,26 @@ test("Esc while the steered prompt runs cancels agy as before", async () => {
   }
 });
 
+test("a Stop while a steer point is out cancels agy at once, not at the point's deadline", async () => {
+  const { adapter, pool, store } = rig({ steerMs: 30_000 });
+  const cwd = workdir();
+  try {
+    const { point } = await steerPoint(adapter, pool, cwd);
+    assert.equal(pool.questions.get(MAIN)?.steerPoint, true);
+    const started = Date.now();
+    assert.notEqual(pool.steerStop(MAIN), undefined, "the stop reached the open steer point");
+    await waitFor(() => pool.turns.size === 0);
+    assert.ok(Date.now() - started < 3_000, "no wait for the steer point's deadline");
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"));
+    // Withdrawn as at its deadline: the conversation as Claude Code holds it continues the session.
+    const next = await serve(adapter, request(cwd, [user("slow"), assistant(answer(point.text)), user("hello")]));
+    assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
+    assert.notEqual(store.get(MAIN)?.historyDigest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a steer point Claude Code never answers is withdrawn after its wait and agy's turn cancelled", async () => {
   const { adapter, pool, store } = rig({ steerMs: 300 });
   const cwd = workdir();
