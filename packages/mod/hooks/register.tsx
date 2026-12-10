@@ -2905,8 +2905,10 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     const { deliver, waiting } = parseBridgeDelivery(polled)
     if (waiting) workerDeliveryUntil = now + 60_000
     // The held notifications the router no longer waits on were read (a request carried them), or went another way.
+    // Judged only for those this poll named: one the engine accepted while it was out is newer than its answer
+    // (red-team round 3, 2026-12-11: a stale answer let it go, and the same notification was submitted again).
     const waitingOn = parseBridgeQueued(polled)
-    if (waitingOn) deliveries.confirm(waitingOn)
+    if (waitingOn) deliveries.confirm(waitingOn, held)
     // A refused notification whose offer the router withdrew or replaced is not tried again: kept, it kept the
     // idle polling going for ever (red-team round 2, 2026-12-11).
     deliveries.offered(deliver?.key)

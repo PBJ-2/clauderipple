@@ -153,13 +153,19 @@ export class DeliveryLedger {
   }
 
   /**
-   * The router's answer to a poll that named the held jobs: those of them it still waits to see reach the
-   * model. A held notification none of whose jobs it lists was read (or delivered another way, or its session
-   * ended) and is let go.
+   * The router's answer to a poll that named the held jobs `named` (`heldJobs` when the poll went out): those
+   * of them it still waits to see reach the model. A held notification all of whose jobs that poll named and
+   * none of which it lists was read (or delivered another way, or its session ended) and is let go. One the
+   * poll did not name (accepted while the poll was out) is not judged by it: the answer predates its hold
+   * (red-team round 3, 2026-12-11: such a stale answer let a new hold go, and the mod submitted it again).
    */
-  confirm(waiting: readonly string[]): void {
+  confirm(waiting: readonly string[], named: readonly string[]): void {
     const still = new Set(waiting)
-    for (const [key, item] of [...this.held]) if (!item.jobs.some(id => still.has(id))) this.held.delete(key)
+    const asked = new Set(named)
+    for (const [key, item] of [...this.held]) {
+      if (!item.jobs.every(id => asked.has(id))) continue
+      if (!item.jobs.some(id => still.has(id))) this.held.delete(key)
+    }
   }
 
   /**

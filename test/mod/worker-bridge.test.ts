@@ -58,7 +58,7 @@ test("an accepted notification is held until the router sees it read; one the en
   assert.equal(ledger.take("dl_b", [JOB_B], 1e6), false, "no double delivery while the engine holds it");
   // A turn ran (the session was not idle) and ended at 5 000: idle only since then.
   assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS - 1), [], "within the grace");
-  ledger.confirm([JOB_A, JOB_B]);
+  ledger.confirm([JOB_A, JOB_B], ledger.heldJobs());
   assert.equal(ledger.holding(), true, "the router still waits on it");
   // Idle past the grace beside it: the engine dropped it (an Esc cleared its queue). Let go, it may go again.
   assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS), ["dl_a"]);
@@ -66,7 +66,7 @@ test("an accepted notification is held until the router sees it read; one the en
   assert.equal(ledger.take("dl_c", [JOB_A, JOB_B], 20_000), true, "offered again, taken again");
   ledger.settle("dl_c", [JOB_A, JOB_B], true, 20_000);
   // The router saw a request carry it to the model: no job still waited on, so it is let go.
-  ledger.confirm([]);
+  ledger.confirm([], ledger.heldJobs());
   assert.equal(ledger.holding(), false);
 });
 
@@ -112,11 +112,48 @@ test("router and mod together: the queued notification is not offered while held
   bridge.queued("s", [jobId]);
   // The turn ran: its request carried the notification through the router.
   assert.equal(bridge.submitted("s", [jobId]), 1);
-  const read = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  const named = ledger.heldJobs();
+  const read = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), named)));
   assert.deepEqual(parseBridgeQueued(read), []);
-  ledger.confirm(parseBridgeQueued(read)!);
+  ledger.confirm(parseBridgeQueued(read)!, named);
   assert.equal(ledger.holding(), false);
   assert.equal(parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), [])))).deliver, undefined, "read: never offered again");
+  bridge.close();
+});
+
+test("a poll that went out before the engine accepted a notification does not let the new hold go: no second submit (red-team round 3, 2026-12-11)", () => {
+  const bridge = new WorkerBridge();
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, bridge.sessionSignal("s"));
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const ledger = new DeliveryLedger();
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())))).deliver!;
+  const jobs = noticeJobs(first.text);
+  assert.equal(ledger.take(first.key, jobs, 0), true, "submit under way (it waits for idle)");
+  // The next poll goes out naming nothing held: the submit has not settled yet.
+  const named = ledger.heldJobs();
+  assert.deepEqual(named, []);
+  const stale = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), named)));
+  // While it is out, the engine accepts the submit and the mod tells the router.
+  ledger.settle(first.key, jobs, true, 50);
+  bridge.queued("s", [jobId]);
+  // The stale answer still offers it, with nothing waited on: it must not let the new hold go.
+  assert.equal(parseBridgeDelivery(stale).deliver?.key, first.key);
+  ledger.confirm(parseBridgeQueued(stale)!, named);
+  assert.equal(ledger.holding(), true, "the hold is newer than the poll's answer");
+  assert.equal(ledger.take(first.key, jobs, 60), false, "not submitted a second time");
+  // The next poll names it; the router still waits on it.
+  const next = ledger.heldJobs();
+  const fresh = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), next)));
+  assert.equal(parseBridgeDelivery(fresh).deliver, undefined);
+  ledger.confirm(parseBridgeQueued(fresh)!, next);
+  assert.equal(ledger.holding(), true);
+  // Read: a poll naming it gets nothing waited on, and lets it go.
+  bridge.submitted("s", [jobId]);
+  const after = ledger.heldJobs();
+  ledger.confirm(parseBridgeQueued(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), after))))!, after);
+  assert.equal(ledger.holding(), false);
   bridge.close();
 });
 
