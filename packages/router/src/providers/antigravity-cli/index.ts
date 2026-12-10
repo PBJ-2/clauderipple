@@ -1941,6 +1941,24 @@ export class AntigravityAgentAdapter {
         reply.startInput = current.used ?? before + handedNow;
         follow(reply);
         watch = this.watchCalls(current, false, onCall);
+        // The person may have switched Claude Code's permission mode while the card was open (Shift+Tab):
+        // the request that brings the result reports it, and agy's mode follows before its turn goes on
+        // — `default` ↔ `accept-edits`, and `auto` once their mode no longer asks. Plan mode is the plan
+        // card's to leave; no word from the mod, or a switch into plan mode, changes nothing (never more
+        // allowed than before). agy refusing the switch leaves its mode as it was.
+        const personMode = work.who.permissionMode;
+        if (!compaction && mode !== "plan" && !asked.plan && personMode !== undefined && personMode !== "plan") {
+          const wanted: AgyMode = asksPerson() ? agyModeFor(personMode) : "auto";
+          if (wanted !== mode) {
+            try {
+              await current.configure(agyModel, effort, wanted, signal);
+              this.log.info(`agy ${this.name}: the person's permission mode is now ${personMode}; agy's mode ${mode} → ${wanted} for the rest of the turn`);
+              mode = wanted;
+            } catch (error) {
+              this.log.warn(`agy ${this.name}: agy's mode could not be set to ${wanted} mid-turn (${detailOf(error)}); it stays ${mode}`);
+            }
+          }
+        }
         if (auto) {
           // Claude Code ran the task card; an error result (a tool it refused) changes nothing for agy.
           asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));

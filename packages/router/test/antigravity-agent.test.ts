@@ -3637,6 +3637,47 @@ test("in the person's default mode agy asks before a command on Claude Code's ca
   }
 });
 
+test("a permission mode switched while a card is open is agy's before its turn goes on: accept-edits, or auto once the mode no longer asks", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const modesAsked = () => agyLog().filter((e) => e.method === "session/set_mode").map((e) => (e as { modeId?: string }).modeId);
+  const second = "Allow Antigravity to run: pwd?";
+  try {
+    const first = [user("run ls twice")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "default") });
+    const [use] = toolUses(card.text);
+    assert.deepEqual(modesSet(), ["default"], "agy opens in its default mode");
+    assert.deepEqual(modesAsked(), []);
+    // Shift+Tab to accept edits while the card was open: commands still ask.
+    const history = [...first, cardMessage(card.text), answeredResult(use!.id, [[LS_QUESTION, "Allow once"]])];
+    const card2 = await serve(adapter, asking(cwd, history), { who: asPerson("s-1", "acceptEdits") });
+    assert.deepEqual(modesAsked(), ["accept-edits"]);
+    const [use2] = toolUses(card2.text);
+    assert.equal(use2?.input.questions[0]?.question, second);
+    // Then to a mode that does not ask (bypass): agy runs on in auto.
+    const done = await serve(adapter, asking(cwd, [...history, cardMessage(card2.text), answeredResult(use2!.id, [[second, "Allow once"]])]), { who: asPerson("s-1", "bypassPermissions") });
+    assert.deepEqual(modesAsked(), ["accept-edits", "auto"]);
+    assert.equal(stopReason(done.text), "end_turn");
+    // A switch to a mode that no longer asks, at the first card: the next command is not carded.
+    const card3 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson("s-2", "default") });
+    const [use3] = toolUses(card3.text);
+    const auto = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card3.text), answeredResult(use3!.id, [[LS_QUESTION, "Allow once"]])]), { who: asPerson("s-2", "auto") });
+    assert.equal(stopReason(auto.text), "end_turn");
+    assert.match(answer(auto.text), /ran: allow, allow$/);
+    // No word from the mod, or plan mode, changes nothing: never more allowed than before.
+    const before = modesAsked().length;
+    for (const [session, switched] of [["s-3", undefined], ["s-4", "plan"]] as const) {
+      const card4 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson(session, "default") });
+      const [use4] = toolUses(card4.text);
+      const kept = await serve(adapter, asking(cwd, [user("run ls twice"), cardMessage(card4.text), answeredResult(use4!.id, [[LS_QUESTION, "Allow once"]])]), { who: asPerson(session, switched) });
+      assert.equal(stopReason(kept.text), "tool_use", "still asks");
+    }
+    assert.equal(modesAsked().length, before);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a note in the card's Other box denies the command and reaches agy after its prompt, in our words; the turn's usage is both prompts'", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

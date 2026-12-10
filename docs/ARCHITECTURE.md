@@ -3290,7 +3290,12 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   offers AskUserQuestion, not a compaction), `default` runs agy in `default` and `acceptEdits` in
   `accept-edits` (`agyModeFor`); any other mode, no report (an older mod, the router restarted since),
   a worker or no AskUserQuestion runs `auto` as before — **never more allowed than before**. A plan the
-  person approves leaves plan mode for the same mapping. *Card:* each request is one AskUserQuestion
+  person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
+  any card is open) is agy's before its turn goes on: the request that brings the card's result reports
+  the new mode, and agy's ACP mode is set to the same mapping (`default` ↔ `accept-edits`, `auto` once
+  the mode no longer asks) before the result is handed back; no report, a switch into plan mode, or a
+  plan-mode turn changes nothing, and agy refusing the switch leaves its mode, logged (red-team
+  2026-12-10: the mode the running prompt was configured with held for the whole turn). *Card:* each request is one AskUserQuestion
   question, "Allow Antigravity to run: <command>?" (header `Permission`), with agy's options.
   **The person sees exactly what Allow authorizes** (`permissionShown`; red-team 2026-12-10: commands
   were cut at 299 characters with their whitespace collapsed, and edits showed only the path): a
