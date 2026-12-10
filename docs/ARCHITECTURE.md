@@ -2906,8 +2906,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the summary is written from the transcript in a throwaway session (below; label `compaction; agy's own
   /compact in the conversation's session gave no summary (…)`); a session whose `/compact` was answered
   still holds the conversation, so its record gets the `compacted` mark with that summary's opening and
-  the next turn continues it. A client that leaves during `/compact` gets nothing; the record stands
-  (the session holds the same conversation, compacted or not). **For an older part only**, the answer
+  the next turn continues it. A client that leaves during `/compact` (the person stopped the
+  compaction) gets nothing: `/compact` is cancelled at once (`compactSession`'s signal; before, review
+  2026-12-10, it ran on up to `compactMs` plus `settleMs` while the person's next message waited for
+  the lock), and when agy settles the record stands (the session holds the same conversation,
+  compacted or not); agy that does not settle is stopped and the record cleared, as below. **For an older part only**, the answer
   goes to Claude Code (`reply.done`); **then**, still under the lock, the router sends `/compact` and
   records `compacted` the same way: the summary is written with agy's full memory, and agy's compacted
   context includes the summary it gave.

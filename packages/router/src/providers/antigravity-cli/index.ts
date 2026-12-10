@@ -1079,17 +1079,28 @@ export class AntigravityAgentAdapter {
    * rather than answered. Only an answer (`end_turn`, or another stop reason such as `cancelled`) from a
    * process still running leaves the session known: compacted, or going on uncompacted.
    */
-  private async compactSession(session: AgySession, personal?: string): Promise<{ usage?: RequestUsage; error?: string; lost?: true }> {
+  private async compactSession(session: AgySession, personal?: string, signal?: AbortSignal): Promise<{ usage?: RequestUsage; error?: string; lost?: true }> {
     session.hooks = { update: () => {}, permission: () => "deny" };
     const instructions = personal?.replace(/\s+/g, " ").trim();
     const answer = session.prompt([{ type: "text", text: instructions ? `/compact ${instructions}` : "/compact" }]).then((response) => ({ response }), (error: unknown) => ({ error }));
     let timer: NodeJS.Timeout | undefined;
+    // `signal`: the client waiting for the summary left (the person stopped the compaction). The
+    // conversation is locked meanwhile, so `/compact` is cancelled at once rather than left to run
+    // up to `compactMs` while the person's next message waits.
+    let onAbort: (() => void) | undefined;
+    const left = new Promise<"left">((resolve) => {
+      if (!signal) return;
+      if (signal.aborted) return resolve("left");
+      onAbort = () => resolve("left");
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
     try {
-      let outcome = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
+      let outcome = await Promise.race([answer, left, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.compactMs); })]);
       let cancelled = "";
-      if (outcome === "timeout") {
+      if (outcome === "timeout" || outcome === "left") {
         session.cancel();
-        cancelled = `no answer in ${Math.round(this.timings.compactMs / 1000)} s, cancelled`;
+        cancelled = outcome === "left" ? "the client left, cancelled" : `no answer in ${Math.round(this.timings.compactMs / 1000)} s, cancelled`;
+        clearTimeout(timer);
         outcome = await Promise.race([answer, new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), this.timings.settleMs); })]);
         if (outcome === "timeout") {
           session.kill();
@@ -1106,6 +1117,7 @@ export class AntigravityAgentAdapter {
       return usage ? { usage } : {};
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal!.removeEventListener("abort", onAbort);
       session.hooks = undefined;
     }
   }
@@ -1475,7 +1487,7 @@ export class AntigravityAgentAdapter {
         const base = compactFrom.base;
         const expect = compactFrom.prior.chain?.at(-1) ?? base;
         watch = this.watchCalls(session, false, onCall);
-        const compacted = await this.compactSession(session, personal);
+        const compacted = await this.compactSession(session, personal, signal);
         // agy's context after its compaction is unknown until it next reports one.
         session.used = undefined;
         const read = compacted.error ?? await agyCheckpoint(db, floor);

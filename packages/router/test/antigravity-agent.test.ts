@@ -818,6 +818,30 @@ test("agy's own /compact that stalls is cancelled after compactMs and frees the 
   }
 });
 
+test("a person who stops agy's own /compact releases it at once: their next message continues the session without waiting", async () => {
+  const { adapter, store, pool } = rig({ compactMs: 6_000 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const one = info(first.text);
+    const h1 = [user("hello"), assistant(answer(first.text))];
+    // A /compact that runs on (it answers a cancel); the person stops the compaction.
+    fs.writeFileSync(path.join(state, "stall-compact"), "");
+    const t0 = Date.now();
+    const compact = await serve(adapter, request(cwd, [...h1, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true }, abortAfterMs: 300 });
+    assert.equal(compact.outcome.status, 0);
+    assert.match(compact.outcome.note, /client closed during agy's own \/compact/);
+    fs.unlinkSync(path.join(state, "stall-compact"));
+    const next = await serve(adapter, request(cwd, [...h1, user("go on")]));
+    const waited = Date.now() - t0;
+    assert.ok(waited < 5_000, `the next message ran after ${waited} ms, not after compactMs`);
+    assert.deepEqual([info(next.text).sessionId, info(next.text).pid, info(next.text).replay], [one.sessionId, one.pid, false], "agy settled: the session still holds the conversation");
+    assert.notEqual(binding(store, "main\0s-1")?.historyDigest, null);
+  } finally {
+    await pool.close();
+  }
+});
+
 // Round-2 review (2026-12-10): a /compact whose agy exited or whose prompt was refused counted as one
 // that settled, so the record kept claiming the session and the next turn reopened a session that died
 // mid-compaction instead of replaying.
