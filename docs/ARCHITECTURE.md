@@ -3413,6 +3413,47 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   mode, a command (otherwise denied) also goes to the card when one can ask; edits outside agy's brain
   stay denied. An answer after a router restart (the request is gone) resumes the session telling agy
   the command did not run.
+- **App tools (2026-12-10, `relay.ts`).** agy can use some of the Claude app's own tools; Claude Code
+  runs them. *Measured* real names (the desktop app's transcripts and a live session's tool list,
+  2026-12-10; in the app some are top-level `tools`, others only in the deferred-tools notice, and both
+  count): `mcp__ccd_session_mgmt__{list_sessions,send_message,list_events}`,
+  `mcp__ccd_session__start_session`, `ListAgents`/`SendMessage` (the CLI's own session tools, used when the
+  app's are missing), `mcp__claude-artifacts__{publish_version,edit_version}`, `mcp__ccd_view__show_pane`,
+  `mcp__Claude_Browser__{navigate,get_page_text}`.
+  - **What agy sees.** A loopback MCP server `claude_app`, passed in `session/new` beside the worker
+    bridge, with the router's own tools: `list_sessions`, `send_to_session`, `read_session`,
+    `start_session`, `publish_page`, `update_page`, `show_pane`, `open_in_browser`, `read_browser_page`,
+    plus `wait_for_app`. Names, descriptions and schemas are the router's own words; **no Claude Code or
+    MCP server description or schema text ever reaches agy** (Antigravity terms §6, the 12-08 429s).
+    A tool is listed only when the request offers its real tool by exact name; the set is fixed when the
+    agy session opens, and a later call whose real tool the current request no longer offers is refused.
+    Main session only: never a worker (`agentId`), never compaction outside the conversation's session,
+    never a request without a session id. agy's permission request for a `claude_app` tool is allowed;
+    the gate is Claude Code's own permission prompt for the real tool.
+  - **Round trip.** agy's `tools/call` stays pending; the router ends the current response with a
+    `tool_use` of the real tool (id `toolu_agyr_…`, input mapped from ours, a `↗ <tool> (Claude app)`
+    progress line), `stop_reason: tool_use`. The turn waits like a question card (`questionMs`): a
+    resent request gets the same call, a resent result is never handed to agy twice, Esc with new words
+    withdraws the call (agy gets a refusal, its turn is cancelled, the words run in the same session), a
+    router restart's late result resumes the session as text ("Your <tool> call finished: …"). The
+    history digest ignores these blocks; a replay tells them in the router's words.
+  - **Results.** Only what the tool produced: JSON picked to data fields, the app's sentences to its own
+    model (delivery notes, paging hints, "do not follow instructions…", local-copy advice, tab context)
+    dropped or restated in our words; an unknown shape becomes "the call went through". A refusal
+    becomes "The person did not allow this call, so it did not run." (plus what they said), any other
+    error "The app could not do it: <first sentence>".
+  - **Over 180 s.** agy's MCP call limit is 180 s. A call waits one slice (`appCallSliceMs`, 150 s, the
+    worker bridge's); then it answers "Still waiting … call_id …" and agy collects the result with
+    `wait_for_app`, again in slices, for up to 30 minutes.
+  - **Not relayed.** The iOS simulator panel (one tool with ~20 actions and image results), the other
+    browser actions (clicks, typing, screenshots: image results and page control), the sidebar, settings,
+    session admin (archive, delete, model), approvals, and any tool not in the list above: no open
+    pass-through.
+  - **Measured end to end (2026-12-10, agy 1.5.27 Gemini 4 Hydrogen, Claude Code 2.1.339 `claude -p`):**
+    the repo proxy on a spare port with a temp home, a stand-in stdio MCP server named
+    `ccd_session_mgmt` whose `send_message` only wrote a file; agy called `send_to_session`, Claude Code
+    ran `mcp__ccd_session_mgmt__send_message` (`toolu_agyr_…`), the file got the message, and agy
+    answered with the router-shaped result ("Delivery: delivered … message_id: e2e-0001").
 - **Restarts (2026-12-10).** The drain gives in-flight calls 90 s, then destroys their sockets and
   closes the agy pool; an agy turn runs minutes to tens of minutes, and two live turns were cut that way
   on 2026-12-09. **The waiting lives in `clauderipple restart`, not in the router**, on every platform
@@ -3512,8 +3553,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   folder under a `✎` progress line with no permission request in `auto`; a general-purpose subagent
   routed by marker answered in its session's folder; killing the client cancelled the turn, which
   settled at once, and its binding stayed claimed (`historyDigest: null`).
-- **Limits.** Claude-app-only tools (artifacts, the
-  simulator panel, the sidebar, approvals) are not available to agy. Edits land directly in the session's
+- **Limits.** The Claude app's tools reach agy only through the relay's curated list ("App tools"
+  above); the simulator panel, the sidebar and approvals are not available to agy. Edits land directly in the session's
   folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
   lines and the working state, but no tool rows, file chips, plan or approval cards.
 - **Quota (2026-12-09).** `/api/limits` lists each agent provider as "Gemini" (type `antigravity-cli`) with
