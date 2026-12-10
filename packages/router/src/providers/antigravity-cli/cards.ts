@@ -135,28 +135,35 @@ export function taskTools(offered: ReadonlySet<string>): TaskTools | undefined {
 /**
  * The desktop app's whole list as one `update_plan` call. `scope` is `first_task` for the conversation's
  * first list and `continuation` after it (the caller keeps that per conversation). `intro` is agy's own
- * words, never the router's: the title of the entry in progress, else of the first open one, else the
- * first. A list past `PLAN_MAX_ITEMS` is shown as the window of that many around its first open entry.
+ * words, never the router's: the title of the entry in progress, else of the first open one, else (a
+ * finished list) of the last, the work just done. A list past `PLAN_MAX_ITEMS` is shown as the window of that many from its first open entry,
+ * moved on as far as needed to hold the entry in progress (the intro's): agy may start a later entry
+ * while earlier ones are still open (red-team round 1, 2026-12-10: the window left it out).
  * Undefined for an empty list (the tool takes 1–12 entries).
  */
 export function planListCall(steps: readonly Step[], scope: "first_task" | "continuation"): ToolCall | undefined {
   if (!steps.length) return undefined;
   const open = steps.findIndex((step) => taskStatus(step.status) !== "completed");
-  const from = steps.length > PLAN_MAX_ITEMS ? Math.max(0, Math.min(open < 0 ? steps.length : open, steps.length - PLAN_MAX_ITEMS)) : 0;
+  const live = steps.findIndex((step) => taskStatus(step.status) === "in_progress");
+  let from = 0;
+  if (steps.length > PLAN_MAX_ITEMS) {
+    from = open < 0 ? steps.length : open;
+    if (live >= from + PLAN_MAX_ITEMS) from = live - PLAN_MAX_ITEMS + 1;
+    from = Math.max(0, Math.min(from, steps.length - PLAN_MAX_ITEMS));
+  }
   const shown = steps.slice(from, from + PLAN_MAX_ITEMS);
-  const intro = (steps.find((step) => taskStatus(step.status) === "in_progress") ?? steps[open] ?? steps[0]!).title;
+  const intro = (steps[live] ?? steps[open] ?? steps.at(-1)!).title;
   return { id: taskToolId(), name: PLAN_TOOL, input: { intro, scope, items: shown.map((step) => ({ content: step.title, status: taskStatus(step.status) })) } };
 }
 
 /**
- * Whether `now` is only what the app does itself at the turn's end to the list it was last shown
- * (`shown`, a `listKey`): every entry completed, and only those in progress there newly checked off.
- * Such a list needs no card.
+ * What an `update_plan` call shows the person: its intro and its entries with their statuses, not its
+ * scope (first_task / continuation is the conversation's, not the list's) and not the entries a long
+ * list leaves out of its window. Two calls with the same key show the same card.
  */
-export function onlyCheckedOff(shown: string | undefined, now: readonly Step[]): boolean {
-  if (shown === undefined || !now.every((step) => taskStatus(step.status) === "completed")) return false;
-  const before = JSON.parse(shown) as [string, string][];
-  return listKey(now) === JSON.stringify(before.map(([title, status]) => [title, status === "in_progress" ? "completed" : status]));
+export function planListKey(call: ToolCall): string {
+  const input = call.input as { intro?: unknown; items?: unknown };
+  return JSON.stringify([input.intro, input.items]);
 }
 
 /** TodoWrite's whole list: every entry with Claude Code's status. */

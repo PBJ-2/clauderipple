@@ -35,7 +35,7 @@ import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitatio
 import {
   agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
-  onlyCheckedOff, planListCall, PLAN_TOOL,
+  planListCall, planListKey, PLAN_TOOL, taskStatus,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -706,6 +706,11 @@ type Asked = {
   auto?: true;
   /** The auto card is the Write of agy's plan into Claude Code's plan file; its approval card follows only once that succeeded. */
   saving?: true;
+  /**
+   * The auto card is only the desktop app's task list (`update_plan`): progress, nothing agy waits on.
+   * Its result not coming in time drops the card, never agy's turn (red-team round 1, 2026-12-10).
+   */
+  listOnly?: true;
   /**
    * A plan card: agy's prompt ended on its plan, which the card shows for approval; `answer` is that
    * prompt's end. `resume` then prompts agy again — to implement it, to revise it — or ends the turn.
@@ -2386,10 +2391,29 @@ export class AntigravityAgentAdapter {
         // point is withdrawn and agy's turn cancelled. A held turn waits only briefly for "send now"; past
         // that, its agy is cancelled as for any client that left, the record left interrupted.
         const waitMs = heldFor ? this.timings.sendNowMs : asked.steerPoint ? this.timings.steerMs : auto ? this.timings.taskCardMs : this.timings.questionMs;
-        const deadline = setTimeout(() => void pending.abandon(
-          heldFor ? `no "send now" resend in ${Math.round(waitMs / 1000)} s` : asked.steerPoint ? `no result for the steer point in ${Math.round(waitMs / 1000)} s` : auto ? `no result for the task card in ${Math.round(waitMs / 1000)} s` : `no answer in ${Math.round(waitMs / 60_000)} min`,
-          !heldFor,
-        ), waitMs);
+        /** A task list card dropped for want of its result: withdrawn only once agy's prompt is over and `questionMs` passed. */
+        let lateDrop: NodeJS.Timeout | undefined;
+        const deadline = setTimeout(() => {
+          // The app's task list is progress only: no result in time drops the card, never agy's turn. agy
+          // works on; the card's result, should it still come, continues the turn as ever, and the person's
+          // next message withdraws it as any open card. A turn left so lets a graceful restart go ahead,
+          // and once agy's prompt is over it is let go after as long as a question waits (red-team round 1,
+          // 2026-12-10: the timeout cancelled agy's turn over a card that only shows progress).
+          if (asked.listOnly) {
+            this.log.warn(`agy ${this.name}: no result for agy's task list card (${toolUseId}) in ${Math.round(waitMs / 1000)} s; the card is dropped and agy's turn goes on`);
+            turn.waiting = true;
+            void asked.ended.then(() => {
+              if (woken) return;
+              lateDrop = setTimeout(() => void pending.abandon(`no result for the task list card, and agy's prompt over for ${Math.round(this.timings.questionMs / 60_000)} min`, true), this.timings.questionMs);
+              lateDrop.unref();
+            });
+            return;
+          }
+          void pending.abandon(
+            heldFor ? `no "send now" resend in ${Math.round(waitMs / 1000)} s` : asked.steerPoint ? `no result for the steer point in ${Math.round(waitMs / 1000)} s` : auto ? `no result for the task card in ${Math.round(waitMs / 1000)} s` : `no answer in ${Math.round(waitMs / 60_000)} min`,
+            !heldFor,
+          );
+        }, waitMs);
         // agy's prompt ended while the question is open (agy crashed or exited): no prompt is left for the
         // answer, so the card is withdrawn without taking Claude Code's digest — the record stays
         // interrupted, and the answer, when it comes, resumes this agy session as a late one. agy's turn
@@ -2409,6 +2433,7 @@ export class AntigravityAgentAdapter {
         segment.deliver(card);
         const woke = await wait.promise;
         clearTimeout(deadline);
+        clearTimeout(lateDrop);
         if (woke.kind === "abandon") {
           // Withdrawn: agy is told the question was cancelled and its turn is cancelled too; what it does
           // meanwhile is nobody's to read. A turn that settles leaves the conversation as Claude Code
@@ -2784,6 +2809,18 @@ export class AntigravityAgentAdapter {
      */
     let steps: Step[] | undefined;
     let cardedKey: string | undefined;
+    /**
+     * The desktop app's list (`update_plan`), by what its card shows (`planListKey`): the last one the app
+     * took, and the last one it refused or never answered, which is not sent again until agy's list
+     * changes (no card loop on a tool that keeps refusing). A change is judged against what the app took,
+     * not what went out (red-team round 1, 2026-12-10: a refused list left the pinned list behind).
+     */
+    let planTaken: string | undefined;
+    let planRefused: string | undefined;
+    /** agy's list whose card the app refused: shown as the thinking block's checklist instead, once the turn reads on. */
+    let checklistOwed: { lines: string[]; live: number } | undefined;
+    /** The answer's text runs since the last tool or card: a list due when it starts goes out before it. */
+    let texting = false;
     /** The TaskCreate / TaskUpdate calls Claude Code refused for agy's current list, by `callKey`. */
     let refused: { key: string; calls: Set<string> } | undefined;
     let cardedAt = 0;
@@ -2808,8 +2845,9 @@ export class AntigravityAgentAdapter {
     };
     const flush = (): void => {
       if (notice === undefined) return;
-      reply.push(notice);
+      const held = notice;
       notice = undefined;
+      say(held);
     };
     const mayBeNotice = (text: string): boolean => AGY_NOTICE.test(text) || /^\s*(?:⚠[^\r\n]*)?$/.test(text);
     // The text of agy's first message chunks while they may still be its give-up notice or a warning: a
@@ -2994,6 +3032,7 @@ export class AntigravityAgentAdapter {
       seen.set(id, typeof title === "string" && title ? title : "tool");
       act();
       flush();
+      texting = false;
       // The thought before this tool stays the fallback once it settles, until agy's next thought.
       thoughtOver = true;
       reply.stepped(toolLine(kind, title), stepOf(id));
@@ -3003,7 +3042,7 @@ export class AntigravityAgentAdapter {
      * What the live step falls back to when no tool is its step (2026-12-10): agy sends its next task
      * list beside its next tool, so between tools — its thinking, over half a turn — a cleared step left
      * the band with only "thinking". The base is the plan's entry in progress (agy's `update_steps`, or an
-     * ACP plan), kept until every entry is done, the answer's text starts, or the turn ends; with none,
+     * ACP plan), kept until every entry is done, the answer's text starts (`say`), or the turn ends; with none,
      * the first sentence of agy's latest thought.
      */
     let base: { line: string; step: StepInfo } | undefined;
@@ -3012,6 +3051,20 @@ export class AntigravityAgentAdapter {
     let thoughtOver = false;
     /** The thought step the band shows now, so an unchanged sentence is not written again. */
     let thoughtShown: string | undefined;
+    /**
+     * agy's own words into the answer (its message text, a held notice, its plan shown as text). Text
+     * that says something takes the live step away (`Reply.push`) and the fallback with it, base step and
+     * thought: a tool settling after it must not bring an old step back (red-team round 1, 2026-12-10).
+     */
+    const say = (text: string): void => {
+      if (text.trim()) {
+        base = undefined;
+        thinking = undefined;
+        thoughtShown = undefined;
+        texting = true;
+      }
+      reply.push(text);
+    };
     const rest = (settledThought = true): void => {
       if (shown !== undefined) return;
       if (base) {
@@ -3061,7 +3114,7 @@ export class AntigravityAgentAdapter {
       shownPlans.add(plan);
       flush();
       const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
-      reply.push(`${gap}${plan}\n\n`);
+      say(`${gap}${plan}\n\n`);
     };
     /** The plan as agy left it in its brain folder (it may have edited the file since), else as it wrote it. */
     const planText = (written: { file: string; content: string }): string => {
@@ -3090,30 +3143,45 @@ export class AntigravityAgentAdapter {
       mayHold = !nextSignal.aborted;
       // The card cleared the live step; the turn's base step stands again.
       thoughtShown = undefined;
+      texting = false;
+      // The app refused agy's list: the thinking block's checklist shows it instead (as where no task tool is offered).
+      if (checklistOwed) {
+        const owed = checklistOwed;
+        checklistOwed = undefined;
+        lastChecklist = owed.lines.join("\n");
+        lastLive = owed.live;
+        reply.checklist(owed.lines, owed.live);
+      }
       if (base) rest();
       return reading();
     };
     /**
      * The task card due now, if any: the list changed since the last card, and (`final` aside) the last
-     * card is `taskCardGapMs` old. Undefined where the request offers no task tool.
+     * card is `taskCardGapMs` old. At the start of the answer's text (`text`) only a finished list is due,
+     * whatever the gap: it is the turn's last, and goes out before the words that close the turn rather
+     * than after them. Undefined where the request offers no task tool.
      */
-    const taskCardDue = (final: boolean): Asked | undefined => {
+    const taskCardDue = (when: "boundary" | "text" | "final"): Asked | undefined => {
       const host = steps ? taskCard() : undefined;
       if (!host || !steps) return undefined;
+      const final = when === "final";
+      const finished = steps.every((step) => taskStatus(step.status) === "completed");
+      if (when === "text" && (host.tools !== "plan" || !finished)) return undefined;
       // A TaskCreate / TaskUpdate call Claude Code refused is not sent again until agy's list changes
       // (no card loop on a tool that keeps refusing); the list's other calls still go out. The book holds
       // only what went through, so a change of the list sends everything still owed.
       const key = listKey(steps);
       const held = refused?.key === key ? refused.calls : undefined;
       const owed = host.tools === "tasks" ? taskCalls(steps, host.book).filter((call) => !held?.has(callKey(call))) : [];
-      // The desktop app's list checks off its entry in progress itself when the turn ends: a finished
-      // list that only does that needs no card (one round trip less at the end of every turn).
-      const changed = host.tools === "tasks" ? owed.length > 0 : key !== cardedKey && !(host.tools === "plan" && onlyCheckedOff(cardedKey, steps));
-      if (!changed) return undefined;
-      if (final ? finalCards >= 3 : Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
-      // The whole list replaces the app's; a list it refused (`cardedKey`) is not sent again until agy's list changes.
+      // The desktop app's list is judged by what its card would show (a long list's window and intro),
+      // against the list the app last took; one it refused is not sent again until agy's list changes. A
+      // finished list goes out too: the app's own check-off at the turn's end reaches only the desktop's
+      // card, and the phone's list would stay in progress (red-team round 1, 2026-12-10).
       const plan = host.tools === "plan" ? planListCall(steps, host.shown ? "continuation" : "first_task") : undefined;
-      if (host.tools === "plan" && !plan) return undefined;
+      const planKey = plan ? planListKey(plan) : undefined;
+      const changed = host.tools === "tasks" ? owed.length > 0 : host.tools === "plan" ? !!planKey && planKey !== planTaken && planKey !== planRefused : key !== cardedKey;
+      if (!changed) return undefined;
+      if (final ? finalCards >= 3 : when === "boundary" && Date.now() - cardedAt < this.timings.taskCardGapMs) return undefined;
       const calls = host.tools === "todo" ? [todoCall(steps)] : plan ? [plan] : owed;
       cardedKey = key;
       cardedAt = Date.now();
@@ -3121,6 +3189,7 @@ export class AntigravityAgentAdapter {
       flush();
       shown = undefined;
       reply.endStep();
+      const checklist = plan ? stepsChecklist(steps) : undefined;
       return {
         kind: "question", calls, auto: true, respond: () => {}, ended: ended.promise, resume,
         ...(host.tools === "tasks" ? {
@@ -3130,12 +3199,22 @@ export class AntigravityAgentAdapter {
             refused = failed.size ? { key, calls: failed } : undefined;
           },
         } : plan ? {
-          // Taken once by the app, the conversation's later lists are `continuation`; a refused one is
-          // not sent again until agy's list changes (`cardedKey`), and the next is still `first_task`.
+          listOnly: true as const,
+          // Taken once by the app, the conversation's later lists are `continuation`. Refused (or never
+          // answered), the list is the thinking block's checklist for this update, it is not sent again
+          // until agy's list changes, and the next is still `first_task`.
           results: (results: ReadonlyMap<string, QuestionReply>) => {
             const result = results.get(plan.id);
-            if (result && !result.isError) host.taken();
-            else this.log.info(`agy ${this.name}: the app ${result ? "refused" : "gave no result for"} agy's task list (${PLAN_TOOL}); it goes out again when the list changes`);
+            if (result && !result.isError) {
+              planTaken = planKey;
+              planRefused = undefined;
+              checklistOwed = undefined;
+              host.taken();
+              return;
+            }
+            planRefused = planKey;
+            if (checklist) checklistOwed = checklist;
+            this.log.info(`agy ${this.name}: the app ${result ? "refused" : "gave no result for"} agy's task list (${PLAN_TOOL}); it is shown as a checklist, and goes out again when the list changes`);
           },
         } : {}),
       };
@@ -3240,7 +3319,7 @@ export class AntigravityAgentAdapter {
           if (stop === "refusal") return { kind: "failed", error: new AgyStopped("Antigravity declined this prompt.") };
           if (stop === "cancelled") return { kind: "failed", error: new AgyStopped("Antigravity cancelled the turn.") };
           // The list as agy left it goes out before the turn ends; the end is read again after it.
-          const card = taskCardDue(true);
+          const card = taskCardDue("final");
           if (card) {
             events.unshift(event);
             return card;
@@ -3323,7 +3402,7 @@ export class AntigravityAgentAdapter {
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
         if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
-          const card = taskCardDue(false);
+          const card = taskCardDue("boundary");
           if (card) {
             events.unshift(event);
             return card;
@@ -3365,6 +3444,7 @@ export class AntigravityAgentAdapter {
                 reply = next;
                 signal = nextSignal;
                 mayHold = !nextSignal.aborted;
+                texting = false;
                 // The tool runs now: its own step stands.
                 if (line) reply.stepped(line, allowed && id && seen.has(id) ? stepOf(id) : null);
                 shown = allowed ? id : undefined;
@@ -3439,17 +3519,21 @@ export class AntigravityAgentAdapter {
               notice += text;
               break;
             }
+            // agy's finished list, not yet on the app's card, goes out before the words that start here:
+            // the card then never follows the turn's closing words.
+            if (!texting && !mayBeNotice(text)) {
+              const card = taskCardDue("text");
+              if (card) {
+                events.unshift(event);
+                return card;
+              }
+            }
             // What was held is not the notice: it is part of the reply. The new chunk is judged on its
             // own, since it may be the notice itself (a warning line, then agy giving up).
             flush();
             if ((!reply.text || acted) && text && mayBeNotice(text)) notice = text;
-            else if (text) {
-              // The answer's text takes the live step away (the app shows that text), base step included.
-              base = undefined;
-              thinking = undefined;
-              thoughtShown = undefined;
-              reply.push(text);
-            }
+            // The answer's text takes the live step away (the app shows that text), base step included.
+            else if (text) say(text);
             break;
           }
           case "tool_call":
@@ -3464,7 +3548,9 @@ export class AntigravityAgentAdapter {
               if (list) baseFrom(list.lines, list.live);
               if (listed && taskCard()) {
                 steps = listed;
-                const card = taskCardDue(false);
+                // agy's list call is a boundary of its output: text after it starts anew.
+                texting = false;
+                const card = taskCardDue("boundary");
                 if (card) return card;
                 // The card is the list; the band follows its entry in progress unless a tool is the step.
                 rest();

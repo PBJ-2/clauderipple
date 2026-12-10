@@ -3099,7 +3099,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   stays). **Between tools (2026-12-10)** the step is not cleared: a tool that completes or fails falls
   back to the turn's **base step**, the plan's entry in progress (agy's `update_steps`, or an ACP plan;
   also where the list is a task card), kept until every entry is done, the answer's text starts or the
-  turn ends; with no plan, to the first sentence of agy's latest thought (whitespace and `**` dropped,
+  turn ends — any of agy's own text in the answer counts, its plan shown as text and a held notice
+  included, and it drops the stored fallback (base step and thought), not only the line shown (red-team
+  2026-12-10 round 1: a tool settling after agy's plan text brought the old entry back); with no plan, to the first sentence of agy's latest thought (whitespace and `**` dropped,
   cut at a word to 80 characters with "…"), as `step: {kind: "thought", target}`, which the mod shows
   as given (`liveStep`, view.ts). A thought streaming while no tool is the step updates it once its
   first sentence has ended. Before, `settled` cleared the step, and agy sends its next list beside its
@@ -3276,11 +3278,28 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `TodoWrite` (in `tools` or the notice), the whole list as `TodoWrite {todos: [{content, status,
   activeForm}]}` (agy's `done` → `completed`); offering only the app's `update_plan` (Claude Code's own
   tools come first, for the CLI), the whole list as `update_plan {intro, scope, items}` — `intro` agy's
-  own words (the title of the entry in progress, else of the first open one), never the router's;
+  own words (the title of the entry in progress, else of the first open one, else of the last for a
+  finished list), never the router's;
   `scope` `first_task` until the app took one list in the conversation (`pool.planShown`, memory only),
-  `continuation` after; past 12 entries the 12 around the first open one; a list that only checks off
-  what was in progress with every entry done goes out as no card (the app does that itself at the
-  turn's end); a refused one is not sent again until agy's list changes, as TodoWrite. This is agy's
+  `continuation` after; past 12 entries the 12 from the first open one, moved on as far as needed to
+  hold the entry in progress (red-team 2026-12-10 round 1: agy may start a later entry while earlier
+  ones are open, and the window left it out). A change is judged by what the card shows (`planListKey`:
+  its intro and entries, not its scope nor the entries off a long list's window) **against the list the
+  app last took**, not the last one sent; a list the app refused (or never answered) is not sent again
+  until agy's list changes, and that update is shown as the thinking block's checklist instead, as where
+  no task tool is offered (red-team round 1: deduping against the refused list left the pinned list
+  behind). agy's **finished list goes out too** (it no longer counts as the app's own check-off): the
+  app checks off its entry in progress at the turn's end only on the desktop's card, and the phone's
+  tracker (`packages/remote/src/task-plan.ts`, which follows `update_plan` results) kept the step running
+  under the answer (red-team round 1). The app's check-off then finds nothing in progress, so the two do
+  not conflict. The finished list goes out at the first boundary the gap allows, else at the start of
+  the answer's text whatever the gap (the chunk is put back and read after the card), so the turn's
+  closing words come after the last card; only a list agy finishes after its closing words began goes
+  out at the prompt's end, after them. `update_plan` alone in a message is what the app's own model
+  sends too: 82 of 310 recorded `update_plan` messages in this Mac's sessions (Opus 5.5, Fable 5.2) are
+  alone and every one succeeded, so the description's "alongside another call" is advice to the model,
+  not a requirement of the app; agy's own tools run inside agy, so there is rarely a card of the app's to
+  pair it with, and the router sends it alone. This is agy's
   protocol translated into a call the app runs: nothing of the app's goes to agy. Offering only `TaskCreate` and `TaskUpdate`, a create per
   new entry, then `TaskUpdate {taskId, status}` with the ids Claude Code named, and `deleted` for an
   entry agy dropped (the ids per conversation in `pool.taskBooks`, memory only). agy's steps carry no
@@ -3313,7 +3332,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   the request a card went out on, resent, gets the same card and ids; a result already taken gets the
   recorded outcome). Esc and a new message, any other message, the result routed to another model, or
   no result in `taskCardMs` (2 min) cancel agy's turn as a withdrawn question does; agy's prompt ending
-  while the card is out does not (that end is read after the result). A result after a router restart
+  while the card is out does not (that end is read after the result). **The app's `update_plan` card is
+  the exception to the 2 min** (`Asked.listOnly`; red-team round 1, 2026-12-10): it is progress only, so
+  no result in time drops the card, never agy's turn — agy works on, a late result still continues the
+  turn, the next message withdraws it as any card, `turn.waiting` turns true (a graceful restart may go
+  ahead), and once agy's prompt is over the turn is let go after `questionMs`. A result after a router restart
   (no turn waits) resumes the interrupted agy session told, in the router's words, "Carry on with your
   task where you left off. …" (`CARRY_ON`). The replay transcript ignores these cards.
 - **Plan approval (2026-12-10, `cards.ts`).** agy's plan goes out as **Claude Code's own plan approval

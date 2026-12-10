@@ -29,13 +29,14 @@ import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
-  onlyCheckedOff, planListCall, PLAN_TOOL,
+  planListCall, planListKey, PLAN_TOOL,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
+import { shownPlan, TaskPlan } from "../../remote/src/task-plan.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
 import { Logger } from "../src/log.ts";
 import { estimateTokens } from "../src/providers/chatgpt/translate.ts";
@@ -2000,6 +2001,20 @@ test("between tools the live step falls back to the plan's entry in progress, un
   }
 });
 
+test("agy's plan shown as answer text ends the base step: a tool settling after it does not bring the old entry back", async () => {
+  const { adapter, pool, steps } = liveRig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("steps then plan text")], { stream: true }));
+    assert.ok(answer(served.text).startsWith("# The plan"), "the plan is answer text");
+    const after = steps.slice(steps.findIndex((one) => one?.startsWith("edit:")) + 1);
+    assert.ok(!after.includes("plan:Read the files"), `no old entry after the plan's text: ${JSON.stringify(steps)}`);
+    assert.deepEqual(after.filter((one) => one !== null), ["read:b.ts"]);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("with no plan, between tools the live step is the first sentence of agy's latest thought", async () => {
   const { adapter, pool, steps } = liveRig();
   const cwd = workdir();
@@ -3224,36 +3239,70 @@ test("the desktop app's update_plan: offered after Claude Code's own task tools,
   const input = call.input as ListUse["input"];
   assert.ok(schema.scope.enum.includes(input.scope));
   assert.ok(input.items.every((item) => schema.items.items.properties.status.enum.includes(item.status) && typeof item.content === "string"));
-  // Nothing in progress: the first open entry is the intro; none open, the first.
+  // Nothing in progress: the first open entry is the intro; none open (a finished list), the last.
+  assert.equal((planListCall([{ title: "A", status: "done" }, { title: "B", status: "done" }], "continuation")!.input as ListUse["input"]).intro, "B");
   assert.equal((planListCall([{ title: "A", status: "done" }, { title: "B", status: "pending" }], "continuation")!.input as ListUse["input"]).intro, "B");
   assert.equal((planListCall([{ title: "A", status: "done" }], "continuation")!.input as ListUse["input"]).intro, "A");
   assert.equal(planListCall([], "first_task"), undefined, "the tool takes 1–12 entries");
   // Past 12 entries: the 12 around the first open one.
   const long = Array.from({ length: 15 }, (_, at) => ({ title: `S${at + 1}`, status: at < 9 ? "done" : at === 9 ? "in_progress" : "pending" }));
   assert.deepEqual((planListCall(long, "continuation")!.input as ListUse["input"]).items.map((item) => item.content), Array.from({ length: 12 }, (_, at) => `S${at + 4}`));
-  // A finished list that only checks off what was in progress is the app's own end of turn.
-  const shown = JSON.stringify([["A", "completed"], ["B", "in_progress"]]);
-  assert.equal(onlyCheckedOff(shown, [{ title: "A", status: "done" }, { title: "B", status: "done" }]), true);
-  assert.equal(onlyCheckedOff(shown, [{ title: "A", status: "done" }, { title: "B", status: "done" }, { title: "C", status: "done" }]), false);
-  assert.equal(onlyCheckedOff(JSON.stringify([["A", "in_progress"], ["B", "pending"]]), [{ title: "A", status: "done" }, { title: "B", status: "done" }]), false);
 });
 
-test("agy's task list becomes the desktop app's update_plan card: first_task once, then continuation; the app checks off the last step", async () => {
+test("a long update_plan list always shows its entry in progress, and its key is what the card shows", () => {
+  // agy started entry 14 while 2–13 are still open: the window from the first open entry would end at 13.
+  const late = Array.from({ length: 15 }, (_, at) => ({ title: `S${at + 1}`, status: at === 0 ? "done" : at === 13 ? "in_progress" : "pending" }));
+  const call = planListCall(late, "continuation")!;
+  const input = call.input as ListUse["input"];
+  assert.equal(input.items.length, 12);
+  assert.ok(input.items.some((item) => item.content === "S14" && item.status === "in_progress"), "the intro's entry is on the card");
+  assert.equal(input.intro, "S14");
+  assert.deepEqual(input.items.map((item) => item.content), Array.from({ length: 12 }, (_, at) => `S${at + 3}`));
+  // The key is the card's intro and entries: not its scope, not the entries the window leaves out.
+  const once = planListKey(planListCall(late, "first_task")!);
+  assert.equal(planListKey(call), once, "scope is the conversation's, not the list's");
+  const outside = late.map((step, at) => at === 0 ? { ...step, title: "S1 renamed" } : step);
+  assert.equal(planListKey(planListCall(outside, "continuation")!), once, "an entry off the card changes nothing on it");
+  const inside = late.map((step, at) => at === 12 ? { ...step, status: "done" } : step);
+  assert.notEqual(planListKey(planListCall(inside, "continuation")!), once);
+});
+
+/** The phone's tracker (packages/remote) fed what Claude Code ran of a turn's cards: the list it shows after them. */
+function phoneList(served: Served[], result: (use: ListUse) => { ok: boolean; text: string } = () => ({ ok: true, text: "Plan updated." })) {
+  const tracker = new TaskPlan();
+  tracker.newTurn();
+  for (const one of served) {
+    for (const use of toolUses(one.text) as unknown as ListUse[]) {
+      tracker.call(use.id, use.name, use.input as unknown as Record<string, unknown>);
+      const { ok, text } = result(use);
+      tracker.result(use.id, ok, text);
+    }
+  }
+  return tracker.list;
+}
+
+test("agy's task list becomes the desktop app's update_plan card: first_task once, then continuation, and the finished list before the closing words", async () => {
   const { adapter, pool } = rig({ taskCardGapMs: 0 });
   const cwd = workdir();
   try {
     const { served, messages } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => resultsFor(uses, () => "Plan updated."));
-    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "tool_use", "end_turn"]);
-    const uses = served.slice(0, 3).map((one) => toolUses(one.text) as unknown as ListUse[]);
+    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "tool_use", "tool_use", "end_turn"]);
+    const uses = served.slice(0, 4).map((one) => toolUses(one.text) as unknown as ListUse[]);
     assert.ok(uses.every((list) => list.length === 1 && list[0]!.name === PLAN_TOOL && isTaskToolId(list[0]!.id)));
     assert.deepEqual(uses.map((list) => planStatuses(list[0]!)), [
       ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"],
       ["Create a.txt:completed", "Create b.txt:in_progress", "Show both:pending"],
       ["Create a.txt:completed", "Create b.txt:completed", "Show both:in_progress"],
+      // agy's finished list goes out too: the app's own check-off at the turn's end never reaches the phone.
+      ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"],
     ]);
-    assert.deepEqual(uses.map((list) => list[0]!.input.scope), ["first_task", "continuation", "continuation"]);
-    assert.deepEqual(uses.map((list) => list[0]!.input.intro), ["Create a.txt", "Create b.txt", "Show both"], "agy's own step titles");
-    assert.equal(answer(served.at(-1)!.text), " All done.");
+    assert.deepEqual(uses.map((list) => list[0]!.input.scope), ["first_task", "continuation", "continuation", "continuation"]);
+    assert.deepEqual(uses.map((list) => list[0]!.input.intro), ["Create a.txt", "Create b.txt", "Show both", "Show both"], "agy's own step titles");
+    assert.equal(answer(served.at(-1)!.text), " All done.", "the closing words come after the last card, alone in the turn's last response");
+    // The phone's tracker ends at completed: nothing left running under the answer.
+    const phone = phoneList(served);
+    assert.ok(phone.length === 3 && phone.every((step) => step.status === "completed"));
+    assert.deepEqual(shownPlan(phone), []);
     assert.ok(served.every((one) => !/☐|☑/.test(progress(one.text))), "the list is the card, not the checklist too");
     assert.equal(prompts().length, 1);
     assert.ok(!agyLog().some((e) => /Plan updated|update_plan/.test(JSON.stringify(e))), "neither the tool nor the app's words reach agy");
@@ -3272,8 +3321,71 @@ test("an update_plan the app refuses is not sent again until agy's list changes,
     const { served } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => resultsFor(uses, () => "<tool_use_error>Error: No such tool available</tool_use_error>", true));
     assert.equal(stopReason(served.at(-1)!.text), "end_turn");
     const scopes = served.flatMap((one) => (toolUses(one.text) as unknown as ListUse[]).map((use) => use.input.scope));
-    assert.deepEqual(scopes, ["first_task", "first_task", "first_task"]);
+    assert.deepEqual(scopes, ["first_task", "first_task", "first_task", "first_task"]);
     assert.equal(answer(served.at(-1)!.text), " All done.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a refused update_plan shows that list as the thinking block's checklist; the next change is judged against the list the app took", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    // The app takes every list but the second.
+    let n = 0;
+    const { served } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => ++n === 2
+      ? resultsFor(uses, () => "<tool_use_error>Error: the app could not show the list</tool_use_error>", true)
+      : resultsFor(uses, () => "Plan updated."));
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    const lists = served.flatMap((one) => (toolUses(one.text) as unknown as ListUse[]).map(planStatuses));
+    assert.equal(lists.length, 4, "every change goes out; none is sent twice");
+    // The response after the refused card carries agy's list as a checklist, the entry in progress live.
+    assert.match(progress(served[2]!.text), /Plan:\n☑ Create a\.txt\n☐ Create b\.txt\n☐ Show both/);
+    assert.ok(served.filter((_, at) => at !== 2).every((one) => !/☐|☑/.test(progress(one.text))), "only the refused update is a checklist");
+    // The pinned list ends where agy's did, on the desktop and on the phone.
+    assert.deepEqual(lists.at(-1), ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"]);
+    const phone = phoneList(served, (use) => use.input.items[1]?.status === "in_progress" && use.input.items[2]?.status === "pending" ? { ok: false, text: "refused" } : { ok: true, text: "Plan updated." });
+    assert.ok(phone.every((step) => step.status === "completed"));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy's finished list held back by the card gap goes out before the answer's closing words, never after them", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 60_000 });
+  const cwd = workdir();
+  try {
+    const { served } = await followCards(adapter, cwd, [user("task list")], appTasking, (uses) => resultsFor(uses, () => "Plan updated."));
+    assert.deepEqual(served.map((one) => stopReason(one.text)), ["tool_use", "tool_use", "end_turn"]);
+    const lists = served.flatMap((one) => (toolUses(one.text) as unknown as ListUse[]).map(planStatuses));
+    assert.deepEqual(lists, [
+      ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"],
+      ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"],
+    ]);
+    assert.ok(!answer(served[1]!.text).includes("All done"), "the finished list's card does not follow the closing words");
+    assert.equal(answer(served.at(-1)!.text), " All done.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an update_plan card whose result does not come in time is dropped, never agy's turn: a late result still continues it", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0, taskCardMs: 150 });
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, appTasking(cwd, [user("task list")]));
+    assert.equal(stopReason(first.text), "tool_use");
+    // The app does not answer the card for longer than its wait: agy works on to the end of its list.
+    const deadline = Date.now() + 3_000;
+    while (!agyLog().some((e) => (e as { taskListDone?: boolean }).taskListDone) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(agyLog().some((e) => (e as { taskListDone?: boolean }).taskListDone), "agy's turn was not cancelled over the task list card");
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy was never cancelled");
+    // The result, late, continues the turn: the rest of agy's work, then its words.
+    const { served } = await followCards(adapter, cwd, [user("task list"), cardMessage(first.text), resultsFor(taskUses(first.text), () => "Plan updated.")], appTasking, (uses) => resultsFor(uses, () => "Plan updated."));
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    assert.equal(answer(served.at(-1)!.text), " All done.");
+    assert.equal(prompts().length, 1);
   } finally {
     await pool.close();
   }

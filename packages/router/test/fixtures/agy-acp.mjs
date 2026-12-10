@@ -944,6 +944,18 @@ async function plainAgent() {
             done();
             break;
           }
+          case "steps then plan text": {
+            // agy's plan written outside plan mode is answer text (`showPlan`): the entry in progress it
+            // followed must not come back as the live step once that text is out.
+            const steps = (statuses) => ({ steps: [["Read the files", statuses[0]], ["Write the fix", statuses[1]]].map(([title, status]) => ({ title, status })) });
+            update({ sessionUpdate: "tool_call", toolCallId: "p1", title: "Run update_steps", name: "update_steps", kind: "other", status: "completed", rawInput: steps(["in_progress", "pending"]) });
+            update({ sessionUpdate: "tool_call", toolCallId: "p2", title: "Write implementation_plan.md", kind: "edit", status: "completed", rawInput: { TargetFile: "/w/implementation_plan.md", Content: "# The plan\n\n1. Read.\n2. Fix." } });
+            update({ sessionUpdate: "tool_call", toolCallId: "p3", title: "Read b.ts", kind: "read", status: "in_progress", locations: [{ path: "/w/b.ts" }] });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "p3", status: "completed" });
+            chunk("planned");
+            done();
+            break;
+          }
           case "thoughts between tools": {
             // No list: between tools the band shows the first sentence of agy's latest thought.
             thought("Looking at how the router reads ");
