@@ -2699,6 +2699,29 @@ test("a late answer agy exits before taking in stays answerable: its resend resu
   }
 });
 
+test("a late answer agy refuses with its give-up notice alone is not taken: its resend is handed to agy, not a 409", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const card = await serve(first.adapter, asking(cwd, [user("ask")]));
+  const [use] = toolUses(card.text);
+  await first.pool.close();
+  const second = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    // The words beside the answer pick agy's scenario: a quota notice as the whole output.
+    const late = asking(cwd, [user("ask"), cardMessage(card.text), { role: "user", content: [...answeredResult(use!.id, [[COLOR, "blue"]]).content, { type: "text", text: "gave up" }] }]);
+    const failed = await serve(second.adapter, late);
+    assert.equal(failed.status, 429);
+    assert.ok(!binding(second.store, "main\0s-1")?.answered?.includes(use!.id), "a refused prompt did not take the answer");
+    assert.equal(binding(second.store, "main\0s-1")?.question, use!.id, "the open card's id is still on the record");
+    const told = prompts().length;
+    const again = await serve(second.adapter, structuredClone(late));
+    assert.equal(again.status, 429, "handed to agy again, not refused as already taken");
+    assert.equal(prompts().length, told + 1);
+  } finally {
+    await second.pool.close();
+  }
+});
+
 test("an answer to an open card after a compaction and a router restart still resumes the card's agy session", async () => {
   const cwd = workdir();
   const first = rig();

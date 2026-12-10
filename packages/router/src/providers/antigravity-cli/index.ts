@@ -1885,7 +1885,9 @@ export class AntigravityAgentAdapter {
   /**
    * One prompt. `onDelivered` is called once agy shows it took the prompt in: the first update of the
    * turn's own content (a message, thought, tool call or plan) or a permission request. Updates agy
-   * sends of its own accord (commands, mode, config, usage, title) do not count.
+   * sends of its own accord (commands, mode, config, usage, title) do not count, and neither does a
+   * message chunk that is only agy's give-up notice or a warning line: a quota refusal is not agy
+   * taking the prompt in.
    *
    * agy's question (`elicitation/create`) ends the prompt's reading with `question` when `canAsk` says
    * Claude Code can show the card now and the question fits it: agy's prompt stays open, and `resume`
@@ -1940,9 +1942,20 @@ export class AntigravityAgentAdapter {
       notice = undefined;
     };
     const mayBeNotice = (text: string): boolean => AGY_NOTICE.test(text) || /^\s*(?:⚠[^\r\n]*)?$/.test(text);
+    // The text of agy's first message chunks while they may still be its give-up notice or a warning: a
+    // refusal says nothing of whether agy took the prompt in, so it does not count as the turn's first
+    // content (`onDelivered`). The first real update after it does.
+    let maybeRefusal: string | undefined;
     session.hooks = {
       update: (update) => {
-        if (TURN_CONTENT.has(update.sessionUpdate)) onDelivered();
+        if (TURN_CONTENT.has(update.sessionUpdate)) {
+          const text = update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" ? update.content.text : undefined;
+          if (text !== undefined && mayBeNotice((maybeRefusal ?? "") + text)) maybeRefusal = (maybeRefusal ?? "") + text;
+          else {
+            maybeRefusal = undefined;
+            onDelivered();
+          }
+        }
         remember(update);
         events.push({ update });
       },

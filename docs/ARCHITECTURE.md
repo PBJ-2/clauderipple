@@ -3125,7 +3125,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   waits) but recorded only once agy shows it took the prompt in (`onDelivered`, or its answer or next
   question), and its claim keeps the card's `question` id until then: agy exiting before that leaves
   the answer answerable and the session findable (before, review 2026-12-10, it was recorded at once
-  and every resend got a final 409). The same answer sent again waits while that turn runs, then gets
+  and every resend got a final 409). A message chunk that is only agy's give-up notice or a warning
+  line (a quota refusal) is not that sign: the answer is not taken by a refusal, and its resend is
+  handed to agy. The same answer sent again waits while that turn runs, then gets
   what it got — the next card while that one is still open, or the turn's recorded reply — and
   otherwise (the turn was cut, the next card is gone, the router restarted since) a 409
   `x-should-retry: false` that says it was already handed to agy and is not again. Before, it withdrew
