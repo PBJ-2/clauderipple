@@ -2711,16 +2711,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   sent an update of the turn's own content (a message or thought chunk, a tool call, a plan) or a
   permission request; commands, mode, config, usage and title updates do not count. A turn cut before
   that may never have reached agy's conversation, and continuing it with only "resume" would lose the
-  task, so its record stays unmarked and the resume note replays the whole conversation, original task
-  included ("turn cut before agy acknowledged its prompt" in the log). Any other resume note replays
-  with the note as the task. **A new message after Esc (2026-12-11)** continues the cut session the same
+  task, so its record stays unmarked and the resume note continues the same session told the
+  conversation since the last point the record holds, original task included ("Conversation binding";
+  until 2026-12-11 it replayed into a fresh session). Any other resume note continues the same way with
+  the note as the task. **A new message after Esc (2026-12-11)** continues the cut session the same
   way: when the record is marked `interrupted` and the request's history, its partial reply and Claude
   Code's "[Request interrupted by user]" notes dropped (`withoutStoppedReply`), matches it, agy gets
   "(The person stopped your previous turn before it finished. Check what already ran before repeating
   any step.)" and the person's message (`afterStopTask`; Claude Code's stop note is not passed on), warm
   or reopened after a restart (`new message after the person stopped the turn (…)` in the log). Before,
   every Esc then a message replayed 200k–770k tokens uncached into a fresh session (router.log 12-11
-  00:56:08, saju-app). A turn cut before agy took it in still replays.
+  00:56:08, saju-app). A turn cut before agy took it in continues the same session too, told the turn
+  again (2026-12-11).
 - **Instruction files (2026-12-10, owner decision).** agy follows the person's CLAUDE.md files as Claude
   does: that is the reason to use it in the Claude Code app. *Measured* (Claude Code 2.1.339 `claude -p`,
   clean environment, a temp home and project, a local recording endpoint): the files ride in the first
@@ -2807,23 +2809,43 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   for user messages (images → `[image]`) and only trimming for assistant text; tool blocks dropped
   (from the digest only: a replay tells them, "Claude parity" below).
   Same cwd and `digest(history) === historyDigest` → **continue**: the task alone goes to the
-  bound session. Anything else (no binding, a rewind or an edit, an interrupted turn, a cwd change, a
-  failed restore) → a **fresh** agy session whose prompt replays the history as text: "Earlier in this
-  conversation (for context):" then `User:` / `Assistant:` paragraphs (the last ~400,000 characters,
-  filled back from the newest; the message that does not fit whole keeps its tail, marked
-  `[…truncated]`, so an oversized one never leaves only "[Earlier messages omitted.]") and
-  "Now: <task>". The old session is closed, not deleted. **Why it replays (2026-12-10)** is logged as
-  `start <reason>; replaying` and kept in the row's note, first match: `working directory changed`;
-  `previous turn interrupted` (claimed, never acknowledged); `normalisation changed (vN → vM)` (each digest is stored
-  with the normaliser version it was made under, `NORMALISER_VERSION` in transcript.ts; a record made
-  under an older version whose rules are still kept in `NORMALISERS` is re-verified under them and
-  continues when it matches); `compacted` (the history starts with Claude Code's "This session is being
-  continued from a previous conversation that ran out of context." summary); else `history changed`
-  (a rewind or an edit). A conversation with no record at all is `new session`. **Crash safety:** the record's `historyDigest`
+  bound session. **One Claude Code conversation is one agy session for life (2026-12-11, owner: "If I
+  opened a session on Neon, that agy conversation must just continue to the end").** Until then every
+  mismatch (a rewind or an edit, another model's turns, a cut turn, a compaction on Claude Code's side, a
+  cwd change, a normaliser change) replayed the whole history into a fresh session: agy lost its own
+  context and each replay was a fully uncached call. Now the bound session is continued (warm, or
+  reopened by resume/load) and told in the router's words what changed (`continuation` in index.ts;
+  `sessionDelta`, `shownFrom`, `continuationPrompt` in transcript.ts). The common point is the longest
+  prefix of the request's history whose chain digest the record keeps (`chain`, the last 64+1
+  prefixes). A point short of the record's end is a **rewind or edit**: "The person went back to an
+  earlier point in this conversation, right after … Everything after that point is withdrawn: disregard
+  those messages and replies. Files on disk are as they are now …", then the conversation from that
+  point as bounded conversation data (the replay's rendering and 400k bound). A point at the record's
+  end with turns after it is **another model's turns** (Claude → agy → Claude → agy): "While you were
+  away, this conversation went on without you …" and only that delta. A record whose last turn was
+  never acknowledged (a cut, a crash) says "Your previous turn was cut off before it was recorded as
+  finished; check what already ran before repeating any step" — this folds in the Esc continuation
+  (34745cf4). After Claude Code's **compaction** the turns kept after its summary are matched against
+  each of the record's links; with no overlap the summary and what follows are told. A **cwd change**
+  is one line: "The working directory of this conversation is now X (it was Y). Work there from now
+  on." A **normaliser change** (`NORMALISER_VERSION`; a record under older rules still in `NORMALISERS`
+  is re-verified under them) just continues. Every note ends "The person's message now: <task>". A
+  record whose chain cannot place the conversation tells all of it ("This conversation changed at a
+  point your session cannot be matched to …"). The record's `chain` moves to the new conversation only
+  once agy took the prompt in (`onDelivered`), so a prompt agy never received is told again. The log
+  says `continuing warm session; <why>; told what changed` (e.g. `the person went back to turn 1 of 2`,
+  `2 turn(s) the session has not seen`, `compacted (summary told)`, `previous turn not recorded as
+  finished`). **A fresh session is started only** when the conversation has no record, when agy refuses
+  both resume and load (logged `agy could not reopen session <id> (<detail>); the conversation replays
+  into a fresh agy session`, note `session lost (agy could not reopen it); replaying`), or when the
+  record cannot be written (below). That replay is "Earlier in this conversation (for context):" then
+  `User:` / `Assistant:` paragraphs (the last ~400,000 characters, filled back from the newest; the
+  message that does not fit whole keeps its tail, marked `[…truncated]`) and "Now: <task>"; the new
+  session is bound from then on. **Crash safety:** the record's `historyDigest`
   is set to `null` on disk *before* a prompt goes out and to `digest(history + task + streamed text)`
   only after the turn succeeded — exactly what Claude Code stores, since only text is ever streamed — so
-  a crash, cancel or failure mid-turn replays the next turn and never resumes past an unacknowledged
-  reply (a worker's first turn and its follow-up digest equal, measured in tests). The digest is
+  a crash, cancel or failure mid-turn makes the next turn tell what the session may lack and never
+  takes an unacknowledged reply as agy's (a worker's first turn and its follow-up digest equal, measured in tests). The digest is
   cleared only right before the prompt goes out (2026-12-10; it used to be cleared before a bound
   session was reopened, so a stalled resume or a sign-in refusal lost a conversation that nothing had
   touched and the next turn replayed). Before a bound session is continued the record is written back
@@ -3001,6 +3023,44 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   - *Worker reports.* `WorkerBridge.waitFor` reads finished reports without taking them; they stay
     readable by job id for `resultRetentionMs` (10 min), so a wait response lost on its way to agy does
     not use the report up: the retry gets it again.
+  - *Background workers (2026-12-11).* A delegated worker lives as long as its Claude Code session,
+    as Claude's background agents do: bound to `WorkerBridge.sessionSignal`, never to agy's turn. It
+    ends only by the person's Stop on its agent (the mod reports `stopped`), the session's end or
+    `/clear` (the mod's `session.end` → `POST /api/mod/worker-jobs/end` → `endSession`, which also drops
+    its undelivered reports; not when the plugin is turned off), or the 30-minute no-progress stall. An
+    Esc does not stop it. `delegate_worker(s)` waits `DEFAULT_DELEGATE_WAIT_MS` (20 s) for a quick
+    report, then returns the rest as `running`; the MCP instructions and tool descriptions tell agy in
+    the router's words that workers run in the background, that it may tell the person what is under
+    way and end its turn or go on, and that each report comes as a message (`wait_workers` stays, for
+    when it needs a report first). A report no wait of agy's was on becomes *undelivered*. While an agy
+    turn of the session runs (`setBusy` under the conversation's lock) it goes into the running prompt
+    as a steer (`{ workers: true }` turn event, `dueForSteer`; never a report the turn's own task
+    already tells). Otherwise the mod's poll carries `deliver: {key, text}` — one notification
+    for all of them, `<ripple-worker-results jobs="…">` around "Worker '<description>' finished
+    (<status>): <report>" paragraphs (reports cut at 20k characters there), or `waiting: true` while
+    a turn runs. The mod submits it once per key with `$.prompt.submit({text})` — framed as the
+    plugin's message, never `asUser` (not the person's words), and waiting for idle; it keeps polling
+    for 60 s after posting a result or seeing `waiting`. The router finds the tag in the newest user
+    message (`workerNoticeOf`), drops Claude Code's frame, tells agy only the router's paragraphs with
+    each whole report it has not had (`noticeFor`), and marks them delivered once agy took the prompt
+    in; a notification whose reports agy already has runs nothing (`worker reports already given to
+    agy; agy not run`). A transcript that holds it later shows agy only the tag's text. Jobs and
+    undelivered reports are written to `<router home>/antigravity-agent/workers.json` (0600) on each
+    change and read back at start, so a router restart loses neither: the workers run in Claude Code
+    and post their reports to the router that runs then; a restored running job's stall clock starts
+    anew. *Measured with real agy (2026-12-11, agy 1.5.x, Gemini 4 Hydrogen at low, the adapter driven
+    directly with a temp home and folder and a scripted mod finishing each worker 45 s after its
+    claim):* without the router's guard agy used its own `invoke_subagent` instead (production always
+    passes the guard). With it, agy called `delegate_workers`; told only that it "may" end its turn, it
+    called `wait_workers` and held the turn until both finished (60 s). With the running result saying
+    there is no need to wait, it ended its turn at 38 s in one of two runs with a neutral request, and
+    when the request added "No need to wait for them"; the notification turn then continued the same
+    session warm (3 s, 14,978 tokens cached of 17,380) and agy answered with both reports; the offer was
+    not made again. A first version steered the notification turn's own reports into it at once, which
+    real agy answered with an empty turn: fixed (`workerFeed`'s `told`). Not measured: how the desktop
+    app draws the mod's framed message (the engine's types say the transcript names the plugin and
+    the model reads "The ripple plugin sent a message: …"; `PromptSubmitArgs` has no `isMeta`), and the
+    mod path itself in a live app.
   - *The person's message while agy waits on its workers.* agy takes a steer at its next step, and a
     `wait_workers` call (or `delegate_worker(s)`' waiting part) blocks up to 150 s. When the router hands
     the person's words to agy's running prompt (`steer`), every such wait returns at once
@@ -3072,8 +3132,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   continued), and a partial compaction whose cut message, or the message before it, lies in that prompt
   is written in a throwaway session instead (`cutInOpening`; label `compaction; it ends inside the
   replay that opened the conversation's agy session`): simpler than rewording the cut and exact, since
-  the transcript is what Claude Code asked to summarise; the next turn then replays, as after any
-  throwaway compaction. A compaction of all of it still runs in place. `opening` is null for a session
+  the transcript is what Claude Code asked to summarise; the next turn then continues the bound
+  session told the summary's delta, as after any throwaway compaction (2026-12-11). A compaction of all of it still runs in place. `opening` is null for a session
   that began without history, and absent on a record written before the field: that record cannot say
   how its session began, so every partial compaction of it goes to the throwaway path too (round-3
   review, 2026-12-10). The throwaway prompt is built from `compactionParts` as well, so the person's
@@ -3136,8 +3196,9 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   agy answers (a stop reason, even `cancelled`) while its process still runs leaves agy's session going
   on uncompacted with the summary in it, so the record is marked `compacted` as usual and the next turn
   continues it (logged `/compact failed after the summary (…); the session goes on uncompacted`). Any other end makes what that session
-  holds unknown, so its record is cleared (`historyDigest: null`, no `chain`, no `compacted`; logged
-  `… the conversation's next turn replays`) and the next turn replays instead of reopening it: one that
+  holds unknown, so its record is marked unacknowledged (`historyDigest: null`, no `compacted`; its
+  `chain` kept since 2026-12-11; logged `… the conversation's next turn reopens the same session`) and
+  the next turn continues that session told what it may lack, never a fresh one: one that
   does not settle within `settleMs` (agy is stopped), one whose process exits or whose connection is
   lost (also during the cancel's grace period), and one agy refuses with an error (`compactSession`
   `lost`; round-2 review, 2026-12-10: an exit or a refusal counted as settled, and the next turn
@@ -3172,7 +3233,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   that long and never fails busy) — a fresh agy session (same cwd, `default` mode, every permission
   denied) whose single prompt is "Conversation to summarize:" + the replay transcript + the router's
   summary request (`compactionPrompt`); the binding is untouched, and the next turn, whose history
-  starts with the summary, replays (`compacted`). Replaying the transcript into a fresh session and
+  starts with the summary, continues the bound session (`compacted`, "Conversation binding": the kept
+  turns it lacks, or the summary when none overlap; until 2026-12-11 it replayed). Replaying the transcript into a fresh session and
   running `/compact` there was not adopted: agy would keep the whole transcript as one "request" and
   summarise a pasted transcript, at the cost of a second pass. **The router's summary request**
   (`summaryRequest`) is written from what a continuation needs, not from Claude Code's prompt: a handover
@@ -3195,7 +3257,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   and telling it made Claude Code compact again at once (incident 2026-12-10, session 23f5de54: 145 s
   and 137 s throwaway compactions back to back). It runs **at the end of the turn that goes on in the
   session**, after the answer is out and under the conversation's lock (bounded by `compactMs`, as
-  agy's other `/compact`s; lost → the record is cleared and the next turn replays). The record already
+  agy's other `/compact`s; lost → the record is marked unacknowledged and the next turn reopens the
+  same session). The record already
   names what Claude Code holds (the compacted history and that answer), so the next turn continues the
   session warm. A turn that opens a session of its own drops what was owed; an in-session compaction
   does too. A router restart forgets it: the next turn then tells agy's real size, and a compaction it
@@ -4539,6 +4602,9 @@ provider:
 | A native child spawned within 2 s after an older stop notice showed as stopped while it ran; every finished native child was read again every second (red-team 2026-12-11) | "Native subagents": a notice applies only to children spawned before it; only the newest 24 spawn records are read, finished ones cached. |
 | agy's deliverables (images in its brain folder) could not be opened from its answer in the Claude app, and were not shown inline as Claude's images are (owner, 2026-12-11) | "Rendering", *Deliverables* and *Images in the conversation*: links outside the session folders are copied into the scratchpad (secret places never), and the answer ends with a router-made `SendUserFile` of its images. |
 | A delegated Opus worker was cancelled as failed at 29m59s after 225 tool calls while still working (saju-app, 2026-12-11) | "Workers through the bridge": no wall-clock cap; a worker is stopped only after 30 min without progress, and its result says so. |
+| A rewind, an edit, another model's turns, a cut turn, Claude Code's compaction or a cwd change replayed the whole conversation into a fresh agy session, losing agy's own context (owner, 2026-12-11: one Claude Code conversation must stay one agy session) | §4d-iii "Conversation binding": the bound session continues, told in the router's words what changed (`continuation`); a fresh session only with no record, a session agy cannot reopen (logged), or an unwritable record. |
+| A delegated worker was cancelled when agy's turn ended, so agy had to block in its wait for as long as its workers ran (owner, 2026-12-11) | §4d-iii *Background workers*: workers live as long as the session; reports come back as a steer or one mod-submitted notification turn, kept across a router restart. |
+| A SendUserFile from the session's scratchpad (`<tmp>/claude-<uid>/s/<digits>/scratchpad`, agy's deliverable copies included) never reached the phone (2026-12-11) | packages/remote images.ts `verifiedScratchpad`: the scratchpad the transcript's `environment` attachment records, verified by shape and ownership, is a root; a tool call's path never is. |
 | Each Esc followed by a new message replayed the whole conversation (200k–770k tokens, uncached) into a fresh agy session (router.log 12-11 00:56:08) | "resuming the interrupted turn", *A new message after Esc*: the cut session continues with a note of the stop and the message. |
 
 ### Router-owned automatic updates (2026-10-21)
