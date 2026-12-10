@@ -29,7 +29,7 @@ import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText
 import {
   agyModeFor, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
-  planListCall, planListKey, PLAN_TOOL,
+  planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { finishedAnswer, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
@@ -3616,6 +3616,56 @@ test("a Stop while agy's task list card is out cancels agy's prompt at once, not
   } finally {
     await pool.close();
   }
+});
+
+test("after a router restart the task book is rebuilt from the history: Claude Code's tasks are updated, never created again", async () => {
+  const first = rig();
+  const cwd = workdir();
+  let n = 0;
+  const subjects = new Map<string, string>();
+  const statuses = new Map<string, string>();
+  const result = (uses: TaskUse[]) => ({
+    role: "user", content: uses.map((use) => {
+      if (use.name === "TaskCreate") {
+        const id = String(++n);
+        subjects.set(id, use.input.subject!);
+        statuses.set(id, "pending");
+        return { type: "tool_result", tool_use_id: use.id, content: `Task #${id} created successfully: ${use.input.subject}` };
+      }
+      if (use.input.status === "deleted") statuses.delete(use.input.taskId!);
+      else statuses.set(use.input.taskId!, use.input.status!);
+      return { type: "tool_result", tool_use_id: use.id, content: `Updated task #${use.input.taskId} status` };
+    }),
+  });
+  const make = (dir: string, messages: unknown[]) => asking(dir, [messages[0], DEFERRED_TASKS, ...messages.slice(1)]);
+  try {
+    const one = await followCards(first.adapter, cwd, [user("task list")], make, result);
+    assert.equal(stopReason(one.served.at(-1)!.text), "end_turn");
+    const live = first.pool.taskBooks.get(conversationKey("agy", "main\0s-1"))!;
+    const history = [...one.messages, assistant(answer(one.served.at(-1)!.text))];
+    assert.deepEqual([...taskBookFrom(history)], [...live], "the history books what the live turn booked");
+    await first.pool.close();
+    // The router restarted: the same list again creates nothing Claude Code already holds.
+    const { adapter, pool } = rig({}, new BindingStore(bindingsFile(home)));
+    try {
+      const created = n;
+      const two = await followCards(adapter, cwd, [...history, user("task list")], make, result);
+      assert.equal(stopReason(two.served.at(-1)!.text), "end_turn");
+      assert.equal(n, created, "no task created twice");
+      assert.deepEqual([...statuses].map(([id, status]) => `${subjects.get(id)}:${status}`).sort(), ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"]);
+    } finally {
+      await pool.close();
+    }
+  } finally {
+    await first.pool.close();
+  }
+});
+
+test("after a router restart the app's task list goes on as a continuation, not a first task", () => {
+  const card = { role: "assistant", content: [{ type: "tool_use", id: "toolu_agyt_aa", name: "mcp__ccd_turn__update_plan", input: { intro: "x", scope: "first_task", items: [] } }] };
+  assert.equal(planShownIn([user("go"), card, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agyt_aa", content: "Plan shown (1 steps)." }] }]), true);
+  assert.equal(planShownIn([user("go"), card, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agyt_aa", content: "no", is_error: true }] }]), false);
+  assert.equal(planShownIn([user("go"), { role: "assistant", content: [{ type: "tool_use", id: "toolu_01x", name: "mcp__ccd_turn__update_plan", input: {} }] }]), false, "Claude's own list is not the router's");
 });
 
 test("a task call Claude Code refuses holds back only itself: the other entries' statuses still go out", async () => {

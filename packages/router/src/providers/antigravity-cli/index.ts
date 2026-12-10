@@ -35,7 +35,7 @@ import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitatio
 import {
   agyModeFor, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
-  planListCall, planListKey, PLAN_TOOL, taskStatus,
+  planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -1800,9 +1800,12 @@ export class AntigravityAgentAdapter {
       if (compaction || work.who.agentId || !key) return undefined;
       const tools = taskTools(offeredTools(json));
       if (!tools) return undefined;
+      // Kept in memory; after a router restart rebuilt from the router's task cards in the history Claude
+      // Code sends, so its tasks are updated, not created again, and the app's list goes on as a continuation.
       let book = this.pool.taskBooks.get(key);
-      if (!book) this.pool.taskBooks.set(key, book = new Map());
+      if (!book) this.pool.taskBooks.set(key, book = taskBookFrom(json.messages));
       const conversation = key;
+      if (!this.pool.planShown.has(conversation) && planShownIn(json.messages)) this.pool.planShown.add(conversation);
       return { tools, book, shown: this.pool.planShown.has(conversation), taken: () => { this.pool.planShown.add(conversation); } };
     };
     // agy's plan is drawn as Claude Code's plan approval card (ExitPlanMode) in a main plan-mode turn

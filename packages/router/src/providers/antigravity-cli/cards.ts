@@ -304,6 +304,59 @@ export function noteResults(calls: readonly ToolCall[], results: ReadonlyMap<str
   return all;
 }
 
+type HistoryBlock = { type?: unknown; id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown };
+
+/** The router's task card calls in a conversation, in order, and Claude Code's results for them by call id. */
+function taskCardsIn(messages: unknown): { calls: { id: string; name: string; input: unknown }[]; results: Map<string, { text: string; isError: boolean }> } {
+  const calls: { id: string; name: string; input: unknown }[] = [];
+  const results = new Map<string, { text: string; isError: boolean }>();
+  if (!Array.isArray(messages)) return { calls, results };
+  for (const message of messages as { role?: unknown; content?: unknown }[]) {
+    if (!Array.isArray(message?.content)) continue;
+    for (const block of message.content as HistoryBlock[]) {
+      if (message.role === "assistant" && block?.type === "tool_use" && isTaskToolId(block.id) && typeof block.name === "string") {
+        calls.push({ id: block.id as string, name: block.name, input: block.input });
+      } else if (message.role === "user" && block?.type === "tool_result" && isTaskToolId(block.tool_use_id)) {
+        const text = typeof block.content === "string" ? block.content
+          : Array.isArray(block.content) ? block.content.map((part: { type?: unknown; text?: unknown }) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
+        results.set(block.tool_use_id as string, { text, isError: block.is_error === true });
+      }
+    }
+  }
+  return { calls, results };
+}
+
+/**
+ * A conversation's task book as its history shows it: the router's TaskCreate / TaskUpdate cards and
+ * Claude Code's results, booked in order as they were when they came back (`noteResults`). The book is
+ * kept in memory; a router restart lost it, and the next list then created again the tasks Claude Code
+ * already held (and a finished one as new). Entries get their keys as `matchEntries` made them: the
+ * title, a repeated title's later ones `title` `\0` `n` for the smallest `n` free at the time.
+ */
+export function taskBookFrom(messages: unknown): TaskBook {
+  const book: TaskBook = new Map();
+  const { calls, results } = taskCardsIn(messages);
+  for (const call of calls) {
+    if (call.name !== "TaskCreate" && call.name !== "TaskUpdate") continue;
+    let entry: string | undefined;
+    if (call.name === "TaskCreate") {
+      const title = String((call.input as { subject?: unknown } | undefined)?.subject ?? "");
+      let n = 1;
+      const keyOf = (): string => n === 1 ? title : `${title}\u0000${n}`;
+      while (book.has(keyOf())) n++;
+      entry = keyOf();
+    }
+    noteResults([{ ...call, ...(entry ? { entry } : {}) } as ToolCall], results, book);
+  }
+  return book;
+}
+
+/** Whether the app's task list (`update_plan`) was shown in this conversation: a card of it that Claude Code ran. */
+export function planShownIn(messages: unknown): boolean {
+  const { calls, results } = taskCardsIn(messages);
+  return calls.some((call) => call.name === PLAN_TOOL && results.has(call.id) && !results.get(call.id)!.isError);
+}
+
 // ---- Plan → Claude Code's plan approval card ----------------------------------------------------
 
 const PLAN_MARK = "agyp_";
