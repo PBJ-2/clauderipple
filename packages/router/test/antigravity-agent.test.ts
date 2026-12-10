@@ -2251,6 +2251,16 @@ test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claud
   assert.equal(answeredTask([{ toolUseId: "t", isError: true, text: "rejected" }], ""), "I closed your question without answering it.");
 });
 
+test("an answer whose card was compacted away keeps the person's note, quotes and lines, and none of Claude Code's sentences", () => {
+  const TARGET = "Choose a deployment target";
+  const lost = (text: string) => answeredTask([{ toolUseId: "gone", isError: false, text }], "");
+  assert.equal(lost(`The user answered: "${TARGET}"="staging" notes: Do not deploy yet. Read the answers carefully — they may request clarification.`),
+    `My answer to your question:\n"${TARGET}": staging (note: Do not deploy yet)`);
+  assert.equal(lost(`Your questions have been answered: "${COLOR}"="a "deep" green\nwith a matte finish", "Which size?"="L". You can now continue with these answers in mind.`),
+    `My answer to your question:\n"${COLOR}": a "deep" green\nwith a matte finish\n"Which size?": L`);
+  assert.equal(lost("something else entirely"), "I answered your question, but the answer could not be passed on to you. Ask me again if you still need it.");
+});
+
 test("agy's question becomes Claude Code's own card, and the answer continues the same agy turn, then the conversation warm", async () => {
   const { adapter, pool, store } = rig({ watchdogMs: 300 });
   const cwd = workdir();

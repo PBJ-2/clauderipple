@@ -238,19 +238,20 @@ export function cardQuestions(messages: unknown): Map<string, string[]> {
 /**
  * The person's answers in Claude Code's result for a card, in the router's own words — one line per
  * question, `"Q": A` with any note — and never Claude Code's own sentences around them. With the
- * card's questions unknown (a compaction dropped its message), the quoted `"Q"="A"` pairs are read as
- * they stand. Empty when no answer can be read.
+ * card's questions unknown (a compaction dropped its message), the questions are read from the
+ * result's own `"Q"="` markers (the first after Claude Code's opening, each next after the previous
+ * answer's `, `), and each answer is read whole as `parseAnswers` reads it: quotes, several lines and a
+ * note kept. Empty when no answer can be read.
  */
 export function answerLines(text: string, questions: readonly string[]): string[] {
-  if (questions.length) {
-    const parsed = parseAnswers(text, questions);
-    if (!parsed.size) return [];
-    return questions.map((question) => {
-      const got = parsed.get(question);
-      return got ? `"${question}": ${got.answer}${got.notes ? ` (note: ${got.notes})` : ""}` : `"${question}": no answer`;
-    });
-  }
-  return [...text.matchAll(/"([^"\n]+)"="([^"\n]*)"/g)].map(([, question, answer]) => `"${question}": ${answer}`);
+  const asked = questions.length ? questions : [...new Set([...text.matchAll(/(?:^|: |, )"([^"\n]+)"="/g)].map((match) => match[1]!))];
+  if (!asked.length) return [];
+  const parsed = parseAnswers(text, asked);
+  if (!parsed.size) return [];
+  return asked.map((question) => {
+    const got = parsed.get(question);
+    return got ? `"${question}": ${got.answer}${got.notes ? ` (note: ${got.notes})` : ""}` : `"${question}": no answer`;
+  });
 }
 
 /** Whether a multi-select answer names `label` as one of its comma-separated choices. */

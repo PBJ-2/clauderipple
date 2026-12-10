@@ -3097,8 +3097,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   per question, `"Q": A (note: N)` (`"Q": no answer` for a skipped one), resumed as an interrupted
   turn. Claude Code's result text itself never goes: its sentences around the answers ("You can now
   continue…", "Read the answers carefully…") are Claude Code's instructions to its model. The
-  questions come from the card's AskUserQuestion call in the history; without it (compacted away) the
-  quoted `"Q"="A"` pairs are read as they stand, and an answer that cannot be read is said to be lost.
+  questions come from the card's AskUserQuestion call in the history; without it (compacted away) they
+  are read from the result's own `"Q"="` markers (the first after Claude Code's opening, each next
+  after `, `) and each answer is read whole, quotes, lines and note kept (before, review 2026-12-10,
+  only single-line unquoted pairs were read: "staging" with the note "Do not deploy yet" reached agy
+  as "staging"); an answer that cannot be read is said to be lost.
   A compaction while the question waits does not wait for it (throwaway transcript summary); the answer after it still continues the turn. The open card's id is kept on the record
   (`question`, cleared when it is answered or another turn claims the session), so its answer resumes
   that agy session even when the history no longer matches — a compaction and then a router restart
