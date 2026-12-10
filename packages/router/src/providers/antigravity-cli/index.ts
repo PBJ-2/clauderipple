@@ -43,7 +43,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, attachedNote, attachments, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
+  agyBrainDir, agySteps, attachedNote, attachments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -2146,6 +2146,12 @@ export class AntigravityAgentAdapter {
     let busyFor: string | undefined;
     let session: AgySession | undefined;
     let acted = false;
+    /**
+     * agy started a tool that may change something (an edit, a command, anything but reading, searching,
+     * fetching or thinking), or a card went out: a failure then may have left changes behind (`acted` alone
+     * means it only looked). Audit 2026-12-11: a failure after reads alone said files may have changed.
+     */
+    let mayHaveChanged = false;
     /** The prompt went out; before that, every request was a bounded setup request (`AgySetupStalled`). */
     let prompting = false;
     /** The turn's model calls in agy's conversation database, read from just before the prompt. */
@@ -2643,7 +2649,7 @@ export class AntigravityAgentAdapter {
         delivered = true;
         recordTaken();
       };
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, () => { acted = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, (changes) => { acted = true; if (changes) mayHaveChanged = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
@@ -2665,6 +2671,7 @@ export class AntigravityAgentAdapter {
         const what = heldFor ? "the turn (its client left with a message of the person's queued)" : asked.steerPoint ? "a steer point for the person's queued message" : asked.images ? `agy's images (${asked.calls.map((call) => (call.input as { files: string[] }).files.length).join("")} via SendUserFile)` : asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
+        mayHaveChanged = true;
         for (const call of asked.calls) reply.toolUse(call.id, call.name, call.input);
         const cardText = reply.text;
         const cardUsage = shownUsage(current.used, reply.text, before + handedAll, handedSince);
@@ -3168,7 +3175,8 @@ export class AntigravityAgentAdapter {
       };
       const rest = failure.exhaustion ?? (failure.modelUnavailable?.reason === "quota_exhausted" ? failure.modelUnavailable : undefined);
       const headers: Record<string, string> = {
-        ...(failure.final || acted ? { "x-should-retry": "false" } : {}),
+        // A turn in which agy only looked may be sent again: nothing it did needs undoing first.
+        ...(failure.final || mayHaveChanged ? { "x-should-retry": "false" } : {}),
         ...(rest ? { "retry-after": String(Math.max(1, Math.ceil((rest.until - Date.now()) / 1000))) } : failure.retryAfterMs ? { "retry-after": String(Math.ceil(failure.retryAfterMs / 1000)) } : {}),
       };
       // Once agy has started a tool it may have changed files or run commands, so the same turn must
@@ -3180,11 +3188,13 @@ export class AntigravityAgentAdapter {
         const outcome: AgyOutcome = { status: failure.status, bytes: 0, note: failure.note, ...scope, ...spent, unwritten: { status: failure.status, body, headers: { "content-type": "application/json", ...headers } } };
         return failure.status === 400 ? { ...outcome, declined: true } : outcome;
       }
-      const message = acted
+      const message = mayHaveChanged
         ? `${failure.message} Antigravity had already started working on this turn, so it may have partly run and changed files in ${cwd}. It is not retried and not handed to another model: check the working directory before asking again.`
-        : failure.message;
-      reply.fail(failure.status, acted ? "api_error" : failure.type, message, headers);
-      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${acted ? "; agy had acted, not retried" : ""}`, ...scope, ...spent };
+        : acted
+          ? `${failure.message} Antigravity had only read and searched before this, so nothing was changed. Send your message again to retry.`
+          : failure.message;
+      reply.fail(failure.status, mayHaveChanged ? "api_error" : failure.type, message, headers);
+      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${mayHaveChanged ? "; agy had acted, not retried" : acted ? "; agy had only read" : ""}`, ...scope, ...spent };
     } finally {
       settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" });
       this.pool.turns.delete(turn);
@@ -3223,7 +3233,7 @@ export class AntigravityAgentAdapter {
    */
   private async prompt(
     session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => Decision,
-    onAct: () => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
+    onAct: (changes: boolean) => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
     /** Whether a call of agy's to the app's tools can go out as Claude Code's tool call (a main session's turn). */
@@ -3298,9 +3308,10 @@ export class AntigravityAgentAdapter {
     // text that could still become one is held too; anything after it shows it was not the end.
     let notice: string | undefined;
     let acted = false;
-    const act = (): void => {
+    /** agy started a tool (or was allowed one): `kind` is its ACP kind, read-only kinds change nothing (`changesThings`). */
+    const act = (kind?: unknown): void => {
       acted = true;
-      onAct();
+      onAct(changesThings(kind));
     };
     const flush = (): void => {
       if (notice === undefined) return;
@@ -3505,7 +3516,7 @@ export class AntigravityAgentAdapter {
         return;
       }
       seen.set(id, typeof title === "string" && title ? title : "tool");
-      act();
+      act(kind);
       flush();
       texting = false;
       // The thought before this tool stays the fallback once it settles, until agy's next thought.
@@ -3998,7 +4009,7 @@ export class AntigravityAgentAdapter {
               respond: (answer) => {
                 const choice = permissionChoice(answer, card.deny);
                 allowed = !!request.options.find((option) => option.optionId === choice.optionId)?.kind.startsWith("allow");
-                if (allowed) act();
+                if (allowed) act(request.toolCall?.kind ?? (id ? kinds.get(id) : undefined));
                 line = `${allowed ? "✓ allowed" : "✗ denied"}: ${subject.slice(0, 200)}`;
                 if (choice.note) notes.push({ subject, note: choice.note, allowed });
                 this.log.info(`agy ${this.name}: the person ${allowed ? "allowed" : "denied"} ${title}${choice.note ? " with a note" : ""}`);
@@ -4017,7 +4028,7 @@ export class AntigravityAgentAdapter {
             };
           }
           if (event.decision === "allow") {
-            act();
+            act(event.permission.toolCall?.kind ?? kinds.get(event.permission.toolCall?.toolCallId ?? ""));
             this.log.info(`agy ${this.name}: allowed ${title}`);
             // The tool runs now: its own step stands (the permission line itself is not a step).
             const id = event.permission.toolCall?.toolCallId;

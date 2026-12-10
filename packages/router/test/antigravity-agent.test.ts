@@ -33,7 +33,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { editDetail, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { changesThings, editDetail, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -2336,6 +2336,22 @@ test("a held warning line followed by agy's give-up notice shows the warning and
     assert.equal(buffered.status, 429);
     assert.equal(buffered.outcome.requestSpecific, true);
     assert.equal(buffered.outcome.unwritten, undefined, "agy acted: final");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a failure after agy only read and searched says nothing was changed and may be retried (audit 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const buffered = await serve(adapter, request(cwd, [user("read then break")]));
+    assert.notEqual(buffered.status, 200);
+    assert.doesNotMatch(buffered.text, /may have partly run/);
+    assert.match(buffered.text, /had only read and searched before this, so nothing was changed\. Send your message again to retry\./);
+    assert.notEqual(buffered.headers["x-should-retry"], "false", "a retry is safe");
+    assert.match(buffered.outcome.note!, /agy had only read/);
+    assert.deepEqual([true, true, true, true, false, false, false], ["edit", "execute", "delete", undefined, "read", "search", "fetch"].map(changesThings));
   } finally {
     await pool.close();
   }

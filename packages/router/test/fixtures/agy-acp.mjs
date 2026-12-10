@@ -795,6 +795,13 @@ async function plainAgent() {
             running = undefined;
             fail(id, { code: -32603, message: "Internal error: the model stream broke" });
             break;
+          case "read then break":
+            // agy only looked (a read, a search), then its model stream broke.
+            update({ sessionUpdate: "tool_call", toolCallId: "rb1", title: "Read a.ts", kind: "read", status: "completed" });
+            update({ sessionUpdate: "tool_call", toolCallId: "rb2", title: "Search TODO", kind: "search", status: "completed" });
+            running = undefined;
+            fail(id, { code: -32603, message: "Internal error: the model stream broke" });
+            break;
           case "neon gives up":
             // Only Gemini 4 Neon gets agy's give-up notice; another model of the same connection answers.
             chunk(current.model === "gemini-4-neon" ? "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)" : info());

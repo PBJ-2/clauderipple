@@ -2108,6 +2108,14 @@ export function commandDetail(title: unknown, rawOutput: unknown): string[] {
   return [`↳ ${code === undefined ? "" : `exit ${code}: `}${command}`, ...tail.map((line) => `  ${oneLine(line)}`)];
 }
 
+/** ACP tool kinds that only look: reading, searching, fetching, thinking. */
+const LOOKING_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch", "think"]);
+
+/** Whether a tool of this ACP kind may change something: anything but a looking kind, an unknown kind included. */
+export function changesThings(kind: unknown): boolean {
+  return !(typeof kind === "string" && LOOKING_KINDS.has(kind));
+}
+
 /** How many changed lines of one file an edit's detail shows before "… N more". */
 const DIFF_LINES = 12;
 
