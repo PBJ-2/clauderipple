@@ -1770,6 +1770,28 @@ export function transcriptCwd(sessionId: string, home = os.homedir()): string | 
   return undefined;
 }
 
+const PLATFORM_LINE = /^[ \t]*(?:-[ \t]*)?Platform:[ \t]*([a-z0-9_]+)[ \t]*$/gm;
+
+/**
+ * The platform Claude Code says the session runs on (` - Platform: darwin` in its environment block,
+ * Node's `process.platform` names), the newest block first; undefined when no block says. A session on
+ * a remote (SSH) host runs Claude Code there (ARCHITECTURE §1a), and the host must be Linux or another
+ * POSIX system, so a platform other than the router's means the session's files are not on this host.
+ */
+export function sessionPlatform(system: unknown, messages?: unknown): string | undefined {
+  const list = Array.isArray(messages) ? messages as unknown[] : [];
+  const blocks = [textOfSystem(system)];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (isContextMessage(list[i])) blocks.push(blocksOf((list[i] as Message).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n"));
+  }
+  for (const text of blocks) {
+    const at = Math.max(text.lastIndexOf("# Environment"), text.lastIndexOf("<env>"));
+    const found = lastMatch(PLATFORM_LINE, at >= 0 ? text.slice(at) : text);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /** The folder `sessionFolder` reads for a main session: undefined when there is none, or none readable. */
 export function workingDirectory(system: unknown, messages?: unknown): string | undefined {
   return sessionFolder(system, messages).dir;

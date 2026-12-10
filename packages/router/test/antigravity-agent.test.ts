@@ -31,7 +31,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { editDetail, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { editDetail, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -2967,6 +2967,28 @@ test("a session folder that is not on the router host is refused; a tool loop or
     const loop = await serve(adapter, request(workdir(), [user("x"), { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "y" }] }]));
     assert.equal(loop.outcome.declined, true);
     assert.equal(agyLog().length, 0, "agy never started");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a session on another computer (a remote SSH host) is refused even when the router host has a folder of the same path (audit 2026-12-11)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const other = process.platform === "linux" ? "darwin" : "linux";
+  const on = (platform: string): Record<string, unknown> => {
+    const json = request(cwd, [user("hi")]);
+    (json.system as { text: string }[])[1]!.text += `\n - Platform: ${platform}`;
+    return json;
+  };
+  try {
+    const remote = await serve(adapter, on(other));
+    assert.equal(remote.status, 400);
+    assert.match(remote.text, new RegExp(`runs on another computer \\(${other}\\)`));
+    assert.equal(agyLog().length, 0, "agy never started in the router's copy");
+    assert.equal(sessionPlatform([{ type: "text", text: "# Environment\n - Primary working directory: /w\n - Platform: linux\n - Shell: bash" }]), "linux");
+    const local = await serve(adapter, on(process.platform));
+    assert.equal(local.status, 200, local.text);
   } finally {
     await pool.close();
   }

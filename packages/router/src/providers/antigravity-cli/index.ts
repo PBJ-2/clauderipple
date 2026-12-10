@@ -43,7 +43,7 @@ import {
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
-  agyBrainDir, agySteps, commandDetail, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
+  agyBrainDir, agySteps, commandDetail, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
@@ -1554,6 +1554,14 @@ export class AntigravityAgentAdapter {
       return this.refuse(res, 400, "invalid_request_error",
         "Antigravity agent: Claude Code says this agent works in an isolated worktree, but its path could not be read, so it is not run in the session's own checkout. Nothing was run.",
         "worktree path unreadable");
+    }
+    // A session on a remote (SSH) host: its folder is there, and a folder of the same path on this host
+    // is another copy (audit 2026-12-11: agy ran in the router's copy). Refused before the folder is looked at.
+    const platform = sessionPlatform(json.system, json.messages);
+    if (platform && platform !== process.platform) {
+      return this.refuse(res, 400, "invalid_request_error",
+        `The Antigravity agent runs on the router host (${process.platform}), but this session runs on another computer (${platform}), such as a remote SSH host. agy cannot work on that computer's files, so nothing was run. Use a Claude model for this session.`,
+        "session on another host");
     }
     const cwd = folder.dir ?? who.sessionCwd;
     let cwdOk = false;
