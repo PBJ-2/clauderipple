@@ -67,11 +67,15 @@ export type TaskBook = Map<string, { id?: string; status: "pending" | "in_progre
  * running, answered by another card (`next`), done with the reply it got, or cut. A retry of the
  * request that brought the answer is answered from this, never handed to agy again.
  */
-export type AnsweredCard =
+export type AnsweredCard = (
   | { kind: "running"; changed: Promise<void> }
   | { kind: "asked"; next: string }
   | { kind: "done"; text: string; usage: { input: number; output: number; cached: number } }
-  | { kind: "cut"; reason: string };
+  | { kind: "cut"; reason: string }
+) & {
+  /** When agy took it in, or (settled) when its turn ended: a request resent long after is no retry (`retryWindowMs`). */
+  at?: number;
+};
 
 export class AgyPool {
   readonly store: BindingStore;

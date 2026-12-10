@@ -507,6 +507,45 @@ test("Claude Code's retry of an ordinary request is never run again: the recorde
   }
 });
 
+test("the same request again past the retry window is the person's rerun after a rewind, and runs", async () => {
+  const cwd = workdir();
+  const first = rig({ retryWindowMs: 300 });
+  const ask = request(cwd, [user("hello")]);
+  let slow: Record<string, unknown> = {};
+  try {
+    const done = await serve(first.adapter, ask);
+    assert.equal(done.status, 200);
+    await new Promise((r) => setTimeout(r, 500));
+    const told = prompts().length;
+    const rerun = await serve(first.adapter, structuredClone(ask));
+    assert.equal(rerun.status, 200, rerun.text);
+    slow = request(cwd, [user("hello"), assistant(answer(rerun.text)), user("slow")], { stream: true });
+    assert.doesNotMatch(rerun.outcome.note!, /recorded reply sent again/);
+    assert.equal(prompts().length, told + 1, "agy runs it as a new turn");
+    // A cut one too: past the window, not refused.
+    const cut = await serve(first.adapter, slow, { abortAfterMs: 400 });
+    assert.equal(cut.outcome.status, 0);
+    await new Promise((r) => setTimeout(r, 500));
+    const before = prompts().length;
+    const again = await serve(first.adapter, structuredClone(slow), { abortAfterMs: 400 });
+    assert.notEqual(again.status, 409, again.text);
+    assert.equal(prompts().length, before + 1, "agy runs the rerun");
+  } finally {
+    await first.pool.close();
+  }
+  // After a router restart, the record's time says the same.
+  await new Promise((r) => setTimeout(r, 500));
+  const { adapter, pool } = rig({ retryWindowMs: 300 }, new BindingStore(bindingsFile(home)));
+  try {
+    const before = prompts().length;
+    const restarted = await serve(adapter, structuredClone(slow), { abortAfterMs: 400 });
+    assert.notEqual(restarted.status, 409, restarted.text);
+    assert.equal(prompts().length, before + 1);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a switch to agy replays the tool work Claude did, in the router's words and bounded, never as calls", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

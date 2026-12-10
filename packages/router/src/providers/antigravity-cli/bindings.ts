@@ -83,6 +83,12 @@ export type Binding = {
    */
   answeredBy?: string[];
   /**
+   * When each of `answeredBy`'s requests was taken in, or its turn ended, by hash: the same request is a
+   * retry only within the adapter's `retryWindowMs` of it. A hash with no time (a record from before
+   * 2026-12-11) is no retry.
+   */
+  answeredAt?: Record<string, number>;
+  /**
    * The person's instruction files (CLAUDE.md and the like) this agy session was told: path →
    * `instructionDigest` of the content. A continued session is told only files new or changed since;
    * absent (a record from before 2026-12-10), the next turn tells it all of them.

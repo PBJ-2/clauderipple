@@ -628,9 +628,18 @@ export type AgentTimings = {
    * (the mod's word) ends the wait at once.
    */
   sendNowMs: number;
+  /**
+   * How long after agy took a request in, or after its turn ended, the same request again (exactly the
+   * same messages) is Claude Code's retry of it rather than a new turn. Claude Code resends a request
+   * whose response it lost within seconds: in the router's request log (2026-12-08 to 12-11) the next
+   * request of a conversation came 0–1 s after a 529, 502 or dropped connection and 9–17 s after a
+   * 429 (15 cases, none later). Past the window an identical request is the person's own rerun (after a
+   * rewind) and runs. While the first still runs, its retry always waits for it.
+   */
+  retryWindowMs: number;
 };
 
-export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000, taskCardGapMs: 3_000, taskCardMs: 2 * 60_000, appCallSliceMs: DEFAULT_MCP_WAIT_MS, steerMs: 30_000, sendNowMs: 5_000 };
+export const AGENT_TIMINGS: AgentTimings = { holdMs: 170_000, pingMs: 15_000, settleMs: 20_000, watchdogMs: 10 * 60_000, lockWaitMs: 10 * 60_000, compactionWaitMs: 60_000, compactMs: 180_000, setupMs: SETUP_TIMEOUT_MS, idleMs: 10 * 60_000, maxIdle: 8, backgroundMs: 2 * 60 * 60_000, callPollMs: 2_000, questionMs: 30 * 60_000, taskCardGapMs: 3_000, taskCardMs: 2 * 60_000, appCallSliceMs: DEFAULT_MCP_WAIT_MS, steerMs: 30_000, sendNowMs: 5_000, retryWindowMs: 120_000 };
 
 /** Who a request belongs to, as the proxy knows it. */
 export type AgentRequest = {
@@ -1206,11 +1215,15 @@ export class AntigravityAgentAdapter {
       // The same messages again are a resend however much of the person's own they carry. Other messages
       // that carry the person's words beside a taken answer are a new turn, and the answer is history.
       const hash = messagesHash(json.messages);
-      const taken = this.pool.answered.get(key)?.get(requestKey(hash))
+      // The same messages are a retry only within `retryWindowMs` of agy taking them in or of their turn's
+      // end (always while that turn runs); later they are the person's own rerun after a rewind, a new turn.
+      const recent = (at: number | undefined): boolean => at !== undefined && Date.now() - at <= this.timings.retryWindowMs;
+      const byHash = this.pool.answered.get(key)?.get(requestKey(hash));
+      const taken = (byHash && (byHash.kind === "running" || recent(byHash.at)) ? byHash : undefined)
         ?? (fresh ? undefined : replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean));
       if (!taken) {
         const record = this.pool.store.get(key);
-        if (record?.answeredBy?.includes(hash) || (!fresh && replies.some((reply) => record?.answered?.includes(reply.toolUseId)))) {
+        if ((record?.answeredBy?.includes(hash) && !byHash && recent(record.answeredAt?.[hash])) || (!fresh && replies.some((reply) => record?.answered?.includes(reply.toolUseId)))) {
           return this.answeredBefore(res, "the router restarted since, so the reply it got cannot be sent again");
         }
         return undefined;
@@ -1760,13 +1773,14 @@ export class AntigravityAgentAdapter {
       // a later message is history, and one resent alone is never handed over again.
       const answered = (record.answered ?? store.get(key!)?.answered)?.slice(-ANSWERED_KEEP);
       const answeredBy = (record.answeredBy ?? store.get(key!)?.answeredBy)?.slice(-ANSWERED_KEEP);
+      const answeredAt = record.answeredAt ?? store.get(key!)?.answeredAt;
       // A late answer to the card still open on the record keeps that card's id until agy has the
       // prompt (`take`), so the answer still finds this session if agy exits before.
       const open = store.get(key!)?.question;
       const question = open && (("cards" in work && work.cards?.includes(open)) || relayNow.ids.includes(open)) ? open : undefined;
       // Relayed results agy has not received stay open whichever agy session holds the conversation.
       const relayOpen = store.get(key!)?.relayOpen;
-      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(answeredBy?.length ? { answeredBy } : {}), ...(question ? { question } : {}), ...(relayOpen?.length ? { relayOpen } : {}), lastUsed: Date.now() })) return true;
+      if (store.set(key!, { ...record, historyDigest: null, normaliser: NORMALISER_VERSION, ...(title ? { title } : {}), ...(answered?.length ? { answered } : {}), ...(answeredBy?.length ? { answeredBy } : {}), ...(answeredBy?.length && answeredAt ? { answeredAt } : {}), ...(question ? { question } : {}), ...(relayOpen?.length ? { relayOpen } : {}), lastUsed: Date.now() })) return true;
       if (store.markUnusable(key!)) this.log.warn(`agy ${this.name}: the claim on a conversation's agy session could not be saved; it is not continued again and replays into a fresh session`);
       return false;
     };
@@ -1873,7 +1887,10 @@ export class AntigravityAgentAdapter {
      * that brought them is remembered by its exact messages (`hash`, `answeredBy`): sent again unchanged
      * it is a resend even with the person's words beside the answer.
      */
-    type Taking = { ids: string[]; hash: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined; gated?: boolean; written?: boolean };
+    type Taking = { ids: string[]; hash: string; sessionId: string; changed: PromiseWithResolvers<void>; record?: (() => void) | undefined; gated?: boolean; written?: boolean };
+    /** `answeredAt` with `hash` stamped now, keeping only the hashes `answeredBy` still holds. */
+    const stamped = (answeredBy: readonly string[], answeredAt: Record<string, number> | undefined, hash: string): Record<string, number> =>
+      Object.fromEntries([...answeredBy].map((one) => [one, one === hash ? Date.now() : answeredAt?.[one]] as const).filter((entry): entry is readonly [string, number] => entry[1] !== undefined));
     let taking: Taking | undefined;
     const taken = (): Map<string, AnsweredCard> => {
       let cards = this.pool.answered.get(lockKey!);
@@ -1899,16 +1916,18 @@ export class AntigravityAgentAdapter {
         const now = store.get(lockKey);
         const open = now?.question;
         const relayOpen = now?.relayOpen?.filter((entry) => !ids.includes(entry.id));
+        const answeredBy = [...new Set([...(now?.answeredBy ?? []), hash])].slice(-ANSWERED_KEEP);
         store.update(lockKey, sessionId, {
           answered: [...new Set([...(now?.answered ?? []), ...ids])].slice(-ANSWERED_KEEP),
-          answeredBy: [...new Set([...(now?.answeredBy ?? []), hash])].slice(-ANSWERED_KEEP),
+          answeredBy,
+          answeredAt: stamped(answeredBy, now?.answeredAt, hash),
           ...(late && open && ids.includes(open) ? { question: undefined } : {}),
           // A relayed result agy received is no longer open.
           ...(relayOpen && relayOpen.length !== now?.relayOpen?.length ? { relayOpen: relayOpen.length ? relayOpen : undefined } : {}),
         });
       };
-      taking = { ids, hash, changed, ...(late ? { record } : {}), ...(late && gated ? { gated } : {}) };
-      if (marks) for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise });
+      taking = { ids, hash, sessionId, changed, ...(late ? { record } : {}), ...(late && gated ? { gated } : {}) };
+      if (marks) for (const id of [...ids, requestKey(hash)]) taken().set(id, { kind: "running", changed: changed.promise, at: Date.now() });
       if (!late) record();
     };
     /** A late answer's prompt reached agy (it showed it took the prompt in): its cards are taken from now on, also after a restart. */
@@ -1932,8 +1951,11 @@ export class AntigravityAgentAdapter {
       for (const id of [...taking.ids, requestKey(taking.hash)]) {
         if (taken().get(id)?.kind !== "running") continue;
         if (untaken) taken().delete(id);
-        else taken().set(id, state);
+        else taken().set(id, { ...state, at: Date.now() });
       }
+      // Its retry window runs from the turn's end too, also across a restart.
+      const now = untaken || !lockKey ? undefined : store.get(lockKey);
+      if (now?.answeredBy?.includes(taking.hash)) store.update(lockKey!, taking.sessionId, { answeredAt: stamped(now.answeredBy, now.answeredAt, taking.hash) });
       taking.changed.resolve();
       taking = undefined;
     };
