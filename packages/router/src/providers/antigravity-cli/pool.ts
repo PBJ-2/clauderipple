@@ -41,6 +41,8 @@ export type QuestionWait = {
    */
   readonly task?: true;
   readonly listOnly?: true;
+  /** The app's `SendUserFile` with the images of agy's finished answer: no one answers it, and agy's prompt is over. */
+  readonly images?: true;
   /** The mod's id of the Claude Code turn the card went out in, when the mod reported one (`AgentRequest.turnId`). */
   readonly turnId?: string;
   abandon(reason: string, acknowledge: boolean): Promise<void>;

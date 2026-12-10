@@ -2029,6 +2029,94 @@ test("a new message instead of the images card's result drops the card quietly; 
   }
 });
 
+// Claude Code's bare mid-turn note for an agy model, beside a tool result (§4d-iii "Steering").
+const QUEUED_TAIL = "This is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+const queuedBeside = (id: string, words: string, content = "Files sent to the user.") => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content }, { type: "text", text: `The user sent a new message while you were working:\n${words}\n\n${QUEUED_TAIL}` }] });
+
+test("a message queued while the images card is out reaches agy in the same session, and its reply is the result's response", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  const tools = [SEND_FILE_DEF];
+  try {
+    const first = await serve(adapter, request(cwd, [user("two images")], { stream: true, tools }));
+    assert.equal(stopReason(first.text), "tool_use");
+    const [use] = toolUses(first.text) as unknown as FileUse[];
+    const started = agyLog().filter((line) => line.event === "start").length;
+    const prompted = prompts().length;
+    const result = await serve(adapter, request(cwd, [user("two images"), cardMessage(first.text), queuedBeside(use!.id, "also make it blue")], { stream: true, tools }));
+    assert.equal(result.status, 200, result.text);
+    assert.equal(stopReason(result.text), "end_turn");
+    assert.equal(prompts().length, prompted + 1, "agy is prompted with the queued words");
+    assert.equal(prompts().at(-1)!.prompt, "also make it blue", "the person's words alone, never Claude Code's note");
+    assert.match(answer(result.text), /"sessionId"/, "agy's reply to the words is this response's text");
+    assert.equal(agyLog().filter((line) => line.event === "start").length, started, "the same agy process");
+    // The next turn continues the same session warm: the reply to the words is history now.
+    const next = await serve(adapter, request(cwd, [user("two images"), cardMessage(first.text), queuedBeside(use!.id, "also make it blue"), assistant(answer(result.text)), user("thanks")], { stream: true, tools }));
+    assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
+    assert.equal(prompts().at(-1)!.prompt, "thanks");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("images whose card the app refused, or that a new message withdrew, are offered again; only a successful result marks them shown", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  const tools = [SEND_FILE_DEF];
+  const files = (text: string): string[][] => (toolUses(text) as unknown as FileUse[]).filter((use) => use.name === "SendUserFile").map((use) => use.input.files);
+  try {
+    let messages: unknown[] = [user("two images")];
+    const first = await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    const [use] = toolUses(first.text) as unknown as FileUse[];
+    const refused = { role: "user", content: [{ type: "tool_result", tool_use_id: use!.id, is_error: true, content: "<tool_use_error>Error: SendUserFile is not available here</tool_use_error>" }] };
+    messages = [...messages, cardMessage(first.text), refused];
+    const done = await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    assert.equal(stopReason(done.text), "end_turn");
+    messages = [...messages, assistant(""), user("two images")];
+    const again = await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    assert.equal(files(again.text).length, 1, "refused: offered again");
+    // Withdrawn by a new message: offered again too.
+    messages = [...messages, cardMessage(again.text), user("two images")];
+    const third = await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    assert.equal(files(third.text).length, 1, "withdrawn: offered again");
+    // Shown: not offered again.
+    const [shownUse] = toolUses(third.text) as unknown as FileUse[];
+    messages = [...messages, cardMessage(third.text), { role: "user", content: [{ type: "tool_result", tool_use_id: shownUse!.id, content: "Files sent to the user." }] }];
+    await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    messages = [...messages, assistant(""), user("two images")];
+    const fourth = await serve(adapter, request(cwd, messages, { stream: true, tools }));
+    assert.deepEqual(files(fourth.text), [], "shown once: not offered again");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("Claude Code's summary alone while the images card is out continues the turn: agy is not prompted with it", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+  const tools = [SEND_FILE_DEF];
+  const summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. The person asked for two images.\n\nContinue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened.";
+  try {
+    const first = await serve(adapter, request(cwd, [user("two images")], { stream: true, tools }));
+    assert.equal(stopReason(first.text), "tool_use");
+    const prompted = prompts().length;
+    const go = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md here</system-reminder>" }, { type: "text", text: summary }] }], { stream: true, tools }));
+    assert.equal(go.status, 200, go.text);
+    assert.equal(stopReason(go.text), "end_turn");
+    assert.doesNotMatch(go.outcome.note ?? "", /withdrawn/);
+    assert.equal(prompts().length, prompted, "agy is not prompted with Claude Code's summary");
+    assert.ok(!JSON.stringify(agyLog()).includes("ran out of context"));
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("a recovered answer whose file link was rewritten as it streamed adds only its unsent part", async () => {
   const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
   const cwd = workdir();

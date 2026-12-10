@@ -849,6 +849,9 @@ type Asked = {
   ended: Promise<void>;
 };
 
+/** The images of agy's answer still to show (`SendUserFile`), and how they are recorded as shown once the app took them. */
+type ImagesToShow = { files: string[]; shown(): void };
+
 /** How a permission request is answered: at once, or (`ask`) on Claude Code's card, `ask` itself where no card can ask. */
 type Decision = PermissionDecision | { ask: PermissionDecision };
 
@@ -1406,10 +1409,12 @@ export class AntigravityAgentAdapter {
       // on as its continuation — agy's prompt, and the workers it delegated, untouched (2026-12-10: the
       // card was withdrawn as "a new message", agy's turn cancelled with two running workers, and the
       // next turn replayed into a fresh session). The app's `update_plan` result is "shown"; a TaskCreate's
-      // id is unknown, so the book keeps that change owed.
-      if (!result && waiting.task && compactionContinuation(json.messages)) {
-        const taken = waiting.listOnly ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
-        this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the task card's result (card ${waiting.toolUseId}); agy's turn goes on`);
+      // id is unknown, so the book keeps that change owed. The images card of agy's finished answer is no
+      // different (red-team round 2, 2026-12-11: withdrawn as "a new message"): its result is in the
+      // summary, the images count as shown, and the turn ends as it would have.
+      if (!result && (waiting.task || waiting.images) && compactionContinuation(json.messages)) {
+        const taken = waiting.listOnly || waiting.images ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
+        this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the ${waiting.images ? "images" : "task"} card's result (card ${waiting.toolUseId}); agy's turn goes on`);
         const answered = waiting.answer(res, json, who, taken, undefined, { model, effort });
         if (answered) return answered;
       }
@@ -1436,7 +1441,8 @@ export class AntigravityAgentAdapter {
         // Claude Code ran a task card's calls whatever the person wrote beside the result: what it did is
         // booked (a create's id), or the next report of that step would create it again. A relayed call's
         // result still goes to agy's waiting call: the app did run it.
-        if (result && (isTaskToolId(result.toolUseId) || isRelayToolId(result.toolUseId))) waiting.record(mine);
+        // The images card's result says whether the app showed them.
+        if (result && (isTaskToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isFileToolId(result.toolUseId))) waiting.record(mine);
         await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
       }
     }
@@ -1924,23 +1930,31 @@ export class AntigravityAgentAdapter {
     // The images agy's answer linked are shown in the conversation with the app's SendUserFile, in a main
     // session's turn whose request offers it (the desktop app's); not in plan mode, where the tool could
     // ask the person. Each image once per conversation, again only once it changed.
-    const imagesHost = (): (() => string[]) | undefined => {
+    const imagesHost = (): (() => ImagesToShow) | undefined => {
       if (compaction || work.who.agentId || !key || !deliverables || mode === "plan") return undefined;
       if (!offeredTools(json).has(SEND_FILE_TOOL)) return undefined;
       const conversation = key;
       const linked = deliverables;
       return () => {
-        let shownFiles = this.pool.filesShown.get(conversation);
-        if (!shownFiles) this.pool.filesShown.set(conversation, shownFiles = new Map());
-        const fresh: string[] = [];
+        const shownFiles = this.pool.filesShown.get(conversation);
+        const fresh: { file: string; version: string }[] = [];
         for (const file of imageFiles(linked.files)) {
           let version: string;
           try { const stat = fs.statSync(file); version = `${stat.size}:${Math.trunc(stat.mtimeMs)}`; } catch { continue; }
-          if (shownFiles.get(file) === version) continue;
-          shownFiles.set(file, version);
-          fresh.push(file);
+          if (shownFiles?.get(file) === version) continue;
+          fresh.push({ file, version });
         }
-        return fresh;
+        // Recorded as shown only once Claude Code's result says the app took them (red-team round 2,
+        // 2026-12-11: recorded when the card went out, an image whose card was withdrawn or refused was
+        // never offered again).
+        return {
+          files: fresh.map((one) => one.file),
+          shown: () => {
+            let now = this.pool.filesShown.get(conversation);
+            if (!now) this.pool.filesShown.set(conversation, now = new Map());
+            for (const one of fresh) now.set(one.file, one.version);
+          },
+        };
       };
     };
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
@@ -2168,7 +2182,7 @@ export class AntigravityAgentAdapter {
         // card out during an autocompact told the next response agy's whole context, and Claude Code
         // compacted again at once).
         const open = this.pool.questions.get(lockKey);
-        label = open?.task ? "compaction; the conversation's agy turn works on past its task list card" : "compaction; the conversation's agy turn waits for the person's answer";
+        label = open?.task ? "compaction; the conversation's agy turn works on past its task list card" : open?.images ? "compaction; the conversation's agy turn waits for its images card's result" : "compaction; the conversation's agy turn waits for the person's answer";
         // Owed only once the summary has reached Claude Code (`owedFor`, at the reply's end): a summary that
         // failed, or whose client left, compacted nothing, and Claude Code still holds the whole conversation.
         if (store.get(lockKey)) owedFor = lockKey;
@@ -2675,6 +2689,7 @@ export class AntigravityAgentAdapter {
           ...(asked.steerPoint ? { steerPoint: true as const } : {}),
           ...(!heldFor && auto && isTaskToolId(toolUseId) ? { task: true as const } : {}),
           ...(asked.listOnly ? { listOnly: true as const } : {}),
+          ...(asked.images ? { images: true as const } : {}),
           ...(heldFor ? {
             held: true as const,
             // Claude Code's "send now": the left request again (the same history), its message with the
@@ -2905,6 +2920,9 @@ export class AntigravityAgentAdapter {
           asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
           if (asked.saving) {
             this.log.info(`agy ${this.name}: Claude Code's result for the Write of agy's plan came${woke.replies.some((one) => one.isError) ? " (an error: the plan is shown as text)" : "; the plan approval card follows"}`);
+          } else if (asked.images) {
+            if (!label.endsWith("; after the images card")) label = `${label}; after the images card`;
+            this.log.info(`agy ${this.name}: the images card's result came${woke.replies.some((one) => one.isError) ? " (an error: the images are offered again next time)" : ""}`);
           } else {
             if (!label.endsWith("; after a task card")) label = `${label}; after a task card`;
             this.log.info(`agy ${this.name}: the task card's result came${woke.replies.some((one) => one.isError) ? " (an error, ignored)" : ""}; the turn goes on`);
@@ -3159,7 +3177,7 @@ export class AntigravityAgentAdapter {
     /** Where the person's mid-turn messages can reach agy (a main session's turn): §4d-iii "Steering". */
     steerHost: () => SteerHost | undefined = () => undefined,
     /** The images of agy's answer still to show with the app's SendUserFile (a main session's turn that offers it). */
-    imagesHost: () => (() => string[]) | undefined = () => undefined,
+    imagesHost: () => (() => ImagesToShow) | undefined = () => undefined,
   ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
@@ -3541,23 +3559,40 @@ export class AntigravityAgentAdapter {
     /**
      * The images agy's answer linked, shown in the conversation as Claude's are: the app's SendUserFile,
      * a real call Claude Code runs and records (the phone draws it from the transcript). After the
-     * answer, its last card; `then` is the turn's end once Claude Code ran it. Withdrawn (a new message,
-     * a Stop, no result in time), the turn ends as it is: nothing of agy's is cancelled for it.
+     * answer, its last card; `over` is the turn's end once Claude Code ran it. Withdrawn (a new message,
+     * a Stop, no result in time), the turn ends as it is: nothing of agy's is cancelled for it. The
+     * images count as shown only once Claude Code's result says so (`results`). The person's message
+     * Claude Code hands over beside the result is steered in (`reading` gives the card the prompt's
+     * `steer`): agy's answer being over, that is a new prompt of the same turn, which the result's
+     * response reads to its end (red-team round 2, 2026-12-11: the words were handed to agy and the
+     * response ended at once, so agy's reply to them was never read, nor its prompt's hooks let go).
      */
-    const imagesCard = (then: () => Promise<TurnEnd>): Asked | undefined => {
+    const imagesCard = (over: { kind: "done"; answer: PromptResponse }): Asked | undefined => {
       const take = imagesHost();
       if (!take) return undefined;
       reply.flush();
-      const files = take();
-      if (!files.length) return undefined;
+      const images = take();
+      if (!images.files.length) return undefined;
       shown = undefined;
       reply.endStep();
+      const call = sendFileCall(images.files);
+      const before = launched;
       return {
-        kind: "question", calls: [sendFileCall(files)], auto: true, images: true, respond: () => {}, ended: ended.promise,
+        kind: "question", calls: [call], auto: true, images: true, respond: () => {}, ended: ended.promise,
+        results: (results) => {
+          const result = results.get(call.id);
+          if (result && !result.isError) images.shown();
+        },
         resume: (next, nextSignal) => {
+          if (launched > before && !nextSignal.aborted) {
+            // The answer's usage is the turn's with the steer's: the steer's end is read as the turn's.
+            superseded = over.answer;
+            return resume(next, nextSignal);
+          }
           reply = next;
           signal = nextSignal;
-          return nextSignal.aborted ? Promise.resolve({ kind: "cancelled", settled: true }) : then();
+          end();
+          return Promise.resolve(nextSignal.aborted ? { kind: "cancelled", settled: true } : over);
         },
       };
     };
@@ -3716,8 +3751,8 @@ export class AntigravityAgentAdapter {
           if (!settled) session.kill();
           if (late !== undefined) {
             // Its images are shown as at a normal end.
-            const over: TurnEnd = { kind: "done", answer: { stopReason: "end_turn" } };
-            return imagesCard(() => Promise.resolve(over)) ?? over;
+            const over = { kind: "done" as const, answer: { stopReason: "end_turn" as const } };
+            return imagesCard(over) ?? over;
           }
           return { kind: "failed", error: new AgyStalled("agy silent") };
         }
@@ -3872,8 +3907,8 @@ export class AntigravityAgentAdapter {
               },
             };
           }
-          const over: TurnEnd = { kind: "done", answer: finished };
-          return imagesCard(() => Promise.resolve(over)) ?? over;
+          const over = { kind: "done" as const, answer: finished };
+          return imagesCard(over) ?? over;
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
         if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
