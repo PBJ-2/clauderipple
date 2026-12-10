@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { StepInfo } from "./progress.ts";
 import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
-import { isRouterToolId } from "./cards.ts";
+import { isRouterToolId, planVerdict } from "./cards.ts";
 import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
@@ -197,12 +197,109 @@ function resultText(content: unknown): string {
   return parts.join("\n").replace(REMINDER, "").trim();
 }
 
+/** A native call as `nativeToolText` knows it: its name and input. */
+type NativeCall = { name: string; input: unknown };
+
+/**
+ * Claude Code's own sentences that wrap a tool's output (read from Claude Code 2.1.339 transcripts,
+ * 2026-12-11): instructions and bookkeeping for Claude, never the tool's output. Removed wherever they
+ * stand; what is left is the tool's own output.
+ */
+const HARNESS_TEXT: readonly RegExp[] = [
+  // Write / Edit: "File created successfully at: <path> (file state is current in your context — no need to Read it back)".
+  / ?\(file state is current in your context[^)]*\)/g,
+  // Edit: "The file <path> has been updated. Here's the result of running `cat -n` on a snippet of the edited file:".
+  / Here's the result of running `cat -n` on a snippet of the edited file:/g,
+  // A large output Claude Code saved to a file: its wrapper and pointer, the preview kept.
+  /<\/?persisted-output>/g,
+  /^Output too large \([^)]*\)\. Full output saved to: [^\n]*\n*(?:Preview \(first [^)]*\):\n)?/gm,
+  // Claude Code's error tags around a tool's own error message.
+  /<\/?tool_use_error>/g,
+];
+
+/** Claude Code's refusal of a tool call on the person's word, and its wording for an interrupt (2.1.339). */
+const REFUSED = /^The user doesn't want to (?:proceed with this tool use|take this action right now)\b/;
+const SAID = /the user said:\s*\n?([\s\S]*)$/;
+const TOOL_INTERRUPTED = /^\[Request interrupted by user[^\]]*\]/;
+const DENIED_BY_RULE = /^Permission to use \S+ has been denied\b/;
+const HOOK_BLOCKED = /^(?:PreToolUse:\S+ hook |Hook \S+ )/;
+
+/** The tools whose result is the person's decision on a card Claude Code showed: their result is told as that decision. */
+const PERSON_CARDS = new Set(["AskUserQuestion", "ExitPlanMode"]);
+/** Claude Code's own bookkeeping tools: their result is only Claude Code's acknowledgement, never told. */
+const BOOKKEEPING = new Set(["TodoWrite", "TaskCreate", "TaskUpdate", "EnterPlanMode"]);
+/** Claude Code's subagent tools: an async start's result is Claude Code's metadata only; a report keeps the agent's words. */
+const AGENT_TOOLS = new Set(["Agent", "Task"]);
+
+/** The person's own words in a refusal Claude Code labels as theirs, if any. */
+function refusalWords(text: string): string | undefined {
+  const said = SAID.exec(text)?.[1]?.trim();
+  return said ? bounded(said, TOOL_RESULT_MAX) : undefined;
+}
+
+/**
+ * What the person decided on a native card (AskUserQuestion, ExitPlanMode), in the router's words:
+ * their answers (question, chosen label, note), or their verdict on the plan. None of Claude Code's
+ * sentences around them ("You can now continue with these answers in mind", "You can now start
+ * coding") is told.
+ */
+function personCardLine(call: NativeCall, text: string, isError: boolean): string {
+  if (call.name === "AskUserQuestion") {
+    if (isError || !text) {
+      const said = REFUSED.test(text) ? refusalWords(text) : undefined;
+      return `The person closed the assistant's question without answering it${said ? `, saying: ${said}` : "."}`;
+    }
+    const asked = (call.input as { questions?: { question?: unknown }[] } | undefined)?.questions;
+    const questions = (Array.isArray(asked) ? asked : []).map((q) => q?.question).filter((q): q is string => typeof q === "string");
+    const answers = answerLines(text, questions);
+    return answers.length ? `The person answered the assistant's question: ${bounded(answers.join("; "), TOOL_RESULT_MAX)}` : "The person answered the assistant's question, but the answer could not be read.";
+  }
+  // ExitPlanMode: approved, with the plan as approved; or refused, with the person's words if any.
+  const verdict = planVerdict({ text, isError }, "");
+  if (verdict.kind === "approved") return `The person approved the assistant's plan.${verdict.edited ? ` The plan as approved: ${bounded(verdict.edited, TOOL_RESULT_MAX)}` : ""}`;
+  const said = REFUSED.test(text) ? refusalWords(text) : verdict.feedback ? bounded(verdict.feedback, TOOL_RESULT_MAX) : undefined;
+  return `The person did not approve the assistant's plan${said ? `, saying: ${said}` : "."}`;
+}
+
+/**
+ * A native tool's result in the router's words: only the tool's own output (`HARNESS_TEXT` and
+ * reminders removed), bounded. Claude Code's refusals, interrupts and rule or hook denials are told
+ * as what happened, with the person's words when Claude Code labels some as theirs; a card tool's
+ * result is the person's decision (`personCardLine`); a bookkeeping tool's is only that it was done;
+ * a subagent start's is only that it started.
+ */
+function nativeResultLine(call: NativeCall | undefined, content: unknown, isError: boolean): string {
+  const name = call?.name ?? "a tool";
+  const raw = resultText(content);
+  if (call && PERSON_CARDS.has(call.name)) return personCardLine(call, raw, isError);
+  if (REFUSED.test(raw)) {
+    const said = refusalWords(raw);
+    return `The person refused ${name}${said ? `, saying: ${said}` : "."}`;
+  }
+  if (TOOL_INTERRUPTED.test(raw)) return `The person interrupted ${name}.`;
+  if (isError && DENIED_BY_RULE.test(raw)) return `${name} was denied by a permission rule.`;
+  if (isError && HOOK_BLOCKED.test(raw)) return `${name} was blocked by a hook.`;
+  if (call && BOOKKEEPING.has(call.name)) return isError ? `${name} failed.` : `${name} was done.`;
+  let text = raw;
+  if (call && AGENT_TOOLS.has(call.name)) {
+    // An async start is Claude Code's metadata only (its agent id and instructions for Claude).
+    if (/^Async agent launched\b/.test(text)) return `${name} started a background agent.`;
+    // A finished agent's report, without Claude Code's id line and usage block after it.
+    text = text.replace(/<usage>[\s\S]*?<\/usage>/g, "").replace(/^agentId: [^\n]*$/gm, "").trim();
+  }
+  for (const pattern of HARNESS_TEXT) text = text.replace(pattern, "");
+  text = text.trim();
+  return isError ? `${name} failed${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : "."}` : `${name} returned${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : " nothing."}`;
+}
+
 /**
  * The tool work a message holds that ran in Claude Code itself (any call that is not the router's card),
  * as text in the router's own words: what the assistant ran, and what came back, each bounded. A replay
  * tells it so the work done before a switch to agy is not lost; it is context, never a call agy makes.
+ * Never Claude Code's own text: a result is reduced to the tool's own output or the person's decision
+ * (`nativeResultLine`).
  */
-function nativeToolText(message: Message, tools: ReadonlyMap<string, string>): string {
+function nativeToolText(message: Message, tools: ReadonlyMap<string, NativeCall>): string {
   if (!Array.isArray(message.content)) return "";
   const lines: string[] = [];
   for (const block of message.content as (Block & { id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown })[]) {
@@ -210,22 +307,20 @@ function nativeToolText(message: Message, tools: ReadonlyMap<string, string>): s
       const summary = callSummary(block.input);
       lines.push(`The assistant ran the tool ${typeof block.name === "string" ? block.name : "(unnamed)"}${summary ? ` (${summary})` : ""}.`);
     } else if (message.role === "user" && block?.type === "tool_result" && !isRouterToolId(block.tool_use_id)) {
-      const name = tools.get(block.tool_use_id as string) ?? "a tool";
-      const text = resultText(block.content);
-      lines.push(block.is_error === true ? `${name} failed${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : "."}` : `${name} returned${text ? `: ${bounded(text, TOOL_RESULT_MAX)}` : " nothing."}`);
+      lines.push(nativeResultLine(tools.get(block.tool_use_id as string), block.content, block.is_error === true));
     }
   }
   return lines.join("\n");
 }
 
-/** Every native tool call's name by its id, for its result's line. */
-function toolNames(messages: unknown): Map<string, string> {
-  const names = new Map<string, string>();
+/** Every native tool call's name and input by its id, for its result's line. */
+function toolNames(messages: unknown): Map<string, NativeCall> {
+  const names = new Map<string, NativeCall>();
   if (!Array.isArray(messages)) return names;
   for (const message of messages as Message[]) {
     if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
-    for (const block of message.content as { type?: unknown; id?: unknown; name?: unknown }[]) {
-      if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") names.set(block.id, block.name);
+    for (const block of message.content as { type?: unknown; id?: unknown; name?: unknown; input?: unknown }[]) {
+      if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") names.set(block.id, { name: block.name, input: block.input });
     }
   }
   return names;
@@ -252,7 +347,7 @@ function notificationText(message: Message): string {
 }
 
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
-function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, string> = new Map()): Turn | undefined {
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, NativeCall> = new Map()): Turn | undefined {
   const m = message as Message | null;
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.

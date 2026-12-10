@@ -540,6 +540,50 @@ test("a switch to agy replays the tool work Claude did, in the router's words an
   }
 });
 
+test("a replay of Claude's tool work tells a card's decision and a tool's own output, never Claude Code's sentences around them", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const asked = { questions: [{ question: "Which color do you prefer?", header: "Color", options: [{ label: "red" }, { label: "blue" }], multiSelect: false }, { question: "Which size?", header: "Size", options: [{ label: "S" }, { label: "L" }], multiSelect: false }] };
+    const messages = [
+      user("set up the page"),
+      // Claude's own AskUserQuestion, answered in Claude Code 2.1.339's measured result wording (question.ts `parseAnswers`).
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01ask", name: "AskUserQuestion", input: asked }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01ask", content: `Your questions have been answered: "Which color do you prefer?"="blue", "Which size?"="L". You can now continue with these answers in mind.` }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01ask2", name: "AskUserQuestion", input: { questions: [asked.questions[1]] } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01ask2", content: `The user answered: "Which size?"="S" notes: for phones. Read the answers carefully — SECRET-CARD-INSTRUCTION` }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01plan", name: "ExitPlanMode", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01plan", content: "User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: /p/plan.md\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n1. Build the page" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01todo", name: "TodoWrite", input: { todos: [{ content: "Build", status: "in_progress" }] } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01todo", content: "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. SECRET-TODO-NOTE" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01write", name: "Write", input: { file_path: "/p/a.html" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01write", content: "File created successfully at: /p/a.html (file state is current in your context — no need to Read it back)" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01edit", name: "Edit", input: { file_path: "/p/b.html" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01edit", is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nkeep the old header" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01agent", name: "Agent", input: { description: "Audit", prompt: "Audit it" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01agent", content: "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: a16702670377cbca3 (internal ID - do not mention to user. Use SendMessage with to: 'a16702670377cbca3' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes." }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_01sync", name: "Agent", input: { description: "Count", prompt: "Count files" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01sync", content: [{ type: "text", text: "There are 3 files." }, { type: "text", text: "agentId: b1 (for resuming to continue this agent's work if needed)\n<usage>total_tokens: 900\ntool_uses: 2\nduration_ms: 1200</usage>" }] }] },
+      assistant("The page is set up."),
+      user("what next"),
+    ];
+    const served = await serve(adapter, request(cwd, messages));
+    assert.equal(served.status, 200, served.text);
+    const prompt = prompts().at(-1)!.prompt!;
+    assert.match(prompt, /The person answered the assistant's question: "Which color do you prefer\?": blue; "Which size\?": L/);
+    assert.match(prompt, /The person answered the assistant's question: "Which size\?": S \(note: for phones\)/);
+    assert.match(prompt, /The person approved the assistant's plan\. The plan as approved: 1\. Build the page/);
+    assert.match(prompt, /TodoWrite was done\./);
+    assert.match(prompt, /Write returned: File created successfully at: \/p\/a\.html\n/);
+    assert.match(prompt, /The person refused Edit, saying: keep the old header/);
+    assert.match(prompt, /Agent started a background agent\./);
+    assert.match(prompt, /Agent returned: There are 3 files\.\n/);
+    assert.doesNotMatch(prompt, /continue with these answers|Read the answers carefully|SECRET-CARD-INSTRUCTION|You can now start coding|saved to: \/p\/plan|SECRET-TODO-NOTE|Ensure that you continue|file state is current|tool use was rejected|internal metadata|agentId|do not mention|notified automatically|<usage>|total_tokens/);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a replay says why: working directory, interrupted turn, normaliser, compaction or a genuine mismatch", async () => {
   const { adapter, store, pool } = rig();
   const cwd = workdir();
