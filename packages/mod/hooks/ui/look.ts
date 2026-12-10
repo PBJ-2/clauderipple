@@ -84,7 +84,10 @@ const DEEP: Look = {
   sub: { color: deep.SUB },
   mute: { color: deep.MUTE },
   tone: tone => deep.TONE[tone].text,
-  capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.55)' },
+  // The water's own colour under the sea picture: a new session's band, before its first message,
+  // is the app's draft of it, which drops every absolute-placed picture (the sea among them) and
+  // left the deep's light words on the bare page, washed out (2026-12-09). Live, the sea covers it.
+  capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.55)', backgroundColor: deep.WATER[1] },
   tile: { borderStyle: 'round', borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.045)', hover: { borderColor: 'rgba(255,255,255,0.26)', backgroundColor: 'rgba(255,255,255,0.075)' } },
   lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(255,255,255,0.09)', borderColor: 'rgba(255,255,255,0.16)' } },
   // The glyph drawn for the deep: the dark palette, its lavender tone, whatever the theme.

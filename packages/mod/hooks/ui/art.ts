@@ -35,7 +35,7 @@ export const MUTE = '#9c988e'
  * either theme and violet stays a point of light (the glow at the state glyph, a switch that is on), never the
  * ground (the owner, 2026-10-13: a violet ground "stands out far too much").
  */
-const WATER = ['#262523', '#1f1e1c', '#1a1917'] as const
+export const WATER = ['#262523', '#1f1e1c', '#1a1917'] as const
 /** Lines drawn on the water (white at a strength), unlit marks, and drawn labels. */
 const HAIR = '#ffffff'
 const SOFT = '#d6d3cb'
