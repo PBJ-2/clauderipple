@@ -565,10 +565,15 @@ function filesInReminder(inner: string): InstructionFile[] {
 }
 
 /**
- * The person's instruction files a request carries (`<system-reminder>`s of its user messages, tool
- * results included), each once, in the order first seen, a later copy's content winning. Nothing of
- * Claude Code's own wording comes with them. Empty when the request carries none (Claude Code chose
- * not to load them: an agent type that omits them, a disabled setting, a scratchpad folder).
+ * The person's instruction files a request carries (`<system-reminder>`s in the text blocks of its user
+ * messages), each once, in the order first seen, a later copy's content winning. Nothing of Claude
+ * Code's own wording comes with them. Empty when the request carries none (Claude Code chose not to
+ * load them: an agent type that omits them, a disabled setting, a scratchpad folder).
+ *
+ * Never from a tool result: what a tool returns (a web page, another session's transcript, a relayed
+ * app call's result) can quote the same reminder form, and would become a trusted instruction file
+ * (red-team 2026-12-10). Claude Code sends its own reminders, a nested CLAUDE.md's included, as text
+ * blocks of their own.
  */
 export function instructionFiles(messages: unknown): InstructionFile[] {
   const found = new Map<string, string>();
@@ -581,11 +586,8 @@ export function instructionFiles(messages: unknown): InstructionFile[] {
   };
   for (const message of messages as Message[]) {
     if (message?.role !== "user") continue;
-    for (const block of blocksOf(message.content) as (Block & { content?: unknown })[]) {
+    for (const block of blocksOf(message.content)) {
       if (block.type === "text" && typeof block.text === "string") read(block.text);
-      else if (block.type === "tool_result") {
-        for (const part of blocksOf(block.content)) if (part.type === "text" && typeof part.text === "string") read(part.text);
-      }
     }
   }
   return [...found].map(([file, content]) => ({ path: file, content }));
