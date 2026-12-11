@@ -83,6 +83,8 @@ export function assistantText(content: unknown): string {
 export function normaliseMessage(message: unknown): Turn | undefined {
   const m = message as Message | null;
   if (!m || (m.role !== "user" && m.role !== "assistant")) return undefined;
+  // The router's stand-in for Claude Code's trailing notifications (`notificationTurn`): not in Claude Code's history.
+  if ((m as Record<symbol, unknown>)[NOTIFICATION_TURN]) return undefined;
   const text = m.role === "user" ? userText(m.content, true) : assistantText(m.content);
   return text ? { role: m.role, text } : undefined;
 }
@@ -336,16 +338,105 @@ const tagIn = (body: string, tag: string): string | undefined => new RegExp(`<${
  * `system`): only its summary, status and report, in the router's words; Claude Code's notes around it are not told.
  */
 function notificationText(message: Message): string {
+  return notificationItems(message).map((item) => item.text).join("\n");
+}
+
+/**
+ * Each `<task-notification>` in `message`: what agy is told of it (`text`) and its key (`id`). The key is the
+ * task id with a hash of what the notification says (status, summary, result, event), never the id alone:
+ * Claude Code sends "<agent> is waiting on its own background work" and later "<agent> finished" under the
+ * same task id, and a running Monitor one event after another (red-team 2026-12-11: the finished one was
+ * taken for one already told, and agy never heard it). A block naming none of those is hashed whole.
+ *
+ * An event (an `<event>` and no status) is a message of its own whatever it says: a Monitor's `ready` twice is
+ * two events, so its key also holds `position`, where the message stands in the conversation, and its place
+ * among the message's blocks (red-team round 2, 2026-12-11: the second `ready` was taken for the first). The
+ * same request again holds it at the same place, so it is still told once.
+ *
+ * An agent that ended its turn with background work of its own still running says so in its `<note>` or in its
+ * summary ("<agent> is waiting on its own background work"): it did not end, and may report again, which agy is
+ * told in those words, with what it has so far.
+ */
+function notificationItems(message: Message, position = 0): { id: string; text: string }[] {
   const raw = blocksOf(message.content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n");
-  const lines: string[] = [];
+  const items: { id: string; text: string }[] = [];
   for (const match of raw.matchAll(TASK_NOTIFICATION)) {
     const body = match[1]!;
     const summary = tagIn(body, "summary");
     const status = tagIn(body, "status");
     const result = tagIn(body, "result");
-    lines.push(`A background agent${summary ? ` (${bounded(summary, TOOL_INPUT_MAX)})` : ""} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`);
+    const event = tagIn(body, "event");
+    const waiting = !event && (WAITING_NOTE.test(tagIn(body, "note") ?? "") || WAITING_SUMMARY.test(summary ?? ""));
+    const label = summary && waiting ? summary.replace(WAITING_SUMMARY, "") : summary;
+    const named = label ? ` (${bounded(label, TOOL_INPUT_MAX)})` : "";
+    // A running Monitor's event comes with no status: the task reported something, and nothing ended.
+    const text = event && !status
+      ? `A background task${named} reported an event: ${bounded(event, AGENT_REPORT_MAX)}`
+      : waiting
+        ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
+        : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
+    const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
+    const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
+    const taskId = tagIn(body, "task-id");
+    const place = event && !status ? `@${position}.${items.length}` : "";
+    items.push({ id: taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`, text });
   }
-  return lines.join("\n");
+  return items;
+}
+
+/** Claude Code's note on an agent that ended its turn with background work of its own still running (measured 2026-12-11), and its summary's ending. */
+const WAITING_NOTE = /stopped with background work of its own still running/i;
+const WAITING_SUMMARY = /\s*\bis waiting on its own background work\s*$/i;
+
+/**
+ * A user message that holds nothing but Claude Code's `<task-notification>` blocks (text only, reminders
+ * aside): Claude Code's own words about background work, never the person's.
+ */
+function onlyNotifications(message: Message | undefined): boolean {
+  if (message?.role !== "user") return false;
+  const blocks = blocksOf(message.content);
+  if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
+  const raw = blocks.map((block) => (typeof block.text === "string" ? block.text : "")).join("\n").replace(REMINDER, "");
+  return !!raw.match(TASK_NOTIFICATION) && !raw.replace(TASK_NOTIFICATION, "").trim();
+}
+
+/**
+ * Marks the user message `notificationTurn` puts in a request for Claude Code's trailing notifications: it
+ * is the router's, so it is no turn of the history (`normaliseMessage`). Claude Code's next request holds the
+ * notifications as the `system` message they came in, which a history leaves out too: the digests agree.
+ */
+export const NOTIFICATION_TURN = Symbol("clauderipple.notificationTurn");
+
+/**
+ * A turn Claude Code started from background-work notifications alone (saju-app, 2026-12-11 03:44 KST:
+ * refused "no task text", and an older user message would have been the task). Two shapes: `system`
+ * messages holding `<task-notification>` blocks after the newest reply, which itself follows the newest
+ * user message (Claude Code 2.1.339 sends a notification as a `system` message of its own); or a newest
+ * user message holding nothing but such blocks. `text` is what agy is told, in the router's words
+ * (`notificationText`); `ids` the notifications' keys (`notificationItems`); `items` each one's key and text,
+ * so a turn tells only those not told before. For the first shape `messages` is the request with a user
+ * message of the router's (`NOTIFICATION_TURN`) before those notifications, so the newest user message is
+ * this turn and the history is the conversation up to its newest reply.
+ */
+export function notificationTurn(messages: unknown): { text: string; ids: string[]; items: { id: string; text: string }[]; messages?: unknown[] } | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  const list = messages as Message[];
+  const at = newestUserIndex(list);
+  if (at >= 0 && onlyNotifications(list[at])) {
+    const items = notificationItems(list[at]!, at);
+    const text = items.map((item) => item.text).join("\n");
+    return text ? { text, ids: items.map((item) => item.id), items } : undefined;
+  }
+  let reply = -1;
+  for (let i = list.length - 1; i > at; i--) if (list[i]?.role === "assistant") { reply = i; break; }
+  if (reply < 0) return undefined;
+  const notes = list.map((message, i) => ({ message, i })).filter(({ message, i }) => i > reply && message?.role === "system" && !!notificationText(message));
+  if (!notes.length) return undefined;
+  const items = notes.flatMap(({ message, i }) => notificationItems(message, i));
+  const text = items.map((item) => item.text).join("\n");
+  const turn = { role: "user", content: [{ type: "text", text }], [NOTIFICATION_TURN]: true };
+  const first = notes[0]!.i;
+  return { text, ids: items.map((item) => item.id), items, messages: [...list.slice(0, first), turn, ...list.slice(first)] };
 }
 
 /** A user message's text blocks, joined. */
@@ -420,8 +511,9 @@ function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly 
   if (notice) return { role: "user", text: notice.summary ? `${notice.summary.text}\n\n${notice.text}` : notice.text };
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.
-  if (m?.role === "system") {
-    const notified = notificationText(m);
+  // A user message of nothing but such notifications is told the same way (2026-12-11), never as Claude Code wrote it.
+  if (m?.role === "system" || onlyNotifications(m ?? undefined)) {
+    const notified = notificationText(m!);
     return notified ? { role: "user", text: notified } : undefined;
   }
   const turn = normaliseMessage(message);
@@ -1756,7 +1848,7 @@ export function eagerDelegationPrompt(eager: EagerDelegation, nativeSubagents = 
   const own = nativeSubagents
     ? "Delegate through these tools first: they follow the worker rules the person set. Start subagents of your own only when the person asks for them."
     : "Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.";
-  return `[${prefix}: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. ${own}]`;
+  return `[${prefix}: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (\`delegate_worker\` for one task, \`delegate_workers\` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Workers run in the background and each report comes to you as a new message: once they are under way, tell the person what is running and end your turn. Keep judgment, small edits and the final review of what the workers return for yourself. ${own}]`;
 }
 
 const PRIMARY_CWD = /^[ \t]*(?:-[ \t]*)?Primary working directory:[ \t]*(.+?)[ \t]*$/gm;

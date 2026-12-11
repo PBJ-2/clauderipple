@@ -106,7 +106,19 @@ export function workersFile(home: string): string {
  * `submitted`: when a request carrying that notification reached the router, whatever model the session runs
  * (its model reads it); it is not offered or steered again, and an agy turn reading it still tells it.
  */
-type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number; queued?: number; submitted?: number };
+type Undelivered = { jobId: string; description: string; outcome: WorkerOutcome; at: number; queued?: number; submitted?: number; later?: true };
+
+/**
+ * A worker whose report the bridge already took (its job done), kept so a later report of the same agent
+ * is still agy's: a Claude Code agent that ended its turn with background work of its own running wakes
+ * when that work ends and reports again (saju-app, 2026-12-11 03:44 KST). Under its own id, never the job's.
+ */
+type Finished = { session: string; agentId: string; description: string; at: number; /** The mod's sequence numbers of the later reports taken (the latest `FOLLOW_UP_SEQS`): a retried POST of one is not told twice. */ seqs?: number[] };
+/** How many later-report sequence numbers each finished worker keeps for its dedupe. */
+const FOLLOW_UP_SEQS = 64;
+/** How many finished workers are kept for later reports, and for how long. */
+const FINISHED_MAX = 500;
+const FINISHED_MAX_MS = 24 * 60 * 60_000;
 
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
@@ -129,11 +141,13 @@ export function noticeIn(text: string): { jobs: string[]; text: string } | undef
 }
 
 /** Finished workers in the router's words: one paragraph each, as Claude's own background agents are told. */
-export function workerNotice(items: readonly { description: string; outcome: WorkerOutcome }[], reportChars = Infinity): string {
-  return items.map(({ description, outcome }) => {
+export function workerNotice(items: readonly { description: string; outcome: WorkerOutcome; later?: boolean }[], reportChars = Infinity): string {
+  return items.map(({ description, outcome, later }) => {
     const body = outcome.text.trim() || (outcome.ok ? "(no report)" : "(no details)");
     const shown = body.length > reportChars ? `${body.slice(0, reportChars)}\n[report shortened: ${body.length - reportChars} more characters]` : body;
-    return `Worker '${description}' finished (${outcome.status}): ${shown}`;
+    return later
+      ? `Worker '${description}' sent a later report after its earlier one (${outcome.status}): ${shown}`
+      : `Worker '${description}' finished (${outcome.status}): ${shown}`;
   }).join("\n\n");
 }
 
@@ -173,6 +187,14 @@ type JobEntry = {
   progressAt?: number;
   /** The mod's last progress mark for it (its tool-call count). */
   mark?: string;
+  /**
+   * The worker's latest interim report (it ended its turn with background work of its own still running; the
+   * mod's `interim`): not its result, but told with whatever settles the job other than its own report (the
+   * stall, a stop, the session's end), so agy is never left with nothing.
+   */
+  interim?: string;
+  /** The mod's sequence number of that interim report: one with a lower or equal number arriving later is older, and ignored. */
+  interimSeq?: number;
   onAbort?: (() => void) | undefined;
   signal: AbortSignal;
   promise: Promise<WorkerOutcome>;
@@ -216,6 +238,8 @@ export class WorkerBridge {
   private readonly listeners = new Map<string, Set<() => void>>();
   /** The key each session's current notification offer went out under, and when. */
   private readonly offers = new Map<string, { key: string; jobs: string; at: number }>();
+  /** Finished jobs by id, for a later report of the same agent (`complete`). */
+  private readonly finished = new Map<string, Finished>();
   private closed = false;
   /** agy's own subagents per Claude Code session, listed with the mod's poll (native-subagents.ts). */
   readonly native = new NativeSubagentWatch();
@@ -432,6 +456,7 @@ export class WorkerBridge {
     }
     this.undelivered.delete(session);
     this.offers.delete(session);
+    for (const [id, item] of [...this.finished]) if (item.session === session) this.finished.delete(id);
     this.persist();
     return ended;
   }
@@ -676,22 +701,70 @@ export class WorkerBridge {
     }
   }
 
-  /** Mod delivers the worker's final report (or denial/failure). */
-  complete(jobId: string, session: string, outcome: WorkerOutcome): boolean {
+  /**
+   * Mod delivers the worker's final report (or denial/failure).
+   *
+   * `interim`: a report the worker made while background work of its own still runs (the mod's task list
+   * says so). It settles nothing: kept on the running job as its latest interim text (`JobEntry.interim`),
+   * told only if the job is later settled without a report of its own. Refused for a job no longer running.
+   * `interimSeq` (the mod's count, rising per job): the interim text with the highest number is kept, so an older
+   * one that reaches the router after a newer one (a slow POST overtaken by the next) is acknowledged and ignored.
+   *
+   * `followUp` (the mod's sequence number, from 1): a later report of the worker. For a job already done it
+   * is accepted only from the agent that ran it, in the same session, and kept as undelivered under an id of
+   * its own, given to agy as any report is — a steer or the mod's notification — in the router's words
+   * (`workerNotice`'s `later`). The same number again (the mod's retry after a lost answer) is acknowledged
+   * and not told twice. For a job still running (its own report never arrived) it is the job's report.
+   * Without `followUp`, a report for a job already done is refused (409): a retried original report is never
+   * told again as a later one (red-team 2026-12-11).
+   */
+  complete(jobId: string, session: string, outcome: WorkerOutcome, opts: { followUp?: number; interim?: boolean; interimSeq?: number } = {}): boolean {
     this.touch(session, Date.now());
     const entry = this.jobs.get(jobId);
-    if (!entry || entry.offer.session !== session) return false;
-    if (entry.state !== "queued" && entry.state !== "running") return false;
     const text = outcome.text.length > MAX_RESULT_CHARS
       ? `${outcome.text.slice(0, MAX_RESULT_CHARS)}\n\n[Truncated ${outcome.text.length - MAX_RESULT_CHARS} characters]`
       : outcome.text;
-    this.settle(entry, "done", {
+    const live = !!entry && entry.offer.session === session && (entry.state === "queued" || entry.state === "running");
+    if (opts.interim) {
+      if (!live || this.closed) return false;
+      if (opts.interimSeq !== undefined && entry!.interimSeq !== undefined && opts.interimSeq <= entry!.interimSeq) return true;
+      entry!.interim = text;
+      if (opts.interimSeq !== undefined) entry!.interimSeq = opts.interimSeq;
+      this.persist();
+      return true;
+    }
+    if (!live) return opts.followUp !== undefined ? this.later(jobId, session, { ...outcome, text }, opts.followUp) : false;
+    // The job's own report: an interim one before it is superseded.
+    delete entry!.interim;
+    delete entry!.interimSeq;
+    this.settle(entry!, "done", {
       ok: outcome.ok,
       status: outcome.status,
       text,
-      ...(outcome.agentId ?? entry.agentId ? { agentId: outcome.agentId ?? entry.agentId } : {}),
-      ...(outcome.model ?? entry.model ? { model: outcome.model ?? entry.model } : {}),
+      ...(outcome.agentId ?? entry!.agentId ? { agentId: outcome.agentId ?? entry!.agentId } : {}),
+      ...(outcome.model ?? entry!.model ? { model: outcome.model ?? entry!.model } : {}),
     });
+    const done = opts.followUp !== undefined ? this.finished.get(jobId) : undefined;
+    if (done) { done.seqs = [opts.followUp!]; this.persist(); }
+    return true;
+  }
+
+  /** Later report `seq` of finished job `jobId` (`complete`): accepted only from the agent that ran it, in its session. */
+  private later(jobId: string, session: string, outcome: WorkerOutcome, seq: number): boolean {
+    if (this.closed) return false;
+    const done = this.finished.get(jobId);
+    if (!done || done.session !== session || !outcome.agentId || outcome.agentId !== done.agentId) return false;
+    if (Date.now() - done.at > FINISHED_MAX_MS) { this.finished.delete(jobId); return false; }
+    // Already taken: the mod's retry after its answer was lost. Acknowledged, told once.
+    if (done.seqs?.includes(seq)) return true;
+    done.seqs = [...(done.seqs ?? []), seq].slice(-FOLLOW_UP_SEQS);
+    let map = this.undelivered.get(session);
+    if (!map) { map = new Map(); this.undelivered.set(session, map); }
+    const id = `wk_${crypto.randomBytes(8).toString("hex")}`;
+    map.set(id, { jobId: id, description: done.description, outcome, at: Date.now(), later: true });
+    if (this.undelivered.size > MAX_SESSIONS) this.undelivered.delete(this.undelivered.keys().next().value!);
+    this.persist();
+    for (const heard of [...(this.listeners.get(session) ?? [])]) heard();
     return true;
   }
 
@@ -718,10 +791,19 @@ export class WorkerBridge {
     this.cancelled.clear();
     this.lastSeen.clear();
     this.undelivered.clear();
+    this.finished.clear();
     this.listeners.clear();
   }
 
   private settle(entry: JobEntry, nextState: "done" | "cancelled", outcome: WorkerOutcome): void {
+    // Settled without a report of its own (the stall, a stop, the session's end) after an interim one: that
+    // interim report is what agy has of its work, so it is told (red-team 2026-12-11: a task list that wrongly
+    // held the worker's command as running swallowed its every later report as interim).
+    if (entry.interim) {
+      outcome = { ...outcome, text: `${outcome.text}\n\nIts latest report, made while it still waited on background work of its own:\n${entry.interim}` };
+      delete entry.interim;
+      delete entry.interimSeq;
+    }
     entry.state = nextState;
     if (entry.claimTimer) { clearTimeout(entry.claimTimer); entry.claimTimer = undefined; }
     if (entry.runTimer) { clearTimeout(entry.runTimer); entry.runTimer = undefined; }
@@ -738,10 +820,23 @@ export class WorkerBridge {
       if (!map) { map = new Map(); this.undelivered.set(session, map); }
       map.set(entry.offer.jobId, { jobId: entry.offer.jobId, description: entry.offer.description, outcome, at: Date.now() });
       if (this.undelivered.size > MAX_SESSIONS) this.undelivered.delete(this.undelivered.keys().next().value!);
+      // Its agent may report again later (`later`).
+      const agentId = outcome.agentId ?? entry.agentId;
+      if (agentId) this.noteFinished(entry.offer.jobId, { session, agentId, description: entry.offer.description, at: Date.now() });
     }
     this.persist();
     entry.resolve(outcome);
     if (nextState === "done") for (const heard of [...(this.listeners.get(session) ?? [])]) heard();
+  }
+
+  private noteFinished(jobId: string, item: Finished): void {
+    this.finished.delete(jobId);
+    this.finished.set(jobId, item);
+    const now = Date.now();
+    for (const [id, old] of this.finished) {
+      if (this.finished.size <= FINISHED_MAX && now - old.at <= FINISHED_MAX_MS) break;
+      this.finished.delete(id);
+    }
   }
 
   /** The jobs and undelivered reports, written for the next router (`file`); `final` even once closed. */
@@ -754,12 +849,15 @@ export class WorkerBridge {
       startedAt: entry.startedAt,
       ...(entry.agentId ? { agentId: entry.agentId } : {}),
       ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.interim ? { interim: entry.interim } : {}),
+      ...(entry.interimSeq !== undefined ? { interimSeq: entry.interimSeq } : {}),
     }));
     const undelivered = [...this.undelivered.entries()].flatMap(([session, map]) => [...map.values()].map((item) => ({ session, ...item })));
+    const finished = [...this.finished.entries()].map(([jobId, item]) => ({ jobId, ...item }));
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered, finished }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch { /* an unwritable home: the bridge works on in memory */ }
   }
@@ -771,18 +869,23 @@ export class WorkerBridge {
   private restore(): void {
     const file = this.opts.file;
     if (!file) return;
-    let saved: { jobs?: unknown; undelivered?: unknown };
+    let saved: { jobs?: unknown; undelivered?: unknown; finished?: unknown };
     try { saved = JSON.parse(fs.readFileSync(file, "utf8")) as typeof saved; }
     catch { return; }
     const now = Date.now();
     const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+    for (const raw of Array.isArray(saved.finished) ? saved.finished as Record<string, unknown>[] : []) {
+      if (!text(raw?.jobId, 80) || !text(raw.session, 200) || !text(raw.agentId, 200) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > FINISHED_MAX_MS) continue;
+      const seqs = Array.isArray(raw.seqs) ? (raw.seqs as unknown[]).filter((n): n is number => Number.isSafeInteger(n) && (n as number) > 0).slice(-FOLLOW_UP_SEQS) : [];
+      this.noteFinished(raw.jobId, { session: raw.session, agentId: raw.agentId, description: raw.description, at: raw.at, ...(seqs.length ? { seqs } : {}) });
+    }
     for (const raw of Array.isArray(saved.undelivered) ? saved.undelivered as Record<string, unknown>[] : []) {
       const outcome = raw?.outcome as Record<string, unknown> | undefined;
       if (!text(raw?.session, 200) || !text(raw.jobId, 80) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > UNDELIVERED_MAX_MS) continue;
       if (!outcome || typeof outcome.ok !== "boolean" || typeof outcome.status !== "string" || typeof outcome.text !== "string") continue;
       let map = this.undelivered.get(raw.session);
       if (!map) { map = new Map(); this.undelivered.set(raw.session, map); }
-      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at, ...(typeof raw.queued === "number" ? { queued: raw.queued } : {}), ...(typeof raw.submitted === "number" ? { submitted: raw.submitted } : {}) });
+      map.set(raw.jobId, { jobId: raw.jobId, description: raw.description, outcome: outcome as WorkerOutcome, at: raw.at, ...(typeof raw.queued === "number" ? { queued: raw.queued } : {}), ...(typeof raw.submitted === "number" ? { submitted: raw.submitted } : {}), ...(raw.later === true ? { later: true as const } : {}) });
     }
     for (const raw of Array.isArray(saved.jobs) ? saved.jobs as Record<string, unknown>[] : []) {
       const offer = raw?.offer as WorkerJobOffer | undefined;
@@ -793,6 +896,8 @@ export class WorkerBridge {
       const entry: JobEntry = { offer, startedAt: typeof raw.startedAt === "number" ? raw.startedAt : now, state: raw.state, signal, promise, resolve };
       if (typeof raw.agentId === "string") entry.agentId = raw.agentId;
       if (typeof raw.model === "string") entry.model = raw.model;
+      if (typeof raw.interim === "string" && raw.interim.length <= MAX_RESULT_CHARS + 100) entry.interim = raw.interim;
+      if (Number.isSafeInteger(raw.interimSeq) && (raw.interimSeq as number) > 0) entry.interimSeq = raw.interimSeq as number;
       const onAbort = (): void => {
         if (entry.state !== "queued" && entry.state !== "running") return;
         this.markCancelled(offer.session, offer.jobId);
@@ -887,8 +992,8 @@ const DELEGATION_LINE = {
 const WORKER_MCP_INSTRUCTIONS_REST = [
   "Use `delegate_worker` to hand one independent task to an auxiliary worker managed by ClaudeRipple.",
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
-  "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running even after your turn ends.",
-  "When a worker finishes, its report comes to you as a new message, so do not wait for it: tell the person what is under way and end your turn, or go on with other work. Call `wait_workers` with the `job_ids` only when you cannot continue without a report.",
+  "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running after your turn ends.",
+  "When a worker finishes, its report comes to you as a new message. Do not wait for it: tell the person what is under way and end your turn, or go on with other work that does not need the report.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
@@ -935,24 +1040,10 @@ const WORKER_MCP_TOOLS = [
       required: ["workers"],
     },
   },
-  {
-    name: WORKER_TOOL_WAIT,
-    description: "Wait for still-running ClaudeRipple workers returned by a prior delegate_worker or delegate_workers call, when you need their reports before you can continue. Not needed otherwise: their reports come to you as a message.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        job_ids: {
-          type: "array",
-          minItems: 1,
-          maxItems: MAX_PARALLEL_WORKERS,
-          items: { type: "string" },
-          description: "Job IDs of still-running workers to continue waiting for.",
-        },
-      },
-      required: ["job_ids"],
-    },
-  },
 ] as const;
+// `wait_workers` is no longer offered (2026-12-11): told it "may" end its turn, Gemini called it anyway and
+// held the turn open for minutes (router.log 12-11 09:37:32 delegate_worker, 09:38:03 wait_workers). A
+// session whose tool list predates that may still call it; it answers at once (`openWorkerMcp`).
 
 /**
  * The worker MCP server's tools. With agy's own subagents allowed (`nativeSubagents`) the delegating
@@ -1026,18 +1117,21 @@ function formatOutcome(spec: WorkerSpec, outcome: WorkerOutcome): string {
   return `[${spec.description}] (${header})\n${body}`;
 }
 
+/** What agy is told once some of its workers still run: they go on in the background, and it ends its turn. */
+const RUNNING_NOTE = "These workers run in the background, and each report comes to you as a new message when it finishes. Tell the person what is under way and end your turn now, unless you have other work that does not need their reports.";
+
 function formatWaitResults(results: readonly WorkerWaitResult[]): { text: string; isError: boolean } {
   const stillRunningIds = results.filter((r): r is Extract<WorkerWaitResult, { kind: "running" }> => r.kind === "running").map((r) => r.jobId);
   const parts = results.map((r) => {
     if (r.kind === "done") return formatOutcome(r.spec, r.outcome);
     if (r.kind === "running") {
       const secs = Math.max(1, Math.round(r.elapsedMs / 1000));
-      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running in the background. Its report will come to you as a new message when it finishes, so there is no need to wait: if you have nothing else to do now, tell the person what is under way and end your turn. Call \`wait_workers\` with job_ids ${JSON.stringify(stillRunningIds)} only if you cannot continue without its report.`;
+      return `[${r.spec.description}] (status: running | job_id: ${r.jobId} | elapsed: ${secs}s)\nStill running in the background. Its report will come to you as a new message when it finishes.`;
     }
     return `[${r.jobId}] (status: missing)\nNo active or uncollected worker found with this job_id in the current session.`;
   });
   const allFailed = stillRunningIds.length === 0 && results.every((r) => r.kind === "missing" || (r.kind === "done" && !r.outcome.ok));
-  return { text: parts.join("\n\n---\n\n"), isError: allFailed };
+  return { text: [...parts, ...(stillRunningIds.length ? [RUNNING_NOTE] : [])].join("\n\n---\n\n"), isError: allFailed };
 }
 
 export type WorkerMcpTurn = {
@@ -1049,19 +1143,23 @@ export type WorkerMcpTurn = {
 export type WorkerMcpHandle = {
   readonly config: AgyMcpServer;
   setTurn(turn: WorkerMcpTurn | undefined): void;
+  /**
+   * Whether a delegate call of agy's is open now (its short wait for a quick report). A worker that runs
+   * on in the background is not one: it never holds agy's turn open (2026-12-11).
+   */
   hasInflight(): boolean;
   /**
-   * The person's message is on its way to agy: every wait agy is blocked in (`wait_workers`, or the
-   * waiting part of `delegate_worker(s)`) returns now with its workers' state, told to answer the
-   * person first. The workers are never touched. How many waits returned.
+   * The person's message is on its way to agy: every wait agy is blocked in (the short waiting part of
+   * `delegate_worker(s)`) returns now with its workers' state, told to answer the person first. The
+   * workers are never touched. How many waits returned.
    */
   interruptWaits(): number;
   close(): void;
 };
 
 /**
- * Open a per-`AgySession` loopback HTTP MCP server advertising `delegate_worker`,
- * `delegate_workers`, and `wait_workers`. Stays alive across warm turns on the same `AgySession`
+ * Open a per-`AgySession` loopback HTTP MCP server advertising `delegate_worker` and
+ * `delegate_workers` (`wait_workers`, no longer listed, still answers at once). Stays alive across warm turns on the same `AgySession`
  * and closes when the session closes or is killed. `nativeSubagents`: the process may start agy's
  * own subagents (no guard), which the instructions and tool descriptions then allow.
  */
@@ -1091,7 +1189,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
       const running = results.filter((r) => r.kind === "running").map((r) => r.jobId);
       if (!steered.signal.aborted || !running.length) return { ...answer, done };
       return {
-        text: `${answer.text}\n\n---\n\nThe person has sent you a message while you wait; it comes next. Answer it now. These workers keep running in the background: each report comes to you as a message when it finishes (or call \`wait_workers\` with job_ids ${JSON.stringify(running)} to wait for them).`,
+        text: `${answer.text}\n\n---\n\nThe person has sent you a message; it comes next. Answer it now.`,
         isError: false,
         done,
       };
@@ -1182,17 +1280,17 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
               }
               jobIds.push(id);
             }
-            const label = jobIds.length === 1 ? `Waiting for worker ${jobIds[0]}` : `Waiting for ${jobIds.length} workers`;
-            inflight++;
-            turn?.onStep?.(label, label);
+            // No longer offered (2026-12-11): a session whose tool list predates that gets its workers' state at
+            // once, and is told to end its turn. Nothing waits, so nothing holds agy's turn open.
             const release = bridge.hold(session, jobIds);
             try {
-              const { text, isError, done } = await waitAnswer(jobIds, waitSignal);
-              handOver(send({ result: { content: [{ type: "text", text }], isError } }), waitSignal, done);
+              const results = await bridge.waitFor(session, jobIds, 0);
+              const answer = formatWaitResults(results);
+              const done = results.filter((r) => r.kind === "done").map((r) => r.jobId);
+              const text = results.some((r) => r.kind === "running") ? answer.text : `${answer.text}\n\n---\n\nWorkers run in the background and their reports come to you as messages; there is nothing to wait for.`;
+              handOver(send({ result: { content: [{ type: "text", text }], isError: answer.isError } }), waitSignal, done);
             } finally {
               release();
-              inflight--;
-              turn?.onDone?.();
             }
             return;
           }
@@ -1261,7 +1359,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
   return {
     config: { type: "http", name: WORKER_MCP_NAME, url: `http://127.0.0.1:${port}${endpoint}`, headers: [] },
     setTurn(turn) { currentTurn = turn; },
-    hasInflight() { return inflight > 0 || bridge.hasInflight(session); },
+    hasInflight() { return inflight > 0; },
     interruptWaits() {
       const now = [...waits];
       for (const one of now) one.abort(new Error("the person sent a message"));

@@ -1395,8 +1395,9 @@ async function plainAgent() {
             break;
           }
           case "delegate workers then steer": {
-            // agy delegates two workers and is blocked in the call's wait; a steer meanwhile waits for it.
-            // Once it has the steer, agy answers the person and then waits for the workers again.
+            // agy delegates two workers and is blocked in the call's short wait; a steer meanwhile waits for it.
+            // Once it has the steer, agy answers the person and ends its turn: the workers run on in the
+            // background and their reports come later as a message (2026-12-11: no `wait_workers`).
             const server = current.mcpServers?.[0];
             const me = running;
             let release;
@@ -1407,10 +1408,6 @@ async function plainAgent() {
             };
             me.inTool = new Promise((r) => { release = r; });
             me.afterSteer = async (steerId) => {
-              const jobIds = [...new Set([...text.matchAll(/job_id: (wk_[0-9a-f]+)/g)].map((m) => m[1]))];
-              const collected = await call("wait_workers", { job_ids: jobIds });
-              log({ collected });
-              chunk(` collected: ${collected}`);
               if (running?.id !== steerId) return;
               running = undefined;
               answer(steerId, { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2 } });

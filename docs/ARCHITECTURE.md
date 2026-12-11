@@ -2923,6 +2923,58 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   Before, every job was cancelled 30 min after its claim: an Opus worker failed at 29m59s after 225
   tool calls while still working (saju-app, 2026-12-11). A stopped turn or session cancels its jobs at
   once, as before.
+  **Interim and later reports (2026-12-11).** *Incident* (saju-app, 03:44 KST, agy-gemini-4-carbon):
+  agy delegated a build; the Sonnet worker (agent aa6fdb4cd2ec68a45) ended its turn after 26 s with a
+  background Bash build of its own still running and reported "Waiting on that background check." The
+  mod took that first `agent.report` as final, posted it, and dropped the bridge entry; agy told the
+  person the APK/AAB was ready. The worker woke when its build ended and reported seven more times;
+  with no bridge entry those went `next(e)` and reached agy's chat as raw `<task-notification>`s, and
+  the turn Claude Code started from them was refused `400 no task text`. The engine raises
+  `agent.report` for each report, a first run's or a resumed one's, with no "interim" flag
+  (`AgentReportInput`). Now (register.tsx `agent.report`): a `completed` report of a bridged worker
+  that still has a background command of its own running in the mod's task list (`ownRunning(bgTasks,
+  agentId)`: Bash `run_in_background` or Monitor, not one bound to its final response) is **interim**:
+  consumed, posted to `/result` with `interim: true` (key `<jobId>#interim`), the bridge entries kept
+  for the next report. The router keeps it on the running job as its latest interim text
+  (`JobEntry.interim`, written to `workers.json`) and settles nothing; an interim POST for a job no
+  longer running is 409. Each interim POST carries `interimSeq` (rising per job, from 1): the router
+  keeps the text with the highest number (`JobEntry.interimSeq`, on disk too) and answers 200 to an
+  older or equal one without keeping it, so a slow POST overtaken by the next never replaces newer
+  text (red-team round 2, 2026-12-11). With none known running the report is final, as before, and supersedes the
+  interim text (an unsent interim POST is dropped). A final report is remembered (`finishedBridges`,
+  agent id → job, session, model; 500 and 24 h, as the router keeps them); a **later report** of that
+  agent is posted to `/result` for the same job with `followUp: <n>` (its sequence number from 1;
+  kept unsent, never posted, while the job's own report or any earlier later report of the job
+  (`<jobId>#<m>`, m below n) is still unsent, in the first POST and in the retry loop alike, so the
+  router hears them in order; key `<jobId>#<n>`) and consumed.
+  The router (`WorkerBridge.complete`) accepts a report for a job already done only with `followUp`,
+  and only from the agent that ran it, in the same session (`finished`, 24 h, 500, written to
+  `workers.json` and read back), and keeps it as an undelivered report under an id of its own
+  (`later: true`), given to agy as any report is — steered into a running turn, or in the mod's
+  notification, batched with the rest — as "Worker '<description>' sent a later report after its
+  earlier one (<status>): …". Without `followUp` a report for a done job is 409: the mod retries a
+  POST whose answer was lost, and a retried original report was told again as a later one (red-team
+  2026-12-11). The sequence numbers taken are kept with the finished job (`seqs`, the latest 64, on
+  disk): the same number again answers 200 and tells nothing. A `followUp` for a job still running (its
+  own report never arrived) is the job's report. If the router answers 409 to a later report (it no
+  longer knows the job: expired, the session ended), the mod does not consume it: the engine's
+  notification brings it to the chat, where the router tells it (*A turn of Claude Code's own
+  notifications alone*). One the mod could not deliver at all (network) is retried for 5 minutes and,
+  refused then, dropped. While a bridged worker waits on such a command
+  of its own (its card running, the command running), each minute adds one to the progress mark it
+  sends (`progress=<jobId>:<tool calls + wait minutes>`), so the wait is not a stall, for at most 120
+  minutes in all (`WAIT_TICKS_MAX`). A minute counts only when the worker made no tool call since the
+  previous tick (its tool count unchanged; `waitTools`): a worker at work with a command running
+  beside it shows its progress in its tool calls and does not use up the allowance; once nothing of its own runs, or after that, the 30-minute
+  no-progress rule applies again. A cancelled bridge behaves as before.
+  *Not measured:* the engine's order of `turn.complete` and `agent.report` for such a worker; both
+  orders leave its command running in the task list until the engine's notification ends it. If the
+  mod missed that notification (a command the list wrongly holds as running; red-team 2026-12-11),
+  every later report is taken as interim: each goes to the router as the job's latest interim text,
+  the wait counts as progress for 2 hours at most, the stall then stops the job, and whatever settles
+  a job without a report of its own (the stall, a Stop, a cancel, the session's end) tells agy that
+  latest interim report with it ("Its latest report, made while it still waited on background work of
+  its own: …"), so agy never ends up with nothing.
   **Allowed (`nativeSubagents: true`, off unless exactly `true`; config validation rejects a
   non-boolean).** The owner (2026-12-10): a blanket block is wrong — agy has orchestration of its own
   (its picker offers `gemini-pro-orchestrator`, `-neon`, `-argon`) and the person may want it; when
@@ -3048,9 +3100,20 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     its undelivered reports; not when the plugin is turned off), or the 30-minute no-progress stall. An
     Esc does not stop it. `delegate_worker(s)` waits `DEFAULT_DELEGATE_WAIT_MS` (20 s) for a quick
     report, then returns the rest as `running`; the MCP instructions and tool descriptions tell agy in
-    the router's words that workers run in the background, that it may tell the person what is under
-    way and end its turn or go on, and that each report comes as a message (`wait_workers` stays, for
-    when it needs a report first). A report no wait of agy's was on becomes *undelivered*. While an agy
+    the router's words that workers run in the background, that it should tell the person what is under
+    way and end its turn (or go on with work that does not need the reports), and that each report comes
+    as a message. **No `wait_workers` (2026-12-11).** Told it "may" end its turn, Gemini waited anyway:
+    router.log 12-11 09:37:32 `delegate_worker`, 09:38:03 `wait_workers`, and the Claude app sat on
+    "Waiting for worker wk_…" for minutes; the owner asked for Claude's behaviour with background agents
+    (launch, end the turn, idle screen, the report later as a new turn). So `wait_workers` is no longer
+    in the tool list, the instructions, the tool descriptions, the eager-delegation note or the steer
+    line; the delegate result for a running worker says it runs in the background, its report comes as
+    a new message, and to tell the person what is under way and end the turn now. A session whose tool
+    list predates that and still calls `wait_workers` gets each job's state at once (`waitFor` with 0 ms,
+    finished reports handed over as before), nothing waits. `WorkerMcpHandle.hasInflight` is now only an
+    open delegate call (its short wait): a worker running on in the background no longer suspends the
+    turn's 10-minute silence watchdog. agy's turn ending never touches the workers (tested). A report no
+    wait of agy's was on becomes *undelivered*. While an agy
     turn of the session runs (`setBusy` under the conversation's lock) it goes into the running prompt
     as a steer (`{ workers: true }` turn event, `dueForSteer`; never a report the turn's own task
     already tells). Otherwise the mod's poll carries `deliver: {key, text}` — one notification
@@ -3134,11 +3197,52 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     app draws the mod's framed message (the engine's types say the transcript names the plugin and
     the model reads "The ripple plugin sent a message: …"; `PromptSubmitArgs` has no `isMeta`), and the
     mod path itself in a live app.
-  - *The person's message while agy waits on its workers.* agy takes a steer at its next step, and a
-    `wait_workers` call (or `delegate_worker(s)`' waiting part) blocks up to 150 s. When the router hands
+  - *A turn of Claude Code's own notifications alone (2026-12-11).* Source: the saju-app incident above
+    ("Interim and later reports"): when agy's turn ended, Claude Code started a turn from the leaked
+    background-agent notifications, and the adapter refused it `400 no task text` ("잘못된 요청" in the
+    app): the notifications came as a `system` message after agy's reply, `newestUserIndex` skips
+    `system` messages, so the task was read from an older user message (that one had no text; one with
+    text would have been run again). `notificationTurn` (transcript.ts) now recognises two shapes: one
+    or more `system` messages holding `<task-notification>` blocks after the newest reply, which itself
+    follows the newest user message; or a newest user message holding nothing but such blocks
+    (reminders aside). agy is told them in the router's words (`notificationText`: "A background agent
+    (<summary>) ended: <status>. Its report: …"; a running Monitor's notification, which carries an
+    `<event>` and no status, is "A background task (<summary>) reported an event: …", never that
+    anything ended; an agent whose `<note>` says it "stopped with background work of its own still
+    running", or whose summary ends "is waiting on its own background work" (measured wording), is
+    "A background agent (<summary without that ending>) paused while background work of its own is
+    still running; it did not end and may report again. Its result so far: …", never ended),
+    never Claude Code's frame or notes. For the first
+    shape the adapter puts a user message of its own (`NOTIFICATION_TURN`) before those `system`
+    messages, so the history is the conversation up to the reply and the newest user message is this
+    turn; that message is no turn of the history (`normaliseMessage` skips it), and Claude Code's next
+    request holds the notifications as the `system` message they came in, which `historyOf` leaves out
+    too: the digests agree and the next turn continues warm with only the person's message. A replay or
+    a delta tells such a message once, in the router's words (`shownMessage`; the user-message shape is
+    told the same way). Each notification's key (`notificationItems`) is its task id with a hash of
+    its status, summary, result and event (the whole block when it names none): Claude Code sends
+    "<agent> is waiting on its own background work" and later "<agent> finished" under the same task
+    id, and a Monitor one event after another; keyed by the id alone, the finished one was taken as told
+    (red-team 2026-12-11). An event notification (an `<event>`, no status) is no duplicate by content:
+    its key also holds the message's place in the request (its index, and its block's place in the
+    message), so two separate `ready` events are both told, while the same request again holds the
+    event at the same place and tells nothing twice (red-team round 2). The keys told are kept on the record (`notes`, the latest 64) once agy took
+    the prompt in, and carried over when the next turn's claim replaces the record. A turn mixing
+    notifications told before and new ones tells agy only the new ones; a turn whose notifications were
+    all told already ends 200 with agy not run (`background-work notifications already given to agy;
+    agy not run`), checked before the retry check: after a router restart Claude Code's exact retry of
+    such a turn was refused 409 there (`answeredBy` on the record, no reply to send). A retry this
+    router still has the reply of (running, a card asked, a reply recorded) is that check's, as for
+    any request; one the router holds only as `cut` (no reply to replay) also ends 200 with agy not
+    run, in that pre-check and in `sentBefore`'s cut branch (red-team round 2: it was 409). A bridged worker's notification
+    is told like any other: the mod keeps those for the bridge, so one that reaches the chat is one the
+    bridge no longer knows (until 2026-12-11 the router dropped it as "given", and it was lost).
+  - *The person's message while agy waits on its workers.* agy takes a steer at its next step, and
+    `delegate_worker(s)`' short waiting part blocks up to 20 s (a `wait_workers` call blocked up to
+    150 s until 2026-12-11). When the router hands
     the person's words to agy's running prompt (`steer`), every such wait returns at once
-    (`WorkerMcpHandle.interruptWaits`) with its workers' state and a line in the router's words: answer
-    the person first, the workers keep running, call `wait_workers` later. Workers are never touched.
+    (`WorkerMcpHandle.interruptWaits`) with its workers' state and a line in the router's words: the
+    person sent a message, answer it now; the workers keep running. Workers are never touched.
     The mod signals at a human Enter mid-turn (`wait: false`, Steering below). In the reported case
     (saju-app, 2026-12-10 23:50 KST) the message was queued during Claude Code's compaction, after the
     last `wait_workers`; no steer signal is logged by the router, so whether the mod sent one is unknown.
@@ -4740,6 +4844,10 @@ provider:
 | A switch from Claude to agy dropped Claude's tool work: 13 tool results in the request, none in agy's opening prompt (Claude session 64e1fabb → agy session 714e3a9b, 2026-12-09) | §4d-iii "Claude parity" (*Replay of Claude's tool work*): native calls, results and background agents' reports are told in the router's words, bounded; never Claude Code's own text, never as calls. |
 | agy recorded its final answer (brain ac87b8e7 step 144, 18:28 KST 2026-12-09) and never ended the prompt; the turn failed 10 minutes later as "agy silent 600s" (529) and the answer was lost | §4d-iii "Claude parity" (*A finished answer whose prompt never ended*): at the watchdog, agy's transcript is read and a finished answer is delivered (its unsent part) instead of a failure. |
 | A worker report was taken out of the bridge before the wait response carrying it was written; a lost response left agy's retry with "missing" (2026-12-11 audit) | §4d-iii "Claude parity" (*Worker reports*): reports are read, not taken, for their retention window. |
+| A bridged worker's interim report ("Waiting on that background check.", its own build still running) went to agy as its result, agy told the person the build was ready, and the worker's later reports reached agy's chat as raw notifications (saju-app, 2026-12-11 03:44 KST) | §4d-iii "Workers through the bridge" (*Interim and later reports*): a report while a command of its own runs posts nothing; a later report goes to the router as one of the job. |
+| A turn Claude Code started from notifications alone was refused "no task text", reading an older user message as the task (saju-app, 2026-12-11) | §4d-iii "Claude parity" (*A turn of Claude Code's own notifications alone*): told in the router's words; already told, agy not run. |
+| Later and interim worker reports and notification-only turns (red-team 2026-12-11): a retried original or follow-up POST told twice; a task list wrongly holding a command as running swallowed every later report as interim and kept the job alive for ever; a "finished" notification under the task id of an earlier "waiting" one, and a bridged worker's leaked report, never reached agy; a mixed batch repeated told notifications; the told keys were lost at the next claim, and a restart turned an exact retry into a 409; a Monitor event read as "ended" | §4d-iii *Interim and later reports*: `followUp: <n>` deduped by sequence number, no later report without it; interim text kept on the job and told with any settle that is not its own report; wait progress capped at 2 hours and counted only for ticks with no tool call; later reports sent in order behind the job's own report and earlier ones; interim text kept by `interimSeq`; a refused later report reaches the chat. *A turn of Claude Code's own notifications alone*: keys are task id + content hash, only new ones told, keys carried over the claim, the all-told check before the retry check, bridged notifications told, a Monitor event told as an event (one key per place, so two `ready` events are both told), a waiting agent told as paused, a `cut` entry with all notifications told ends 200. |
+| agy called `wait_workers` and held its turn open for minutes while workers ran (router.log 2026-12-11 09:37:32/09:38:03) | §4d-iii "Claude parity" (*Background workers*): `wait_workers` is no longer offered; a legacy call answers at once. |
 | A message the person sent while agy sat in `wait_workers` could wait up to 150 s per call (2026-12-11 audit) | §4d-iii "Claude parity" (*The person's message while agy waits on its workers*): handing the words to agy ends the wait at once; the workers run on. |
 | A refused restore (rate limit, sign-in) left the process pooled as the conversation's warm session; the next turn's prompt failed (2026-12-11 audit) | §4d-iii "Claude parity" (*A refused restore*): the session id is cleared on refusal and the process stopped; the disk binding stays. |
 | A /model switch at the plan's approval ran the implementation on the old model (2026-12-11 audit) | §4d-iii "Claude parity" (*A model switch at the plan's approval*): the verdict's request sets agy's model and effort first. |

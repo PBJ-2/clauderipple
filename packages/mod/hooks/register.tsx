@@ -2583,10 +2583,29 @@ function startTimers($: EngineInterface): void {
 // tasks through this mod's real `$.agent.spawn(...)` + `requestPick` ladder, keeping Agents panel
 // cards, pins, availability checks, and `worker-picks.jsonl` intact while consuming `agent.report`
 // so no stray `<task-notification>` enters the main chat.
-type BridgedWorker = { jobId: string; session: string; model?: string; effort?: Effort; claudeWorker?: boolean; cancelled: boolean }
+/** `interims`: how many interim reports of the worker were posted, each numbered (`interimSeq`) so the router keeps the newest. */
+type BridgedWorker = { jobId: string; session: string; model?: string; effort?: Effort; claudeWorker?: boolean; cancelled: boolean; interims?: number }
 type PendingBridgeRoute = { description: string; type: string; model?: string; effort?: Effort; claudeWorker?: boolean; agentId?: string }
 const bridgedByAgent = new Map<string, BridgedWorker>()
-const bridgedByJob = new Map<string, { agentId?: string; session: string; cancelled: boolean }>()
+/**
+ * `waitTicks`: minutes the worker spent waiting on a background command of its own (its turn over, the
+ * command still running), added to its progress mark so the router's no-progress stall does not count the
+ * wait (`waitTickAt`: when the last tick was taken, `waitTools`: the worker's tool-call count then; a tick counts
+ * only when that count has not moved since).
+ */
+const bridgedByJob = new Map<string, { agentId?: string; session: string; cancelled: boolean; waitTicks?: number; waitTickAt?: number; waitTools?: number }>()
+/**
+ * Bridged workers whose report was posted, by agent id: a later report of the same agent (it woke when background
+ * work of its own ended, or was resumed) goes to the router as a later report of that job, never to the main chat
+ * (saju-app, 2026-12-11 03:44 KST: seven later reports reached agy's chat as raw notifications). `later`: the last
+ * later report's sequence number, sent as `followUp` so the router tells a retried POST once. Kept as long as the
+ * router keeps finished jobs (`FINISHED_BRIDGES_MAX`, `FINISHED_BRIDGES_MS`); one forgotten reaches the chat.
+ */
+const finishedBridges = new Map<string, { jobId: string; session: string; model?: string; later: number; at: number }>()
+const FINISHED_BRIDGES_MAX = 500
+const FINISHED_BRIDGES_MS = 24 * 60 * 60_000
+/** How long a bridged worker's wait on background work of its own counts as progress, in one-minute ticks (2 hours). */
+const WAIT_TICKS_MAX = 120
 const pendingBridges: PendingBridgeRoute[] = []
 const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
 let workerJobsPolling = false
@@ -2628,25 +2647,52 @@ async function stopBridgedWorker($: EngineInterface, agentId: string): Promise<v
   try { await $.tool.call({ tool: 'TaskStop', task_id: agentId } as ToolCallInput) } catch { /* already ended or denied */ }
 }
 
-async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>): Promise<boolean> {
+/**
+ * Whether a report of the queue (`unsentWorkerResults`) must go before the one under `key`: a later report of a
+ * job (`<jobId>#<n>`, or its interim one) goes after the job's own report and after every earlier later report
+ * (`<jobId>#<m>`, m below n), so the router hears them in order (red-team round 2, 2026-12-11).
+ */
+function queuedAhead(key: string): boolean {
+  const at = key.indexOf('#')
+  if (at < 0) return false
+  const base = key.slice(0, at)
+  const n = Number(key.slice(at + 1))
+  for (const other of unsentWorkerResults.keys()) {
+    if (other === key) continue
+    if (other === base) return true
+    if (Number.isInteger(n) && other.startsWith(`${base}#`)) {
+      const m = other.slice(base.length + 1)
+      if (m === 'interim' || Number(m) < n) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Posts a worker's report (`key`: the job's id, `<jobId>#<n>` for its n-th later report, `<jobId>#interim` for its
+ * latest interim one). A later report waits while the job's own report is still unsent, so the router never takes
+ * it for the job's result. `sent`: the router took it; `refused`: it answered 409 (it does not know the job, or it
+ * is no longer running); `queued`: not reached, sent again later.
+ */
+async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>, key = jobId): Promise<'sent' | 'refused' | 'queued'> {
   const body = JSON.stringify(payload)
-  try {
+  if (!queuedAhead(key)) try {
     const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body,
     })
     if (reply.status === 200 || reply.status === 409) {
-      unsentWorkerResults.delete(jobId)
+      unsentWorkerResults.delete(key)
       workerDeliveryUntil = await $.clock.now() + 60_000
-      return true
+      return reply.status === 200 ? 'sent' : 'refused'
     }
   } catch { /* queued below for retry */ }
   const now = await $.clock.now()
-  const prior = unsentWorkerResults.get(jobId)
-  unsentWorkerResults.set(jobId, { body, since: prior?.since ?? now, retryAt: now + 2_000 })
+  const prior = unsentWorkerResults.get(key)
+  unsentWorkerResults.set(key, { body, since: prior?.since ?? now, retryAt: now + 2_000 })
   while (unsentWorkerResults.size > 40) unsentWorkerResults.delete(unsentWorkerResults.keys().next().value!)
-  return false
+  return 'queued'
 }
 
 /** The router's word that a worker notification entered the session, kept to send again if the router was not reached. */
@@ -2688,6 +2734,8 @@ async function flushUnsentWorkerResults($: EngineInterface, admin: string): Prom
   for (const [jobId, item] of [...unsentWorkerResults]) {
     if (now - item.since > 5 * 60_000) { unsentWorkerResults.delete(jobId); continue }
     if (now < item.retryAt) continue
+    // A later report (`<jobId>#<n>`) goes only after its job's own report and every earlier one did.
+    if (queuedAhead(jobId)) continue
     try {
       const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
         method: 'POST',
@@ -2860,12 +2908,31 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     // tools never reach the engine), and the router counts its activity for it instead.
     const running: string[] = []
     const known = new Map((await read($, agents)).map(a => [a.id, a]))
+    const tasks = bridgedByJob.size ? await read($, bgTasks) : []
     for (const [jobId, rec] of bridgedByJob) {
       if (rec.session !== session || active.length >= 32) continue
       active.push(jobId)
       if (rec.agentId) running.push(`${jobId}:${rec.agentId}`)
       const agent = rec.agentId ? known.get(rec.agentId) : undefined
-      if (agent) progress.push(`${jobId}:${agent.tools ?? 0}`)
+      // A worker waiting on a background command of its own (a build) makes no tool call meanwhile, yet is not
+      // stalled: each minute such a command of its still runs counts as progress. Nothing running, the stall
+      // rule holds as before (saju-app, 2026-12-11: its build outlived its turn). At most 2 hours of such waiting
+      // counts: a command the task list wrongly holds as running (its end notification missed) must not keep the
+      // job alive for ever (red-team 2026-12-11). A tick counts only when the worker made no tool call since the
+      // previous tick (its tool count unchanged): a worker at work, with a background command of its own running
+      // beside, already shows progress by its tool calls and does not use up the allowance (red-team round 2).
+      if (agent && rec.agentId && agent.state === 'running' && ownRunning(tasks, rec.agentId).length && (rec.waitTicks ?? 0) < WAIT_TICKS_MAX) {
+        const tools = agent.tools ?? 0
+        if (rec.waitTickAt === undefined) {
+          rec.waitTickAt = now
+          rec.waitTools = tools
+        } else if (now - rec.waitTickAt >= 60_000) {
+          if (tools === rec.waitTools) rec.waitTicks = (rec.waitTicks ?? 0) + 1
+          rec.waitTickAt = now
+          rec.waitTools = tools
+        }
+      } else { rec.waitTickAt = undefined; rec.waitTools = undefined }
+      if (agent) progress.push(`${jobId}:${(agent.tools ?? 0) + (rec.waitTicks ?? 0)}`)
     }
     // A notification the engine accepted but never started while the session sat idle was dropped (an Esc clears
     // the engine's queue): let go, so the router offers it again (red-team round 2, 2026-12-11).
@@ -4019,13 +4086,83 @@ export const register: Register = on => {
   })
   on('agent.report', async ($, e, next) => {
     const bridged = bridgedByAgent.get(e.agentId)
-    if (!bridged) return next(e)
+    if (!bridged) {
+      // A later report of a bridged worker whose report was already posted: the router's, as a later report of
+      // that job (it tells agy in its own words); never the main chat's (§4d-iii "Workers through the bridge").
+      const now = await $.clock.now()
+      const done = finishedBridges.get(e.agentId)
+      if (done && now - done.at > FINISHED_BRIDGES_MS) finishedBridges.delete(e.agentId)
+      if (!done || now - done.at > FINISHED_BRIDGES_MS) return next(e)
+      const reviewed = await next(e)
+      const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
+      const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
+      done.later++
+      let sent: 'sent' | 'refused' | 'queued' = 'queued'
+      try {
+        // `followUp`: this report's sequence number, so the router tells a retried POST once.
+        sent = await sendWorkerResult($, await adminUrl($), done.jobId, {
+          jobId: done.jobId,
+          session: done.session,
+          ok: e.status === 'completed',
+          status: e.status,
+          text: `${warning}${body}`,
+          agentId: e.agentId,
+          followUp: done.later,
+          ...(done.model ? { model: done.model } : {}),
+        }, `${done.jobId}#${done.later}`)
+      } catch (error) { await report($, 'worker bridge later report', error) }
+      // The router no longer knows the job (expired, its session ended): the report is not consumed, so the
+      // engine's notification brings it to the chat, where the router tells it (red-team 2026-12-11).
+      if (sent === 'refused') {
+        finishedBridges.delete(e.agentId)
+        return reviewed
+      }
+      return { consumed: 'ripple-worker-bridge' }
+    }
+    // A worker that ended its turn with a background command of its own still running reports what it has so far
+    // ("Waiting on that background check."); the engine wakes it when the command ends, and it reports again.
+    // That first report is not its result (saju-app, 2026-12-11 03:44 KST: the interim text went to agy as the
+    // result, and agy told the person the build was ready): it goes to the router as `interim`, kept on the
+    // running job and told only if the job ends without a report of its own (a stall, a stop), since the task
+    // list may wrongly hold a command as running; the bridge keeps the worker for its next report.
+    // The engine's report carries no word of this; the mod's own task list does. None known running: final.
+    if (!bridged.cancelled && e.status === 'completed') {
+      let interim = false
+      try { interim = ownRunning(await read($, bgTasks), e.agentId).length > 0 } catch (error) { await report($, 'worker bridge interim', error) }
+      if (interim) {
+        // Numbered per job, rising: a queued older one sent again late must not replace a newer one the router has.
+        bridged.interims = (bridged.interims ?? 0) + 1
+        try {
+          await sendWorkerResult($, await adminUrl($), bridged.jobId, {
+            jobId: bridged.jobId,
+            session: bridged.session,
+            ok: true,
+            status: e.status,
+            text: e.text,
+            agentId: e.agentId,
+            interim: true,
+            interimSeq: bridged.interims,
+            ...(bridged.model ? { model: bridged.model } : {}),
+          }, `${bridged.jobId}#interim`)
+        } catch (error) { await report($, 'worker bridge interim report', error) }
+        return { consumed: 'ripple-worker-bridge' }
+      }
+    }
     bridgedByAgent.delete(e.agentId)
     bridgedByJob.delete(bridged.jobId)
+    // Its own report supersedes an interim one still waiting to be sent.
+    unsentWorkerResults.delete(`${bridged.jobId}#interim`)
     const reviewed = await next(e)
     if (!bridged.cancelled) {
       const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
       const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
+      const now = await $.clock.now()
+      finishedBridges.delete(e.agentId)
+      finishedBridges.set(e.agentId, { jobId: bridged.jobId, session: bridged.session, ...(bridged.model ? { model: bridged.model } : {}), later: 0, at: now })
+      for (const [id, item] of finishedBridges) {
+        if (finishedBridges.size <= FINISHED_BRIDGES_MAX && now - item.at <= FINISHED_BRIDGES_MS) break
+        finishedBridges.delete(id)
+      }
       try {
         await sendWorkerResult($, await adminUrl($), bridged.jobId, {
           jobId: bridged.jobId,

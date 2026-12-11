@@ -104,6 +104,11 @@ export type Binding = {
    * hands agy the words as its task, so they are not told again beside it.
    */
   steerPending?: { id: string; text: string; images: string[]; cards?: string[] }[];
+  /**
+   * The task ids of Claude Code's background-work notifications this session was told as a turn of their
+   * own (transcript.ts `notificationTurn`), the latest 64: the same notifications again run nothing.
+   */
+  notes?: string[];
   lastUsed: number;
 };
 

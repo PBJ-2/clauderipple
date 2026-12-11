@@ -5601,3 +5601,243 @@ test("with a guard, every agy process gets the router's guard folder and nothing
     await pool.close();
   }
 });
+
+// ---- A turn of Claude Code's background-work notifications alone (saju-app, 2026-12-11 03:44 KST) -----
+
+const taskNote = (id: string, result: string) => `<task-notification>\n<task-id>${id}</task-id>\n<tool-use-id>toolu_x</tool-use-id>\n<status>completed</status>\n<summary>Agent "Build APK" finished</summary>\n<note>CLAUDE-CODE-NOTE: The full output is also saved to a file</note>\n<result>${result}</result>\n</task-notification>`;
+
+test("a turn of trailing notification system messages runs agy with them in the router's words, never an older user message, and the next turn continues warm with nothing told twice", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const one = info(first.text);
+    const notified = { role: "system", content: [{ type: "text", text: `${taskNote("ag-77", "APK built at out/app.apk")}\nRead the output file to retrieve the result: /tmp/x.output` }] };
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), notified]));
+    assert.equal(second.status, 200, second.text);
+    const two = info(second.text);
+    assert.deepEqual([two.sessionId, two.turns, two.replay], [one.sessionId, 2, false], "the same warm session, the notification alone");
+    const told = prompts().at(-1)!.prompt!;
+    assert.equal(told, "A background agent (Agent \"Build APK\" finished) ended: completed. Its report: APK built at out/app.apk");
+    assert.doesNotMatch(JSON.stringify(agyLog()), /CLAUDE-CODE-NOTE|task-notification|Read the output file/);
+    // The same notifications as a turn again (agy has them): nothing runs.
+    const before = prompts().length;
+    const reply2 = answer(second.text);
+    const again = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), notified, assistant(reply2), notified]));
+    assert.equal(again.status, 200);
+    assert.match(again.outcome.note!, /background-work notifications already given to agy; agy not run/);
+    assert.equal(prompts().length, before);
+    // The person's next message: the history Claude Code holds (the notification as its `system` message)
+    // matches what the session was told, so only the message goes.
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), notified, assistant(reply2), user("next")]));
+    const three = info(third.text);
+    assert.deepEqual([three.sessionId, three.turns, three.replay], [one.sessionId, 3, false]);
+    assert.equal(prompts().at(-1)!.prompt, "next");
+    assert.match(third.outcome.note ?? "", /^(?!.*told what changed)/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a user message of nothing but notifications is told in the router's words, not refused as \"no task text\"", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const only = { role: "user", content: [{ type: "text", text: "<system-reminder>CLAUDE.md here</system-reminder>" }, { type: "text", text: taskNote("ag-88", "Tests green.") }] };
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), only]));
+    assert.equal(second.status, 200, second.text);
+    assert.equal(info(second.text).turns, 2);
+    assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"Build APK\" finished) ended: completed. Its report: Tests green.");
+    // The next turn holds it as a user message: still warm, still only the new message.
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), only, assistant(answer(second.text)), user("next")]));
+    assert.deepEqual([info(third.text).turns, info(third.text).replay], [3, false]);
+    assert.equal(prompts().at(-1)!.prompt, "next");
+    assert.doesNotMatch(JSON.stringify(agyLog()), /CLAUDE-CODE-NOTE|task-notification/);
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Red-team fixes to notification-only turns (2026-12-11) -----
+
+const note = (fields: Record<string, string>) => `<task-notification>\n${Object.entries(fields).map(([tag, value]) => `<${tag}>${value}</${tag}>`).join("\n")}\n</task-notification>`;
+const sys = (text: string) => ({ role: "system", content: [{ type: "text", text }] });
+
+test("a notification under a task id already told is told again when it says something new (\"waiting on its own background work\", then \"finished\")", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const waiting = sys(note({ "task-id": "ag-same", status: "completed", summary: "Agent \"Build APK\" is waiting on its own background work", result: "Waiting on the build." }));
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), waiting]));
+    assert.equal(second.status, 200, second.text);
+    const before = prompts().length;
+    const finished = sys(note({ "task-id": "ag-same", status: "completed", summary: "Agent \"Build APK\" finished", result: "APK built." }));
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), waiting, assistant(answer(second.text)), finished]));
+    assert.equal(third.status, 200, third.text);
+    assert.equal(prompts().length, before + 1, "agy runs for the finished notification");
+    assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"Build APK\" finished) ended: completed. Its report: APK built.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a notification batch mixing told and new notifications tells agy only the new ones; the told ones survive the next turn's claim", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const a = sys(note({ "task-id": "ag-a", status: "completed", summary: "Agent \"A\" finished", result: "REPORT-A" }));
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), a]));
+    assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"A\" finished) ended: completed. Its report: REPORT-A");
+    const reply2 = answer(second.text);
+    const b = sys(note({ "task-id": "ag-b", status: "completed", summary: "Agent \"B\" finished", result: "REPORT-B" }));
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), a, assistant(reply2), a, b]));
+    assert.equal(third.status, 200, third.text);
+    assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"B\" finished) ended: completed. Its report: REPORT-B", "A is not told again");
+    const reply3 = answer(third.text);
+    // The person's next turn claims the conversation again; the notifications told stay known.
+    const h4 = [user("hello"), assistant(reply1), a, assistant(reply2), a, b, assistant(reply3), user("next")];
+    const fourth = await serve(adapter, request(cwd, h4));
+    assert.equal(fourth.status, 200, fourth.text);
+    const before = prompts().length;
+    const again = await serve(adapter, request(cwd, [...h4, assistant(answer(fourth.text)), a, b]));
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /background-work notifications already given to agy; agy not run/);
+    assert.equal(prompts().length, before);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("after a router restart, Claude Code's exact retry of a notification-only turn agy took ends 200 with agy not run, never 409", async () => {
+  const cwd = workdir();
+  const first = rig();
+  const a = sys(note({ "task-id": "ag-r", status: "completed", summary: "Agent \"R\" finished", result: "REPORT-R" }));
+  let turn!: Record<string, unknown>;
+  try {
+    const hello = await serve(first.adapter, request(cwd, [user("hello")]));
+    turn = request(cwd, [user("hello"), assistant(answer(hello.text)), a]);
+    const told = await serve(first.adapter, structuredClone(turn));
+    assert.equal(told.status, 200, told.text);
+  } finally {
+    await first.pool.close();
+  }
+  const { adapter, pool } = rig({}, new BindingStore(bindingsFile(home)));
+  try {
+    const before = prompts().length;
+    const retried = await serve(adapter, structuredClone(turn));
+    assert.equal(retried.status, 200, retried.text);
+    assert.match(retried.outcome.note!, /background-work notifications already given to agy; agy not run/);
+    assert.equal(prompts().length, before);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a running Monitor's event notification (no status) is told as an event, not as anything ending", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const event = sys(note({ "task-id": "mon-1", summary: "Monitor \"tail build log\"", event: "BUILD FAILED: app:compileKotlin" }));
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), event]));
+    assert.equal(second.status, 200, second.text);
+    const told = prompts().at(-1)!.prompt!;
+    assert.equal(told, "A background task (Monitor \"tail build log\") reported an event: BUILD FAILED: app:compileKotlin");
+    assert.doesNotMatch(told, /ended/);
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Red-team round 2 fixes to notification-only turns (2026-12-11) -----
+
+/** `pool.answered`'s entries for one conversation where every request already has the same entry. */
+class Same extends Map<string, unknown> {
+  entry: object;
+  constructor(entry: object) { super(); this.entry = entry; }
+  override get(key: string): never { return (key.startsWith("request:") ? { ...this.entry, at: Date.now() } : super.get(key)) as never; }
+}
+
+test("an exact retry of a notification-only turn agy was all told, held by the router only as cut (no reply to send), ends 200 with agy not run; one with a recorded reply gets that reply", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const hello = await serve(adapter, request(cwd, [user("hello")]));
+    const a = sys(note({ "task-id": "ag-cut", status: "completed", summary: "Agent \"C\" finished", result: "REPORT-C" }));
+    const turn = request(cwd, [user("hello"), assistant(answer(hello.text)), a]);
+    const told = await serve(adapter, structuredClone(turn));
+    assert.equal(told.status, 200, told.text);
+    const key = conversationKey("agy", "main\0s-1");
+    const before = prompts().length;
+    pool.answered.set(key, new Same({ kind: "cut", reason: "its client left before the turn finished" }) as never);
+    const cut = await serve(adapter, structuredClone(turn));
+    assert.equal(cut.status, 200, cut.text);
+    assert.match(cut.outcome.note!, /background-work notifications already given to agy; agy not run/);
+    assert.equal(prompts().length, before);
+    // A reply the router recorded is the replay path's: the same text again.
+    pool.answered.set(key, new Same({ kind: "done", text: "RECORDED-REPLY", usage: { input: 1, output: 1, cached: 0 } }) as never);
+    const replayed = await serve(adapter, structuredClone(turn));
+    assert.equal(replayed.status, 200, replayed.text);
+    assert.match(replayed.text, /RECORDED-REPLY/);
+    assert.match(replayed.outcome.note!, /recorded reply sent again/);
+    assert.equal(prompts().length, before);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("two separate `ready` events of a Monitor at different places in the conversation are both told; the exact retry of the second request still tells nothing twice", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const ready = () => sys(note({ "task-id": "mon-ready", summary: "Monitor \"dev server\"", event: "ready" }));
+    const told = "A background task (Monitor \"dev server\") reported an event: ready";
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), ready()]));
+    assert.equal(second.status, 200, second.text);
+    assert.equal(prompts().at(-1)!.prompt, told);
+    const before = prompts().length;
+    const turn = request(cwd, [user("hello"), assistant(reply1), ready(), assistant(answer(second.text)), ready()]);
+    const third = await serve(adapter, structuredClone(turn));
+    assert.equal(third.status, 200, third.text);
+    assert.equal(prompts().length, before + 1, "the second ready runs agy");
+    assert.equal(prompts().at(-1)!.prompt, told);
+    // Claude Code's retry of that same request (its response lost) tells nothing again.
+    const retried = await serve(adapter, structuredClone(turn));
+    assert.equal(retried.status, 200, retried.text);
+    assert.equal(prompts().length, before + 1, "the retry runs nothing");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("an agent waiting on its own background work is told to agy as paused (it may report again) with its result so far, not as ended", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    const reply1 = answer(first.text);
+    const waiting = sys(note({ "task-id": "ag-wait", status: "completed", summary: "Agent \"Build APK\" is waiting on its own background work", result: "Waiting on that background check." }));
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), waiting]));
+    assert.equal(second.status, 200, second.text);
+    const told = prompts().at(-1)!.prompt!;
+    assert.equal(told, "A background agent (Agent \"Build APK\") paused while background work of its own is still running; it did not end and may report again. Its result so far: Waiting on that background check.");
+    assert.doesNotMatch(told, /\bended\b|finished/);
+    // The note Claude Code puts on such an agent says the same.
+    const noted = sys(note({ "task-id": "ag-note", status: "completed", summary: "Agent \"Lint\" finished", note: "CLAUDE-CODE-NOTE: This agent stopped with background work of its own still running", result: "Lint started." }));
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), waiting, assistant(answer(second.text)), noted]));
+    assert.equal(third.status, 200, third.text);
+    assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"Lint\" finished) paused while background work of its own is still running; it did not end and may report again. Its result so far: Lint started.");
+    assert.doesNotMatch(JSON.stringify(agyLog()), /CLAUDE-CODE-NOTE|task-notification/);
+  } finally {
+    await pool.close();
+  }
+});

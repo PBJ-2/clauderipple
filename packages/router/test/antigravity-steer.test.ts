@@ -671,7 +671,7 @@ test("\"send now\" while agy works: the resend's added words steer the same runn
   }
 });
 
-test("the person's message ends agy's wait for its workers at once: the workers run on and are collected later", async () => {
+test("the person's message ends agy's wait for its workers at once: the workers run on and their reports come later as a message", async () => {
   const bridge = new WorkerBridge();
   const { adapter, pool } = rig({}, bridge);
   const cwd = workdir();
@@ -693,15 +693,19 @@ test("the person's message ends agy's wait for its workers at once: the workers 
     assert.ok(heard && Date.now() - t0 < 3_000, `agy heard the person at once (${Date.now() - t0} ms), not after the wait's 150 s`);
     assert.equal(told().length, 1);
     assert.equal(told()[0]!.match(/status: running/g)?.length, 2, told()[0]);
-    assert.match(told()[0]!, /The person has sent you a message while you wait/);
-    // The workers were never touched: they finish now, and agy, waiting again, collects their reports.
-    await new Promise((r) => setTimeout(r, 100));
-    assert.deepEqual(cancelled, []);
-    for (const job of claimed) assert.equal(bridge.complete(job, "s-1", { ok: true, status: "completed", text: `REPORT ${job}` }), true);
+    assert.match(told()[0]!, /The person has sent you a message; it comes next/);
+    assert.doesNotMatch(told()[0]!, /wait_workers/);
+    // agy answers the person and ends its turn; the workers were never touched and run on.
     const rest = await served;
     assert.equal(stopReason(rest.text), "end_turn", rest.text);
     assert.match(answer(rest.text), /heard: also check b/);
-    for (const job of claimed) assert.match(answer(rest.text), new RegExp(`REPORT ${job}`));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(cancelled, []);
+    // They finish now: their reports are the mod's notification to submit, one message for both.
+    for (const job of claimed) assert.equal(bridge.complete(job, "s-1", { ok: true, status: "completed", text: `REPORT ${job}` }), true);
+    const offered = bridge.poll("s-1").deliver;
+    assert.ok(offered, "the reports are offered as a notification");
+    for (const job of claimed) assert.match(offered.text, new RegExp(`REPORT ${job}`));
     assert.equal(new Set(prompts().map((e) => e.sessionId)).size, 1, "the words reached the same agy session");
   } finally {
     clearInterval(mod);
@@ -1088,5 +1092,31 @@ test("two busy refusals around an accepted steer: the turn ends with the accepte
     assertNoClaudeText();
   } finally {
     await pool.close();
+  }
+});
+
+test("a notification of a worker the bridge delegated, reaching the chat, is told to agy, never dropped as given (red-team 2026-12-11)", async () => {
+  const bridge = new WorkerBridge();
+  const { adapter, pool } = rig({}, bridge);
+  const cwd = workdir();
+  try {
+    const first = await serve(adapter, request(cwd, [user("hello")]));
+    assert.equal(first.status, 200, first.text);
+    // The bridge ran a worker as agent ag-bridged and agy had its report.
+    bridge.poll("s-1");
+    const { jobId } = bridge.start("s-1", { description: "Build APK", task: "Build it" }, new AbortController().signal);
+    assert.equal(bridge.claim(jobId, "s-1", { agentId: "ag-bridged" }), "claimed");
+    assert.equal(bridge.complete(jobId, "s-1", { ok: true, status: "completed", text: "Waiting.", agentId: "ag-bridged" }), true);
+    bridge.delivered("s-1", [jobId]);
+    // The mod had forgotten it (its cap), so its later report reached the chat as Claude Code's notification.
+    const before = prompts().length;
+    const leaked = { role: "system", content: [{ type: "text", text: "<task-notification>\n<task-id>ag-bridged</task-id>\n<status>completed</status>\n<summary>Agent \"Build APK\" finished</summary>\n<result>APK built.</result>\n</task-notification>" }] };
+    const second = await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), leaked]));
+    assert.equal(second.status, 200, second.text);
+    assert.equal(prompts().length, before + 1, "agy is told it");
+    assert.match(prompts().at(-1)!.prompt!, /APK built\./);
+  } finally {
+    await pool.close();
+    bridge.close();
   }
 });

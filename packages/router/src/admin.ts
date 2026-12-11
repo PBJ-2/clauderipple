@@ -2748,13 +2748,17 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         const agentId = typeof v.agentId === "string" && v.agentId.length <= 200 ? v.agentId : undefined;
         const model = typeof v.model === "string" && v.model.length <= 200 ? v.model : undefined;
+        // A job already done takes a later report of the agent that ran it only as the mod's `followUp` (its
+        // sequence number, deduped), given to agy as a report of its own; `interim` is kept on the running job
+        // without settling it, the one with the highest `interimSeq` kept (workers.ts `complete`). Anything else for a done job stays 409.
+        const followUp = Number.isSafeInteger(v.followUp) && (v.followUp as number) > 0 ? v.followUp as number : undefined;
         const accepted = bridge.complete(v.jobId, v.session, {
           ok: v.ok,
           status: v.status as WorkerOutcomeStatus,
           text: v.text,
           ...(agentId ? { agentId } : {}),
           ...(model ? { model } : {}),
-        });
+        }, { ...(followUp !== undefined ? { followUp } : {}), ...(v.interim === true ? { interim: true } : {}), ...(Number.isSafeInteger(v.interimSeq) && (v.interimSeq as number) > 0 ? { interimSeq: v.interimSeq as number } : {}) });
         sendJson(res, accepted ? 200 : 409, { ok: accepted });
         return;
       }

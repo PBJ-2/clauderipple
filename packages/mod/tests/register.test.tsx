@@ -6087,6 +6087,209 @@ test('worker bridge: polls queued job, spawns via ripple:auto, consumes agent.re
   expect(ordinary).toEqual({ text: 'Normal report.' })
 })
 
+test('worker bridge: a report while the worker\'s own background command runs is interim (nothing posted, its wait is progress), the next is the result, and a later one goes to the router, never the chat (saju-app, 2026-12-11)', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  on('tool.call', (_$, e) => e.tool === 'Bash' ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b-build' } } : { result: {} } as never)
+  const jobId = 'wk_0123456789abcdef'
+  let offered = true
+  const polls: URLSearchParams[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls.push(url.searchParams)
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Build APK', task: 'Build the APK and AAB.', tier: 'standard' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  // The engine beneath: it would deliver the report to the main chat; every report must come back consumed.
+  let engineSaw = 0
+  on('agent.report', (_$, e) => { engineSaw++; return { text: e.text } })
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-late', text: 'Build it in a worker.' })
+  await b.clock.advance(10)
+  // The worker starts its build in the background and ends its turn waiting on it.
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting on that background check.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  const report = (text: string) => $.agent.report({ agentId: 'worker-1', subagentType: 'ripple:auto', provider: { plugin: 'ripple', tier: 'user' }, status: 'completed', text } as never)
+  expect(await report('Waiting on that background check.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  // Posted as interim: the router keeps it on the running job, settling nothing (red-team 2026-12-11).
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', text: 'Waiting on that background check.', agentId: 'worker-1', interim: true })
+  results.length = 0
+  expect(engineSaw).toBe(0)
+  // Its wait is progress to the router: the mark moves each minute while the build runs, with no tool call.
+  const mark = () => polls.at(-1)?.get('progress') ?? ''
+  await b.clock.advance(1100)
+  const first = mark()
+  expect(first).toMatch(new RegExp(`^${jobId}:\\d+$`))
+  await b.clock.advance(61_000)
+  const second = mark()
+  expect(second).not.toBe(first)
+  expect(polls.at(-1)?.get('active')).toBe(jobId)
+  // The build ends (the engine tells the worker), the worker wakes and reports: that is the result.
+  await $.session.append({ message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text: NOTICE('b-build', 'completed', 'Build finished') }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u-build', agentId: 'worker-1' } as never)
+  // Nothing of its own runs now: no more wait progress (the router's stall rule holds again).
+  await b.clock.advance(1100)
+  const stalledMark = mark()
+  await b.clock.advance(61_000)
+  expect(mark()).toBe(stalledMark)
+  expect(await report('APK and AAB built: out/app.apk, out/app.aab')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', ok: true, status: 'completed', text: 'APK and AAB built: out/app.apk, out/app.aab', agentId: 'worker-1' })
+  expect(results[0]!.followUp).toBeUndefined()
+  expect(results[0]!.interim).toBeUndefined()
+  // It reports once more later (resumed, or woken again): the router hears it as a later report of the job,
+  // numbered so a retried POST is told once.
+  expect(await report('Also signed the AAB.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(2)
+  expect(results[1]).toMatchObject({ jobId, session: 'session-test', text: 'Also signed the AAB.', agentId: 'worker-1', followUp: 1 })
+  expect(await report('And uploaded it.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results[2]).toMatchObject({ jobId, text: 'And uploaded it.', followUp: 2 })
+  // Another agent's report is the engine's as ever.
+  expect(await $.agent.report({ agentId: 'other', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Normal.' } as never)).toEqual({ text: 'Normal.' })
+})
+
+/** A bridged worker (worker-1, job `jobId`) whose router answers `/result` with `resultStatus(body)`. */
+function bridgedWorkerRig($: Engine, on: On, jobId: string, resultStatus: (body: Record<string, unknown>) => number = () => 200) {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  on('tool.call', (_$, e) => e.tool === 'Bash' ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b-build' } } : { result: {} } as never)
+  let offered = true
+  const polls: URLSearchParams[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls.push(url.searchParams)
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Build APK', task: 'Build the APK.', tier: 'standard' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      const body = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
+      results.push(body)
+      const status = resultStatus(body)
+      return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  const report = (text: string) => $.agent.report({ agentId: 'worker-1', subagentType: 'ripple:auto', provider: { plugin: 'ripple', tier: 'user' }, status: 'completed', text } as never)
+  return { b, polls, results, report }
+}
+
+test('worker bridge: a later report the router refuses (409: it no longer knows the job) is not consumed, so it reaches the chat (red-team 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_1111111111111111'
+  const { b, results, report } = bridgedWorkerRig($, on, jobId, body => body.followUp !== undefined ? 409 : 200)
+  await start($)
+  await $.turn.start({ turnId: 'turn-409', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  expect(await report('APK built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(await report('Also signed.')).toEqual({ text: 'Also signed.' })
+  expect(results[1]).toMatchObject({ followUp: 1 })
+  // Forgotten now: the next one is the engine's at once.
+  expect(await report('And uploaded.')).toEqual({ text: 'And uploaded.' })
+  expect(results).toHaveLength(2)
+})
+
+test('worker bridge: a wait on the worker\'s own background command counts as progress for at most 2 hours (red-team 2026-12-11)', { timeoutMs: 60_000 }, async ($, on) => {
+  const jobId = 'wk_2222222222222222'
+  const { b, polls, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-cap', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  const mark = () => Number((polls.at(-1)?.get('progress') ?? '').split(':')[1])
+  // The build "runs" for ever (its end notification missed): the mark grows each minute up to 120 waits.
+  for (let i = 0; i < 125; i++) await b.clock.advance(61_000)
+  const capped = mark()
+  expect(capped).toBeGreaterThanOrEqual(120)
+  expect(capped).toBeLessThanOrEqual(121)
+  await b.clock.advance(61_000)
+  await b.clock.advance(61_000)
+  expect(mark()).toBe(capped)
+  // Its own report still ends it as the job's result.
+  await $.session.append({ message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text: NOTICE('b-build', 'completed', 'Build finished') }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u-build-cap', agentId: 'worker-1' } as never)
+  expect(await report('Built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+})
+
+test('worker bridge: a later report waits while the job\'s own report or an earlier later report is still queued, and the router hears them in order (red-team round 2, 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_3333333333333333'
+  let down = true
+  let blockTwo = true
+  const { b, results, report } = bridgedWorkerRig($, on, jobId, body => (down || (body.followUp === 2 && blockTwo)) ? 503 : 200)
+  await start($)
+  await $.turn.start({ turnId: 'turn-order', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  const order = () => results.map(body => body.followUp === undefined ? 'own' : String(body.followUp))
+  // The router is unreachable: the job's own report is queued, and a later report does not go before it.
+  expect(await report('APK built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('Also signed.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(order()).toEqual(['own'])
+  down = false
+  await b.clock.advance(5_000)
+  expect(order()).toEqual(['own', 'own', '1'])
+  // A later report the router did not take yet holds back the next one.
+  expect(await report('Also uploaded.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('And announced.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(order()).toEqual(['own', 'own', '1', '2'])
+  blockTwo = false
+  await b.clock.advance(5_000)
+  expect(order()).toEqual(['own', 'own', '1', '2', '2', '3'])
+})
+
+test('worker bridge: each interim report is numbered, rising per job, so the router keeps the newest (red-team round 2, 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_4444444444444444'
+  const { b, results, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-seq', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting on the build.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('Still waiting on the build.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results.map(body => [body.interim, body.interimSeq, body.text])).toEqual([
+    [true, 1, 'Waiting on the build.'],
+    [true, 2, 'Still waiting on the build.'],
+  ])
+})
+
+test('worker bridge: a wait tick counts only when the worker made no tool call since the previous tick, so work with a command running beside does not use up the 2-hour allowance (red-team round 2, 2026-12-11)', { timeoutMs: 120_000 }, async ($, on) => {
+  const jobId = 'wk_5555555555555555'
+  const { b, polls, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-active', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  const mark = () => Number((polls.at(-1)?.get('progress') ?? '').split(':')[1])
+  // It works a long while (a tool call every minute) with its build still running: its calls are the progress.
+  for (let i = 0; i < 130; i++) {
+    await $.tool.call({ tool: 'Read', file_path: `/work/${i}.txt`, agentId: 'worker-1' } as never)
+    await b.clock.advance(61_000)
+  }
+  const worked = mark()
+  // Then it only waits: each quiet minute counts, up to 2 hours, none of it spent above.
+  for (let i = 0; i < 110; i++) await b.clock.advance(61_000)
+  expect(mark() - worked).toBeGreaterThanOrEqual(100)
+})
+
 test('worker bridge: denied spawn posts denied outcome and cancelled job stops worker and consumes report silently', async ($, on) => {
   const b = boundaries(on, { agentAuto: 'auto' })
   on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)

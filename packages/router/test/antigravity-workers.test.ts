@@ -324,7 +324,8 @@ test("AntigravityAgentAdapter delegates single + parallel workers across warm tu
     // Turn 1: fresh session -> delegate_worker
     const t1 = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-main" } });
     assert.equal(t1.outcome.status, 200);
-    assert.match(t1.text, /tools=delegate_worker,delegate_workers,wait_workers/);
+    // `wait_workers` is no longer offered (2026-12-11): agy ends its turn and hears reports as messages.
+    assert.match(t1.text, /tools=delegate_worker,delegate_workers /);
     assert.match(t1.text, /REPORT\(Review patch\|standard\|review\)/);
 
     // Turn 2: warm session reuse -> delegate_workers runs 2 jobs concurrently in one poll batch
@@ -388,7 +389,9 @@ test("background workers (2026-12-11): agy ends its turn while two run; both rep
     t1 = await serve(adapter, { ...makeRequest(dir, ""), messages: first }, { who });
     assert.equal(t1.outcome.status, 200);
     assert.match(t1.text, /\[UI check\] \(status: running/);
-    assert.match(t1.text, /its report will come to you as a new message when it finishes, so there is no need to wait/i);
+    assert.match(t1.text, /its report will come to you as a new message when it finishes/i);
+    assert.match(t1.text, /end your turn now/);
+    assert.doesNotMatch(t1.text, /wait_workers/);
     assert.equal(claimed.length, 2);
     await new Promise((r) => setTimeout(r, 100));
     assert.ok(bridge.hasInflight("s-bg"), "agy's turn ended; the workers run on");
@@ -701,6 +704,23 @@ test("Admin /api/mod/worker-jobs endpoints validate requests, enforce same-origi
     assert.equal(outcome.ok, true);
     assert.equal(outcome.text, "Suite green");
     assert.equal(outcome.model, "gpt-6.1-sol@high");
+    // A later report of the same agent (it woke when background work of its own ended) is accepted and given to
+    // agy as a report of its own; one from another agent, or another session, is not (2026-12-11).
+    const later = (body: Record<string, unknown>) => fetch(`${base}/api/mod/worker-jobs/result`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jobId, ok: true, status: "completed", ...body }) });
+    assert.equal((await later({ session: "s1", text: "Not mine", agentId: "ag-other", followUp: 1 })).status, 409);
+    assert.equal((await later({ session: "s2", text: "Wrong session", agentId: "ag-9", followUp: 1 })).status, 409);
+    // The mod's retry of the original report (its answer lost) is no later report: 409, nothing told
+    // (red-team 2026-12-11: it was told again as a later one).
+    assert.equal((await later({ session: "s1", text: "Suite green", agentId: "ag-9" })).status, 409);
+    assert.equal((await later({ session: "s1", text: "Build finished: APK at out/app.apk", agentId: "ag-9", followUp: 1 })).status, 200);
+    // The same follow-up again (the mod's retry after a lost answer): acknowledged, told once.
+    assert.equal((await later({ session: "s1", text: "Build finished: APK at out/app.apk", agentId: "ag-9", followUp: 1 })).status, 200);
+    const told = bridge.poll("s1").deliver?.text ?? "";
+    assert.match(told, /Worker 'Check tests' sent a later report after its earlier one \(completed\): Build finished: APK at out\/app\.apk/);
+    assert.equal(told.match(/sent a later report/g)?.length, 1, told);
+    assert.doesNotMatch(told, /Not mine|Wrong session|Suite green/);
+    // An interim report for a job no longer running is refused.
+    assert.equal((await later({ session: "s1", text: "Waiting.", agentId: "ag-9", interim: true })).status, 409);
     // The session's end keeps the documents staged for agy in it: Resume switching ends a session the person
     // comes back to (red-team round 2, 2026-12-11). They go a week after their last use.
     const ending = `s-end-${process.pid}-${Date.now()}`;
@@ -847,11 +867,14 @@ test("a report that finishes while agy waits on another is on disk at once, and 
     await call;
     assert.match(bridge.poll("s-esc").deliver?.text ?? "", /Worker 'A' finished \(completed\): REPORT:A/);
     // A wait whose answer goes out in a turn still on hands its reports over.
+    const jobB = JSON.parse(fs.readFileSync(file, "utf8")).jobs?.[0]?.offer?.jobId as string | undefined;
+    assert.ok(jobB, "B still runs");
     releaseB();
+    const untilB = Date.now() + 2_000;
+    while (bridge.hasInflight("s-esc") && Date.now() < untilB) await new Promise((r) => setTimeout(r, 10));
     const turn2 = new AbortController();
     mcp.setTurn({ signal: turn2.signal });
-    const jobB = JSON.parse(fs.readFileSync(file, "utf8")).jobs?.[0]?.offer?.jobId as string | undefined;
-    if (jobB) {
+    {
       const waited = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "wait_workers", arguments: { job_ids: [jobB] } } }) })
         .then((r) => r.json() as Promise<{ result?: { content?: { text: string }[] } }>);
       assert.match(waited.result?.content?.[0]?.text ?? "", /REPORT:B/);
@@ -889,7 +912,7 @@ test("isWorkerMcpPermission matches only ripple worker MCP calls", () => {
   }), false);
 });
 
-test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes waiting across long runs", async () => {
+test("openWorkerMcp returns running job_ids at waitMs; a legacy wait_workers answers at once and never holds the turn (2026-12-11)", async () => {
   const bridge = new WorkerBridge({ noModGraceMs: 200 });
   const mcp = await openWorkerMcp({ bridge, session: "s-long", cwd: "/work", waitMs: 60 });
   const turn = new AbortController();
@@ -924,13 +947,23 @@ test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes w
     assert.equal(bridge.hasInflight("s-long"), true);
     assert.deepEqual(bridge.poll("s-long", [jobId]).cancelled, []);
 
-    // 2. Call wait_workers -> still running on second 60ms slice (~120ms), then completes on third (~140ms)
-    let waited = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
-    let waitedText = waited.result?.content?.[0]?.text ?? "";
-    if (/status: running/.test(waitedText)) {
-      waited = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
-      waitedText = waited.result?.content?.[0]?.text ?? "";
-    }
+    // `wait_workers` is no longer listed (agy held its turn open on it: router.log 12-11 09:37:32/09:38:03).
+    const listed = await rpc("tools/list");
+    assert.deepEqual((listed.result as unknown as { tools: { name: string }[] }).tools.map((t) => t.name), ["delegate_worker", "delegate_workers"]);
+    // 2. A session that still calls it gets the state at once, told to end its turn: nothing waits.
+    const t0 = Date.now();
+    const early = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    const earlyText = early.result?.content?.[0]?.text ?? "";
+    assert.ok(Date.now() - t0 < 40, `answered at once (${Date.now() - t0} ms)`);
+    assert.match(earlyText, /\[Slow\] \(status: running/);
+    assert.match(earlyText, /end your turn now/);
+    assert.doesNotMatch(earlyText, /wait_workers/);
+    assert.equal(mcp.hasInflight(), false, "a running worker holds no call open");
+    // Once it finished, the same call returns its report.
+    const until = Date.now() + 2_000;
+    while (bridge.hasInflight("s-long") && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    const waited = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
+    const waitedText = waited.result?.content?.[0]?.text ?? "";
     assert.equal(waited.result?.isError, false);
     assert.match(waitedText, /\[Slow\] \(status: completed/);
     assert.match(waitedText, /done:Slow/);
@@ -949,7 +982,8 @@ test("openWorkerMcp returns running job_ids at waitMs and wait_workers resumes w
     const gapCall = await rpc("tools/call", { name: "delegate_worker", arguments: { description: "Slow", task: "Gap test", tier: "hard" } });
     const gapText = gapCall.result?.content?.[0]?.text ?? "";
     const gapId = /job_id: (wk_[0-9a-f]+)/.exec(gapText)![1]!;
-    await new Promise((r) => setTimeout(r, 140));
+    const untilGap = Date.now() + 2_000;
+    while (bridge.hasInflight("s-long") && Date.now() < untilGap) await new Promise((r) => setTimeout(r, 10));
     const collected = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [gapId] } });
     assert.equal(collected.result?.isError, false);
     assert.match(collected.result?.content?.[0]?.text ?? "", /done:Slow/);
@@ -1021,11 +1055,11 @@ test("eagerDelegation detects ClaudeRipple eager notes from reminder, system cha
   // Prompt formatting
   assert.equal(
     eagerDelegationPrompt({}),
-    "[ClaudeRipple: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
+    "[ClaudeRipple: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Workers run in the background and each report comes to you as a new message: once they are under way, tell the person what is running and end your turn. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
   );
   assert.equal(
     eagerDelegationPrompt({ mode: "Burn GPT" }),
-    "[ClaudeRipple mode Burn GPT: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
+    "[ClaudeRipple mode Burn GPT: the person wants you to delegate. Hand multi-file implementation, research across several files, mechanical edits and independent reviews to the ripple worker tools (`delegate_worker` for one task, `delegate_workers` for independent tasks in parallel), each with a self-contained brief and a check you can verify. Workers run in the background and each report comes to you as a new message: once they are under way, tell the person what is running and end your turn. Keep judgment, small edits and the final review of what the workers return for yourself. Delegate only through these tools: they follow the worker rules the person set. Do not start subagents of your own.]",
   );
 });
 
@@ -1133,6 +1167,171 @@ test("Main session forwards eager delegation directive to agy, keeps warm contin
     assert.equal(prompts[2], "Audit auth");
   } finally {
     await pool.close();
+    bridge.close();
+  }
+});
+
+test("a worker's later report after its earlier one reaches agy once, across a router restart (saju-app, 2026-12-11 03:44 KST)", async () => {
+  const file = path.join(home, "workers.json");
+  const bridge = new WorkerBridge({ file });
+  try {
+    bridge.poll("s-late");
+    const { jobId } = bridge.start("s-late", { description: "Build APK", task: "Build it" }, new AbortController().signal);
+    assert.equal(bridge.claim(jobId, "s-late", { agentId: "ag-late" }), "claimed");
+    assert.equal(bridge.complete(jobId, "s-late", { ok: true, status: "completed", text: "Waiting on that background check.", agentId: "ag-late" }), true);
+    const first = bridge.poll("s-late").deliver!;
+    assert.match(first.text, /Worker 'Build APK' finished \(completed\): Waiting on that background check\./);
+    bridge.delivered("s-late", [jobId]);
+    assert.equal(bridge.poll("s-late").deliver, undefined);
+    // The worker woke when its build ended and reported again; the router restarts before agy hears of it.
+    // Without `followUp` a report for a done job is a retried original: refused.
+    assert.equal(bridge.complete(jobId, "s-late", { ok: true, status: "completed", text: "APK and AAB built.", agentId: "ag-late" }), false);
+    assert.equal(bridge.complete(jobId, "s-late", { ok: true, status: "completed", text: "APK and AAB built.", agentId: "ag-late" }, { followUp: 1 }), true);
+    bridge.close();
+    const next = new WorkerBridge({ file });
+    try {
+      const offered = next.poll("s-late").deliver!;
+      assert.match(offered.text, /^<ripple-worker-results jobs="wk_[0-9a-f]{16}">\nWorker 'Build APK' sent a later report after its earlier one \(completed\): APK and AAB built\.\n<\/ripple-worker-results>$/);
+      const id = /jobs="(wk_[0-9a-f]{16})"/.exec(offered.text)![1]!;
+      assert.notEqual(id, jobId, "under an id of its own");
+      // A running agy turn would take it as a steer instead; here it is read once and not offered again.
+      assert.deepEqual(next.noticeFor("s-late", [id])?.jobs, [id]);
+      next.delivered("s-late", [id]);
+      assert.equal(next.poll("s-late").deliver, undefined);
+      // The mod's retry of that follow-up after the restart (the sequence number kept on disk): acknowledged, not told again.
+      assert.equal(next.complete(jobId, "s-late", { ok: true, status: "completed", text: "APK and AAB built.", agentId: "ag-late" }, { followUp: 1 }), true);
+      assert.equal(next.poll("s-late").deliver, undefined);
+      // Still known after the restart: one more report is accepted, from that agent only.
+      assert.equal(next.complete(jobId, "s-late", { ok: true, status: "completed", text: "x", agentId: "ag-else" }, { followUp: 2 }), false);
+      assert.equal(next.complete(jobId, "s-late", { ok: true, status: "completed", text: "Signed.", agentId: "ag-late" }, { followUp: 2 }), true);
+      assert.match(next.poll("s-late").deliver?.text ?? "", /sent a later report after its earlier one \(completed\): Signed\./);
+      // The session's end forgets it.
+      next.endSession("s-late");
+      assert.equal(next.complete(jobId, "s-late", { ok: true, status: "completed", text: "y", agentId: "ag-late" }, { followUp: 3 }), false);
+    } finally {
+      next.close();
+    }
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a delegated worker still running after the short wait returns running, agy's turn ends without cancelling it, and its report comes as a notification (2026-12-11)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 500 });
+  const mcp = await openWorkerMcp({ bridge, session: "s-bgw", cwd: "/work", delegateWaitMs: 50 });
+  const turn = new AbortController();
+  mcp.setTurn({ signal: turn.signal });
+  let finish!: () => void;
+  const finished = new Promise<void>((r) => { finish = r; });
+  const stopMod = startFakeMod(bridge, "s-bgw", async (job) => {
+    await finished;
+    return { ok: true, status: "completed", text: `REPORT:${job.description}` };
+  });
+  try {
+    const t0 = Date.now();
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delegate_worker", arguments: { description: "Slow build", task: "Build" } } }) });
+    const text = ((await r.json()) as { result?: { content?: { text: string }[] } }).result?.content?.[0]?.text ?? "";
+    assert.ok(Date.now() - t0 < 1_000, "only the short wait");
+    assert.match(text, /\[Slow build\] \(status: running \| job_id: wk_/);
+    assert.match(text, /end your turn now/);
+    assert.doesNotMatch(text, /wait_workers/);
+    assert.equal(mcp.hasInflight(), false, "no call holds agy's turn open");
+    // agy's turn ends: the worker runs on.
+    turn.abort(new Error("turn ended"));
+    mcp.setTurn(undefined);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(bridge.poll("s-bgw").cancelled, []);
+    assert.equal(bridge.hasInflight("s-bgw"), true);
+    finish();
+    const until = Date.now() + 2_000;
+    while (bridge.hasInflight("s-bgw") && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    assert.match(bridge.poll("s-bgw").deliver?.text ?? "", /Worker 'Slow build' finished \(completed\): REPORT:Slow build/);
+  } finally {
+    stopMod();
+    mcp.close();
+    bridge.close();
+  }
+});
+
+test("an interim report settles nothing; a job then settled without a report of its own (stall, cancel) tells it, also across a restart (red-team 2026-12-11)", async () => {
+  const file = path.join(home, "workers-interim.json");
+  const bridge = new WorkerBridge({ file, stallMs: 300 });
+  try {
+    bridge.poll("s-int");
+    const { jobId } = bridge.start("s-int", { description: "Build APK", task: "Build it" }, new AbortController().signal);
+    assert.equal(bridge.claim(jobId, "s-int", { agentId: "ag-int" }), "claimed");
+    assert.equal(bridge.complete(jobId, "s-int", { ok: true, status: "completed", text: "Waiting on that background check.", agentId: "ag-int" }, { interim: true }), true);
+    assert.equal(bridge.hasInflight("s-int"), true, "still running");
+    assert.equal(bridge.poll("s-int").deliver, undefined, "nothing told yet");
+    // The router restarts; the interim text is kept with the job.
+    bridge.close();
+    const next = new WorkerBridge({ file, stallMs: 300 });
+    try {
+      next.poll("s-int");
+      assert.equal(next.hasInflight("s-int"), true);
+      // No progress: the stall settles it, and agy hears the interim report with the stop.
+      const until = Date.now() + 3_000;
+      while (next.hasInflight("s-int") && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+      const told = next.poll("s-int").deliver?.text ?? "";
+      assert.match(told, /Worker 'Build APK' finished \(stopped\): Worker stopped after .* with no progress/);
+      assert.match(told, /Its latest report, made while it still waited on background work of its own:\nWaiting on that background check\./);
+      // A job cancelled after an interim report resolves with it too.
+      const life = new AbortController();
+      const second = next.start("s-int", { description: "Lint", task: "Lint it" }, life.signal);
+      assert.equal(next.claim(second.jobId, "s-int", { agentId: "ag-int2" }), "claimed");
+      assert.equal(next.complete(second.jobId, "s-int", { ok: true, status: "completed", text: "Lint running in the background.", agentId: "ag-int2" }, { interim: true }), true);
+      life.abort();
+      const outcome = await second.promise;
+      assert.equal(outcome.status, "cancelled");
+      assert.match(outcome.text, /Lint running in the background\./);
+      // The job's own report supersedes an interim one: only the report is told.
+      const third = next.start("s-int", { description: "Test", task: "Test it" }, new AbortController().signal);
+      assert.equal(next.claim(third.jobId, "s-int", { agentId: "ag-int3" }), "claimed");
+      assert.equal(next.complete(third.jobId, "s-int", { ok: true, status: "completed", text: "Tests running.", agentId: "ag-int3" }, { interim: true }), true);
+      assert.equal(next.complete(third.jobId, "s-int", { ok: true, status: "completed", text: "Tests green.", agentId: "ag-int3" }), true);
+      assert.equal((await third.promise).text, "Tests green.");
+    } finally {
+      next.close();
+    }
+  } finally {
+    bridge.close();
+  }
+});
+
+test("an interim report keeps the text with the highest sequence: an older one arriving after a newer one is ignored, also across a restart (red-team round 2, 2026-12-11)", async () => {
+  const file = path.join(home, "workers-interim-seq.json");
+  const bridge = new WorkerBridge({ file, stallMs: 60_000 });
+  try {
+    bridge.poll("s-seq");
+    const life = new AbortController();
+    const { jobId, promise } = bridge.start("s-seq", { description: "Build APK", task: "Build it" }, life.signal);
+    assert.equal(bridge.claim(jobId, "s-seq", { agentId: "ag-seq" }), "claimed");
+    const interim = (text: string, interimSeq?: number) => bridge.complete(jobId, "s-seq", { ok: true, status: "completed", text, agentId: "ag-seq" }, { interim: true, ...(interimSeq !== undefined ? { interimSeq } : {}) });
+    assert.equal(interim("Second.", 2), true);
+    // The first one's POST was slow and overtaken: acknowledged, never kept over the newer text.
+    assert.equal(interim("First.", 1), true);
+    assert.equal(interim("Second again.", 2), true, "the same number again (a retry) changes nothing");
+    bridge.close();
+    // The router restarts: the number is kept with the text.
+    const next = new WorkerBridge({ file, stallMs: 300 });
+    try {
+      next.poll("s-seq");
+      const again = (text: string, interimSeq: number) => next.complete(jobId, "s-seq", { ok: true, status: "completed", text, agentId: "ag-seq" }, { interim: true, interimSeq });
+      assert.equal(again("Older.", 1), true);
+      assert.equal(again("Third.", 3), true);
+      assert.equal(again("Late.", 2), true);
+      // No progress: the stall settles the job, and agy hears the interim text with the highest number.
+      const until = Date.now() + 3_000;
+      while (next.hasInflight("s-seq") && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+      const told = next.poll("s-seq").deliver?.text ?? "";
+      assert.match(told, /Its latest report, made while it still waited on background work of its own:\nThird\./);
+      assert.doesNotMatch(told, /Second|First|Older|Late/);
+    } finally {
+      next.close();
+    }
+    void promise;
+    life.abort();
+  } finally {
     bridge.close();
   }
 });
