@@ -102,8 +102,14 @@ export type Binding = {
    * now" resend) is told them first; a new claim drops them (a replay's history tells them). `cards`:
    * the router's cards whose results brought it (a steer point's above all); a retry of that result
    * hands agy the words as its task, so they are not told again beside it.
+   *
+   * `notes`: the entry is Claude Code's notifications that came beside a card's result (index.ts
+   * `notificationsBeside`), not the person's words: `text` is the router's words for them, told as they are
+   * (never as the person's), and `notes` their keys, kept on `notes` below once agy has them. Claude Code
+   * never sends them again, so a turn that could not tell them (its card withdrawn, its mode refused, a cut)
+   * leaves them here for the session that continues (red-team round 2, 2026-12-11: they were lost).
    */
-  steerPending?: { id: string; text: string; images: string[]; cards?: string[] }[];
+  steerPending?: { id: string; text: string; images: string[]; cards?: string[]; notes?: string[] }[];
   /**
    * The task ids of Claude Code's background-work notifications this session was told as a turn of their
    * own (transcript.ts `notificationTurn`), the latest 64: the same notifications again run nothing.

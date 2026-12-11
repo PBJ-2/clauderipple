@@ -120,6 +120,9 @@ const FOLLOW_UP_SEQS = 64;
 const FINISHED_MAX = 500;
 const FINISHED_MAX_MS = 24 * 60 * 60_000;
 
+/** A worker started as a Claude Code agent (`WorkerBridge.noteLaunch`): its session, job, description and, once Claude Code said, its agent id. */
+type Launched = { session: string; jobId: string; description: string; agentId?: string; at: number };
+
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
 /** How many finished workers one notification names at most (the mod's `parseBridgeDelivery` allows as many). */
@@ -158,6 +161,8 @@ const MAX_DESCRIPTION_CHARS = 240;
 const MAX_MODEL_CHARS = 120;
 const MAX_REASON_CHARS = 400;
 const MAX_RESULT_CHARS = 512_000;
+/** How much of a worker's report agy is told at most, by either path (the mod's bridge, Claude Code's notification). */
+export const WORKER_REPORT_MAX = MAX_RESULT_CHARS;
 const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
 /** Single MCP call wait slice: safely under `agy`'s 3-minute MCP tool-call timeout. */
 export const DEFAULT_MCP_WAIT_MS = 150_000;
@@ -240,6 +245,12 @@ export class WorkerBridge {
   private readonly offers = new Map<string, { key: string; jobs: string; at: number }>();
   /** Finished jobs by id, for a later report of the same agent (`complete`). */
   private readonly finished = new Map<string, Finished>();
+  /**
+   * Workers of agy's started as Claude Code's own background agents (`launchRequest`), by their `Agent` call's
+   * id: the job and description a `<task-notification>` naming that call (or the agent id Claude Code gave it)
+   * is told under. Kept as long as finished jobs are (500, 24 h), on disk.
+   */
+  private readonly launched = new Map<string, Launched>();
   private closed = false;
   /** agy's own subagents per Claude Code session, listed with the mod's poll (native-subagents.ts). */
   readonly native = new NativeSubagentWatch();
@@ -457,6 +468,7 @@ export class WorkerBridge {
     this.undelivered.delete(session);
     this.offers.delete(session);
     for (const [id, item] of [...this.finished]) if (item.session === session) this.finished.delete(id);
+    for (const [id, item] of [...this.launched]) if (item.session === session) this.launched.delete(id);
     this.persist();
     return ended;
   }
@@ -768,6 +780,43 @@ export class WorkerBridge {
     return true;
   }
 
+  /** A worker of agy's goes out as Claude Code's `Agent` call `toolUseId` (`launchRequest`). */
+  noteLaunch(session: string, toolUseId: string, jobId: string, description: string): void {
+    this.launched.delete(toolUseId);
+    this.launched.set(toolUseId, { session, jobId, description, at: Date.now() });
+    const now = Date.now();
+    for (const [id, item] of this.launched) {
+      if (this.launched.size <= FINISHED_MAX && now - item.at <= FINISHED_MAX_MS) break;
+      this.launched.delete(id);
+    }
+    this.persist();
+  }
+
+  /** Claude Code started the agent of call `toolUseId` under `agentId` (its launch result). */
+  noteLaunchAgent(toolUseId: string, agentId: string): void {
+    const item = this.launched.get(toolUseId);
+    if (!item || item.agentId === agentId) return;
+    item.agentId = agentId;
+    this.persist();
+  }
+
+  /** The `Agent` call `toolUseId` started nothing (Claude Code or the mod refused it). */
+  forgetLaunch(toolUseId: string): void {
+    if (this.launched.delete(toolUseId)) this.persist();
+  }
+
+  /**
+   * The worker of agy's a `<task-notification>` in `session` is about: by the call that started it
+   * (`<tool-use-id>`), else by its agent id (`<task-id>`). Undefined for any other background work.
+   */
+  launchedWorker(session: string, ids: { toolUseId?: string | undefined; taskId?: string | undefined }): LaunchedWorker | undefined {
+    const now = Date.now();
+    const fresh = (item: Launched | undefined): item is Launched => !!item && item.session === session && now - item.at <= FINISHED_MAX_MS;
+    let item = ids.toolUseId ? this.launched.get(ids.toolUseId) : undefined;
+    if (!fresh(item) && ids.taskId) item = [...this.launched.values()].find((one) => one.agentId === ids.taskId && one.session === session);
+    return fresh(item) ? { jobId: item.jobId, description: item.description } : undefined;
+  }
+
   /**
    * Shutdown. With a file, the jobs and undelivered reports are kept for the next router (the workers
    * run on in Claude Code and post their reports to it); without one every in-flight job is cancelled.
@@ -792,6 +841,7 @@ export class WorkerBridge {
     this.lastSeen.clear();
     this.undelivered.clear();
     this.finished.clear();
+    this.launched.clear();
     this.listeners.clear();
   }
 
@@ -854,10 +904,11 @@ export class WorkerBridge {
     }));
     const undelivered = [...this.undelivered.entries()].flatMap(([session, map]) => [...map.values()].map((item) => ({ session, ...item })));
     const finished = [...this.finished.entries()].map(([jobId, item]) => ({ jobId, ...item }));
+    const launched = [...this.launched.entries()].map(([toolUseId, item]) => ({ toolUseId, ...item }));
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered, finished }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered, finished, launched }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch { /* an unwritable home: the bridge works on in memory */ }
   }
@@ -869,11 +920,16 @@ export class WorkerBridge {
   private restore(): void {
     const file = this.opts.file;
     if (!file) return;
-    let saved: { jobs?: unknown; undelivered?: unknown; finished?: unknown };
+    let saved: { jobs?: unknown; undelivered?: unknown; finished?: unknown; launched?: unknown };
     try { saved = JSON.parse(fs.readFileSync(file, "utf8")) as typeof saved; }
     catch { return; }
     const now = Date.now();
     const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+    for (const raw of Array.isArray(saved.launched) ? saved.launched as Record<string, unknown>[] : []) {
+      if (!isLaunchToolId(raw?.toolUseId) || !text(raw.session, 200) || !text(raw.jobId, 80) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > FINISHED_MAX_MS) continue;
+      if (this.launched.size >= FINISHED_MAX) break;
+      this.launched.set(raw.toolUseId as string, { session: raw.session, jobId: raw.jobId, description: raw.description, at: raw.at, ...(text(raw.agentId, 80) ? { agentId: raw.agentId } : {}) });
+    }
     for (const raw of Array.isArray(saved.finished) ? saved.finished as Record<string, unknown>[] : []) {
       if (!text(raw?.jobId, 80) || !text(raw.session, 200) || !text(raw.agentId, 200) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > FINISHED_MAX_MS) continue;
       const seqs = Array.isArray(raw.seqs) ? (raw.seqs as unknown[]).filter((n): n is number => Number.isSafeInteger(n) && (n as number) > 0).slice(-FOLLOW_UP_SEQS) : [];
@@ -976,6 +1032,222 @@ export class WorkerBridge {
     if (!map.size) this.cancelled.delete(session);
   }
 }
+
+// ---- Workers started as Claude Code's own background agents (§4d-iii "Workers as Claude's agents") ----
+//
+// A plugin-spawned agent (`$.agent.spawn`, the mod path above) never wakes an idle session, and its report
+// reaches the model only as the mod's framed message, which the Claude app shows as a big user bubble
+// (owner, 2026-12-11). A background agent the MODEL starts with Claude Code's `Agent` tool wakes the idle
+// session when it ends and its report reaches the model as a `<task-notification>` (measured 2026-12-11,
+// Claude Code 2.1.341, isolated `claude -p`: a router-style response ending on two `Agent` tool_uses
+// `toolu_agyw_…` with `run_in_background: true` launched both, Claude Code answered "Async agent launched
+// successfully … agentId: <id> …" for each, and when both ended the idle session woke with one user
+// message holding both notifications, each naming its `<task-id>` and `<tool-use-id>`). So where the request
+// offers `Agent`, a main session's delegate call ends the response on real `Agent` tool_uses, one per job,
+// as the images cards do; Claude Code's launch result is read for the agent id only (its text never reaches
+// agy), and agy's waiting delegate call is answered in the router's words.
+
+const LAUNCH_MARK = "agyw_";
+
+/** The router's own tool_use ids for agy's workers started as Claude Code's background agents. */
+export function launchToolId(): string {
+  return `toolu_${LAUNCH_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isLaunchToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${LAUNCH_MARK}`);
+}
+
+/** Claude Code's tool that starts an agent. */
+export const AGENT_TOOL = "Agent";
+
+/** Claude Code's listing of the agent types its `Agent` tool takes (2.1.341: a `system` message of its own; earlier, the tool's description). */
+const AGENT_TYPES = /Available agent types[^\n]*:\n((?:[ \t]*- [^\n]*\n?)+)/g;
+
+type TextBlock = { type?: unknown; text?: unknown };
+
+/**
+ * The agent types the request's `Agent` tool takes, read from Claude Code's own listing ("Available agent
+ * types for the Agent tool:", one `- <name>: <description>` line each) in its system prompt, its `system`
+ * messages or the tool's description. Undefined when the request holds no listing: then no type can be
+ * picked with certainty, and the mod path runs instead.
+ */
+export function agentTypes(json: { system?: unknown; messages?: unknown; tools?: unknown }): Set<string> | undefined {
+  const texts: string[] = [];
+  const collect = (content: unknown): void => {
+    if (typeof content === "string") texts.push(content);
+    else if (Array.isArray(content)) for (const block of content as TextBlock[]) if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+  };
+  collect(json.system);
+  if (Array.isArray(json.messages)) for (const message of json.messages as { role?: unknown; content?: unknown }[]) if (message?.role === "system") collect(message.content);
+  if (Array.isArray(json.tools)) for (const tool of json.tools as { name?: unknown; description?: unknown }[]) if (tool?.name === AGENT_TOOL && typeof tool.description === "string") texts.push(tool.description);
+  let found: Set<string> | undefined;
+  for (const text of texts) {
+    for (const match of text.matchAll(AGENT_TYPES)) {
+      for (const line of match[1]!.split("\n")) {
+        // A plugin's agent carries its plugin's name (`ripple:auto`): the name runs to the first ": ".
+        const name = /^[ \t]*- (\S+?):(?:\s|$)/.exec(line)?.[1];
+        if (name) (found ??= new Set()).add(name);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The agent type for a job, as the mod's own bridge picks it (`resolveBridgeSubagentType`): `ripple:auto`
+ * where the mod registered it (its routing on), else a worker named after the model asked for, else
+ * `general-purpose`.
+ */
+export function launchSubagentType(spec: WorkerSpec, types: ReadonlySet<string>): string {
+  if (types.has("ripple:auto")) return "ripple:auto";
+  if (spec.model) {
+    const wanted = spec.model.toLowerCase();
+    for (const name of types) if (name.toLowerCase() === wanted) return name;
+  }
+  return "general-purpose";
+}
+
+/**
+ * The agent's prompt, as the mod's own bridge writes it (`buildBridgePrompt`): the `[[ripple: …]]` marker on
+ * its first line (the model asked for with its reason line, else the tier and domain), then the task. The
+ * mod's `agent.spawn` hook routes it as it routes the main session's own `Agent` calls.
+ */
+export function launchPrompt(spec: WorkerSpec): string {
+  const lines: string[] = [];
+  if (spec.model) {
+    lines.push(`[[ripple: ${spec.model}]]`);
+    if (spec.modelReason) lines.push(`Model reason: ${spec.modelReason}`);
+  } else {
+    const domain = spec.domain && spec.domain !== "general" ? ` ${spec.domain}` : "";
+    lines.push(`[[ripple: ${spec.tier ?? "standard"}${domain}]]`);
+  }
+  lines.push(spec.task);
+  return lines.join("\n");
+}
+
+/** One job as an `Agent` call: its job id (the router's, as a bridged job's) and the call. */
+export type LaunchCall = { id: string; jobId: string; spec: WorkerSpec; input: Record<string, unknown> };
+
+export function launchCall(spec: WorkerSpec, types: ReadonlySet<string>): LaunchCall {
+  return {
+    id: launchToolId(),
+    jobId: `wk_${crypto.randomBytes(8).toString("hex")}`,
+    spec,
+    input: { description: spec.description, prompt: launchPrompt(spec), subagent_type: launchSubagentType(spec, types), run_in_background: true },
+  };
+}
+
+/** The agent id in Claude Code's launch result ("agentId: <id> (internal ID …)"); only the id is read. */
+export function launchedAgentId(text: string): string | undefined {
+  return /^agentId: ([A-Za-z0-9_-]{1,80})\b/m.exec(text)?.[1];
+}
+
+/**
+ * What became of one job's `Agent` call; `unconfirmed`: Claude Code took a result for it that the request no
+ * longer holds (a compaction summarised it away), so whether it started is unknown.
+ */
+export type LaunchOutcome = { jobId: string; description: string; state: "launched" | "failed" | "withdrawn" | "unconfirmed"; why?: string };
+
+/** Claude Code's refusals of a call on the person's word (or a host's on their behalf). */
+const LAUNCH_REFUSED = /doesn't want to proceed with this tool use|tool use was rejected|denied this from their phone|request expired before anyone answered|\[Request interrupted by user/i;
+/** A permission rule's denial. */
+const LAUNCH_DENIED = /Permission to use .* has been denied/i;
+/** A hook's block. */
+const LAUNCH_BLOCKED = /^(?:PreToolUse:\S+ hook |Hook \S+ )|\bblocked by (?:a )?hook\b/i;
+/** The agent type it asked for is not one Claude Code has. */
+const LAUNCH_NO_TYPE = /\bagent type\b[\s\S]*\bnot found\b/i;
+
+/**
+ * Why an `Agent` call failed, in the router's words only: a category the router chose from Claude Code's
+ * result, never its text (red-team 2026-12-11: its first sentence was quoted to agy).
+ */
+export function launchFailure(text: string): string {
+  const raw = text.replace(/<\/?tool_use_error>/g, "").trim();
+  if (LAUNCH_REFUSED.test(raw)) return "the person did not allow it";
+  if (LAUNCH_DENIED.test(raw)) return "a permission rule in the app does not allow it";
+  if (LAUNCH_BLOCKED.test(raw)) return "a hook in the app blocked it";
+  if (LAUNCH_NO_TYPE.test(raw)) return "the kind of worker it needs is not available in the app right now";
+  return "the app reported an error";
+}
+
+/**
+ * A delegate call of agy's handed to the running turn, to go out as `Agent` calls: `result` with Claude Code's
+ * results (by call id), `withdraw` when the card was withdrawn (a Stop, a new message, no result in time).
+ * Either settles `done` once; a result arriving after a withdrawal still books the agent ids.
+ */
+export type LaunchRequest = {
+  readonly calls: readonly LaunchCall[];
+  result(replies: ReadonlyMap<string, { text: string; isError: boolean }>): void;
+  withdraw(): void;
+  /**
+   * The turn can no longer hand these calls to Claude Code (the request about to carry them is in plan mode or
+   * offers no `Agent`): nothing went out, the bookings are dropped, and `done` settles undefined, so agy's
+   * delegate call goes through the mod instead.
+   */
+  decline(): void;
+  /** Whether the request being answered now can carry the calls (checked again as they go out). */
+  readonly eligible: () => boolean;
+  readonly done: Promise<LaunchOutcome[] | undefined>;
+};
+
+/** A launch for `specs` in `session`: its calls, booked with the bridge (`noteLaunch`) so their notifications are known as the jobs'. */
+export function launchRequest(bridge: WorkerBridge, session: string, specs: readonly WorkerSpec[], types: ReadonlySet<string>, eligible: () => boolean = () => true): LaunchRequest {
+  const calls = specs.map((spec) => launchCall(spec, types));
+  for (const call of calls) bridge.noteLaunch(session, call.id, call.jobId, call.spec.description);
+  const { promise, resolve } = Promise.withResolvers<LaunchOutcome[] | undefined>();
+  let settled = false;
+  return {
+    calls,
+    done: promise,
+    eligible,
+    decline: () => {
+      if (settled) return;
+      settled = true;
+      for (const call of calls) bridge.forgetLaunch(call.id);
+      resolve(undefined);
+    },
+    result: (replies) => {
+      const outcomes = calls.map((call): LaunchOutcome => {
+        const reply = replies.get(call.id);
+        const base = { jobId: call.jobId, description: call.spec.description };
+        if (!reply) return { ...base, state: "withdrawn" };
+        if (reply.isError) {
+          bridge.forgetLaunch(call.id);
+          return { ...base, state: "failed", why: launchFailure(reply.text) };
+        }
+        // A result with nothing in it: the one Claude Code took was summarised away by a compaction.
+        if (!reply.text.trim()) return { ...base, state: "unconfirmed" };
+        const agentId = launchedAgentId(reply.text);
+        if (agentId) bridge.noteLaunchAgent(call.id, agentId);
+        return { ...base, state: "launched" };
+      });
+      if (settled) return;
+      settled = true;
+      resolve(outcomes);
+    },
+    withdraw: () => {
+      if (settled) return;
+      settled = true;
+      resolve(calls.map((call) => ({ jobId: call.jobId, description: call.spec.description, state: "withdrawn" })));
+    },
+  };
+}
+
+/** agy's delegate call's answer for a launch, in the router's words (never Claude Code's launch text). */
+export function formatLaunch(outcomes: readonly LaunchOutcome[]): { text: string; isError: boolean } {
+  const parts = outcomes.map((one) => {
+    if (one.state === "launched") return `[${one.description}] (status: running | job_id: ${one.jobId})\nStarted in the background. Its report will come to you as a new message when it finishes.`;
+    if (one.state === "failed") return `[${one.description}] (status: failed)\nThe app could not start this worker: ${one.why ?? "the app reported an error"}.`;
+    if (one.state === "unconfirmed") return `[${one.description}] (status: unknown | job_id: ${one.jobId})\nThe app compacted the conversation before saying whether the worker started. If it did, its report comes to you as a message.`;
+    return `[${one.description}] (status: unknown | job_id: ${one.jobId})\nThe person stopped this before the app said whether the worker started. If it did, its report comes to you as a message.`;
+  });
+  const launched = outcomes.some((one) => one.state === "launched");
+  return { text: [...parts, ...(launched ? [RUNNING_NOTE] : [])].join("\n\n---\n\n"), isError: outcomes.every((one) => one.state === "failed") };
+}
+
+/** A worker of agy's started as a Claude Code agent, as a notification names it (its call id, or its agent id). */
+export type LaunchedWorker = { jobId: string; description: string };
 
 // ---- Loopback HTTP MCP server for `agy acp` ----------------------------------------------------
 
@@ -1138,6 +1410,14 @@ export type WorkerMcpTurn = {
   signal: AbortSignal;
   onStep?: (line: string, step: string) => void;
   onDone?: () => void;
+  /**
+   * Start `specs` as Claude Code's own background agents (`Agent` calls the running turn hands Claude Code,
+   * §4d-iii "Workers as Claude's agents"): their outcomes once Claude Code answered (or the card was
+   * withdrawn). Undefined when this turn cannot (no `Agent` offered, plan mode, no prompt reading), or settled
+   * undefined when declined as the calls were about to go out (`LaunchRequest.decline`): the job then goes
+   * through the mod, as before.
+   */
+  launch?: (specs: readonly WorkerSpec[]) => Promise<LaunchOutcome[] | undefined> | undefined;
 };
 
 export type WorkerMcpHandle = {
@@ -1328,6 +1608,26 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           const jobSignal = bridge.sessionSignal(session);
           const label = specs.length === 1 ? `Worker: ${specs[0]!.description}` : `${specs.length} workers: ${specs.map((s) => s.description).join(", ")}`;
           const short = specs.length === 1 ? `Worker: ${specs[0]!.description.slice(0, 80)}` : `${specs.length} workers running`;
+          // Where the turn can, the workers start as Claude Code's own background agents: the response ends on
+          // their `Agent` calls, and agy's call is answered once Claude Code says they started. The mod never
+          // sees these jobs, so none is started twice.
+          // Declined as they were about to go out (the request then being answered could no longer carry them,
+          // `LaunchRequest.decline`), they go through the mod after all.
+          const launching = turn?.launch?.(specs);
+          if (launching) {
+            let outcomes: LaunchOutcome[] | undefined;
+            inflight++;
+            try {
+              outcomes = await launching;
+              if (outcomes) {
+                const { text, isError } = formatLaunch(outcomes);
+                send({ result: { content: [{ type: "text", text }], isError } });
+              }
+            } finally {
+              inflight--;
+            }
+            if (outcomes) return;
+          }
           inflight++;
           turn?.onStep?.(label, short);
           let release: (() => void) | undefined;

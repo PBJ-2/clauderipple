@@ -3237,6 +3237,112 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     run, in that pre-check and in `sentBefore`'s cut branch (red-team round 2: it was 409). A bridged worker's notification
     is told like any other: the mod keeps those for the bridge, so one that reaches the chat is one the
     bridge no longer knows (until 2026-12-11 the router dropped it as "given", and it was lost).
+    Claude Code 2.1.341 wraps each notification in a reminder of its own inside the waking user
+    message (`<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n…<task-notification>…`,
+    recorded 2026-12-11 in the engine test below); `onlyNotifications` counts such a reminder as its
+    notifications (any other reminder is still dropped). Before, the wrapped notifications were dropped
+    with the reminder and the turn was read as having no task.
+  - *Workers as Claude's agents (2026-12-11).* Sources: the owner's report (2026-12-11) that a
+    delegated worker's report showed in the Claude app as a large user bubble ("The ripple plugin sent
+    a message: <ripple-worker-results …> Worker … finished: <whole report>"), where Claude's own
+    background agents show nothing and the session simply wakes; and an isolated engine test the same
+    day (app-bundled Claude Code 2.1.341, `claude -p` with a temporary HOME, a fake key and a recording
+    endpoint, never the live router): a plugin-spawned agent (`$.agent.spawn`) whose report is not
+    consumed does not wake an idle session, while a router-style response ending on two `Agent` tool_uses
+    (`toolu_agyw_…`, `run_in_background: true`) launched both background agents at once; Claude Code
+    answered each with "Async agent launched successfully. … agentId: <id> (internal ID …) … output_file:
+    …", the continuation ended the turn, and when both agents ended the idle session woke with one user
+    message holding both notifications (`<task-id>` = the agent id, `<tool-use-id>` = the router's
+    call id, `<status>`, `<summary>`, `<result>`). The agent types are listed in a `system` message of
+    their own ("Available agent types for the Agent tool:\n- <name>: …"). So in a main session's turn
+    whose request offers `Agent` and lists its types, outside plan mode, outside a compaction, with a
+    session and the worker bridge, agy's `delegate_worker(s)` goes out as real `Agent` calls (workers.ts
+    `launchRequest`, the `launch` turn hook, `{ launch }` event): one per job in one response, as the
+    in-place images card does. The input is `{description, prompt, subagent_type, run_in_background:
+    true}`; the prompt is the mod bridge's (`buildBridgePrompt`: `[[ripple: <model>]]` with its
+    `Model reason:` line, else `[[ripple: <tier>[ <domain>]]]`, then the task) and the type the
+    bridge's choice (`resolveBridgeSubagentType`): `ripple:auto` when listed, else a listed type named
+    after the model asked for, else `general-purpose` (the router cannot read the mod's routing switch;
+    `ripple:auto` is listed only while the mod registers it). The mod's `agent.spawn` hook then routes,
+    picks and lists it as it does the main session's own `Agent` calls. The card is `auto` (`launch:
+    true`): agy keeps working, later output is held, and the result request continues the answer. Claude
+    Code's launch text never reaches agy: only the agent id is read (`launchedAgentId`), and agy's
+    waiting call is answered in the router's words (`formatLaunch`: "[<description>] (status: running |
+    job_id: wk_…)\nStarted in the background. Its report will come to you as a new message when it
+    finishes.", with `RUNNING_NOTE`; an error result is "(status: failed) The app could not start this
+    worker: <reason>", the reason a category the router picks (`launchFailure`: the person did not allow
+    it, a permission rule, a hook, the kind of worker not available, else "the app reported an error"),
+    never Claude Code's text). Withdrawn (Esc, a new message, Stop, no result in `taskCardMs`), agy's call
+    is told "(status: unknown) … If it did, its report comes to you as a message" and its turn settles as
+    for an images card; a result that comes after its turn is gone books the agent id (an error result
+    forgets the call) and ends 200 with agy not run, unless the person's words (typed or queued) or
+    notifications came beside it: those run, as beside a late task card's result. A compaction between the
+    calls and their result (the next request is Claude Code's summary alone, `compactionContinuation`) is
+    no new message: agy's turn goes on and its call is told "(status: unknown) The app compacted the
+    conversation before saying whether the worker started", as for task and images cards. The calls are
+    checked again as they go out (`LaunchRequest.eligible`): queued behind another card, they may go out in
+    the response to a later request; one in plan mode, without `Agent`, or no longer listing the type
+    declines them (`decline`), and agy's delegate call goes through the mod. The bridge books every call
+    (`noteLaunch`: call id → session, job id, description, then agent id; 500 / 24 h, in
+    `workers.json` as `launched`, so a restart keeps it); a refused call is forgotten. When the
+    notification comes (`notificationTurn` with `launchedWorker`, by `<tool-use-id>`, else
+    `<task-id>`), agy is told "Worker '<description>' (job wk_…) finished (<status>): <report>" (the
+    report whole up to the bridge's cap, `WORKER_REPORT_MAX` = 512,000 characters; another agent's stays
+    at 4,000), or for
+    an agent waiting on background work of its own "Worker '<description>' (job wk_…) paused while
+    background work of its own is still running; it has not finished and will report again. Its
+    report so far: …"; the keys, once-only telling, the all-told 200 and the warm continuation are those
+    of the notification turn above (router tool ids drop out of digests: `isRouterToolId` holds `w`).
+    These jobs never enter the bridge's queue, so the mod never spawns them too. What changes for them:
+    the bridge's stall rule, progress marks, interim/later report handling, framed notification and the
+    `<ripple-worker-results>` path do not apply; Claude Code's own agent lifecycle (its Agents pane, its
+    Stop, its notifications) replaces them. The mod path stays for worker sessions, requests without
+    `Agent` or its type listing, plan mode and compactions. Not measured: whether Claude Code ever asks
+    permission for a model's `Agent` call in a live app (the test ran `--dangerously-skip-permissions`;
+    a refusal is handled as above), and the exact shape in which Claude Code puts a notification beside
+    a tool result (the router reads reminder-wrapped ones in the message's text blocks and in tool
+    results' content).
+  - *Notifications beside something else (red-team 2026-12-11).* Claude Code never sends a notification
+    again, so one that came in the same user message as a card's result, the person's words or Claude
+    Code's compaction summary (`notificationsBeside`: reminders holding `<task-notification>` in text
+    blocks or tool results, never Claude Code's note around a queued message; 2.1.339's `system`
+    notifications after the newest reply) is told by whatever runs for that request, once: beside a
+    card's result into agy's running prompt with the person's queued words (`asked.steer`), or, where
+    the card takes no steer (the plan's cards, a worker's turn), as a prompt of its own once the turn's
+    answer is over (`notesOwed`); in a new turn after the task (`TurnWork.beside`, kept whichever form
+    the task takes). Keys and once-only telling are the notification turn's (`Binding.notes`, recorded
+    when agy has them). A continued session is not told a notification its record holds
+    (`shownFrom(…, binding.notes)`): a turn that told one may have gone unrecorded (a crash). A replay
+    into a fresh session tells them all. Not covered: a late plan Write's result (its approval card goes
+    out, agy not run) with a notification beside it.
+    *Red-team round 2 (2026-12-11).* (a) **Envelopes by structure** (`notifications.ts`
+    `notificationSpans`): a report is arbitrary text and reviews quote Claude Code's tags, so a
+    notification is never bounded by the first closing tag met. A headed one ("[SYSTEM NOTIFICATION - NOT
+    USER INPUT]", its sentences, `<task-notification>`) runs to the last `</task-notification>` before the
+    next such head (in a reminder, the last one `</system-reminder>` follows), and its reminder ends after
+    that; the report and an event run to their last closing tag (`fieldOf`). Claude Code's note around the
+    person's queued message is skipped whole, so a head it quotes opens nothing; a notification quoting
+    that note is still read. Every reader of the person's text, queued words, stop notes, plan-mode and
+    instruction-file reminders, the eager note and tool results drops the notifications first
+    (`withoutNotifications`, `withoutReminders`; `planReminders` in cards.ts too). Before, a report quoting
+    the queued note skipped the whole notification, and one quoting a whole reminder leaked its rest into
+    `personText` (beside an `Agent` result that withdrew the card as the person's new message). Only a
+    report quoting a whole head could still split one; unheaded notifications read as before.
+    (b) **Owed until agy has them.** Notifications beside a card's result are on the record from the moment
+    they are owed (`steerPending` entries with `notes`: the router's words, told as notifications, never as
+    the person's) until agy has them (`dropSteerPending`, then `Binding.notes`): a steer's and `notesOwed`'s
+    alike. A turn that ends without telling them (the plan card withdrawn by Esc and a new message, the
+    abandon path that saves Claude Code's digest; a refused switch into plan mode; a cut) leaves them for the
+    session that continues, which is told them before its task, once (`untoldNoteIds` recorded with the
+    task's own). A normal end keeps only those never prompted; a continuation's `shownFrom` leaves out owed
+    ones too. (c) **Read before the turn can end.** The card's notifications are read before the mid-turn
+    mode switch is judged: a refused switch into plan mode (agy not resumed in its looser mode) leaves them
+    owed instead of saving the turn as finished without them. (d) **Replays tell agy's workers as its
+    workers**: `shownHistory`, `shownFrom` and the compaction transcript take the worker lookup
+    (`workerOf`), so a past report of a `toolu_agyw_` agent is told by job id, whole up to
+    `WORKER_REPORT_MAX`, not as anyone's agent cut to 4,000. (e) A late `Agent` result with queued words
+    beside it carries them as its task, so a steer of the same words kept after a cut (`steerPending.cards`
+    = the launch call ids) counts as told (`steerTold` includes the launch ids).
   - *The person's message while agy waits on its workers.* agy takes a steer at its next step, and
     `delegate_worker(s)`' short waiting part blocks up to 20 s (a `wait_workers` call blocked up to
     150 s until 2026-12-11). When the router hands
@@ -4950,6 +5056,9 @@ provider:
 | A worker notification counted as read as soon as its request reached the router, before routing: an Esc, an upstream error or agy refusing before it took the prompt suppressed the reports for good (red-team round 3, 2026-12-11) | §4d-iii *Background workers*, "Accepted is not read": read at the answer's first success header (any provider after fallback), on an agy route once agy took the prompt in; a request that fails before that leaves the reports held and offered again. |
 | A poll that went out while the mod's submit was pending came back after the engine accepted it, with the same offer and nothing waited on: the mod let the new hold go and submitted the notification a second time (red-team round 3, 2026-12-11) | Same entry: `confirm` judges only the holds whose jobs that poll named. |
 | A worker notification joined to Claude Code's summary lost the summary when agy could not reopen its session and the conversation replayed (red-team round 3, 2026-12-11) | Same entry: a replay tells the summary, then the reports (`noticeSummary`). |
+| A Gemini main session's delegated worker reported back through the mod's framed message, which the Claude app showed as a large user bubble with the whole report; Claude Code 2.1.341's own reminder-wrapped notifications were read as a turn with no task (owner, 2026-12-11; isolated engine test the same day) | §4d-iii "Claude parity" (*Workers as Claude's agents*): where the request offers `Agent` and lists its types, outside plan mode, agy's delegate call goes out as real background `Agent` calls (`toolu_agyw_`), agy is told the launch in the router's words, and the reports come as Claude Code's own notifications, told once as "Worker '<d>' (job wk_…) finished"; `onlyNotifications` reads notifications inside reminders. The mod path stays elsewhere. |
+| Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.eligible`/`decline` at emit, the mod path after; `launchFailure` categories only. |
+| Red-team round 2 of the workers as Claude's agents (2026-12-11): a report quoting Claude Code's queued-message note made the whole notification skipped, and one quoting a whole `<system-reminder>` block ended the notification's reminder at its inner closing tag, its rest read as the person's words (beside an `Agent` result, the card withdrawn as if they wrote); a notification beside a live plan Write's result was lost when Esc and a new message withdrew the approval card; a refused switch into plan mode ended the turn before the notification was read and saved the turn as finished; a replay told agy's own worker's past report as anyone's, cut to 4,000; a steer kept after a cut was told again beside a late `Agent` result carrying the same words | §4d-iii *Notifications beside something else*, "Red-team round 2": `notificationSpans` bounds notifications by Claude Code's head and the last closing tag, skips the queued note whole, and every reader drops notifications first (`withoutNotifications`); notifications owed are on the record (`steerPending` with `notes`) until agy has them and are told first to the session that continues; read before the mode switch is judged; `shownHistory`/`shownFrom`/compaction take `workerOf`; `steerTold` includes the launch ids. |
 | agy's `update_steps` call during the watchdog drain was not recorded, so its completion counted as an unknown tool and the failure was wrongly final (red-team round 3, 2026-12-11) | *Failures*: the drain records call ids and kinds as the main loop does. |
 
 ### Router-owned automatic updates (2026-10-21)

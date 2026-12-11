@@ -43,6 +43,8 @@ export type QuestionWait = {
   readonly listOnly?: true;
   /** The app's `SendUserFile` with the images of agy's finished answer: no one answers it, and agy's prompt is over. */
   readonly images?: true;
+  /** agy's workers as Claude Code's own `Agent` calls (workers.ts `launchRequest`): Claude Code answers them at once. */
+  readonly launch?: true;
   /** The mod's id of the Claude Code turn the card went out in, when the mod reported one (`AgentRequest.turnId`). */
   readonly turnId?: string;
   abandon(reason: string, acknowledge: boolean): Promise<void>;

@@ -42,14 +42,14 @@ import {
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
-  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
 import { ensureGuard, NATIVE_SUBAGENT_TOOL } from "./guard.ts";
-import { DEFAULT_MCP_WAIT_MS, isWorkerMcpPermission, openWorkerMcp, WorkerBridge, type AgyMcpServer } from "./workers.ts";
+import { AGENT_TOOL, agentTypes, DEFAULT_MCP_WAIT_MS, isLaunchToolId, isWorkerMcpPermission, launchedAgentId, launchRequest, openWorkerMcp, WorkerBridge, type AgyMcpServer, type LaunchRequest } from "./workers.ts";
 import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
@@ -858,6 +858,9 @@ class Reply {
     // refused by Anthropic once the conversation goes to a Claude model (2026-12-11).
     if (this.stream) {
       this.start();
+      // A stream opened only now (a response with nothing before its end) gets no keep-alive: its ping
+      // timer would outlive the response (2026-12-11: a late result's 200 left one running for good).
+      this.stop();
       this.closeBlock();
       this.write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: out }));
       this.write(sse("message_stop", { type: "message_stop" }));
@@ -1037,6 +1040,8 @@ type TurnEvent =
   | { question: ElicitRequest; respond: (answer: ElicitResponse) => void }
   /** agy called one of the Claude app's tools (relay.ts): Claude Code runs the real one; agy's MCP call waits. */
   | { relay: RelayRequest }
+  /** agy delegated workers that start as Claude Code's own background agents (`Agent` calls); agy's delegate call waits. */
+  | { launch: LaunchRequest }
   /** The mod said the person sent a message mid-turn (`AgyPool.steerSignal`): the signal's number this turn. */
   | { steer: number }
   /** A delegated worker ended with no wait of agy's on it (`SteerHost.workers`): its report may be due. */
@@ -1060,7 +1065,7 @@ const RUN_CUTS: ReadonlySet<string> = new Set(["agent_thought_chunk", "tool_call
 
 function cardNeed(event: TurnEvent): "person" | "app" | undefined {
   if ("question" in event || "card" in event) return "person";
-  if ("relay" in event) return "app";
+  if ("relay" in event || "launch" in event) return "app";
   return undefined;
 }
 
@@ -1156,6 +1161,12 @@ type Asked = {
   images?: true;
   /** The images card is one shown where agy linked them, mid-answer: its result goes on with the answer, never ends it. */
   inPlace?: true;
+  /**
+   * agy's delegated workers as Claude Code's own `Agent` calls, run in the background (§4d-iii "Workers as
+   * Claude's agents"): Claude Code starts them at once, its result answers agy's waiting delegate call in the
+   * router's words, and agy's answer goes on. No result in time withdraws it quietly, as an images card.
+   */
+  launch?: true;
   /**
    * A list card's, asked once its result is overdue: settles once agy can go no further without Claude
    * Code — its prompts are all over (`over`), or it waits on a question or permission request (`person`)
@@ -1525,7 +1536,7 @@ function messagesHash(messages: unknown): string {
  */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
-  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[]; /** Claude Code's compaction summary the notification came joined to: a replay tells it before the reports. */ noticeSummary?: string; /** The task ids of Claude Code's notifications the task tells (`notificationTurn`): kept on the record once agy took it in. */ notes?: string[] };
+  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[]; /** Claude Code's compaction summary the notification came joined to: a replay tells it before the reports. */ noticeSummary?: string; /** The task ids of Claude Code's notifications the task tells (`notificationTurn`): kept on the record once agy took it in. */ notes?: string[]; /** Claude Code's notifications beside the request's other content (`notificationsBeside`), told after the task (its last part): kept on the record (`notes`) once agy took it in. */ beside?: { text: string; ids: string[] } };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -1833,6 +1844,30 @@ export class AntigravityAgentAdapter {
     return { text: notes.items.filter((item) => !record?.notes?.includes(item.id)).map((item) => item.text).join("\n"), ids: notes.ids };
   }
 
+  /**
+   * agy's own workers started as Claude Code agents (`launchRequest`) in `who`'s session, by the `Agent` call or
+   * agent id a notification names: every place a notification is told (a turn, beside a card, a replay, a
+   * continuation) tells them as its workers, by job id, their reports whole up to `WORKER_REPORT_MAX`.
+   */
+  private workerOf(who: AgentRequest): NotifiedWorker | undefined {
+    const session = who.session;
+    const workers = this.workers;
+    return session && workers ? (ids) => workers.launchedWorker(session, ids) : undefined;
+  }
+
+  /**
+   * Claude Code's notifications beside a card's result in `messages` (`notificationsBeside`) that this session
+   * was not told (`told`, the record's `notes`) nor handed this turn (`handed`, which they join): what agy is
+   * told of them, in the router's words, and their keys. agy's own workers are named as its workers.
+   */
+  private notesBesideCard(messages: unknown, who: AgentRequest, told: readonly string[] | undefined, handed: Set<string>): { text: string; ids: string[] } | undefined {
+    const found = notificationsBeside(messages, this.workerOf(who));
+    const fresh = found?.items.filter((item) => !told?.includes(item.id) && !handed.has(item.id)) ?? [];
+    if (!fresh.length) return undefined;
+    for (const item of fresh) handed.add(item.id);
+    return { text: fresh.map((item) => item.text).join("\n"), ids: fresh.map((item) => item.id) };
+  }
+
   /** A notification-only turn agy was all told already: ends 200, agy not run. */
   private notesAlready(res: http.ServerResponse, json: Record<string, unknown>, model: string, record: Binding | undefined, count: number): AgyOutcome {
     const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
@@ -1860,8 +1895,14 @@ export class AntigravityAgentAdapter {
     // trailing `system` notifications become a user message of the router's, so this turn's task is them and
     // its history the conversation up to the newest reply — never an older user message run again
     // (2026-12-11 03:44 KST, saju-app: refused "no task text").
-    const notes = who.compaction ? undefined : notificationTurn(json.messages);
+    // agy's own workers started as Claude Code agents (`launchRequest`) are told as its workers, by job id.
+    const workerOf = this.workerOf(who);
+    const notes = who.compaction ? undefined : notificationTurn(json.messages, workerOf);
     if (notes?.messages) json = { ...json, messages: notes.messages };
+    // Claude Code's notifications beside something else in this request (a card's result, the person's words,
+    // its compaction summary): Claude Code never sends them again, so whatever this request runs tells them
+    // (a card's continuation steers them in, below in `run`; a new turn's task carries them).
+    const beside = notes || who.compaction ? undefined : notificationsBeside(json.messages, workerOf);
     // The conversation's turn may be waiting for the person's answer to agy's question (its card went
     // out as this conversation's last response). The card's result continues that turn, as the
     // response to this request. Anything else — the person pressed Esc and wrote something, or wrote
@@ -1932,10 +1973,13 @@ export class AntigravityAgentAdapter {
       // next turn replayed into a fresh session). The app's `update_plan` result is "shown"; a TaskCreate's
       // id is unknown, so the book keeps that change owed. The images card of agy's finished answer is no
       // different (red-team round 2, 2026-12-11: withdrawn as "a new message"): its result is in the
-      // summary, the images count as shown, and the turn ends as it would have.
-      if (!result && (waiting.task || waiting.images) && compactionContinuation(json.messages)) {
-        const taken = waiting.listOnly || waiting.images ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
-        this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the ${waiting.images ? "images" : "task"} card's result (card ${waiting.toolUseId}); agy's turn goes on`);
+      // summary, the images count as shown, and the turn ends as it would have. Nor are agy's workers' `Agent`
+      // calls (red-team 2026-12-11: withdrawn, agy's turn cancelled): Claude Code answered them before it
+      // compacted, but what it said is in the summary, so agy's delegate call is told the app did not say
+      // whether they started (an empty result, `launchRequest`); a report that comes is still told as theirs.
+      if (!result && (waiting.task || waiting.images || waiting.launch) && compactionContinuation(json.messages)) {
+        const taken = waiting.listOnly || waiting.images || waiting.launch ? waiting.ids.map((id) => ({ toolUseId: id, isError: false, text: "" })) : [];
+        this.log.info(`agy ${this.name}: Claude Code goes on after a compaction that took in the ${waiting.images ? "images" : waiting.launch ? "workers' Agent calls'" : "task"} card's result (card ${waiting.toolUseId}); agy's turn goes on`);
         const answered = waiting.answer(res, json, who, taken, undefined, { model, effort });
         if (answered) return answered;
       }
@@ -1952,12 +1996,14 @@ export class AntigravityAgentAdapter {
       // the app's, not the person's refusal, and agy's answer goes on after it — the links written back,
       // the rest of the answer after them, the words steered in (red-team round 2, 2026-12-11: withdrawn,
       // the follow-up ran without the links or the answer's buffered rest).
-      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId) || isFileToolId(result.toolUseId));
+      const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId) || isFileToolId(result.toolUseId) || isLaunchToolId(result.toolUseId));
       // Claude Code's "send now" while the steer point waits: its result request, aborted before the router
       // had it, comes again with the person's new words joined on and no interrupt note. The result is the
       // point's, and the words steer agy as the queued ones do (`steerWords`), never a new message.
       const steerSendNow = !!result && isSteerToolId(result.toolUseId) && !result.isError && sent && !interruptNoted(json.messages);
-      const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && ((result.isError && !isFileToolId(result.toolUseId)) || isPlanToolId(result.toolUseId))));
+      // Nor beside an `Agent` call's error (agy's workers): the app's word that one did not start, which agy's
+      // delegate call is told; the words steer agy.
+      const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && ((result.isError && !isFileToolId(result.toolUseId) && !isLaunchToolId(result.toolUseId)) || isPlanToolId(result.toolUseId))));
       if (result && !closes) {
         const answered = waiting.answer(res, json, who, mine, undefined, { model, effort });
         if (answered) return answered;
@@ -1966,7 +2012,8 @@ export class AntigravityAgentAdapter {
         // booked (a create's id), or the next report of that step would create it again. A relayed call's
         // result still goes to agy's waiting call: the app did run it.
         // The images card's result says whether the app showed them.
-        if (result && (isTaskToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isFileToolId(result.toolUseId))) waiting.record(mine);
+        // agy's workers' `Agent` calls did start them: their agent ids are booked and agy's call told so.
+        if (result && (isTaskToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isFileToolId(result.toolUseId) || isLaunchToolId(result.toolUseId))) waiting.record(mine);
         await waiting.abandon(result ? "the person closed the question and wrote a new message" : "a new message came instead of an answer", true);
       }
     }
@@ -2031,7 +2078,20 @@ export class AntigravityAgentAdapter {
     const notesCandidate = notes && !resume && !answered && !relayed && !taskResults.length && !noticed ? notes : undefined;
     if (notesCandidate && this.notesTold(notesCandidate, record)) return this.notesAlready(res, json, model, record, notesCandidate.ids.length);
     const notesTurn = notesCandidate ? this.notesNew(notesCandidate, record) : undefined;
-    const own = resume ? undefined : answered ?? relayed ?? (taskResults.length ? typed || undefined : noticed ? noticed.text : notesTurn ? notesTurn.text : extractTask(json.messages));
+    // Notifications beside something else (`beside`) that this session was not told: told with whatever runs.
+    const besideNew = beside ? beside.items.filter((item) => !record?.notes?.includes(item.id)) : [];
+    const besideText = besideNew.map((item) => item.text).join("\n");
+    // The results of agy's workers' `Agent` calls whose turn is gone (withdrawn, a restart): Claude Code
+    // started them (their agent ids are booked, their reports come as notifications) or refused them.
+    const launchResults = who.compaction || resume ? [] : cardReplies(json.messages, isLaunchToolId);
+    for (const one of launchResults) {
+      const agentId = one.isError ? undefined : launchedAgentId(one.text);
+      if (one.isError) this.workers?.forgetLaunch(one.toolUseId);
+      else if (agentId) this.workers?.noteLaunchAgent(one.toolUseId, agentId);
+    }
+    // Beside a late task card's or `Agent` call's result, the person's words are theirs alone, queued ones
+    // included (red-team 2026-12-11: beside a late `Agent` result they were dropped).
+    const own = resume ? undefined : answered ?? relayed ?? (taskResults.length || launchResults.length ? typed || undefined : noticed ? noticed.text : notesTurn ? notesTurn.text : extractTask(json.messages));
     // The Write of agy's plan whose turn is gone (a router restart, a connection dropped before the
     // approval card went out) is not a task card to carry on from: agy's prompt was already over when
     // it went out. Saved, the approval card follows now; not saved, the plan is shown as text, as in
@@ -2041,12 +2101,21 @@ export class AntigravityAgentAdapter {
     if (planWritten) return this.latePlanWrite(res, json, model, planWritten, record!);
     // The result of agy's images card (the app's SendUserFile) whose turn is gone (withdrawn, a restart):
     // agy's answer was over when it went out, so the turn just ends; agy is not run, nor told of it.
-    const shownLate = !who.compaction && !resume && !own && !images.length && !taskResults.length && cardReplies(json.messages, isFileToolId).length > 0 && !relayFound.length;
+    const shownLate = !who.compaction && !resume && !own && !images.length && !besideText && !taskResults.length && cardReplies(json.messages, isFileToolId).length > 0 && !relayFound.length;
     if (shownLate && !answersToolCalls(json.messages)) {
       const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
       reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
       this.log.info(`agy ${this.name}: the app showed agy's images after its turn was over; the turn ends, agy not run`);
       return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's images shown after its turn was over; agy not run" };
+    }
+    // Those results alone (booked above): agy's delegate call was already told they may not have started.
+    // The turn just ends; agy is not run. Words or notifications beside them run.
+    const launchedLate = !who.compaction && !resume && !own && !images.length && !besideText && !taskResults.length && !relayFound.length && launchResults.length > 0;
+    if (launchedLate && !answersToolCalls(json.messages)) {
+      const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
+      reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
+      this.log.info(`agy ${this.name}: Claude Code started agy's workers after their turn was over; the turn ends, agy not run`);
+      return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's workers started after its turn was over; agy not run" };
     }
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
     // The person's verdict on a plan card whose turn is gone (a router restart, the card withdrawn): agy
@@ -2061,7 +2130,7 @@ export class AntigravityAgentAdapter {
     // New words beside a plan sent back with feedback: the feedback is the verdict's, and goes first.
     else if (verdict && words) planTask = closedPrompt(verdict.feedback, words);
     else if (verdict?.feedback) planTask = revisePrompt(verdict.feedback);
-    else if (verdict && !images.length) {
+    else if (verdict && !images.length && !besideText) {
       const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
       reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
       this.log.info(`agy ${this.name}: the person did not approve agy's plan and said nothing more; the turn ends, agy not run`);
@@ -2076,7 +2145,8 @@ export class AntigravityAgentAdapter {
         `Antigravity agent: ${attached.unsupported.join(", ")} cannot be handed to Antigravity, so nothing was run. Remove it, or save it as a file and reference it with @.`,
         "unsupported attachment");
     }
-    const task = resume ? resumeTask(resume) : planTask ?? own ?? carryOn;
+    // Notifications that came beside it go after the task, in the router's words (`besideNew`).
+    const task = [resume ? resumeTask(resume) : planTask ?? own ?? carryOn, besideText].filter(Boolean).join("\n\n") || undefined;
     const attaches = !!attached?.files.length || !!attached?.documents.length;
     if (!task && !attaches && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
@@ -2148,21 +2218,25 @@ export class AntigravityAgentAdapter {
       // Written from the split parts: when Claude Code merged the person's last message with its
       // instruction, that message belongs to the transcript. The transcript tells agy's question cards
       // and the person's answers as text; Claude Code's instruction itself never reaches agy.
-      const shown = compactionParts(json.messages, true);
+      const shown = compactionParts(json.messages, true, this.workerOf(who));
       // A throwaway session was told none of the person's instruction files: they come first.
-      const prompt = compactionPrompt(shown ? shown.prefix : shownHistory(json.messages), personal, instructionFiles(json.messages));
+      const prompt = compactionPrompt(shown ? shown.prefix : shownHistory(json.messages, this.workerOf(who)), personal, instructionFiles(json.messages));
       return this.turnOf(res, json, model, effort, cwd, cli, { compaction: prompt, who, ...(parts ? { parts } : {}), ...(personal ? { personal } : {}) }, who.onCall);
     }
     const tookShown = took.length ? newestCardsShown(json.messages, took) : undefined;
-    const told = [...shownHistory(json.messages), ...(tookShown ? [tookShown] : [])];
+    // A replay tells agy's own workers' past reports as they were told (`workerOf`: by job id, whole).
+    const told = [...shownHistory(json.messages, workerOf), ...(tookShown ? [tookShown] : [])];
     // A late card's result with the person's message beside it (queued, or joined on by "send now"): the
     // task carries that message's words and images (`typed`, `images`), so a steer of it agy never
     // received is not told again (red-team round 3, 2026-12-10: Claude Code's retry of a steer point's
     // result after a cut gave agy the words and the screenshot twice).
     const cardIds = [...replies, ...taskResults].map((reply) => reply.toolUseId);
-    const steerTold = !resume && (typed || images.length) && cardIds.length ? cardIds : undefined;
+    // So is one steered beside agy's workers' `Agent` calls (their ids are the steer's `cards`), whose late
+    // result carries the words as its task too (red-team round 2, 2026-12-11: told twice).
+    const steeredIds = [...cardIds, ...launchResults.map((reply) => reply.toolUseId)];
+    const steerTold = !resume && (typed || images.length) && steeredIds.length ? steeredIds : undefined;
     // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs, ...(notice?.summary ? { noticeSummary: notice.summary.text } : {}) } : {}), ...(notesTurn && !planTask ? { notes: notesTurn.ids } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs, ...(notice?.summary ? { noticeSummary: notice.summary.text } : {}) } : {}), ...(notesTurn && !planTask ? { notes: notesTurn.ids } : {}), ...(besideText ? { beside: { text: besideText, ids: beside!.ids } } : {}) }, who.onCall);
   }
 
   /**
@@ -2206,7 +2280,7 @@ export class AntigravityAgentAdapter {
    * an older normaliser that is still kept is re-verified under those rules; one whose rules are gone
    * just continues. A model or effort change is no reason: the same session is switched (`configure`).
    */
-  private continuation(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[], opening?: { summary: Turn; task: string }): Continuation | undefined {
+  private continuation(binding: Binding, cwd: string, digest: string, messages: unknown, history: readonly Turn[], opening?: { summary: Turn; task: string }, worker?: NotifiedWorker): Continuation | undefined {
     const why: string[] = [];
     const folder = binding.cwd !== cwd ? { from: binding.cwd, to: cwd } : undefined;
     if (folder) why.push("working directory changed");
@@ -2244,7 +2318,12 @@ export class AntigravityAgentAdapter {
       };
     }
     const delta = sessionDelta(history, binding.chain);
-    const shown = shownFrom(messages, delta.withSummary ? 0 : delta.from);
+    // Claude Code's notifications this session was told (`notes`, recorded as agy took them in) are not told
+    // again, even where the turn that told them was never recorded as finished (a crash): red-team 2026-12-11.
+    // Nor those kept for it as owed (`steerPending` entries with `notes`): the turn tells them first, once.
+    // agy's own workers are told as its workers (`worker`; red-team round 2, 2026-12-11).
+    const owed = (binding.steerPending ?? []).flatMap((one) => one.notes ?? []);
+    const shown = shownFrom(messages, delta.withSummary ? 0 : delta.from, [...(binding.notes ?? []), ...owed], worker);
     if (!acknowledged) why.push("previous turn not recorded as finished");
     why.push(delta.kind === "withdrawn" ? `the person went back to turn ${delta.from} of ${history.length}`
       : delta.kind === "compacted" ? `compacted${delta.withSummary ? " (summary told)" : ""}`
@@ -2783,7 +2862,24 @@ export class AntigravityAgentAdapter {
       store.update(key, session.sessionId, { steerPending: [...(store.get(key)?.steerPending ?? []), { id, text, images: keys, ...(cards.length ? { cards: [...cards] } : {}) }] });
       return id;
     };
+    /**
+     * Claude Code's notifications beside a card's result, kept on the record (`steerPending` with `notes`) from
+     * the moment they are owed until agy has them: Claude Code never sends them again, so a turn that ends
+     * without telling them (its card withdrawn, its mode refused, a cut) leaves them to the session that
+     * continues (red-team round 2, 2026-12-11). Ids of this turn's such entries agy does not have yet.
+     */
+    const notesPendingIds = new Set<string>();
+    const addNotesPending = (notified: { text: string; ids: readonly string[] }): string | undefined => {
+      if (compaction || !key || !session?.sessionId) return undefined;
+      const id = `${Date.now().toString(36)}-${++steerPendingCount}`;
+      store.update(key, session.sessionId, { steerPending: [...(store.get(key)?.steerPending ?? []), { id, text: notified.text, images: [], notes: [...notified.ids] }] });
+      notesPendingIds.add(id);
+      return id;
+    };
+    /** Notifications kept for this session by an earlier turn, told first in this one (`untoldSteers`): on the record once agy has them. */
+    let untoldNoteIds: string[] = [];
     const dropSteerPending = (id: string): void => {
+      notesPendingIds.delete(id);
       const now = key ? store.get(key) : undefined;
       if (!key || !now?.steerPending?.some((one) => one.id === id)) return;
       const left = now.steerPending.filter((one) => one.id !== id);
@@ -2914,7 +3010,7 @@ export class AntigravityAgentAdapter {
         // Anything else that differs from what the bound session holds (a rewind or an edit, another
         // model's turns, a cut turn, a compaction on Claude Code's side, another folder) continues the
         // same session with the router's note of what changed (`continuation`); it never replays.
-        changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history, opening) : undefined;
+        changed = binding && !resuming && !afterCompaction ? this.continuation(binding, cwd, digest, json.messages, work.history, opening, this.workerOf(work.who)) : undefined;
         // Told the summary, agy is handed the person's message alone as the task.
         if (changed && opening) openingTask = notified ? work.task : opening.task;
         continuing = !!binding;
@@ -3119,7 +3215,11 @@ export class AntigravityAgentAdapter {
       // task is the router's words for its reports alone, so the summary it came joined to goes first (red-team
       // round 3, 2026-12-11: a replay told the reports and lost the summary).
       const noticeSummary = "noticeSummary" in work ? work.noticeSummary : undefined;
-      const ownTask = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : replay && noticeSummary ? `${noticeSummary}\n\n${work.task}` : work.task;
+      const taskOf = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : replay && noticeSummary ? `${noticeSummary}\n\n${work.task}` : work.task;
+      // Claude Code's notifications beside the message (`beside`) are told whichever form the task takes: a
+      // form that is not the task itself (the person's words split from a summary, a "send now") left them out.
+      const besideOwn = !compaction && "beside" in work ? work.beside : undefined;
+      const ownTask = besideOwn && !taskOf.includes(besideOwn.text) ? [taskOf, besideOwn.text].filter(Boolean).join("\n\n") : taskOf;
       // The message's `@` files and documents, in the router's words, whichever form its text takes: the
       // person's message split from a compaction's summary lost them (red-team 2026-12-11). Not for a
       // "send now" resend, whose message the cut turn already handed over.
@@ -3142,9 +3242,14 @@ export class AntigravityAgentAdapter {
       // this request brings again (Claude Code's retry of the steer point's result after the cut) is this
       // request's task already, words and images: it is not told twice (red-team round 3, 2026-12-10).
       const inTask = !compaction && !replay && !sendNow && !openingTask ? new Set(work.steerTold ?? []) : new Set<string>();
-      const stillUntold = compaction || replay ? [] : (binding?.steerPending ?? []).filter((one) => !one.cards?.some((card) => inTask.has(card)));
+      // Notifications kept there (`notes`: beside a card's result, never told: the card withdrawn, agy's mode
+      // refused, a cut) are told the same way, as notifications, unless the session has them or this task
+      // tells them (red-team round 2, 2026-12-11: they were lost).
+      const toldHere = new Set([...(binding?.notes ?? []), ...("task" in work ? [...(work.notes ?? []), ...(work.beside?.ids ?? [])] : [])]);
+      const stillUntold = compaction || replay ? [] : (binding?.steerPending ?? []).filter((one) => !one.cards?.some((card) => inTask.has(card)) && !(one.notes?.length && one.notes.every((id) => toldHere.has(id))));
+      untoldNoteIds = stillUntold.flatMap((one) => one.notes ?? []);
       const untoldSteers = stillUntold.length ? {
-        text: stillUntold.map((one) => one.text).filter(Boolean).map((one) => `${STEER_UNTOLD}${one}`).join("\n\n"),
+        text: stillUntold.map((one) => (one.notes?.length ? one.text : one.text ? `${STEER_UNTOLD}${one.text}` : "")).filter(Boolean).join("\n\n"),
         images: imagesByKey(json.messages, stillUntold.flatMap((one) => one.images)) as ContentBlock[],
       } : undefined;
       if (untoldSteers) label += `; ${stillUntold.length} steer(s) agy never received told first`;
@@ -3219,6 +3324,33 @@ export class AntigravityAgentAdapter {
         signal: turnWorkers.signal,
         onStep: (line, step) => reply.stepped(line, { text: step }),
         onDone: () => reply.endStep(),
+        // agy's workers start as Claude Code's own background agents where the request being answered (`json`,
+        // whichever part of the turn) offers `Agent` and lists its agent types, outside plan mode, in a main
+        // session's turn whose prompt is being read: their reports then wake the idle session as Claude's own
+        // do (§4d-iii "Workers as Claude's agents"). Anywhere else the mod starts them, as before.
+        launch: (specs) => {
+          // Read whenever asked: `json`, `mode` and `work.who` are the request being answered now. The calls
+          // are checked again as they go out (`eligible`): queued behind another card, they may go out in the
+          // response to a later request, which may be in plan mode or offer no `Agent` (red-team 2026-12-11).
+          const launchable = (): Set<string> | undefined => {
+            if (compaction || work.who.agentId || !key || !work.who.session || !this.workers) return undefined;
+            if (mode === "plan" || work.who.permissionMode === "plan" || planModeActive(json)) return undefined;
+            if (!offeredTools(json).has(AGENT_TOOL)) return undefined;
+            return agentTypes(json);
+          };
+          const types = launchable();
+          const hook = session?.hooks?.launch;
+          if (!types || !hook || !work.who.session || !this.workers) return undefined;
+          // A call of agy's is a protocol message of its session too (what shows it took in a result).
+          session?.heard();
+          const request: LaunchRequest = launchRequest(this.workers, work.who.session, specs, types, () => {
+            const now = launchable();
+            return !!now && request.calls.every((call) => call.input.subagent_type === "general-purpose" || now.has(String(call.input.subagent_type)));
+          });
+          this.log.info(`agy ${this.name}: agy delegated ${specs.length} worker(s); they start as Claude Code's own background agents (${request.calls.map((call) => `${call.jobId} ${String(call.input.subagent_type)}`).join(", ")})`);
+          hook(request);
+          return request.done;
+        },
       });
       // agy's calls of the app's tools reach this turn's prompt (its `relay` hook), and only while the
       // request being answered offers the real tool: `json` is that request's, whichever part of the turn.
@@ -3236,11 +3368,26 @@ export class AntigravityAgentAdapter {
       // Whose agents panel lists agy's own subagents of this process (native-subagents.ts).
       session.owner = work.who.session;
       const holder = session;
-      /** The notifications a notification-only turn told are this session's now (`Binding.notes`). */
-      const recordNotes = (sessionId: string | undefined): void => {
-        const told = "notes" in work ? work.notes : undefined;
+      /** Notifications agy has now: on the record, never told to this session again (`Binding.notes`). */
+      const recordNoteIds = (sessionId: string | undefined, told: readonly string[] | undefined): void => {
         if (!told?.length || !key || !sessionId) return;
         store.update(key, sessionId, { notes: [...(store.get(key)?.notes ?? []).filter((id) => !told.includes(id)), ...told].slice(-64) });
+      };
+      // So are those the task told beside its other content (`beside`), and those an earlier turn kept owed,
+      // told first (`untoldNoteIds`).
+      const recordNotes = (sessionId: string | undefined): void => {
+        if (!("task" in work)) return;
+        recordNoteIds(sessionId, [...(work.notes ?? []), ...(work.beside?.ids ?? []), ...untoldNoteIds]);
+      };
+      /** Notifications beside a card's result handed to agy this turn (by key): never handed twice. */
+      const besideHanded = new Set<string>([...("beside" in work ? work.beside?.ids ?? [] : [])]);
+      /**
+       * Notifications beside a card's result that no steer could take: prompted once the turn's answer is over.
+       * Each is on the record as owed (`pending`, `addNotesPending`) until agy has it.
+       */
+      const notesOwed: { text: string; ids: string[]; pending?: string | undefined }[] = [];
+      const owe = (notified: { text: string; ids: string[] }): void => {
+        notesOwed.push({ ...notified, pending: addNotesPending(notified) });
       };
       const onDelivered = (): void => {
         // A delegated worker running here: agy's activity is its progress (its Claude Code agent counts no tool call).
@@ -3256,7 +3403,8 @@ export class AntigravityAgentAdapter {
         delivered = true;
         recordTaken();
       };
-      let end = await this.prompt(session, blocks, reply, signal, decidePermission, (changes) => { acted = true; if (changes) mayHaveChanged = true; }, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
+      const onAct = (changes: boolean): void => { acted = true; if (changes) mayHaveChanged = true; };
+      let end = await this.prompt(session, blocks, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
       // So are the instruction files it told. Not at a "send now" hold (`held`): the client left and agy has
@@ -3273,7 +3421,25 @@ export class AntigravityAgentAdapter {
       // its conversation still locked, agy's prompt still open — for the request that brings the card's
       // result, whose response the rest of the turn becomes. A task card does not hold agy up: it works
       // on meanwhile, and what it reports is read into that response.
-      while (end.kind === "question") {
+      while (end.kind === "question" || (end.kind === "done" && !cutShort && notesOwed.length > 0 && !signal.aborted)) {
+        if (end.kind !== "question") {
+          // Notifications that came beside a card's result no steer could take (`notesOwed`): agy is told them
+          // as a prompt of their own in the same reply, once its answer is over; on the record once it took them.
+          const told = notesOwed.splice(0);
+          const toldIds = told.flatMap((one) => one.ids);
+          this.log.info(`agy ${this.name}: ${toldIds.length} background-work notification(s) that came beside a card's result go to agy after its answer`);
+          const gap = !reply.text ? "" : reply.text.endsWith("\n\n") ? "" : reply.text.endsWith("\n") ? "\n" : "\n\n";
+          if (gap) reply.push(gap);
+          const notifiedSession = session.sessionId;
+          // agy has them: on the record as told, no longer owed.
+          const had = (): void => {
+            recordNoteIds(notifiedSession, toldIds);
+            for (const one of told) if (one.pending) dropSteerPending(one.pending);
+          };
+          end = await this.prompt(session, [{ type: "text", text: told.map((one) => one.text).join("\n") }], reply, signal, decidePermission, onAct, had, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
+          if (end.kind === "done" || end.kind === "question") had();
+          continue;
+        }
         const asked = end;
         const current = session;
         const auto = !!asked.auto;
@@ -3282,7 +3448,7 @@ export class AntigravityAgentAdapter {
         const heldFor = asked.held;
         const toolUseId = ids.at(-1) ?? "";
         const asks = asked.mapping?.questions.length ?? 0;
-        const what = heldFor ? "the turn (its client left with a message of the person's queued)" : asked.steerPoint ? "a steer point for the person's queued message" : asked.images ? `agy's images (${asked.calls.map((call) => (call.input as { files: string[] }).files.length).join("")} via SendUserFile)` : asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
+        const what = heldFor ? "the turn (its client left with a message of the person's queued)" : asked.steerPoint ? "a steer point for the person's queued message" : asked.launch ? `agy's ${asked.calls.length} worker(s) (Agent calls run in the background)` : asked.images ? `agy's images (${asked.calls.map((call) => (call.input as { files: string[] }).files.length).join("")} via SendUserFile)` : asked.saving ? "agy's plan (its Write into Claude Code's plan file)" : auto ? `agy's task list (${asked.calls.map((call) => call.name).join(", ")})` : asked.plan ? "agy's plan" : asked.relay ? `agy's ${asked.relay.tool} call (${asked.relay.real})` : "agy's open question";
         // The response now carries a card: from here the turn is never handed to another model.
         acted = true;
         mayHaveChanged = true;
@@ -3314,7 +3480,7 @@ export class AntigravityAgentAdapter {
           note: `client closed with a message of the person's queued; agy works on for up to ${Math.round(this.timings.sendNowMs / 1000)} s, waiting for Claude Code's "send now" resend`,
         } : {
           status: 200, bytes: reply.bytes, stopReason: "tool_use", messageId: reply.messageId, ...reported(cardCalls, promptTotal), context: cardUsage.ctx,
-          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${asked.steerPoint ? `${what} sent, waiting for its result` : auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : asked.relay ? `${what} sent to Claude Code, waiting for its result` : `agy asked ${asks} question(s), waiting for the person's answer`}`,
+          note: `agy ${Math.round((Date.now() - t0) / 1000)}s ${label} session=${current.sessionId}; ${asked.steerPoint || asked.launch ? `${what} sent, waiting for its result` : auto ? `${what} sent as a task card, waiting for its result` : asked.plan ? "agy's plan sent as Claude Code's plan approval card, waiting for the person" : asked.permission ? "agy's permission request sent as Claude Code's card, waiting for the person" : asked.relay ? `${what} sent to Claude Code, waiting for its result` : `agy asked ${asks} question(s), waiting for the person's answer`}`,
         };
         if (!heldFor && (signal.aborted || res.destroyed)) {
           // The card did not reach Claude Code: the question is withdrawn and the turn ends as a cut one.
@@ -3365,6 +3531,7 @@ export class AntigravityAgentAdapter {
           ...(!heldFor && auto && isTaskToolId(toolUseId) ? { task: true as const } : {}),
           ...(asked.listOnly ? { listOnly: true as const } : {}),
           ...(asked.images ? { images: true as const } : {}),
+          ...(asked.launch ? { launch: true as const } : {}),
           ...(heldFor ? {
             held: true as const,
             // Claude Code's "send now": the left request again (the same history), its message with the
@@ -3438,6 +3605,12 @@ export class AntigravityAgentAdapter {
             void pending.abandon(`no result for the images card in ${Math.round(waitMs / 1000)} s`, true);
             return;
           }
+          // agy's workers whose start Claude Code never confirmed: withdrawn quietly as the images card is;
+          // agy's delegate call is told so, and its prompt settles with its session kept.
+          if (asked.launch) {
+            void pending.abandon(`no result for agy's workers' Agent calls in ${Math.round(waitMs / 1000)} s`, true);
+            return;
+          }
           if (asked.listOnly) {
             this.log.warn(`agy ${this.name}: no result for agy's task list card (${toolUseId}) in ${Math.round(waitMs / 1000)} s; the card is dropped and agy's turn goes on`);
             void (asked.stuck?.() ?? asked.ended.then(() => "over" as const)).then((why) => {
@@ -3489,7 +3662,7 @@ export class AntigravityAgentAdapter {
           }
           if (kept) this.pool.done(key, current);
           else this.pool.kill(key, current);
-          const card = heldFor ? "the held turn" : asked.steerPoint ? "agy's steer point" : asked.images ? "agy's images card" : auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : asked.relay ? `agy's ${asked.relay.tool} call` : "agy's question";
+          const card = heldFor ? "the held turn" : asked.steerPoint ? "agy's steer point" : asked.launch ? "agy's workers' Agent calls" : asked.images ? "agy's images card" : auto ? "agy's task card" : asked.plan ? "agy's plan card" : asked.permission ? "agy's permission request" : asked.relay ? `agy's ${asked.relay.tool} call` : "agy's question";
           this.log.info(`agy ${this.name}: ${card} withdrawn (${woke.reason}); its turn was cancelled${kept ? "" : " and agy stopped"}`);
           return { status: 0, bytes: 0, note: `${card} withdrawn: ${woke.reason}` };
         }
@@ -3568,9 +3741,18 @@ export class AntigravityAgentAdapter {
             }
           }
         }
+        // Claude Code's notifications that came beside the card's result (`notificationsBeside`; red-team
+        // 2026-12-11: lost here). Claude Code never sends them again: those this session was not told go into
+        // agy's running prompt with the person's words, or, where this card takes no steer (the plan's cards, a
+        // worker's turn), as a prompt of their own once the turn's answer is over (`notesOwed`). Read before
+        // anything ends the turn here (red-team round 2, 2026-12-11: a refused switch into plan mode ended it
+        // first, and saved its history as finished). On the record (`notes`) once agy has them; owed until then.
+        const notified = compaction ? undefined : this.notesBesideCard(json.messages, work.who, key ? store.get(key)?.notes : undefined, besideHanded);
         if (modeFailed) {
           // The card's result is still the card's (a task card's goes into the book, a relayed call's to agy's
-          // waiting call before the cancel); agy's turn goes no further.
+          // waiting call before the cancel); agy's turn goes no further. Notifications beside it stay owed for
+          // the session that continues (`owe`): agy is not run in a mode looser than the person's.
+          if (notified) owe(notified);
           if (auto || asked.relay) asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
           asked.respond({ action: "cancel" });
           const stop = new AbortController();
@@ -3595,6 +3777,9 @@ export class AntigravityAgentAdapter {
           asked.results?.(new Map(woke.replies.map((one) => [one.toolUseId, one])));
           if (asked.saving) {
             this.log.info(`agy ${this.name}: Claude Code's result for the Write of agy's plan came${woke.replies.some((one) => one.isError) ? " (an error: the plan is shown as text)" : "; the plan approval card follows"}`);
+          } else if (asked.launch) {
+            if (!label.endsWith("; after agy's workers started")) label = `${label}; after agy's workers started`;
+            this.log.info(`agy ${this.name}: Claude Code's result for ${what} came${woke.replies.some((one) => one.isError) ? " (an error for some: those did not start)" : ""}; agy's delegate call is answered and the turn goes on`);
           } else if (asked.images) {
             if (!label.endsWith("; after the images card")) label = `${label}; after the images card`;
             this.log.info(`agy ${this.name}: the images card's result came${woke.replies.some((one) => one.isError) ? " (an error: the images are offered again next time)" : ""}`);
@@ -3628,18 +3813,28 @@ export class AntigravityAgentAdapter {
         // beside a steer point's result what a "send now" joined on (`steerWords`). They go to agy's
         // running prompt as a steer; words that cannot be read cleanly are not sent.
         const words = woke.added ?? (compaction ? undefined : steerWords(json.messages, !!asked.steerPoint));
+        // The notifications beside the card's result (`notified`, above) where this card takes no steer: owed,
+        // prompted once the turn's answer is over; a plan card that follows (the plan Write's result) waits for
+        // the person, and withdrawn it leaves them owed to the session that continues (red-team round 2).
+        if (notified && !asked.steer) owe(notified);
         if (asked.steer) {
           const said: ContentBlock[] = words ? [...(words.text ? [{ type: "text" as const, text: words.text }] : []), ...words.images] : [];
           if (said.length) this.log.info(`agy ${this.name}: the person's message sent mid-turn goes to agy's running prompt (${words!.text.length} chars, ${words!.images.length} image(s))`);
-          else if (asked.steerPoint) this.log.info(`agy ${this.name}: the steer point's result carried no message of the person's that could be read; it stays for the turn's end`);
+          else if (asked.steerPoint && !notified) this.log.info(`agy ${this.name}: the steer point's result carried no message of the person's that could be read; it stays for the turn's end`);
+          if (notified) this.log.info(`agy ${this.name}: ${notified.ids.length} background-work notification(s) beside the card's result go to agy's running prompt`);
           const mine = taking;
-          if (said.length || asked.steerPoint || heldFor) {
+          if (said.length || notified || asked.steerPoint || heldFor) {
             // Kept on the record until agy has it: a cut before that (agy refused it as busy and the
             // stream dropped before it was prompted again) tells it to the session that continues.
             const pendingId = said.length ? addSteerPending(words!.text, words!.images, ids) : undefined;
-            asked.steer(said, () => {
+            // The notifications too, as owed, until agy has them.
+            const notesPending = notified ? addNotesPending(notified) : undefined;
+            const sessionId = current.sessionId;
+            asked.steer([...(notified ? [{ type: "text" as const, text: notified.text }] : []), ...said], () => {
               recordReceived(mine);
               if (pendingId) dropSteerPending(pendingId);
+              if (notesPending) dropSteerPending(notesPending);
+              if (notified) recordNoteIds(sessionId, notified.ids);
             });
             // Written to agy: a turn that then ends normally had it (below), whatever came first.
             if (mine?.gated) mine.written = true;
@@ -3691,8 +3886,15 @@ export class AntigravityAgentAdapter {
         // recent prefixes' chain digests let a compaction of an older part run in this session.
         const newest = normaliseMessage((json.messages as unknown[])[newestUserIndex(json.messages)]);
         const after = [...work.history, ...(newest ? [newest] : []), ...(reply.text.trim() ? [{ role: "assistant" as const, text: reply.text.trim() }] : [])];
-        // A turn that ended normally had every steer it handed agy (one refused as busy was prompted again).
-        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: undefined }) });
+        // A turn that ended normally had every steer it handed agy (one refused as busy was prompted again),
+        // and the notifications in them. Notifications still owed (`notesOwed`: never prompted, the client left
+        // as the answer ended) stay on the record for the session that continues: this digest names the
+        // message they came in as held, so nothing else would tell them (red-team round 2, 2026-12-11).
+        const owedLeft = new Set(notesOwed.flatMap((one) => (one.pending ? [one.pending] : [])));
+        const pendingNow = store.get(key)?.steerPending ?? [];
+        if (!cutShort) recordNoteIds(session.sessionId!, pendingNow.filter((one) => !owedLeft.has(one.id)).flatMap((one) => one.notes ?? []));
+        const pendingLeft = pendingNow.filter((one) => owedLeft.has(one.id));
+        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: pendingLeft.length ? pendingLeft : undefined }) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
       const shown = shownUsage(session.used, reply.text, before + handedAll, handedSince);
@@ -3989,6 +4191,12 @@ export class AntigravityAgentAdapter {
       relay: (request) => {
         onDelivered();
         events.push({ relay: request });
+      },
+      // A main session's agy delegated workers that start as Claude Code's own background agents: they go
+      // out as `Agent` calls, and agy's delegate call waits for Claude Code's word that they started.
+      launch: (request) => {
+        onDelivered();
+        events.push({ launch: request });
       },
     };
     // The turn's prompts: the first, and each steer, a second prompt sent while one runs (agy 1.5.28 takes
@@ -4515,6 +4723,7 @@ export class AntigravityAgentAdapter {
             // an app call refused.
             if ("question" in next) next.respond({ action: "cancel" });
             if ("relay" in next) next.relay.withdraw();
+            if ("launch" in next) next.launch.withdraw();
             if ("permission" in next && next.decision === "ask") next.respond("deny");
             // A tool agy starts meanwhile, or one already allowed, counts as the main loop counts it (`sighted`,
             // the allow below): a watchdog failure after it may have changed something and is never retried
@@ -4704,7 +4913,7 @@ export class AntigravityAgentAdapter {
           return imagesCard(over) ?? over;
         }
         // A boundary of agy's output: a task list change that waited goes out before it.
-        if ("permission" in event || "question" in event || "relay" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
+        if ("permission" in event || "question" in event || "relay" in event || "launch" in event || (event.update.sessionUpdate === "tool_call" && !seen.has(event.update.toolCallId) && !agySteps(event.update as { title?: unknown; rawInput?: unknown; name?: unknown }))) {
           const card = taskCardDue("boundary", cardNeed(event) ? "card" : undefined);
           if (card) {
             events.unshift(event);
@@ -4789,6 +4998,29 @@ export class AntigravityAgentAdapter {
             kind: "question", calls: [{ id: call.id, name: call.real, input: call.input }], relay: { tool: call.tool, real: call.real }, taken: call.taken, ended: ended.promise,
             respond: (answer) => { if (answer.action === "cancel") call.withdraw(); },
             results: (results) => call.result(results.get(call.id)),
+            resume,
+          };
+        }
+        if ("launch" in event) {
+          // agy's workers start as Claude Code's own background agents: this response ends on their `Agent`
+          // calls (one per job), Claude Code starts them at once, and the answer goes on in the response to
+          // their results, which answer agy's waiting delegate call (`LaunchRequest.result`). Withdrawn (a
+          // Stop, a new message, no result in time), agy's call is told so and its turn settles.
+          const launch = event.launch;
+          // The request this response answers may no longer carry them (plan mode since, no `Agent`): declined,
+          // agy's delegate call goes through the mod, and the answer reads on.
+          if (!launch.eligible()) {
+            this.log.info(`agy ${this.name}: agy's ${launch.calls.length} worker(s) can no longer go out as Agent calls in this request (plan mode or no Agent tool); they start through the mod`);
+            launch.decline();
+            continue;
+          }
+          flush();
+          shown = undefined;
+          reply.endStep();
+          return {
+            kind: "question", calls: launch.calls.map((call) => ({ id: call.id, name: AGENT_TOOL, input: call.input })), auto: true, launch: true, ended: ended.promise,
+            respond: (answer) => { if (answer.action === "cancel") launch.withdraw(); },
+            results: (results) => launch.result(results),
             resume,
           };
         }

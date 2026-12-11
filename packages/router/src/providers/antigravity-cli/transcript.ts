@@ -15,12 +15,18 @@ import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId, planVerdict } from "./cards.ts";
 import { withoutDeliverablePaths } from "./deliverables.ts";
 import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
-import { NOTICE_TAG, noticeIn } from "./workers.ts";
+import { NOTICE_TAG, noticeIn, WORKER_REPORT_MAX } from "./workers.ts";
+import { fieldOf, notificationSpans, withoutNotifications, withoutSpans } from "./notifications.ts";
 
 type Block = { type?: unknown; text?: unknown; source?: unknown };
 type Message = { role?: unknown; content?: unknown };
 
 export const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+/**
+ * `text` without Claude Code's reminders: its notifications first, whole, by their structure (a report may
+ * quote a reminder whose closing tag would end `REMINDER` early: notifications.ts), then the others.
+ */
+export const withoutReminders = (text: string): string => withoutNotifications(text).replace(REMINDER, "");
 // The routing marker and the mod's ladder line are ClaudeRipple's own; Antigravity is not told them.
 export const MARKER_LINE = /^\s*\[\[\s*(?:ripple|gpt)\s*:[^\]\n]*\]\][ \t]*/gm;
 export const LADDER_LINE = /^\s*<!-- clauderipple-ladder \S+ -->[ \t]*\r?\n?/gm;
@@ -61,7 +67,9 @@ export function userText(content: unknown, images = false): string {
       // Claude Code's notes around a message the person sent mid-turn (`queuedWords`) are not their text:
       // dropped whole, by their structure, read or not (a pasted closing tag never leaves Claude Code's
       // sentences behind).
-      const own = results ? withoutNotes(block.text) : block.text;
+      // Claude Code's notifications go first, whole: a report may quote a note or a reminder (notifications.ts).
+      const plain = withoutNotifications(block.text);
+      const own = results ? withoutNotes(plain) : plain;
       const text = own.replace(REMINDER, "").replace(LOCAL_COMMAND, "").trim();
       if (multi && i > 0 && EAGER_NOTE_EXACT.test(text)) continue;
       if (text) parts.push(text);
@@ -107,7 +115,7 @@ export function isContextMessage(message: unknown): boolean {
   if (!m || m.role !== "system") return false;
   const blocks = blocksOf(m.content);
   if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
-  const text = blocks.map((block) => (typeof block.text === "string" ? block.text.replace(REMINDER, "") : "")).join("\n").trim();
+  const text = blocks.map((block) => (typeof block.text === "string" ? withoutReminders(block.text) : "")).join("\n").trim();
   return ENVIRONMENT_MESSAGE.test(text);
 }
 
@@ -198,7 +206,7 @@ function callSummary(input: unknown): string {
 function resultText(content: unknown): string {
   const parts = typeof content === "string" ? [content]
     : Array.isArray(content) ? content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : part?.type === "image" ? "[image]" : "")) : [];
-  return parts.join("\n").replace(REMINDER, "").trim();
+  return withoutReminders(parts.join("\n")).trim();
 }
 
 /** A native call as `nativeToolText` knows it: its name and input. */
@@ -330,8 +338,8 @@ function toolNames(messages: unknown): Map<string, NativeCall> {
   return names;
 }
 
-const TASK_NOTIFICATION = /<task-notification>([\s\S]*?)<\/task-notification>/g;
-const tagIn = (body: string, tag: string): string | undefined => new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(body)?.[1]?.trim();
+/** A message's text, its blocks joined, as notifications are read from it. */
+const rawOf = (message: Message): string => blocksOf(message.content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n");
 
 /**
  * A background agent's end as Claude Code reports it (`<task-notification>`, in a message of its own, often
@@ -357,32 +365,52 @@ function notificationText(message: Message): string {
  * summary ("<agent> is waiting on its own background work"): it did not end, and may report again, which agy is
  * told in those words, with what it has so far.
  */
-function notificationItems(message: Message, position = 0): { id: string; text: string }[] {
-  const raw = blocksOf(message.content).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n");
+function notificationItems(message: Message, position = 0, worker?: NotifiedWorker): { id: string; text: string }[] {
+  return itemsOf(notificationSpans(rawOf(message)).flatMap((span) => span.bodies), position, worker);
+}
+
+/**
+ * `notificationItems` of notification bodies (between their tags, bounded by Claude Code's structure:
+ * notifications.ts). The report and an event run to their last closing tag: the agent's words may quote it.
+ */
+function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedWorker): { id: string; text: string }[] {
   const items: { id: string; text: string }[] = [];
-  for (const match of raw.matchAll(TASK_NOTIFICATION)) {
-    const body = match[1]!;
-    const summary = tagIn(body, "summary");
-    const status = tagIn(body, "status");
-    const result = tagIn(body, "result");
-    const event = tagIn(body, "event");
-    const waiting = !event && (WAITING_NOTE.test(tagIn(body, "note") ?? "") || WAITING_SUMMARY.test(summary ?? ""));
+  for (const body of bodies) {
+    const tagIn = (tag: string): string | undefined => fieldOf(body, tag);
+    const summary = tagIn("summary");
+    const status = tagIn("status");
+    const result = fieldOf(body, "result", true);
+    const event = fieldOf(body, "event", true);
+    const waiting = !event && (WAITING_NOTE.test(tagIn("note") ?? "") || WAITING_SUMMARY.test(summary ?? ""));
     const label = summary && waiting ? summary.replace(WAITING_SUMMARY, "") : summary;
     const named = label ? ` (${bounded(label, TOOL_INPUT_MAX)})` : "";
+    // One of agy's own workers started as a Claude Code agent (workers.ts `launchRequest`): told as the mod's
+    // path tells a worker's report ("Worker '<description>' finished (<status>): <report>"), with its job id.
+    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId: tagIn("task-id") }) : undefined;
+    const who = mine ? `Worker '${bounded(mine.description, TOOL_INPUT_MAX)}' (job ${mine.jobId})` : "";
     // A running Monitor's event comes with no status: the task reported something, and nothing ended.
-    const text = event && !status
-      ? `A background task${named} reported an event: ${bounded(event, AGENT_REPORT_MAX)}`
-      : waiting
-        ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
-        : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
+    // agy's own worker's report is its whole report, up to the mod bridge's cap (`WORKER_REPORT_MAX`), as that
+    // path hands it (red-team 2026-12-11: cut to 4,000 characters here).
+    const text = mine
+      ? waiting
+        ? `${who} paused while background work of its own is still running; it has not finished and will report again.${result ? ` Its report so far: ${bounded(result, WORKER_REPORT_MAX)}` : ""}`
+        : `${who} finished (${status ?? "completed"}): ${result ? bounded(result, WORKER_REPORT_MAX) : "(no report)"}`
+      : event && !status
+        ? `A background task${named} reported an event: ${bounded(event, AGENT_REPORT_MAX)}`
+        : waiting
+          ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
+          : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
     const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
     const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
-    const taskId = tagIn(body, "task-id");
+    const taskId = tagIn("task-id");
     const place = event && !status ? `@${position}.${items.length}` : "";
     items.push({ id: taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`, text });
   }
   return items;
 }
+
+/** agy's worker a notification is about (by the `Agent` call that started it, or its agent id), if it is one. */
+export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined }) => { jobId: string; description: string } | undefined;
 
 /** Claude Code's note on an agent that ended its turn with background work of its own still running (measured 2026-12-11), and its summary's ending. */
 const WAITING_NOTE = /stopped with background work of its own still running/i;
@@ -396,8 +424,14 @@ function onlyNotifications(message: Message | undefined): boolean {
   if (message?.role !== "user") return false;
   const blocks = blocksOf(message.content);
   if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
-  const raw = blocks.map((block) => (typeof block.text === "string" ? block.text : "")).join("\n").replace(REMINDER, "");
-  return !!raw.match(TASK_NOTIFICATION) && !raw.replace(TASK_NOTIFICATION, "").trim();
+  // Claude Code 2.1.341 wraps each notification in a reminder of its own ("<system-reminder>\n[SYSTEM
+  // NOTIFICATION - NOT USER INPUT]\n…<task-notification>…</task-notification>\n</system-reminder>", measured
+  // 2026-12-11 with an isolated `claude -p` whose background agents woke the idle session): such a reminder
+  // counts as its notifications; any other reminder is dropped, as before. Each is bounded by Claude Code's
+  // structure (`notificationSpans`), never by a closing tag its report quotes (red-team round 2, 2026-12-11).
+  const raw = rawOf(message);
+  const spans = notificationSpans(raw);
+  return spans.length > 0 && !withoutSpans(raw, spans).replace(REMINDER, "").trim();
 }
 
 /**
@@ -418,12 +452,12 @@ export const NOTIFICATION_TURN = Symbol("clauderipple.notificationTurn");
  * message of the router's (`NOTIFICATION_TURN`) before those notifications, so the newest user message is
  * this turn and the history is the conversation up to its newest reply.
  */
-export function notificationTurn(messages: unknown): { text: string; ids: string[]; items: { id: string; text: string }[]; messages?: unknown[] } | undefined {
+export function notificationTurn(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: { id: string; text: string }[]; messages?: unknown[] } | undefined {
   if (!Array.isArray(messages)) return undefined;
   const list = messages as Message[];
   const at = newestUserIndex(list);
   if (at >= 0 && onlyNotifications(list[at])) {
-    const items = notificationItems(list[at]!, at);
+    const items = notificationItems(list[at]!, at, worker);
     const text = items.map((item) => item.text).join("\n");
     return text ? { text, ids: items.map((item) => item.id), items } : undefined;
   }
@@ -432,11 +466,52 @@ export function notificationTurn(messages: unknown): { text: string; ids: string
   if (reply < 0) return undefined;
   const notes = list.map((message, i) => ({ message, i })).filter(({ message, i }) => i > reply && message?.role === "system" && !!notificationText(message));
   if (!notes.length) return undefined;
-  const items = notes.flatMap(({ message, i }) => notificationItems(message, i));
+  const items = notes.flatMap(({ message, i }) => notificationItems(message, i, worker));
   const text = items.map((item) => item.text).join("\n");
   const turn = { role: "user", content: [{ type: "text", text }], [NOTIFICATION_TURN]: true };
   const first = notes[0]!.i;
   return { text, ids: items.map((item) => item.id), items, messages: [...list.slice(0, first), turn, ...list.slice(first)] };
+}
+
+/**
+ * The notifications Claude Code wrapped in reminders of their own (2.1.341: "<system-reminder>\n[SYSTEM
+ * NOTIFICATION - NOT USER INPUT]…<task-notification>…") anywhere in a user message: beside its text, inside a
+ * tool result's content (where Claude Code also puts the person's queued messages). A reminder that is Claude
+ * Code's note around the person's queued message is theirs, never a notification, whatever it quotes; a
+ * notification's report quoting that note, or a whole reminder, is still the report (`notificationSpans`;
+ * red-team round 2, 2026-12-11: the first skipped the notification, the second leaked the rest as the person's).
+ */
+function remindedNotifications(message: Message, position: number, worker?: NotifiedWorker): { id: string; text: string }[] {
+  const texts: string[] = [];
+  for (const block of blocksOf(message.content) as (Block & { content?: unknown })[]) {
+    if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+    else if (block?.type === "tool_result") {
+      if (typeof block.content === "string") texts.push(block.content);
+      else if (Array.isArray(block.content)) for (const part of block.content as Block[]) if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+    }
+  }
+  const bodies = texts.flatMap((text) => notificationSpans(text).filter((span) => span.wrapped).flatMap((span) => span.bodies));
+  return bodies.length ? itemsOf(bodies, position, worker) : [];
+}
+
+/**
+ * Claude Code's notifications that came beside something else (red-team 2026-12-11: they were lost there):
+ * in the newest user message beside a card's result, the person's words or Claude Code's compaction summary
+ * (`remindedNotifications`), and Claude Code 2.1.339's `system` notifications after the newest reply. Claude
+ * Code never sends them again, so whatever runs agy for this request tells them, once (`Binding.notes`).
+ * Undefined when there are none, or when the request is a notification turn (`notificationTurn`).
+ */
+export function notificationsBeside(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: { id: string; text: string }[] } | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  const list = messages as Message[];
+  const at = newestUserIndex(list);
+  if (at < 0 || onlyNotifications(list[at])) return undefined;
+  const items = remindedNotifications(list[at]!, at, worker);
+  let reply = -1;
+  for (let i = list.length - 1; i >= 0; i--) if (list[i]?.role === "assistant") { reply = i; break; }
+  for (let i = reply + 1; i < list.length; i++) if (list[i]?.role === "system") items.push(...notificationItems(list[i]!, i, worker));
+  if (!items.length) return undefined;
+  return { text: items.map((item) => item.text).join("\n"), ids: items.map((item) => item.id), items };
 }
 
 /** A user message's text blocks, joined. */
@@ -488,7 +563,7 @@ type FramedNotice = { jobs: string[]; text: string; summary?: Turn };
 
 /** Claude Code's frame for this plugin's message, then the router's tag spanning the rest (reminders aside). */
 function framedText(raw: string): { jobs: string[]; text: string } | undefined {
-  const text = raw.replace(REMINDER, "").trim();
+  const text = withoutReminders(raw).trim();
   const frame = PLUGIN_FRAME.exec(text);
   return frame ? noticeIn(text.slice(frame[0].length).replace(PLUGIN_FRAME_TAIL, "$1")) : undefined;
 }
@@ -504,23 +579,31 @@ export function workerNoticeOf(messages: unknown): FramedNotice | undefined {
 }
 
 /** A message as a transcript agy reads shows it: `normaliseMessage`, with its question cards as text (`cardText`). */
-function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, NativeCall> = new Map()): Turn | undefined {
+function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly string[]>, relayed: ReadonlyMap<string, string>, tools: ReadonlyMap<string, NativeCall> = new Map(), position = 0, told?: ReadonlySet<string>, worker?: NotifiedWorker): Turn | undefined {
   const m = message as Message | null;
   // A worker notification the mod submitted: the router's own words inside it, never Claude Code's frame.
   const notice = m ? framedNotice(m) : undefined;
   if (notice) return { role: "user", text: notice.summary ? `${notice.summary.text}\n\n${notice.text}` : notice.text };
+  // Notifications the session was told already (`told`, its record's `notes`) are not told again: a turn
+  // that told them may have gone unrecorded (a router crash), and the session is continued from before it
+  // (red-team 2026-12-11: the report was told twice). Keyed by their place, as when they were told.
+  const fresh = (item: { id: string }): boolean => !told?.has(item.id);
   // A background agent's notification, which Claude Code 2.1.339 sends as a `system` message of its own
   // (measured 2026-12-09): told on the person's side of the transcript.
   // A user message of nothing but such notifications is told the same way (2026-12-11), never as Claude Code wrote it.
+  // agy's own workers (`worker`) are told as when their report came: by job id, the report whole up to
+  // `WORKER_REPORT_MAX` (red-team round 2, 2026-12-11: a replay told them as anyone's agent, cut to 4,000).
   if (m?.role === "system" || onlyNotifications(m ?? undefined)) {
-    const notified = notificationText(m!);
+    const notified = notificationItems(m!, position, worker).filter(fresh).map((item) => item.text).join("\n");
     return notified ? { role: "user", text: notified } : undefined;
   }
   const turn = normaliseMessage(message);
   const carded = m && (m.role === "user" || m.role === "assistant") ? [cardText(m, questions, relayed), nativeToolText(m, tools)].filter(Boolean).join("\n") : "";
   // The person's words Claude Code handed over mid-turn (`queuedWords`), which `normaliseMessage` drops with its reminders.
   const queued = m?.role === "user" ? queuedWords([m])?.text : undefined;
-  const cards = [carded, ...(queued ? [`The person added while you were working: ${queued}`] : [])].filter(Boolean).join("\n");
+  // Claude Code's notifications beside them (`remindedNotifications`), which it drops too.
+  const reminded = m?.role === "user" ? remindedNotifications(m, position, worker).filter(fresh).map((item) => item.text).join("\n") : "";
+  const cards = [carded, ...(queued ? [`The person added while you were working: ${queued}`] : []), ...(reminded ? [reminded] : [])].filter(Boolean).join("\n");
   if (!cards) return turn;
   return { role: m!.role as Turn["role"], text: turn ? `${turn.text}\n\n${cards}` : cards };
 }
@@ -531,13 +614,13 @@ function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly 
  * when the conversation is replayed or summarised. Never digested: a conversation's record is
  * recognised by `historyOf` alone.
  */
-export function shownHistory(messages: unknown): Turn[] {
+export function shownHistory(messages: unknown, worker?: NotifiedWorker): Turn[] {
   const at = newestUserIndex(messages);
   if (at <= 0) return [];
   const questions = cardQuestions(messages);
   const relayed = relayCalls(messages);
   const tools = toolNames(messages);
-  return (messages as unknown[]).slice(0, at).map((message) => shownMessage(message, questions, relayed, tools)).filter((turn): turn is Turn => !!turn);
+  return (messages as unknown[]).slice(0, at).map((message, i) => shownMessage(message, questions, relayed, tools, i, undefined, worker)).filter((turn): turn is Turn => !!turn);
 }
 
 /**
@@ -635,7 +718,7 @@ export function chainTail(turns: readonly Turn[], keep = CHAIN_KEEP): string[] {
  * user messages in a row), and belong to the conversation. Undefined without an instruction.
  * `shown`: the prefix as a transcript tells it to agy (`shownHistory`), not as it is digested.
  */
-export function compactionParts(messages: unknown, shown = false): { prefix: Turn[]; instruction: string } | undefined {
+export function compactionParts(messages: unknown, shown = false, worker?: NotifiedWorker): { prefix: Turn[]; instruction: string } | undefined {
   const at = newestUserIndex(messages);
   if (at < 0) return undefined;
   const content = (messages as Message[])[at]!.content;
@@ -653,8 +736,8 @@ export function compactionParts(messages: unknown, shown = false): { prefix: Tur
   const rest = { role: "user", content: Array.isArray(content) ? blocks.slice(0, last) : [] };
   // The relayed calls' tools come from the whole request: a result in this message answers a call made
   // before it (red-team 2026-12-10: without them its artifact link and version were lost).
-  const before = shown ? shownMessage(rest, cardQuestions(messages), relayCalls(messages), toolNames(messages)) : normaliseMessage(rest);
-  return { prefix: [...(shown ? shownHistory(messages) : historyOf(messages)), ...(before ? [before] : [])], instruction };
+  const before = shown ? shownMessage(rest, cardQuestions(messages), relayCalls(messages), toolNames(messages), at, undefined, worker) : normaliseMessage(rest);
+  return { prefix: [...(shown ? shownHistory(messages, worker) : historyOf(messages)), ...(before ? [before] : [])], instruction };
 }
 
 /**
@@ -994,9 +1077,10 @@ const STOPPED_HERE = "(The person stopped the turn here.)";
 /**
  * The messages after the `from`-th normalised turn of the history, as a transcript tells them
  * (`shownHistory`'s rules: tool work and cards in the router's words), and the index of the first such
- * message. Claude Code's stop notes become the router's own line.
+ * message. Claude Code's stop notes become the router's own line. Notifications the session was told
+ * already (`told`, the record's `notes`) are left out: it is the same session.
  */
-export function shownFrom(messages: unknown, from: number): { turns: Turn[]; start: number } {
+export function shownFrom(messages: unknown, from: number, told?: readonly string[], worker?: NotifiedWorker): { turns: Turn[]; start: number } {
   const at = newestUserIndex(messages);
   if (at <= 0) return { turns: [], start: Math.max(at, 0) };
   const list = messages as unknown[];
@@ -1012,7 +1096,8 @@ export function shownFrom(messages: unknown, from: number): { turns: Turn[]; sta
   const questions = cardQuestions(messages);
   const relayed = relayCalls(messages);
   const tools = toolNames(messages);
-  const turns = list.slice(start, at).map((message) => shownMessage(message, questions, relayed, tools)).filter((turn): turn is Turn => !!turn)
+  const known = new Set(told ?? []);
+  const turns = list.slice(start, at).map((message, i) => shownMessage(message, questions, relayed, tools, start + i, known, worker)).filter((turn): turn is Turn => !!turn)
     .map((turn) => (turn.role === "user" ? { ...turn, text: turn.text.replace(STOP_NOTES, STOPPED_HERE) } : turn));
   return { turns, start };
 }
@@ -1143,7 +1228,8 @@ export function instructionFiles(messages: unknown): InstructionFile[] {
   const found = new Map<string, string>();
   if (!Array.isArray(messages)) return [];
   const read = (text: string): void => {
-    for (const reminder of text.match(REMINDER) ?? []) {
+    // Never from a notification's report, which may quote an instruction file's reminder (notifications.ts).
+    for (const reminder of withoutNotifications(text).match(REMINDER) ?? []) {
       const inner = reminder.replace(/^<system-reminder>/, "").replace(/<\/system-reminder>$/, "");
       for (const file of filesInReminder(inner)) found.set(file.path, file.content);
     }
@@ -1397,7 +1483,8 @@ function notesIn(text: string, bare: boolean): Notes {
  * words cannot be bounded at all (no closing sentence).
  */
 function queuedIn(text: string, out: { words: string[]; unread: boolean; found: boolean }, bare = false): void {
-  const notes = notesIn(text, bare);
+  // A notification's report quoting Claude Code's note is the report, never the person's words (notifications.ts).
+  const notes = notesIn(withoutNotifications(text), bare);
   if (notes === undefined) return;
   out.found = true;
   if (notes.unread) out.unread = true;
@@ -1528,7 +1615,7 @@ function plainBlocks(content: unknown): CutItem[] | undefined {
       continue;
     }
     if (block.type === "text" && typeof block.text === "string") {
-      const text = block.text.replace(REMINDER, "").replace(LOCAL_COMMAND, "").replace(LADDER_LINE, "").replace(MARKER_LINE, "").trim();
+      const text = withoutReminders(block.text).replace(LOCAL_COMMAND, "").replace(LADDER_LINE, "").replace(MARKER_LINE, "").trim();
       if (text) out.push({ text });
     } else {
       const image = acpImage(block);
@@ -1643,7 +1730,7 @@ const INTERRUPTED = /\[Request interrupted by user(?: for tool use)?\]/g;
  * removed from the person's message wherever they stood).
  */
 function stopNoteBlock(block: Block): boolean {
-  return block.type === "text" && typeof block.text === "string" && ONLY_STOP_NOTE.test(block.text.replace(REMINDER, ""));
+  return block.type === "text" && typeof block.text === "string" && ONLY_STOP_NOTE.test(withoutReminders(block.text));
 }
 
 /** The newest user message's blocks without Claude Code's stop notes. */
@@ -1760,7 +1847,8 @@ export function planModeActive(json: { system?: unknown; messages?: unknown }): 
   if (at < 0) return false;
   for (const block of blocksOf(list[at]!.content)) {
     if (block.type !== "text" || typeof block.text !== "string") continue;
-    for (const reminder of block.text.match(REMINDER) ?? []) {
+    // Not a notification's report quoting Claude Code's plan-mode reminder (notifications.ts).
+    for (const reminder of withoutNotifications(block.text).match(REMINDER) ?? []) {
       if (PLAN_MODE.test(reminder)) return true;
     }
   }
@@ -1814,12 +1902,12 @@ export function eagerDelegation(json: { messages?: unknown }): EagerDelegation |
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
     if (block.type !== "text" || typeof block.text !== "string") continue;
-    for (const reminder of block.text.match(REMINDER) ?? []) {
+    for (const reminder of withoutNotifications(block.text).match(REMINDER) ?? []) {
       const found = matchEagerText(reminder.replace(/<\/?system-reminder>/g, "\n"));
       if (found) return found;
     }
     if (multi && i > 0) {
-      const stripped = block.text.replace(REMINDER, "").trim();
+      const stripped = withoutReminders(block.text).trim();
       const exact = EAGER_NOTE_EXACT.exec(stripped);
       if (exact) {
         const mode = exact[1]?.trim();
@@ -1913,7 +2001,7 @@ function worktreeNoticeWords(messages: unknown[]): boolean {
     if (m?.role !== "user") continue;
     for (const block of blocksOf(m.content)) {
       if (block.type !== "text" || typeof block.text !== "string") continue;
-      const text = block.text.replace(REMINDER, "");
+      const text = withoutReminders(block.text);
       if (FORK_MARKER.test(text) || WORKFLOW_MARKER.test(text)) return true;
     }
   }

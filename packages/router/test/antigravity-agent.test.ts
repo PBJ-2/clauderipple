@@ -5369,6 +5369,40 @@ test("a resent plan card request gets the same card; Esc and new words tell agy 
   }
 });
 
+test("a notification beside the plan Write's result, then Esc on the approval card and new words: the session that continues is told it, once (it was lost)", async () => {
+  // Claude Code 2.1.341 wakes with a background agent's notification in a reminder of its own (recorded 2026-12-11).
+  const note = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<task-id>aLint00000000005</task-id>\n<status>completed</status>\n<summary>Agent \"Lint\" finished</summary>\n<result>LINT_BESIDE_PLAN</result>\n</task-notification>\n</system-reminder>\n";
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    const first = [planModeTurn("plan card", file)];
+    const write = await serve(adapter, planning(cwd, first));
+    const [use] = planUses(write.text);
+    const saved = { role: "user", content: [...writeResult(use!).content, { type: "text", text: note }] };
+    const history = [...first, cardMessage(write.text), saved];
+    const card = await serve(adapter, planning(cwd, history));
+    assert.deepEqual(planUses(card.text).map((one) => one.name), ["ExitPlanMode"], card.text);
+    const interrupted = { role: "user", content: [
+      ...planResults(planUses(card.text), { text: "The user doesn't want to proceed with this tool use. The tool use was rejected.", isError: true }, file).content,
+      { type: "text", text: "[Request interrupted by user for tool use]" },
+      { type: "text", text: "hello" },
+    ] };
+    const next = await serve(adapter, planning(cwd, [...history, cardMessage(card.text), interrupted]));
+    assert.equal(next.status, 200, next.text);
+    assert.equal(info(next.text).replay, false, "the same agy session");
+    const told = prompts().filter((one) => one.prompt!.includes("LINT_BESIDE_PLAN"));
+    assert.equal(told.length, 1, "told once");
+    assert.match(told[0]!.prompt!, /A background agent \(Agent "Lint" finished\) ended: completed\. Its report: LINT_BESIDE_PLAN[\s\S]*hello$/);
+    const record = binding(pool.store, "main\0s-1");
+    assert.ok(record?.notes?.some((id) => id.startsWith("aLint00000000005:")), "on the record");
+    assert.ok(!record?.steerPending?.length, "no longer owed");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("a plan sent back with feedback and new words beside it: agy gets the feedback first, then the words", async () => {
   const { adapter, pool } = planRig();
   const cwd = workdir();

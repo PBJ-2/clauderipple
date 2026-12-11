@@ -14,7 +14,7 @@ import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionCon
 import { VERSION } from "../../version.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, rateLimitEvidence, selector } from "../google/acp-session.ts";
-import type { AgyMcpServer, WorkerMcpHandle } from "./workers.ts";
+import type { AgyMcpServer, LaunchRequest, WorkerMcpHandle } from "./workers.ts";
 import type { RelayMcpHandle, RelayRequest } from "./relay.ts";
 import { AGY_TURN_ENV } from "../../restart-wait.ts";
 
@@ -68,6 +68,8 @@ export type TurnHooks = {
   elicit?(request: ElicitRequest): Promise<ElicitResponse>;
   /** agy called one of the Claude app's tools through the router (relay.ts); without this hook the call is refused. */
   relay?(request: RelayRequest): void;
+  /** agy delegated workers that start as Claude Code's own background agents (workers.ts `launchRequest`); without this hook they go through the mod. */
+  launch?(request: LaunchRequest): void;
 };
 
 /** Options for `AgySession.start`. */

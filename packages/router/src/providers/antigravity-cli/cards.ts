@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import type { TaskBook } from "./pool.ts";
 import type { AskQuestion, QuestionMapping } from "./question.ts";
+import { withoutNotifications } from "./notifications.ts";
 
 /** The router's own tool_use ids for task cards: `toolu_` and a marker, as the question cards' `toolu_agyq_`. */
 const TASK_MARK = "agyt_";
@@ -31,10 +32,11 @@ export function isTaskToolId(id: unknown): boolean {
 /**
  * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
  * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts),
- * a steer point (`toolu_agys_`), the images of agy's answer handed to the app (`toolu_agyf_`).
+ * a steer point (`toolu_agys_`), the images of agy's answer handed to the app (`toolu_agyf_`), agy's
+ * workers started as Claude Code's own background agents (`toolu_agyw_`, workers.ts).
  */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtprsf]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtprsfw]_/.test(id);
 }
 
 // ---- agy's images shown in the conversation (§4d-iii "Rendering") -----------------------------
@@ -435,8 +437,9 @@ function planReminders(json: { system?: unknown; messages?: unknown }): string[]
         for (const text of texts(message.content)) if (PLAN_REMINDER.test(text)) out.push(text);
       } else if (message?.role === "user") {
         for (const text of texts(message.content)) {
-          // Only reminders at the very start of the block, one after another.
-          let rest = text;
+          // Only reminders at the very start of the block, one after another; never a notification's report
+          // quoting one (its reminder is dropped whole first: notifications.ts).
+          let rest = withoutNotifications(text);
           for (;;) {
             const opening = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>/.exec(rest);
             if (!opening) break;
