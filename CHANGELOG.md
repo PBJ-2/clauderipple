@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.84 — 2026-12-11
+
+### Fixed
+
+- **Files Gemini links stay openable after a compaction.** After Claude Code compacts a
+  conversation, the message that names the session's scratchpad also carries a block for a tool
+  that just became available. The router set that whole message aside, so it found no scratchpad
+  and linked the files Gemini made in its own folder as they were; the app refused to open them as
+  outside the session's folders. Only the message's text is read now, and the links point at
+  copies the app opens again.
+
+### Changed
+
+- **The band says where a pane it opened went.** Beside a file tab, the desktop app opens the
+  limits, agents and log panes as a background tab in the side panel's tab list and does not bring
+  them forward. The first time each opens in a session, a short notice says so and where to find
+  it. A terminal session, which has no such tabs, shows nothing.
+
 ## 0.12.83 — 2026-12-11
 
 ### Added

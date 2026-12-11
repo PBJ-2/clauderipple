@@ -1,6 +1,6 @@
 {
   "name": "@clauderipple/cli",
-  "version": "0.12.83",
+  "version": "0.12.84",
   "private": true,
   "type": "module",
   "description": "Installer and control CLI for ClaudeRipple.",
