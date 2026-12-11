@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.12.83 — 2026-12-11
+
+### Added
+
+- **A Gemini session gets your Claude skills.** The Antigravity agent reads skills from a folder it
+  is given, so the router now copies your project skills, your personal skills and the skills of
+  your enabled plugins into a folder of its own and passes that folder to every agent it starts. A
+  project skill wins over a personal one of the same name, and that over a plugin's. Only the files
+  inside each skill's folder are copied, never a secret file, at most 2000 entries and 20 MB per
+  skill, and again only when a skill has changed, so a skill you add or edit is seen at the next
+  turn. Nothing of yours is written or changed. The `claudeSkills` setting of the Antigravity agent
+  connection turns it off; it is on by default.
+
+### Changed
+
+- **The Antigravity agent's own orchestrator models are no longer offered.** They plan with a
+  larger model and run on a fixed cheaper one, have no thinking levels, and spend 20 to 170 seconds
+  or more planning. Under Claude Code the session and its workers already do the orchestrating. A
+  rung you saved with one of them keeps working and is shown only on that rung.
+- **Gemini workers run in the background and report once, finished.** A delegated worker that is
+  still waiting on a command of its own no longer has its interim "waiting" note taken for the
+  result, which had let Gemini announce a build as ready before it was. The worker's final report
+  reaches Gemini once, in the router's words, in order; a report the router no longer knows goes to
+  the chat instead of being dropped. The `wait_workers` tool is gone: delegation waits 20 seconds for
+  a quick report, then Gemini is told to end its turn, which cancels nothing.
+- **In a main Gemini session the workers start as Claude Code's own background agents.** The turn
+  ends and the session wakes on each report, as with Claude's own background agents, and the report
+  no longer arrives as a large "The ripple plugin sent a message" bubble. A plan-mode session, a
+  worker session and a request without the Agent tool keep the earlier route.
+- **The panes the band opens are asked to come forward.** The limits, agents and log buttons now
+  ask the app to raise their pane. It is a request the app may refuse, and the desktop app does
+  refuse it today: while a file tab is in front, the pane still opens behind it, in the side panel's
+  tab list.
+- **README:** it now describes the Antigravity agent connection, what a Gemini session can and
+  cannot do, and why it stays within Antigravity's terms.
+
+### Fixed
+
+- **An image Gemini links appears where its answer links it.** An image on a line of its own now
+  shows at that point of the answer, and the answer goes on after it, as Claude's own answers do. An
+  image inside running text shows at the end of that paragraph. Images adjacent to each other share a
+  card, and they no longer carry an English caption. If the app refuses a card, the link is written
+  back into the answer.
+- **An answer with nothing to show no longer makes Claude Code ask for "visible output".** An empty
+  response used to carry an empty text block that prompted a retry; it now has no block.
+- **A turn made only of background-agent notifications no longer fails with "invalid request".**
+  Claude Code starts a turn from those notifications alone, and the router refused it with a 400.
+  Gemini now runs it with the notifications in the router's words; ones it was already told end the
+  turn without running it again, also on a retry after a cut or a restart.
+- **Notifications are recognised wherever they arrive.** A background-agent notification beside a
+  tool result, in typed words or in a compaction summary is found by its own envelope, including the
+  ones Claude Code 2.1.341 wraps in a reminder, which used to count as an empty turn. A report that
+  merely quotes such tags is no longer mistaken for one.
+- **A Gemini worker session's refusal of the agent's own subagents says what to do.** The worker has
+  no ripple worker tools, so the message now tells it to do the work itself.
+- **A keep-alive timer no longer leaks** when a response stream opens only at its end.
+- **A flaky test of steering a Gemini turn** waited on a timer; it now waits for the steer.
+
 ## 0.12.82 — 2026-12-11
 
 ### Added
