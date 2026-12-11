@@ -80,6 +80,8 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
     antigravityAgent: { holdMs: 5_000, settleMs: 500, watchdogMs: 10_000, callPollMs: 40 },
     // Read only when the scripted agy writes databases ($RIPPLE_TEST_AGY_CONVERSATIONS, `withCalls`).
     agyConversations: path.join(home, "agy-conversations"),
+    // No skills to offer agy: the person's real `~/.claude/skills` is never read, and never slows a start.
+    claudeDir: path.join(home, "claude"),
     ...(deadUpstream ? { upstreamAgent: Object.assign(new https.Agent(), { createConnection: () => tls.connect({ host: "127.0.0.1", port: deadPort }) }) } : {}),
   });
   await proxy.listen();

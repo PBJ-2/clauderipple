@@ -2662,7 +2662,8 @@ is the router's own question card (AskUserQuestion, "Questions" below), which Cl
 
 **Hard rule: no Claude Code text in agy's system position.** Google answers 429 when Claude Code's
 system prompt sits in agy's agent instructions (measured 2026-12-08, §4d-iv). The router spawns plain
-`agy acp` (since 2026-12-10 with one `--add-dir` naming its guard folder unless the provider allows agy's own subagents, "Native subagents" below)
+`agy acp` (since 2026-12-10 with one `--add-dir` naming its guard folder unless the provider allows agy's own subagents, "Native subagents" below;
+since 2026-12-11 with a second naming the router's folder of the person's Claude skills, "Claude skills" below)
 — no custom agent file, no `--agent`, no `_meta…systemPrompt`, no `--sandbox`, no
 `--include-default-customizations=false`, no `--dangerously-skip-permissions` — and sends only
 user-position prompts. Claude Code's system prompt and tool definitions are discarded. (Probe
@@ -2763,6 +2764,118 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   start your answer with the word MANGO."): "MANGO 2 + 2 equals 4 PINEAPPLE" (`instructions=2`), and
   `--continue` "MANGO 3 + 3 equals 6 PINEAPPLE" on the warm session with nothing resent; agy's conversation
   database held none of Claude Code's wrapper sentences.
+- **Claude skills (2026-12-11, owner; `skills.ts`).** Claude Code lists the person's skills in its own
+  system and environment text, which never reaches agy, so an agy session did not know them. agy has
+  skills of its own (`SKILL.md` with `name` and `description` frontmatter; only names and descriptions
+  are in its prompt, the body is read when it decides to use one, agy 1.5.28), and the skill files are
+  the person's own text, not Claude Code's: offering them is inside the ToS line. Claude Code's built-in
+  skills and its skill-list wording are never passed. **Measured** (agy 1.5.28, real runs through
+  `AgySession` in temp folders, 2026-12-11; six runs, Gemini 4 Hydrogen low, tiny prompts):
+  (1) a `.agents/skills.json` naming other directories, in an `--add-dir` folder (`agy -p` and ACP) or in
+  the working directory (which held no `.git`), was **not read**: nothing it declared was listed, though
+  agy's docs describe it; (2) `<folder>/.agents/skills/<name>/SKILL.md` under an `--add-dir` folder is
+  listed and used (`delta-direct`, `real-b`, `copy-f`); (3) agy reads `~/.agents/skills` and
+  `~/.gemini/config/skills` on its own and does **not** read `~/.claude/skills` or a project's
+  `.claude/skills` (its list held the skills of `~/.agents/skills` and none that exist only in
+  `~/.claude/skills`, `qa` and `code-discipline` among them; a project skill under the working
+  directory's `.claude/skills` was absent); (4) a symbolic link to a skill folder, or a real folder whose `SKILL.md` is a link,
+  is listed only when it resolves inside the workspace (the working directory or an added folder): one
+  into the working directory was listed, one to a folder outside it was not;
+  (5) a real folder with a **copied** `SKILL.md` and symbolic links to its other entries
+  (`scripts/`, `references/`) pointing outside the workspace was listed, its `scripts/data.txt` read and
+  its `scripts/run.sh` run (answer `g=RAMBUTAN h=LYCHEE`). Links were first used for those entries, and
+  **round 2 (below) replaced them with copies**, because a linked directory is live. So: one folder of the
+  router's per working directory, `<router home>/antigravity-agent/skills/<first 16 hex of sha256(cwd)>/.agents/skills/<name>/`,
+  each a real folder holding a **copy** of the skill's `SKILL.md` and of each other file of the skill's
+  folder (dot entries left out) **that stays inside that folder and is no secret** (next paragraphs),
+  given to agy with `--add-dir` beside
+  the guard (also when `nativeSubagents` is on, which has no guard). Nothing of the person's is written
+  — not their project, not `~/.gemini`; nothing in the folder is a link, so removing a skill from it
+  can never reach into the person's files (a link planted in a copy is unlinked, not followed); a folder
+  untouched for 30 days is removed when another is written.
+  **What is copied (red-team rounds 1 and 2, 2026-12-11).** The copies make files of the person's
+  readable to agy, so the deliverables' never-copied rules apply here too, through the same predicates
+  (`secretPath`, `secretFile` in `deliverables.ts`: secret places, `.env` paths, key and certificate
+  extensions, `id_*`, `*credential*`, service-account JSON; checked against the home folder as given and
+  as it resolves). The boundary is the skill folder's **real path** (a skill folder that is itself a link
+  is resolved first). A skill whose folder is in a secret place, or whose `SKILL.md` is a link out of
+  its folder, a secret, or over 20 MB, is not offered at all (`SKILL.md` is read from its real path and
+  copied). Every other file is judged **by itself, at copy time** (round 2; round 1 had left a directory
+  out whole when anything in it failed): its real path must be strictly inside the boundary (a link
+  that leaves it, a dangling link and a link cycle are skipped; a link inside the boundary is copied as
+  the file or folder it points to), neither its path nor it may be secret (`secretPath` while walking,
+  `secretFile`'s key sniff of a `.json` when copying, and the file must still be where the walk found it),
+  and a secret file is left out while its folder's other files are copied. Permission bits are kept, so
+  `scripts/run.sh` stays executable (agy ran it through a link; that a copy keeps its bits is unit
+  tested, and the copied folder was not run again by real agy). **Why not links (round 2).** A linked
+  directory shows whatever is put in it
+  later: a `.env` or a key added under an approved `scripts/` was readable through the mount until the
+  next sync. A copy holds only what was judged when it was made, and the folder is not a way into the
+  skill's folder.
+  **Bounded work (round 2).** At most **2000 entries** are looked at per skill and at most **20 MB** of
+  files are copied, counted *while walking*: the walk reads each folder from an open handle
+  (`opendirSync`, one entry at a time) and stops at the cap, so a huge folder (a `node_modules`, a data
+  directory) is never listed whole and the work of one sync is bounded however big the person's folders
+  are. A skill over either cap is **offered with its `SKILL.md` alone** (agy still lists it by name and
+  description and reads its instructions; the rest is not copied, and is not offered partly), and is
+  copied whole at the next sync once it fits. **Change detection (round 2).** `sync.json`, beside
+  `.agents` (outside what agy lists), keeps for each skill a fingerprint of the person's skill (paths,
+  sizes, modification times and modes of its entries, `SKILL.md` included; no file is read) and of the
+  copy it made (the same, never following a link). A sync walks the person's skill, and copies it again
+  only when that fingerprint differs, or the copy's does (agy or a hand changed it, a file went
+  missing); copies are built in the router's `.stage` folder and moved into place, so agy never lists a
+  half-copied skill, and a skill no longer offered is removed with its record. Measured on a synthetic
+  copy of an owner-like set (45 skills, 630 files besides `SKILL.md`, a temp home on this machine):
+  **28 ms** for a sync with nothing changed (almost all of it the secret-path predicate, per entry), 169 ms for the
+  first copy of all of it.
+  Frontmatter values are read as YAML scalars (`skillFrontmatter`): an inline ` # comment` after a plain
+  value and the text after a closing quote are dropped, so `disable-model-invocation: true # manual only`
+  hides the skill, and a quoted key (`"disable-model-invocation": true`, round 2) is the same key;
+  `user-invocable` is not read (it hides a skill from the slash menu only, the model can
+  still use it).
+  **Sources** (`collectClaudeSkills`, read at each start): the project's `<dir>/.claude/skills/*` from the
+  working directory up to the repository root (the nearest folder holding `.git`; the working directory
+  alone with none), nearest first; the person's `<Claude config>/skills/*` (`~/.claude`, or
+  `CLAUDE_CONFIG_DIR`); and the skills of **enabled plugins**. Claude Code keeps installed plugins in
+  `~/.claude/plugins/installed_plugins.json` (`plugins: {"<plugin>@<marketplace>": [{scope, installPath,
+  projectPath?}]}`, files under `plugins/cache/<marketplace>/<plugin>/<version>/`); a plugin is enabled
+  when the merged `enabledPlugins` (`~/.claude/settings.json`, then each project folder's
+  `.claude/settings.json` and `settings.local.json`, later wins) says exactly `true` (the owner's
+  settings listed two plugins, both `false`, while a third was installed for one project); its skills are
+  `<installPath>/skills/*` plus the paths its `.claude-plugin/plugin.json` `skills` names; a
+  project-scoped install counts only for a session inside its `projectPath`. **Deduplicated** by the name
+  agy lists a skill by (its frontmatter `name`): project, then personal, then plugin; one with a
+  `name` or `description` missing is left out, because agy drops it (Claude Code would take the folder
+  name), and so is one the person hid from the model in Claude Code — `skillOverrides` `off` or
+  `user-invocable-only` (values read from the binary, 2.1.339; `name-only` is kept, agy cannot hide a
+  description) or `disable-model-invocation: true` — since agy only has the model to use it. Org-synced
+  skills under `~/.claude/skills/synced/<id>/…` and Claude Desktop's own `remote/plugins` skills
+  (`anthropic-skills:*`) are not offered: the first sit one level too deep for Claude Code's own scan
+  of `~/.claude/skills`, the second are Anthropic-managed, as Claude Code's built-ins are.
+  **Following changes.** *Measured* (one warm process, two prompts, a skill added, one removed, and one's
+  body edited between them, the folder synced in between): the second prompt listed the added skill, no
+  longer the removed one, and read the edited body (`FIG`, was `APRICOT`). So agy reads its skills
+  folder again at each prompt, and the router syncs the folder at each turn of a warm process before the
+  prompt (`claudeSkillsFolder`, in the "continuing warm session" branch) and at each start: a new,
+  removed or edited skill (or an entry added to a skill's folder) is seen from the next turn, with no
+  restart. The folder is passed also when the person has **no** skills (`.agents/skills` made empty), so
+  a process started with none follows a skill added later. *Measured* (agy 1.5.28, one warm process
+  through `AgySession`, Gemini 4 Hydrogen low, temp folders, 2026-12-11): an empty `.agents/skills` under
+  `--add-dir` is accepted (the first prompt listed agy's own skills and none of the folder's), and a
+  skill added to it between the two prompts was in the list at the second. A throwaway
+  compaction is started without the folder; every other process, a worker's included, has it.
+  **A folder that could not be written (red-team round 2).** If the folder cannot be made when a
+  process starts (a full or unmounted disk), the process starts without `--add-dir` for it and is marked
+  as **without skills** (`AgySession.claudeSkills` is true only when the folder was passed), not as
+  having them. At each later turn the warm process is kept while the folder still cannot be written (no
+  restart per turn), and restarted with the mount (resume, no replay, as for the setting) as soon as it can.
+  **Setting.** The provider's `claudeSkills` (dashboard: the Antigravity agent form's checkbox, default
+  on; off only when exactly `false`; config validation rejects a non-boolean) — a warm process started
+  under the other value is restarted at its next turn and the conversation's session restored in a new
+  one (resume, no replay), as for `nativeSubagents`. *Live proof* (real agy, a fixture Claude folder with
+  a project skill and a personal one of the same name, a personal skill, an enabled plugin's skill, and
+  a personal skill turned `off`): agy listed the project, personal and plugin skills, not the one turned
+  off, and read the **project** copy of the shared name (`PERSIMMON`, not the personal `KUMQUAT`).
 - **Working directory.** ` - Primary working directory:` (or `Working directory:`) from an environment
   block: the first such line under the last `# Environment` heading or `<env>` tag, else the last such
   line (an agent prompt naming another checkout cannot move it). The block is read from the system
@@ -2910,7 +3023,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   as the call's ✗ line. The reason is our words, a tool result: subagents are off, delegate through
   `delegate_worker`/`delegate_workers` (they follow the person's worker rules), else do the work
   yourself. The worker MCP's instructions and tool descriptions, and the eager-delegation note, say
-  the same. No global agy setting and nothing in the person's project changes. A guard folder that
+  the same. **A session without those tools (2026-12-11, owner).** The text above is for a process that
+  has the ripple worker tools, a main session's; a worker's agy has none (`wantsWorkers`: no
+  `x-claude-code-agent-id`, a Claude Code session, a worker bridge), nor does a throwaway compaction's,
+  and told to "delegate through delegate_worker" it looked for tools it was never given. `startAgy` takes
+  `workers: wantsWorkers()` and starts such a process with the sibling folder `guard-solo`
+  (`soloGuardDir`), whose hook, matcher and shell safety are the same and whose reason is "Your own
+  subagents are off in this session, and no tool for delegating work is offered here. Do the work
+  yourself." (no tool named, no Claude Code text). A process with the tools keeps today's folder and
+  words. Each folder is written when missing or different (`ensureGuard`), and a warm process keeps
+  the folder it was started with (a process never changes sides: a conversation is a main session or a
+  worker's, not both). No global agy setting and nothing in the person's project changes. A guard folder that
   cannot be written is logged once and processes start plain; an `invoke_subagent` that completes
   anyway is logged (`agy started a subagent of its own …`). **Workers through the bridge** (`ripple`
   MCP → `/api/mod/worker-jobs` → the mod's `$.agent.spawn`) are real Claude Code subagents: the mod
@@ -2977,7 +3100,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   its own: …"), so agy never ends up with nothing.
   **Allowed (`nativeSubagents: true`, off unless exactly `true`; config validation rejects a
   non-boolean).** The owner (2026-12-10): a blanket block is wrong — agy has orchestration of its own
-  (its picker offers `gemini-pro-orchestrator`, `-neon`, `-argon`) and the person may want it; when
+  (its picker offered `gemini-pro-orchestrator`, `-neon`, `-argon`; the router no longer offers those,
+  "Orchestrator models are not offered") and the person may want it; when
   used, its subagents must be visible and checkable. On, `startAgy` starts plain `agy acp` (no
   `--add-dir`, the guard folder is not written) and marks the process (`AgySession.nativeSubagents`);
   the worker MCP's first instruction becomes "Delegate through these tools first … Your own subagents
@@ -4558,9 +4682,46 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `ok: false` and the reason, so the form lists them under the probe-failed message, never as a success.
   Models are saved as `agy-<id>` with `contextWindow` and `effortLevels`. Its models are offered wherever
   a session or worker model is chosen (picker, Model Links, main and worker slots, ladders, compaction),
-  never where a side request's model is (smallFast, classifier, web search backend).
+  never where a side request's model is (smallFast, classifier, web search backend). **Except the
+  Orchestrator models** (next entry): the probe does not read or save them.
+- **Orchestrator models are not offered (2026-12-11, owner; `model-policy.ts` `isOrchestratorModel`).**
+  agy lists `gemini-pro-orchestrator`, `-neon` and `-argon`. *Measured* the same day (as the owner
+  reported it): each is **plan-then-execute**, a planner (Carbon, Neon or Argon respectively) writing a plan and
+  a fixed executor, `gemini-flash-worker-agy`, carrying it out; none takes a thought level (the probe has
+  always read an empty list for them); a turn takes 20 s to over 170 s. Under Claude Code the session and
+  its workers already orchestrate (the dashboard ladder, worker rules, visible Agents list), so a model
+  that orchestrates inside agy only duplicates that, slowly and out of the person's sight. Owner: don't
+  offer them. The rule is one predicate: an id of this connection (`agy-` prefix, optionally
+  provider-qualified or with an `@effort` suffix) whose agy id has `orchestrator` as a word. **The probe**
+  neither switches to nor saves them (it reads every other model as before; if the session opened on
+  one, all the others are switched to; a list of nothing else is a failed check). **Models already saved
+  under such an id** (a config from before) are left out
+  wherever a model is offered, and the config file is **not edited** to do it: the dashboard's model
+  groups (`groupedModels`: Model Links, the slots, the Claude picker's choices, ladders by what the mod
+  offers), `/api/mod-options` models, the picker and Claude Code bootstrap lists (`chatPickerModels`,
+  `injectPickerModels`, agent-file models), the generated agent types (`agentTargets`,
+  `generatedAgents`; a file generated earlier is removed by the next sync unless a saved ladder uses it,
+  next paragraph), and the model scores. The
+  Antigravity form does not list a saved one and keeps it in the saved models as it was. A route or alias
+  the person made to one still resolves and runs; it is only not offered. **Kept for a saved ladder
+  (red-team round 1, 2026-12-11).** A worker whose name a saved ladder rung uses (the general ladder,
+  the domain ladders and every mode's, read from `mod-settings.json` by `savedWorkerAgents`, any
+  `target.agent` in it) keeps its generated agent file and stays in `/api/mod-options`' agents, so the
+  rung still resolves and dispatches as it did, and its model stays in Claude Code's bootstrap model list
+  (`agentModelIds`, `chatPickerModels` `keepModels`) so Claude Code still runs the worker on it. It is not
+  a new choice: no model list, picker entry or alias derivation offers it. **Red-team round 2
+  (2026-12-11).** (a) The kept models are taken from the agent files themselves, not from the list
+  left after bootstrap's dedupe against `cli.extraModels`: a worker whose exact model is also a saved
+  picker entry used to lose it there and Claude Code ran the worker on the parent session's model.
+  (b) `/api/mod-options` marks such a worker `retired: true`; the dashboard shows it on the rung that
+  already names it and nowhere else (`modPickChoices`: not on other rungs, not in the "models to use"
+  tick list, not as a new row's default), and the ladder fill never picks it. Once no rung names it, the next
+  sync removes the file as before (`syncAgentFiles` takes `keepAgents`; `PinnedAgentSync` passes the
+  saved set). `nativeSubagents` is unchanged
+  (it allows agy's own subagents, which the Orchestrators used; it is a separate choice).
 - **Measured live (2026-12-09, agy 1.5.26, Claude Code 2.1.339 `claude -p`, Gemini 4 Neon):** the probe
-  read 8 models (Gemini 4 Neon/Carbon/Hydrogen, three Orchestrators, Claude Opus/Sonnet 5.5) with their
+  read 8 models (Gemini 4 Neon/Carbon/Hydrogen, three Orchestrators — left out since 2026-12-11, see
+  "Orchestrator models are not offered" — Claude Opus/Sonnet 5.5) with their
   windows (1,048,576 / 1,000,000) and thought levels (Carbon and the Claude models stop at high; the
   Orchestrators list none); a main session's second turn via `--resume` continued the warm agy session
   (task alone, 12,126 cached input tokens) and recalled the first turn; a file edit landed in the session
@@ -5060,6 +5221,11 @@ provider:
 | Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.eligible`/`decline` at emit, the mod path after; `launchFailure` categories only. |
 | Red-team round 2 of the workers as Claude's agents (2026-12-11): a report quoting Claude Code's queued-message note made the whole notification skipped, and one quoting a whole `<system-reminder>` block ended the notification's reminder at its inner closing tag, its rest read as the person's words (beside an `Agent` result, the card withdrawn as if they wrote); a notification beside a live plan Write's result was lost when Esc and a new message withdrew the approval card; a refused switch into plan mode ended the turn before the notification was read and saved the turn as finished; a replay told agy's own worker's past report as anyone's, cut to 4,000; a steer kept after a cut was told again beside a late `Agent` result carrying the same words | §4d-iii *Notifications beside something else*, "Red-team round 2": `notificationSpans` bounds notifications by Claude Code's head and the last closing tag, skips the queued note whole, and every reader drops notifications first (`withoutNotifications`); notifications owed are on the record (`steerPending` with `notes`) until agy has them and are told first to the session that continues; read before the mode switch is judged; `shownHistory`/`shownFrom`/compaction take `workerOf`; `steerTold` includes the launch ids. |
 | agy's `update_steps` call during the watchdog drain was not recorded, so its completion counted as an unknown tool and the failure was wrongly final (red-team round 3, 2026-12-11) | *Failures*: the drain records call ids and kinds as the main loop does. |
+| A worker's agy, refused its own subagent, was told to delegate through `delegate_worker`/`delegate_workers`: tools only a main session has (owner, 2026-12-11) | §4d-iii "Native subagents", *A session without those tools*: a process without the ripple worker tools (a worker, a throwaway compaction) is started with the `guard-solo` folder, whose refusal says to do the work itself; a process with the tools keeps the old text. |
+| agy sessions did not know the person's Claude skills: Claude Code lists them in its own system text, which never reaches agy, and agy reads neither `~/.claude/skills` nor a project's `.claude/skills` (owner, 2026-12-11; real agy runs) | §4d-iii "Claude skills": the router's own folder per working directory, a real folder per skill holding copies of its files (no links; round 2), added with `--add-dir`; project > personal > enabled plugin; skills the person hid are left out; synced at each turn; `claudeSkills` off turns it off. Nothing of the person's is written. |
+| The dashboard offered agy's Orchestrator models (plan-then-execute, no thought levels, 20 to 170+ s per turn) that duplicate what the session and its workers already do under Claude Code (owner, 2026-12-11) | §4d-iii "Orchestrator models are not offered": the probe does not save them, and ones already saved are left out of every list of models without editing the config. |
+| Red-team round 1 of the Claude skills and the Orchestrator change (2026-12-11): a skill whose entries are links into a private folder, or hold a `.env`/key/credential file at any depth, made those readable to agy through the router's skills folder; a saved ladder rung naming an Orchestrator's worker lost it (agent file removed, candidate gone), changing existing dispatch; a session started with no skills never saw one added later; `disable-model-invocation: true # comment` was read as not true, so a manual-only skill was offered | §4d-iii "Claude skills", *What is copied*: the skill folder's real path is the boundary, entries are checked with the deliverables' `secretPath`/`secretFile` (round 1 left a directory with any failing entry out whole; round 2 judges each file), a skill in a secret place or with a `SKILL.md` out of its folder is not offered; the (empty) folder is always passed, measured with real agy; frontmatter scalars are read as YAML. "Orchestrator models are not offered", *Kept for a saved ladder*: `savedWorkerAgents`, `keepAgents`, `agentModelIds`/`chatPickerModels` `keepModels`. |
+| Red-team round 2 of the Claude skills and the Orchestrator change (2026-12-11): the skills folder's links were live, so a `.env` or key added later under an approved `scripts/` was readable through the mount until the next sync (reproduced); the work of a sync was unbounded (a budget per directory, `readdirSync` before it) and ran in full each turn; a kept Orchestrator worker's model was dropped by bootstrap's dedupe against `cli.extraModels` (Claude Code then ran the worker on the parent session's model); a retained Orchestrator worker was offered for new rungs; a process started while the skills folder could not be written stayed marked as having skills and never got the mount; a quoted frontmatter key (`"disable-model-invocation": true`) was not read, so a manual-only skill was offered. Also the flaky test "a task card's result with a mid-turn message" (the fixture's task list ended after five 30 ms waits, racing the test's second request) | §4d-iii "Claude skills": copies instead of links, judged file by file at copy time, caps (2000 entries, 20 MB, checked while walking from an open handle; over a cap the skill is offered with `SKILL.md` alone), a fingerprint of the skill and of the copy in `sync.json` so an unchanged sync copies nothing (28 ms for 45 skills measured), staging in `.stage`; a process without the folder is marked without skills and restarted with it once it can be written; quoted keys. "Orchestrator models are not offered": `keepModels` from the agent files, `retired` in `/api/mod-options` and `modPickChoices`. The fixture's `task list then steer` waits for the steer, not a timer (fails 5/5 with a 220 ms delay injected before the fix, passes 5/5 after). |
 
 ### Router-owned automatic updates (2026-10-21)
 

@@ -20,7 +20,8 @@ import { withFileLock } from "./locked-file.ts";
 import { accountPinFor, declaredBy, pinnedModel, qualifiedModel } from "./routing.ts";
 import { pinnableAccountsFor, storedAccountsSignature, type PinnedAccount } from "./pinned-accounts.ts";
 import { bareOwners, isTargetProvider, namedOnly } from "./targets.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
+import { readModRoutingSettings } from "./mod-settings.ts";
 import { GROK_EFFORT_LEVELS } from "./providers/grok/catalog.ts";
 import { AGY_EFFORT_LEVELS } from "./providers/antigravity-cli/models.ts";
 import { shortName } from "../../cli/src/hooks/agent-title.ts";
@@ -254,7 +255,7 @@ export function accountDisplayName(account: PinnedAccount): string {
  * id names the account. `handTaken` names files a person owns; a pinned worker that would land on
  * one is skipped with a warning, as a duplicate model name is.
  */
-function agentTargets(cfg: Config, log?: AgentLog, accountsFor: AccountsFor = () => [], handTaken: ReadonlySet<string> = new Set()): Map<string, AgentTarget> {
+function agentTargets(cfg: Config, log?: AgentLog, accountsFor: AccountsFor = () => [], handTaken: ReadonlySet<string> = new Set(), keepAgents: ReadonlySet<string> = new Set()): Map<string, AgentTarget> {
   const targets = new Map<string, AgentTarget>();
   // Every declared model's own name: a fallback `<model>-<provider>` below must not take one, or a
   // model that happens to be called that (`Model-x-b` on `b`) would lose its worker to `Model-x`.
@@ -277,6 +278,9 @@ function agentTargets(cfg: Config, log?: AgentLog, accountsFor: AccountsFor = ()
       const names = workerNames(model.id, providerName, suffixedAlready);
       const legacy = names.legacy;
       let name = names.name;
+      // An Orchestrator model is not offered, but a saved ladder rung that names its worker keeps it
+      // (`savedWorkerAgents`): only a name no saved rung uses is left out.
+      if (isOrchestratorModel(model.id) && !keepAgents.has(name) && !keepAgents.has(legacy)) continue;
       let clash = targets.get(name);
       // Two providers' ids that differ only in case or punctuation (OpenCode Go's
       // `minimax-m3.1-flash`, MiniMax's own `MiniMax-M3.1-Flash`) are not one declaration, but they
@@ -555,15 +559,36 @@ export function removeGeneratedAgentFiles(dir: string, manifestPath: string, sha
   });
 }
 
+/**
+ * The worker names the person's saved ladders use (the general ladder, the domain ladders and every
+ * mode's, as the mod stores them in `mod-settings.json`): what an Orchestrator model's worker is kept
+ * for. Empty when the store is absent or unreadable.
+ */
+export function savedWorkerAgents(home = homeDir()): Set<string> {
+  const names = new Set<string>();
+  const walk = (value: unknown, depth: number): void => {
+    if (depth > 12 || value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) { for (const item of value) walk(item, depth + 1); return; }
+    const record = value as Record<string, unknown>;
+    const target = record.target;
+    if (target && typeof target === "object" && typeof (target as { agent?: unknown }).agent === "string") names.add((target as { agent: string }).agent);
+    for (const item of Object.values(record)) walk(item, depth + 1);
+  };
+  try { walk(readModRoutingSettings(home).settings, 0); } catch { /* no usable store: nothing is kept */ }
+  return names;
+}
+
 /** `account` is the stored Claude account a pinned worker runs on, shown beside its model. */
 export type GeneratedAgent = { name: string; model: string; provider: string; account?: string; accountPin?: string };
 
 /** Owned files that still exist and name a configured worker, not hand-written agents. */
-export function generatedAgents(cfg: Config, dir = defaultAgentDir(), manifestPath = path.join(homeDir(), "generated-agents.json"), log?: AgentLog, accountsFor: AccountsFor = () => []): GeneratedAgent[] {
+export function generatedAgents(cfg: Config, dir = defaultAgentDir(), manifestPath = path.join(homeDir(), "generated-agents.json"), log?: AgentLog, accountsFor: AccountsFor = () => [], keepAgents: ReadonlySet<string> = new Set()): GeneratedAgent[] {
   const owned = new Set(readManifest(manifestPath).agents);
   const result: GeneratedAgent[] = [];
   for (const entry of scanDir(dir, log).values()) {
     if (!owned.has(entry.name) || !entry.model || isJudgeOnlyModel(entry.model)) continue;
+    // An Orchestrator model's worker stays for a saved ladder rung that names it (`savedWorkerAgents`).
+    if (isOrchestratorModel(entry.model) && !keepAgents.has(entry.name)) continue;
     const model = entry.model.replace(/@[a-z]+$/i, "");
     const owners = declaredBy(model, cfg);
     const provider = owners.length === 1 ? owners[0] : undefined;
@@ -601,6 +626,11 @@ export type SyncOptions = {
    * that does not mean to write pinned files never picks up the machine's own account stores.
    */
   pinnedAccounts?: AccountsFor;
+  /**
+   * Worker names a saved ladder uses (`savedWorkerAgents`): an Orchestrator model's worker is kept for
+   * these and left out otherwise. Absent means none.
+   */
+  keepAgents?: ReadonlySet<string>;
   /** Called when the pass skipped or failed to write or remove a file, so the caller retries. */
   onIncomplete?: () => void;
 };
@@ -677,7 +707,7 @@ function syncAgentFilesLocked(cfg: Config, dir: string, log: AgentLog | undefine
 
   // Targets: one worker per declaring outbound provider; the first owner keeps the old name (#94).
   // An account-holding provider adds one pinned worker per stored account.
-  const targets = agentTargets(cfg, log, opts.pinnedAccounts ?? (() => []), handOnly);
+  const targets = agentTargets(cfg, log, opts.pinnedAccounts ?? (() => []), handOnly, opts.keepAgents);
 
   const imagePort = Object.values(cfg.providers).some((p) => p.type === "chatgpt") ? adminPort(cfg) : null;
   const nextOwned: string[] = [];
@@ -839,6 +869,7 @@ export class PinnedAgentSync {
       files = syncAgentFiles(cfg, this.opts.dir, this.opts.log, {
         ...(this.opts.manifestPath ? { manifestPath: this.opts.manifestPath } : {}),
         pinnedAccounts: (provider) => pinnableAccountsFor(provider, this.opts.home),
+        keepAgents: savedWorkerAgents(this.opts.home),
         onIncomplete: () => { incomplete = true; },
       });
     } catch (e) {

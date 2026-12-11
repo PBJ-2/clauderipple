@@ -50,7 +50,7 @@ import { DEFAULTS, validate, type ProviderModel } from "../src/config.ts";
 import { probeAntigravityCli } from "../src/admin.ts";
 import { decide, resolve } from "../src/routing.ts";
 import { syncAgentFiles } from "../src/agents.ts";
-import { ensureGuard, guardDir, guardHooks, NATIVE_SUBAGENT_REFUSAL, NATIVE_SUBAGENT_TOOL } from "../src/providers/antigravity-cli/guard.ts";
+import { ensureGuard, guardDir, guardHooks, NATIVE_SUBAGENT_REFUSAL, NATIVE_SUBAGENT_REFUSAL_SOLO, NATIVE_SUBAGENT_TOOL, soloGuardDir } from "../src/providers/antigravity-cli/guard.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
@@ -6022,6 +6022,31 @@ test("the guard's hook refuses only agy's own subagent call, and its command pri
   }
 });
 
+test("the refusal for a process without the ripple worker tools says to do the work itself and names no tool to delegate through", () => {
+  // Worker session saw "Delegate through delegate_worker …" and went looking for tools it was never given (2026-12-11).
+  assert.match(NATIVE_SUBAGENT_REFUSAL, /delegate_worker/, "a session with the tools keeps the text that names them");
+  assert.doesNotMatch(NATIVE_SUBAGENT_REFUSAL_SOLO, /delegate|ripple|worker/i);
+  assert.match(NATIVE_SUBAGENT_REFUSAL_SOLO, /Do the work yourself\.$/);
+  assert.doesNotMatch(NATIVE_SUBAGENT_REFUSAL_SOLO, /['"%&|<>^`$\\]/);
+  assert.doesNotMatch(NATIVE_SUBAGENT_REFUSAL_SOLO, /Claude Code/);
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    const command = JSON.parse(guardHooks(platform, false))["clauderipple-no-native-subagents"].PreToolUse[0].hooks[0].command as string;
+    assert.ok(command.includes(JSON.stringify({ decision: "deny", reason: NATIVE_SUBAGENT_REFUSAL_SOLO })), platform);
+    assert.ok(!command.includes("delegate_worker"), platform);
+    // The same hook with the tools is the one it always was.
+    assert.equal(guardHooks(platform, true), guardHooks(platform));
+  }
+  if (process.platform !== "win32") {
+    const posix = JSON.parse(guardHooks(process.platform, false))["clauderipple-no-native-subagents"].PreToolUse[0].hooks[0].command as string;
+    assert.deepEqual(JSON.parse(execFileSync("sh", ["-c", posix], { input: "{}", encoding: "utf8" })), { decision: "deny", reason: NATIVE_SUBAGENT_REFUSAL_SOLO });
+  }
+  assert.equal(soloGuardDir(guardDir("/h")), path.join("/h", "antigravity-agent", "guard-solo"));
+  // Each folder keeps its own text, and `ensureGuard` writes the one asked for.
+  const dir = soloGuardDir(guardDir(path.join(root, `solo-home-${++counter}`)));
+  assert.equal(ensureGuard(dir, process.platform, false), dir);
+  assert.equal(fs.readFileSync(path.join(dir, ".agents", "hooks.json"), "utf8"), guardHooks(process.platform, false));
+});
+
 test("the guard folder is written once, rewritten when it differs, and reported unwritable", () => {
   const dir = guardDir(path.join(root, `guard-home-${++counter}`));
   assert.match(dir, /[\\/]antigravity-agent[\\/]guard$/);
@@ -6041,10 +6066,11 @@ test("the guard folder is written once, rewritten when it differs, and reported 
   assert.equal(ensureGuard(path.join(blocker, "guard")), undefined);
 });
 
-test("with a guard, every agy process gets the router's guard folder and nothing else", async () => {
+test("with a guard, every agy process gets the router's guard folder and nothing else; one without the worker tools gets the folder whose refusal does not name them", async () => {
   const store = new BindingStore(bindingsFile(home));
   const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
   const guard = guardDir(home);
+  // No worker bridge here, so no process has the ripple worker tools (2026-12-11): the solo folder.
   const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, conversations: conversationsDir, guard });
   const cwd = workdir();
   try {
@@ -6052,8 +6078,9 @@ test("with a guard, every agy process gets the router's guard folder and nothing
     assert.equal(first.status, 200);
     const starts = agyLog().filter((e) => e.event === "start");
     assert.ok(starts.length >= 1);
-    assert.ok(starts.every((e) => JSON.stringify(e.argv) === JSON.stringify(["acp", "--add-dir", guard])), JSON.stringify(starts));
-    assert.equal(fs.readFileSync(path.join(guard, ".agents", "hooks.json"), "utf8"), guardHooks());
+    assert.ok(starts.every((e) => JSON.stringify(e.argv) === JSON.stringify(["acp", "--add-dir", soloGuardDir(guard)])), JSON.stringify(starts));
+    assert.equal(fs.readFileSync(path.join(soloGuardDir(guard), ".agents", "hooks.json"), "utf8"), guardHooks(process.platform, false));
+    assert.equal(fs.existsSync(path.join(guard, ".agents", "hooks.json")), false, "the folder for a process with the worker tools was not needed");
     assert.equal(agyLog().filter((e) => e.violation).length, 0, JSON.stringify(agyLog().filter((e) => e.violation)));
   } finally {
     await pool.close();

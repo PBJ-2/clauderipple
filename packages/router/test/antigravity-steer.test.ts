@@ -558,11 +558,13 @@ test("a task card's result with a mid-turn message: the card's result is booked 
   const { adapter, pool } = rig({ taskCardGapMs: 0 });
   const cwd = workdir();
   try {
-    const card = await serve(adapter, request(cwd, [user("task list")]));
+    // "task list then steer": agy stays at its last step until the steer reaches it (the plain "task list"
+    // ended after a few timers, which a slow machine's second request could miss: it raced).
+    const card = await serve(adapter, request(cwd, [user("task list then steer")]));
     const [use] = toolUses(card.text);
     assert.equal(use?.name, "TodoWrite");
     const result = { role: "user", content: [{ type: "tool_result", tool_use_id: use!.id, content: `Todos have been modified successfully.\n\n${wrapped("also check b")}` }] };
-    const rest = await serve(adapter, request(cwd, [user("task list"), cardMessage(card.text), result]));
+    const rest = await serve(adapter, request(cwd, [user("task list then steer"), cardMessage(card.text), result]));
     assert.equal(rest.status, 200);
     assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["also check b"]);
     assert.match(answer(rest.text), /heard: also check b/);

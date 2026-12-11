@@ -82,6 +82,15 @@ function keyJson(file: string): boolean {
 }
 
 /**
+ * Whether the regular file at `real` (a real path) is one the router never hands over: in a secret
+ * place, named or typed as a secret (`secretPath`), or a JSON key (`keyJson`). The one predicate for
+ * what `Deliverables.copy` never copies and what the Claude skills folder never links (skills.ts).
+ */
+export function secretFile(real: string, home = os.homedir()): boolean {
+  return secretPath(real, home) || keyJson(real);
+}
+
+/**
  * Copies of files agy linked outside the folders the Claude app opens, into one folder it does open.
  * `copy` answers the copy's absolute path, or undefined when the file is not one to copy.
  */

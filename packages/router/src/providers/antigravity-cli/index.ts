@@ -48,7 +48,8 @@ import {
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
-import { ensureGuard, NATIVE_SUBAGENT_TOOL } from "./guard.ts";
+import { ensureGuard, NATIVE_SUBAGENT_TOOL, soloGuardDir } from "./guard.ts";
+import { collectClaudeSkills, syncSkillsFolder } from "./skills.ts";
 import { AGENT_TOOL, agentTypes, DEFAULT_MCP_WAIT_MS, isLaunchToolId, isWorkerMcpPermission, launchedAgentId, launchRequest, openWorkerMcp, WorkerBridge, type AgyMcpServer, type LaunchRequest } from "./workers.ts";
 import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
@@ -1643,8 +1644,13 @@ export class AntigravityAgentAdapter {
   private readonly guard: string | undefined;
   /** The guard folder could not be written: logged once, and processes start without it. */
   private guardWarned = false;
+  /**
+   * Where the person's Claude skills are offered to agy from (skills.ts): the router's folder for its
+   * per-directory skill folders, and Claude Code's config folder they are read from. None in tests.
+   */
+  private readonly skills: { root: string; claudeDir: string } | undefined;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string; guard?: string } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string; guard?: string; skills?: { root: string; claudeDir: string } } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
@@ -1655,6 +1661,7 @@ export class AntigravityAgentAdapter {
     this.conversations = options.conversations ?? agyConversationsDir();
     this.brain = options.brain ?? agyBrainDir();
     this.guard = options.guard;
+    this.skills = options.skills;
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -1662,18 +1669,54 @@ export class AntigravityAgentAdapter {
    * One `agy acp` process, with the guard folder that refuses agy's own subagents (guard.ts) when
    * the router has one; a guard that cannot be written is logged once and left out.
    */
-  private startAgy(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, options: { elicitation?: boolean } = {}): Promise<AgySession> {
+  private async startAgy(cli: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, options: { elicitation?: boolean; workers?: boolean; claudeSkills?: boolean } = {}): Promise<AgySession> {
+    // `workers`: the process has the ripple worker tools (a main session), which its subagent refusal
+    // names; `claudeSkills`: a turn's process is offered the person's Claude skills (a throwaway
+    // compaction is not).
+    const { workers, claudeSkills, ...start } = options;
+    const skillsOn = claudeSkills === true && !!this.skills && this.cfg.claudeSkills !== false;
+    const skills = skillsOn ? this.claudeSkillsFolder(cwd) : undefined;
+    const common = { ...start, ...(skills ? { skills } : {}) };
+    let session: AgySession;
     // The provider allows agy's own subagents: no guard (§4d-iii "Native subagents").
-    if (this.cfg.nativeSubagents === true) return AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...options, nativeSubagents: true });
-    let guard: string | undefined;
-    if (this.guard) {
-      guard = ensureGuard(this.guard);
-      if (!guard && !this.guardWarned) {
-        this.guardWarned = true;
-        this.log.warn(`agy ${this.name}: the guard folder ${this.guard} could not be written; agy's own subagents are not refused`);
+    if (this.cfg.nativeSubagents === true) {
+      session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...common, nativeSubagents: true });
+    } else {
+      let guard: string | undefined;
+      if (this.guard) {
+        // A process without the worker tools has its own folder, whose refusal does not name them.
+        const dir = workers === false ? soloGuardDir(this.guard) : this.guard;
+        guard = ensureGuard(dir, process.platform, workers !== false);
+        if (!guard && !this.guardWarned) {
+          this.guardWarned = true;
+          this.log.warn(`agy ${this.name}: the guard folder ${dir} could not be written; agy's own subagents are not refused`);
+        }
       }
+      session = await AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...common, ...(guard ? { guard } : {}) });
     }
-    return AgySession.start(cli, cwd, env, signal, this.timings.setupMs, { ...options, ...(guard ? { guard } : {}) });
+    // Started without the folder (it could not be written): marked as without skills, so the next turn
+    // restarts it with the mount once the folder can be written (red-team round 2, 2026-12-11).
+    session.claudeSkills = skillsOn && skills !== undefined;
+    return session;
+  }
+
+  /**
+   * The folder of the person's Claude skills for `cwd` (skills.ts), written now from what Claude Code
+   * has on disk; undefined when there are none or it cannot be written. agy reads the folder's skills
+   * again at each prompt (measured 2026-12-11: a skill added, one removed and one edited between two
+   * prompts of one warm process were all followed), so a warm process is brought up to date by calling
+   * this before each turn. The folder is passed even when there are no skills (`.agents/skills` empty),
+   * so a process started with none follows a skill added later.
+   */
+  private claudeSkillsFolder(cwd: string): string | undefined {
+    if (!this.skills) return undefined;
+    try {
+      const found = collectClaudeSkills(cwd, this.skills.claudeDir);
+      return syncSkillsFolder(this.skills.root, cwd, found.skills);
+    } catch (error) {
+      this.log.warn(`agy ${this.name}: the Claude skills could not be offered (${detailOf(error)})`);
+      return undefined;
+    }
   }
 
   /** The agy turns in progress on this provider (kept by its pool, which outlives an adapter rebuilt by a config save). */
@@ -2495,6 +2538,11 @@ export class AntigravityAgentAdapter {
     // The Claude app's own tools (relay.ts) for a main session's agy, those whose real tool this request
     // offers; decided when agy's session opens (agy lists an MCP server's tools then). Never a worker's.
     const wantsRelay = (): boolean => (!compaction || inSession) && !work.who.agentId && !!work.who.session;
+    // What a new agy process of this request is started with: the worker tools' refusal wording
+    // (`workers`) and the person's Claude skills, for a turn's process (main or worker, or a
+    // compaction in the conversation's own session) and not for a throwaway summary.
+    const startOptions = (elicitation?: boolean): { elicitation?: boolean; workers: boolean; claudeSkills: boolean } =>
+      ({ ...(elicitation !== undefined ? { elicitation } : {}), workers: wantsWorkers(), claudeSkills: !compaction || inSession });
     const ensureMcp = async (target: AgySession): Promise<AgyMcpServer[]> => {
       const servers: AgyMcpServer[] = [];
       if (wantsWorkers()) {
@@ -3051,12 +3099,19 @@ export class AntigravityAgentAdapter {
         reply.startInput = binding.used ?? 0;
         session = this.pool.take(key!);
         // A warm process started under the other native-subagents setting is restarted to follow it.
-        if (session && session.sessionId === binding.agySessionId && session.cwd === cwd && session.nativeSubagents === (this.cfg.nativeSubagents === true)) {
+        // Likewise one started under the other `claudeSkills` setting.
+        const skillsWanted = !!this.skills && this.cfg.claudeSkills !== false;
+        // A process started without the folder because it could not be written (`startAgy`) is kept while
+        // that is still so, and restarted with the mount once the folder can be written.
+        const skillsAsWanted = !session || session.claudeSkills === skillsWanted || (skillsWanted && this.claudeSkillsFolder(cwd) === undefined);
+        if (session && session.sessionId === binding.agySessionId && session.cwd === cwd && session.nativeSubagents === (this.cfg.nativeSubagents === true) && skillsAsWanted) {
           replay = false;
           label = "continuing warm session";
+          // agy reads its skills folder again at each prompt: this turn sees the skills as they are now.
+          if (session.claudeSkills) this.claudeSkillsFolder(cwd);
         } else {
           if (session) this.pool.kill(key, session);
-          session = await this.startAgy(cli, cwd, env, signal, { elicitation: asksMain });
+          session = await this.startAgy(cli, cwd, env, signal, startOptions(asksMain));
           this.pool.adopt(key!, session);
           const mcpServers = await ensureMcp(session);
           try {
@@ -3072,7 +3127,7 @@ export class AntigravityAgentAdapter {
               inSession = false;
               key = undefined;
               compactFrom = undefined;
-              session = await this.startAgy(cli, cwd, env, signal);
+              session = await this.startAgy(cli, cwd, env, signal, startOptions());
               await session.create(signal);
               label = "compaction; the conversation's agy session could not be reopened";
             } else {
@@ -3086,12 +3141,12 @@ export class AntigravityAgentAdapter {
           }
         }
       } else if (!compaction) {
-        session = await this.startAgy(cli, cwd, env, signal, { elicitation: asksMain && !!key });
+        session = await this.startAgy(cli, cwd, env, signal, startOptions(asksMain && !!key));
         const mcpServers = await ensureMcp(session);
         await session.create(signal, mcpServers);
         if (key) this.pool.adopt(key, session);
       } else {
-        session = await this.startAgy(cli, cwd, env, signal);
+        session = await this.startAgy(cli, cwd, env, signal, startOptions());
         await session.create(signal);
       }
       if (sendNow && !replay) label = `"send now" resend of the interrupted turn (${label})`;
@@ -3171,7 +3226,7 @@ export class AntigravityAgentAdapter {
         inSession = false;
         key = undefined;
         compactFrom = undefined;
-        session = await this.startAgy(cli, cwd, env, signal);
+        session = await this.startAgy(cli, cwd, env, signal, startOptions());
         await session.create(signal);
         turn.id = session.turnId;
         this.pool.hold(session);

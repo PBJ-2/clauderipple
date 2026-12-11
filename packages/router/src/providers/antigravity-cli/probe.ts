@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
 import type { ProviderModel } from "../../config.ts";
+import { isOrchestratorModel } from "../../model-policy.ts";
 import { redactErrorText, redactTokenLike } from "../../redact.ts";
 import { isAcpAuthError, selector } from "../google/acp-session.ts";
 import { AGY_MODEL_PREFIX, AGY_SIGN_IN_HINT, agyEnvironment, findAgy } from "./index.ts";
@@ -51,10 +52,15 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
       ...(levels.length ? { effortLevels: levels } : {}),
     });
     await settle();
-    const first = model.values.find((value) => value.value === model.current) ?? model.values[0]!;
-    const models = [entry(first.value, first.name, levelsOf(session.configOptions))];
-    for (const value of model.values) {
-      if (value.value === first.value) continue;
+    // The Orchestrator models are not offered (model-policy.ts `isOrchestratorModel`): not read, not saved.
+    const offered = model.values.filter((value) => !isOrchestratorModel(`${AGY_MODEL_PREFIX}${value.value}`));
+    if (!offered.length) return { ok: false, auth: "unknown", models: [], error: "Antigravity offered no model the router uses (its Orchestrator models are left out)." };
+    // The model the session opened on is read without a switch; when that one is left out, every
+    // model offered is switched to.
+    const current = offered.find((value) => value.value === model.current);
+    const models = current ? [entry(current.value, current.name, levelsOf(session.configOptions))] : [];
+    for (const value of offered) {
+      if (value.value === current?.value) continue;
       let options: SessionConfigOption[];
       try {
         options = await session.setOption(model.id, value.value, signal);
@@ -62,7 +68,7 @@ export async function probeAgyAgent(body: { cli?: unknown }, routerPort?: number
         // A switch agy did not take (or never answered) leaves the list incomplete: what was read is
         // returned, but the check is not a success.
         const reason = redactErrorText(redactTokenLike(error instanceof Error ? error.message : String(error)), [], 300);
-        return { ok: false, auth: "ok", models, error: `Antigravity did not switch to ${value.name || value.value}, so only ${models.length} of its ${model.values.length} models are listed: ${reason}` };
+        return { ok: false, auth: "ok", models, error: `Antigravity did not switch to ${value.name || value.value}, so only ${models.length} of its ${offered.length} models are listed: ${reason}` };
       }
       await settle();
       models.push(entry(value.value, value.name, levelsOf(options)));

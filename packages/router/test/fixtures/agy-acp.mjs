@@ -306,14 +306,30 @@ async function plainAgent() {
   const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
   const answer = (id, result) => send({ id, result });
   const fail = (id, error) => send({ id, error });
-  const sizes = { "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "claude-opus-5-5": 1000000 };
-  const levels = (model) => (model.startsWith("claude") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
+  // RIPPLE_TEST_AGY_ORCHESTRATORS: agy 1.5.28 also lists three Orchestrator models (no thought levels),
+  // which the probe leaves out (model-policy.ts); "first" lists them before the others, and
+  // RIPPLE_TEST_AGY_DEFAULT_MODEL makes one of them the model a new session opens on.
+  const orchestrators = { "gemini-pro-orchestrator": 1048576, "gemini-pro-orchestrator-neon": 1048576, "gemini-pro-orchestrator-argon": 1048576 };
+  const plain = { "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "claude-opus-5-5": 1000000 };
+  const withOrchestrators = process.env.RIPPLE_TEST_AGY_ORCHESTRATORS;
+  const sizes = withOrchestrators === "first" ? { ...orchestrators, ...plain } : withOrchestrators ? { ...plain, ...orchestrators } : plain;
+  const levels = (model) => (model.includes("orchestrator") ? [] : model.startsWith("claude") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
   const file = (id) => path.join(state, "sessions", `${id}.json`);
   log({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() });
-  // `acp`, and only the router's guard folder (guard.ts) with `--add-dir`, holding its hook file.
+  // `acp`, and only the router's own folders with `--add-dir`: its guard folder (guard.ts, `guard` for a
+  // process with the worker tools, `guard-solo` for one without) holding its hook file, then the folder
+  // of the person's Claude skills (skills.ts) holding `.agents/skills`.
   const args = process.argv.slice(2);
-  const guarded = args.length === 3 && args[1] === "--add-dir" && /[\\/]antigravity-agent[\\/]guard$/.test(args[2]) && fs.existsSync(path.join(args[2], ".agents", "hooks.json"));
-  if (args[0] !== "acp" || (args.length !== 1 && !guarded)) log({ violation: `flags ${args.join(" ")}` });
+  const addDirs = [];
+  let flagsOk = args[0] === "acp";
+  for (let i = 1; i < args.length; i += 2) {
+    if (args[i] !== "--add-dir" || args[i + 1] === undefined) { flagsOk = false; break; }
+    addDirs.push(args[i + 1]);
+  }
+  const guardOk = (dir) => /[\\/]antigravity-agent[\\/]guard(-solo)?$/.test(dir) && fs.existsSync(path.join(dir, ".agents", "hooks.json"));
+  const skillsOk = (dir) => /[\\/]antigravity-agent[\\/]skills[\\/][0-9a-f]{16}$/.test(dir) && fs.existsSync(path.join(dir, ".agents", "skills"));
+  const orderOk = addDirs.every((dir, i) => (i === 0 && guardOk(dir)) || (skillsOk(dir) && i === addDirs.length - 1)) && addDirs.length <= 2;
+  if (!flagsOk || !orderOk) log({ violation: `flags ${args.join(" ")}` });
 
   let current; // { id, cwd, model, effort, mode, prompts, opened }
   const save = () => fs.writeFileSync(file(current.id), JSON.stringify({ cwd: current.cwd, prompts: current.prompts }));
@@ -327,7 +343,7 @@ async function plainAgent() {
   const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   const thought = (text) => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
   const fresh = (id, cwd, opened, prompts = [], mcpServers = []) => {
-    current = { id, cwd, model: "gemini-4-neon", effort: "high", mode: "default", prompts, opened, mcpServers };
+    current = { id, cwd, model: process.env.RIPPLE_TEST_AGY_DEFAULT_MODEL ?? "gemini-4-neon", effort: "high", mode: "default", prompts, opened, mcpServers };
   };
   let running; // { id, scenario, cancelled }
   const permissions = new Map();
@@ -947,10 +963,14 @@ async function plainAgent() {
             break;
           }
           case "task list":
-          case "task list then ask": {
+          case "task list then ask":
+          case "task list then steer": {
             // agy 1.5.27 working through a task list (measured 2026-12-10, `plan-probe.md`): the whole list
             // in an `update_steps` call (its update repeats it) before each step's tool call, its text
             // between them, and the last list before its closing words. Paced, as agy is.
+            // "task list then steer": agy is still on its first step and goes on only when a steer (a second
+            // prompt, which ends this one: `gone`) reaches it, not after a timer, so a test that answers the
+            // card late (a slow machine) still finds the turn running and the list unchanged.
             const list = (statuses) => ({ steps: [["Create a.txt", statuses[0]], ["Create b.txt", statuses[1]], ["Show both", statuses[2]]].map(([title, status]) => ({ status, title })) });
             let n = 0;
             const steps = (statuses) => {
@@ -964,6 +984,11 @@ async function plainAgent() {
             void (async () => {
               steps(["in_progress", "pending", "pending"]);
               chunk("Creating a.txt.");
+              if (scenario === "task list then steer") {
+                // Until the steer (or a cancel) ends this prompt; 30 s at most, so a test that never steers fails instead of hanging.
+                for (let waited = 0; !gone() && waited < 30_000; waited += 20) await pause(20);
+                return;
+              }
               await pause(30);
               update({ sessionUpdate: "tool_call", toolCallId: "tw1", title: "Write a.txt", kind: "edit", status: "completed" });
               await pause(30);

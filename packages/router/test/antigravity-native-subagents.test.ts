@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, eagerDelegationPrompt, WorkerBridge, type AgentRequest } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile } from "../src/providers/antigravity-cli/bindings.ts";
-import { guardDir, guardHooks } from "../src/providers/antigravity-cli/guard.ts";
+import { guardDir, guardHooks, soloGuardDir } from "../src/providers/antigravity-cli/guard.ts";
 import { NativeSubagentWatch, splitAgyModel } from "../src/providers/antigravity-cli/native-subagents.ts";
 import { workerMcpInstructions, workerMcpTools } from "../src/providers/antigravity-cli/workers.ts";
 import { startAdmin } from "../src/admin.ts";
@@ -363,6 +363,30 @@ for (const setting of [undefined, false] as const) {
     }
   });
 }
+
+test("a worker's agy (no ripple worker tools) is refused its own subagents with 'do the work yourself'; a main session keeps the text naming the tools", async () => {
+  const { adapter, pool } = rig({});
+  try {
+    assert.equal((await serve(adapter, request(workdir(), "native subagent"), { session: "s-1", agentId: "agent-9" })).status, 200);
+    const workerGuard = soloGuardDir(guardDir(home));
+    assert.deepEqual(agyLog().filter((e) => e.event === "start").map((e) => e.argv), [["acp", "--add-dir", workerGuard]]);
+    const workerHook = fs.readFileSync(path.join(workerGuard, ".agents", "hooks.json"), "utf8");
+    assert.equal(workerHook, guardHooks(process.platform, false));
+    assert.match(workerHook, /Do the work yourself\./);
+    assert.doesNotMatch(workerHook, /delegate_worker|ripple tools|delegate_workers/);
+    // The worker has no ripple MCP server to be told anything by.
+    assert.deepEqual(agyLog().find((e) => e.method === "session/new")?.mcpServers ?? [], []);
+
+    assert.equal((await serve(adapter, request(workdir(), "native subagent"), { session: "s-2" })).status, 200);
+    const starts = agyLog().filter((e) => e.event === "start").map((e) => e.argv);
+    assert.deepEqual(starts[1], ["acp", "--add-dir", guardDir(home)]);
+    const mainHook = fs.readFileSync(path.join(guardDir(home), ".agents", "hooks.json"), "utf8");
+    assert.equal(mainHook, guardHooks());
+    assert.match(mainHook, /delegate_worker/);
+  } finally {
+    await pool.close();
+  }
+});
 
 test("setting on: no guard, the call runs, agy is told it is allowed, and the panel record comes from agy's brain folder", async () => {
   const { adapter, pool, workers } = rig({ nativeSubagents: true });

@@ -7,8 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
-import { agentAliases } from "./agents.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { agentAliases, savedWorkerAgents } from "./agents.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { qualifiedModel } from "./routing.ts";
 import { chatPickerModels, pickerWindowOverride, providerModelWindow, resolvedModelWindow } from "./picker.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
@@ -31,8 +31,9 @@ export const CLI_WINDOW_MAX = 1_000_000;
  * model id is unknown silently runs on the parent session's Claude model (measured 2026-09-13 after
  * the picker ids lost their `@effort` suffix). Any such id whose base is routable is injected too.
  */
-export function agentModelIds(dirs: string[] = [path.join(os.homedir(), ".claude", "agents")]): string[] {
+export function agentModelIds(dirs: string[] = [path.join(os.homedir(), ".claude", "agents")], keepAgents: () => ReadonlySet<string> = savedWorkerAgents): string[] {
   const out = new Set<string>();
+  let kept: ReadonlySet<string> | undefined;
   for (const dir of dirs) {
     let files: string[];
     try {
@@ -45,7 +46,16 @@ export function agentModelIds(dirs: string[] = [path.join(os.homedir(), ".claude
         const head = fs.readFileSync(path.join(dir, f), "utf8").slice(0, 8192);
         // `#` carries a pinned account in a qualified id (`anthropic#3f2a9c1b:claude-opus-5-5`).
         const m = /^model:\s*['"]?([A-Za-z0-9._\/:\-#]+(?:@[a-z]+)?)/m.exec(head);
-        if (m && !isJudgeOnlyModel(m[1]!)) out.add(m[1]!);
+        if (m && !isJudgeOnlyModel(m[1]!)) {
+          // An Orchestrator model is not offered, except the worker a saved ladder rung still names
+          // (`savedWorkerAgents`): its model stays listed so Claude Code keeps running that worker on it.
+          if (isOrchestratorModel(m[1]!)) {
+            kept ??= keepAgents();
+            const name = /^name:\s*['"]?([^\s'"]+)/m.exec(head)?.[1];
+            if (!kept.has(f.slice(0, -3)) && !(name && kept.has(name))) continue;
+          }
+          out.add(m[1]!);
+        }
       } catch {
         /* unreadable: skip */
       }
@@ -72,7 +82,8 @@ export function bootstrapModels(cfg: Config, agentDirs?: string[]): ReturnType<t
   // subagent silently falls back to the parent session's Claude model.
   const aliasDir = agentDirs?.[0] ?? path.join(os.homedir(), ".claude", "agents");
   const aliases = { ...agentAliases(aliasDir), ...cfg.aliases };
-  const fromAgents = agentModelIds(agentDirs)
+  const agentIds = agentModelIds(agentDirs);
+  const fromAgents = agentIds
     .filter((id) => !known.has(id) && routable(id, { ...cfg, aliases }))
     .map((id) => {
       const [base, effort] = id.split("@");
@@ -83,7 +94,12 @@ export function bootstrapModels(cfg: Config, agentDirs?: string[]): ReturnType<t
       const window = pickerWindowOverride({ ...cfg, aliases }, base ?? id) ?? chatgptModelWindow({ ...cfg, aliases }, base ?? id) ?? named?.contextWindow ?? providerModelWindow({ ...cfg, aliases }, base ?? id);
       return { model: id, name: `${named?.name ?? base}${effort ? ` · ${effort}` : ""}`, ...(window ? { contextWindow: window } : {}) };
     });
-  return chatPickerModels({ ...cfg, aliases, cli: { ...cfg.cli, extraModels: [...cfg.cli.extraModels, ...fromAgents] } });
+  // The Orchestrator models agent files name are only the kept workers' (`agentModelIds`). Taken from
+  // the agent files, not from `fromAgents`: a model also saved in `cli.extraModels` is deduplicated out
+  // of `fromAgents` above, and would then be dropped as an Orchestrator model, leaving the worker to
+  // run on the parent session's model (red-team round 2, 2026-12-11).
+  const keepModels = new Set(agentIds.filter((id) => isOrchestratorModel(id)));
+  return chatPickerModels({ ...cfg, aliases, cli: { ...cfg.cli, extraModels: [...cfg.cli.extraModels, ...fromAgents] } }, keepModels);
 }
 
 /** Raw capacities for exactly the keys bootstrap advertises, shared with settings reconciliation. */

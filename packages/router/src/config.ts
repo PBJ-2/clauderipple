@@ -283,6 +283,12 @@ export type AntigravityCliProvider = ProviderLabel & {
    * first, and each one it starts is listed in the mod's agents panel (ARCHITECTURE §4d-iii "Native subagents").
    */
   nativeSubagents?: boolean;
+  /**
+   * Offer agy the person's Claude skills: `~/.claude/skills`, the session folder's `.claude/skills` and
+   * the skills of the plugins enabled in Claude Code, which agy lists by name and description and
+   * reads when it uses one (ARCHITECTURE §4d-iii "Claude skills"). On unless exactly `false`.
+   */
+  claudeSkills?: boolean;
 };
 
 export type CommandCodeProvider = ProviderLabel & {
@@ -1099,6 +1105,7 @@ export function validate(c: Config): string[] {
     } else if (p.type === "antigravity-cli") {
       if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli)) errors.push(`provider ${name}: cli must be a non-empty string`);
       if (p.nativeSubagents !== undefined && typeof p.nativeSubagents !== "boolean") errors.push(`provider ${name}: nativeSubagents must be true or false`);
+      if (p.claudeSkills !== undefined && typeof p.claudeSkills !== "boolean") errors.push(`provider ${name}: claudeSkills must be true or false`);
       if (p.models !== undefined) {
         if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
         // `providerFor` would turn such a model into a model wire, and this provider has none.

@@ -1,7 +1,7 @@
 // One `agy acp` process holding one Antigravity agent session (ARCHITECTURE §4d-iii).
 //
-// The agent runs unmodified: plain `agy acp` (plus the router's guard folder with `--add-dir`,
-// guard.ts), no custom agent file, no `--agent`, no `--sandbox`, and
+// The agent runs unmodified: plain `agy acp` (plus the router's guard folder and its folder of links
+// to the person's Claude skills with `--add-dir`, guard.ts and skills.ts), no custom agent file, no `--agent`, no `--sandbox`, and
 // nothing ever set in a system position (`_meta…systemPrompt`). Only user-position prompts go in.
 // The process runs in the Claude Code session's own working directory with the router's environment
 // less its credentials (`agyEnvironment`), in its own process group so a kill takes the tools it
@@ -87,6 +87,11 @@ export type StartOptions = {
    */
   guard?: string;
   /**
+   * The router's folder of links to the person's Claude skills (skills.ts), added to agy's workspace
+   * with `--add-dir` beside the guard. Absent, none are offered.
+   */
+  skills?: string;
+  /**
    * The provider allows agy's own subagents (`nativeSubagents`): started without the guard, and what
    * agy is told of delegation says so (ARCHITECTURE §4d-iii "Native subagents").
    */
@@ -158,6 +163,8 @@ export class AgySession {
   readonly turnId: string;
   /** agy's own subagents may run in this process (`StartOptions.nativeSubagents`). */
   nativeSubagents = false;
+  /** The process was started under the provider's `claudeSkills` setting being on (skills.ts); the adapter sets it. */
+  claudeSkills = false;
   /** The Claude Code session this process's turns are for, whose agents panel lists agy's own subagents. */
   owner: string | undefined;
 
@@ -232,7 +239,7 @@ export class AgySession {
     signal.throwIfAborted();
     // One process runs one turn at a time, so its id names the turn running in it (restart-wait.ts).
     const turnId = randomUUID();
-    const child = spawn(cli, options.guard ? ["acp", "--add-dir", options.guard] : ["acp"], {
+    const child = spawn(cli, ["acp", ...(options.guard ? ["--add-dir", options.guard] : []), ...(options.skills ? ["--add-dir", options.skills] : [])], {
       cwd, env: { ...env, [AGY_TURN_ENV]: turnId }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       // Its own process group (POSIX), so a kill stops the tools it started too.
       detached: process.platform !== "win32",

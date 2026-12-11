@@ -15,23 +15,38 @@ import path from "node:path";
 /** agy's tool that starts one of its own subagents (agy 1.5.28). */
 export const NATIVE_SUBAGENT_TOOL = "invoke_subagent";
 
-/** What agy is told when its subagent call is refused: our words, a tool result, never a system position. */
+/**
+ * What agy is told when its subagent call is refused: our words, a tool result, never a system
+ * position. In a session that has the ripple worker tools (a main session) it names them.
+ */
 export const NATIVE_SUBAGENT_REFUSAL =
   "Your own subagents are off in this session. Delegate through the ripple tools delegate_worker or delegate_workers, which follow the worker rules the person set. Where they are not offered, do the work yourself.";
 
-/** The router's folder for the hook, under its home. */
+/**
+ * The same refusal in a session without those tools (a worker, a compaction): naming tools it does not
+ * have sent a worker looking for them (2026-12-11), so it says only to do the work itself.
+ */
+export const NATIVE_SUBAGENT_REFUSAL_SOLO =
+  "Your own subagents are off in this session, and no tool for delegating work is offered here. Do the work yourself.";
+
+/** The router's folder for the hook, under its home: the one for a process that has the ripple worker tools. */
 export function guardDir(home: string): string {
   return path.join(home, "antigravity-agent", "guard");
+}
+
+/** The folder beside it for a process without those tools: its hook has the refusal that does not name them. */
+export function soloGuardDir(guard: string): string {
+  return path.join(path.dirname(guard), "guard-solo");
 }
 
 /**
  * The `hooks.json` that refuses `invoke_subagent`. The command prints agy's decision and nothing
  * else; it needs no interpreter (`sh -c` on POSIX, `cmd /c` on Windows, as agy runs hooks). The
  * refusal holds no character either shell treats specially (no quote of its own, `%`, `&`, `|`,
- * `<`, `>`, `^`), which the test checks.
+ * `<`, `>`, `^`), which the test checks. `workers`: the process has the ripple worker tools.
  */
-export function guardHooks(platform: NodeJS.Platform = process.platform): string {
-  const decision = JSON.stringify({ decision: "deny", reason: NATIVE_SUBAGENT_REFUSAL });
+export function guardHooks(platform: NodeJS.Platform = process.platform, workers = true): string {
+  const decision = JSON.stringify({ decision: "deny", reason: workers ? NATIVE_SUBAGENT_REFUSAL : NATIVE_SUBAGENT_REFUSAL_SOLO });
   const command = platform === "win32" ? `echo ${decision}` : `printf '%s' '${decision}'`;
   return JSON.stringify({
     "clauderipple-no-native-subagents": {
@@ -44,9 +59,9 @@ export function guardHooks(platform: NodeJS.Platform = process.platform): string
  * Write the guard folder if it is missing or differs, and return it; undefined when it cannot be
  * written (the process then starts without it, and the caller logs that once).
  */
-export function ensureGuard(dir: string, platform: NodeJS.Platform = process.platform): string | undefined {
+export function ensureGuard(dir: string, platform: NodeJS.Platform = process.platform, workers = true): string | undefined {
   const file = path.join(dir, ".agents", "hooks.json");
-  const want = guardHooks(platform);
+  const want = guardHooks(platform, workers);
   try {
     if (fs.readFileSync(file, "utf8") === want) return dir;
   } catch { /* missing: written below */ }

@@ -240,13 +240,19 @@ function isTargetProvider(provider) {
   if (provider.type !== "anthropic") return true;
   return provider.auth === "api-key" ? provider.accountPool !== true : provider.accountPool === true && provider.auth === "claude-code";
 }
+// The Antigravity agent's Orchestrator models (`agy-gemini-pro-orchestrator`, `-neon`, `-argon`) are
+// not offered, saved in the config or not (router model-policy.ts `isOrchestratorModel`, same rule).
+function isOrchestratorModel(id) {
+  const bare = String(id).slice(String(id).indexOf(":") + 1).replace(/@[a-z]+$/i, "").toLowerCase();
+  return bare.startsWith("agy-") && /(^|-)orchestrator(-|$)/.test(bare.slice(4));
+}
 function groupedModels(config) {
   const groups = [];
   for (const [name, provider] of Object.entries(config.providers || {})) {
     // A Claude API key serves its `<model>-<provider>` workers only: a bare Claude id picked here
     // would run on the app's own sign-in instead (targets.ts `bareOwners`).
     if (!isTargetProvider(provider) || (provider.type === "anthropic" && provider.auth === "api-key")) continue;
-    let models = modelsOf(provider);
+    let models = modelsOf(provider).filter((model) => !isOrchestratorModel(model.id));
     if (!models.length && provider.type === "chatgpt") models = CHATGPT_MODELS;
     if (models.length) groups.push({ name, provider, models });
   }
@@ -5156,7 +5162,9 @@ function openAntigravityCliProviderForm(options) {
   const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyAgent"), maxlength: "60" });
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
-  let foundModels = modelsOf(existing);
+  // An Orchestrator model saved earlier is not listed (the probe no longer reads it), and a save
+  // keeps it in the file as it was: the config is not edited for it.
+  let foundModels = modelsOf(existing).filter((model) => !isOrchestratorModel(model.id));
   const initialSelection = new Set(foundModels.map((model) => model.id));
   let listed = false;
   const modelArea = el("div", { class: "form-field" });
@@ -5193,12 +5201,15 @@ function openAntigravityCliProviderForm(options) {
   const pickerInput = el("input", { type: "checkbox", checked: existing ? modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id)) : true });
   // agy's own subagents (`invoke_subagent`): off unless ticked; the router refuses them while off (ARCHITECTURE §4d-iii).
   const nativeInput = el("input", { type: "checkbox", checked: Boolean(existing && existing.nativeSubagents === true) });
+  // The person's Claude skills, offered to agy: on unless saved as false (ARCHITECTURE §4d-iii "Claude skills").
+  const skillsInput = el("input", { type: "checkbox", checked: !(existing && existing.claudeSkills === false) });
   const form = el("div", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
     inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
     el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
     probeButton, result, modelArea,
     el("div", { class: "form-field" }, [el("label", { class: "check" }, [nativeInput, el("span", { text: t("providers.agyNativeSubagents") })]), el("small", { text: t("providers.agyNativeSubagentsHelp") })]),
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [skillsInput, el("span", { text: t("providers.agyClaudeSkills") })]), el("small", { text: t("providers.agyClaudeSkillsHelp") })]),
     el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
     pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
   ].filter(Boolean));
@@ -5211,8 +5222,9 @@ function openAntigravityCliProviderForm(options) {
     const providerName = existing ? options.name : uniqueName(typedName, next.providers);
     const saved = existing && (next.providers[options.name] || existing);
     const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
-    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models" && key !== "nativeSubagents")) : {};
-    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: checkedModels, ...(nativeInput.checked ? { nativeSubagents: true } : {}) };
+    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models" && key !== "nativeSubagents" && key !== "claudeSkills")) : {};
+    const unlisted = saved ? modelsOf(saved).filter((model) => isOrchestratorModel(model.id)) : [];
+    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: [...checkedModels, ...unlisted], ...(nativeInput.checked ? { nativeSubagents: true } : {}), ...(skillsInput.checked ? {} : { claudeSkills: false }) };
     applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
     applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), true);
     saveButton.disabled = true;
@@ -6342,6 +6354,8 @@ function modChoices() {
       // A pinned worker runs on one stored account: its number (the limits' "Claude n") picks the
       // account tab it is listed under, so the label stays the bare model.
       value: agent.name, label: agent.model, model: agent.model, provider: agent.provider,
+      // Kept only for a saved rung that names it (an Orchestrator model's worker): never offered anew.
+      retired: agent.retired === true,
       pinned, accountNumber: pinned && typeof agent.accountNumber === "number" ? agent.accountNumber : null, accountName: agent.account || "",
       billing: /(?::|-)free$/i.test(agent.model) ? "free" : agent.billing || (info && info.billing) || null,
       // A spent quota group lists its models under `models` while the provider still answers others.
@@ -6472,12 +6486,21 @@ function modAccountTab(group, tabs) {
 /** An allow-list key: a worker's agent name, or `general-purpose:<model>` for Claude's own. */
 function modTickKey(choice) { return choice.claude ? choice.value.replace("+", ":") : choice.value; }
 /** The models that can be ticked: every worker and Claude's own; the session's model is always there. */
-function modTickable() { return modChoices().filter((choice) => choice.value !== "general-purpose"); }
+function modTickable() { return modChoices().filter((choice) => choice.value !== "general-purpose" && !choice.retired); }
 /** Whether a model is ticked: an empty list means every model, an old provider name ticks that provider's, and a model added after the list was last written (absent from `allowKnown`) ticks on. */
 function modTicked(choice) {
   const allow = modState.settings.allow || [];
   const known = modState.settings.allowKnown || [];
   return !allow.length || allow.includes(modTickKey(choice)) || allow.includes(choice.provider) || known.length > 0 && !known.includes(modTickKey(choice));
+}
+/**
+ * What a rung's menu offers, `picked` being the value the rung already names: the session's model, and
+ * the ticked models. An unlisted pinned worker (account 1's, see modListed) is offered only where it is
+ * the pick already. A retired worker (an Orchestrator model's, kept for a saved rung) is offered only on
+ * the rung that already names it, ticked or not.
+ */
+function modPickChoices(picked) {
+  return modChoices().filter((choice) => choice.value === "general-purpose" || (choice.retired ? choice.value === picked : modTicked(choice) && (modListed(choice) || choice.value === picked)));
 }
 /**
  * Ticks one model; every model on again is stored as [], and the last one on cannot go off. A model
@@ -6566,8 +6589,7 @@ function modTwoLevelRungs(rungs) {
 /** Two menus side by side: the ticked models (one line per model and account; the session's model too), and the effort levels that model takes. */
 function modPickSelect(key, step, shown, label, onPick) {
   const picked = step ? modTargetValue(step.target) : "";
-  // An unlisted pinned worker (account 1's, see modListed) is offered only where it is the pick already.
-  const choices = modChoices().filter((choice) => choice.value === "general-purpose" || modTicked(choice) && (modListed(choice) || choice.value === picked));
+  const choices = modPickChoices(picked);
   // One read of a provider's account names for the whole menu, however many options name one.
   const named = new Map();
   const accountName = (provider, number) => {
@@ -6667,7 +6689,7 @@ function modRungRow(mode, ruleKey, rowKey, name, hintKey, steps, save) {
     ]);
   });
   const add = el("button", { type: "button", class: "btn secondary compact", "data-key": `worker-add:${mode ? mode.id : "base"}:${ruleKey}:${rowKey}`, text: t("mod.modeAddModel"), onclick: () => {
-    const choice = modChoices().find((item) => item.value !== "general-purpose" && modTicked(item) && modListed(item)) || modChoices().at(-1);
+    const choice = modChoices().find((item) => item.value !== "general-purpose" && !item.retired && modTicked(item) && modListed(item)) || modChoices().at(-1);
     save([...steps, { target: modTargetOf(choice.value), effort: modNearest("medium", modLadderOf(choice)) }]);
   } });
   return cell(el("span", { class: "cell-label strong", text: name }), el("div", { class: "rung-list" }, [el("ol", {}, rows), add]), modCap(t(hintKey)), "wide rung-row");

@@ -43,8 +43,8 @@ import type { Config, Provider, ProviderCredential, ProviderModel } from "./conf
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
 import { adminPort, headerValueProblem, homeDir, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
-import { accountDisplayName, agentRenames, generatedAgents } from "./agents.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { KEPT_WHEN_ABSENT, ModSettingsInputError, idleCompactionWanted, readModSettings, validateSettings, validateSettingsSchema, writeAutoCompactWindow, writeIdleCompaction, writeModSettings } from "./mod-settings.ts";
 import { billingOf, claudeChoices, fillLadder, ladderNeedsFill } from "../../mod/hooks/ladder.ts";
 import { latestClaudeIds, normalizeSettings, twoLevelRungs } from "../../mod/hooks/settings.ts";
@@ -908,7 +908,12 @@ export type ModOptions = {
    * A pinned worker's `accountNumber` is its account's number in the provider's `accounts`, the
    * same `n` the limits show as "Claude n"/"GPT n" (`account` + 1 there).
    */
-  agents: (ReturnType<typeof generatedAgents>[number] & { efforts: Effort[]; billing: Billing; accountNumber?: number })[];
+  /**
+   * `retired` marks an Orchestrator model's worker, kept only because a saved ladder rung names it
+   * (agents.ts `savedWorkerAgents`): the dashboard shows it on the rung that already has it and offers
+   * it nowhere else, and the ladder fill never picks it.
+   */
+  agents: (ReturnType<typeof generatedAgents>[number] & { efforts: Effort[]; billing: Billing; accountNumber?: number; retired?: true })[];
   models: { model: string; provider: string; name: string; judgeOnly: boolean }[];
   /**
    * `accounts`, only on a provider with pinned workers: its accounts numbered as the limits number
@@ -1049,10 +1054,11 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
   const credentials = deps.credentials?.() ?? {};
   const health = deps.providerHealth?.() ?? {};
   const catalog = effortLevels(cfg).providers;
-  const agents: ModOptions["agents"] = generatedAgents(cfg, deps.agentDir, undefined, deps.log, (provider) => pinnableAccountsFor(provider, homeDir())).map(a => ({
+  const agents: ModOptions["agents"] = generatedAgents(cfg, deps.agentDir, undefined, deps.log, (provider) => pinnableAccountsFor(provider, homeDir()), savedWorkerAgents(homeDir())).map(a => ({
     ...a,
     efforts: modEfforts(catalog[a.provider]?.models?.[a.model] ?? catalog[a.provider]?.default),
     billing: billingOf(cfg.providers[a.provider] as { type: string; auth?: string; preset?: string; url?: string }, a.model),
+    ...(isOrchestratorModel(a.model) ? { retired: true as const } : {}),
   }));
   const accountsOf = await numberPinnedAccounts(deps, cfg, agents, chatgpt.accounts, google);
   const now = Date.now();
@@ -1120,7 +1126,8 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       ...(accountsOf.has(name) ? { accounts: accountsOf.get(name)! } : {}),
     };
   }));
-  const models = Object.entries(cfg.providers).flatMap(([provider, p]) => (p.models ?? []).map(m => ({ model: declaredBy(m.id, cfg).length > 1 ? `${provider}:${m.id}` : m.id, provider, name: m.name ?? m.id, judgeOnly: isJudgeOnlyModel(m.id) })));
+  // The Antigravity agent's Orchestrator models are not offered, saved or not (model-policy.ts).
+  const models = Object.entries(cfg.providers).flatMap(([provider, p]) => (p.models ?? []).filter(m => !isOrchestratorModel(m.id)).map(m => ({ model: declaredBy(m.id, cfg).length > 1 ? `${provider}:${m.id}` : m.id, provider, name: m.name ?? m.id, judgeOnly: isJudgeOnlyModel(m.id) })));
   const zen = Object.values(cfg.providers).find(p => {
     if (!p.models?.some(m => isJudgeOnlyModel(m.id))) return false;
     if ("preset" in p && p.preset === "opencode-zen") return true;
@@ -1143,7 +1150,7 @@ function ladderChoices(options: ModOptions): LadderChoice[] {
   const usable = new Set(options.providers.filter(p => p.usable).map(p => p.name));
   const modelOut = (a: { provider: string; model: string }): boolean => !!options.providers.find(p => p.name === a.provider)?.models?.[a.model];
   return [
-    ...options.agents.filter(a => usable.has(a.provider) && !modelOut(a)).map(a => {
+    ...options.agents.filter(a => !a.retired && usable.has(a.provider) && !modelOut(a)).map(a => {
       const costs = (options.scores.models.find(m => m.model === a.model && m.provider === a.provider)?.variants ?? []).flatMap(v => typeof v.costPerTask === "number" ? [v.costPerTask] : []);
       return { target: { agent: a.name }, model: a.model, provider: a.provider, billing: a.billing, efforts: a.efforts, ...(costs.length ? { cost: Math.min(...costs) } : {}) };
     }),
@@ -2296,7 +2303,7 @@ async function pickerModels(deps: AdminDeps): Promise<{ models: { id: string; na
       : deps.config().cli.extraModels.map((m) => m.model));
     const seen = new Set<string>();
     const models = entries.filter((e) => {
-      if (injected.has(e.id) || seen.has(e.id) || isJudgeOnlyModel(e.id)) return false;
+      if (injected.has(e.id) || seen.has(e.id) || isJudgeOnlyModel(e.id) || isOrchestratorModel(e.id)) return false;
       seen.add(e.id);
       return true;
     });

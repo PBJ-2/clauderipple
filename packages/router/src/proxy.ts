@@ -18,6 +18,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
@@ -342,6 +343,8 @@ export type ProxyDeps = {
   antigravityAgent?: Partial<AgentTimings>;
   /** Where agy keeps its conversation databases (each turn's model calls are read there); tests inject a tmp dir. */
   agyConversations?: string;
+  /** Claude Code's config folder, where the person's skills are read from for the Antigravity agent (default `CLAUDE_CONFIG_DIR`, else `~/.claude`); tests inject a tmp dir. */
+  claudeDir?: string;
 };
 
 export type Stats = {
@@ -641,7 +644,7 @@ export class Proxy {
     this.agyBindings ??= new BindingStore(bindingsFile(this.deps.home), warn);
     let pool = this.agyPools.get(name);
     if (!pool) this.agyPools.set(name, pool = new AgyPool(this.agyBindings, { idleMs: timings.idleMs, maxIdle: timings.maxIdle }, warn));
-    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, guard: guardDir(this.deps.home), ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
+    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, guard: guardDir(this.deps.home), skills: { root: path.join(this.deps.home, "antigravity-agent", "skills"), claudeDir: this.deps.claudeDir ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) }, ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }

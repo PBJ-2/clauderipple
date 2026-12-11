@@ -13,7 +13,7 @@
 import type { CliModel, Config } from "./config.ts";
 import { resolve } from "./routing.ts";
 import { clampEffort } from "./compat.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
 
 export const BOOTSTRAP_PATHS = ["/edge-api/bootstrap", "/api/bootstrap"];
@@ -63,9 +63,13 @@ function narrowThinking(entry: ModelEntry, levels: string[]): void {
 }
 
 /** Resolve aliases/routes before advertising an entry; a chat-looking alias can target a judge. */
-export function chatPickerModels(cfg: Config): CliModel[] {
+export function chatPickerModels(cfg: Config, keepModels: ReadonlySet<string> = new Set()): CliModel[] {
   return cfg.cli.extraModels
     .filter(entry => !isJudgeOnlyModel(entry.model) && !isJudgeOnlyModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[entry.model.split("@")[0]!] ?? ""))
+    // The Antigravity agent's Orchestrator models are not offered, saved or not (model-policy.ts); only
+    // the model of a worker a saved ladder rung still names stays listed (`keepModels`, bootstrap.ts),
+    // so Claude Code still takes that worker's model.
+    .filter(entry => keepModels.has(entry.model) || (!isOrchestratorModel(entry.model) && !isOrchestratorModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[entry.model.split("@")[0]!] ?? "")))
     .map(entry => {
       // A window the operator set on this entry is the one the router advertises, catalogue or not
       // (`pickerWindowOverride`, §4 2026-10-30).
@@ -145,7 +149,7 @@ export type InjectResult = { injected: number; surfaces: { id: string; models: s
  */
 export function injectPickerModels(json: Record<string, unknown>, extra: CliModel[], contextWindow?: number, effortFor?: (model: string) => string[] | undefined): InjectResult {
   const result: InjectResult = { injected: 0, surfaces: [] };
-  extra = extra.filter(e => !isJudgeOnlyModel(e.model));
+  extra = extra.filter(e => !isJudgeOnlyModel(e.model) && !isOrchestratorModel(e.model));
   const msc = json.model_selector_config;
   if (!Array.isArray(msc) || extra.length === 0) return result;
   for (const surface of msc as Surface[]) {
