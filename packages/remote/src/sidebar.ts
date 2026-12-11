@@ -57,11 +57,17 @@ export function appGroup(row: Pick<AppDirectoryRow, "pinned" | "group">, section
   return section?.name || row.group.name || UNGROUPED;
 }
 
+/** Whether the engine or the host says a permission request is open: a registry or bridge state of waiting, an approval the host holds. */
+const approvalOpen = (s: Pick<SessionSummary, "state" | "pending" | "attention">): boolean => s.state === "waiting" || s.pending > 0 || s.attention?.reason === "permission";
+
 /**
  * A Claude app session's summary as its fresh directory row says it (phase 3, package 3; owner decision 2026-12-08):
  * the row is the word for the title, the list status (the app's mark: needs_input, failed, working, unread, idle), the
  * archive flag, the pin and the group. The phone's buckets (web/sidebar.ts sessionGroup) follow the mark:
- *   - needs_input: waiting (the app asks the person something, an approval or a question)
+ *   - needs_input: waiting where the engine or the host says a permission request is open (registry or bridge state
+ *     waiting, `pending`, a held approval); else the session keeps the state the files give and the row asks for an
+ *     answer (attention `question`): the mark also stands for the app's own question after a reply, which no approval
+ *     answers and the phone's reply does not clear (2026-12-11)
  *   - failed: error
  *   - working: running, or the main turn idle with `background` when the registry confirms only background work runs
  *     (the mark covers both, design §2: whether the main turn runs is the engine's to say, not the row's)
@@ -80,9 +86,16 @@ export function appRowSummary(s: SessionSummary, authority: AppAuthority): Sessi
   const held = s.attention;
   if (held !== undefined) out.attention = held && (held.marked || held.reason === "permission") ? held : null;
   if (mark === "unread" || s.unread !== undefined) out.unread = mark === "unread";
-  if (mark === "needs_input" || mark === "failed") {
+  if (mark === "failed" || mark === "needs_input" && approvalOpen(s)) {
     out.state = mark === "failed" ? "error" : "waiting";
     if (s.background) out.background = false;
+  } else if (mark === "needs_input") {
+    // The mark says "an approval or a question waits for the user" (list_sessions' own words), and the app also sets it
+    // for its `standingAsk`: the last reply was a question, which stays standing after the phone answered it (the app
+    // clears it only for an answer typed there), through idle and running turns alike (ccdfa6cd, 2026-12-11: bypass
+    // permissions, no approval ever asked). Without an approval the engine or the host knows of, the session is what the
+    // files say it is (a running turn runs) and the row asks for an answer; "waiting" would read as an approval.
+    out.attention = held?.marked ? held : { reason: "question", at: row.activityAt ?? s.updatedAt };
   } else if (mark === "working") {
     const main = s.state === "running" || s.state === "starting";
     const background = !!s.background && (s.state === "idle" || s.state === "stopped");
