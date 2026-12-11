@@ -172,8 +172,46 @@ a Anthropic pode dizer como uma conta é tratada, então nada aqui é uma promes
 
 ### E o Gemini com uma conta do Google?
 
-Uma chave de API do AI Studio é a opção com suporte do Google — e a segura. O login com conta
-do Google (Antigravity) é diferente: os [termos do Antigravity](https://antigravity.google/terms)
+Use o **Agente do Antigravity**. Ele roda o Gemini (e os modelos Claude que a cota do
+Antigravity oferece) pela CLI oficial do Antigravity, do Google, sem modificações, como o
+agente por trás de uma sessão da aba Code ou de um worker. Instale o Antigravity CLI na
+máquina que roda o roteador, rode `agy` uma vez nela para fazer login e depois adicione
+**Agente do Antigravity** em **Provedores** no painel. Os modelos dele aparecem no seletor
+como `agy-<model>`. O login fica dentro do `agy`: o ClaudeRipple não guarda nenhuma
+credencial do Google para isso.
+
+Isso fica dentro do que os [termos do Antigravity](https://antigravity.google/terms)
+(seção 6) permitem: envolver o agente sem modificações em outra interface pelo Agent Client
+Protocol, e chamá-lo como ferramenta ou subagente a partir de outro harness. Cada turno é
+uma mensagem para o próprio agente do Antigravity, que trabalha com o próprio prompt de
+sistema, as próprias ferramentas e o próprio loop de agente na pasta da sessão. O prompt de
+sistema e as definições de ferramentas do Claude Code não são repassados, e o Claude Code
+nunca conduz o Antigravity como um modelo puro.
+
+O que funciona em uma sessão do Gemini:
+
+- **Uma conversa só, do início ao fim.** Uma sessão da aba Code mantém a mesma conversa do
+  Antigravity através da compactação, de um reinício do roteador, do Esc e de uma troca de
+  modelo.
+- **Os cartões do Claude.** As perguntas, os pedidos de permissão, os planos e a lista de
+  tarefas do Antigravity aparecem como os próprios cartões do app do Claude. Uma mensagem
+  enviada no meio de um turno chega ao turno em andamento.
+- **Workers em segundo plano.** A sessão delega aos seus workers do ClaudeRipple pelas
+  mesmas regras do Claude e encerra o turno; cada relatório chega depois como um novo
+  turno, como acontece com os agentes em segundo plano do Claude.
+- **Algumas ferramentas do app do Claude.** Ele pode listar outras sessões e mandar
+  mensagens para elas, iniciar uma sessão, publicar ou atualizar uma página de artefato,
+  abrir um painel, e abrir ou ler uma página no navegador do app. As imagens e os arquivos
+  que ele cria abrem no app e no seu celular.
+- **Suas instruções.** O seu `CLAUDE.md` e os seus arquivos de memória são repassados a ele.
+
+Limites: o painel do iOS Simulator, clicar ou digitar no navegador do app, e as
+configurações e o gerenciamento de sessões do app não estão disponíveis para uma sessão do
+Gemini; delegue isso a um worker do Claude. Os subagentes próprios do Antigravity ficam
+desativados, a menos que você os permita nas configurações do provedor.
+
+A opção separada **Login do Antigravity** do provedor da API Gemini envia credenciais OAuth
+diretamente do roteador: os [termos do Antigravity](https://antigravity.google/terms)
 do Google (seção 6) e o [FAQ do Gemini CLI](https://geminicli.com/docs/resources/faq/)
 classificam como violação o uso dessas credenciais a partir de outro programa. Em fevereiro
 de 2026, o Google suspendeu contas usadas dessa forma — a suspensão também cortou o acesso
@@ -181,7 +219,7 @@ ao Gemini CLI e ao Code Assist — e [afirmou](https://github.com/google-gemini/
 que uma segunda violação resulta em suspensão permanente. O ClaudeRipple oferece esse login
 porque outras ferramentas oferecem e porque houve pedidos, mostra este aviso antes de
 começar e não faz nada para esconder o tráfego. Se for usar mesmo assim, use uma conta
-secundária.
+secundária; o caminho seguro é o Agente do Antigravity descrito acima.
 
 ### Posso usar várias contas do ChatGPT?
 
@@ -286,6 +324,10 @@ que você mapeia vão para o seu provedor, e todo o resto vai para a Anthropic b
 - **Claude no app Codex e no Codex CLI.** Um endpoint local compatível com OpenAI que o
   Codex trata como provedor; os modelos Claude aparecem na própria lista de modelos do
   Codex. Usa seu login atual do Claude Code ou uma chave de API da Anthropic.
+- **Gemini como agente da aba Code.** A CLI oficial do Antigravity, do Google, sem
+  modificações, roda uma sessão da aba Code ou um worker com o Gemini: uma conversa só do
+  início ao fim, os próprios cartões do Claude e workers em segundo plano. Veja
+  [as Perguntas frequentes](#e-o-gemini-com-uma-conta-do-google).
 - **Várias contas do Claude sem quebrar o cache de prompt.** Ative o rodízio de contas em um
   provedor Claude nativo, adicione assinaturas pelo painel, e cada conversa fica na conta
   que respondeu. Antes de a resposta começar, uma recusa por cota ou por autenticação passa
@@ -696,7 +738,7 @@ começa durante a troca espera um momento em vez de falhar.
 |---|---|---|---|---|
 | Assinatura do ChatGPT | backend do Codex | vários logins, trocando quando um se esgota (o login do Codex também é reaproveitado) | lida da sua assinatura (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | esforço low…max (Luna: ultra), cache de prompt 94–99% |
 | Google Gemini | API Gemini | chave de API do AI Studio, ou login com conta do Google (Antigravity, veja as Perguntas frequentes) | descoberta automática | traduzido (Messages ⇄ generateContent), thought signatures mantidas entre turnos |
-| Google Gemini | Antigravity CLI (ACP) | Login local na CLI com `agy acp --login` | descoberta automática | Respostas em streaming e chamadas de ferramentas do cliente |
+| Agente do Antigravity | Antigravity CLI oficial (`agy acp`), sem modificações | o próprio login do `agy` | `agy models`: Gemini e os modelos Claude do Antigravity, cada um como `agy-<id>` | sessões principais e workers, desativado por padrão; o trabalho é feito pelo próprio agente do Antigravity — veja as Perguntas frequentes e [§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it) |
 | Assinatura do Grok | proxy de chat da CLI do Grok | o login da CLI do Grok (`grok login`), renovado pela CLI | lida da sua assinatura (Grok 4.7, 4.7 Fast, 4.6, 4.5) | traduzido (Chat Completions), esforço low…xhigh; canal próprio da CLI, não uma API publicada ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | OpenRouter | compatível com Anthropic | chave de API | mais de 400, descoberta automática | suporte a esforço por modelo lido da API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | compatível com Anthropic | chave de API | preset | conferido com a documentação do fornecedor |

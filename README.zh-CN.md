@@ -116,7 +116,21 @@ ClaudeRipple 对 Claude 所做的事很少，而且可以核查：留在 Claude 
 
 ### 通过 Google 账号使用 Gemini 呢？
 
-AI Studio API 密钥是 Google 支持的方式，也是安全的方式。Google 账号登录（Antigravity）则不同：Google 的 [Antigravity 条款](https://antigravity.google/terms)（第 6 节）和 [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) 都明确指出，在其他程序中使用这些凭据属于违规。2026 年 2 月，Google 停用了以这种方式使用的账号——停用还连带切断了 Gemini CLI 和 Code Assist——并[表示](https://github.com/google-gemini/gemini-cli/discussions/20632) 再次违规将永久停用。ClaudeRipple 之所以提供这种登录方式，是因为其他工具也提供、且有用户提出了需求；它会在开始前显示这条警告，也不会做任何隐藏流量的处理。如果一定要用，请使用备用账号。
+请使用 **Antigravity 代理**。它通过 Google 官方的 Antigravity CLI（不做任何修改）运行 Gemini（以及 Antigravity 额度提供的 Claude 模型），作为 Code 标签页会话或 worker 背后的代理。在运行路由器的电脑上安装 Antigravity CLI，在那里运行一次 `agy` 完成登录，然后在控制面板的 **供应商** 中添加 **Antigravity 代理**。它的模型以 `agy-<model>` 的形式出现在模型选择器中。登录只保留在 `agy` 内部：ClaudeRipple 不为此持有任何 Google 凭据。
+
+这在 [Antigravity 条款](https://antigravity.google/terms)（第 6 节）允许的范围之内：通过 Agent Client Protocol 把未经修改的代理封装进另一个界面，以及在另一个运行框架中把它作为工具或子代理调用。每一轮都是发给 Antigravity 自有代理的一条消息，该代理在会话的文件夹中使用自己的系统提示词、工具和代理循环工作。Claude Code 的系统提示词和工具定义不会传给它，Claude Code 也从不把 Antigravity 当作单纯的模型来驱动。
+
+在 Gemini 会话中可以使用：
+
+- **从头到尾同一个对话。** Code 标签页会话在压缩、路由器重启、Esc 和模型切换之后，仍保持同一个 Antigravity 对话。
+- **Claude 的卡片。** Antigravity 的提问、权限请求、计划和任务列表都显示为 Claude 应用自己的卡片。在一轮进行中发送的消息会送达正在运行的这一轮。
+- **后台 worker。** 会话按照与 Claude 相同的规则把任务委派给你的 ClaudeRipple worker，然后结束这一轮；每份报告稍后作为新的一轮到达，与 Claude 的后台代理一样。
+- **部分 Claude 应用工具。** 它可以列出其他会话并向其发送消息、启动会话、发布或更新 artifact 页面、打开面板，以及在应用的浏览器中打开或读取页面。它生成的图片和文件可以在应用和手机上打开。
+- **你的指令。** 你的 `CLAUDE.md` 和记忆文件会传给它。
+
+限制：iOS Simulator 面板、在应用浏览器中点击或输入，以及应用的设置和会话管理，Gemini 会话都无法使用；请把这些交给 Claude worker。Antigravity 自身的子代理默认关闭，除非你在该供应商的设置中允许。
+
+Gemini API 供应商中另有一个 **Antigravity 登录** 选项，它会直接从路由器发送 OAuth 凭据：Google 的 [Antigravity 条款](https://antigravity.google/terms)（第 6 节）和 [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) 都明确指出，在其他程序中使用这些凭据属于违规。2026 年 2 月，Google 停用了以这种方式使用的账号——停用还连带切断了 Gemini CLI 和 Code Assist——并[表示](https://github.com/google-gemini/gemini-cli/discussions/20632) 再次违规将永久停用。ClaudeRipple 之所以提供这种登录方式，是因为其他工具也提供、且有用户提出了需求；它会在开始前显示这条警告，也不会做任何隐藏流量的处理。如果一定要用，请使用备用账号；安全的方式是上面的 Antigravity 代理。
 
 ### 能使用多个 ChatGPT 账号吗？
 
@@ -172,6 +186,7 @@ Claude Code 的系统提示词和工具描述是为 Claude 编写的，所以其
 
 - **在 Claude Desktop 和 Claude Code 中使用任意模型。** 通过你的 ChatGPT Plus/Pro 订阅使用 GPT-6 Sol / Luna / Astra 和 GPT-5.6 Terra / Sol / Luna（OpenAI 一上线新模型，当天就会出现），也可以使用 Google Gemini，或 DeepSeek、Kimi、GLM、MiniMax、Qwen、Grok、Mistral、Groq、Together、Fireworks、OpenRouter（400 多个模型）以及本地的 Ollama / LM Studio。它们可以以真实名称出现在模型选择器中，也可以映射到某个 Claude 模型名上。
 - **在 Codex 应用和 Codex CLI 中使用 Claude。** 一个本地 OpenAI 兼容端点，Codex 会把它当作供应商；Claude 模型出现在 Codex 自己的模型列表中。使用你当前的 Claude Code 登录或 Anthropic API 密钥。
+- **在 Code 标签页中把 Gemini 用作代理。** Google 官方的 Antigravity CLI（不做任何修改）使用 Gemini 运行 Code 标签页会话或 worker：从头到尾同一个对话、Claude 自己的卡片，以及后台 worker。见[常见问题](#通过-google-账号使用-gemini-呢)。
 - **多个 Claude 账号，且不破坏提示缓存。** 为原生 Claude 供应商开启账号轮换，在控制面板中添加订阅，每个对话都会留在作答的账号上。在响应开始之前，如果遇到额度或认证拒绝，该轮请求会转到下一个账号。这条原生 Claude Desktop/Code 路径与经格式转换的 Codex 入口相互独立，后者只选用一个可用的登录，不轮换账号。
 - **多个 ChatGPT 账号。** 每执行一次 `clauderipple login`（或在控制面板中点击 **+ 添加 ChatGPT 账号**）就会添加一个。某个账号达到上限时，由下一个账号接手同一请求，用尽的账号休息到其额度窗口重置为止；同一对话留在作答的账号上，以保留缓存。这覆盖 Claude Desktop 的 Code 标签页和子代理，**以及 Codex 应用和 CLI 中的 GPT**——Codex 保留自己的登录，无需退出登录即可切换到下一个账号。
 - **完整的 Claude Code 运行框架，原封不动。** 技能、钩子、MCP、`CLAUDE.md`、子代理、计划模式、手机上的 Remote Control：一样都不会被关闭。
@@ -409,7 +424,7 @@ Claude 模型会以各自的名称出现在 Codex 的模型列表中（ClaudeRip
 |---|---|---|---|---|
 | ChatGPT 订阅 | Codex 后端 | 可登录多个账号，一个用尽自动切换（也会复用 Codex 登录） | 从你的订阅读取（GPT-6 Sol、Luna、Astra、GPT-5.6 …） | 推理强度 low…max（Luna：ultra），提示缓存 94–99 % |
 | Google Gemini | Gemini API | AI Studio API 密钥，或 Google 账号登录（Antigravity，见[常见问题](#通过-google-账号使用-gemini-呢)） | 自动发现 | 格式转换（Messages ⇄ generateContent），跨轮次保留思维签名（thought signatures） |
-| Google Gemini | Antigravity CLI (ACP) | 使用 `agy acp --login` 登录本机 CLI | 自动发现 | 流式回复与客户端工具调用 |
+| Antigravity 代理 | 官方 Antigravity CLI（`agy acp`），未经修改 | `agy` 自己的登录 | `agy models`：Gemini 和 Antigravity 的 Claude 模型，各自显示为 `agy-<id>` | 主会话和 worker，默认关闭；由 Antigravity 自有代理完成工作——见[常见问题](#通过-google-账号使用-gemini-呢)和 [§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it) |
 | Grok 订阅 | Grok CLI 聊天代理 | Grok CLI 的登录（`grok login`），由 CLI 刷新 | 从你的订阅读取（Grok 4.7、4.7 Fast、4.6、4.5） | 格式转换（Chat Completions），推理强度 low…xhigh；CLI 自己的通道，不是公开 API（[§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)） |
 | OpenRouter | Anthropic 兼容 | API 密钥 | 400+，自动发现 | 从 API 读取各模型对推理强度的支持情况 |
 | DeepSeek、Kimi、Z.ai GLM、MiniMax、Qwen（国际版 / 国内版） | Anthropic 兼容 | API 密钥 | 预设 | 已对照厂商文档验证 |

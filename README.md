@@ -170,37 +170,48 @@ terms. Only Anthropic can say how an account is treated, so nothing here is a pr
 
 ### What about Gemini through a Google account?
 
-To use the account signed in to **Antigravity CLI (ACP)**, install Antigravity CLI on the
-router host and run `agy acp --login` there. In **Providers → Google Gemini**, choose
-**Antigravity CLI (ACP)**, check the connection, select a model and save. The CLI handles
-authentication. [Google’s ACP setup guide](https://antigravity.google/docs/cli/acp)
+Use the **Antigravity agent**. It runs Gemini (and the Claude models Antigravity's quota
+offers) through Google's official Antigravity CLI, unmodified, as the agent behind a Code
+tab session or behind a worker. Install Antigravity CLI on the router host, run `agy` once
+there to sign in, then add **Antigravity agent** under **Providers** in the dashboard. Its
+models appear in the picker as `agy-<model>`. The sign-in stays inside `agy`: ClaudeRipple
+holds no Google credential for it.
 
-The separate **Antigravity sign-in** option sends OAuth credentials directly from the router: Google's [Antigravity terms](https://antigravity.google/terms)
+This stays within what [Antigravity's terms](https://antigravity.google/terms) (section 6)
+allow: wrapping the unmodified agent in another interface over the Agent Client Protocol,
+and calling it as a tool or subagent from another harness. Each turn is one message to
+Antigravity's own agent, which works with its own system prompt, tools and agent loop in the
+session's folder. Claude Code's system prompt and tool definitions are not passed on, and
+Claude Code never drives Antigravity as a bare model.
+
+What works in a Gemini session:
+
+- **One conversation, start to end.** A Code tab session keeps the same Antigravity
+  conversation through compaction, a router restart, Esc and a switch between models.
+- **Claude's cards.** Antigravity's questions, permission requests, plans and task list show
+  as the Claude app's own cards. A message you send mid-turn reaches the running turn.
+- **Workers in the background.** The session delegates to your ClaudeRipple workers by the
+  same rules as Claude, then ends its turn; each report arrives later as a new turn, as
+  with Claude's background agents.
+- **Some Claude app tools.** It can list and message other sessions, start a session,
+  publish or update an artifact page, open a pane, and open or read a page in the app's
+  browser. The images and files it makes open in the app and on your phone.
+- **Your instructions.** Your `CLAUDE.md` and memory files are passed to it.
+
+Limits: the iOS Simulator panel, clicking or typing in the app's browser, and the app's
+settings and session management are not available to a Gemini session; delegate those to a
+Claude worker. Antigravity's own subagents are off unless you allow them in the provider's
+settings.
+
+The separate **Antigravity sign-in** option of the Gemini API provider sends OAuth
+credentials directly from the router: Google's [Antigravity terms](https://antigravity.google/terms)
 (section 6) and the [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) name using
 those credentials from another program as a breach. In February 2026 Google suspended
 accounts used this way — the suspension also cut off Gemini CLI and Code Assist — and
 [said](https://github.com/google-gemini/gemini-cli/discussions/20632) a second violation
 is permanent. ClaudeRipple offers the sign-in because others do and people asked, shows
 this warning before it starts, and does nothing to hide the traffic. Use a secondary
-account if you use it at all.
-
-The **Antigravity CLI (delegate)** connection is the other way round and stays within what
-those terms allow: calling Antigravity "as a tool or subagent from another harness" and
-running it headless with `agy -p`. It is off until you add it, and it is for **workers
-only**. A worker's turn is handed to one complete `agy -p` task — Antigravity's own system
-prompt, agent loop and tools, run in the worker's working directory — and its final report
-comes back as the worker's single answer, followed by `git status --short` and
-`git diff --stat` when the folder is a git repository. Claude Code never drives Antigravity
-turn by turn: its system prompt and tools are not passed on, no tool call is relayed, and the
-main session's requests are refused. The sign-in stays inside `agy` (run `agy` once on the
-router host to sign in); ClaudeRipple holds no Google credential for it and starts `agy`
-with the router's environment, so build tools work, but without the provider keys, tokens
-and other secrets it holds and without a proxy setting that points at the router. Limits:
-no streaming of the intermediate steps (the worker shows one answer when the task ends),
-and edits land directly in the worker's working directory, so give workers that change
-files worktree isolation. Antigravity's own edits and commands happen inside `agy`, so
-Claude Code's permission prompts and hooks never see them; that comes with handing a whole
-task to another agent. A SendMessage follow-up continues the same Antigravity conversation.
+account if you use it at all; the Antigravity agent above is the safe way.
 
 ### Can I use several ChatGPT accounts?
 
@@ -307,6 +318,9 @@ you map go to your provider, everything else goes to Anthropic byte for byte.
 - **Claude in the Codex app and Codex CLI.** A local OpenAI-compatible endpoint that
   Codex treats as a provider; Claude models appear in Codex's own model list. Uses
   your current Claude Code login or an Anthropic API key.
+- **Gemini as a Code tab agent.** Google's official Antigravity CLI, unmodified, runs a
+  Code tab session or a worker on Gemini: one conversation from start to end, Claude's own
+  cards, and background workers. See [the FAQ](#what-about-gemini-through-a-google-account).
 - **Multiple Claude accounts without breaking the prompt cache.** Opt a native Claude
   provider into account rotation, add subscriptions from the dashboard, and each
   conversation stays on the account that answered. Before the response starts, a
@@ -725,8 +739,7 @@ provider you configured is available the same way.
 |---|---|---|---|---|
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
-| Google Gemini | Antigravity CLI (ACP) | Local CLI login with `agy acp --login` | discovered | Streamed replies and client tool calls |
-| Antigravity CLI (delegate) | official `agy` CLI, one headless task per worker turn | `agy`'s own sign-in | `agy models`, Gemini and Antigravity's Claude models, each as `agy-<id>` (one worker per model, effort variants as levels) | workers only, off by default; not a model wire — see the FAQ and [§4d-iii](docs/ARCHITECTURE.md#4d-iii-antigravity-cli-delegate-implemented-2026-12-07) |
+| Antigravity agent | official Antigravity CLI (`agy acp`), unmodified | `agy`'s own sign-in | `agy models`: Gemini and Antigravity's Claude models, each as `agy-<id>` | main sessions and workers, off by default; Antigravity's own agent does the work — see the FAQ and [§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it) |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | Command Code | Command Code Provider API (CLI-login modes optional) | Studio API key (or `COMMAND_CODE_API_KEY`); the opt-in modes use `commandcode login` | discovered from `/provider/v1/models` (CLI modes: `commandcode --list-models`) | client tools, per-model effort; in the CLI-login modes, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-provider-api--opt-in-cli-keycli-updated-2026-12-02)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |

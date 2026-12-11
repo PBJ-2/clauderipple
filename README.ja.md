@@ -115,7 +115,21 @@ ClaudeRippleがClaudeに対して行うことは限定的で、検証も可能�
 
 ### Googleアカウント経由のGeminiはどうですか？
 
-AI StudioのAPIキーはGoogleがサポートしている方法であり、安全な方法です。Googleアカウントでのログイン（Antigravity）は事情が異なります。Googleの[Antigravity利用規約](https://antigravity.google/terms)（第6条）と[Gemini CLIのFAQ](https://geminicli.com/docs/resources/faq/)は、これらの認証情報を別のプログラムから使うことを違反と明記しています。2026年2月、Googleはこの方法で使われていたアカウントを停止し（停止によってGemini CLIとCode Assistも使えなくなりました）、2度目の違反は永久停止になると[表明しています](https://github.com/google-gemini/gemini-cli/discussions/20632)。ClaudeRippleは、ほかのツールも提供していて要望もあったためこのログインを用意していますが、開始前にこの警告を表示し、通信を隠すようなことは一切しません。使う場合は、サブアカウントを使ってください。
+**Antigravityエージェント**を使ってください。Googleの公式Antigravity CLIを改変せずにそのまま使い、CodeタブのセッションやワーカーのエージェントとしてGemini（およびAntigravityの利用枠で使えるClaudeモデル）を動かします。ルーターを実行するコンピュータにAntigravity CLIをインストールし、そこで`agy`を一度実行してログインしてから、ダッシュボードの**プロバイダー**で**Antigravityエージェント**を追加します。モデルはピッカーに`agy-<model>`として表示されます。ログイン情報は`agy`の中にとどまり、ClaudeRippleはそのためのGoogleの認証情報を一切保持しません。
+
+これは[Antigravityの利用規約](https://antigravity.google/terms)（第6条）が認める範囲内です。規約は、改変していないエージェントをAgent Client Protocol経由で別のインターフェースに組み込むことと、別のハーネスからツールやサブエージェントとして呼び出すことを認めています。各ターンはAntigravity自身のエージェントへの1通のメッセージで、そのエージェントがセッションのフォルダで、自身のシステムプロンプト、ツール、エージェントループを使って作業します。Claude Codeのシステムプロンプトとツール定義は渡されず、Claude CodeがAntigravityを素のモデルとして動かすこともありません。
+
+Geminiセッションでできること：
+
+- **最初から最後まで1つの会話**。Codeタブのセッションは、コンパクション、ルーターの再起動、Esc、モデルの切り替えを経ても、同じAntigravityの会話を続けます。
+- **Claudeのカード**。Antigravityの質問、権限のリクエスト、プラン、タスクリストが、Claudeアプリ自身のカードとして表示されます。ターンの途中で送ったメッセージは、実行中のターンに届きます。
+- **バックグラウンドのワーカー**。セッションはClaudeと同じルールでClaudeRippleのワーカーに作業を任せ、ターンを終えます。各報告は、Claudeのバックグラウンドエージェントと同じように、あとから新しいターンとして届きます。
+- **Claudeアプリのツールの一部**。ほかのセッションの一覧表示とメッセージの送信、セッションの開始、アーティファクトページの公開と更新、ペインを開くこと、アプリのブラウザでページを開いたり読んだりすることができます。作成した画像やファイルは、アプリとスマートフォンで開けます。
+- **あなたの指示**。`CLAUDE.md`とメモリファイルが渡されます。
+
+制限：iOS Simulatorパネル、アプリのブラウザでのクリックや入力、アプリの設定とセッション管理は、Geminiセッションでは使えません。これらはClaudeのワーカーに任せてください。Antigravity自身のサブエージェントは、プロバイダーの設定で許可しない限りオフです。
+
+Gemini APIプロバイダーにある別の選択肢、**Antigravityログイン**は、ルーターからOAuth認証情報を直接送ります。Googleの[Antigravity利用規約](https://antigravity.google/terms)（第6条）と[Gemini CLIのFAQ](https://geminicli.com/docs/resources/faq/)は、これらの認証情報を別のプログラムから使うことを違反と明記しています。2026年2月、Googleはこの方法で使われていたアカウントを停止し（停止によってGemini CLIとCode Assistも使えなくなりました）、2度目の違反は永久停止になると[表明しています](https://github.com/google-gemini/gemini-cli/discussions/20632)。ClaudeRippleは、ほかのツールも提供していて要望もあったためこのログインを用意していますが、開始前にこの警告を表示し、通信を隠すようなことは一切しません。使う場合は、サブアカウントを使ってください。安全な方法は、上のAntigravityエージェントです。
 
 ### ChatGPTアカウントを複数使えますか？
 
@@ -171,6 +185,7 @@ Claude Codeのシステムプロンプトとツールの説明はClaude向けに
 
 - **Claude DesktopとClaude Codeで、あらゆるモデルを**。ChatGPT Plus/Proのサブスクリプションで使えるGPT-6 Sol / Luna / AstraとGPT-5.6 Terra / Sol / Luna（OpenAIが新しいモデルを提供したその日に表示されます）、Google Gemini、あるいはDeepSeek、Kimi、GLM、MiniMax、Qwen、Grok、Mistral、Groq、Together、Fireworks、OpenRouter（400以上のモデル）、ローカルのOllama / LM Studio。ピッカーに実際の名前で表示することも、Claudeの名前にマッピングすることもできます。
 - **CodexアプリとCodex CLIでClaudeを**。Codexがプロバイダーとして扱うローカルのOpenAI互換エンドポイントです。ClaudeのモデルがCodex自身のモデル一覧に表示されます。現在のClaude CodeのログインかAnthropicのAPIキーを使います。
+- **CodeタブのエージェントとしてGeminiを**。Googleの公式Antigravity CLIを改変せずにそのまま使い、CodeタブのセッションやワーカーをGeminiで動かします。最初から最後まで1つの会話が続き、Claude自身のカードとバックグラウンドのワーカーも使えます。[よくある質問](#googleアカウント経由のgeminiはどうですか)を参照してください。
 - **プロンプトキャッシュを壊さずに複数のClaudeアカウントを使う**。ネイティブのClaudeプロバイダーでアカウントローテーションを有効にし、ダッシュボードからサブスクリプションを追加すると、各会話は応答したアカウントで続きます。応答が始まる前にクォータや認証で拒否された場合、そのターンは次のアカウントに移ります。このネイティブなClaude Desktop/Codeの経路は、変換を挟むCodex向けの受信エンドポイントとは別物です。Codex側は利用可能なログインを1つ選んで使い、アカウントのローテーションはしません。
 - **複数のChatGPTアカウント**。`clauderipple login`を実行する（またはダッシュボードで **+ ChatGPTアカウントを追加** を押す）たびに1つ追加されます。アカウントが上限に達すると、同じリクエストを次のアカウントが引き継ぎ、上限に達したアカウントは制限期間がリセットされるまで休止します。会話はキャッシュを保つため、応答したアカウントで続きます。対象はClaude DesktopのCodeタブとサブエージェント、**そしてCodexアプリとCLIのGPT**です。Codexは自身のログインを保ったまま、ログアウトせずに次のアカウントへ移ります。
 - **Claude Codeのハーネスには手を加えません**。スキル、フック、MCP、`CLAUDE.md`、サブエージェント、プランモード、スマホからのRemote Control。何もオフになりません。
@@ -412,7 +427,7 @@ ClaudeのモデルはCodexのモデル一覧にそれぞれの名前で表示さ
 |---|---|---|---|---|
 | ChatGPTサブスクリプション | Codexバックエンド | 複数ログイン、上限で自動切り替え（Codexのログインも再利用） | サブスクリプションから取得（GPT-6 Sol、Luna、Astra、GPT-5.6 …） | 推論強度 low…max（Lunaはultra）、プロンプトキャッシュ 94–99 % |
 | Google Gemini | Gemini API | AI StudioのAPIキー、またはGoogleアカウントでのログイン（Antigravity、FAQ参照） | 自動検出 | 変換（Messages ⇄ generateContent）、thought signatureをターン間で保持 |
-| Google Gemini | Antigravity CLI (ACP) | `agy acp --login` でローカル CLI にログイン | 自動検出 | ストリーミング応答とクライアント側のツール呼び出し |
+| Antigravityエージェント | 公式のAntigravity CLI（`agy acp`）、改変なし | `agy`自身のログイン | `agy models`：GeminiとAntigravityのClaudeモデル、それぞれ`agy-<id>`として | メインセッションとワーカー、デフォルトはオフ。作業はAntigravity自身のエージェントが行う — FAQと[§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it)を参照 |
 | Grokサブスクリプション | Grok CLIのチャットプロキシ | Grok CLIのログイン（`grok login`）、更新はCLIが行う | サブスクリプションから取得（Grok 4.7、4.7 Fast、4.6、4.5） | 変換（Chat Completions）、推論強度 low…xhigh。公開APIではなくCLI専用の経路（[§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)） |
 | OpenRouter | Anthropic互換 | APIキー | 400以上、自動検出 | モデルごとの推論強度への対応をAPIから取得 |
 | DeepSeek、Kimi、Z.ai GLM、MiniMax、Qwen（国際版 / 中国版） | Anthropic互換 | APIキー | プリセット | ベンダーのドキュメントで確認済み |

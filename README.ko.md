@@ -150,16 +150,41 @@ ClaudeRipple이 Claude에 하는 일은 작고 확인할 수 있습니다. Claud
 
 ### Gemini를 Google 계정으로 쓰면요?
 
-**Antigravity CLI (ACP)**로 연결하려면 라우터를 실행하는 컴퓨터에 Antigravity CLI를 설치하고
-터미널에서 `agy acp --login`으로 로그인하세요. **프로바이더 → Google Gemini → Antigravity CLI (ACP)**에서
-연결을 확인한 뒤 모델을 선택해 저장하면 됩니다. 인증은 CLI가 처리합니다. [Google ACP 설정 가이드](https://antigravity.google/docs/cli/acp)
+**Antigravity 에이전트**를 사용해 주세요. Google의 공식 Antigravity CLI를 수정 없이 그대로 이용해 Code 탭 세션이나
+워커의 에이전트로 Gemini(그리고 Antigravity 할당량으로 제공되는 Claude 모델)를 실행합니다. 라우터를 실행하는 컴퓨터에
+Antigravity CLI를 설치하고, 그 컴퓨터에서 `agy`를 한 번 실행해 로그인한 뒤 대시보드의 **프로바이더**에서
+**Antigravity 에이전트**를 추가해 주세요. 모델은 피커에 `agy-<model>` 형태로 표시됩니다. 로그인 정보는 `agy`에만
+저장되며, ClaudeRipple은 이 연결을 위한 Google 자격증명을 보관하지 않습니다.
 
-별도 옵션인 **Antigravity 로그인**을 선택하면 라우터가 OAuth 토큰을 직접 전송합니다.
+이 방식은 [Antigravity 약관](https://antigravity.google/terms) 6조가 허용하는 범위 안에 있습니다. 약관은 수정하지 않은
+에이전트를 Agent Client Protocol을 통해 다른 인터페이스로 감싸서 사용하는 것과, 다른 하네스에서 도구나 서브에이전트로 호출하는 것을
+허용합니다. 각 턴은 Antigravity 자체 에이전트에 보내는 메시지 하나이며, 그 에이전트는 세션 폴더에서 자체 시스템 프롬프트와
+도구, 에이전트 루프로 작업합니다. Claude Code의 시스템 프롬프트와 도구 정의는 전달되지 않으며, Claude Code가 Antigravity를
+에이전트 없이 모델로만 호출하는 일도 없습니다.
+
+Gemini 세션에서 할 수 있는 것은 다음과 같습니다.
+
+- **처음부터 끝까지 한 대화.** 대화를 압축하거나 라우터를 재시작해도, Esc를 누르거나 모델을 전환해도 Code 탭 세션은
+  같은 Antigravity 대화를 이어갑니다.
+- **Claude 카드.** Antigravity의 질문, 권한 요청, 계획, 작업 목록이 Claude 앱 자체 카드로 표시됩니다. 턴이 진행되는
+  도중에 보낸 메시지는 현재 턴에 전달됩니다.
+- **백그라운드 워커.** Gemini 세션도 Claude와 같은 규칙으로 ClaudeRipple 워커에게 작업을 맡긴 뒤 턴을 끝냅니다.
+  워커의 작업 보고는 Claude의 백그라운드 에이전트처럼 나중에 새 턴으로 도착합니다.
+- **일부 Claude 앱 도구.** 다른 세션 목록을 확인해 메시지를 보내거나 새 세션을 시작할 수 있고, 아티팩트 페이지를
+  게시하거나 수정할 수도 있습니다. 패널을 열고 앱 브라우저에서 페이지를 열어 읽을 수 있으며, 생성한 이미지와 파일은
+  앱과 휴대폰에서 열 수 있습니다.
+- **지침 파일.** `CLAUDE.md`와 메모리 파일이 함께 전달됩니다.
+
+제한: Gemini 세션에서는 iOS Simulator 패널을 사용할 수 없고, 앱 브라우저에서 클릭하거나 입력할 수 없습니다. 앱 설정과
+세션 관리도 지원하지 않습니다. 이런 작업은 Claude 워커에게 맡겨 주세요. Antigravity 자체 서브에이전트는 프로바이더 설정에서 허용하기 전까지
+비활성화되어 있습니다.
+
+Gemini API 프로바이더의 별도 옵션인 **Antigravity 로그인**을 선택하면 라우터가 OAuth 토큰을 직접 전송합니다.
 Google [Antigravity 약관](https://antigravity.google/terms) 6조와 [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/)는
 그 로그인 정보를 다른 프로그램에서 쓰는 것을 위반으로 명시합니다. Google은 2026년 2월 이렇게 쓰인 계정을 정지했고(정지되면
 Gemini CLI와 Code Assist도 막혔습니다), [2차 위반은 영구 정지](https://github.com/google-gemini/gemini-cli/discussions/20632)라고
 밝혔습니다. ClaudeRipple은 다른 도구들도 제공하고 요청이 있어 이 로그인을 넣었으며, 시작 전에 이 경고를 보여 주고 트래픽을
-숨기는 일은 하지 않습니다. 쓰신다면 주 계정이 아닌 계정을 쓰세요.
+숨기는 일은 하지 않습니다. 쓰신다면 주 계정이 아닌 계정을 쓰세요. 안전하게 이용하려면 위의 Antigravity 에이전트를 사용해 주세요.
 
 ### ChatGPT 계정을 여러 개 쓸 수 있나요?
 
@@ -241,6 +266,9 @@ ClaudeRipple은 Claude Code 프로세스만 신뢰하는 작은 HTTPS 프록시�
   로컬 Ollama / LM Studio를. 피커에 실제 이름으로 띄우거나, Claude 이름에 매핑해서.
 - **Codex 앱과 Codex CLI에서 Claude를.** Codex가 프로바이더로 인식하는 로컬 OpenAI 호환 엔드포인트. Claude 모델이
   Codex 자체 모델 목록에 뜹니다. 현재 Claude Code 로그인이나 Anthropic API 키를 씁니다.
+- **Code 탭 에이전트로 Gemini 사용.** Google의 공식 Antigravity CLI를 수정 없이 그대로 이용해 Code 탭 세션이나 워커를
+  Gemini로 실행합니다. 처음부터 끝까지 한 대화로 이어지며, Claude 자체 카드와 백그라운드 워커도 그대로 사용할 수 있습니다.
+  [자주 묻는 질문](#gemini를-google-계정으로-쓰면요)을 확인해 주세요.
 - **프롬프트 캐시를 깨지 않는 Claude 다계정.** 네이티브 Claude 프로바이더에서 계정 자동 전환을 켜고 대시보드로
   구독 계정을 추가하면, 대화마다 답한 계정에 고정됩니다. 응답이 시작되기 전 한도·인증 거부가 오면 같은 요청을
   다음 계정으로 넘깁니다. 이 Claude Desktop/Code 원형 경로는 번역을 거치는 Codex 입구와 별개이며, Codex 쪽은
@@ -574,7 +602,7 @@ Anthropic API 키로 갑니다. 구독 로그인 재사용은 Anthropic 약관�
 |---|---|---|---|---|
 | ChatGPT 구독 | Codex 백엔드 | 로그인 여러 개, 한도 차면 자동 전환(Codex 로그인도 재사용) | 구독에서 자동으로 읽음(GPT-6 Sol·Luna·Astra, GPT-5.6 …) | 추론 강도 low…max(Luna는 ultra), 프롬프트 캐시 94~99 % |
 | Google Gemini | Gemini API | AI Studio API 키, 또는 Google 계정 로그인(Antigravity, 위 FAQ 참고) | 자동 검색 | 번역(Messages ⇄ generateContent), 턴 사이 thought signature 유지 |
-| Google Gemini | Antigravity CLI (ACP) | `agy acp --login`으로 로컬 CLI 로그인 | 자동 검색 | 응답 스트리밍과 클라이언트 도구 호출 |
+| Antigravity 에이전트 | 공식 Antigravity CLI(`agy acp`), 수정 없이 사용 | `agy` 자체 로그인 | `agy models`: Gemini와 Antigravity의 Claude 모델, 각각 `agy-<id>`로 표시 | 메인 세션과 워커, 기본값은 비활성화. 작업은 Antigravity 자체 에이전트가 수행 — 위 FAQ와 [§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it) 참고 |
 | Grok 구독 | Grok CLI 채팅 프록시 | Grok CLI 로그인(`grok login`), 갱신은 CLI가 함 | 구독에서 자동으로 읽음(Grok 4.7, 4.7 Fast, 4.6, 4.5) | 번역(Chat Completions), 추론 강도 low…xhigh. 공개 API가 아닌 CLI 전용 채널([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
 | OpenRouter | Anthropic 호환 | API 키 | 400+, 자동 검색 | 모델별 추론 강도 지원을 API에서 읽음 |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen(국제/중국) | Anthropic 호환 | API 키 | 프리셋 | 벤더 공식 문서로 확인 |
