@@ -31,6 +31,7 @@
    "session.messages",
    "session.model",
    "session.root",
+   "session.surfaces",
    "session.usage",
    "settings.read",
    "state.get",
@@ -277,6 +278,12 @@
    "role": "both",
    "members": {
     "()": "() => Promise<string>"
+   }
+  },
+  "$.session.surfaces": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<RenderSurface[]>"
    }
   },
   "$.session.usage": {
