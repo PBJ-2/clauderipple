@@ -525,7 +525,7 @@ async function toggleLog($: EngineInterface): Promise<boolean> {
   if (open) await $.ui.close({ id: LOG_PANE })
   else {
     // The surface may decline to draw the pane; say why rather than doing nothing on a press.
-    const opened = await $.ui.open({ id: LOG_PANE, title: t(language, 'commands.logTitle') })
+    const opened = await $.ui.open({ id: LOG_PANE, title: t(language, 'commands.logTitle'), focus: true })
     if (!opened.isPlaced) {
       const why = 'reason' in opened && opened.reason ? String(opened.reason) : 'not placed'
       $.ui.toast(t(language, 'toasts.logNotPlaced', { reason: why }))
@@ -540,7 +540,7 @@ async function toggleAgents($: EngineInterface): Promise<void> {
   const language = await read($, lang)
   const open = (await $.ui.panes()).some(p => p.id === AGENTS_PANE)
   if (open) await $.ui.close({ id: AGENTS_PANE })
-  else await $.ui.open({ id: AGENTS_PANE, title: t(language, 'commands.agentsTitle') })
+  else await $.ui.open({ id: AGENTS_PANE, title: t(language, 'commands.agentsTitle'), focus: true })
   await syncPanes($)
 }
 /**
@@ -597,7 +597,9 @@ async function toggleLimits($: EngineInterface): Promise<void> {
   if ((await $.ui.panes()).some(p => p.id === LIMITS_PANE)) await $.ui.close({ id: LIMITS_PANE })
   else {
     await Promise.all([refreshLimits($), refreshCost($, true)])
-    await $.ui.open({ id: LIMITS_PANE, title: t(language, 'commands.limitsTitle') })
+    // focus asks the app to bring the pane to the front: opened beside a file tab, it was seated behind
+    // it (owner, 2026-12-11); a refused focus costs nothing.
+    await $.ui.open({ id: LIMITS_PANE, title: t(language, 'commands.limitsTitle'), focus: true })
   }
 }
 /**
