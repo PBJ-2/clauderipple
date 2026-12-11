@@ -1578,6 +1578,7 @@ async function plainAgent() {
           }
           case "delegate worker":
           case "delegate workers":
+          case "delegate workers then link":
           case "delegate plan": {
             const server = current.mcpServers?.[0];
             if (!server?.url) {
@@ -1609,7 +1610,7 @@ async function plainAgent() {
                 if (scenario === "delegate plan") {
                   editPerm = await askPerm({ toolCallId: "e1", title: "Write secret.txt", kind: "edit" });
                 }
-                const toolName = scenario === "delegate workers" ? "delegate_workers" : "delegate_worker";
+                const toolName = scenario.startsWith("delegate workers") ? "delegate_workers" : "delegate_worker";
                 // An MCP tool's permission request as agy 1.5.27 sends it (mcp-permission-shape.log).
                 const mcp = { Arguments: {}, ServerName: "ripple", ToolName: toolName };
                 const workerPerm = await askPerm({
@@ -1630,12 +1631,19 @@ async function plainAgent() {
                 await rpc("initialize", {});
                 const listed = await rpc("tools/list", {});
                 const toolNames = (listed.result?.tools ?? []).map((t) => t.name).join(",");
-                const callArgs = scenario === "delegate workers"
+                const callArgs = scenario.startsWith("delegate workers")
                   ? { workers: [{ description: "UI check", task: "Check UI", tier: "light", domain: "ui" }, { description: "API check", task: "Check API", tier: "hard", domain: "backend" }] }
                   : { description: "Review patch", task: "Inspect diff", tier: "standard", domain: "review" };
                 const called = await rpc("tools/call", { name: toolName, arguments: callArgs });
                 const text = called.result?.content?.[0]?.text ?? "";
                 chunk(`${editPerm ? `edit=${editPerm} ` : ""}tools=${toolNames} isError=${Boolean(called.result?.isError)} :: ${text}`);
+                if (scenario === "delegate workers then link") {
+                  // The answer that follows the delegation links a report agy wrote in its brain folder (2026-12-11, saju-app).
+                  const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+                  fs.mkdirSync(dir, { recursive: true });
+                  fs.writeFileSync(path.join(dir, "report_v8.md"), "REPORT-V8");
+                  chunk(`\nThe report: [report_v8.md](file://${path.join(dir, "report_v8.md")}#L1-L2) and also [again](${path.join(dir, "report_v8.md")}).`);
+                }
                 done({ inputTokens: 20, outputTokens: 10 });
               } catch (err) {
                 chunk(`MCP_ERR:${err instanceof Error ? err.message : String(err)}`);

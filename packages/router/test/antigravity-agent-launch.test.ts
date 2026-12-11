@@ -242,6 +242,45 @@ test("delegate in a main session: the response ends on Claude Code's own Agent c
   }
 });
 
+test("agy's answers link its brain-folder files as copies in the session's scratchpad, also when Claude Code's environment text comes in a system message with a tool block beside it, before the card and after its result (2026-12-11, session 889cd9d9: every answer stayed a brain-folder link)", async () => {
+  const cwd = workdir();
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(root, "scratch-")));
+  const brain = path.join(root, `brain-${++counter}`);
+  fs.mkdirSync(brain);
+  process.env.RIPPLE_TEST_AGY_BRAIN = brain;
+  const r = rig();
+  try {
+    // As Claude Code 2.1.341 sent it after the session's compaction (recorded 2026-12-11): the scratchpad is
+    // named only by one `system` message after the person's, which holds the notice of the tools that just
+    // became available, the environment, and a `tool_addition` block (a tool's definition), which is no text.
+    const envMessage = { role: "system", content: [
+      { type: "text", text: `The following tools just became available and are ready to use:\nReadNotifications\n\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${cwd}\n - Scratchpad directory: ${scratch} — always use it for temporary files\n\nYou are powered by the model agy-gemini-4-neon.` },
+      { type: "tool_addition", tool: { type: "tool_definition", definition: { name: "ReadNotifications", description: "Read notifications.", input_schema: { type: "object", properties: {} } } } },
+    ] };
+    const make = (messages: unknown[]): Record<string, unknown> => request(cwd, messages);
+    // A conversation already going: this turn continues its agy session warm, as the live one did.
+    const hello = await serve(r.adapter, make([user("hello"), TYPES, envMessage]));
+    assert.equal(hello.status, 200, hello.text);
+    const first = [user("hello"), TYPES, assistant(answer(hello.text)), user("delegate workers then link"), envMessage];
+    const card = await serve(r.adapter, make(first));
+    assert.match(card.outcome.note ?? "", /continuing warm session/);
+    const uses = toolUses(card.text);
+    assert.equal(uses.length, 2, "the Agent calls");
+    const rest = await serve(r.adapter, make([...first, cardMessage(card.text), results([{ id: uses[0]!.id, text: launched("aUI0000000000001") }, { id: uses[1]!.id, text: launched("aAPI000000000002") }])]));
+    assert.equal(rest.status, 200, rest.text);
+    assert.match(rest.outcome.note ?? "", /after agy's workers started/);
+    const said = answer(rest.text);
+    const copy = path.join(scratch, "agy-deliverables", "report_v8.md");
+    assert.ok(!said.includes(`](file://${brain}`) && !said.includes(`](${brain}`), `no link into agy's brain folder is left: ${said}`);
+    assert.ok(said.includes(`[report_v8.md](${copy}#L1-L2`), `the file:// link points at the copy: ${said}`);
+    assert.ok(said.includes(`[again](${copy} `), `the plain path link too: ${said}`);
+    assert.equal(fs.readFileSync(copy, "utf8"), "REPORT-V8");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await r.close();
+  }
+});
+
 test("an agent waiting on background work of its own is told as paused, not finished; its later finish is told too, by its agent id alone", async () => {
   const cwd = workdir();
   const r = rig();

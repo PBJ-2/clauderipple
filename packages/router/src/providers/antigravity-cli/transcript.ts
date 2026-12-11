@@ -113,8 +113,12 @@ const ENVIRONMENT_MESSAGE = /(?:^|\n)[ \t]*# Environment[ \t]*\r?\n\s*You have b
 export function isContextMessage(message: unknown): boolean {
   const m = message as Message | null;
   if (!m || m.role !== "system") return false;
-  const blocks = blocksOf(m.content);
-  if (!blocks.length || blocks.some((block) => block.type !== "text")) return false;
+  // Claude Code's own message may carry blocks that are no text beside its text (a `tool_addition`, a tool's
+  // definition that just became available: seen 2026-12-11 after a compaction, in the one message that held the
+  // environment, scratchpad included). They carry no environment text and are left out; with none, it is no
+  // block. Rejecting the message for them lost the scratchpad and the folder from that session's every request.
+  const blocks = blocksOf(m.content).filter((block) => block.type === "text");
+  if (!blocks.length) return false;
   const text = blocks.map((block) => (typeof block.text === "string" ? withoutReminders(block.text) : "")).join("\n").trim();
   return ENVIRONMENT_MESSAGE.test(text);
 }
