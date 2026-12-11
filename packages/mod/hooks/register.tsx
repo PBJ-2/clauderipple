@@ -508,6 +508,21 @@ async function rememberAsked($: EngineInterface, level: Pick['asked']): Promise<
   } catch (error) { await report($, 'asked effort store', error) }
 }
 
+/** The panes whose side-panel seat was told this session (reset at session.start). */
+const seatTold = new Set<string>()
+/**
+ * In the Claude desktop app a pane opened beside a file tab is seated behind it as a tab in the
+ * panel's list, and the app refuses `focus` (owner, 2026-12-11). Said once per pane per session,
+ * and only where the desktop app draws: a terminal has no side panel tabs.
+ */
+async function tellSeat($: EngineInterface, pane: string, title: string, language: Lang): Promise<void> {
+  if (seatTold.has(pane)) return
+  try {
+    if (!(await $.session.surfaces()).includes('desktop')) return
+  } catch { return }
+  seatTold.add(pane)
+  $.ui.toast(t(language, 'toasts.paneSeat', { panel: title }))
+}
 // The engine's pane list is authoritative: a reload can close panes without sending ui.close.
 async function isLogUp($: EngineInterface): Promise<boolean> {
   return (await $.ui.panes()).some(p => p.id === LOG_PANE)
@@ -530,7 +545,7 @@ async function toggleLog($: EngineInterface): Promise<boolean> {
       const why = 'reason' in opened && opened.reason ? String(opened.reason) : 'not placed'
       $.ui.toast(t(language, 'toasts.logNotPlaced', { reason: why }))
       await report($, 'log pane', why)
-    }
+    } else await tellSeat($, LOG_PANE, t(language, 'band.log'), language) // the band's name ("로그"); the pane's title is the product name
   }
   await syncPanes($)
   if (!open) await refreshRouter($)
@@ -540,7 +555,11 @@ async function toggleAgents($: EngineInterface): Promise<void> {
   const language = await read($, lang)
   const open = (await $.ui.panes()).some(p => p.id === AGENTS_PANE)
   if (open) await $.ui.close({ id: AGENTS_PANE })
-  else await $.ui.open({ id: AGENTS_PANE, title: t(language, 'commands.agentsTitle'), focus: true })
+  else {
+    const title = t(language, 'commands.agentsTitle')
+    const opened = await $.ui.open({ id: AGENTS_PANE, title, focus: true })
+    if (opened.isPlaced) await tellSeat($, AGENTS_PANE, title, language)
+  }
   await syncPanes($)
 }
 /**
@@ -599,7 +618,9 @@ async function toggleLimits($: EngineInterface): Promise<void> {
     await Promise.all([refreshLimits($), refreshCost($, true)])
     // focus asks the app to bring the pane to the front: opened beside a file tab, it was seated behind
     // it (owner, 2026-12-11); a refused focus costs nothing.
-    await $.ui.open({ id: LIMITS_PANE, title: t(language, 'commands.limitsTitle'), focus: true })
+    const title = t(language, 'commands.limitsTitle')
+    const opened = await $.ui.open({ id: LIMITS_PANE, title, focus: true })
+    if (opened.isPlaced) await tellSeat($, LIMITS_PANE, title, language)
   }
 }
 /**
@@ -3470,6 +3491,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
     jevBlips = 0
+    seatTold.clear()
     try {
       // A failure here must not cost the commands: without them there is no /ripple to look with.
       try { await loadSettings($); await $.ui.status(undefined) }

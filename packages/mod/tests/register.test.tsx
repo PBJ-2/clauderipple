@@ -1405,6 +1405,49 @@ test('the limits row opens the limits pane, which says when each window resets',
   await ui.unmount()
 })
 
+// 2026-12-11: beside a file tab the app seats a mod pane behind it as a background tab and refuses
+// focus, so the first open of the limits, agents and log panes says where it went, once per session.
+test('the first open of a side pane on the desktop app says where it went, once, and a close says nothing', async ($, on) => {
+  const b = boundaries(on, { language: 'en', extras: ['limits'] })
+  const limits = { providers: [{ provider: 'claude', type: 'anthropic', title: 'Claude', accounts: [{ account: 0, at: NOW, windows: [
+    { kind: 'five_hour', used_percent: 28, window_minutes: 300, reset_at: (NOW + 2 * 3_600_000) / 1000 },
+  ] }] }] }
+  on('http.fetch', ($, e, next) => {
+    if (e.url.endsWith('/api/mod-settings')) return next(e)
+    return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify(e.url.endsWith('/api/limits') ? limits : { requests: [] }) } }
+  })
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  await start($)
+  await b.clock.advance(15000)
+  const seat = (name: string) => b.toasts.filter(text => text.includes(`the ${name} pane as a side panel tab`))
+  const ui = await band($, 'desktop')
+  await ui.press({ key: 'limits-open' })
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  expect(seat('ClaudeRipple Limits')[0]).toBe("Opened the ClaudeRipple Limits pane as a side panel tab. If you don't see it, pick it from the tab list (⌄).")
+  await ui.press({ key: 'limits-open' }) // closes
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  await ui.press({ key: 'limits-open' }) // opens again, same session
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  await command($, 'agents')
+  expect(seat('ClaudeRipple Agents')).toHaveLength(1)
+  await command($, 'agents') // closes
+  await command($, 'agents') // reopens
+  expect(seat('ClaudeRipple Agents')).toHaveLength(1)
+  await $.command.run({ command: 'ripple-log', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: '' })
+  expect(seat('Log')).toHaveLength(1) // the band's name for it; the pane's own title is the product name
+  await ui.unmount()
+})
+
+test('a terminal-only session has no side panel tabs, so a pane open says nothing about one', async ($, on) => {
+  const b = boundaries(on, { language: 'en' })
+  http(on)
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  await start($)
+  await command($, 'agents')
+  expect(b.panes.has('ripple-agents')).toBe(true)
+  expect(b.toasts.some(text => text.includes('side panel tab'))).toBe(false)
+})
+
 // 2026-11-09: the pane's cost tile reads the router's request summary for today (from the local
 // midnight) and the last seven days (from the midnight six days before), only while the pane is open,
 // at most once a minute, and a failed read keeps the last good figure rather than showing a $0.
