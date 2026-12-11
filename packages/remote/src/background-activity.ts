@@ -5,6 +5,13 @@ import { record, stringField, toolInput } from "./tool-details.ts";
 type Fields = Record<string, unknown>;
 const idOf = (value: unknown): string => typeof value === "string" ? value : "";
 const endState = (status: string): BackgroundTask["state"] => status === "completed" || status === "done" ? "done" : status === "failed" ? "failed" : status === "killed" || status === "stopped" ? "stopped" : undefined;
+/**
+ * A Monitor's time ran out: the engine's one notice for it carries no `<status>` (the notices of the events it
+ * delivered carry none either), only `<event>[Monitor expired after 30m with no events delivered. …]`. It is the
+ * monitor's end; read as nothing, the monitor stayed "running" until the session closed (ccdfa6cd, 2026-12-11:
+ * 6 h 27 min on the phone's agents ring, expired at 30 min).
+ */
+const expiredMonitor = (body: string): boolean => /<event>\s*\[Monitor expired after\b/i.test(body);
 const parse = (text: string): Fields | null => { try { return record(JSON.parse(text)); } catch { return null; } };
 const activityTools = new Set(["Agent", "Task", "Bash", "Monitor", "TaskStop", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "SendMessage"]);
 
@@ -92,7 +99,7 @@ export class BackgroundActivity {
   notice(text: string, at: number | null): void {
     for (const [, body = ""] of text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
       const id = /<task-id>([^<]+)<\/task-id>/.exec(body)?.[1] ?? "";
-      const state = endState(/<status>([^<]+)<\/status>/.exec(body)?.[1] ?? "");
+      const state = endState(/<status>([^<]+)<\/status>/.exec(body)?.[1] ?? "") ?? (expiredMonitor(body) ? "done" : undefined);
       if (id && state) this.end(id, state, at);
     }
   }
