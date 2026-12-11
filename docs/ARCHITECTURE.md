@@ -3590,17 +3590,75 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `"type": "service_account"`. Without a scratchpad the copy goes to `<cwd>/.agy-artifacts/` only if git
   ignores it; else the link stays. A replay tells agy only the copy's name. **Images in the conversation
   (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
-  and the phone reads from the transcript (packages/remote `sessionFileTool`). At the end of agy's answer
-  (also one recovered from agy's transcript) the router issues one real `SendUserFile` tool_use
-  (`toolu_agyf_…`, `{files, status: "normal", display: "render", caption}`) with the images the answer
-  linked (png/jpg/jpeg/gif/webp, at most 8; svgs beside them), copies or files in the folder alike, when
-  the request offers the tool and the mode is not plan. Claude Code runs and records it as Claude's own;
-  its result ends the turn and never reaches agy (a late one ends the turn, agy not run); a new message,
-  a Stop or no result in `taskCardMs` drops it quietly, agy's session untouched; an image goes again in
+  and the phone reads from the transcript (packages/remote `sessionFileTool`). The router issues real
+  `SendUserFile` tool_uses (`toolu_agyf_…`, `{files, status: "normal", display: "render"}`, **no
+  caption**) with the images agy linked (png/jpg/jpeg/gif/webp, at most 8 a call; svgs beside them),
+  copies, files in the folder and files where the app opens them alike, when the request offers the tool
+  and the mode is not plan (otherwise the links stay links, rewritten as above, and no card goes out).
+  **Where agy linked them (owner, 2026-12-11).** Until then one card went out at the answer's end, with
+  every image and a caption `Antigravity's images: <names>`: a report's `review_notice.png`, linked under
+  its section, showed at the bottom under an English line the owner did not want, while Claude shows an
+  image where it calls the tool in its answer (text, the file card, more text). Now a link to an image
+  (`![alt](path)`, a plain link, an autolink, a bare `file://` URL or a path alone in backticks) is
+  taken by `LinkRewriter`'s `place` hook (an image not yet shown in this conversation unchanged, not
+  already taken this turn) and handed out as a piece of its own; the `!` of a markdown image goes with
+  it (a `!` at a chunk's end waits for what follows). What happens next depends on its line (coordinator,
+  2026-12-11: never drop a sentence's words). A link that is the whole of its line — nothing before it
+  but a list item's marker, nothing after it on the line — is not written as text: the text streams up
+  to it and the response ends on a `SendUserFile` of that image (`placedCard`, an `images` card with `inPlace`);
+  a link inside running text (other words on its line, before it or after it, even a full stop) keeps
+  its rewritten link in the text, and its card goes out where the paragraph ends — at the next blank
+  line, or at anything else that cuts a run (below), the answer's end included — not mid-sentence
+  (`Reply.inline`, `endParagraph`). Words after a link show only as the line goes on, so a run's images
+  on the line become running text when they come (their links written back, in place). A line that
+  opens on an image in a paragraph whose running text already linked one (a single line break before
+  it) is decided only when that line ends (`Reply.candidate`): words after the image make it running
+  text, and the paragraph's card still waits for the paragraph's end; the line's end (or a cut) makes it
+  a line of its own, shown in one card with the paragraph's running-text images, theirs first (red-team
+  round 1, 2026-12-11: decided at once, `See [chart A](…)` + a line break + `![chart B](…) for
+  comparison.` put chart A's card mid-paragraph). Images whose links have only whitespace between them
+  go in one call (a run, `Reply.placing`), so the card goes out once anything else follows — text,
+  another kind of update (a tool, a thought, a plan), a card of agy's, its prompt's end; an image the
+  call has no room for (`SEND_FILE_MAX`) waits for the next card and closes nothing, so the run's last
+  line is still decided by what follows it. The prompt's end first settles what the rewriter holds (a
+  bare `file://` image ending the answer, no whitespace after it), so that image too is placed and its
+  card goes out before the end is read (red-team round 1: it was held from the end's card, then written
+  back as its link after the history digest was saved). Claude Code runs the card at once; the response
+  to its result goes on from right after the link (blank lines that would open it dropped, an indent
+  kept), the next images at their place, and so on. A card the app refused (an error result, or none)
+  has its links written back first, where they were, before the answer goes on; a result's request that
+  switched to plan mode or no longer offers `SendUserFile` turns the images the answer already linked
+  into their links, and no further card goes out (red-team round 1, 2026-12-11). A result whose request
+  then fails to switch agy into plan mode resumes the card with the turn already let go: no card goes out
+  from there (a run's links stay text), and agy's prompt settles with its session kept, as for any
+  withdrawn card. Only an update that renders something cuts a run or settles an image line waiting for
+  its words: an update of a tool already shown, or its finishing with no line of its own (no new
+  failure, no command output or diff, no plan), leaves them open (`quiet`). At the prompt's end a held
+  warning line that is not agy's give-up notice is said before the rewriter is settled, so an image it
+  links (`⚠ Preview: file://…png` ending the answer) gets its card (red-team round 2, 2026-12-11: the
+  card went out mid-sentence, agy was killed unsettled, the image got only its link). agy works on meanwhile: its later output is read into that response, as for a task card. What the
+  rewriter still holds back and the text after the run are handed to the next response
+  (`Reply.takeOver`), so a link cut between chunks stays one. The answer is then several assistant
+  messages with the cards and results between them; tool blocks drop out of the history as for every
+  card, so the digest is that history's own and the next turn continues warm. An image whose place is
+  not known — only in the part of an answer recovered from agy's transcript after a silent prompt — keeps
+  its link and goes in one card at the answer's end, as before (`imagesCard`; the end's card leaves out
+  what the turn took in place); an open run the turn cannot show (a cut, the watchdog) is written as its
+  links again. The result never reaches agy (a late one, its turn gone, ends the turn, agy not run); a
+  new message, a Stop or no result in `taskCardMs` drops the card quietly — the turn withdrawn, agy's
+  prompt cancelled if it still runs, its session kept for the next message; an image goes again in
   the same conversation only once it changed, and counts as shown only once the app's result for it
   was not an error. A message the person queued beside the card's result is agy's next prompt (a
-  steer), and a summary-only compaction while the card is out continues the turn as for a task card
-  (red-team round 2, 2026-12-11). Not verified: whether the phone host accepts the current
+  steer), the result an error or not (an error is the app's, not the person's refusal: the links go
+  back and the answer goes on before agy's reply to the words), and a summary-only compaction while the card is out continues the turn as for a task card
+  (red-team round 2, 2026-12-11). The phone needs no change: it reads the transcript's assistant
+  records in order, each SendUserFile's files with its own message (packages/remote desktop.ts).
+  A response with nothing to show — the one after a card that ends the answer, or any reply agy gave
+  nothing for — has no content block at all, as Claude's own end after a tool result; it used to be one
+  empty text block, which Anthropic refuses once the conversation goes to a Claude model (2026-12-11; a
+  session's transcript that day held `content:[{type:"text",text:""}]` after the images card, and Claude
+  Code then asked again with "[Your previous response had no visible output…]").
+  Not verified: whether the phone host accepts the current
   scratchpad layout (`<tmp>/claude-<uid>/s/<12 digits>/scratchpad`); it serves only cwd, added folders
   and `<tmp>/claude-<uid>/<slug>/<session id>`, so a scratchpad copy may show there as a refused file
   card, as Claude's own scratchpad files do.
@@ -4866,7 +4924,11 @@ provider:
 | A SendUserFile from the session's scratchpad (`<tmp>/claude-<uid>/s/<digits>/scratchpad`, agy's deliverable copies included) never reached the phone (2026-12-11) | packages/remote images.ts `verifiedScratchpad`: the scratchpad the transcript's `environment` attachment records, verified by shape and ownership, is a root; a tool call's path never is. |
 | Each Esc followed by a new message replayed the whole conversation (200k–770k tokens, uncached) into a fresh agy session (router.log 12-11 00:56:08) | "resuming the interrupted turn", *A new message after Esc*: the cut session continues with a note of the stop and the message. |
 | A Model Links route keeping a Claude id ran agy in `auto` (the mod reported the mode for `agy-` ids only), and `dontAsk` mapped to `auto`: agy approved everything (audit 2026-12-11) | "Permission prompts": the mod reports for every main request; no report, an unknown mode or `dontAsk` never runs `auto`. |
+| agy's images all went at the end of its answer in one SendUserFile, under an English caption line, so a report's image linked under its section showed at the bottom (owner, 2026-12-11) | "Rendering", *Images in the conversation*, *Where agy linked them*: the response ends on a SendUserFile where the image's link was (the link removed, no caption) and the answer goes on after its result; only images recovered from agy's transcript go at the end. Only a link alone on its line is removed: one inside running text keeps its words and link, its card at the paragraph's end. |
+| A response with nothing of agy's to show (after the card that ended its answer) went out as one empty text block, which Anthropic refuses once the conversation reaches a Claude model (2026-12-11) | "Rendering", *Images in the conversation*: such a response has no content block. |
 | The images card dropped a message queued beside its result, a summary-only compaction while it was out failed the turn, and a refused image was never offered again (red-team round 2, 2026-12-11) | "Rendering", *Images in the conversation*. |
+| Images in place: a failed switch to plan mode sent the next card and killed agy unsettled; a SendUserFile error beside a queued message withdrew the card, losing the links and the answer's rest; a warning line ending on a bare `file://` image got only its link; a tool's quiet completion put a paragraph's card mid-sentence (red-team round 2, 2026-12-11) | "Rendering", *Images in the conversation*, *Where agy linked them*. |
+| Images in place: a bare `file://` image ending the answer got no card and the digest missed its link; a refused card lost the image's link too; a switch to plan mode while a card was out still sent the next card; a soft line break put a paragraph's card mid-paragraph; a full call sent its card before its last line was decided; a continuation dropped an indent chunk (red-team round 1, 2026-12-11) | "Rendering", *Images in the conversation*, *Where agy linked them*. |
 | The deliverables copier overwrote a file it had not made and followed a copies folder that was a link; cloud and package-manager credentials were copyable (red-team round 2, 2026-12-11) | "Rendering", *Deliverables*. |
 | A running native child older than the newest 24 was dropped from the list (the mod settled it as killed); a fallback report was cached before agy wrote the real one (red-team round 2, 2026-12-11) | "Audit batch 2 and red-team round 2", *Native subagents*. |
 | A worker routed to agy was taken for stalled while agy worked (red-team round 2, 2026-12-11) | Same entry, *Workers*. |

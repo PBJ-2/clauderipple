@@ -1372,9 +1372,135 @@ async function plainAgent() {
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
+          case "an image then words": {
+            // An image link that opens its line, the words after it in the next chunk: running text after all.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "fix.png"), "PNG-FIX");
+            const me = running;
+            chunk(`![the fix](${path.join(dir, "fix.png")})`);
+            setTimeout(() => {
+              if (running !== me) return;
+              chunk(" shows it.\n\nDone.");
+              done({ inputTokens: 5, outputTokens: 3 });
+            }, 20);
+            break;
+          }
+          case "an image ends the answer": {
+            // A bare file:// URL to an image ends the answer, nothing after it: the link rewriter still holds
+            // it when the prompt ends (red-team round 1, 2026-12-11).
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "end.png"), "PNG-END");
+            chunk(`Done:\n\nfile://${path.join(dir, "end.png")}`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "a soft break between images": {
+            // One paragraph: running text links chart A, the next line (a soft break) opens on chart B and
+            // its words come in the next chunk (red-team round 1, 2026-12-11).
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            for (const name of ["chart_a.png", "chart_b.png"]) fs.writeFileSync(path.join(dir, name), `PNG-${name}`);
+            const me = running;
+            chunk(`See [chart A](${path.join(dir, "chart_a.png")})\n![chart B](${path.join(dir, "chart_b.png")})`);
+            setTimeout(() => {
+              if (running !== me) return;
+              chunk(" for comparison.\n\nAfter.");
+              done({ inputTokens: 5, outputTokens: 3 });
+            }, 20);
+            break;
+          }
+          case "a quiet update between images": {
+            // As "a soft break between images", with the completion of a read agy already showed between
+            // chart B's link and the words after it: an update that renders nothing (red-team round 2, 2026-12-11).
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            for (const name of ["chart_a.png", "chart_b.png"]) fs.writeFileSync(path.join(dir, name), `PNG-${name}`);
+            update({ sessionUpdate: "tool_call", toolCallId: "quiet-read", title: "Read notes.md", kind: "read", status: "in_progress" });
+            chunk(`See [chart A](${path.join(dir, "chart_a.png")})\n![chart B](${path.join(dir, "chart_b.png")})`);
+            update({ sessionUpdate: "tool_call_update", toolCallId: "quiet-read", status: "completed" });
+            chunk(" for comparison.\n\nAfter.");
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "a warning links an image": {
+            // The whole answer is a warning line ending on a bare file:// image, no whitespace after it: held
+            // as a possible give-up notice at the prompt's end (red-team round 2, 2026-12-11).
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "preview.png"), "PNG-PREVIEW");
+            chunk(`⚠ Preview: file://${path.join(dir, "preview.png")}`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "an indented block after an image": {
+            // After an image alone on its line, an indented code block whose indent is a chunk of its own.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "shot.png"), "PNG-SHOT");
+            chunk(`![shot](${path.join(dir, "shot.png")})\n\n`);
+            chunk("    ");
+            chunk("code line\n");
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "nine images then words": {
+            // Eight images alone on their lines, the ninth on the eighth's line; words after them on that
+            // line come in the next chunk.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            const links = [];
+            for (let n = 1; n <= 9; n++) {
+              fs.writeFileSync(path.join(dir, `i${n}.png`), `PNG-${n}`);
+              links.push(`![i${n}](${path.join(dir, `i${n}.png`)})`);
+            }
+            const me = running;
+            chunk(`${links.slice(0, 7).join("\n")}\n${links[7]} ${links[8]}`);
+            setTimeout(() => {
+              if (running !== me) return;
+              chunk(" side by side.\n\nEnd.");
+              done({ inputTokens: 5, outputTokens: 3 });
+            }, 20);
+            break;
+          }
+          case "images on their own lines": {
+            // Every link form alone on its line (one in a list item), and a paragraph whose running text
+            // links an image, ended by a blank line; the answer ends on an image.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            for (const [name, body] of [["shot_a.png", "PNG-A"], ["shot_b.jpg", "JPG-B"], ["shot_c.png", "PNG-C"], ["shot_d.png", "PNG-D"]]) if (!fs.existsSync(path.join(dir, name))) fs.writeFileSync(path.join(dir, name), body);
+            chunk(`Shots:\n\n![a](${path.join(dir, "shot_a.png")})\n\n- \`${path.join(dir, "shot_b.jpg")}\`\n\nSee [the third](${path.join(dir, "shot_c.png")}) for details,\nand more on it.\n\nLast:\n\nfile://${path.join(dir, "shot_d.png")}\n`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "report with images": {
+            // A report whose images agy linked under their sections (owner, 2026-12-11: review_notice.png under
+            // its section, shown at the answer's end). The second chunk is cut inside a link; two charts are
+            // adjacent; agy reads a file after them and closes with text.
+            const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
+            fs.mkdirSync(dir, { recursive: true });
+            for (const [name, body] of [["review_notice.png", "PNG-N"], ["chart_a.png", "PNG-A"], ["chart_b.png", "PNG-B"], ["data.md", "# data"]]) if (!fs.existsSync(path.join(dir, name))) fs.writeFileSync(path.join(dir, name), body);
+            const me = running;
+            void (async () => {
+              chunk(`# Report\n\n## Notice\n\n![review_notice](${path.join(dir, "review_notice.png")})\n\nThe notice reads well, see [the data](${path.join(dir, "data.md")}).\n\n## Charts\n\n![a](${path.join(dir, "chart_a")}`);
+              await new Promise((r) => setTimeout(r, 20));
+              if (running !== me) return;
+              chunk(`.png)\n\n![b](${path.join(dir, "chart_b.png")})\n`);
+              // A while yet: a Stop while the first card is out finds agy still working.
+              await new Promise((r) => setTimeout(r, 300));
+              if (running !== me) return;
+              update({ sessionUpdate: "tool_call", toolCallId: "rep-read", title: "Read data.md", kind: "read", status: "completed" });
+              chunk("\nBoth charts agree.");
+              log({ reportDone: true });
+              done({ inputTokens: 5, outputTokens: 3 });
+            })();
+            break;
+          }
           case "finished silently":
           case "finished silently with a link":
-          case "finished silently with an image": {
+          case "finished silently with an image":
+          case "finished silently with a late image": {
             // agy records its finished answer in its brain transcript (a background task still RUNNING),
             // streams only its start, and never ends the prompt (2026-12-09, brain ac87b8e7 step 144).
             // "with a link": the answer opens with a link to a file in the session's folder, which the
@@ -1383,12 +1509,14 @@ async function plainAgent() {
             fs.mkdirSync(logs, { recursive: true });
             const at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
             const lead = scenario === "finished silently with a link" ? `See [the notes](${path.join(current.cwd, "docs", "a.md")}). `
-              : scenario === "finished silently with an image" ? `See ![shot](${path.join(current.cwd, "in.png")}). ` : "";
+              : scenario === "finished silently with an image" ? `![shot](${path.join(current.cwd, "in.png")})\n\n` : "";
+            // "with a late image": the image is linked only in the part agy never streamed.
+            const tail = scenario === "finished silently with a late image" ? ` See ![shot](${path.join(current.cwd, "in.png")}).` : "";
             const steps = [
               { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
               { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "", tool_calls: [{ name: "run_command" }] },
               { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "RUNNING", created_at: at, content: "Tool is running as a background task with task id task-2" },
-              { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: `${lead}Here is the full final answer.` },
+              { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: `${lead}Here is the full final answer.${tail}` },
             ];
             fs.writeFileSync(path.join(logs, "transcript_full.jsonl"), steps.map((step) => JSON.stringify(step)).join("\n") + "\n");
             chunk(`${lead}Here is the`);

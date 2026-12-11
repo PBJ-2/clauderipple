@@ -2,7 +2,7 @@
 // "Rendering"): relative to the session folder, as the text streams in pieces cut anywhere.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinkRewriter } from "../src/providers/antigravity-cli/links.ts";
+import { LinkRewriter, type Piece } from "../src/providers/antigravity-cli/links.ts";
 
 const CWD = "/Users/me/proj";
 
@@ -167,6 +167,33 @@ test("only a possible link is held back: ordinary text goes out at once, and a l
   assert.equal(fenced.feed("\n``"), "\n");
   assert.equal(fenced.pending, "``");
   assert.equal(fenced.feed("`\n[a](/Users/me/proj/a.md)"), "```\n[a](a.md)");
+});
+
+test("with a place hook, a link to an image it takes is an image piece where the link was, its `!` with it; other links stay text (owner, 2026-12-11)", () => {
+  const take = (file: string): boolean => /\.(?:png|svg)$/.test(file) && !file.includes("old");
+  const all = (parts: string[]): Piece[] => {
+    const links = new LinkRewriter(CWD, undefined, take);
+    const out: Piece[] = [];
+    for (const part of parts) out.push(...links.feedPieces(part));
+    out.push(...links.flushPieces());
+    // Adjacent strings joined, as a reader sees them.
+    return out.reduce<Piece[]>((acc, piece) => (typeof piece === "string" && typeof acc.at(-1) === "string" ? [...acc.slice(0, -1), (acc.at(-1) as string) + piece] : [...acc, piece]), []);
+  };
+  const text = "## Notice\n\n![notice](/Users/me/proj/out/notice.png)\n\nSee [the doc](/Users/me/proj/a.md) and `/Users/me/proj/out/chart.svg`.\n![old](/Users/me/proj/out/old.png) wow!";
+  const want: Piece[] = [
+    "## Notice\n\n",
+    { image: "/Users/me/proj/out/notice.png", markup: "![notice](out/notice.png)" },
+    "\n\nSee [the doc](a.md) and ",
+    { image: "/Users/me/proj/out/chart.svg", markup: "`/Users/me/proj/out/chart.svg`" },
+    ".\n![old](out/old.png) wow!",
+  ];
+  assert.deepEqual(all([text]), want);
+  // However the stream cuts it: a `!` at a piece's end waits for what follows.
+  for (let at = 1; at < text.length; at++) assert.deepEqual(all([text.slice(0, at), text.slice(at)]), want, `cut at ${at}`);
+  // The string API reads an image as its link; without a hook nothing changes.
+  const links = new LinkRewriter(CWD, undefined, take);
+  assert.equal(links.feed("x ![n](/Users/me/proj/n.png) y") + links.flush(), "x ![n](n.png) y");
+  assert.equal(whole("x ![n](/Users/me/proj/n.png) y!"), "x ![n](n.png) y!");
 });
 
 test("a folder's real path counts as the folder", async () => {

@@ -41,9 +41,9 @@ export function isRouterToolId(id: unknown): boolean {
 //
 // Claude hands an image it made to the app with the app's `SendUserFile`, which the desktop app draws
 // in the conversation and the phone (packages/remote `sessionFileTool`) reads from the transcript. agy
-// cannot call it: at the end of agy's answer the router does, a real tool_use Claude Code runs and
-// records like Claude's own, with the images the answer linked. Its result goes nowhere: agy never
-// called it and is never told of it.
+// cannot call it: the router does, a real tool_use Claude Code runs and records like Claude's own, where
+// agy's answer linked the image (the answer goes on in the next response), or at its end for images
+// whose place is not known. Its result goes nowhere: agy never called it and is never told of it.
 
 const FILE_MARK = "agyf_";
 
@@ -63,6 +63,11 @@ export function isFileToolId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(`toolu_${FILE_MARK}`);
 }
 
+/** Whether `file` is an image the app shows: a raster image, or an svg (not counted toward `SEND_FILE_MAX`). */
+export function imageKind(file: string): "raster" | "vector" | undefined {
+  return RASTER.test(file) ? "raster" : VECTOR.test(file) ? "vector" : undefined;
+}
+
 /** The image files among `files` (absolute paths, in the answer's order): at most `SEND_FILE_MAX` raster images, svgs beside them. */
 export function imageFiles(files: readonly string[]): string[] {
   const raster = files.filter((file) => RASTER.test(file)).slice(0, SEND_FILE_MAX);
@@ -70,10 +75,12 @@ export function imageFiles(files: readonly string[]): string[] {
   return files.filter((file) => raster.includes(file) || vector.includes(file));
 }
 
-/** The call that shows agy's images in the conversation, captioned in the router's words (the files' names). */
+/**
+ * The call that shows agy's images in the conversation. No caption: the app's file card names the files,
+ * and a caption in the router's words read as an English line under the image (owner, 2026-12-11).
+ */
 export function sendFileCall(files: readonly string[]): ToolCall {
-  const names = files.map((file) => file.split(/[\\/]/).pop()!).join(", ");
-  return { id: fileToolId(), name: SEND_FILE_TOOL, input: { files: [...files], status: "normal", display: "render", caption: `Antigravity's images: ${names}` } };
+  return { id: fileToolId(), name: SEND_FILE_TOOL, input: { files: [...files], status: "normal", display: "render" } };
 }
 
 // ---- Steer points (§4d-iii "Steering") ---------------------------------------------------------

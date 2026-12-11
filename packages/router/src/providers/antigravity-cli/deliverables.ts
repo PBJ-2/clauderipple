@@ -107,6 +107,11 @@ export class Deliverables {
     return this.shown;
   }
 
+  /** Whether `file` was linked where it is (a folder the app opens as it is, `copy` found it there): its link stays as agy wrote it. */
+  linkedAsIs(file: string): boolean {
+    return this.shown.includes(path.resolve(file));
+  }
+
   constructor(dest: string, options: { openable?: readonly string[]; home?: string; allowed?: (() => boolean) | boolean } = {}) {
     this.dest = dest;
     this.openable = options.openable ?? [];

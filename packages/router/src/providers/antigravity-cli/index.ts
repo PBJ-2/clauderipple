@@ -29,7 +29,7 @@ import { mayPing } from "../stream-writer.ts";
 import { conversationKey, legacyBindingKey, type Binding } from "./bindings.ts";
 import { AgyCallWatch, agyCheckpoint, agyConversationDb, agyConversationsDir, agyLastStep, remainder, type AgyCall, type CallSummary } from "./generations.ts";
 import { AgyBusy, AgyPool, type AnsweredCard, type QuestionWait, type TaskBook } from "./pool.ts";
-import { LinkRewriter } from "./links.ts";
+import { LinkRewriter, type Piece, type PlacedImage } from "./links.ts";
 import { deliverablesFor, type Deliverables } from "./deliverables.ts";
 import { stepLine, thoughtStep, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
@@ -37,7 +37,7 @@ import {
   agyModeFor, deniesAsks, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
-  imageFiles, isFileToolId, sendFileCall, SEND_FILE_TOOL,
+  imageFiles, imageKind, isFileToolId, sendFileCall, SEND_FILE_MAX, SEND_FILE_TOOL,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -252,6 +252,14 @@ function errorBody(type: string, message: string): string {
   return JSON.stringify({ type: "error", error: { type, message } });
 }
 
+/** A piece of the answer held after an image run; `inline`, an image that turned out to be inside running text. */
+type Held = Piece | { inline: PlacedImage };
+
+function heldText(piece: Held): string {
+  if (typeof piece === "string") return piece;
+  return "inline" in piece ? piece.inline.markup : piece.markup;
+}
+
 /**
  * One Anthropic reply, streamed or buffered: the answer as text blocks, agy's progress lines as unsigned thinking blocks. A stream opens on its first
  * rendered byte, or after `holdMs` of silence with `message_start` and pings: until then a failure
@@ -262,8 +270,50 @@ class Reply {
   private streamed = "";
   /** Everything pushed, as it came (links not rewritten). */
   private raw = "";
-  /** Rewrites the answer's links into the folder to Claude's own form (links.ts); none for a compaction's summary. */
-  private readonly links: LinkRewriter | undefined;
+  /**
+   * Rewrites the answer's links into the folder to Claude's own form (links.ts); none for a compaction's
+   * summary. Handed on to the next response when this one ends on an image shown in place (`takeOver`).
+   */
+  private links: LinkRewriter | undefined;
+  /**
+   * Images shown where agy linked them (§4d-iii "Images in the conversation"): the open run of images
+   * (links alone on their lines, only whitespace between them; `gap`, that whitespace) that this response
+   * ends on, and what came after it, held for the next response. `closed` once something other than
+   * whitespace or a fitting image came. `written`: a running-text image, its link already in the text.
+   */
+  private run: { image: PlacedImage; gap: string; written?: true }[] = [];
+  private after: Held[] = [];
+  private closed = false;
+  /**
+   * The open run's call holds no more of an image's kind: later images wait in `after`, and the card goes
+   * out once text or a cut comes, not before the line of the image that did not fit is decided (red-team
+   * round 1, 2026-12-11).
+   */
+  private full = false;
+  /**
+   * An image that opens its line in a paragraph whose running text links images (`inline`), with what
+   * came after it on that line: words there make it running text too, the line's end makes it a line of
+   * its own (red-team round 1, 2026-12-11: decided at once, a soft line break put the paragraph's card
+   * mid-paragraph).
+   */
+  private candidate: Held[] | undefined;
+  /** The links of the run this response ended on, as text: written back if the app refused its card. */
+  private handedMarkup = "";
+  /** Whitespace a continuation opened on, kept until words show whether it indents them. */
+  private leadWs = "";
+  /**
+   * Images linked inside running text (other words on their line): their links stay in the text, and
+   * their card goes out where the paragraph ends (a blank line, or anything but agy's text: a tool, a
+   * thought, a card, the answer's end), not mid-sentence (2026-12-11).
+   */
+  private inline: PlacedImage[] = [];
+  /** The text of the line being written (after its last line break), and the line breaks since its last word. */
+  private lineSoFar = "";
+  private breaks = 0;
+  /** This response ended on its images: what the rewriter holds, and `after`, belong to the next one. */
+  private handedOver = false;
+  /** A response that goes on after images: blank lines that would open it are dropped. */
+  private leading = false;
   bytes = 0;
   private open = false;
   /** The open streamed block's kind and index; `blocks` is the whole reply in order (the buffered body). */
@@ -287,10 +337,11 @@ class Reply {
 
   /**
    * `linkRoot`: the turn's folder, which the links of the answer's text are made relative to;
-   * `deliverables`: where a link to one of agy's own brain-folder files is copied (deliverables.ts).
+   * `deliverables`: where a link to one of agy's own brain-folder files is copied (deliverables.ts);
+   * `place`: whether a link to an image is shown in place, as the app's SendUserFile (links.ts).
    */
-  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void, linkRoot?: string, deliverables?: Deliverables) {
-    this.links = linkRoot ? new LinkRewriter(linkRoot, deliverables) : undefined;
+  constructor(res: http.ServerResponse, stream: boolean, model: string, timings: { holdMs: number; pingMs: number }, onOpen: () => void, linkRoot?: string, deliverables?: Deliverables, place?: (file: string) => boolean) {
+    this.links = linkRoot ? new LinkRewriter(linkRoot, deliverables, place) : undefined;
     this.res = res;
     this.stream = stream;
     this.model = model;
@@ -350,7 +401,7 @@ class Reply {
    * raw tail a possible link still holds back (`flush` settles it).
    */
   get text(): string {
-    return this.streamed + (this.links?.pending ?? "");
+    return this.streamed + (this.handedOver ? "" : this.links?.pending ?? "");
   }
 
   /**
@@ -367,18 +418,301 @@ class Reply {
     this.raw += piece;
     // The answer's text took the step away.
     this.onStep?.(null);
-    this.say(this.links ? this.links.feed(piece) : piece);
+    this.say(this.links ? this.links.feedPieces(piece) : [piece]);
   }
 
-  /** Settle the text a possible link holds back: the answer's text is over, or something else comes next. */
+  /**
+   * Settle the text a possible link holds back: the answer's text is over, or something else comes next.
+   * Not once this response ended on its images: the next response goes on from there (`takeOver`).
+   */
   flush(): void {
-    if (this.links) this.say(this.links.flush());
+    if (this.links && !this.handedOver) this.say(this.links.flushPieces());
   }
 
-  private say(text: string): void {
+  /**
+   * The answer's settled pieces. Text streams, unless an image run is open: then it waits for the next
+   * response, after the run's card. An image alone on its line (a list item's marker aside) opens a run,
+   * or joins the open one when only whitespace came between them and the call still holds it
+   * (`SEND_FILE_MAX` raster images; svgs beside them). An image with other words on its line is running
+   * text: its link stays, and it waits for the paragraph's end (`inline`). Which one it is shows only once
+   * its line goes on: words after it on the same line make the run's images on that line running text.
+   */
+  private say(pieces: readonly Held[]): void {
+    for (const piece of pieces) {
+      if (this.candidate) this.decide(piece);
+      else if (this.run.length) this.holdAfter(piece);
+      else if (typeof piece === "string") this.sayText(piece);
+      else if ("inline" in piece) this.inlineImage(piece.inline);
+      else {
+        const lead = this.lineSoFar.replace(/^\s*(?:[-*+]|\d+[.)])(?=\s|$)/, "").trim();
+        if (lead) this.inlineImage(piece);
+        // After running-text images of the same paragraph: decided once its line ends (`candidate`).
+        else if (this.inline.length) this.candidate = [piece];
+        else {
+          this.run = [{ image: piece, gap: "" }];
+          this.closed = false;
+          this.full = false;
+        }
+      }
+    }
+  }
+
+  /**
+   * A piece on the line of an image that opened it after running-text images (`candidate`): words make
+   * the line's images running text; the line's end makes them a line of their own, shown with the
+   * paragraph's running-text images in one card, theirs first.
+   */
+  private decide(piece: Held): void {
+    const pending = this.candidate!;
+    if (typeof piece !== "string") {
+      pending.push(piece);
+      return;
+    }
+    const nl = piece.indexOf("\n");
+    const head = nl < 0 ? piece : piece.slice(0, nl);
+    if (head.trim()) {
+      this.candidate = undefined;
+      this.say([...pending.map((one): Held => (typeof one === "string" || "inline" in one ? one : { inline: one })), piece]);
+      return;
+    }
+    if (nl < 0) {
+      pending.push(piece);
+      return;
+    }
+    this.lineEnded();
+    this.say([piece]);
+  }
+
+  /** The candidate's line ended with nothing but images on it: a line of its own. */
+  private lineEnded(): void {
+    const pending = this.candidate;
+    if (!pending) return;
+    this.candidate = undefined;
+    this.openInline();
+    this.say(pending);
+  }
+
+  /**
+   * The running-text images open a run, as many as one call holds (`SEND_FILE_MAX` per kind); their
+   * links are already written (`written`). Any beyond go in the next response's first card (`takeOver`).
+   */
+  private openInline(): void {
+    const counts = new Map<string | undefined, number>();
+    const take: PlacedImage[] = [];
+    const keep: PlacedImage[] = [];
+    for (const one of this.inline) {
+      const kind = imageKind(one.image);
+      const n = counts.get(kind) ?? 0;
+      if (n < SEND_FILE_MAX) {
+        counts.set(kind, n + 1);
+        take.push(one);
+      } else keep.push(one);
+    }
+    this.inline = keep;
+    this.run = take.map((image) => ({ image, gap: "", written: true as const }));
+    this.closed = false;
+    this.full = false;
+  }
+
+  /** Text written now; a blank line ends the paragraph, whose running-text images then open a run there. */
+  private sayText(piece: string): void {
+    for (let at = 0; at < piece.length; at++) {
+      const c = piece[at]!;
+      if (c !== "\n") {
+        if (!/\s/.test(c)) this.breaks = 0;
+        continue;
+      }
+      if (++this.breaks < 2 || !this.inline.length) continue;
+      // The paragraph ended: the text up to here, then its images' card; the blank line and on wait for the next response.
+      this.writeText(piece.slice(0, at));
+      this.openInline();
+      this.say([piece.slice(at)]);
+      return;
+    }
+    this.writeText(piece);
+  }
+
+  /** An image inside running text: its link written as text, its card at the paragraph's end. */
+  private inlineImage(image: PlacedImage): void {
+    this.writeText(image.markup);
+    this.breaks = 0;
+    this.inline.push(image);
+  }
+
+  private writeText(text: string): void {
     if (!text) return;
-    this.streamed += text;
-    this.append("text", text);
+    const nl = text.lastIndexOf("\n");
+    this.lineSoFar = nl < 0 ? this.lineSoFar + text : text.slice(nl + 1);
+    let shown = text;
+    if (this.leading) {
+      // The response goes on after images: it does not open on blank lines. Whitespace waits for the
+      // words it may indent (red-team round 1, 2026-12-11: a chunk of spaces opening an indented code
+      // block was dropped).
+      if (!shown.trim()) {
+        this.leadWs += shown;
+        return;
+      }
+      shown = (this.leadWs + shown).replace(/^\s*\n/, "");
+      this.leadWs = "";
+      this.leading = false;
+    }
+    this.streamed += shown;
+    this.append("text", shown);
+  }
+
+  /** A piece after the open run, held for the next response. */
+  private holdAfter(piece: Held): void {
+    const held = (): string => this.after.map(heldText).join("");
+    if (typeof piece === "string") {
+      if (!piece) return;
+      const head = piece.split("\n")[0]!;
+      if (!held().includes("\n") && head.trim()) {
+        // Words after the run's last image on its line: the images on that line are running text (those
+        // whose links are already written belong to a paragraph before, and stay).
+        let from = 0;
+        this.run.forEach((one, i) => {
+          if (one.written) from = i + 1;
+          else if (i > 0 && one.gap.includes("\n")) from = i;
+        });
+        if (from < this.run.length) {
+          const moved: Held[] = this.run.slice(from).flatMap((one) => [...(one.gap ? [one.gap] : []), { inline: one.image }]);
+          this.run = this.run.slice(0, from);
+          const rest = [...moved, ...this.after];
+          this.after = [];
+          if (this.run.length) this.after = rest;
+          else {
+            this.closed = false;
+            this.full = false;
+            this.say(rest);
+          }
+          this.say([piece]);
+          return;
+        }
+      }
+      this.after.push(piece);
+      if (piece.trim()) this.closed = true;
+      return;
+    }
+    if (!("inline" in piece) && !this.closed) {
+      const kind = imageKind(piece.image);
+      if (!this.full && this.run.filter((one) => imageKind(one.image.image) === kind).length < SEND_FILE_MAX) {
+        // Adjacent images go in one call; the whitespace between them stays with the run.
+        const gap = held();
+        this.after = [];
+        this.run.push({ image: piece, gap });
+        return;
+      }
+      // The call is full: the image waits for the next one, and the run stays open until its line is decided.
+      this.full = true;
+      this.after.push(piece);
+      return;
+    }
+    this.closed = true;
+    this.after.push(piece);
+  }
+
+  /** The paragraph ends here (something other than agy's text comes): its running-text images open a run. */
+  endParagraph(): void {
+    // An image line waiting to be decided ends there: a line of its own.
+    if (this.candidate) {
+      this.lineEnded();
+      return;
+    }
+    if (this.run.length || !this.inline.length) return;
+    this.openInline();
+  }
+
+  /** From now on the answer's image links stay text (an answer recovered whole: its images go at its end). */
+  stopPlacing(): void {
+    this.links?.stopPlacing();
+  }
+
+  /** Whether an image run is open: this response ends on its card once the answer moves on. */
+  get placing(): boolean {
+    return this.run.length > 0;
+  }
+
+  /** Whether the open image run is over (text or another run came after it): its card is due now. */
+  get placeReady(): boolean {
+    return this.run.length > 0 && this.closed;
+  }
+
+  /**
+   * End this response on its image run: the run's files, for the card. What came after the run, and the
+   * rewriter with whatever it holds back, go to the next response (`takeOver`).
+   */
+  handOver(): string[] {
+    const files = this.run.map((one) => one.image.image);
+    this.handedMarkup = this.run.map((one) => (one.written ? "" : one.gap + one.image.markup)).join("");
+    this.run = [];
+    this.closed = false;
+    this.full = false;
+    this.handedOver = true;
+    return files;
+  }
+
+  /**
+   * Go on from a response that ended on its images: its rewriter, and the text and images after them.
+   * Whether that put any text of agy's in this response. `refused`: the app took the card's images not
+   * (an error, or no result): their links are written back first, where they were, so the person has the
+   * link at least. `placing`: whether images are still shown in place (no longer in plan mode, or once
+   * the request stops offering SendUserFile): if not, the images already taken go out as their links
+   * (red-team round 1, 2026-12-11).
+   */
+  takeOver(prev: Reply, opts: { refused: boolean; placing: boolean }): boolean {
+    if (prev === this || !prev.handedOver) return false;
+    this.links = prev.links;
+    // agy's text so far, as it wrote it: a recovered answer adds only what was never sent (`unstreamed`).
+    this.raw = prev.raw + this.raw;
+    let after = prev.after;
+    prev.after = [];
+    // The line being written goes on; running-text images one call could not hold go in this response's first card.
+    this.lineSoFar = prev.lineSoFar;
+    this.breaks = prev.breaks;
+    this.inline = prev.inline;
+    prev.inline = [];
+    this.leading = true;
+    const before = this.streamed;
+    if (opts.refused && prev.handedMarkup) this.say([prev.handedMarkup]);
+    if (!opts.placing) {
+      // Running-text images' links are already written; the rest's are written now.
+      this.inline = [];
+      after = [after.map(heldText).join("")];
+    }
+    if (this.inline.length) this.openInline();
+    this.say(after);
+    const said = this.streamed !== before;
+    if (said) this.onStep?.(null);
+    return said;
+  }
+
+  /**
+   * An open image run that cannot be shown in place after all (the turn is cut, or its text recovered):
+   * its links go out as text, as they were before, and so does what came after them. The files it took
+   * are given back (`unplace`), so the answer's last images card may still show them.
+   */
+  dissolve(unplace: (file: string) => void): void {
+    // Running-text images waiting for their paragraph's end: their links are already text.
+    for (const one of this.inline) unplace(one.image);
+    this.inline = [];
+    // An image line not yet decided: its links as text.
+    const pending = this.candidate;
+    this.candidate = undefined;
+    if (pending) {
+      for (const piece of pending) if (typeof piece !== "string") unplace("inline" in piece ? piece.inline.image : piece.image);
+      this.say([pending.map(heldText).join("")]);
+    }
+    if (!this.run.length) return;
+    const run = this.run;
+    const after = this.after;
+    this.run = [];
+    this.after = [];
+    this.closed = false;
+    this.full = false;
+    for (const one of run) unplace(one.image.image);
+    for (const piece of after) if (typeof piece !== "string") unplace("inline" in piece ? piece.inline.image : piece.image);
+    const text = run.map((one) => (one.written ? "" : one.gap + one.image.markup)).join("") + after.map(heldText).join("");
+    this.say([text]);
   }
 
   private append(kind: "text" | "thinking", piece: string): void {
@@ -484,6 +818,8 @@ class Reply {
    */
   toolUse(id: string, name: string, input: unknown): void {
     this.flush();
+    // Another card never goes out with an image run open (the turn shows the run first); were one left, its links stay text.
+    this.dissolve(() => {});
     this.blocks.push({ type: "tool_use", id, name, input });
     this.onStep?.(null);
     if (!this.stream) return;
@@ -506,6 +842,9 @@ class Reply {
    */
   done(usage: { input: number; output: number; cached?: number }, stopReason: "end_turn" | "tool_use" = "end_turn"): void {
     this.flush();
+    // An image run still open at the response's end (the turn shows a run before it ends, so only on a
+    // path that does not) keeps its links as text rather than losing them.
+    this.dissolve(() => {});
     this.stop();
     // Claude Code keeps `message_start`'s input_tokens when `message_delta` says 0 (2026-12-10, its
     // transcript: a continuation after a card that handed agy nothing new was recorded as input = the
@@ -514,9 +853,11 @@ class Reply {
     const cachedIn = usage.cached ?? 0;
     const freshIn = usage.input > 0 || cachedIn <= 0 ? usage.input : 1;
     const out = { input_tokens: freshIn, output_tokens: usage.output, cache_read_input_tokens: cachedIn - (freshIn - usage.input), cache_creation_input_tokens: 0 };
+    // A response with nothing to show (the answer ended on its images card, a card's result that needs no
+    // more) has no content blocks, as Claude's own end after a tool result: an empty text block would be
+    // refused by Anthropic once the conversation goes to a Claude model (2026-12-11).
     if (this.stream) {
       this.start();
-      if (!this.blocks.length) this.switchTo("text");
       this.closeBlock();
       this.write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: out }));
       this.write(sse("message_stop", { type: "message_stop" }));
@@ -524,7 +865,7 @@ class Reply {
       return;
     }
     const body = JSON.stringify({
-      id: this.messageId, type: "message", role: "assistant", model: this.model, content: this.blocks.length ? this.blocks : [{ type: "text", text: "" }],
+      id: this.messageId, type: "message", role: "assistant", model: this.model, content: this.blocks,
       stop_reason: stopReason, stop_sequence: null, usage: out,
     });
     if (!this.res.headersSent && !this.res.destroyed) this.res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
@@ -714,6 +1055,9 @@ type TurnEvent =
  * card never goes out before one, and one queued behind such a card unanswered bounds its wait
  * (red-team round 2, 2026-12-10).
  */
+/** agy's updates that put something in the response other than its text: an open image run goes out before them. */
+const RUN_CUTS: ReadonlySet<string> = new Set(["agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+
 function cardNeed(event: TurnEvent): "person" | "app" | undefined {
   if ("question" in event || "card" in event) return "person";
   if ("relay" in event) return "app";
@@ -805,10 +1149,13 @@ type Asked = {
    */
   listOnly?: true;
   /**
-   * The app's `SendUserFile` with the images agy's answer linked, after the answer (§4d-iii
-   * "Rendering"): its result goes nowhere, and no result in time drops it quietly, the turn over.
+   * The app's `SendUserFile` with the images agy's answer linked, where it linked them (`inPlace`) or
+   * after the answer (§4d-iii "Rendering"): its result goes nowhere, and no result in time drops it
+   * quietly (the turn withdrawn, agy's session kept).
    */
   images?: true;
+  /** The images card is one shown where agy linked them, mid-answer: its result goes on with the answer, never ends it. */
+  inPlace?: true;
   /**
    * A list card's, asked once its result is overdue: settles once agy can go no further without Claude
    * Code — its prompts are all over (`over`), or it waits on a question or permission request (`person`)
@@ -853,6 +1200,14 @@ type Asked = {
 
 /** The images of agy's answer still to show (`SendUserFile`), and how they are recorded as shown once the app took them. */
 type ImagesToShow = { files: string[]; shown(): void };
+
+/**
+ * A turn that shows agy's images with the app's SendUserFile (§4d-iii "Images in the conversation"):
+ * `place` takes an image the answer links, to be shown where it is linked; `unplace` gives one back (its
+ * run was written as text after all); `shownFor` records a card's files as shown once the app took
+ * them; `take` is the images the answer linked whose place is not known, for the card at its end.
+ */
+type ImagesHost = { place(file: string): boolean; unplace(file: string): void; shownFor(files: readonly string[]): () => void; take(): ImagesToShow };
 
 /** How a permission request is answered: at once, or (`ask`) on Claude Code's card, `ask` itself where no card can ask. */
 type Decision = PermissionDecision | { ask: PermissionDecision };
@@ -1593,13 +1948,16 @@ export class AntigravityAgentAdapter {
       // The person's queued words beside a result are no withdrawal of a card agy's prompt still waits on
       // (a question answered, a task card, an app call, a steer point): the result is the card's, and the
       // words go to agy's prompt as a steer. Beside a refusal or the plan's cards (agy's prompt is over)
-      // they are the person's new message, as typed words are.
+      // they are the person's new message, as typed words are. Not beside an images card's error: that is
+      // the app's, not the person's refusal, and agy's answer goes on after it — the links written back,
+      // the rest of the answer after them, the words steered in (red-team round 2, 2026-12-11: withdrawn,
+      // the follow-up ran without the links or the answer's buffered rest).
       const unattended = !!result && (isTaskToolId(result.toolUseId) || isPlanToolId(result.toolUseId) || isRelayToolId(result.toolUseId) || isSteerToolId(result.toolUseId) || isFileToolId(result.toolUseId));
       // Claude Code's "send now" while the steer point waits: its result request, aborted before the router
       // had it, comes again with the person's new words joined on and no interrupt note. The result is the
       // point's, and the words steer agy as the queued ones do (`steerWords`), never a new message.
       const steerSendNow = !!result && isSteerToolId(result.toolUseId) && !result.isError && sent && !interruptNoted(json.messages);
-      const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && (result.isError || isPlanToolId(result.toolUseId))));
+      const closes = !!result && !steerSendNow && ((sent && (result.isError || unattended)) || (!!queued && ((result.isError && !isFileToolId(result.toolUseId)) || isPlanToolId(result.toolUseId))));
       if (result && !closes) {
         const answered = waiting.answer(res, json, who, mine, undefined, { model, effort });
         if (answered) return answered;
@@ -2143,7 +2501,7 @@ export class AntigravityAgentAdapter {
     // can open: in the session's scratchpad as Claude Code's environment section names it (read here only,
     // never told to agy).
     const deliverables = linkRoot ? deliverablesFor(systemTexts(json.system, json.messages), linkRoot) : undefined;
-    let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables);
+    let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables, (file) => placeImage(file));
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
@@ -2164,34 +2522,53 @@ export class AntigravityAgentAdapter {
     const relayHost = (): boolean => !compaction && !work.who.agentId && !!key;
     // The images agy's answer linked are shown in the conversation with the app's SendUserFile, in a main
     // session's turn whose request offers it (the desktop app's); not in plan mode, where the tool could
-    // ask the person. Each image once per conversation, again only once it changed.
-    const imagesHost = (): (() => ImagesToShow) | undefined => {
+    // ask the person. Each image once per conversation, again only once it changed. An image is shown
+    // where the answer links it (owner, 2026-12-11: all of them at the answer's end, under a caption,
+    // put a report's image under the wrong section): the response ends on its card there and the answer
+    // goes on in the next one. Only images whose place is not known (a recovered answer) go at the end.
+    /** The images this turn took to show in place: the end's card leaves them out. */
+    const placed = new Set<string>();
+    const versionOf = (file: string): string | undefined => {
+      try { const stat = fs.statSync(file); return stat.isFile() ? `${stat.size}:${Math.trunc(stat.mtimeMs)}` : undefined; } catch { return undefined; }
+    };
+    const imagesHost = (): ImagesHost | undefined => {
       if (compaction || work.who.agentId || !key || !deliverables || mode === "plan") return undefined;
       if (!offeredTools(json).has(SEND_FILE_TOOL)) return undefined;
       const conversation = key;
       const linked = deliverables;
-      return () => {
-        const shownFiles = this.pool.filesShown.get(conversation);
-        const fresh: { file: string; version: string }[] = [];
-        for (const file of imageFiles(linked.files)) {
-          let version: string;
-          try { const stat = fs.statSync(file); version = `${stat.size}:${Math.trunc(stat.mtimeMs)}`; } catch { continue; }
-          if (shownFiles?.get(file) === version) continue;
-          fresh.push({ file, version });
-        }
-        // Recorded as shown only once Claude Code's result says the app took them (red-team round 2,
-        // 2026-12-11: recorded when the card went out, an image whose card was withdrawn or refused was
-        // never offered again).
-        return {
-          files: fresh.map((one) => one.file),
-          shown: () => {
-            let now = this.pool.filesShown.get(conversation);
-            if (!now) this.pool.filesShown.set(conversation, now = new Map());
-            for (const one of fresh) now.set(one.file, one.version);
-          },
+      // Recorded as shown only once Claude Code's result says the app took them (red-team round 2,
+      // 2026-12-11: recorded when the card went out, an image whose card was withdrawn or refused was
+      // never offered again).
+      const shownFor = (files: readonly string[]): (() => void) => {
+        const versions = files.flatMap((file) => { const version = versionOf(file); return version ? [{ file, version }] : []; });
+        return () => {
+          let now = this.pool.filesShown.get(conversation);
+          if (!now) this.pool.filesShown.set(conversation, now = new Map());
+          for (const one of versions) now.set(one.file, one.version);
         };
       };
+      return {
+        place: (file) => {
+          if (!imageKind(file) || placed.has(file)) return false;
+          const version = versionOf(file);
+          if (!version || this.pool.filesShown.get(conversation)?.get(file) === version) return false;
+          placed.add(file);
+          return true;
+        },
+        unplace: (file) => { placed.delete(file); },
+        shownFor,
+        take: () => {
+          const shownFiles = this.pool.filesShown.get(conversation);
+          const files = imageFiles(linked.files.filter((file) => !placed.has(file))).filter((file) => {
+            const version = versionOf(file);
+            return !!version && shownFiles?.get(file) !== version;
+          });
+          return { files, shown: shownFor(files) };
+        },
+      };
     };
+    /** Whether a link to `file` is an image shown where it is linked (links.ts). */
+    const placeImage = (file: string): boolean => imagesHost()?.place(file) ?? false;
     // agy's task list is drawn as Claude Code's own task card in a main session whose request offers a
     // task tool (TodoWrite, or TaskCreate and TaskUpdate, or the desktop app's `update_plan`); elsewhere it
     // stays the thinking block's checklist.
@@ -3157,7 +3534,7 @@ export class AntigravityAgentAdapter {
         res.on("close", onClose);
         signal = answering.signal;
         signal.addEventListener("abort", onTurnDisconnect, { once: true });
-        reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables);
+        reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables, (file) => placeImage(file));
         reply.startInput = shownUsage(current.used, "", before + handedAll, 0).ctx;
         // The continuation's fresh input is what this request steers in (below), not the turn's prompt again.
         handedSince = 0;
@@ -3287,8 +3664,10 @@ export class AntigravityAgentAdapter {
         // A plan Write that failed ends the turn with the plan as text: its result is taken with that reply.
         if (asked.saving && end.kind === "done") recordTaken();
       }
-      // The text's last link, if it was cut by the end, is settled before the digest below reads it.
+      // The text's last link, if it was cut by the end, is settled before the digest below reads it; so is
+      // an image run left open, whose links `done` would otherwise write after the digest was saved.
       reply.flush();
+      reply.dissolve(() => {});
       // agy's turn ended normally after a relayed result was written to it: received.
       if (end.kind === "done" && !cutShort && taking?.gated && taking.written) recordReceived(taking);
       if (end.kind !== "done") {
@@ -3479,8 +3858,8 @@ export class AntigravityAgentAdapter {
     relayHost: () => boolean = () => false,
     /** Where the person's mid-turn messages can reach agy (a main session's turn): §4d-iii "Steering". */
     steerHost: () => SteerHost | undefined = () => undefined,
-    /** The images of agy's answer still to show with the app's SendUserFile (a main session's turn that offers it). */
-    imagesHost: () => (() => ImagesToShow) | undefined = () => undefined,
+    /** The images of agy's answer to show with the app's SendUserFile (a main session's turn that offers it). */
+    imagesHost: () => ImagesHost | undefined = () => undefined,
   ): Promise<TurnEnd> {
     const events = new Events();
     const seen = new Map<string, string>();
@@ -3872,10 +4251,10 @@ export class AntigravityAgentAdapter {
      * response ended at once, so agy's reply to them was never read, nor its prompt's hooks let go).
      */
     const imagesCard = (over: { kind: "done"; answer: PromptResponse }): Asked | undefined => {
-      const take = imagesHost();
-      if (!take) return undefined;
+      const host = imagesHost();
+      if (!host) return undefined;
       reply.flush();
-      const images = take();
+      const images = host.take();
       if (!images.files.length) return undefined;
       shown = undefined;
       reply.endStep();
@@ -3897,6 +4276,50 @@ export class AntigravityAgentAdapter {
           signal = nextSignal;
           end();
           return Promise.resolve(nextSignal.aborted ? { kind: "cancelled", settled: true } : over);
+        },
+      };
+    };
+    /**
+     * The images agy linked right here in its answer (an image run, `Reply.placing`), shown where they are
+     * as Claude shows its own: this response ends on the app's SendUserFile with them, and the answer goes
+     * on in the response to the card's result — the text after the links, the next images at their place
+     * (owner, 2026-12-11). agy works on meanwhile; what it reports waits for that response, as for a task
+     * card. The images count as shown only once Claude Code's result says so. A new message, a Stop or no
+     * result in `taskCardMs` withdraws the card as the answer's last one is (`images`), its turn cancelled
+     * and agy's session kept.
+     */
+    const placedCard = (): Asked => {
+      const from = reply;
+      const files = from.handOver();
+      const shownNow = imagesHost()?.shownFor(files);
+      // A notice agy may still be giving (`notice`) stays held: it is read after the card, in the next response.
+      shown = undefined;
+      reply.endStep();
+      const call = sendFileCall(files);
+      // Not shown until the app's result says so: a refused card's links are written back (red-team round 1, 2026-12-11).
+      let refused = true;
+      return {
+        kind: "question", calls: [call], auto: true, images: true, inPlace: true, respond: () => {}, ended: ended.promise,
+        results: (results) => {
+          const result = results.get(call.id);
+          if (result && !result.isError) {
+            refused = false;
+            shownNow?.();
+          }
+        },
+        resume: (next, nextSignal) => {
+          // The result's request may have switched to plan mode or stopped offering the tool: images already
+          // taken then go out as links, never as another card (red-team round 1, 2026-12-11).
+          const said = next.takeOver(from, { refused, placing: !!imagesHost() });
+          if (said) {
+            // The answer's text goes on in this response, as `say` would have it: no base step comes back over it.
+            base = undefined;
+            thinking = undefined;
+          }
+          const going = resume(next, nextSignal);
+          // Mid-answer: a finished task list never cuts into these words (`taskCardDue("text")`).
+          if (said) texting = true;
+          return going;
         },
       };
     };
@@ -3995,11 +4418,56 @@ export class AntigravityAgentAdapter {
         } : {}),
       };
     };
+    /**
+     * A tool update that renders nothing, judged as its reading below would handle it: a call already
+     * shown going on, or finishing with no line of its own (no new failure, no command output or diff
+     * owed, no plan). It is no cut: an image line waiting for its words, or an open run, stays open
+     * (red-team round 2, 2026-12-11: a read's completion settled `See [chart A](…)` + a line break +
+     * `![chart B](…)` before ` for comparison.` came, sending the card mid-sentence). In doubt, a cut.
+     */
+    const quiet = (update: SessionNotification["update"]): boolean => {
+      if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false;
+      const id = update.toolCallId;
+      if (!seen.has(id) || stepCalls.has(id) || agySteps(update as { title?: unknown; rawInput?: unknown; name?: unknown })) return false;
+      if (update.status === "failed" && !failed.has(id)) return false;
+      if (update.status === "completed" && (plans.has(id) || userFacingPlanFile(update.rawInput))) return false;
+      const kind = known.get(id)?.kind;
+      if ((update.status === "completed" || update.status === "failed") && (kind === "execute" || kind === "edit") && !detailed.has(id)) return false;
+      return true;
+    };
     // The reading of agy's reports, until the prompt ends or agy asks a question the card shows, or its
     // task list goes out as a task card.
     const read = async (): Promise<TurnEnd> => {
       for (;;) {
+        // Images agy linked, with text (or the next images) after them: their card goes out now. Not once
+        // the turn is being let go (a switch to plan mode that failed resumes the card with an aborted
+        // signal): the run's links then stay text and agy's prompt settles below, its session kept
+        // (red-team round 2, 2026-12-11: the card went out, and agy was killed unsettled).
+        if (reply.placeReady && !signal.aborted) return placedCard();
         const event = await events.next(this.timings.watchdogMs, signal);
+        // An open image run is cut by anything but agy's text (a tool, a thought, a card, the prompt's
+        // end): the card goes out first, and that is read after it, in the next response. A text chunk may
+        // still add an adjacent image to the run. Updates that render nothing leave it open (`quiet`).
+        const cut = typeof event === "object" && !("update" in event && (event.update.sessionUpdate === "agent_message_chunk" || !RUN_CUTS.has(event.update.sessionUpdate) || quiet(event.update)));
+        // The prompt's end settles a link the rewriter still holds (a bare file:// URL ending the answer):
+        // an image there is placed, and its card goes out, before the end is read (red-team round 1,
+        // 2026-12-11: settled only after, it was held from the end's card and written back as text after
+        // the history digest was saved). A held warning line that is not agy's give-up (which fails the
+        // turn below) is said first, as the end's reading would say it: an image it links is placed now
+        // too (red-team round 2, 2026-12-11: `⚠ Preview: file://…png` ending the answer was claimed by
+        // the end card's settling, after this check, and went out as a link with no card).
+        if (cut && "answer" in event && event.gen === gen) {
+          if (notice !== undefined && !(AGY_NOTICE.test(notice) && (!reply.text || acted))) flush();
+          if (notice === undefined) reply.flush();
+        }
+        // The paragraph ends there too: images inside its running text go out now, in one card.
+        if (cut) reply.endParagraph();
+        if (reply.placing && cut) {
+          events.unshift(event);
+          return placedCard();
+        }
+        // A turn cut, or silent past the watchdog: an open run cannot go out as a card; its links stay text.
+        if (typeof event !== "object") reply.dissolve((file) => imagesHost()?.unplace(file));
         // While a delegate call of agy's is open (its short wait for a quick report), agy is legitimately
         // waiting on its MCP response; keep waiting instead of tripping the silence watchdog. A worker
         // running on in the background holds nothing open (2026-12-11).
@@ -4025,6 +4493,8 @@ export class AntigravityAgentAdapter {
             // Compared as agy wrote both: what went out had its links rewritten, the transcript's answer has not.
             const rest = unstreamed(reply.rawText, late);
             this.log.warn(`agy ${this.name}: agy silent ${Math.round(this.timings.watchdogMs / 1000)}s, but its transcript holds its finished answer (${rest.length} of ${late.trim().length} chars not yet sent); the turn ends with it`);
+            // Its images go at its end, as one card (`imagesCard`), not in place.
+            reply.stopPlacing();
             // A whole answer after other text of the turn starts on a paragraph of its own.
             if (rest) say(rest === late.trim() && reply.text.trim() ? `\n\n${rest}` : rest);
           }
