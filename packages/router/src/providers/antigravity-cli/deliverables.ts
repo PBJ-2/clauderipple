@@ -111,6 +111,17 @@ export class Deliverables {
     this.shown.push(file);
   }
 
+  /** Only present a project link if the file itself is inside the project too. Never copy a relative link. */
+  projectFile(file: string, cwd: string): boolean {
+    try {
+      if (secretPath(file, this.home) || !fs.lstatSync(file).isFile()) return false;
+      const real = fs.realpathSync.native(file);
+      if (!within(fs.realpathSync.native(cwd), real) || secretPath(real, this.home)) return false;
+      this.linked(file);
+      return true;
+    } catch { return false; }
+  }
+
   /** The files linked so far (`linked`), each once. */
   get files(): readonly string[] {
     return this.shown;
@@ -140,15 +151,17 @@ export class Deliverables {
       const source = path.resolve(file);
       if (secretPath(source, this.home)) return undefined;
       const stat = fs.lstatSync(source);
-      if (!stat.isFile() || stat.size > DELIVERABLE_MAX_BYTES) return undefined;
+      if (!stat.isFile()) return undefined;
       const real = fs.realpathSync.native(source);
       if (secretPath(real, this.home) || keyJson(real)) return undefined;
       const realOf = (dir: string): string => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
-      if (this.openable.some((dir) => within(dir, source) || within(realOf(dir), real))) {
-        // Opened where it is: linked as it is, and shown with the answer's images.
-        this.linked(source);
+      const open = this.openable.some((dir) => within(realOf(dir), real));
+      if (open || this.openable.some((dir) => within(dir, source))) {
+        // A scratchpad or added folder needs no copy. Don't follow a directory link out of it.
+        if (open) this.linked(source);
         return undefined;
       }
+      if (stat.size > DELIVERABLE_MAX_BYTES) return undefined;
       if (typeof this.allowed === "function") this.allowed = this.allowed();
       if (!this.allowed) return undefined;
       fs.mkdirSync(this.dest, { recursive: true, mode: 0o700 });

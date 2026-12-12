@@ -51,8 +51,8 @@ const FILE_MARK = "agyf_";
 
 /** The app's tool that shows files in the conversation (offered by the desktop app; the phone draws its record). */
 export const SEND_FILE_TOOL = "SendUserFile";
-/** Raster images and videos share the inline limit. The desktop app picks its player by extension. */
-const INLINE_MEDIA = /\.(?:png|jpe?g|gif|webp|mp4|webm|mov|m4v|ogv)$/i;
+/** The desktop app's preview and player formats share the inline limit. */
+const INLINE_MEDIA = /\.(?:png|jpe?g|gif|webp|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|m4a|aac|wav|flac|opus|ogg|oga)$/i;
 const VECTOR = /\.svg$/i;
 /** Maximum per kind in one call. */
 export const SEND_FILE_MAX = 8;

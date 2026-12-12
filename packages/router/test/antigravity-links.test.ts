@@ -240,6 +240,32 @@ function deliverableRig() {
   return { root, brain, conv, cwd, scratch, done: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) };
 }
 
+test("relative media links keep their markup, stream as cards and survive recovery without copying outside paths", () => {
+  const r = deliverableRig();
+  try {
+    const clips = path.join(r.cwd, "clips");
+    fs.mkdirSync(clips);
+    const media = ["take 1.mp3", "screen.AVIF", "clip.mp4"].map((file) => path.join(clips, file));
+    for (const file of [...media, path.join(r.root, "out.wav"), path.join(r.cwd, ".env.png"), path.join(clips, "readme.txt")]) fs.writeFileSync(file, "local");
+    fs.symlinkSync(r.conv, path.join(r.cwd, "escape"), "junction");
+    fs.writeFileSync(path.join(r.conv, "out.wav"), "other");
+    const good = ["[song](./clips/take%201.mp3)", "![image](clips/screen.AVIF)", "[movie](clips/clip.mp4#t=2)"];
+    const bad = ["../out.wav", "%2e%2e/out.wav", "escape/out.wav", ".env.png", "missing.mp4", "https://example.org/a.mp3", "//example.org/a.mp3", "clips/readme.txt"];
+    const text = [...good, ...bad.map((file) => `[link](${file})`), "`[code](clips/clip.mp4)`"].join("\n");
+    for (const recover of [true, false]) {
+      const copies = new Deliverables(path.join(r.scratch, "copies"));
+      const links = new LinkRewriter(r.cwd, copies, recover ? undefined : () => true);
+      const pieces = [...[...text].flatMap((c) => links.feedPieces(c)), ...links.flushPieces()];
+      assert.deepEqual(pieces.filter((p) => typeof p !== "string").map((p) => p.image), recover ? [] : media);
+      assert.equal(pieces.map((p) => typeof p === "string" ? p : p.markup).join(""), text);
+      assert.deepEqual(copies.files, media);
+      const missing = `[missing](${path.join(r.cwd, "missing.mp4")})`;
+      assert.deepEqual([...links.feedPieces(missing), ...links.flushPieces()], ["[missing](missing.mp4)"]);
+      assert.ok(!fs.existsSync(copies.dest));
+    }
+  } finally { r.done(); }
+});
+
 test("a link to a local file outside the session's folders links its copy in the scratchpad; one inside the folder is unchanged", () => {
   const r = deliverableRig();
   try {
@@ -263,6 +289,12 @@ test("a link to a local file outside the session's folders links its copy in the
     assert.equal(say(`[${shot}](file://${shot})`), `[vip_real_01_phone_wide.png](${copy} "${shot}")`);
     assert.equal(say(`Saved to \`${shot}\`.`), `Saved to [\`vip_real_01_phone_wide.png\`](${copy} "${shot}").`, "a path in backticks");
     assert.equal(say(`Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`), `Edit \`${path.join(r.cwd, "a.md")}\` and \`npm test\`.`, "other code spans as they are");
+    // A large file already in the scratchpad is never copied and is eligible for the player.
+    const movie = path.join(r.scratch, "large.mov");
+    fs.writeFileSync(movie, "");
+    fs.truncateSync(movie, DELIVERABLE_MAX_BYTES + 1);
+    assert.equal(say(`[watch](${movie})`), `[watch](${movie})`);
+    assert.ok(copies.files.includes(movie));
     // Not keyed on agy's brain folder: a file in any other folder outside the session is copied too.
     const elsewhere = path.join(r.root, "Downloads", "report.md");
     fs.mkdirSync(path.dirname(elsewhere));
