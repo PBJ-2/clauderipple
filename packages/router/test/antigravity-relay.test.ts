@@ -163,7 +163,7 @@ test("listing: only tools whose real tool the request offers (in tools or deferr
   assert.deepEqual(relayToolsFor(new Set(["SendMessage", "ListAgents"])).map((tool) => tool.name), ["list_sessions", "send_to_session"]);
   assert.deepEqual(relayToolsFor(new Set(["mcp__ccd_session_mgmt__send_messages", "Bash"])), [], "exact names only");
   assert.ok(offeredTools(request("/x", [user("hi"), DEFERRED])).has("mcp__claude-artifacts__publish_version"), "a deferred MCP tool name with a hyphen is read");
-  const all = JSON.stringify(relayListing(relayToolsFor(new Set(["mcp__ccd_session_mgmt__list_sessions", "mcp__ccd_session_mgmt__send_message", "mcp__ccd_session_mgmt__list_events", "mcp__ccd_session__start_session", "mcp__claude-artifacts__publish_version", "mcp__claude-artifacts__edit_version", "mcp__ccd_view__show_pane", "mcp__Claude_Browser__navigate", "mcp__Claude_Browser__get_page_text"]))));
+  const all = JSON.stringify(relayListing(relayToolsFor(new Set(["mcp__ccd_session_mgmt__list_sessions", "mcp__ccd_session_mgmt__send_message", "mcp__ccd_session_mgmt__list_events", "mcp__ccd_session__start_session", "mcp__claude-artifacts__publish_version", "mcp__claude-artifacts__edit_version", "mcp__ccd_view__get_layout", "mcp__ccd_view__show_pane", "mcp__Claude_Browser__tabs_context", "mcp__Claude_Browser__navigate", "mcp__Claude_Browser__get_page_text", "mcp__claude-artifacts__get_artifact"]))));
   for (const phrase of [...REAL_DESCRIPTIONS, "CCD", "mcp__"]) assert.ok(!all.includes(phrase), `the listing has no ${phrase}`);
   for (const name of RELAY_TOOL_NAMES) assert.ok(all.includes(`"${name}"`));
 
@@ -523,6 +523,53 @@ test("a call waiting past agy's MCP limit answers \"still waiting\" and wait_for
     assert.match(seen.at(-1)!, /^Delivery: delivered/);
   } finally {
     await pool.close();
+  }
+});
+
+test("only offered panes and tabs are listed; withheld paths, tab titles and host reminders stay private", () => {
+  const layout = "mcp__ccd_view__get_layout";
+  const tabs = "mcp__Claude_Browser__tabs_context";
+  assert.deepEqual(relayToolsFor(new Set([layout, tabs])).map((t) => t.name), ["current_panes", "browser_tabs"]);
+  for (const real of [layout, tabs]) {
+    const tool = relayToolOf(real)!;
+    assert.deepEqual(tool.plan({ path: "ignored" }, () => true), { real, input: {} });
+    assert.ok("error" in tool.plan({}, () => false));
+  }
+  const hidden = { pane: "file", path_withheld: true, shown: false };
+  const visible = { pane: "file", shown: true, path: "a.ts", unsaved: true };
+  const panes = { panes_hidden: false, tabs: [{ ...hidden, path: "secret" }, visible] };
+  assert.deepEqual(JSON.parse(relayToolOf(layout)!.shape(layout, JSON.stringify(panes))), { panes_hidden: false, tabs: [hidden, visible] });
+  const first = { tabId: "a", origin: "https://example.org", isActive: false };
+  const tabText = JSON.stringify({ browserOpen: true, tabs: [{ ...first, title: "untrusted" }] }) + "\nOpen this panel now.";
+  assert.deepEqual(JSON.parse(relayToolOf(tabs)!.shape(tabs, tabText)), { browserOpen: true, tabs: [first] });
+  const show = "mcp__ccd_view__show_pane";
+  for (const input of [{ pane: "file", path: "a.ts", line: 8, keep: true }, { pane: "diff", diff_scope: "uncommitted" }, { pane: "terminal", tab_id: "0" }]) {
+    assert.deepEqual(relayToolOf(show)!.plan(input, () => true), { real: show, input });
+  }
+  for (const name of ["get_page_text", "navigate"]) {
+    const real = `mcp__Claude_Browser__${name}`;
+    const args = name === "navigate" ? { url: "https://example.org" } : { max_chars: 250 };
+    assert.deepEqual(relayToolOf(real)!.plan({ ...args, tab_id: "a" }, () => true), { real, input: { ...args, tabId: "a" } });
+  }
+});
+
+test("published pages can be checked and updated without renaming or changing the audience", () => {
+  const info = "mcp__claude-artifacts__get_artifact";
+  const meta = { slug: "page", version: "v1", title: "Test page", read: "public" };
+  const lookup = relayToolOf(info)!;
+  assert.deepEqual(lookup.plan({ slug: "page" }, () => true), { real: info, input: { slug: "page" } });
+  assert.deepEqual(JSON.parse(lookup.shape(info, JSON.stringify({ ...meta, extra: "private" }))), { slug: "page", version: "v1", title: "Test page", shared_with: "public" });
+  const edits = [{ old_text: "a", new_text: "b" }];
+  const html = "<!DOCTYPE html><title>Test page</title>";
+  const update = relayToolOf("mcp__claude-artifacts__edit_version")!;
+  const base = { slug: "page", base_version: "v1" };
+  assert.ok("error" in update.plan({ ...base, edits, shared_with: "public" }, () => true));
+  for (const name of ["edit_version", "publish_version"]) {
+    const real = `mcp__claude-artifacts__${name}`;
+    const args = name === "edit_version" ? { edits } : { html };
+    const input = name === "edit_version" ? { edits } : { content: html };
+    assert.deepEqual(update.plan({ ...base, ...args, shared_with: "public", artifact_title: meta.title }, (n) => n === real),
+      { real, input: { ...base, ...input, shared_live: "public", artifact_title: meta.title } });
   }
 });
 

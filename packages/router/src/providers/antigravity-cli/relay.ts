@@ -70,6 +70,9 @@ const EVENTS = "mcp__ccd_session_mgmt__list_events";
 const START = "mcp__ccd_session__start_session";
 const PUBLISH = "mcp__claude-artifacts__publish_version";
 const EDIT = "mcp__claude-artifacts__edit_version";
+const INFO = "mcp__claude-artifacts__get_artifact";
+const LAYOUT = "mcp__ccd_view__get_layout";
+const TABS = "mcp__Claude_Browser__tabs_context";
 const SHOW = "mcp__ccd_view__show_pane";
 const NAVIGATE = "mcp__Claude_Browser__navigate";
 const PAGE_TEXT = "mcp__Claude_Browser__get_page_text";
@@ -154,7 +157,19 @@ function startedFallback(text: string): string {
   return `The app reports the session was started${id ? ` (session_id: ${id}${name ? `, name: ${name}` : ""})` : ""}.`;
 }
 
-const ARTIFACT_FIELDS =["slug", "version", "url", "title", ["read", "shared_with"], "appliedOver", "seq"] as const;
+const ARTIFACT_FIELDS = ["slug", "version", "url", "title", ["read", "shared_with"], "appliedOver", "seq"] as const;
+
+/** Read only fields for the selected pane, never the app's instructions or unrelated result data. */
+function tabSummary(text: string, browser: boolean): string {
+  const data = leadingJson(text)?.value as Args | undefined;
+  if (!data || (!Array.isArray(data.tabs) && !Array.isArray(data.open_panes))) return UNREAD;
+  const fields = browser ? ["tabId", "origin", "isActive"] : ["pane", "tab_id", "shown", "place", "unsaved", "preview", "expanded", "path_withheld"];
+  const out = pick(data, browser ? ["browserOpen"] : ["open_panes", "panes_hidden", "transcript_view"]);
+  if (Array.isArray(data.tabs)) out.tabs = data.tabs.map((tab: Args | null) => pick(tab, !browser && tab?.path_withheld !== true ? [...fields, "path"] : fields));
+  return cut(json(out));
+}
+
+const TAB_ID = { type: "string", description: "Browser tab from browser_tabs. Omit for the active tab." };
 
 const TOOLS: readonly RelayTool[] = [
   {
@@ -313,6 +328,21 @@ const TOOLS: readonly RelayTool[] = [
     },
   },
   {
+    name: "page_info",
+    description: "Check a published page's current title, version, sharing and link before updating it. This does not read its HTML.",
+    inputSchema: { type: "object", properties: { slug: { type: "string", description: "Page id or Claude artifact link." } }, required: ["slug"] },
+    real: [INFO],
+    plan(args, offers) {
+      if (!offers(INFO)) return { error: "" };
+      const slug = str(args.slug);
+      return slug ? { real: INFO, input: { slug } } : { error: "`slug` is required." };
+    },
+    shape(_real, text) {
+      const parsed = leadingJson(text);
+      return parsed ? json(pick(parsed.value, ARTIFACT_FIELDS)) : UNREAD;
+    },
+  },
+  {
     name: "publish_page",
     description: "Publish an HTML page as a new artifact in the person's Claude account, private to them until they share it. Returns its link.",
     inputSchema: {
@@ -355,7 +385,8 @@ const TOOLS: readonly RelayTool[] = [
           items: { type: "object", properties: { old_text: { type: "string" }, new_text: { type: "string" } }, required: ["old_text", "new_text"] },
           description: "Replacements applied in order; each old_text must occur exactly once.",
         },
-        shared_with: { type: "string", enum: [...SHARED], description: "Only when the artifact is already shared: who with, as publish_page or update_page reported it." },
+        shared_with: { type: "string", enum: [...SHARED], description: "Only when the artifact is already shared: who with, as page_info reported it." },
+        artifact_title: { type: "string", description: "For public pages, the exact current title from page_info. This does not rename the page." },
       },
       required: ["slug", "base_version"],
     },
@@ -364,7 +395,10 @@ const TOOLS: readonly RelayTool[] = [
       const slug = str(args.slug);
       const base = str(args.base_version);
       if (!slug || !base) return { error: "`slug` and `base_version` are required." };
-      const shared = typeof args.shared_with === "string" && (SHARED as readonly string[]).includes(args.shared_with) ? { shared_live: args.shared_with } : {};
+      const title = body(args.artifact_title);
+      if (args.shared_with === "public" && !title) return { error: "A public page needs its current `artifact_title`. Check the page before updating it." };
+      const shared = typeof args.shared_with === "string" && (SHARED as readonly string[]).includes(args.shared_with)
+        ? { shared_live: args.shared_with, ...(args.shared_with === "public" ? { artifact_title: title } : {}) } : {};
       const edits = Array.isArray(args.edits) ? args.edits : undefined;
       if (edits && args.html !== undefined) return { error: "Give either `html` or `edits`, not both." };
       if (edits) {
@@ -385,6 +419,22 @@ const TOOLS: readonly RelayTool[] = [
     },
   },
   {
+    name: "current_panes",
+    description: "Check which files, tabs and panes are open or visible in this conversation when the person refers to what they have open.",
+    inputSchema: { type: "object", properties: {} },
+    real: [LAYOUT],
+    plan(_args, offers) { return offers(LAYOUT) ? { real: LAYOUT, input: {} } : { error: "" }; },
+    shape(_real, text) { return tabSummary(text, false); },
+  },
+  {
+    name: "browser_tabs",
+    description: "List the browser tabs in this conversation, with their ids, sites and active tab.",
+    inputSchema: { type: "object", properties: {} },
+    real: [TABS],
+    plan(_args, offers) { return offers(TABS) ? { real: TABS, input: {} } : { error: "" }; },
+    shape(_real, text) { return tabSummary(text, true); },
+  },
+  {
     name: "show_pane",
     description: "Bring one of this conversation's side panes forward in the Claude app: diff (changes), file (a file at a line), preview (the browser pane), artifact, terminal, plan or tasks.",
     inputSchema: {
@@ -393,6 +443,9 @@ const TOOLS: readonly RelayTool[] = [
         pane: { type: "string", enum: [...PANES] },
         path: { type: "string", description: "For file: the file to open. For diff: the changed file to scroll to." },
         line: { type: "integer", minimum: 1, description: "For file: the line to scroll to." },
+        keep: { type: "boolean", description: "For file: keep it open when showing another file." },
+        tab_id: { type: "string", description: "For terminal: the existing tab to show, from current_panes." },
+        diff_scope: { type: "string", description: "For diff: all branch changes (all), uncommitted changes (uncommitted), or a commit hash." },
       },
       required: ["pane"],
     },
@@ -404,7 +457,13 @@ const TOOLS: readonly RelayTool[] = [
       if (!pane) return { error: `\`pane\` must be one of: ${PANES.join(", ")}.` };
       const where = str(args.path);
       const line = int(args.line, 10_000_000);
-      return { real, input: { pane, ...(where ? { path: where } : {}), ...(line && pane === "file" ? { line } : {}) } };
+      const tab = str(args.tab_id);
+      const scope = str(args.diff_scope);
+      return { real, input: {
+        pane, ...(where && (pane === "file" || pane === "diff") ? { path: where } : {}),
+        ...(line && pane === "file" ? { line } : {}), ...(pane === "file" && args.keep === true ? { keep: true } : {}),
+        ...(tab && pane === "terminal" ? { tab_id: tab } : {}), ...(scope && pane === "diff" ? { diff_scope: scope } : {}),
+      } };
     },
     shape(_real, text) {
       if (/isn't open in any window/.test(text)) return "Nothing was shown: this conversation is not open in a window of the app right now.";
@@ -418,7 +477,7 @@ const TOOLS: readonly RelayTool[] = [
     description: "Open a web address in the Claude app's browser pane, and get what the page shows.",
     inputSchema: {
       type: "object",
-      properties: { url: { type: "string", description: "The address to open (http or https)." } },
+      properties: { url: { type: "string", description: "The address to open (http or https)." }, tab_id: TAB_ID },
       required: ["url"],
     },
     real: [NAVIGATE],
@@ -427,7 +486,8 @@ const TOOLS: readonly RelayTool[] = [
       if (!real) return { error: "" };
       const url = str(args.url);
       if (!url || !/^https?:\/\//i.test(url)) return { error: "`url` must be an http or https address." };
-      return { real, input: { url } };
+      const tabId = str(args.tab_id);
+      return { real, input: { url, ...(tabId ? { tabId } : {}) } };
     },
     shape(_real, text) {
       const out: string[] = [];
@@ -445,14 +505,15 @@ const TOOLS: readonly RelayTool[] = [
     description: "Read the text of the page open in the Claude app's browser pane.",
     inputSchema: {
       type: "object",
-      properties: { max_chars: { type: "integer", minimum: 100, maximum: 50_000, description: "At most this many characters (default 50,000)." } },
+      properties: { tab_id: TAB_ID, max_chars: { type: "integer", minimum: 100, maximum: 50_000, description: "At most this many characters (default 50,000)." } },
     },
     real: [PAGE_TEXT],
     plan(args, offers) {
       const real = first(this.real, offers);
       if (!real) return { error: "" };
       const max = int(args.max_chars, 50_000);
-      return { real, input: { ...(max ? { max_chars: max } : {}) } };
+      const tabId = str(args.tab_id);
+      return { real, input: { ...(max ? { max_chars: max } : {}), ...(tabId ? { tabId } : {}) } };
     },
     shape(_real, text) {
       const context = text.indexOf("\n\nTab Context:");
