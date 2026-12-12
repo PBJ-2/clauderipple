@@ -3822,8 +3822,8 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
   and the phone reads from the transcript (packages/remote `sessionFileTool`). The router issues real
   `SendUserFile` tool_uses (`toolu_agyf_…`, `{files, status: "normal", display: "render"}`, **no
-  caption**) with the images and videos agy linked (png/jpg/jpeg/gif/webp and mp4/webm/mov/m4v/ogv,
-  at most 8 combined per call; svgs beside them),
+  caption**) with the media agy linked (png/jpg/jpeg/gif/webp/avif/bmp, mp4/webm/mov/m4v/ogv and
+  mp3/m4a/aac/wav/flac/opus/ogg/oga, at most 8 combined per call; svgs beside them),
   copies, files in the folder and files where the app opens them alike, when the request offers the tool
   and the mode is not plan (otherwise the links stay links, rewritten as above, and no card goes out).
   **Videos (2026-12-12):** the desktop app picks a player by extension on a `SendUserFile` card. A plain
@@ -4323,11 +4323,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-10; in the app some are top-level `tools`, others only in the deferred-tools notice, and both
   count): `mcp__ccd_session_mgmt__{list_sessions,send_message,list_events}`,
   `mcp__ccd_session__start_session`, `ListAgents`/`SendMessage` (the CLI's own session tools, used when the
-  app's are missing), `mcp__claude-artifacts__{publish_version,edit_version}`, `mcp__ccd_view__show_pane`,
-  `mcp__Claude_Browser__{navigate,get_page_text}`.
+  app's are missing), `mcp__claude-artifacts__{publish_version,edit_version,get_artifact}`,
+  `mcp__ccd_view__{get_layout,show_pane}`, `mcp__Claude_Browser__{navigate,get_page_text,tabs_context}`.
+  - **Pane, tab and artifact context (2026-12-12).** `current_panes` and `browser_tabs` expose a
+    selection of the app's structured fields, never a withheld path or the page's title. A browser
+    tab can be addressed for reading or navigation. `show_pane` can keep a file open, select a terminal
+    tab or specify a diff scope. `page_info` reads metadata only; a public `update_page` needs the
+    existing `artifact_title`, not a rename. App permissions and per-request tool checks still apply.
   - **What agy sees.** A loopback MCP server `claude_app`, passed in `session/new` beside the worker
     bridge, with the router's own tools: `list_sessions`, `send_to_session`, `read_session`,
-    `start_session`, `publish_page`, `update_page`, `show_pane`, `open_in_browser`, `read_browser_page`,
+    `start_session`, `page_info`, `publish_page`, `update_page`, `current_panes`, `show_pane`,
+    `browser_tabs`, `open_in_browser`, `read_browser_page`,
     plus `wait_for_app`. Names, descriptions and schemas are the router's own words; **no Claude Code or
     MCP server description or schema text ever reaches agy** (Antigravity terms §6, the 12-08 429s).
     A tool is listed only when the request offers its real tool by exact name; the set is fixed when the
