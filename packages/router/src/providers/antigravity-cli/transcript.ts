@@ -14,7 +14,7 @@ import type { StepInfo } from "./progress.ts";
 import { answerLines, cardQuestions, isQuestionToolId } from "./question.ts";
 import { isRouterToolId, planVerdict } from "./cards.ts";
 import { withoutDeliverablePaths } from "./deliverables.ts";
-import { isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
+import { type RelayImage, isRelayToolId, relayCalls, relayResultLine, relayToolOf } from "./relay.ts";
 import { NOTICE_TAG, noticeIn, WORKER_REPORT_MAX } from "./workers.ts";
 import { fieldOf, notificationSpans, withoutNotifications, withoutSpans } from "./notifications.ts";
 
@@ -395,19 +395,28 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
     // A running Monitor's event comes with no status: the task reported something, and nothing ended.
     // agy's own worker's report is its whole report, up to the mod bridge's cap (`WORKER_REPORT_MAX`), as that
     // path hands it (red-team 2026-12-11: cut to 4,000 characters here).
+    const taskId = tagIn("task-id");
+    const outputFile = tagIn("output-file");
+    const expired = /^\s*\[Monitor expired after\b/i.test(event ?? "");
+    const task = expired || !!event || /^(?:Monitor\b|Background command\b|Background shell\b|Shell command\b)/i.test(summary ?? "");
+    const key = taskId && /^[\w-]+$/.test(taskId) ? ` [task ${taskId}]` : "";
+    const output = outputFile && !/[\r\n]/.test(outputFile) ? ` Output file: ${bounded(outputFile, 1024)}` : "";
     const text = mine
       ? waiting
         ? `${who} paused while background work of its own is still running; it has not finished and will report again.${result ? ` Its report so far: ${bounded(result, WORKER_REPORT_MAX)}` : ""}`
         : `${who} finished (${status ?? "completed"}): ${result ? bounded(result, WORKER_REPORT_MAX) : "(no report)"}`
+      : expired
+        ? `A background monitor${named}${key} expired: ${bounded(event!, AGENT_REPORT_MAX)}`
       : event && !status
-        ? `A background task${named} reported an event: ${bounded(event, AGENT_REPORT_MAX)}`
+        ? `A background task${named}${key} reported an event: ${bounded(event, AGENT_REPORT_MAX)}`
+        : task
+          ? `A background task${named}${key} ${status ? "ended: " + status : "reported an update"}.${output}${result || event ? " Report: " + bounded(result || event!, AGENT_REPORT_MAX) : ""}`
         : waiting
           ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
           : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
     const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
     const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
-    const taskId = tagIn("task-id");
-    const place = event && !status ? `@${position}.${items.length}` : "";
+    const place = event && !status && !expired ? `@${position}.${items.length}` : "";
     items.push({ id: taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`, text });
   }
   return items;
@@ -1689,7 +1698,29 @@ export function answersToolCalls(messages: unknown): boolean {
 }
 
 /** One result Claude Code returned for a router card: its id, whether it is an error (a refusal), and its text. */
-export type QuestionReply = { toolUseId: string; isError: boolean; text: string };
+export type QuestionReply = { toolUseId: string; isError: boolean; text: string; images?: RelayImage[]; imageOmitted?: true };
+
+// Only inline pixels *inside* the matching tool result. Sibling images are queued user input.
+// Don't fetch a URL or read a filesystem path provided in a result.
+function screenResult(content: unknown): Pick<QuestionReply, "images" | "imageOmitted"> {
+  const images: RelayImage[] = [];
+  let left = 8 * 1024 * 1024;
+  let omitted = false;
+  for (const part of blocksOf(content)) {
+    if (part.type !== "image") continue;
+    const source = part.source as { type?: unknown; data?: unknown; media_type?: unknown } | undefined;
+    const data = source?.data;
+    const mime = source?.media_type;
+    if (source?.type !== "base64" || typeof mime !== "string" || !/^image\/(png|jpeg|webp|gif)$/.test(mime)
+      || typeof data !== "string" || !data || data.length > left || images.length >= 4 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+=*$/.test(data) || data.endsWith("===")) {
+      omitted = true;
+      continue;
+    }
+    left -= data.length;
+    images.push({ type: "image", data, mimeType: mime });
+  }
+  return { ...(images.length ? { images } : {}), ...(omitted ? { imageOmitted: true } : {}) };
+}
 
 /** The newest user turn's results for the router's question cards (`isQuestionToolId`). */
 export function questionReplies(messages: unknown): QuestionReply[] {
@@ -1707,7 +1738,9 @@ export function cardReplies(messages: unknown, which: (id: unknown) => boolean =
     if (block?.type !== "tool_result" || !which(block.tool_use_id)) continue;
     const text = typeof block.content === "string" ? block.content
       : Array.isArray(block.content) ? block.content.map((part: Block) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n") : "";
-    out.push({ toolUseId: block.tool_use_id as string, isError: block.is_error === true, text: text.trim() });
+    out.push({ toolUseId: block.tool_use_id as string, isError: block.is_error === true, text: text.trim(),
+      ...(block.is_error !== true && isRelayToolId(block.tool_use_id) && Array.isArray(block.content) ? screenResult(block.content) : {}),
+    });
   }
   return out;
 }

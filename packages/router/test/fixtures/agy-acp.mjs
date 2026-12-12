@@ -1227,6 +1227,10 @@ async function plainAgent() {
             })();
             break;
           }
+          case "relay screenshot":
+          case "relay simulator":
+          case "relay shell":
+          case "relay monitor":
           case "relay list":
           case "relay send":
           case "relay wait":
@@ -1286,26 +1290,30 @@ async function plainAgent() {
                 let permitted = "";
                 for (let n = 0; n < calls; n++) {
                   const callId = `call_${n + 1}`;
-                  const args = { session_id: "local_target", message: `hello ${n + 1}` };
-                  permitted = await askToCall(callId, "send_to_session", args);
+                  const [tool, args] = scenario === "relay screenshot" ? ["browser_action", { action: "screenshot", tabId: "tab-a" }]
+                    : scenario === "relay simulator" ? ["simulator", { action: "screenshot" }]
+                    : scenario === "relay shell" ? ["background_shell", { command: "echo ok", description: "Build" }]
+                    : scenario === "relay monitor" ? ["monitor_events", { command: "echo ready", description: "Watch build" }]
+                    : ["send_to_session", { session_id: "local_target", message: `hello ${n + 1}` }];
+                  permitted = await askToCall(callId, tool, args);
                   if (permitted !== "allow") {
                     results.push(`not allowed (${permitted})`);
                     continue;
                   }
-                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "in_progress") });
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "in_progress") });
                   if (scenario === "relay abandon" && n === 0) {
                     // agy gives up on the first call's connection while the app still runs it.
                     const gone = new AbortController();
-                    const first = rpc("tools/call", { name: "send_to_session", arguments: args }, gone.signal).catch(() => undefined);
+                    const first = rpc("tools/call", { name: tool, arguments: args }, gone.signal).catch(() => undefined);
                     await new Promise((r) => setTimeout(r, 300));
                     gone.abort();
                     await first;
                     log({ relayAbandoned: callId });
-                    update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "failed") });
+                    update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "failed") });
                     results.push("abandoned");
                     continue;
                   }
-                  let called = await rpc("tools/call", { name: "send_to_session", arguments: args });
+                  let called = await rpc("tools/call", { name: tool, arguments: args });
                   let text = called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null);
                   log({ relayResult: called.result ?? called.error });
                   while (scenario === "relay wait" && /^Still waiting/.test(text)) {
@@ -1314,7 +1322,7 @@ async function plainAgent() {
                     text = called.result?.content?.[0]?.text ?? "";
                     log({ relayResult: called.result });
                   }
-                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "completed"), rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "completed"), rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
                   results.push(`${called.result?.isError ? "error" : "ok"} :: ${text}`);
                 }
                 if (!running || running.id !== turnId) return;

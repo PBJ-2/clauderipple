@@ -6287,7 +6287,7 @@ test("a running Monitor's event notification (no status) is told as an event, no
     const second = await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), event]));
     assert.equal(second.status, 200, second.text);
     const told = prompts().at(-1)!.prompt!;
-    assert.equal(told, "A background task (Monitor \"tail build log\") reported an event: BUILD FAILED: app:compileKotlin");
+    assert.equal(told, "A background task (Monitor \"tail build log\") [task mon-1] reported an event: BUILD FAILED: app:compileKotlin");
     assert.doesNotMatch(told, /ended/);
   } finally {
     await pool.close();
@@ -6338,7 +6338,7 @@ test("two separate `ready` events of a Monitor at different places in the conver
     const first = await serve(adapter, request(cwd, [user("hello")]));
     const reply1 = answer(first.text);
     const ready = () => sys(note({ "task-id": "mon-ready", summary: "Monitor \"dev server\"", event: "ready" }));
-    const told = "A background task (Monitor \"dev server\") reported an event: ready";
+    const told = "A background task (Monitor \"dev server\") [task mon-ready] reported an event: ready";
     const second = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), ready()]));
     assert.equal(second.status, 200, second.text);
     assert.equal(prompts().at(-1)!.prompt, told);

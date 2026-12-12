@@ -51,7 +51,7 @@ import { agyModelId } from "./models.ts";
 import { ensureGuard, NATIVE_SUBAGENT_TOOL, soloGuardDir } from "./guard.ts";
 import { collectClaudeSkills, syncSkillsFolder } from "./skills.ts";
 import { AGENT_TOOL, agentTypes, DEFAULT_MCP_WAIT_MS, isLaunchToolId, isWorkerMcpPermission, launchedAgentId, launchRequest, openWorkerMcp, WorkerBridge, type AgyMcpServer, type LaunchRequest } from "./workers.ts";
-import { isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
+import { READ_ONLY_RELAY, isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
@@ -2646,7 +2646,15 @@ export class AntigravityAgentAdapter {
     };
     // agy's calls of the Claude app's tools go out as Claude Code's own tool calls in a main session's turn
     // (never a worker's or a compaction's); the MCP server only offers a tool whose real one the request has.
-    const relayHost = (): boolean => !compaction && !work.who.agentId && !!key;
+    // A call may have been queued before the previous card changed the mode or removed a tool.
+    const relayHost = (call: RelayRequest): boolean => {
+      if (compaction || work.who.agentId || !key || (mode === "plan" && !READ_ONLY_RELAY.has(call.tool))) return false;
+      const offered = offeredTools(json);
+      if (!offered.has(call.real)) return false;
+      if (call.tool !== "browser_sequence") return true;
+      const prefix = call.real.slice(0, -"browser_batch".length);
+      return Array.isArray(call.input.actions) && call.input.actions.every((step) => offered.has(prefix + step.name));
+    };
     // The images agy's answer linked are shown in the conversation with the app's SendUserFile, in a main
     // session's turn whose request offers it (the desktop app's); not in plan mode, where the tool could
     // ask the person. Each image once per conversation, again only once it changed. An image is shown
@@ -4112,7 +4120,7 @@ export class AntigravityAgentAdapter {
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
     /** Whether a call of agy's to the app's tools can go out as Claude Code's tool call (a main session's turn). */
-    relayHost: () => boolean = () => false,
+    relayHost: (call: RelayRequest) => boolean = () => false,
     /** Where the person's mid-turn messages can reach agy (a main session's turn): §4d-iii "Steering". */
     steerHost: () => SteerHost | undefined = () => undefined,
     /** The images of agy's answer to show with the app's SendUserFile (a main session's turn that offers it). */
@@ -5042,7 +5050,7 @@ export class AntigravityAgentAdapter {
           const call = event.relay;
           // The card needs a turn that can wait for its result: a main session's (the only one agy's
           // app tools are offered to). Otherwise the call is refused and agy goes on.
-          if (!relayHost()) {
+          if (!relayHost(call)) {
             call.withdraw("The app's tools are not available in this turn.");
             continue;
           }
