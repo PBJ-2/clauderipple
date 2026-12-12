@@ -4425,10 +4425,32 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   - **Over 180 s.** agy's MCP call limit is 180 s. A call waits one slice (`appCallSliceMs`, 150 s, the
     worker bridge's); then it answers "Still waiting … call_id …" and agy collects the result with
     `wait_for_app`, again in slices, for up to 30 minutes.
-  - **Not relayed.** The iOS simulator panel (one tool with ~20 actions and image results), the other
-    browser actions (clicks, typing, screenshots: image results and page control), the sidebar, settings,
-    session admin (archive, delete, model), approvals, and any tool not in the list above: no open
-    pass-through.
+  - **Extended relay (2026-12-12, scripted ACP tests in antigravity-relay.test.ts).** In addition to
+    the original tools, the router maintains these capability families. These are not direct connections
+    to websites, devices, mail services or shells. They use the same host tool calls and permission gates.
+    Newly offered capabilities need a session opened or restored with those offers. Before dispatch,
+    recheck the exact host tool (including every browser batch step) and, when planning, allow only
+    the explicit read-only subset. New contracts use strict router-authored schemas for discovery and
+    runtime input checks (relay-tools.ts); no host-supplied tool definitions are relayed.
+    - relay-screen.ts: local or remote-device browser actions, page structure, form controls, console,
+      network, script inspection, preview servers, tabs, viewport, scoped sequences and simulator builds
+      and controls. Matching tool results only: up to four inline PNG/JPEG/WebP/GIF images within 8 MiB
+      of base64 in total become MCP images. No URL/path fetching. A queued user image remains separate.
+      Omitted images are reported. Sensitive results marked transient (including screenshots and mail)
+      leave the MCP retry cache on delivery; the router's replay and open-result record carry status,
+      not the payload. After interruption check state before repeating an action. This is not a claim
+      about the app's own transcript or the upstream conversation's retention.
+    - relay-workspace.ts: session and sidebar operations, terminal tabs, background Bash, Monitor,
+      TaskStop and TaskOutput where present. The host owns each task; a launch receipt is not completion.
+      In transcript.ts events and termination carry task ids, shell completion can name the output file,
+      and a status-less Monitor expiry is terminal (see remote/test/background-activity.test.ts).
+    - relay-connectors.ts: connector status, reconnection, enable/disable and named adapters for Gmail
+      search/read/labels/drafts, Zoho reads and prepared queries, and document reads/comments. Account
+      IDs come from the offered tools. With multiple candidates an explicit connector id is required;
+      never substitute another account. No general MCP proxy, approval controls, forced worktree cleanup,
+      or outgoing mail sender. Host tool availability, account grants and native validation still apply.
+    - Tests use synthetic accounts, screen results and task notifications. They verify the bridge and
+      its MCP response format, not the behavior of every live desktop tool or model.
   - **Measured end to end (2026-12-10, agy 1.5.27 Gemini 4 Hydrogen, Claude Code 2.1.339 `claude -p`):**
     the repo proxy on a spare port with a temp home, a stand-in stdio MCP server named
     `ccd_session_mgmt` whose `send_message` only wrote a file; agy called `send_to_session`, Claude Code
@@ -4740,7 +4762,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   routed by marker answered in its session's folder; killing the client cancelled the turn, which
   settled at once, and its binding stayed claimed (`historyDigest: null`).
 - **Limits.** The Claude app's tools reach agy only through the relay's curated list ("App tools"
-  above); the simulator panel, the sidebar and approvals are not available to agy. Edits land directly in the session's
+  above); approval decisions stay with the host. Edits land directly in the session's
   folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
   lines and the working state, but no tool rows, file chips, plan or approval cards.
 - **Quota (2026-12-09).** `/api/limits` lists each agent provider as "Gemini" (type `antigravity-cli`) with
