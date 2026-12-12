@@ -268,10 +268,11 @@ export type EventBody = MessageImages & {
   /** Streamed text, coalesced by the host (~80 ms). Superseded by the `assistant` event with the same `msg`. */
   | { kind: "delta"; msg: string; text: string }
   /** One thinking block; deltas append, a final block replaces them (never expose signatures). */
-  | { kind: "thinking"; msg: string; block: number; text: Text; delta?: boolean }
+  | { kind: "thinking"; msg: string; block: number; text: Text; delta?: boolean; desktopLive?: true }
   /** A progress sentence the model wrote between tools: shown, unlike thinking. Its signature never travels. */
   | { kind: "narration"; msg: string; block: number; text: Text }
-  | { kind: "assistant"; msg: string; model: string; text: Text; tools: ToolCall[] }
+  /** A late answer can outlive its deltas on replay. Its original seq orders it against newer live progress. */
+  | { kind: "assistant"; msg: string; model: string; text: Text; tools: ToolCall[]; streamedFrom?: number }
   | { kind: "tool_result"; toolUseId: string; ok: boolean; text: Text; /** the published page of an `Artifact` call; absent on older hosts and for every other tool */ artifact?: ArtifactRef }
   /** A subagent ran; its own log is `sub` and loads only when asked (Paseo #5820). */
   | { kind: "subagent"; toolUseId: string; sub: string; description: string; model: string | null; /** what to show for `model`: a pinned worker's `<provider>#<pin>:<model>` as "Opus 5.5 · account"; absent on older hosts */ modelLabel?: string; /** the effort the worker ran at, when its record says so */ effort?: string; /** the worker was started in the background (its launch result said so, or the call asked for it): its end arrives as a notification in a later group, not at its call. Absent on older hosts and for synchronous workers. */ background?: true; status: "running" | "done" | "failed" | "stopped"; steps: number }
@@ -390,6 +391,9 @@ export interface RippleStatus {
  */
 export const APP_VIEW: unique symbol = Symbol("appStateV1 view");
 
+/** Host-only seq before a run of progress that an older timeline cannot display. */
+export const LEGACY_LAST_SEQ: unique symbol = Symbol("legacy last seq");
+
 export interface SessionSummary {
   id: string;
   origin?: "host" | "desktop";
@@ -481,6 +485,7 @@ export interface SessionSummary {
   stateObservedAt?: number;
   /** Host-internal, never sent: what an `appStateV1` client gets in place of this summary (APP_VIEW). */
   [APP_VIEW]?: SessionSummary;
+  [LEGACY_LAST_SEQ]?: number;
   createdAt: number;
   updatedAt: number;
   lastSeq: number;
@@ -714,11 +719,13 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
 // ---- client → host --------------------------------------------------------------------
 
 /**
+ * liveThinkingV1: this client can replace streamed progress with narration in place. Until opted in, only
+ * Antigravity desktop progress and SDK progress stream to it. The log's desktopLive marker stays on the host.
  * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
  * app's own directory as the mods report it): a client that announces it gets each Claude app session as the app's fresh
  * row says it, with `stateSource` and `stateObservedAt`; one that does not gets the file-based summaries it always had.
  */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1", "liveThinkingV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =

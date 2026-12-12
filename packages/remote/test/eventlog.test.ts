@@ -175,6 +175,31 @@ test("all pages skip finalized deltas but keep unfinalized ones across reopen", 
   check(open(t, dir));
 });
 
+test("desktop progress counts only for opted-in clients, including a sealed retry and an active block after restart", t => {
+  const dir = directory(t);
+  const log = open(t, dir, 400);
+  const prior = log.append({ kind: "user", text: "Start", clientMsgId: "start" });
+  const progress = { kind: "thinking", block: 0, desktopLive: true } as const;
+  log.append({ ...progress, msg: "retry", text: "old", delta: true });
+  log.append({ ...progress, msg: "retry", text: "" });
+  for (let i = 0; i < 25; i++) log.append({ ...progress, msg: "live", text: "x".repeat(200), delta: true });
+  function check(current: EventLog) {
+    assert.equal(current.legacyLastSeq, prior.seq);
+    assert.deepEqual(current.tail(1, false), { events: [prior], hasOlder: false });
+    assert.deepEqual(current.before(current.lastSeq, 1, false).events, [prior]);
+    assert.deepEqual(current.readAfter(prior.seq, 1, "real", false), { events: [], more: false });
+    assert.equal(current.readAfter(prior.seq).events.length, 26);
+    assert.equal(current.tail(1).events[0]?.seq, current.lastSeq);
+  }
+  check(log);
+  log.close();
+  const reopened = open(t, dir, 400);
+  check(reopened);
+  const final = reopened.append({ kind: "narration", msg: "live", block: 0, text: "Done" });
+  assert.equal(reopened.legacyLastSeq, final.seq);
+  assert.deepEqual(reopened.readAfter(prior.seq, 1, "real", false), { events: [final], more: false });
+});
+
 test("all pages skip the streamed deltas of a thinking block whose final is in the log, across reopen and a sealed segment", t => {
   const dir = directory(t);
   const log = open(t, dir, 600);

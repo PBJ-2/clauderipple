@@ -6,13 +6,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { clientEvents, clientFeatures } from "../src/client-compat.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { signatureOf } from "./narration-signature.ts";
 import type { SessionEvent } from "../src/protocol.ts";
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
-// Thinking streams live only for an Antigravity agent model (sessions.ts `liveThinkingModel`).
 const start = (id: string, model = "agy-gemini-4-neon") => stream({ type: "message_start", message: { id, model } });
 const textBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
 const toolBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_${index}`, name: "Bash", input: {} } });
@@ -100,9 +100,11 @@ test("no words go out while no phone views the session; a phone that opens mid-a
   await wait(80);
   assert.deepEqual(deltas(appended), []);
   f.sessions.watchAttached(new Set([bridgeId]));
+  await tick();
+  assert.deepEqual(deltas(appended), ["msg_1:0=앞부분 "]);
   f.emitEphemeral(words(0, "뒷부분"));
   await wait(80);
-  assert.deepEqual(deltas(appended), ["msg_1:0=앞부분 뒷부분"]);
+  assert.deepEqual(deltas(appended), ["msg_1:0=앞부분 ", "msg_1:0=뒷부분"]);
 });
 
 test("a worker's own stream and a thinking block are not drawn as the turn's words", async t => {
@@ -120,16 +122,46 @@ const thinkingBlock = (index: number) => stream({ type: "content_block_start", i
 const thought = (index: number, text: string) => stream({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: text } });
 const thinking = (events: SessionEvent[]) => events.flatMap(e => e.kind === "thinking" && e.delta ? [`${e.msg}/${e.block}=${typeof e.text === "string" ? e.text : e.text.preview}`] : []);
 
-test("a Claude or GPT message's thinking does not stream live yet; its words still do", async t => {
+test("a desktop progress stream is per connection, even across a model change", async t => {
   const { f, appended } = await opened(t);
-  f.emitEphemeral(start("msg_1", "claude-opus-5-5"));
+  const modern = clientFeatures(["liveThinkingV1"]), old = clientFeatures(["appStateV1"]);
+  for (const [i, model] of ["claude-opus-5-5", "agy-gemini-4-neon", "gpt-6.3-astra", "another-model"].entries()) {
+    const from = appended.length;
+    f.emitEphemeral(start("msg_" + i, model));
+    f.emitEphemeral(thinkingBlock(0));
+    f.emitEphemeral(thought(0, "progress"));
+    f.emitEphemeral(stream({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "never-send" } }));
+    f.emitEphemeral(textBlock(1));
+    f.emitEphemeral(words(1, "answer"));
+    f.emitEphemeral(stop(1));
+    await tick();
+    const current = clientEvents(appended.slice(from), modern);
+    const legacy = clientEvents(appended.slice(from), old);
+    assert.deepEqual(thinking(current), ["msg_" + i + ":0/0=progress"]);
+    assert.deepEqual(thinking(legacy), model.startsWith("agy-") ? thinking(current) : []);
+    assert.deepEqual(deltas(legacy), ["msg_" + i + ":1=answer"]);
+    assert.deepEqual(deltas(current), deltas(legacy));
+    assert.doesNotMatch(JSON.stringify(current), /desktopLive|never-send/);
+  }
+});
+
+test("a phone joining a paused stream gets the prefix without needing another frame", async t => {
+  const { f, appended } = await opened(t, false);
+  f.emitEphemeral(start("m", "gpt-6.3-astra"));
   f.emitEphemeral(thinkingBlock(0));
-  f.emitEphemeral(thought(0, "속생각"));
-  f.emitEphemeral(textBlock(1));
-  f.emitEphemeral(words(1, "답"));
+  f.emitEphemeral(thought(0, "first"));
   await wait(80);
-  assert.deepEqual(thinking(appended), [], "Ripple Remote 1.0.20's fold misplaces a live Claude narration: its thinking waits for the transcript");
-  assert.deepEqual(deltas(appended), ["msg_1:1=답"], "the answer's words stream as before");
+  assert.deepEqual(thinking(appended), []);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  await tick();
+  assert.deepEqual(thinking(appended), ["m:0/0=first"]);
+  f.sessions.watchAttached(new Set());
+  f.emitEphemeral(thought(0, "next"));
+  await wait(80); // Let the bridge consume the frame while there is no viewer.
+  assert.deepEqual(thinking(appended), ["m:0/0=first"]);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  await tick();
+  assert.deepEqual(thinking(appended), ["m:0/0=first", "m:0/0=next"]);
 });
 
 test("thinking streams live to a phone watching a Claude app turn, and its transcript line replaces that row instead of repeating it", async t => {
@@ -239,6 +271,25 @@ test("a narration that streamed as thinking stands where it was written, above t
   const rows = timelineItems(reduce(appended)).flatMap(item => item.type === "assistant" ? [item.text] : []);
   assert.deepEqual(rows, ["Reading the file", "Here is the answer"], "the narration row is above the answer");
   assert.equal(reduce(appended).items.filter(item => item.type === "thinking").length, 0, "the streamed thinking row became the narration row");
+});
+
+test("a delayed answer leaves the next progress live on screen and on a fresh replay", async t => {
+  const { f } = await opened(t);
+  const log = f.sessions.log(bridgeId);
+  const live = [
+    log.append({ kind: "state", state: "running" }),
+    log.append({ kind: "delta", msg: "m:1", text: "Answer" }),
+    log.append({ kind: "thinking", msg: "n:0", delta: true, desktopLive: true, text: "Next", block: 0 }),
+    log.append({ kind: "assistant", msg: "m:1", model: "test", text: "Answer", tools: [] }),
+  ];
+  const replay = log.readAfter(live[0]!.seq - 1).events;
+  assert.ok(!replay.some(e => e.kind === "delta"));
+  for (const events of [live, replay]) {
+    const shown = timelineItems(reduce(clientEvents(events, clientFeatures(["liveThinkingV1"]))));
+    assert.deepEqual(shown.flatMap(i => i.type === "assistant" || i.type === "thinking" ? [[i.text, i.streaming]] : []), [["Answer", false], ["Next", true]]);
+  }
+  const next = log.append({ kind: "assistant", msg: "n:1", model: "test", text: "Done", tools: [] });
+  assert.equal(timelineItems(reduce([...replay, next])).some(i => i.type === "thinking"), false);
 });
 
 test("a transcript line that comes late does not hide or end the next message's live thinking", async t => {

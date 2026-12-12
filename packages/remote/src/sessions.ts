@@ -18,7 +18,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { APP_VIEW, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { APP_VIEW, LEGACY_LAST_SEQ, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -522,17 +522,9 @@ interface DesktopStream {
   /** Remote Control has named a block's line in this session: a streamed block left unnamed when the
    * next message starts was given up (an API error the CLI retried), not merely announced late. */
   lines: boolean;
-  /** Whether this message's thinking streams live: only an Antigravity agent turn's for now (`liveThinkingModel`). */
-  thinking: boolean;
+  /** Older phones can already draw agy progress. Every other desktop model needs the fixed timeline fold. */
+  legacyProgress: boolean;
 }
-/**
- * Thinking streams live only for the Antigravity agent's models, whose progress arrives as unsigned
- * thinking. Ripple Remote 1.0.20's timeline fold put a Claude message's narration below its answer and
- * could hide the next message's live thinking when a streamed thinking final came late (fixed in the
- * fold, 85cdd7e9); until a build with that fold is out, Claude and GPT thinking keeps arriving with
- * its transcript line as before (2026-12-09).
- */
-const liveThinkingModel = (model: unknown): boolean => typeof model === "string" && model.startsWith("agy-");
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
 
@@ -1408,8 +1400,14 @@ export class Sessions {
   /** The server supplies the union across phones; one phone detaching must not close another's watch. */
   watchAttached(ids: Set<string>): void {
     for (const id of this.attached) if (!ids.has(id)) { this.detachedWatches.add(id); this.unwatchDesktop(id); }
+    const previous = this.attached;
     this.attached = new Set(ids);
-    for (const id of ids) { this.detachedWatches.delete(id); this.watchDesktop(id); }
+    for (const id of ids) {
+      this.detachedWatches.delete(id);
+      this.watchDesktop(id);
+      // A phone joining during a pause should not have to wait for another delta to see the prefix.
+      if (!previous.has(id) && this.desktopStreams.has(id)) queueMicrotask(() => this.flushDesktopStream(id));
+    }
   }
 
   private canTailHandoff(r: SessionRecord): boolean {
@@ -2198,7 +2196,8 @@ export class Sessions {
     const mode = r.desktopBridge ? r.confirmedSettings?.permissionMode ?? this.desktop?.permissionMode(r.sdkSessionId ?? r.id)
       : hostMode ? r.confirmedSettings?.permissionMode ?? r.permissionMode ?? "auto" : undefined;
     const status = r.desktopBridge ? this.statusLine(r.id) : null;
-    return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch };
+    return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch,
+      ...(log.legacyLastSeq !== log.lastSeq && { [LEGACY_LAST_SEQ]: log.legacyLastSeq }) };
   }
 
   log(id: string): EventLog {
@@ -4878,7 +4877,7 @@ export class Sessions {
   private desktopStream(id: string): DesktopStream {
     let stream = this.desktopStreams.get(id);
     if (!stream) {
-      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, thinking: false };
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false };
       this.desktopStreams.set(id, stream);
     }
     return stream;
@@ -4913,18 +4912,19 @@ export class Sessions {
         // What the last message could not send yet comes with its transcript line instead.
         this.flushDesktopStream(id);
         for (const [, block] of abandoned) {
-          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "" } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "", ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
-        stream.thinking = liveThinkingModel(object(event.message)?.model);
+        const model = object(event.message)?.model;
+        stream.legacyProgress = typeof model === "string" && model.startsWith("agy-");
         stream.blocks.clear();
         stream.heldSince = null;
         return;
       }
       case "content_block_start": {
         const block = object(event.content_block);
-        if (stream.message && typeof event.index === "number" && (block?.type === "text" || (block?.type === "thinking" && stream.thinking))) {
+        if (stream.message && typeof event.index === "number" && (block?.type === "text" || block?.type === "thinking")) {
           const thinking = block.type === "thinking";
           const first = thinking ? block.thinking : block.text;
           stream.blocks.set(event.index, { kind: thinking ? "thinking" : "text", key: streamKey(stream.message, event.index), text: typeof first === "string" ? first : "", sent: 0 });
@@ -5008,7 +5008,7 @@ export class Sessions {
       const text = block.text.slice(block.sent);
       block.sent = block.text.length;
       // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
-      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true } : { kind: "delta", msg: block.key, text }); }
+      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true, ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "delta", msg: block.key, text }); }
       catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
     }
   }

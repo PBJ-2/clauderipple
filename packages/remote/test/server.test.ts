@@ -757,6 +757,63 @@ test("missing image-only rows keep legacy placeholders in tail, history, replay 
   assert.deepEqual((await modern.take("events")).msg.events.find(e => e.seq === event.seq), event);
 });
 
+test("mixed phone versions: live desktop progress, reconnect during a pause, and a shared final", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const log = f.sessions.log(id);
+  const mine = log.append({ kind: "user", text: "Start", clientMsgId: "start" });
+  const old = await f.auth();
+  const modern = await f.connect();
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["liveThinkingV1"] }));
+  await modern.take("ready");
+  for (const peer of [old, modern]) {
+    peer.send({ t: "attach", session: id });
+    await peer.take("events");
+  }
+  const live = { kind: "thinking", msg: "g:0", block: 0, delta: true, desktopLive: true } as const;
+  log.append({ ...live, text: "progress" });
+  f.server.onEvent(id);
+  const visible = (await modern.take("events")).msg.events;
+  assert.equal(visible.at(-1)?.kind, "thinking");
+  assert.doesNotMatch(JSON.stringify(visible), /desktopLive/);
+  old.send({ t: "attach", session: id, epoch: log.epoch, afterSeq: mine.seq });
+  const ack = (await old.take("events")).msg;
+  assert.deepEqual(ack.events, []);
+  assert.equal(ack.more, false);
+  for (let n = 0; n < 40; n++) log.append({ ...live, text: "x".repeat(12_000) });
+  old.send({ t: "attach", session: id });
+  const tail = (await old.take("events")).msg;
+  assert.equal(tail.events.at(-1)?.seq, mine.seq);
+  for (const upgraded of [false, true]) {
+    const peer = await f.connect();
+    peer.send({ t: "hello", token, clientId: upgraded ? "new-again" : "old-again", features: upgraded ? ["liveThinkingV1"] : ["appStateV1"] });
+    const ready = (await peer.take("ready")).msg;
+    assert.equal(ready.sessions.find(s => s.id === id)?.lastSeq, upgraded ? log.lastSeq : mine.seq);
+    peer.send({ t: "attach", session: id, epoch: log.epoch, afterSeq: mine.seq });
+    const replay = (await peer.take("events")).msg;
+    if (upgraded) {
+      assert.ok(replay.events.some(e => e.kind === "thinking" && e.delta));
+      assert.doesNotMatch(JSON.stringify(replay), /desktopLive/);
+    } else {
+      assert.deepEqual(replay.events, []);
+      assert.equal(replay.more, false);
+      peer.send({ t: "history", session: id, beforeSeq: log.lastSeq, reqId: "before-progress" });
+      assert.equal((await peer.take("history")).msg.events.at(-1)?.seq, mine.seq);
+    }
+  }
+  // A history request also wakes other attached readers that were behind the shared log.
+  await modern.barrier();
+  const backlog = modern.eventFrames().flatMap(frame => frame.msg.events);
+  assert.deepEqual(backlog.map(e => e.seq), Array.from({ length: 40 }, (_, i) => mine.seq + 2 + i));
+  assert.ok(backlog.every(e => e.kind === "thinking" && e.delta && !("desktopLive" in e)));
+  const answer = log.append({ kind: "narration", msg: "g:0", block: 0, text: "ready" });
+  f.server.onEvent(id);
+  for (const peer of [old, modern]) {
+    const next = (await peer.take("events")).msg;
+    assert.deepEqual(next.events, [answer]);
+  }
+});
+
 test("an app without deliveryV1 is sent no delivered message or update: they take no slot, and an all-delivery page is not the end of history", async t => {
   const f = await fixture(t);
   const id = await f.create();
