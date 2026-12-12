@@ -3822,9 +3822,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
   and the phone reads from the transcript (packages/remote `sessionFileTool`). The router issues real
   `SendUserFile` tool_uses (`toolu_agyf_…`, `{files, status: "normal", display: "render"}`, **no
-  caption**) with the images agy linked (png/jpg/jpeg/gif/webp, at most 8 a call; svgs beside them),
+  caption**) with the images and videos agy linked (png/jpg/jpeg/gif/webp and mp4/webm/mov/m4v/ogv,
+  at most 8 combined per call; svgs beside them),
   copies, files in the folder and files where the app opens them alike, when the request offers the tool
   and the mode is not plan (otherwise the links stay links, rewritten as above, and no card goes out).
+  **Videos (2026-12-12):** the desktop app picks a player by extension on a `SendUserFile` card. A plain
+  MP4 link instead opened the file dialog (owner's 92 MiB comparison video). Videos use the image
+  placement and recovery rules below. A file in the working directory goes by path, not through the
+  50 MiB copier; the external copy limit is unchanged. Remote uploads have their own limits.
   **Where agy linked them (owner, 2026-12-11).** Until then one card went out at the answer's end, with
   every image and a caption `Antigravity's images: <names>`: a report's `review_notice.png`, linked under
   its section, showed at the bottom under an English line the owner did not want, while Claude shows an

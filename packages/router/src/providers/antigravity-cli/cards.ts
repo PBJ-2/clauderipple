@@ -51,10 +51,10 @@ const FILE_MARK = "agyf_";
 
 /** The app's tool that shows files in the conversation (offered by the desktop app; the phone draws its record). */
 export const SEND_FILE_TOOL = "SendUserFile";
-/** Image files the app draws inline; svg shows as a file card on the phone and is not counted toward the cap. */
-const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
+/** Raster images and videos share the inline limit. The desktop app picks its player by extension. */
+const INLINE_MEDIA = /\.(?:png|jpe?g|gif|webp|mp4|webm|mov|m4v|ogv)$/i;
 const VECTOR = /\.svg$/i;
-/** The most images of one answer handed over in one call. */
+/** Maximum per kind in one call. */
 export const SEND_FILE_MAX = 8;
 
 export function fileToolId(): string {
@@ -65,16 +65,18 @@ export function isFileToolId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(`toolu_${FILE_MARK}`);
 }
 
-/** Whether `file` is an image the app shows: a raster image, or an svg (not counted toward `SEND_FILE_MAX`). */
-export function imageKind(file: string): "raster" | "vector" | undefined {
-  return RASTER.test(file) ? "raster" : VECTOR.test(file) ? "vector" : undefined;
+/** The same two limits apply to streamed links and links recovered from agy's transcript. */
+export function mediaKind(file: string): "inline" | "vector" | undefined {
+  return INLINE_MEDIA.test(file) ? "inline" : VECTOR.test(file) ? "vector" : undefined;
 }
 
-/** The image files among `files` (absolute paths, in the answer's order): at most `SEND_FILE_MAX` raster images, svgs beside them. */
-export function imageFiles(files: readonly string[]): string[] {
-  const raster = files.filter((file) => RASTER.test(file)).slice(0, SEND_FILE_MAX);
-  const vector = files.filter((file) => VECTOR.test(file)).slice(0, SEND_FILE_MAX);
-  return files.filter((file) => raster.includes(file) || vector.includes(file));
+/** The files for a recovered answer's card, in link order. */
+export function mediaFiles(files: readonly string[]): string[] {
+  const counts = { inline: 0, vector: 0 };
+  return files.filter((file) => {
+    const kind = mediaKind(file);
+    return kind !== undefined && ++counts[kind] <= SEND_FILE_MAX;
+  });
 }
 
 /**

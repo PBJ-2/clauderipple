@@ -37,7 +37,7 @@ import {
   agyModeFor, deniesAsks, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
-  imageFiles, imageKind, isFileToolId, sendFileCall, SEND_FILE_MAX, SEND_FILE_TOOL,
+  mediaFiles, mediaKind, isFileToolId, sendFileCall, SEND_FILE_MAX, SEND_FILE_TOOL,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -434,7 +434,7 @@ class Reply {
    * The answer's settled pieces. Text streams, unless an image run is open: then it waits for the next
    * response, after the run's card. An image alone on its line (a list item's marker aside) opens a run,
    * or joins the open one when only whitespace came between them and the call still holds it
-   * (`SEND_FILE_MAX` raster images; svgs beside them). An image with other words on its line is running
+   * (`SEND_FILE_MAX` images and videos combined; svgs beside them). A link in a sentence is running
    * text: its link stays, and it waits for the paragraph's end (`inline`). Which one it is shows only once
    * its line goes on: words after it on the same line make the run's images on that line running text.
    */
@@ -502,7 +502,7 @@ class Reply {
     const take: PlacedImage[] = [];
     const keep: PlacedImage[] = [];
     for (const one of this.inline) {
-      const kind = imageKind(one.image);
+      const kind = mediaKind(one.image);
       const n = counts.get(kind) ?? 0;
       if (n < SEND_FILE_MAX) {
         counts.set(kind, n + 1);
@@ -595,8 +595,8 @@ class Reply {
       return;
     }
     if (!("inline" in piece) && !this.closed) {
-      const kind = imageKind(piece.image);
-      if (!this.full && this.run.filter((one) => imageKind(one.image.image) === kind).length < SEND_FILE_MAX) {
+      const kind = mediaKind(piece.image);
+      if (!this.full && this.run.filter((one) => mediaKind(one.image.image) === kind).length < SEND_FILE_MAX) {
         // Adjacent images go in one call; the whitespace between them stays with the run.
         const gap = held();
         this.after = [];
@@ -2676,7 +2676,7 @@ export class AntigravityAgentAdapter {
       };
       return {
         place: (file) => {
-          if (!imageKind(file) || placed.has(file)) return false;
+          if (!mediaKind(file) || placed.has(file)) return false;
           const version = versionOf(file);
           if (!version || this.pool.filesShown.get(conversation)?.get(file) === version) return false;
           placed.add(file);
@@ -2686,7 +2686,7 @@ export class AntigravityAgentAdapter {
         shownFor,
         take: () => {
           const shownFiles = this.pool.filesShown.get(conversation);
-          const files = imageFiles(linked.files.filter((file) => !placed.has(file))).filter((file) => {
+          const files = mediaFiles(linked.files.filter((file) => !placed.has(file))).filter((file) => {
             const version = versionOf(file);
             return !!version && shownFiles?.get(file) !== version;
           });

@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 if (!process.argv.includes("--agent")) {
   await plainAgent();
@@ -1385,6 +1386,18 @@ async function plainAgent() {
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(path.join(dir, "vip_real_01_phone_wide.png"), "PNG");
             chunk(`Done: ![phone](${path.join(dir, "vip_real_01_phone_wide.png")})`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "standalone video": {
+            chunk(`Watch:\n\n[clip](${pathToFileURL(path.join(current.cwd, "clip.webm")).href})\n\nDone.`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "video comparison": {
+            const clip = pathToFileURL(path.join(current.cwd, "comparison.mp4")).href;
+            chunk(`- Video: [comparison.mp4](${clip.slice(0, -2)}`);
+            chunk(`${clip.slice(-2)})\n- Sheet: [sheet](${path.join(current.cwd, "sheet.png")})\n- Stats: [stats](${path.join(current.cwd, "stats.txt")})\n\nDone.`);
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }

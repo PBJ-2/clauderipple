@@ -2021,6 +2021,57 @@ type FileUse = { id: string; name: string; input: { files: string[]; status: str
 
 const fileResult = (use: { id: string }, content = "Files sent to the user.") => ({ role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content }] });
 
+test("recovered video links share the inline image budget, with SVGs counted separately", async () => {
+  const { mediaFiles } = await import("../src/providers/antigravity-cli/cards.ts");
+  const wanted = ["a.MP4", "b.mov", "c.webm", "d.M4V", "e.ogv", "f.png", "g.gif", "h.jpg", "i.svg"];
+  assert.deepEqual(mediaFiles(["notes.txt", ...wanted, "extra.mp4", "extra.png", "clip.mp4.bak"]), wanted);
+});
+
+test("a standalone video replaces its link, but a refused card restores the link before the answer continues", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const clip = path.join(cwd, "clip.webm");
+  const make = (messages: unknown[]) => request(cwd, messages, { stream: true, tools: [SEND_FILE_DEF] });
+  try {
+    fs.writeFileSync(clip, "test");
+    const prompt = user("standalone video");
+    const first = await serve(adapter, make([prompt]));
+    assert.equal(answer(first.text), "Watch:\n\n");
+    const [use] = toolUses(first.text) as unknown as FileUse[];
+    assert.deepEqual(use?.input.files, [clip]);
+    const refused = { role: "user", content: [{ type: "tool_result", tool_use_id: use!.id, is_error: true, content: "Unavailable" }] };
+    const last = await serve(adapter, make([prompt, cardMessage(first.text), refused]));
+    assert.equal(stopReason(last.text), "end_turn");
+    assert.equal(answer(last.text), "[clip](clip.webm)\n\nDone.");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a large local video and its comparison sheet share the app's render card, not the stats file", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const files = ["comparison.mp4", "sheet.png"].map((name) => path.join(cwd, name));
+  for (const file of [...files, path.join(cwd, "stats.txt")]) fs.writeFileSync(file, "test");
+  fs.truncateSync(files[0]!, 92 * 1024 * 1024); // Larger than the copy limit; already in the session folder.
+  const make = (messages: unknown[]) => request(cwd, messages, { stream: true, tools: [SEND_FILE_DEF] });
+  try {
+    const prompt = user("video comparison");
+    const first = await serve(adapter, make([prompt]));
+    assertBlocksWellFormed(first.text);
+    const uses = toolUses(first.text) as unknown as FileUse[];
+    assert.deepEqual(uses.map(({ name, input }) => ({ name, input })), [
+      { name: "SendUserFile", input: { files, status: "normal", display: "render" } },
+    ]);
+    assert.equal(answer(first.text), "- Video: [comparison.mp4](comparison.mp4)\n- Sheet: [sheet](sheet.png)\n- Stats: [stats](stats.txt)\n");
+    const last = await serve(adapter, make([prompt, cardMessage(first.text), fileResult(uses[0]!)]));
+    assert.equal(stopReason(last.text), "end_turn");
+    assert.equal(answer(last.text), "Done.");
+  } finally {
+    await pool.close();
+  }
+});
+
 test("images agy linked inside running text keep their links, and their card goes out where the paragraph ends (2026-12-11); the response after a card that ends the answer has no content block", async () => {
   const { adapter, pool } = planRig();
   const cwd = workdir();
