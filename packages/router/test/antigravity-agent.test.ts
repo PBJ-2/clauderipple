@@ -3841,6 +3841,8 @@ test("question mapping: agy's elicitation schema onto AskUserQuestion, and Claud
   assert.deepEqual(two.questions.map((q) => [q.question, q.header, q.options?.map((o) => o.label)]), [["Which color do you prefer?", "Which color…", ["red", "blue"]], [PROJECT, "What should…", ["my-project", "new-project"]]]);
   assert.deepEqual(answerFor(two, `Your questions have been answered: "Which color do you prefer?"="red", "${PROJECT}"="ripple-notes". You can now continue with these answers in mind.`), { action: "accept", content: { q1: "1", q2_other: "ripple-notes" } });
   assert.deepEqual(answerFor(one, `Your questions have been answered: "${COLOR}"="blue". You can now continue with these answers in mind.`), { action: "accept", content: { q1: "2" } });
+  assert.deepEqual(answerFor(two, `The user answered: "${PROJECT}"="new-project" notes: keep it, "Which color do you prefer?"="blue". Read the answers carefully — note.`),
+    { action: "accept", content: { q1: "2", q2: "2", q2_other: "keep it" } });
   // "Other" is the typed text, into agy's free-text field; a note rides along.
   assert.deepEqual(answerFor(one, `Your questions have been answered: "${COLOR}"="a "deep" green". You can now continue with these answers in mind.`), { action: "accept", content: { q1_other: 'a "deep" green' } });
   assert.deepEqual(answerFor(one, `The user answered: "${COLOR}"="red" notes: darker please. Read the answers carefully — they may request clarification.`), { action: "accept", content: { q1: "1", q1_other: "darker please" } });
