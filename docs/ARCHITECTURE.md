@@ -4430,15 +4430,21 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     to websites, devices, mail services or shells. They use the same host tool calls and permission gates.
     Newly offered capabilities need a session opened or restored with those offers. Before dispatch,
     recheck the exact host tool (including every browser batch step) and, when planning, allow only
-    the explicit read-only subset. New contracts use strict router-authored schemas for discovery and
+    the explicit read-only subset. This includes browser screenshots/zoom and simulator reads
+    (inspection, screenshots, appearance, posture and build status), not input or arbitrary sequences.
+    The browser host is fixed at session creation, with local preferred if both are present. A tab id
+    cannot be rerouted to the other browser on a later turn. New contracts use strict schemas for discovery and
     runtime input checks (relay-tools.ts); no host-supplied tool definitions are relayed.
     - relay-screen.ts: local or remote-device browser actions, page structure, form controls, console,
       network, script inspection, preview servers, tabs, viewport, scoped sequences and simulator builds
       and controls. Matching tool results only: up to four inline PNG/JPEG/WebP/GIF images within 8 MiB
       of base64 in total become MCP images. No URL/path fetching. A queued user image remains separate.
       Omitted images are reported. Sensitive results marked transient (including screenshots and mail)
-      leave the MCP retry cache on delivery; the router's replay and open-result record carry status,
-      not the payload. After interruption check state before repeating an action. This is not a claim
+      leave the retry cache on delivery unless the router issued a call id for wait_for_app. In that
+      case the result stays retryable in memory for the turn (subject to cache bounds): the next ACP
+      message may itself announce a retry. Replay and open-result records carry status, not the payload.
+      Connector results retain the router operation name and distinguish errors from returns.
+      After interruption check state before repeating an action. This is not a claim
       about the app's own transcript or the upstream conversation's retention.
     - relay-workspace.ts: session and sidebar operations, terminal tabs, background Bash, Monitor,
       TaskStop and TaskOutput where present. The host owns each task; a launch receipt is not completion.
