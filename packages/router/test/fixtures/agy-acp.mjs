@@ -1227,6 +1227,7 @@ async function plainAgent() {
             })();
             break;
           }
+          case "relay screenshot retry":
           case "relay screenshot":
           case "relay simulator":
           case "relay shell":
@@ -1290,7 +1291,7 @@ async function plainAgent() {
                 let permitted = "";
                 for (let n = 0; n < calls; n++) {
                   const callId = `call_${n + 1}`;
-                  const [tool, args] = scenario === "relay screenshot" ? ["browser_action", { action: "screenshot", tabId: "tab-a" }]
+                  const [tool, args] = scenario.startsWith("relay screenshot") ? ["browser_action", { action: "screenshot", tabId: "tab-a" }]
                     : scenario === "relay simulator" ? ["simulator", { action: "screenshot" }]
                     : scenario === "relay shell" ? ["background_shell", { command: "echo ok", description: "Build" }]
                     : scenario === "relay monitor" ? ["monitor_events", { command: "echo ready", description: "Watch build" }]
@@ -1316,6 +1317,17 @@ async function plainAgent() {
                   let called = await rpc("tools/call", { name: tool, arguments: args });
                   let text = called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null);
                   log({ relayResult: called.result ?? called.error });
+                  if (scenario === "relay screenshot retry" && /^Still waiting/.test(text)) {
+                    const retry = { call_id: /call_id "([^"]+)"/.exec(text)[1] };
+                    // Lose the first final HTTP response. Announce the retry over ACP before polling again.
+                    do {
+                      called = await rpc("tools/call", { name: "wait_for_app", arguments: retry });
+                    } while (/^Still waiting/.test(called.result?.content?.[0]?.text));
+                    await askToCall("retry_1", "wait_for_app", retry);
+                    called = await rpc("tools/call", { name: "wait_for_app", arguments: retry });
+                    text = called.result?.content?.[0]?.text ?? "";
+                    log({ relayResult: called.result });
+                  }
                   while (scenario === "relay wait" && /^Still waiting/.test(text)) {
                     const waitId = /call_id "([^"]+)"/.exec(text)[1];
                     called = await rpc("tools/call", { name: "wait_for_app", arguments: { call_id: waitId } });

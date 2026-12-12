@@ -25,7 +25,7 @@ import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
-import { connectorAdmin, connectorNames, connectorTools } from "./relay-connectors.ts";
+import { connectorAdmin, connectorNames, connectorReplayName, connectorTools } from "./relay-connectors.ts";
 import { workspaceTools } from "./relay-workspace.ts";
 import { browserNames, screenTools } from "./relay-screen.ts";
 import { VERSION } from "../../version.ts";
@@ -553,7 +553,19 @@ export const RELAY_TOOL_NAMES: readonly string[] = TOOLS.map((tool) => tool.name
 
 /** The relay tools whose real tool `offered` holds, in a fixed order; none for a request that offers none. */
 export function relayToolsFor(offered: ReadonlySet<string>): RelayTool[] {
-  return [...TOOLS.filter((tool) => tool.real.some((name) => offered.has(name))), ...connectorTools(offered)];
+  // A tab id is local to its browser. Never move a warm session to a different host.
+  const hosts = browserNames("");
+  const browser = hosts.find((prefix) => TOOLS.some((tool) => tool.real.some((name) => name.startsWith(prefix) && offered.has(name))));
+  const mounted = new Set([...offered].filter((name) => !hosts.some((prefix) => name.startsWith(prefix)) || (browser && name.startsWith(browser))));
+  const tools: RelayTool[] = [];
+  for (const tool of TOOLS) {
+    const real = tool.real.filter((name) => mounted.has(name));
+    if (!real.length) continue;
+    tools.push({ ...tool, real, plan(args, offers) {
+      return tool.plan(args, (name) => mounted.has(name) && offers(name));
+    } });
+  }
+  return [...tools, ...connectorTools(offered)];
 }
 
 /** The relay tool a real tool name belongs to. */
@@ -640,7 +652,7 @@ export type RelayMcpHandle = {
   close(): void;
 };
 
-type Pending = { id: string; transient: boolean; tool: string; done: Promise<RelayAnswer>; resolve(answer: RelayAnswer): void; settled: boolean; at: number; taken: PromiseWithResolvers<boolean> };
+type Pending = { id: string; transient: boolean; retryable?: boolean; tool: string; done: Promise<RelayAnswer>; resolve(answer: RelayAnswer): void; settled: boolean; at: number; taken: PromiseWithResolvers<boolean> };
 
 const MAX_BODY = 4 * 1024 * 1024;
 const KEEP_MS = 30 * 60_000;
@@ -681,6 +693,7 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
     if (onAbort) closed.removeEventListener("abort", onAbort);
     if (outcome === "gone") return undefined;
     if (outcome === "later") {
+      entry.retryable = true;
       return { text: `Still waiting for the app to finish ${entry.tool} (call_id "${id}"); it may be waiting for the person to approve it. Call ${RELAY_WAIT_TOOL} with call_id "${id}" to keep waiting for its result.`, isError: false };
     }
     return { ...outcome, final: true };
@@ -723,8 +736,9 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
         const content = [{ type: "text", text: got.text }, ...(got.images ?? [])];
         send({ result: { content, isError: got.isError } }, got.final ? () => {
           entry.taken.resolve(true);
-          // Don't retain screenshots or private payloads in the session's retry cache after delivery.
-          if (entry.transient) calls.delete(entry.id);
+          // An ACP message may itself announce a retry. Only keep private results whose
+          // call id was issued for wait_for_app, and only for this turn (see setTurn).
+          if (entry.transient && !entry.retryable) calls.delete(entry.id);
         } : undefined);
       };
       switch (parsed.method) {
@@ -799,13 +813,23 @@ export async function openRelayMcp(options: { tools: readonly RelayTool[]; waitM
   return {
     config: { type: "http", name: RELAY_MCP_NAME, url: `http://127.0.0.1:${port}${endpoint}`, headers: [] },
     tools: options.tools.map((tool) => tool.name),
-    setTurn(next) { turn = next; },
+    setTurn(next) {
+      turn = next;
+      // Never expose a previous turn's private results to a subsequent turn.
+      if (!next) for (const [id, entry] of calls) {
+        if (!entry.transient) continue;
+        entry.resolve({ text: RELAY_WITHDRAWN, isError: true });
+        entry.taken.resolve(false);
+        calls.delete(id);
+      }
+    },
     close() {
       turn = undefined;
       for (const entry of calls.values()) {
         entry.resolve({ text: "The router stopped before the app answered.", isError: true });
         entry.taken.resolve(false);
       }
+      calls.clear();
       server.close();
       server.closeAllConnections();
     },
@@ -854,8 +878,10 @@ export function relayCalls(messages: unknown): Map<string, string> {
 /** One relayed call's result as text for agy: `Your <tool> call: <result>`. */
 export function relayResultLine(real: string | undefined, reply: QuestionReply): string {
   const tool = real ? relayToolOf(real) : undefined;
-  if (real && !tool) return "A tool outside the fixed catalog returned a result. Its contents are not retained.";
-  if (tool?.transient) return `Your ${tool.name} call ${reply.isError ? "did not complete" : "returned a result"}. Private output is not retained. Check state before repeating actions.`;
+  if (!tool || tool.transient) {
+    const label = tool?.name ?? (real ? connectorReplayName(real) : undefined);
+    return `Your ${label ?? "app"} call ${reply.isError ? "did not complete" : "returned a result"}. Private output is not retained. Check state before repeating actions.`;
+  }
   const got = relayAnswer(tool, real ?? "", reply);
   return `Your ${tool?.name ?? "app"} call ${got.isError ? "did not complete" : "finished"}: ${got.text}`;
 }
@@ -878,9 +904,18 @@ export function relayUntold(lines: readonly string[]): string {
 }
 
 /** Even if a mutating action was offered when the session opened, do not dispatch it while planning. */
-export const READ_ONLY_RELAY = new Set([
+const READ_ONLY_RELAY = new Set([
   "list_sessions", "read_session", "session_info", "session_usage", "session_search", "sections", "current_panes",
   "page_info", "browser_tabs", "browser_tree", "browser_find", "read_browser_page", "browser_console", "browser_network",
   "preview_servers", "preview_logs", "terminal_tabs", "terminal_read", "background_output", "connectors", "doc_read", "doc_comments",
   "gmail_search", "gmail_thread", "gmail_message", "gmail_labels", "zoho_mail", "zoho_mail_html", "zoho_accounts", "zoho_search",
 ]);
+
+/** Mixed-action tools are read-only only for these validated inspection actions. */
+export function readOnlyRelay(call: Pick<RelayRequest, "tool" | "input">): boolean {
+  const action = call.input.action;
+  if (call.tool === "browser_action") return action === "screenshot" || action === "zoom";
+  if (call.tool === "simulator") return action === "screenshot" || action === "inspect" || action === "appearance" || action === "posture";
+  if (call.tool === "simulator_build") return action === "build_status";
+  return READ_ONLY_RELAY.has(call.tool);
+}

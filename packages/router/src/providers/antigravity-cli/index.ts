@@ -51,7 +51,7 @@ import { agyModelId } from "./models.ts";
 import { ensureGuard, NATIVE_SUBAGENT_TOOL, soloGuardDir } from "./guard.ts";
 import { collectClaudeSkills, syncSkillsFolder } from "./skills.ts";
 import { AGENT_TOOL, agentTypes, DEFAULT_MCP_WAIT_MS, isLaunchToolId, isWorkerMcpPermission, launchedAgentId, launchRequest, openWorkerMcp, WorkerBridge, type AgyMcpServer, type LaunchRequest } from "./workers.ts";
-import { READ_ONLY_RELAY, isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
+import { readOnlyRelay, isRelayMcpPermission, isRelayToolId, openRelayMcp, relayCalls, relayToldLine, relayToolsFor, relayUntold, type RelayRequest } from "./relay.ts";
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
@@ -2648,7 +2648,7 @@ export class AntigravityAgentAdapter {
     // (never a worker's or a compaction's); the MCP server only offers a tool whose real one the request has.
     // A call may have been queued before the previous card changed the mode or removed a tool.
     const relayHost = (call: RelayRequest): boolean => {
-      if (compaction || work.who.agentId || !key || (mode === "plan" && !READ_ONLY_RELAY.has(call.tool))) return false;
+      if (compaction || work.who.agentId || !key || (mode === "plan" && !readOnlyRelay(call))) return false;
       const offered = offeredTools(json);
       if (!offered.has(call.real)) return false;
       if (call.tool !== "browser_sequence") return true;
