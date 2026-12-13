@@ -52,6 +52,7 @@ async function withAdmin(
     notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
     runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+    chainProbe?: (opts: unknown) => Promise<{ ok: boolean; detail: string; ms: number }>;
     startCliDetached?: (args: string[], log: string) => void;
     claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
     openBrowser?: (url: string) => boolean;
@@ -5030,4 +5031,77 @@ test("a Claude login without an account pool reports the app login's limits, wha
     const pausedLimits = await (await fetch(`${base()}:${port}/api/limits`)).json() as typeof limits;
     assert.deepEqual(pausedLimits.providers[0]!.accounts.map((a) => [a.account, a.inUse]), [[0, undefined]]);
   }, { claudeUsage: async () => usage, observedClaudeCodeAuth: observed });
+});
+
+test("/api/direct reads the connection state and switches it through the CLI", async () => {
+  const calls: string[][] = [];
+  const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  const runCli = async (args: string[]) => {
+    calls.push(args);
+    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: "switched" };
+  };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const read = await fetch(`${base()}:${port}/api/direct`);
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { mode: "direct", desktop: "none", cli: "none" });
+    assert.deepEqual(calls.at(-1), ["doctor", "--json"]);
+    for (const [direct, word] of [[true, "on"], [false, "off"]] as const) {
+      const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
+      assert.equal(res.status, 200, word);
+      assert.deepEqual(await res.json(), { ok: true, output: "switched" });
+      assert.deepEqual(calls.at(-1), ["direct", word, "--json"]);
+    }
+  }, { runCli });
+});
+
+test("/api/direct refuses a body that is not {direct: boolean}, and reports a failed switch", async () => {
+  const calls: string[][] = [];
+  const runCli = async (args: string[]) => { calls.push(args); return { ok: false, output: "error: no router answered" }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    for (const body of ['{"direct":"on"}', "{}", "not json"]) {
+      const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body });
+      assert.equal(res.status, 400, body);
+    }
+    assert.equal(calls.length, 0, "a refused body never reaches the CLI");
+    const failed = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    assert.equal(failed.status, 500);
+    const answer = await failed.json() as { ok: boolean; error?: string };
+    assert.equal(answer.ok, false);
+    assert.equal(answer.error, "error: no router answered");
+    // A doctor answer that is not the expected JSON is a bad gateway, not an empty state.
+    const unreadable = await fetch(`${base()}:${port}/api/direct`);
+    assert.equal(unreadable.status, 502);
+  }, { runCli });
+});
+
+test("/api/connection-probe runs the chain probe once per window and reports the last model request apart from it", async () => {
+  let calls = 0;
+  const chainProbe = async () => { calls++; return { ok: calls > 1, detail: calls > 1 ? "upstream answered HTTP/1.1 401 Unauthorized" : "timeout", ms: 12 }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const first = await (await fetch(`${base()}:${port}/api/connection-probe`)).json() as Record<string, unknown>;
+    assert.equal(first.ok, false);
+    assert.equal(first.detail, "timeout", "a path that does not work is reported as it is");
+    const second = await (await fetch(`${base()}:${port}/api/connection-probe`)).json() as Record<string, unknown>;
+    assert.equal(second.detail, "timeout", "the answer is reused inside the cache window");
+    assert.equal(calls, 1);
+    assert.ok("lastRequestAt" in first, "the router's own counter travels with it");
+    const skipped = await (await fetch(`${base()}:${port}/api/connection-probe?chain=0`)).json() as Record<string, unknown>;
+    assert.equal(skipped.skipped, true);
+    assert.equal(calls, 1, "?chain=0 never touches the upstream");
+  }, { chainProbe });
+});
+
+test("/api/connection-probe: requests that arrive while a probe is running join it", async () => {
+  let calls = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const chainProbe = async () => { calls++; await gate; return { ok: true, detail: "upstream answered HTTP/1.1 401 Unauthorized", ms: 5 }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const asks = [1, 2, 3].map(() => fetch(`${base()}:${port}/api/connection-probe`).then((r) => r.json() as Promise<Record<string, unknown>>));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    const answers = await Promise.all(asks);
+    assert.equal(calls, 1, "one upstream request for three asks");
+    assert.ok(answers.every((a) => a.ok === true));
+  }, { chainProbe });
 });

@@ -65,6 +65,7 @@ import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usag
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
+import { agentOptions, proxyKey, upstreamProxyEnv, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -372,7 +373,20 @@ export class Proxy {
   private imagesInFlight = 0;
   private readonly server: net.Server;
   private readonly httpServer: http.Server;
-  private readonly upstreamAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+  private upstreamAgentFor?: { key: string; agent: https.Agent };
+  /** The agent for the upstream; rebuilt when the proxy settings it was made under change. */
+  private get upstreamAgent(): https.Agent {
+    const proxy = this.outboundProxy();
+    const key = proxyKey(proxy);
+    if (!this.upstreamAgentFor || this.upstreamAgentFor.key !== key) this.upstreamAgentFor = { key, agent: new https.Agent(agentOptions(proxy)) };
+    return this.upstreamAgentFor.agent;
+  }
+  /** The proxy this router's own outbound connections go through now (see upstream-proxy.ts). */
+  private outboundProxy(): UpstreamProxyEnv | undefined {
+    const cfg = this.deps.config();
+    const own = [cfg.listen.port, cfg.listen.openaiPort ?? cfg.listen.port + 2, adminPort(cfg)];
+    return upstreamProxyEnv(cfg.upstreamProxy, process.env, own);
+  }
   private readonly providerAgents = new Map<string, http.Agent | https.Agent>();
   private readonly chatgptAdapters = new Map<string, { key: string; adapter: ChatGptAdapter }>();
   private readonly openaiAdapters = new Map<string, { key: string; adapter: OpenAiCompatibleAdapter }>();
@@ -2884,8 +2898,7 @@ export class Proxy {
         let bytes = 0;
         if (isBootstrap) {
           const chunks: Buffer[] = [];
-          upRes.on("data", (c: Buffer) => chunks.push(c));
-          upRes.on("end", () => {
+          const onBootstrapEnd = (): void => {
             let out: Buffer = Buffer.concat(chunks);
             const enc = String(upRes.headers["content-encoding"] ?? "").toLowerCase();
             try {
@@ -2924,7 +2937,16 @@ export class Proxy {
             res.writeHead(status, outHeaders);
             res.end(out);
             finish(String(status), out.length);
-          });
+          };
+          if (headFilled) {
+            // A 403 was read ahead of the forward: its stream has already ended, so waiting for "end"
+            // would never answer the client (the probe and the picker switch timed out on it).
+            chunks.push(errRaw);
+            onBootstrapEnd();
+            return;
+          }
+          upRes.on("data", (c: Buffer) => chunks.push(c));
+          upRes.on("end", onBootstrapEnd);
           upRes.on("error", (e) => {
             finish(String(status), bytes, `upstream stream error ${(e as Error).message}`);
             res.destroy();
@@ -3550,10 +3572,11 @@ export class Proxy {
   }
 
   private agentFor(provider: string, protocol: "http:" | "https:"): http.Agent | https.Agent {
-    const key = `${provider}|${protocol}`;
+    const proxy = this.outboundProxy();
+    const key = `${provider}|${protocol}|${proxyKey(proxy)}`;
     let a = this.providerAgents.get(key);
     if (!a) {
-      a = protocol === "https:" ? new https.Agent({ keepAlive: true, maxSockets: 64 }) : new http.Agent({ keepAlive: true, maxSockets: 64 });
+      a = protocol === "https:" ? new https.Agent(agentOptions(proxy)) : new http.Agent(agentOptions(proxy));
       this.providerAgents.set(key, a);
     }
     return a;

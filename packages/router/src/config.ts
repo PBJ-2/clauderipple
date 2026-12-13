@@ -12,6 +12,7 @@ import { tightenToOwnerOnly } from "./locked-file.ts";
 import { PRESETS } from "./presets.ts";
 import { hostProblem, portProblem } from "./remote-host.ts";
 import { ingressOnly } from "./targets.ts";
+import { parseProxyUrl } from "./upstream-proxy.ts";
 
 export type ProcessPriority = "below-normal" | "normal" | "above-normal" | "high";
 export const PROCESS_PRIORITIES: readonly ProcessPriority[] = ["below-normal", "normal", "above-normal", "high"];
@@ -547,6 +548,14 @@ export type Config = {
   processPriority?: ProcessPriority;
   listen: { host: string; port: number; /** OpenAI-compatible ingress port. Defaults to port + 2. */ openaiPort?: number };
   upstream: string;
+  /**
+   * An http:// or https:// proxy for the router's connection to the upstream (api.anthropic.com) and
+   * to the providers it reaches through its own keep-alive agents. Providers that call the global
+   * fetch (ChatGPT, for one) and the OpenAI ingress do not use it. Absent means: the process's
+   * HTTPS_PROXY / HTTP_PROXY / ALL_PROXY if set, otherwise a direct connection. Loopback hosts and
+   * NO_PROXY entries are never proxied.
+   */
+  upstreamProxy?: string;
   providers: Record<string, Provider>;
   /** Picker-slot alias → route. Keys are the model ids the app sends (e.g. "claude-opus-4-8"). */
   routes: Record<string, Route>;
@@ -899,6 +908,11 @@ function foldSplitProviders(c: Config): Config {
 export function validate(c: Config): string[] {
   const errors: string[] = [];
   if (c.autoUpdate !== undefined && typeof c.autoUpdate !== "boolean") errors.push("autoUpdate must be true or false");
+  if (c.upstreamProxy !== undefined) {
+    const parsed = typeof c.upstreamProxy === "string" ? parseProxyUrl(c.upstreamProxy) : null;
+    if (!parsed) errors.push("upstreamProxy must be a string");
+    else if (!parsed.ok) errors.push(`upstreamProxy ${parsed.reason}`);
+  }
   if (c.processPriority !== undefined && !PROCESS_PRIORITIES.includes(c.processPriority as ProcessPriority)) {
     errors.push('processPriority must be "below-normal", "normal", "above-normal" or "high"');
   }

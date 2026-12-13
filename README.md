@@ -154,6 +154,31 @@ in the Code-tab picker next to Claude's own.
 No. The proxy runs on your own machine. Requests go to the provider you configured and
 nowhere else, and credentials stay in your home directory. See [Privacy](#privacy).
 
+### How do I go back to Claude's own connection without uninstalling?
+
+Run `clauderipple direct on` (from a checkout: `npm run cli -- direct on`), or press **Use Claude's
+default connection** at the top of the dashboard's **Clients** page. Claude Desktop and Claude Code
+then skip ClaudeRipple; the router, its certificate and your settings stay where they are. Quit
+Claude Desktop fully and reopen it, and start new Claude Code sessions: both read the connection
+only at start. ClaudeRipple never closes, opens or restarts them for you; when to do it is your call. `clauderipple direct off`, or the same button, switches back. Other models are
+unavailable while it is on. The dashboard keeps two things apart there: what the settings say, and what is in effect (a live check of the path through ClaudeRipple, plus when the last request went through it).
+
+### What if api.anthropic.com is only reachable through a proxy (Clash, a corporate gateway)?
+
+Say so in `config.json` (`clauderipple config` prints its path) and restart:
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+The router then reaches `api.anthropic.com`, and the providers it connects to itself, through
+that `http://` or `https://` proxy; loopback and your `NO_PROXY` entries are never proxied. Without
+the setting it uses the `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` of its own process, which a
+router started by launchd or systemd does not inherit from your shell, so write it in the file.
+A proxy that points at the router itself is ignored, and a `socks5://` one is not supported.
+Providers that call `fetch` directly (ChatGPT, for one) and the OpenAI ingress do not use it.
+A network that answers `403 Request not allowed` to a direct connection is the usual reason.
+
 ### Will my Claude account get banned? Is this against Anthropic's terms?
 
 What ClaudeRipple does with Claude is small and checkable: a request that stays on Claude
@@ -533,18 +558,29 @@ ClaudeRipple never sees a password, and no platform needs administrator rights.
 > `pgrep -f claude-desktop` prints nothing) or the picker will silently not change.
 
 <details>
-<summary>From source (Node 24)</summary>
+<summary>From source (Node 24.5 or newer)</summary>
 
 ```bash
-git clone https://github.com/PBJ-2/clauderipple && cd clauderipple && npm install
-node packages/cli/src/index.ts install   # certs, settings.json env, supervisor (launchd / Task Scheduler), end-to-end probe
-node packages/cli/src/index.ts ui        # open the local GUI in your browser
+git clone https://github.com/PBJ-2/clauderipple && cd clauderipple
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install   # the tray's ~270MB Electron is fetched separately, below
+npm run cli -- install   # certs, settings.json env, supervisor (launchd / Task Scheduler), end-to-end probe
+npm run cli -- ui        # open the local GUI in your browser
 ```
 
+The router then runs from this checkout, so `npm restart` is all it takes to pick up a change
+to the code. Daily use: `npm start`, `npm stop`, `npm restart`, and `npm run cli -- <command>`
+for the rest: `status`, `doctor`, `repair`, `logs -f`, `login`, `logout`, `claude-login`,
+`claude-logout`, `picker on|off`, `agent-title on|off`, `mod on|off`, `codex on|off`, `update`,
+`image "<prompt>"` (the `//cli` line in `package.json` lists them too). The menu-bar app is
+optional: `npm run cli -- tray --install` fetches its Electron once, then `npm run cli -- tray`.
+`npm run router` runs the router in the foreground for debugging; stop the service first, since
+both hold port 8790.
+
+If `api.anthropic.com` is only reachable through a proxy, the install probe fails with a 403 until
+you set `upstreamProxy` ([how](#what-if-apianthropiccom-is-only-reachable-through-a-proxy-clash-a-corporate-gateway)),
+then run `npm run cli -- install` again.
+
 `uninstall` reverses everything and restores `~/.claude/settings.json` from a backup.
-Other commands: `status`, `start`, `stop`, `restart`, `logs -f`, `login`, `logout`,
-`claude-login`, `claude-logout`, `picker on|off`, `agent-title on|off`, `mod on|off`,
-`codex on|off`, `update`, `image "<prompt>"`.
 </details>
 
 ## Clients

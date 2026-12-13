@@ -156,6 +156,20 @@ Não. O proxy roda na sua própria máquina. As requisições vão para o proved
 configurou e para mais nenhum lugar, e as credenciais ficam no seu diretório home. Veja
 [Privacidade](#privacidade).
 
+### Como volto à conexão própria do Claude sem desinstalar?
+
+Execute `clauderipple direct on` (num checkout: `npm run cli -- direct on`), ou clique em **Usar a conexão padrão do Claude** (o botão no topo da página **Clientes** do painel). O Claude Desktop e o Claude Code deixam então de passar pelo ClaudeRipple; o roteador, o certificado e suas configurações ficam onde estão. Feche o Claude Desktop por completo e abra de novo, e inicie novas sessões do Claude Code: ambos leem a conexão só ao iniciar. O ClaudeRipple nunca os fecha, abre nem reinicia por você; você decide quando. `clauderipple direct off`, ou o mesmo botão, volta atrás. Enquanto está ativado, os outros modelos ficam indisponíveis. O painel separa duas coisas: o que as configurações dizem e o que está em vigor (uma verificação ao vivo do caminho pelo ClaudeRipple e quando a última requisição passou por ele).
+
+### E se api.anthropic.com só for acessível por um proxy (Clash, um gateway corporativo)?
+
+Diga isso no `config.json` (`clauderipple config` mostra o caminho) e reinicie:
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+O roteador então chega a `api.anthropic.com`, e aos provedores a que ele mesmo se conecta, por esse proxy `http://` ou `https://`; o loopback e suas entradas de `NO_PROXY` nunca passam pelo proxy. Sem a configuração, ele usa o `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` do seu próprio processo, que um roteador iniciado pelo launchd ou systemd não herda do seu shell, então escreva no arquivo. Um proxy que aponta para o próprio roteador é ignorado, e `socks5://` não é suportado. Provedores que chamam `fetch` diretamente (o ChatGPT, por exemplo) e a entrada OpenAI não o usam. Uma rede que responde `403 Request not allowed` a uma conexão direta é o motivo habitual.
+
 ### Minha conta do Claude pode ser banida? Isso viola os termos da Anthropic?
 
 O que o ClaudeRipple faz com o Claude é limitado e verificável: uma requisição que fica no

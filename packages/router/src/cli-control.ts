@@ -20,6 +20,21 @@ export function parseUpdateCheck(output: string): UpdateCheck | null {
   }
 }
 
+export type ConnectionMode = "ripple" | "direct" | "mixed";
+export type ConnectionState = { mode: ConnectionMode; desktop: string | null; cli: string | null };
+
+/** `doctor --json`'s last line: which way Claude Desktop and Claude Code are connected right now. */
+export function parseConnectionState(output: string): ConnectionState | null {
+  try {
+    const doctor = JSON.parse(output.trim().split("\n").pop() ?? "") as { mode?: unknown; desktop?: { proxy?: unknown }; cli?: { proxy?: unknown } } | null;
+    if (!doctor || (doctor.mode !== "ripple" && doctor.mode !== "direct" && doctor.mode !== "mixed")) return null;
+    const proxy = (side?: { proxy?: unknown }): string | null => (typeof side?.proxy === "string" ? side.proxy : null);
+    return { mode: doctor.mode, desktop: proxy(doctor.desktop), cli: proxy(doctor.cli) };
+  } catch {
+    return null; // An invalid external CLI response is reported by the caller.
+  }
+}
+
 /** paths.json is written by install; a checkout has no such file. */
 function cliInvocation(): { node: string; cli: string; env: NodeJS.ProcessEnv } {
   let node = process.execPath;

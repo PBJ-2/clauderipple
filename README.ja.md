@@ -109,6 +109,20 @@ ChatGPTのサブスクリプション経由でGPTを、OpenRouterまたはプロ
 
 いいえ。プロキシは自分のマシン上で動きます。リクエストは設定したプロバイダーにだけ送られ、それ以外には送られません。認証情報はホームディレクトリに保存されます。[プライバシー](#プライバシー)を参照してください。
 
+### アンインストールせずに Claude 自身の接続へ戻すには？
+
+`clauderipple direct on`（ソースのチェックアウトでは `npm run cli -- direct on`）を実行するか、ダッシュボードの**クライアント**ページ上部の **Claude の標準接続に切り替え** を押します。すると Claude Desktop と Claude Code は ClaudeRipple を通らなくなり、ルーター・証明書・設定はそのまま残ります。Claude Desktop は完全に終了して開き直し、Claude Code は新しいセッションを始めてください。どちらも起動時にしか接続設定を読みません。ClaudeRipple が代わりに閉じたり開いたり再起動したりすることはなく、いつ行うかはご自身で決めます。`clauderipple direct off` か同じボタンで戻せます。オンの間はほかのモデルを使えません。ダッシュボードでは、設定の内容と実際の状態（ClaudeRipple 経由の経路をその場で確認した結果と、最後のリクエストが通った時刻）を分けて表示します。
+
+### api.anthropic.com にプロキシ（Clash、社内ゲートウェイ）経由でしか届かない場合は？
+
+`config.json` に書いて（`clauderipple config` がパスを表示します）、再起動します。
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+すると、ルーターは `api.anthropic.com` と、ルーターが自分で接続するプロバイダーに、この `http://` または `https://` のプロキシ経由で接続します。ループバックと `NO_PROXY` の項目はプロキシを通りません。設定がなければ、ルーター自身のプロセスの `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` を使います。launchd や systemd が起動したルーターはシェルの値を引き継がないので、ファイルに書いてください。ルーター自身を指すプロキシは無視され、`socks5://` には対応していません。`fetch` を直接呼ぶプロバイダー（たとえば ChatGPT）と OpenAI イングレスはこの設定を使いません。直接接続に `403 Request not allowed` と返すネットワークが、よくある理由です。
+
 ### Claudeアカウントが利用停止になることはありますか？Anthropicの規約に違反しませんか？
 
 ClaudeRippleがClaudeに対して行うことは限定的で、検証も可能です。Claudeに送られるリクエストは、Claude Codeが送ったとおりバイト単位でそのままマシンから出ていき、GPTなどほかのプロバイダーにルーティングされたリクエストはAnthropicには一切届きません。アプリにパッチを当てるのではなく、Claude Codeが企業ネットワーク向けにドキュメント化しているプロキシと証明書の設定（`HTTPS_PROXY`、`NODE_EXTRA_CA_CERTS` — [Enterprise network configuration](https://code.claude.com/docs/en/corporate-proxy)）を使って動作します。アカウントが停止されたという報告は、逆方向のケース、つまりClaudeのサブスクリプションのログインを**別のプログラム**から使った場合のものです。ClaudeRippleにも、その種の機能がオプションで1つあります。Codexの中で、サブスクリプションのログインを使ってClaudeを使う機能です。この使い方にはAnthropicの規約が適用されます。AnthropicのAPIキーを使えば、この規約上の懸念を避けられます。複数のClaudeサブスクリプションをローテーションして使うことも、同様にその規約のもとで、ご自身で判断していただくことになります。アカウントがどう扱われるかを決められるのはAnthropicだけなので、ここに書いたことは何かを保証するものではありません。

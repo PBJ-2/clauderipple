@@ -35,7 +35,7 @@ import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./
 import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
 import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
 import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
-import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
+import { runCli, startCliDetached, parseUpdateCheck, parseConnectionState, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
 import { fileURLToPath } from "node:url";
@@ -78,6 +78,7 @@ import { openBrowserAsync } from "../../cli/src/browser.ts";
 import { caTrustedAsync, currentAppProxy } from "../../cli/src/picker.ts";
 import { PickerTrust } from "./picker-trust.ts";
 import { certPaths } from "../../cli/src/certs.ts";
+import { probe as chainProbe, type ProbeResult } from "../../cli/src/probe.ts";
 import { desktopClaudeCodeDirs } from "../../cli/src/claude-auth.ts";
 import { statusModEnabled, syncModelSlots } from "../../cli/src/settings.ts";
 import { ClaudeOAuthSession, type ClaudeOAuthState } from "./providers/claude-oauth.ts";
@@ -216,6 +217,8 @@ export type AdminDeps = {
   claudeCodeCredentialReaders?: ClaudeCodeCredentialReaders;
   /** Test seam for the local CLI side effects. Production uses the installed CLI runtime. */
   runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+  /** The end-to-end chain probe behind /api/connection-probe; tests pass a stub. */
+  chainProbe?: (opts: Parameters<typeof chainProbe>[0]) => Promise<ProbeResult>;
   /** Test seam for a CLI run that must outlive this router (the update). */
   startCliDetached?: (args: string[], log: string, env?: NodeJS.ProcessEnv) => DetachedCli | void;
   autoUpdater?: AutoUpdater;
@@ -1360,6 +1363,11 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
  * the last answer is served and a background check refreshes it once a minute (#159). The app's
  * proxy entry is two small file reads and stays on the request.
  */
+const PROBE_CACHE_MS = 15_000;
+const PROBE_TIMEOUT_MS = 6_000;
+const probeCache = new WeakMap<object, ProbeResult & { checkedAt: number }>();
+/** A probe that is still running: a dashboard that asks every 5 s must join it, not start another upstream request. */
+const probeRunning = new WeakMap<object, Promise<ProbeResult & { checkedAt: number }>>();
 const caTrust = new PickerTrust({ check: () => caTrustedAsync(certPaths(homeDir()).caPem) });
 function pickerTrust(): { caTrusted: boolean | null; appProxy: boolean } {
   let appProxy = false;
@@ -3754,6 +3762,73 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         const r = await (deps.runCli ?? runCli)(["picker", enabled ? "on" : "off"]);
         deps.log.info(cliLogLine(`picker ${enabled ? "on" : "off"}`, r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
+        return;
+      }
+      if (pathname === "/api/connection-probe" && method === "GET") {
+        // Whether a client that follows the settings would really get through: CONNECT to this
+        // router, TLS against its own CA, and one cheap upstream request. The settings files say
+        // what Claude was told to do; this says whether doing it works. Cached briefly, since the
+        // dashboard asks every few seconds and each probe is a request to the upstream.
+        const cached = probeCache.get(deps);
+        const lastRequestAt = deps.stats().lastMessageStartedAt ?? null;
+        // ?chain=0: only the router's own counters, no request to the upstream (Claude is on its default connection, so the path is not in question).
+        if (new URL(url, "http://127.0.0.1").searchParams.get("chain") === "0") {
+          sendJson(res, 200, { ok: false, detail: "not probed", ms: 0, checkedAt: Date.now(), skipped: true, lastRequestAt });
+          return;
+        }
+        if (cached && Date.now() - cached.checkedAt < PROBE_CACHE_MS) {
+          sendJson(res, 200, { ...cached, lastRequestAt });
+          return;
+        }
+        let running = probeRunning.get(deps);
+        if (!running) {
+          const cfg = deps.config();
+          running = (deps.chainProbe ?? chainProbe)({ host: cfg.listen.host, port: cfg.listen.port, caPem: certPaths(homeDir()).caPem, upstream: cfg.upstream, timeoutMs: PROBE_TIMEOUT_MS })
+            .then((result) => {
+              const entry = { ...result, checkedAt: Date.now() };
+              probeCache.set(deps, entry);
+              return entry;
+            })
+            .finally(() => probeRunning.delete(deps));
+          probeRunning.set(deps, running);
+        }
+        sendJson(res, 200, { ...(await running), lastRequestAt });
+        return;
+      }
+      if (pathname === "/api/direct" && (method === "GET" || method === "POST")) {
+        // Claude's own connection and back, through the CLI that owns the settings it changes
+        // (`direct on|off`). This router keeps running either way; Claude has to be reopened.
+        if (method === "GET") {
+          const r = await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000);
+          const state = parseConnectionState(r.output);
+          if (!state) {
+            sendJson(res, 502, { error: "could not read the connection state", output: r.output.slice(-2000) });
+            return;
+          }
+          sendJson(res, 200, state);
+          return;
+        }
+        let body: Buffer;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          sendJson(res, 400, { error: (e as Error).message });
+          return;
+        }
+        let direct: unknown;
+        try {
+          direct = (JSON.parse(body.toString("utf8")) as { direct?: unknown }).direct;
+        } catch {
+          sendJson(res, 400, { error: "invalid JSON" });
+          return;
+        }
+        if (typeof direct !== "boolean") {
+          sendJson(res, 400, { error: "expected {direct: boolean}" });
+          return;
+        }
+        const r = await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000);
+        deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
         sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
