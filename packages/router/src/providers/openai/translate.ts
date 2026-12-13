@@ -135,6 +135,22 @@ function textOf(content: string | AnthropicBlock[] | undefined): string {
     .join("\n");
 }
 
+/**
+ * The answer text of a Chat `delta.content`. Mistral streams it as a list of parts instead of a
+ * string once `reasoning_effort` is set, and one chunk can carry the end of the thinking and the
+ * first words of the answer. Only `text` parts count: thinking parts are not the answer, and
+ * reasoning is replayed from `reasoning_content`/`reasoning` only.
+ */
+function chatContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  let text = "";
+  for (const part of content as { type?: unknown; text?: unknown }[]) {
+    if (part && part.type === "text" && typeof part.text === "string") text += part.text;
+  }
+  return text;
+}
+
 function imagesOf(content: string | AnthropicBlock[] | undefined): string[] {
   if (!Array.isArray(content)) return [];
   return content
@@ -648,13 +664,14 @@ export class OpenAiStreamMapper {
         if (block) block.thinking += reasoning;
         out.push({ event: "content_block_delta", data: { type: "content_block_delta", index: this.open!.index, delta: { type: "thinking_delta", thinking: reasoning } } });
       }
-      if (typeof delta.content === "string" && delta.content) {
+      const content = chatContentText(delta.content);
+      if (content) {
         if (!this.open || this.open.kind !== "text") {
           out.push(...this.openBlock("text", { type: "text", text: "" }, undefined, { type: "text", text: "" }));
         }
         const block = this.open?.block as TextOutputBlock | undefined;
-        if (block) block.text += delta.content;
-        out.push({ event: "content_block_delta", data: { type: "content_block_delta", index: this.open!.index, delta: { type: "text_delta", text: delta.content } } });
+        if (block) block.text += content;
+        out.push({ event: "content_block_delta", data: { type: "content_block_delta", index: this.open!.index, delta: { type: "text_delta", text: content } } });
       }
       if (Array.isArray(delta.tool_calls)) {
         for (const raw of delta.tool_calls) {
