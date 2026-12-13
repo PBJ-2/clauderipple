@@ -163,6 +163,12 @@ Claude Desktop fully and reopen it, and start new Claude Code sessions: both rea
 only at start. ClaudeRipple never closes, opens or restarts them for you; when to do it is your call. `clauderipple direct off`, or the same button, switches back. Other models are
 unavailable while it is on. The dashboard keeps two things apart there: what the settings say, and what is in effect (a live check of the path through ClaudeRipple, plus when the last request went through it).
 
+### ClaudeRipple is not running and Claude Code will not start. How do I get Claude back?
+
+While `settings.json` points at ClaudeRipple, Claude Code needs the router to be up, official models included. In a normal terminal (not inside Claude Code), either start it again (`npm start`), or go back to Claude's own connection with `npm run cli -- direct on`, which only edits local files and works with the router down. Then reopen Claude yourself.
+
+If even that cannot run (the checkout is gone, say), open `~/.claude/settings.json` and delete `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS` from its `env` block; the `settings.json.bak-clauderipple-*` files next to it are earlier copies to compare with. Reopen Claude afterwards.
+
 ### What if api.anthropic.com is only reachable through a proxy (Clash, a corporate gateway)?
 
 Say so in `config.json` (`clauderipple config` prints its path) and restart:

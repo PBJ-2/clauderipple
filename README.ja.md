@@ -113,6 +113,12 @@ ChatGPTのサブスクリプション経由でGPTを、OpenRouterまたはプロ
 
 `clauderipple direct on`（ソースのチェックアウトでは `npm run cli -- direct on`）を実行するか、ダッシュボードの**クライアント**ページ上部の **Claude の標準接続に切り替え** を押します。すると Claude Desktop と Claude Code は ClaudeRipple を通らなくなり、ルーター・証明書・設定はそのまま残ります。Claude Desktop は完全に終了して開き直し、Claude Code は新しいセッションを始めてください。どちらも起動時にしか接続設定を読みません。ClaudeRipple が代わりに閉じたり開いたり再起動したりすることはなく、いつ行うかはご自身で決めます。`clauderipple direct off` か同じボタンで戻せます。オンの間はほかのモデルを使えません。ダッシュボードでは、設定の内容と実際の状態（ClaudeRipple 経由の経路をその場で確認した結果と、最後のリクエストが通った時刻）を分けて表示します。
 
+### ClaudeRipple が動いておらず Claude Code が使えません。どう戻しますか？
+
+`settings.json` が ClaudeRipple を指している間は、公式モデルも含めて Claude Code はルーターが動いていることが前提です。通常のターミナル（Claude Code の中ではなく）で、ルーターを起動し直す（`npm start`）か、`npm run cli -- direct on` で Claude 自身の接続に戻してください。このコマンドはローカルのファイルを書き換えるだけなので、ルーターが止まっていても動きます。そのあと Claude はご自身で開き直してください。
+
+それも実行できない場合（ソースのフォルダーがないなど）は、`~/.claude/settings.json` の `env` から `HTTPS_PROXY` と `NODE_EXTRA_CA_CERTS` を削除します。同じ場所の `settings.json.bak-clauderipple-*` は以前のバックアップで、見比べに使えます。編集後は Claude を開き直してください。
+
 ### api.anthropic.com にプロキシ（Clash、社内ゲートウェイ）経由でしか届かない場合は？
 
 `config.json` に書いて（`clauderipple config` がパスを表示します）、再起動します。

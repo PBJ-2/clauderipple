@@ -141,6 +141,12 @@ Code 탭 요청, 스트리밍 응답 도중의 재시작, 제거를 Ubuntu 24.04
 
 `clauderipple direct on`(소스 체크아웃에서는 `npm run cli -- direct on`)을 실행하거나, 대시보드 **클라이언트** 페이지 맨 위의 **Claude 기본 연결로 전환**을 누르세요. 그러면 Claude Desktop과 Claude Code가 ClaudeRipple을 거치지 않으며, 라우터·인증서·설정은 그대로 남습니다. Claude Desktop은 완전히 종료한 뒤 다시 열고 Claude Code는 새 세션을 시작하세요. 둘 다 시작할 때만 연결 설정을 읽습니다. ClaudeRipple은 대신 닫거나 다시 열지 않으며, 언제 할지는 직접 결정합니다. `clauderipple direct off` 또는 같은 버튼으로 되돌립니다. 켜 두는 동안에는 다른 모델을 쓸 수 없습니다. 대시보드는 설정에 적힌 내용과 실제 적용 상태(ClaudeRipple을 거치는 경로를 실시간으로 점검한 결과와 마지막 요청이 거친 시각)를 따로 보여 줍니다.
 
+### ClaudeRipple이 실행 중이 아니라 Claude Code가 열리지 않아요. 어떻게 복구하나요?
+
+`settings.json`이 ClaudeRipple을 가리키는 동안에는 공식 모델을 포함해 Claude Code가 라우터가 켜져 있어야 동작합니다. 일반 터미널(Claude Code 안이 아닌 곳)에서 라우터를 다시 시작하거나(`npm start`), `npm run cli -- direct on`으로 Claude 자체 연결로 돌아가세요. 이 명령은 로컬 파일만 고치므로 라우터가 꺼져 있어도 됩니다. 그런 다음 Claude를 직접 다시 여세요.
+
+그마저 실행할 수 없다면(소스 폴더가 없어진 경우 등) `~/.claude/settings.json`의 `env`에서 `HTTPS_PROXY`와 `NODE_EXTRA_CA_CERTS`를 지우세요. 같은 폴더의 `settings.json.bak-clauderipple-*`는 이전 백업이라 비교에 쓸 수 있습니다. 고친 뒤 Claude를 다시 여세요.
+
 ### api.anthropic.com이 프록시(Clash, 회사 게이트웨이)로만 닿는다면요?
 
 `config.json`에 적고(`clauderipple config`가 경로를 출력합니다) 다시 시작하세요.
