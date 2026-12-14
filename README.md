@@ -178,6 +178,7 @@ process are read only when it is started with `CLAUDERIPPLE_PROXY_FROM_ENV=1` (a
 would otherwise take every upstream connection down with it). A router started by launchd or systemd
 does not inherit your shell's variables anyway, so write the setting in the file.
 A proxy that points at the router itself is ignored, and a `socks5://` one is not supported.
+`upstreamProxy` needs Node 24.5 or newer: on an older Node the config is refused, since that Node would ignore the proxy and connect directly.
 Providers that call `fetch` directly (ChatGPT, for one) and the OpenAI ingress do not use it.
 A network that answers `403 Request not allowed` to a direct connection is the usual reason.
 

@@ -12,7 +12,7 @@ import { tightenToOwnerOnly } from "./locked-file.ts";
 import { PRESETS } from "./presets.ts";
 import { hostProblem, portProblem } from "./remote-host.ts";
 import { ingressOnly } from "./targets.ts";
-import { parseProxyUrl, upstreamProxyEnv, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { parseProxyUrl, proxyNodeProblem, upstreamProxyEnv, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 
 export type ProcessPriority = "below-normal" | "normal" | "above-normal" | "high";
 export const PROCESS_PRIORITIES: readonly ProcessPriority[] = ["below-normal", "normal", "above-normal", "high"];
@@ -917,6 +917,7 @@ export function validate(c: Config): string[] {
     const parsed = typeof c.upstreamProxy === "string" ? parseProxyUrl(c.upstreamProxy) : null;
     if (!parsed) errors.push("upstreamProxy must be a string");
     else if (!parsed.ok) errors.push(`upstreamProxy ${parsed.reason}`);
+    else if (proxyNodeProblem()) errors.push(`upstreamProxy ${proxyNodeProblem()}`);
   }
   if (c.processPriority !== undefined && !PROCESS_PRIORITIES.includes(c.processPriority as ProcessPriority)) {
     errors.push('processPriority must be "below-normal", "normal", "above-normal" or "high"');

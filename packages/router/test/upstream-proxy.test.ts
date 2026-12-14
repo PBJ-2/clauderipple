@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
+import { proxyNodeProblem, fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
 
 const OWN = [8790, 8791, 8792];
 
@@ -116,4 +116,11 @@ test("fetchVia goes through the proxy, except to this machine", async () => {
   } finally {
     proxy.closeAllConnections(); direct.closeAllConnections(); proxy.close(); direct.close();
   }
+});
+
+test("a Node that ignores the proxy option is refused rather than silently going direct", () => {
+  for (const old of ["24.4.9", "24.0.0", "22.12.0", "20.0.0"]) assert.match(proxyNodeProblem(old) ?? "", /Node 24\.5 or newer/, old);
+  for (const ok of ["24.5.0", "24.5.1", "24.10.0", "25.0.0", "26.9.0"]) assert.equal(proxyNodeProblem(ok), null, ok);
+  // This test runs on a Node the project supports, so a saved proxy validates here.
+  assert.equal(proxyNodeProblem(), null);
 });

@@ -123,3 +123,13 @@ export function fetchVia(proxy: UpstreamProxyEnv | undefined, url: string, init:
   }
   return undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
 }
+
+/**
+ * Why this Node cannot carry an `upstreamProxy`, or null. The agent option that sends a connection
+ * through the proxy (`proxyEnv`) exists from Node 24.5; an older Node ignores it without a word, and
+ * the router would go direct while its config says otherwise.
+ */
+export function proxyNodeProblem(version: string = process.versions.node): string | null {
+  const [major = 0, minor = 0] = version.split(".").map(Number);
+  return major > 24 || (major === 24 && minor >= 5) ? null : `needs Node 24.5 or newer to be used (this is ${version}); older versions ignore it and connect directly`;
+}
