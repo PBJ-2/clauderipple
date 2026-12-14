@@ -24,6 +24,3 @@ apps/ripple-remote/
 # Local only: agent worktrees, preview launch configs, and design/promo drafts.
 .claude/
 design-drafts/
-
-# Pre-commit review notes (local only)
-docs/review/
