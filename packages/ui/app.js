@@ -1982,7 +1982,7 @@ const CLASSIFIER_ASKS = "claude-sonnet-5";
 /**
  * Where ordinary routing sends those requests when it is not Claude: `{ provider, via }`, with `via`
  * the rule that decided ("rule" for a prefix rule, "mapping", or "list" for a provider's model list),
- * or null. Null too when both classifier rows have a target, since then the setting answers every
+ * or null (`model` is the id it lands on there). Null too when both classifier rows have a target, since then the setting answers every
  * classifier request before routing does. The same order as routing.ts `decide`: a prefix rule, a
  * mapping, then the one provider whose list carries the id (`bareOwners`: a metered provider stands
  * back from a plan, and two owners route nowhere). #190: a session moved onto DeepSeek by mapping
@@ -1995,17 +1995,19 @@ function classifierFollowsTo(config) {
   const undated = (id) => String(id).replace(/-\d{8}$/, "");
   const rule = (config.direct || []).find((entry) => CLASSIFIER_ASKS.startsWith(entry.prefix));
   const route = (config.routes || {})[CLASSIFIER_ASKS];
-  let found = rule ? { provider: rule.provider, via: "rule" } : route ? { provider: route.provider, via: "mapping" } : null;
+  let found = rule ? { provider: rule.provider, via: "rule", model: CLASSIFIER_ASKS } : route ? { provider: route.provider, via: "mapping", model: route.model } : null;
   if (!found) {
     const owners = Object.keys(providers).filter((name) => modelsOf(providers[name]).some((model) => undated(model.id) === CLASSIFIER_ASKS));
     const metered = (provider) => provider.type === "anthropic" ? provider.auth === "api-key" : provider.type === "openai-compatible" && provider.preset === "openai";
     const plan = owners.filter((name) => !metered(providers[name]));
     const chosen = plan.length ? plan : owners.filter((name) => providers[name].type !== "anthropic");
-    if (chosen.length === 1) found = { provider: chosen[0], via: "list" };
+    if (chosen.length === 1) found = { provider: chosen[0], via: "list", model: CLASSIFIER_ASKS };
   }
   const provider = found && providers[found.provider];
-  // A Claude provider answers with Claude, which is where the check would go anyway.
-  return provider && provider.type !== "anthropic" ? found : null;
+  // A Claude provider answers with Claude, which is where the check would go anyway. An Antigravity
+  // agent is not asked at all: the proxy declines every classifier request for it before contacting
+  // it (proxy.ts, the agent branch: `route.kind !== "turn"` is a refusal), so nothing is sent there.
+  return provider && provider.type !== "anthropic" && !isAgentProvider(provider) ? found : null;
 }
 
 // A Claude account-pool provider answers with whatever the signed-in account can use, so one without
@@ -2109,6 +2111,7 @@ function saveAutoClassifier() {
       if (generation !== classifierSaveGeneration) return;
       classifierPending = null;
       renderAutoClassifier();
+      refreshClassifierWarnings();
       toast(t("classifier.saved"));
     } catch (error) {
       if (generation === classifierSaveGeneration) classifierPending = null;
@@ -3106,12 +3109,23 @@ function updateSlotSummary() {
   });
   $("#slots-summary").textContent = summaries.length ? summaries.join(" · ") : t("slots.noChanges");
   // Read from the rows as they stand, so the note follows a choice before it is saved (#190).
-  const warn = $("#slots-classifier-warn");
-  if (warn && currentConfig) {
+  if (currentConfig) {
     const routes = Object.fromEntries($all("#slots-list .map-row").map((row) => row._get()).filter((item) => item.route).map((item) => [item.id, item.route]));
-    const follows = classifierFollowsTo({ ...currentConfig, routes });
-    warn.hidden = !(follows && follows.via === "mapping");
+    showSlotsClassifierWarn({ ...currentConfig, routes });
   }
+}
+/** The Model mapping note ("the mapping above") for this config: only a mapping puts the check there. */
+function showSlotsClassifierWarn(config) {
+  const warn = $("#slots-classifier-warn");
+  if (!warn || !config) return;
+  const follows = classifierFollowsTo(config);
+  warn.hidden = !(follows && follows.via === "mapping");
+}
+/** A classifier setting landed: the pages that warn about where checks go follow the stored config,
+ * not what they showed when they were drawn (#190). */
+function refreshClassifierWarnings() {
+  if (slotsLoaded) showSlotsClassifierWarn(currentConfig);
+  if (providersLoaded && selectedProviderName && providerDetailTab === "models") renderProviderDetail();
 }
 // Changes save themselves (debounced); there is no Save button. `slotsStatus` shows saving/saved/error.
 let slotsSaveTimer = null;
@@ -3179,6 +3193,9 @@ async function saveSlots() {
     slotsStatus(out && out.warning ? out.warning : t("slots.saved"), Boolean(out && out.warning));
     configSaved(out);
     updateSlotSummary();
+    // The note is about what is stored now, which can differ from the rows: a merge keeps the
+    // router's newer routes, and rows edited since belong to the save that follows.
+    showSlotsClassifierWarn(next);
   } catch (error) {
     slotsStatus(`${t("common.saveFailed")} ${error.message}`, true);
   } finally {
@@ -3571,13 +3588,15 @@ function providerModelsPanel(name, provider) {
   const edit = el("button", { class: "btn secondary compact", type: "button", text: t("common.edit"), onclick: () => openProviderForm({ name, provider }) });
   // This list, not a rule, is what routes Claude Code's own classifier id here (#190).
   const follows = classifierFollowsTo(currentConfig);
-  const checksHere = Boolean(follows && follows.via === "list" && follows.provider === name);
+  // Whatever the reason (its list, a mapping, or a prefix rule, which the picker writes for a model
+  // another provider lists as well), the check goes to this provider's row for that model.
+  const checksHere = Boolean(follows && follows.provider === name);
   return el("div", { class: "provider-panel" }, [
     section(t("providers.selectedModels"), models.length
       ? models.map((model) => {
           const tag = modelEffortTag(model);
           const note = modelWindowNote(model, provider);
-          const checks = checksHere && String(model.id).replace(/-\d{8}$/, "") === CLASSIFIER_ASKS;
+          const checks = checksHere && String(model.id).replace(/-\d{8}$/, "") === String(follows.model).replace(/-\d{8}$/, "");
           return cell(labelOf(model), tag ? el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag }) : null, [
             el("span", { class: "cell-sub mono", text: model.id }),
             note ? el("span", { class: "cell-sub warn-text", text: note }) : null,

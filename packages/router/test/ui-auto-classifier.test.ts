@@ -233,7 +233,10 @@ function loadFollows(): Page {
     let rows = [];
     const $ = (selector) => selector === "#slots-summary" ? nodes.summary : selector === "#slots-classifier-warn" ? nodes.warn : null;
     const $all = () => rows.map((row) => ({ _get: () => row }));
+    let slotsLoaded = false, providersLoaded = false, selectedProviderName = null, providerDetailTab = "overview";
+    const renderProviderDetail = () => {};
     ${block("function modelsOf(", "function safeName(")}
+    ${block("function isAgentProvider(", "\n")}
     ${block("/** The two rows a setting shows", "// Claude Code refuses these")}
     ${block("// The Claude id Claude Code's own classifier requests ask for", "// A Claude account-pool provider answers")}
     ${block("function providerModelsPanel(", "async function saveAnthropicRotation(")}
@@ -258,7 +261,7 @@ const WARNING = "providers.classifierFollows";
 test("a non-Claude provider listing claude-sonnet-5 warns that Auto mode's checks go there too", () => {
   const page = loadFollows();
   const config = { providers: { deepseek: followProviders.deepseek, chatgpt: followProviders.chatgpt } };
-  assert.deepEqual(page.follows(config), { provider: "deepseek", via: "list" });
+  assert.deepEqual(page.follows(config), { provider: "deepseek", via: "list", model: sonnet5 });
   assert.equal(page.panel(config, "deepseek").filter((text) => text === WARNING).length, 1, "one warning, on the Sonnet 5 row");
   const dated = { providers: { deepseek: { ...followProviders.deepseek, models: [{ id: "claude-sonnet-5-20260301" }] } } };
   assert.ok(page.panel(dated, "deepseek").includes(WARNING), "a dated id routes the undated request too (targets.ts rawDeclaredBy)");
@@ -316,4 +319,126 @@ test("the page's reading of where a check goes matches the router's", async () =
     const routerSays = route && !part.autoModeClassifier && cfg.providers[route.provider]?.type !== "anthropic" ? route.provider : null;
     assert.equal(page.follows(cfg)?.provider ?? null, routerSays, name);
   }
+});
+
+// A model listed by a Claude account pool and by an Anthropic-compatible provider: enabling it in the
+// picker writes a prefix rule to the compatible provider (routing.ts), which wins over both lists.
+test("a picker-written prefix rule shows the Models-tab warning on the provider it routes to, not the Mapping page's", async () => {
+  const { decide } = await import("../src/routing.ts");
+  const page = loadFollows();
+  const config = { providers: { deepseek: followProviders.deepseek, claude: followProviders.claude }, direct: [{ prefix: sonnet5, provider: "deepseek" }] };
+  assert.deepEqual(page.follows(config), { provider: "deepseek", via: "rule", model: sonnet5 });
+  assert.equal(page.panel(config, "deepseek").filter((text) => text === WARNING).length, 1, "the rule's provider warns on its Sonnet 5 row");
+  assert.ok(!page.panel(config, "claude").includes(WARNING), "the pool answers with Claude and does not warn");
+  assert.equal(page.slots(config, [{ id: sonnet5, route: null }]), false, "the Mapping page's note says 'the mapping above', and there is none");
+  const cfg = { ...DEFAULTS, ...config } as Config;
+  assert.equal(decide(sonnet5, { messages: [] }, cfg, "auto-mode-classifier", true).route?.provider, "deepseek", "the router sends the check there as well");
+  // Without the rule the pool and the compatible provider both list it, and the pool is the plan owner.
+  assert.equal(page.follows({ providers: config.providers }), null);
+});
+
+test("a mapping warns on the row of the model it maps to, whatever else the provider lists", () => {
+  const page = loadFollows();
+  const config = { providers: { deepseek: followProviders.deepseek }, routes: { [sonnet5]: { provider: "deepseek", model: "deepseek-v4-pro" } } };
+  assert.deepEqual(page.follows(config), { provider: "deepseek", via: "mapping", model: "deepseek-v4-pro" });
+  const shown = page.panel(config, "deepseek");
+  assert.equal(shown.filter((text) => text === WARNING).length, 1, "one row, the one the check lands on");
+});
+
+test("an Antigravity agent never gets a warning: the proxy declines classifier requests for it", async () => {
+  const { decide } = await import("../src/routing.ts");
+  const page = loadFollows();
+  const agy = { type: "antigravity-cli", models: [{ id: sonnet5 }] } as const;
+  const cases: [string, Record<string, unknown>][] = [
+    ["listed by the agent", { providers: { agy } }],
+    ["mapped to the agent", { providers: { agy: { ...agy, models: [{ id: "gemini-4-neon" }] }, claude: followProviders.claude }, routes: { [sonnet5]: { provider: "agy", model: "gemini-4-neon" } } }],
+    ["a prefix rule to the agent", { providers: { agy, claude: followProviders.claude }, direct: [{ prefix: sonnet5, provider: "agy" }] }],
+  ];
+  for (const [name, config] of cases) {
+    const cfg = { ...DEFAULTS, ...config } as Config;
+    assert.equal(decide(sonnet5, { messages: [] }, cfg, "auto-mode-classifier", true).route?.provider, "agy", `${name}: routing does reach the agent, which then declines`);
+    assert.equal(page.follows(config), null, name);
+    assert.ok(!page.panel(config, "agy").includes(WARNING), name);
+  }
+  assert.equal(page.slots(cases[1]![1], [{ id: sonnet5, route: { provider: "agy", model: "gemini-4-neon" } }]), false, "the Mapping page stays quiet too");
+});
+
+// The classifier save and the mapping save each leave the warnings drawn from what was stored.
+function loadStoredWarnings(extra: { stored: Record<string, unknown>; server?: Record<string, unknown>; rows?: unknown[] }) {
+  const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+  const block = (from: string, to: string) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start > 0 && end > start, `app.js no longer holds ${from}`);
+    return source.slice(start, end);
+  };
+  const h = { rows: { first: "", rest: "" } as Record<string, string>, stored: extra.stored, server: extra.server ?? extra.stored, warn: { hidden: true }, slotRows: extra.rows ?? [], detailDrawn: 0 };
+  const api = new Function("h", `
+    let currentConfig = JSON.parse(JSON.stringify(h.stored));
+    const t = (key) => key, toast = () => {};
+    let slotsLoaded = true, providersLoaded = true, selectedProviderName = "chatgpt", providerDetailTab = "models";
+    const renderProviderDetail = () => { h.detailDrawn++; };
+    const routeFromTarget = (value) => { if (!value) return null; const [provider, model] = JSON.parse(value); return { provider, model }; };
+    const $ = (selector) => {
+      if (selector === "#client-auto-classifier") return { replaceChildren: () => {} };
+      if (selector === "#client-auto-classifier-note") return null;
+      if (selector === "#slots-classifier-warn") return h.warn;
+      if (selector === "#slots-status") return { textContent: "", classList: { toggle: () => {} } };
+      if (selector === "#slots-summary") return { textContent: "" };
+      const match = /data-classifier(-effort)?="(\\w+)"/.exec(selector);
+      return match && !match[1] ? { value: h.rows[match[2]] } : { value: "" };
+    };
+    const $all = () => h.slotRows.map((row) => ({ _get: () => row }));
+    const classifierGroups = () => [];
+    const classifierRow = (stage, saved) => { h.rows[stage] = saved ? JSON.stringify([saved.provider, saved.model]) : ""; return null; };
+    const latestConfig = async () => clone(h.server);
+    const api = async () => clone(h.server);
+    const configRequest = async (next) => { h.server = clone(next); return {}; };
+    const configSaved = () => {};
+    const groupedModels = () => [];
+    const claudeModels = [];
+    const modChanges = (before, after) => Object.keys({ ...before, ...after }).filter((id) => JSON.stringify(before[id]) !== JSON.stringify(after[id])).map((id) => ({ path: [id] }));
+    ${block("function modelsOf(", "function safeName(")}
+    ${block("function isAgentProvider(", "\n")}
+    ${block("function isTargetProvider(", "function groupedModels(")}
+    ${block("/** The two rows a setting shows", "// Claude Code refuses these")}
+    ${block("// The Claude id Claude Code's own classifier requests ask for", "// A Claude account-pool provider answers")}
+    ${block("function renderAutoClassifier(", "function clientPickerSelections(")}
+    ${block("function updateSlotSummary(", "// ---- Providers")}
+    return { saveClassifier: saveAutoClassifier, saveSlots: async () => { slotsBaseline = h.baseline; await saveSlots(); }, currentConfig: () => currentConfig };
+  `)(h) as { saveClassifier: () => Promise<void>; saveSlots: () => Promise<void> };
+  return { h: h as typeof h & { baseline?: Record<string, unknown> }, ...api };
+}
+
+test("saving a classifier row redraws the Mapping and Models warnings from the saved config", async () => {
+  const luna2 = { provider: "chatgpt", model: "gpt-6-luna" };
+  const stored = {
+    providers: { chatgpt: followProviders.chatgpt, claude: followProviders.claude },
+    routes: { [sonnet5]: luna2 },
+    autoModeClassifier: { ...luna2, stage1: { provider: "claude", model: "claude-haiku-5-5" } },
+  };
+  const { h, saveClassifier } = loadStoredWarnings({ stored });
+  // Both stages have a target, so the Mapping page drawn now has no warning.
+  assert.equal(h.warn.hidden, true);
+  // The first stage goes back to Claude Code's own: a page loaded earlier must now warn.
+  h.rows.first = "";
+  h.rows.rest = JSON.stringify([luna2.provider, luna2.model]);
+  await saveClassifier();
+  assert.equal(h.warn.hidden, false, "the mapping warning follows the stored classifier setting");
+  assert.equal(h.detailDrawn, 1, "an open Models tab is drawn again");
+});
+
+test("saving a mapping computes the warning from the stored config, not the rows", async () => {
+  const luna2 = { provider: "chatgpt", model: "gpt-6-luna" };
+  const providers = { chatgpt: followProviders.chatgpt, claude: followProviders.claude, deepseek: { ...followProviders.deepseek, models: [{ id: "deepseek-v4-pro" }] } };
+  // Another window mapped Sonnet 5; this page's row for it still shows pass-through and is untouched.
+  const server = { providers, routes: { [sonnet5]: luna2 } };
+  const rows = [
+    { id: sonnet5, route: null },
+    { id: "claude-opus-5", route: { provider: "deepseek", model: "deepseek-v4-pro" } },
+  ];
+  const { h, saveSlots } = loadStoredWarnings({ stored: { providers }, server, rows });
+  h.baseline = { [sonnet5]: null, "claude-opus-5": null };
+  await saveSlots();
+  assert.deepEqual((h.server as { routes: Record<string, unknown> }).routes[sonnet5], luna2, "the untouched row keeps the other window's mapping");
+  assert.equal(h.warn.hidden, false, "the warning reads the stored mapping");
 });
