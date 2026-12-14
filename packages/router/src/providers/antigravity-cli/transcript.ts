@@ -390,7 +390,14 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
     const named = label ? ` (${bounded(label, TOOL_INPUT_MAX)})` : "";
     // One of agy's own workers started as a Claude Code agent (workers.ts `launchRequest`): told as the mod's
     // path tells a worker's report ("Worker '<description>' finished (<status>): <report>"), with its job id.
-    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId: tagIn("task-id") }) : undefined;
+    const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
+    const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
+    const taskId = tagIn("task-id");
+    const place = event && !status ? `@${position}.${items.length}` : "";
+    const id = taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`;
+    // The key goes with the lookup: a worker agy stopped is dropped only for what first came after the stop (workers.ts
+    // `launchedWorker`), so an earlier report stays in a replay or a compaction.
+    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId, noteId: id }) : undefined;
     const who = mine ? `Worker '${bounded(mine.description, TOOL_INPUT_MAX)}' (job ${mine.jobId})` : "";
     // A running Monitor's event comes with no status: the task reported something, and nothing ended.
     // agy's own worker's report is its whole report, up to the mod bridge's cap (`WORKER_REPORT_MAX`), as that
@@ -406,11 +413,7 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
         : waiting
           ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
           : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
-    const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
-    const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
-    const taskId = tagIn("task-id");
-    const place = event && !status ? `@${position}.${items.length}` : "";
-    items.push({ id: taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`, text, ...(mine?.stopped ? { dropped: true as const } : {}) });
+    items.push({ id, text, ...(mine?.stopped ? { dropped: true as const } : {}) });
   }
   return items;
 }
@@ -424,7 +427,7 @@ export function noteText(items: readonly NoteItem[]): string {
 }
 
 /** agy's worker a notification is about (by the `Agent` call that started it, or its agent id), if it is one. */
-export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined }) => { jobId: string; description: string; stopped?: true } | undefined;
+export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined; noteId?: string | undefined }) => { jobId: string; description: string; stopped?: true } | undefined;
 
 /** Claude Code's note on an agent that ended its turn with background work of its own still running (measured 2026-12-11), and its summary's ending. */
 const WAITING_NOTE = /stopped with background work of its own still running/i;

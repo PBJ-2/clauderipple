@@ -9,7 +9,7 @@ import { debugText, langFrom, langFromEnv, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, finishedBridgeOf, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, rememberFinishedBridge, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer, type FinishedBridge } from './worker-bridge'
+import { BRIDGE_CAPS, DeliveryLedger, StopLedger, StopTail, bridgeSpawnModelArg, buildBridgePrompt, finishedBridgeOf, isNativeAgent, markFinishedStopped, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, refusalStopped, rememberFinishedBridge, resolveBridgeSubagentType, taskStopEnded, withNativeAgents, type BridgeJobOffer, type FinishedBridge } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2632,13 +2632,13 @@ const bridgedByJob = new Map<string, { agentId?: string; session: string; cancel
 const finishedBridges = new Map<string, FinishedBridge>()
 /**
  * The Claude Code agents of workers the router asked to end (the poll's `stopAgents`: agy's workers started as Claude
- * Code's own background agents, which have no bridged job here), so each is stopped once though the router lists it on
- * every poll for its retention window.
+ * Code's own background agents, which have no bridged job here): each is ended once though the router lists it on every
+ * poll for its window, and what came of the `TaskStop` is told back until the router has it, since only an agent really
+ * ended counts as stopped there.
  */
-const stoppedAgents = new Set<string>()
-const STOPPED_AGENTS_MAX = 200
-/** How long polling goes on after a main turn ends, so a stop agy asked for at its end still reaches the mod. */
-const WORKER_STOP_TAIL_MS = 5_000
+const stopLedger = new StopLedger()
+/** Polling after a main turn ends, so a stop agy asked for at its end still reaches the mod, even through a router restart. */
+const stopTail = new StopTail()
 /** How long a bridged worker's wait on background work of its own counts as progress, in one-minute ticks (2 hours). */
 const WAIT_TICKS_MAX = 120
 const pendingBridges: PendingBridgeRoute[] = []
@@ -2678,8 +2678,43 @@ async function heldBridgeRoute($: EngineInterface, agentId: string): Promise<Pen
   return undefined
 }
 
-async function stopBridgedWorker($: EngineInterface, agentId: string): Promise<void> {
-  try { await $.tool.call({ tool: 'TaskStop', task_id: agentId } as ToolCallInput) } catch { /* already ended or denied */ }
+/** Ends a Claude Code agent with `TaskStop`; whether it did (a task already over, a denial and a throw are no). */
+async function stopBridgedWorker($: EngineInterface, agentId: string): Promise<boolean> {
+  try { return taskStopEnded(await $.tool.call({ tool: 'TaskStop', task_id: agentId } as ToolCallInput)) } catch { return false }
+}
+
+/**
+ * Ends the Claude Code agent of a launched worker agy stopped (the poll's `stopAgents`) and tells the router at once
+ * whether it ended: the router counts the worker stopped, and stops telling agy its reports, only on this word.
+ */
+async function endLaunchedAgent($: EngineInterface, admin: string, agentId: string): Promise<void> {
+  const ended = await stopBridgedWorker($, agentId)
+  stopLedger.settle(agentId, ended, await $.clock.now())
+  await flushStopOutcomes($, admin)
+}
+
+/** Tells the router what came of each `TaskStop` it is still to hear of; one it could not reach is sent again by later polls. */
+async function flushStopOutcomes($: EngineInterface, admin: string): Promise<void> {
+  for (const item of stopLedger.unreported(await $.clock.now())) {
+    try {
+      const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/stopped`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session: item.session, agentId: item.agentId, ended: item.ended }),
+      })
+      // 400/404: a router that does not know the word, or nothing it can use; neither is sent again.
+      if (reply.status === 200 || reply.status === 400 || reply.status === 404) stopLedger.reported(item.agentId)
+    } catch { /* sent again by a later poll */ }
+  }
+}
+
+/**
+ * The router said agy stopped the job a report of ours was for (`key`: its id, or `<jobId>#<n>` of a later report): the
+ * worker's finished bridge, if it has one, is a stopped worker's, so its later reports are swallowed and never reach the
+ * chat or the router. A first report that beat the cancellation poll left an ordinary one here.
+ */
+function markBridgeStopped(key: string): void {
+  markFinishedStopped(finishedBridges, key)
 }
 
 /**
@@ -2707,9 +2742,10 @@ function queuedAhead(key: string): boolean {
  * Posts a worker's report (`key`: the job's id, `<jobId>#<n>` for its n-th later report, `<jobId>#interim` for its
  * latest interim one). A later report waits while the job's own report is still unsent, so the router never takes
  * it for the job's result. `sent`: the router took it; `refused`: it answered 409 (it does not know the job, or it
- * is no longer running); `queued`: not reached, sent again later.
+ * is no longer running); `stopped`: it answered 409 because agy stopped the job (the report came before this mod's poll
+ * said so), so the worker is a stopped one (`markBridgeStopped`); `queued`: not reached, sent again later.
  */
-async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>, key = jobId): Promise<'sent' | 'refused' | 'queued'> {
+async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>, key = jobId): Promise<'sent' | 'refused' | 'stopped' | 'queued'> {
   const body = JSON.stringify(payload)
   if (!queuedAhead(key)) try {
     const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
@@ -2720,7 +2756,9 @@ async function sendWorkerResult($: EngineInterface, admin: string, jobId: string
     if (reply.status === 200 || reply.status === 409) {
       unsentWorkerResults.delete(key)
       workerDeliveryUntil = await $.clock.now() + 60_000
-      return reply.status === 200 ? 'sent' : 'refused'
+      if (reply.status === 200) return 'sent'
+      if (refusalStopped(reply.text)) { markBridgeStopped(jobId); return 'stopped' }
+      return 'refused'
     }
   } catch { /* queued below for retry */ }
   const now = await $.clock.now()
@@ -2780,6 +2818,7 @@ async function flushUnsentWorkerResults($: EngineInterface, admin: string): Prom
       if (reply.status === 200 || reply.status === 409) {
         unsentWorkerResults.delete(jobId)
         workerDeliveryUntil = now + 60_000
+        if (reply.status === 409 && refusalStopped(reply.text)) markBridgeStopped(jobId)
       } else item.retryAt = now + 2_000
     } catch { item.retryAt = now + 5_000 }
   }
@@ -2924,17 +2963,19 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding()) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding() && !stopTail.running() && !stopLedger.pending()) return
   workerJobsPolling = true
   try {
     const now = await $.clock.now()
     if (workerDeliveryUntil && now > workerDeliveryUntil) workerDeliveryUntil = 0
+    stopTail.open(now)
     if (now < workerJobsRetryAt) return
     const session = await $.session.id()
     if (!session) return
     const admin = await adminUrl($)
     await flushUnsentWorkerResults($, admin)
     await flushDeliveryAcks($, admin)
+    await flushStopOutcomes($, admin)
     const active: string[] = []
     // Each running worker's tool-call count, the router's sign of progress: it gives a worker up only
     // after a long stretch with none, never for running long (router workers.ts `stallMs`).
@@ -2975,11 +3016,13 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
     // The jobs whose notification the engine holds now, every poll: the router keeps them from being offered
     // again meanwhile, and offers again any it was told of that is no longer held.
     const held = deliveries.heldJobs()
-    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}${running.length ? `&agents=${encodeURIComponent(running.join(','))}` : ''}&queued=${encodeURIComponent(held.join(','))}`
+    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}${running.length ? `&agents=${encodeURIComponent(running.join(','))}` : ''}&queued=${encodeURIComponent(held.join(','))}&caps=${encodeURIComponent(BRIDGE_CAPS.join(','))}`
     const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
     if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
     if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }
     const polled: unknown = JSON.parse(response.text)
+    // The router answered: a stop agy asked for before the turn ended has reached this mod (`StopTail`).
+    stopTail.answered(now)
     const { jobs, cancelled, stopAgents } = parseBridgePoll(polled, session)
     // Antigravity's own subagents (its provider's `nativeSubagents`), as the router read them from agy's files.
     const natives = parseBridgeNative(polled)
@@ -2989,12 +3032,10 @@ async function pollWorkerJobs($: EngineInterface): Promise<void> {
       await countAgents($)
     }
     // agy's workers that went out as Claude Code's own background agents (the main session's `Agent` calls) and that
-    // agy asked to stop: the router names their agents, and each is ended once, as a stopped bridged worker is.
+    // agy asked to stop: the router names their agents, and each is ended once, as a stopped bridged worker is; the router
+    // counts the worker stopped only when this mod says the `TaskStop` ended it (`endLaunchedAgent`).
     for (const agentId of stopAgents) {
-      if (stoppedAgents.has(agentId)) continue
-      stoppedAgents.add(agentId)
-      if (stoppedAgents.size > STOPPED_AGENTS_MAX) stoppedAgents.delete(stoppedAgents.values().next().value!)
-      void stopBridgedWorker($, agentId)
+      if (stopLedger.take(agentId, session, now)) void endLaunchedAgent($, admin, agentId).catch(error => report($, 'worker agent stop', error))
     }
     for (const jobId of cancelled) {
       const rec = bridgedByJob.get(jobId)
@@ -3928,7 +3969,7 @@ export const register: Register = on => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); workerJobsRetryAt = 0; $.clock.after(1, async () => { await pollWorkerJobs($) }) }
+    if (!e.agentId) { currentTurn = e.turnId; stopTail.end(); currentTurnAt = await $.clock.now(); workerJobsRetryAt = 0; $.clock.after(1, async () => { await pollWorkerJobs($) }) }
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)
@@ -3941,7 +3982,8 @@ export const register: Register = on => {
       mainIdleSince = await $.clock.now()
       // agy may stop a worker of its own (`stop_workers`) in the last second of its turn: that stop reaches a Claude Code
       // agent only through a poll (`stopAgents`), and a started agent keeps no bridged job here to hold polling open.
-      workerDeliveryUntil = Math.max(workerDeliveryUntil, mainIdleSince + WORKER_STOP_TAIL_MS)
+      // Polling goes on 5 s, and past that while no poll after the turn's end was answered (a router restarting).
+      stopTail.begin(mainIdleSince)
     }
     try { activityOf($).turnComplete(e.turnId, e.isAborted, e.agentId) } catch (error) { await report($, 'turn.complete activity', error) }
     try {
