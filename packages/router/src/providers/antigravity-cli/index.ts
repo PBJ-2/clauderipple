@@ -44,7 +44,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
-  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type NoteItem, noteText, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1877,14 +1877,24 @@ export class AntigravityAgentAdapter {
     return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's plan not saved after its turn was gone: shown as text; agy not run" };
   }
 
-  /** Whether every notification of a notification-only turn (`notificationTurn`) was told to this session before (`Binding.notes`). */
-  private notesTold(notes: { ids: string[] }, record: Binding | undefined): boolean {
-    return !!notes.ids.length && notes.ids.every((id) => record?.notes?.includes(id));
+  /**
+   * Whether every notification of a notification-only turn (`notificationTurn`) was told to this session before
+   * (`Binding.notes`) or is not told at all (a worker agy stopped: `dropped`), so there is nothing to run agy for.
+   */
+  private notesTold(notes: { ids: string[]; items?: readonly { id: string; dropped?: true }[] }, record: Binding | undefined): boolean {
+    const dropped = new Set(notes.items?.filter((item) => item.dropped).map((item) => item.id));
+    return !!notes.ids.length && notes.ids.every((id) => dropped.has(id) || record?.notes?.includes(id));
+  }
+
+  /** Notifications of workers agy stopped that this request holds: not told to agy (`NoteItem.dropped`), logged. */
+  private logDropped(...found: ({ items: readonly { dropped?: true }[] } | undefined)[]): void {
+    const count = found.reduce((sum, one) => sum + (one?.items.filter((item) => item.dropped).length ?? 0), 0);
+    if (count) this.log.info(`agy ${this.name}: ${count} notification${count === 1 ? "" : "s"} of workers agy stopped; not told to agy`);
   }
 
   /** A notification-only turn's notifications not told before: what agy is told (`text`); `ids` all of them, kept once agy took it in. */
-  private notesNew(notes: { ids: string[]; items: { id: string; text: string }[] }, record: Binding | undefined): { text: string; ids: string[] } {
-    return { text: notes.items.filter((item) => !record?.notes?.includes(item.id)).map((item) => item.text).join("\n"), ids: notes.ids };
+  private notesNew(notes: { ids: string[]; items: NoteItem[] }, record: Binding | undefined): { text: string; ids: string[] } {
+    return { text: noteText(notes.items.filter((item) => !record?.notes?.includes(item.id))), ids: notes.ids };
   }
 
   /**
@@ -1908,7 +1918,8 @@ export class AntigravityAgentAdapter {
     const fresh = found?.items.filter((item) => !told?.includes(item.id) && !handed.has(item.id)) ?? [];
     if (!fresh.length) return undefined;
     for (const item of fresh) handed.add(item.id);
-    return { text: fresh.map((item) => item.text).join("\n"), ids: fresh.map((item) => item.id) };
+    const text = noteText(fresh);
+    return text ? { text, ids: fresh.map((item) => item.id) } : undefined;
   }
 
   /** A notification-only turn agy was all told already: ends 200, agy not run. */
@@ -1946,6 +1957,7 @@ export class AntigravityAgentAdapter {
     // its compaction summary): Claude Code never sends them again, so whatever this request runs tells them
     // (a card's continuation steers them in, below in `run`; a new turn's task carries them).
     const beside = notes || who.compaction ? undefined : notificationsBeside(json.messages, workerOf);
+    this.logDropped(notes, beside);
     // The conversation's turn may be waiting for the person's answer to agy's question (its card went
     // out as this conversation's last response). The card's result continues that turn, as the
     // response to this request. Anything else — the person pressed Esc and wrote something, or wrote
@@ -2123,7 +2135,7 @@ export class AntigravityAgentAdapter {
     const notesTurn = notesCandidate ? this.notesNew(notesCandidate, record) : undefined;
     // Notifications beside something else (`beside`) that this session was not told: told with whatever runs.
     const besideNew = beside ? beside.items.filter((item) => !record?.notes?.includes(item.id)) : [];
-    const besideText = besideNew.map((item) => item.text).join("\n");
+    const besideText = noteText(besideNew);
     // The results of agy's workers' `Agent` calls whose turn is gone (withdrawn, a restart): Claude Code
     // started them (their agent ids are booked, their reports come as notifications) or refused them.
     const launchResults = who.compaction || resume ? [] : cardReplies(json.messages, isLaunchToolId);

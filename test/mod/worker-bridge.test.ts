@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DELIVERY_IDLE_GRACE_MS, DeliveryLedger, deliveryBackoffMs, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { DELIVERY_IDLE_GRACE_MS, DeliveryLedger, FINISHED_BRIDGES_MAX, FINISHED_BRIDGES_MS, deliveryBackoffMs, finishedBridgeOf, rememberFinishedBridge, type FinishedBridge, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
 import { WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
 
 test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
@@ -293,4 +293,48 @@ test("a native subagent becomes an agent record of its own, running then done wi
   // Stopped by agy (a cancel, or its process ended) reads as killed.
   const [stopped] = parseBridgeNative({ native: [{ ...running, state: "stopped", endedAt: 4_000 }] });
   assert.equal(nativeAgentRec(stopped!).state, "killed");
+});
+
+test("parseBridgePoll reads the agents the router asks to end (stopAgents) and nothing else; an older router sends none (2026-12-14)", () => {
+  assert.deepEqual(parseBridgePoll({ jobs: [], cancelled: [] }, "s-1").stopAgents, []);
+  assert.deepEqual(parseBridgePoll({ stopAgents: ["aUI0000000000001", "aUI0000000000001", "a b", 7, "", "x".repeat(81), "aAPI000000000002"] }, "s-1").stopAgents, ["aUI0000000000001", "aAPI000000000002"]);
+  assert.deepEqual(parseBridgePoll({ stopAgents: "aUI0000000000001" }, "s-1").stopAgents, []);
+  assert.equal(parseBridgePoll({ stopAgents: Array.from({ length: 100 }, (_, i) => `a${i}`) }, "s-1").stopAgents.length, 64);
+});
+
+test("router and mod together: a worker started as a Claude Code agent that agy stopped is named in the poll's stopAgents the mod reads", () => {
+  const bridge = new WorkerBridge();
+  try {
+    bridge.noteLaunch("s-1", "toolu_agyw_ffff", "wk_ffffffffffffffff", "Launched");
+    bridge.noteLaunchAgent("toolu_agyw_ffff", "aStop00000000001");
+    assert.deepEqual(parseBridgePoll(bridge.poll("s-1"), "s-1").stopAgents, []);
+    assert.deepEqual(bridge.stop("s-1", "wk_ffffffffffffffff"), { kind: "stopped" });
+    assert.deepEqual(parseBridgePoll(bridge.poll("s-1"), "s-1").stopAgents, ["aStop00000000001"]);
+    assert.deepEqual(parseBridgePoll(bridge.poll("s-2"), "s-2").stopAgents, [], "never another session's");
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a stopped bridged worker's later reports are recognised, for as long as a finished bridge's are: the second report is swallowed, not the chat's (2026-12-14)", () => {
+  const map = new Map<string, FinishedBridge>();
+  const t0 = 1_000_000;
+  // The first report of the worker the router cancelled: remembered as stopped (register.tsx `agent.report`).
+  rememberFinishedBridge(map, "aStop00000000001", { jobId: "wk_0123456789abcdef", session: "s-1", later: 0, at: t0, stopped: true }, t0);
+  // A finished one beside it, as before.
+  rememberFinishedBridge(map, "aDone00000000001", { jobId: "wk_1111111111111111", session: "s-1", later: 0, at: t0 }, t0);
+  // The second and third reports of the stopped worker find the entry: stopped, never a later report of a job.
+  for (const at of [t0 + 1_000, t0 + 60_000, t0 + FINISHED_BRIDGES_MS]) {
+    assert.equal(finishedBridgeOf(map, "aStop00000000001", at)?.stopped, true);
+  }
+  assert.equal(finishedBridgeOf(map, "aDone00000000001", t0 + 1_000)?.stopped, undefined, "a finished bridge's later report still goes to the router");
+  // Past the keeping time both are forgotten alike (the router forgets finished jobs then too).
+  assert.equal(finishedBridgeOf(map, "aStop00000000001", t0 + FINISHED_BRIDGES_MS + 1), undefined);
+  assert.equal(finishedBridgeOf(map, "aDone00000000001", t0 + FINISHED_BRIDGES_MS + 1), undefined);
+  assert.equal(map.size, 0);
+  // The oldest go first beyond the limit.
+  for (let i = 0; i < FINISHED_BRIDGES_MAX + 3; i++) rememberFinishedBridge(map, `a${i}`, { jobId: "wk_0123456789abcdef", session: "s-1", later: 0, at: t0, stopped: true }, t0);
+  assert.equal(map.size, FINISHED_BRIDGES_MAX);
+  assert.equal(map.has("a0"), false);
+  assert.equal(map.has(`a${FINISHED_BRIDGES_MAX + 2}`), true);
 });

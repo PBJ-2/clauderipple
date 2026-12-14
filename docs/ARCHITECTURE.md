@@ -3268,6 +3268,35 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     only `done` ones), so no notice or steer comes to agy for a stop it asked for, and the worker's late
     report is refused (`complete` on a job no longer live, 409). It never stops a worker of another
     session, never touches agy's own subagents, never waits, and a session's end keeps cancelling as before.
+    *Workers started as Claude Code's own agents* (the common case: the request offers `Agent`, *Workers as Claude's agents*, above)
+    have no job in the bridge, only a `launched` entry by the `Agent` call's id, so
+    `stop` also finds one of this session by job id. It is marked `stopped` (written to `workers.json`) and
+    the tool answers "stopped". The mod must end the Claude Code agent itself: the poll reply carries
+    `stopAgents: [<agent id>, …]` (omitted when empty; `parseBridgePoll` reads it, an older router sends
+    none), and the mod calls `stopBridgedWorker` (`TaskStop` by `task_id`) once per agent id
+    (`stoppedAgents`, so the router listing it on every poll for the window ends nothing twice). The list
+    holds an agent for `cancelRetentionMs` (5 min) from the request (`Launched.stopAt`), as `cancelled` ids
+    are held; asked twice, the first request's window stands. A stop asked before Claude Code's launch result
+    named the agent has no id to list: `noteLaunchAgent` arms the request (`stopAt`) when the id arrives. The
+    stopped worker's reports come back as Claude Code task notifications, matched through `launchedWorker`
+    (by `<tool-use-id>` or `<task-id>`), which now says `stopped`: such a notification is never told to agy,
+    wherever it is read (a notification turn, beside a card's result, a replay, a continuation: `NoteItem.dropped`,
+    empty text, key kept). A request holding nothing else is a turn agy "already has" (`notesTold` counts
+    dropped ones), ends 200 without running agy, never "no task text"; one beside others tells only the others.
+    The drop is logged (`N notification(s) of workers agy stopped; not told to agy`) and lasts as long as the
+    launch is known (24 h, 500), whatever the window. The mod also keeps polling 5 s after a main turn ends
+    (`WORKER_STOP_TAIL_MS`): a started agent holds no bridged job to keep polling open, and agy may stop it in
+    its turn's last second. *Not known:* a worker that had finished before the stop, whose report agy already
+    has, is still answered "stopped" (the router does not record a launched agent's end).
+    *Across a restart.* The pending cancellations (`cancelled`: `{session, jobId, at}`, from `stop`, a
+    session's end or a stall) are written with the rest of `workers.json` and restored within the same
+    window, so a router restart between the stop and the mod's next poll still hands the mod the cancelled
+    id (→ `TaskStop`) or the launched agent; the launched entry keeps `stopped` and `stopAt` on disk too.
+    *Later reports of a stopped bridged worker.* The mod consumed a cancelled worker's first report with its
+    bridge entry, so a second one (a worker with a background command of its own reports more than once,
+    above) fell through to the chat and agy. The cancelled branch of `agent.report` now registers the agent in
+    `finishedBridges` as `stopped`; a later report of it is swallowed (`consumed`), neither posted (the router
+    dropped the job) nor passed on, for as long as a finished bridge's later reports are recognised (24 h, 500).
     **Accepted is not read (red-team round 2, 2026-12-11).** The engine accepting the submit means it holds
     it — queued behind a running turn, or starting one — and an Esc before it runs drops it from the queue.
     When acceptance counted as delivery, such a notification was marked `submitted` and never offered or

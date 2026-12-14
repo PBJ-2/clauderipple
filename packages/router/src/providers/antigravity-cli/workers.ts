@@ -121,8 +121,13 @@ const FOLLOW_UP_SEQS = 64;
 const FINISHED_MAX = 500;
 const FINISHED_MAX_MS = 24 * 60 * 60_000;
 
-/** A worker started as a Claude Code agent (`WorkerBridge.noteLaunch`): its session, job, description and, once Claude Code said, its agent id. */
-type Launched = { session: string; jobId: string; description: string; agentId?: string; at: number };
+/**
+ * A worker started as a Claude Code agent (`WorkerBridge.noteLaunch`): its session, job, description and, once Claude Code said, its agent id.
+ * `stopped`: when agy asked to stop it (`stop`): its reports are then never told to agy. `stopAt`: when the request
+ * to end the agent was made known to the mod (the stop with its agent id known, else the moment the id arrived); the
+ * mod's polls list the agent in `stopAgents` for `cancelRetentionMs` from then.
+ */
+type Launched = { session: string; jobId: string; description: string; agentId?: string; at: number; stopped?: number; stopAt?: number };
 
 /** The tag around a worker notification the mod submits (`WorkerBridge.offer`), naming its jobs. */
 export const NOTICE_TAG = "ripple-worker-results";
@@ -266,10 +271,13 @@ export class WorkerBridge {
    * once the session is idle, the notification of the workers that ended unseen (`deliver`), which the
    * mod submits as a turn; `waiting` while such reports wait for the running turn.
    *
+   * `stopAgents`: the Claude Code agents of agy's workers that agy asked to stop (`stop`, a worker started as a
+   * Claude Code agent), for the mod to end with `TaskStop`; listed for `cancelRetentionMs` from the request.
+   *
    * `held`: the jobs whose notification the engine holds for the mod now (accepted, not yet a turn); given, the
    * answer's `queued` lists those among them still waiting to reach the model, so the mod lets the rest go.
    */
-  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map(), agents: ReadonlyMap<string, string> = new Map(), held?: readonly string[]): { jobs: WorkerJobOffer[]; cancelled: string[]; deliver?: { key: string; text: string }; waiting?: true; queued?: string[] } {
+  poll(session: string, activeIds: readonly string[] = [], marks: ReadonlyMap<string, string> = new Map(), agents: ReadonlyMap<string, string> = new Map(), held?: readonly string[]): { jobs: WorkerJobOffer[]; cancelled: string[]; stopAgents?: string[]; deliver?: { key: string; text: string }; waiting?: true; queued?: string[] } {
     const now = Date.now();
     this.touch(session, now);
     this.noteAgents(session, agents);
@@ -288,8 +296,9 @@ export class WorkerBridge {
         if (!wanted || wanted.has(jobId)) cancelled.push(jobId);
       }
     }
+    const stopAgents = this.stopRequests(session, now);
     const deliver = this.offer(session, now);
-    return { jobs: offers, cancelled, ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}), ...(queued ? { queued } : {}) };
+    return { jobs: offers, cancelled, ...(stopAgents.length ? { stopAgents } : {}), ...(deliver ? { deliver } : this.pending(session).length ? { waiting: true as const } : {}), ...(queued ? { queued } : {}) };
   }
 
   /**
@@ -640,7 +649,10 @@ export class WorkerBridge {
    * through the same path a session end takes (`markCancelled`, so the mod's next poll lists it in `cancelled`
    * and stops the agent), but nothing of it is told to agy afterwards: a job settled "cancelled" never
    * becomes an undelivered report (`settle`), and agy asked for the stop. A finished job is left as it is.
-   * Answers at once, never waits.
+   * A worker started as a Claude Code agent (`launchRequest`) has no job here: its launch is found by job id,
+   * marked stopped (kept on disk), and the mod is asked to end its agent (`stopAgents`; once its id is known,
+   * if Claude Code has not said yet); its reports, which come back as notifications, are never told to agy
+   * (`launchedWorker`). Answers at once, never waits.
    */
   stop(session: string, jobId: string): { kind: "stopped" } | { kind: "finished"; status: WorkerOutcomeStatus } | { kind: "missing" } {
     const entry = this.jobs.get(jobId);
@@ -649,7 +661,18 @@ export class WorkerBridge {
       this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Stopped by the main session." });
       return { kind: "stopped" };
     }
-    this.pruneCompleted(session, Date.now());
+    const now = Date.now();
+    const launch = [...this.launched.values()].find((one) => one.jobId === jobId && one.session === session && now - one.at <= FINISHED_MAX_MS);
+    if (launch) {
+      // Asked twice: the first request stands, its window not restarted.
+      if (launch.stopped === undefined) {
+        launch.stopped = now;
+        if (launch.agentId) launch.stopAt = now;
+        this.persist();
+      }
+      return { kind: "stopped" };
+    }
+    this.pruneCompleted(session, now);
     const done = this.completed.get(session)?.get(jobId);
     if (done) return { kind: "finished", status: done.outcome.status };
     const kept = this.undelivered.get(session)?.get(jobId);
@@ -820,6 +843,8 @@ export class WorkerBridge {
     const item = this.launched.get(toolUseId);
     if (!item || item.agentId === agentId) return;
     item.agentId = agentId;
+    // Stopped before Claude Code said which agent it started: the mod is asked now.
+    if (item.stopped !== undefined) item.stopAt = Date.now();
     this.persist();
   }
 
@@ -837,7 +862,16 @@ export class WorkerBridge {
     const fresh = (item: Launched | undefined): item is Launched => !!item && item.session === session && now - item.at <= FINISHED_MAX_MS;
     let item = ids.toolUseId ? this.launched.get(ids.toolUseId) : undefined;
     if (!fresh(item) && ids.taskId) item = [...this.launched.values()].find((one) => one.agentId === ids.taskId && one.session === session);
-    return fresh(item) ? { jobId: item.jobId, description: item.description } : undefined;
+    return fresh(item) ? { jobId: item.jobId, description: item.description, ...(item.stopped !== undefined ? { stopped: true as const } : {}) } : undefined;
+  }
+
+  /** The agents of `session`'s workers agy asked to stop that the mod is still to end (`stopAgents` of a poll). */
+  private stopRequests(session: string, now: number): string[] {
+    const ids: string[] = [];
+    for (const item of this.launched.values()) {
+      if (item.session === session && item.agentId && item.stopAt !== undefined && now - item.stopAt <= this.opts.cancelRetentionMs && !ids.includes(item.agentId)) ids.push(item.agentId);
+    }
+    return ids;
   }
 
   /**
@@ -928,10 +962,12 @@ export class WorkerBridge {
     const undelivered = [...this.undelivered.entries()].flatMap(([session, map]) => [...map.values()].map((item) => ({ session, ...item })));
     const finished = [...this.finished.entries()].map(([jobId, item]) => ({ jobId, ...item }));
     const launched = [...this.launched.entries()].map(([toolUseId, item]) => ({ toolUseId, ...item }));
+    // Stops accepted and not yet taken by the mod: kept so a restart before its next poll does not lose them.
+    const cancelled = [...this.cancelled.entries()].flatMap(([session, map]) => [...map.entries()].map(([jobId, at]) => ({ session, jobId, at })));
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered, finished, launched }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, jobs, undelivered, finished, launched, cancelled }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch { /* an unwritable home: the bridge works on in memory */ }
   }
@@ -943,7 +979,7 @@ export class WorkerBridge {
   private restore(): void {
     const file = this.opts.file;
     if (!file) return;
-    let saved: { jobs?: unknown; undelivered?: unknown; finished?: unknown; launched?: unknown };
+    let saved: { jobs?: unknown; undelivered?: unknown; finished?: unknown; launched?: unknown; cancelled?: unknown };
     try { saved = JSON.parse(fs.readFileSync(file, "utf8")) as typeof saved; }
     catch { return; }
     const now = Date.now();
@@ -951,7 +987,21 @@ export class WorkerBridge {
     for (const raw of Array.isArray(saved.launched) ? saved.launched as Record<string, unknown>[] : []) {
       if (!isLaunchToolId(raw?.toolUseId) || !text(raw.session, 200) || !text(raw.jobId, 80) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > FINISHED_MAX_MS) continue;
       if (this.launched.size >= FINISHED_MAX) break;
-      this.launched.set(raw.toolUseId as string, { session: raw.session, jobId: raw.jobId, description: raw.description, at: raw.at, ...(text(raw.agentId, 80) ? { agentId: raw.agentId } : {}) });
+      this.launched.set(raw.toolUseId as string, {
+        session: raw.session, jobId: raw.jobId, description: raw.description, at: raw.at,
+        ...(text(raw.agentId, 80) ? { agentId: raw.agentId } : {}),
+        ...(typeof raw.stopped === "number" ? { stopped: raw.stopped } : {}),
+        ...(typeof raw.stopAt === "number" ? { stopAt: raw.stopAt } : {}),
+      });
+    }
+    // Stops the mod has not taken yet, within their retention window.
+    let restoredStops = 0;
+    for (const raw of Array.isArray(saved.cancelled) ? saved.cancelled as Record<string, unknown>[] : []) {
+      if (!text(raw?.session, 200) || !text(raw.jobId, 80) || typeof raw.at !== "number" || now - raw.at > this.opts.cancelRetentionMs || raw.at > now) continue;
+      if (restoredStops++ >= MAX_SESSIONS) break;
+      let map = this.cancelled.get(raw.session);
+      if (!map) { map = new Map(); this.cancelled.set(raw.session, map); }
+      map.set(raw.jobId, raw.at);
     }
     for (const raw of Array.isArray(saved.finished) ? saved.finished as Record<string, unknown>[] : []) {
       if (!text(raw?.jobId, 80) || !text(raw.session, 200) || !text(raw.agentId, 200) || !text(raw.description, MAX_DESCRIPTION_CHARS) || typeof raw.at !== "number" || now - raw.at > FINISHED_MAX_MS) continue;
@@ -1270,7 +1320,7 @@ export function formatLaunch(outcomes: readonly LaunchOutcome[]): { text: string
 }
 
 /** A worker of agy's started as a Claude Code agent, as a notification names it (its call id, or its agent id). */
-export type LaunchedWorker = { jobId: string; description: string };
+export type LaunchedWorker = { jobId: string; description: string; /** agy asked to stop it (`stop_workers`): what it reports is never told to agy. */ stopped?: true };
 
 // ---- Loopback HTTP MCP server for `agy acp` ----------------------------------------------------
 

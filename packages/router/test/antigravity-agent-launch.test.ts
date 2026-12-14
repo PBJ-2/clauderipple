@@ -694,3 +694,60 @@ test("a steer of queued words kept after a cut is not told again when a late Age
     await r.close();
   }
 });
+
+// ---- stop_workers for workers started as Claude Code's own agents (2026-12-14 red-team) ----------------------
+
+test("agy stops a worker it started as a Claude Code agent: the mod is told its agent (kept over a restart), and what that agent reports is never told to agy", async () => {
+  const cwd = workdir();
+  const file = path.join(home, "antigravity-agent", "workers.json");
+  let r = rig(file);
+  const lines: string[] = [];
+  const info = log.info.bind(log);
+  log.info = (msg: string): void => { lines.push(msg); info(msg); };
+  try {
+    const first = [user("delegate workers"), TYPES];
+    const card = await serve(r.adapter, request(cwd, first));
+    const uses = toolUses(card.text);
+    assert.equal(uses.length, 2);
+    const history = [...first, cardMessage(card.text), results([{ id: uses[0]!.id, text: launched("aUI0000000000001") }, { id: uses[1]!.id, text: launched("aAPI000000000002") }])];
+    const rest = await serve(r.adapter, request(cwd, history));
+    const said = answer(rest.text);
+    const [, uiJob, apiJob] = /job_id: (wk_[0-9a-f]{16})[\s\S]*job_id: (wk_[0-9a-f]{16})/.exec(said)!;
+
+    // agy's stop_workers call: answered "stopped" at once, no job of the bridge involved.
+    assert.deepEqual(r.bridge.stop("s-launch", uiJob!), { kind: "stopped" });
+    assert.deepEqual(r.bridge.stop("s-other", apiJob!), { kind: "missing" }, "another session's worker is never stopped");
+    assert.deepEqual(r.bridge.poll("s-launch").stopAgents, ["aUI0000000000001"], "the next poll names the agent to end");
+    assert.equal(r.bridge.poll("s-other").stopAgents, undefined);
+
+    // A router restart before the mod's next poll keeps the request.
+    await r.close();
+    r = rig(file);
+    assert.deepEqual(r.bridge.poll("s-launch").stopAgents, ["aUI0000000000001"]);
+    assert.equal(r.bridge.launchedWorker("s-launch", { taskId: "aUI0000000000001" })?.stopped, true);
+    assert.equal(r.bridge.launchedWorker("s-launch", { taskId: "aAPI000000000002" })?.stopped, undefined);
+
+    // Its notification (killed by the mod's TaskStop), alone: nothing for agy, which does not run.
+    const gone = notification({ taskId: "aUI0000000000001", toolUseId: uses[0]!.id, status: "killed", summary: "Agent \"UI check\" was stopped", result: "UI half done" });
+    const count = prompts().length;
+    const quiet = await serve(r.adapter, request(cwd, [...history, assistant(said), woke(gone)]));
+    assert.equal(quiet.status, 200, quiet.text);
+    assert.match(quiet.outcome.note ?? "", /agy not run/);
+    assert.equal(prompts().length, count);
+    assert.ok(lines.some((line) => /1 notification of workers agy stopped; not told to agy/.test(line)), `logged: ${lines.join(" | ")}`);
+
+    // Beside another worker's report only that one is told, and a stopped agent's later report (it woke again) likewise.
+    const more = [...history, assistant(said), woke(gone, notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
+    const told = await serve(r.adapter, request(cwd, more));
+    assert.equal(told.status, 200, told.text);
+    assert.equal(prompts().at(-1), `Worker 'API check' (job ${apiJob}) finished (completed): API fine`);
+    assert.ok(!toldOf("UI half done").length && !toldOf("UI LATE REPORT").length, "nothing of the stopped worker reached agy");
+    // A replay of the conversation leaves it out as well.
+    const worker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined }) => r.bridge.launchedWorker("s-launch", ids);
+    assert.ok(!shownHistory([...more, assistant("ok"), user("next")], worker).some((turn) => turn.text.includes("UI half done") || turn.text.includes("UI LATE REPORT")));
+    assertNothingOfClaudeCode();
+  } finally {
+    log.info = info;
+    await r.close();
+  }
+});

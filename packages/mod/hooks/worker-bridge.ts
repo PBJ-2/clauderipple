@@ -31,8 +31,14 @@ function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-/** Validate a `/api/mod/worker-jobs` poll response for `session`. */
-export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJobOffer[]; cancelled: string[] } {
+const AGENT_ID = /^[A-Za-z0-9_-]{1,80}$/
+
+/**
+ * Validate a `/api/mod/worker-jobs` poll response for `session`. `stopAgents`: the Claude Code agents of workers the
+ * main session asked to stop that were started as Claude Code's own background agents (no bridged job here), for
+ * the mod to end by their agent id; an older router sends none.
+ */
+export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJobOffer[]; cancelled: string[]; stopAgents: string[] } {
   const obj = asObject(raw)
   const jobs: BridgeJobOffer[] = []
   if (Array.isArray(obj.jobs)) {
@@ -67,7 +73,41 @@ export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJo
       if (typeof id === 'string' && JOB_ID.test(id)) cancelled.push(id)
     }
   }
-  return { jobs, cancelled }
+  const stopAgents: string[] = []
+  if (Array.isArray(obj.stopAgents)) {
+    for (const id of obj.stopAgents) {
+      if (typeof id === 'string' && AGENT_ID.test(id) && !stopAgents.includes(id) && stopAgents.length < 64) stopAgents.push(id)
+    }
+  }
+  return { jobs, cancelled, stopAgents }
+}
+
+/**
+ * A bridged worker whose report was posted, or that was stopped (`stopped`), kept by its agent id so a later report
+ * of the same agent is recognised (register.tsx `finishedBridges`). A later report of a finished one goes to the
+ * router as a later report of its job; one of a stopped worker is swallowed (the router dropped the job, and agy
+ * asked for the stop): the first report of a stopped worker is consumed with the bridge entry, and a worker with a
+ * background command of its own may report again (§4d-iii "Interim and later reports").
+ */
+export type FinishedBridge = { jobId: string; session: string; model?: string; later: number; at: number; stopped?: true }
+export const FINISHED_BRIDGES_MAX = 500
+export const FINISHED_BRIDGES_MS = 24 * 60 * 60_000
+
+/** Remember `agentId`'s bridge as finished (or stopped) at `now`, forgetting the oldest beyond the limits. */
+export function rememberFinishedBridge(map: Map<string, FinishedBridge>, agentId: string, item: FinishedBridge, now: number): void {
+  map.delete(agentId)
+  map.set(agentId, item)
+  for (const [id, old] of map) {
+    if (map.size <= FINISHED_BRIDGES_MAX && now - old.at <= FINISHED_BRIDGES_MS) break
+    map.delete(id)
+  }
+}
+
+/** The finished (or stopped) bridge of `agentId` a later report belongs to; one past its keeping time is forgotten. */
+export function finishedBridgeOf(map: Map<string, FinishedBridge>, agentId: string, now: number): FinishedBridge | undefined {
+  const done = map.get(agentId)
+  if (done && now - done.at > FINISHED_BRIDGES_MS) map.delete(agentId)
+  return done && now - done.at <= FINISHED_BRIDGES_MS ? done : undefined
 }
 
 /** The router's tag around a worker notification (router workers.ts `NOTICE_TAG`). */
