@@ -31,8 +31,14 @@ function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-/** Validate a `/api/mod/worker-jobs` poll response for `session`. */
-export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJobOffer[]; cancelled: string[] } {
+const AGENT_ID = /^[A-Za-z0-9_-]{1,80}$/
+
+/**
+ * Validate a `/api/mod/worker-jobs` poll response for `session`. `stopAgents`: the Claude Code agents of workers the
+ * main session asked to stop that were started as Claude Code's own background agents (no bridged job here), for
+ * the mod to end by their agent id; an older router sends none.
+ */
+export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJobOffer[]; cancelled: string[]; stopAgents: string[] } {
   const obj = asObject(raw)
   const jobs: BridgeJobOffer[] = []
   if (Array.isArray(obj.jobs)) {
@@ -67,7 +73,156 @@ export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJo
       if (typeof id === 'string' && JOB_ID.test(id)) cancelled.push(id)
     }
   }
-  return { jobs, cancelled }
+  const stopAgents: string[] = []
+  if (Array.isArray(obj.stopAgents)) {
+    for (const id of obj.stopAgents) {
+      if (typeof id === 'string' && AGENT_ID.test(id) && !stopAgents.includes(id) && stopAgents.length < 64) stopAgents.push(id)
+    }
+  }
+  return { jobs, cancelled, stopAgents }
+}
+
+/**
+ * A bridged worker whose report was posted, or that was stopped (`stopped`), kept by its agent id so a later report
+ * of the same agent is recognised (register.tsx `finishedBridges`). A later report of a finished one goes to the
+ * router as a later report of its job; one of a stopped worker is swallowed (the router dropped the job, and agy
+ * asked for the stop): the first report of a stopped worker is consumed with the bridge entry, and a worker with a
+ * background command of its own may report again (§4d-iii "Interim and later reports").
+ */
+export type FinishedBridge = { jobId: string; session: string; model?: string; later: number; at: number; stopped?: true }
+export const FINISHED_BRIDGES_MAX = 500
+export const FINISHED_BRIDGES_MS = 24 * 60 * 60_000
+
+/** Remember `agentId`'s bridge as finished (or stopped) at `now`, forgetting the oldest beyond the limits. */
+export function rememberFinishedBridge(map: Map<string, FinishedBridge>, agentId: string, item: FinishedBridge, now: number): void {
+  map.delete(agentId)
+  map.set(agentId, item)
+  for (const [id, old] of map) {
+    if (map.size <= FINISHED_BRIDGES_MAX && now - old.at <= FINISHED_BRIDGES_MS) break
+    map.delete(id)
+  }
+}
+
+/**
+ * The router said agy stopped the job a report was for (`key`: the job's id, or `<jobId>#<n>` of a later report; its
+ * 409 carried `stopped`): the job's finished bridge, if there is one, is a stopped worker's from now, so its later
+ * reports are swallowed. A first report that beat the router's word to the mod (the mod had not polled since agy's
+ * stop) left an ordinary one.
+ */
+export function markFinishedStopped(map: Map<string, FinishedBridge>, key: string): void {
+  const jobId = key.split('#')[0]
+  for (const item of map.values()) if (item.jobId === jobId) item.stopped = true
+}
+
+/** The finished (or stopped) bridge of `agentId` a later report belongs to; one past its keeping time is forgotten. */
+export function finishedBridgeOf(map: Map<string, FinishedBridge>, agentId: string, now: number): FinishedBridge | undefined {
+  const done = map.get(agentId)
+  if (done && now - done.at > FINISHED_BRIDGES_MS) map.delete(agentId)
+  return done && now - done.at <= FINISHED_BRIDGES_MS ? done : undefined
+}
+
+/**
+ * What this mod can do beyond what every mod could, announced in each poll (`caps=`): a Claude session keeps the mod it
+ * started with, so after a router upgrade an older mod answers a request it does not know with nothing, and the router
+ * must not tell agy the worker is stopped. `stop-agents`: ends the Claude Code agent of a launched worker named in the
+ * poll's `stopAgents` and says whether it did (`/api/mod/worker-jobs/stopped`).
+ */
+export const BRIDGE_CAPS = ['stop-agents'] as const
+
+/** Whether the answer of a `TaskStop` call says the task was ended: not refused, not an error (a task already over is one). */
+export function taskStopEnded(answer: unknown): boolean {
+  const reply = asObject(answer)
+  return reply.deny === undefined && reply.isError !== true
+}
+
+/**
+ * The launched workers' agents the router asked the mod to end (`stopAgents`): each is ended once though the router lists
+ * it on every poll for its window, and what came of the `TaskStop` is told back (`/api/mod/worker-jobs/stopped`)
+ * until the router has it, since only an agent the mod really ended counts as stopped. One that could not be ended is
+ * tried again if the router asks again a little later (agy asked again), never in a loop.
+ */
+export class StopLedger {
+  static readonly RETRY_MS = 10_000
+  static readonly UNREPORTED_MS = 10 * 60_000
+  static readonly MAX = 200
+  private readonly items = new Map<string, { session: string; at: number; state: 'trying' | 'ended' | 'failed'; reported: boolean }>()
+
+  /** Whether `agentId` is to be ended now (once, unless an earlier try failed, was told, and the retry time passed). */
+  take(agentId: string, session: string, now: number): boolean {
+    const old = this.items.get(agentId)
+    if (old && !(old.state === 'failed' && old.reported && now - old.at >= StopLedger.RETRY_MS)) return false
+    this.items.delete(agentId)
+    this.items.set(agentId, { session, at: now, state: 'trying', reported: false })
+    while (this.items.size > StopLedger.MAX) this.items.delete(this.items.keys().next().value!)
+    return true
+  }
+
+  /** The `TaskStop` for `agentId` is over: `ended` it did end the agent. */
+  settle(agentId: string, ended: boolean, now: number): void {
+    const item = this.items.get(agentId)
+    if (item) { item.state = ended ? 'ended' : 'failed'; item.at = now }
+  }
+
+  /** What the router is still to be told, oldest first; what it was not told for `UNREPORTED_MS` is let go. */
+  unreported(now: number): { agentId: string; session: string; ended: boolean }[] {
+    const out: { agentId: string; session: string; ended: boolean }[] = []
+    for (const [agentId, item] of this.items) {
+      if (item.reported || item.state === 'trying') continue
+      if (now - item.at > StopLedger.UNREPORTED_MS) { item.reported = true; continue }
+      out.push({ agentId, session: item.session, ended: item.state === 'ended' })
+    }
+    return out
+  }
+
+  /** The router has `agentId`'s outcome. */
+  reported(agentId: string): void {
+    const item = this.items.get(agentId)
+    if (item) item.reported = true
+  }
+
+  /** Whether an outcome is still to be told to the router, so polling must go on (`unreported` lets an old one go). */
+  pending(): boolean {
+    for (const item of this.items.values()) if (item.state !== 'trying' && !item.reported) return true
+    return false
+  }
+}
+
+/**
+ * Polling after a main turn ends: a stop agy asked for in the turn's last second reaches a Claude Code agent only through
+ * a poll (`stopAgents`), and a launched agent keeps no bridged job here to hold polling open. It goes on `SOFT_MS`
+ * past the turn's end, and while no poll that began after the turn's end has been answered, up to `HARD_MS` (a router
+ * restarting then, as the mod learns nothing from a poll that failed).
+ */
+export class StopTail {
+  static readonly SOFT_MS = 5_000
+  static readonly HARD_MS = 60_000
+  private since = 0
+  private polled = false
+
+  /** A main turn ended at `now`. */
+  begin(now: number): void { this.since = now; this.polled = false }
+
+  /** A turn began: its own polling covers it. */
+  end(): void { this.since = 0 }
+
+  /** Whether a tail is running (before its time is judged: `open`). */
+  running(): boolean { return this.since > 0 }
+
+  /** A poll that began at `startedAt` was answered. */
+  answered(startedAt: number): void { if (this.since && startedAt >= this.since) this.polled = true }
+
+  /** Whether polling must go on at `now`; a tail that has done its part ends here. */
+  open(now: number): boolean {
+    if (!this.since) return false
+    const age = now - this.since
+    if (age > StopTail.HARD_MS || (age > StopTail.SOFT_MS && this.polled)) { this.since = 0; return false }
+    return true
+  }
+}
+
+/** Whether the router's refusal of a worker's report (409) says the job was stopped by agy (`{ ok: false, stopped: true }`). */
+export function refusalStopped(text: string): boolean {
+  try { return asObject(JSON.parse(text)).stopped === true } catch { return false }
 }
 
 /** The router's tag around a worker notification (router workers.ts `NOTICE_TAG`). */

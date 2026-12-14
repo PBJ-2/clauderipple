@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 import { AgyUsage, agyWindowsFromOutput } from "../src/providers/antigravity-cli/usage.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-usage-"));
@@ -13,9 +13,7 @@ after(() => {
   delete process.env.RIPPLE_TEST_AGY_STATE;
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
-const cli = path.join(root, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-usage.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(root, "agy-usage.mjs", ["usage", "--output-format", "json"]);
 
 let state = "";
 let counter = 0;

@@ -11,22 +11,18 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { isTaskToolId, PLAN_TOOL } from "../src/providers/antigravity-cli/cards.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { compactionContinuation } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-compact-card-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let state = "";
 let home = "";

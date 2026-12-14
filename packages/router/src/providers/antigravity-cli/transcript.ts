@@ -369,7 +369,7 @@ function notificationText(message: Message): string {
  * summary ("<agent> is waiting on its own background work"): it did not end, and may report again, which agy is
  * told in those words, with what it has so far.
  */
-function notificationItems(message: Message, position = 0, worker?: NotifiedWorker): { id: string; text: string }[] {
+function notificationItems(message: Message, position = 0, worker?: NotifiedWorker): NoteItem[] {
   return itemsOf(notificationSpans(rawOf(message)).flatMap((span) => span.bodies), position, worker);
 }
 
@@ -377,8 +377,8 @@ function notificationItems(message: Message, position = 0, worker?: NotifiedWork
  * `notificationItems` of notification bodies (between their tags, bounded by Claude Code's structure:
  * notifications.ts). The report and an event run to their last closing tag: the agent's words may quote it.
  */
-function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedWorker): { id: string; text: string }[] {
-  const items: { id: string; text: string }[] = [];
+function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedWorker): NoteItem[] {
+  const items: NoteItem[] = [];
   for (const body of bodies) {
     const tagIn = (tag: string): string | undefined => fieldOf(body, tag);
     const summary = tagIn("summary");
@@ -390,12 +390,21 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
     const named = label ? ` (${bounded(label, TOOL_INPUT_MAX)})` : "";
     // One of agy's own workers started as a Claude Code agent (workers.ts `launchRequest`): told as the mod's
     // path tells a worker's report ("Worker '<description>' finished (<status>): <report>"), with its job id.
-    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId: tagIn("task-id") }) : undefined;
+    const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
+    const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
+    const taskId = tagIn("task-id");
+    const place = event && !status ? `@${position}.${items.length}` : "";
+    const id = taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`;
+    // The key goes with the lookup: a worker agy stopped is dropped only for what first came after the stop (workers.ts
+    // `launchedWorker`), so an earlier report stays in a replay or a compaction.
+    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId, noteId: id }) : undefined;
     const who = mine ? `Worker '${bounded(mine.description, TOOL_INPUT_MAX)}' (job ${mine.jobId})` : "";
     // A running Monitor's event comes with no status: the task reported something, and nothing ended.
     // agy's own worker's report is its whole report, up to the mod bridge's cap (`WORKER_REPORT_MAX`), as that
     // path hands it (red-team 2026-12-11: cut to 4,000 characters here).
-    const text = mine
+    // A worker agy asked to stop (`stop_workers`): what it reports is not told. The item keeps its key and is
+    // `dropped`, so a turn of nothing else is one agy already has (`notesTold`), never one with no task.
+    const text = mine?.stopped ? "" : mine
       ? waiting
         ? `${who} paused while background work of its own is still running; it has not finished and will report again.${result ? ` Its report so far: ${bounded(result, WORKER_REPORT_MAX)}` : ""}`
         : `${who} finished (${status ?? "completed"}): ${result ? bounded(result, WORKER_REPORT_MAX) : "(no report)"}`
@@ -404,17 +413,21 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
         : waiting
           ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
           : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
-    const said = [status, summary, result, event].some((part) => part !== undefined) ? JSON.stringify([status ?? null, summary ?? null, result ?? null, event ?? null]) : body;
-    const hash = crypto.createHash("sha256").update(said).digest("hex").slice(0, 24);
-    const taskId = tagIn("task-id");
-    const place = event && !status ? `@${position}.${items.length}` : "";
-    items.push({ id: taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`, text });
+    items.push({ id, text, ...(mine?.stopped ? { dropped: true as const } : {}) });
   }
   return items;
 }
 
+/** A notification as it is told: its key, its words, and `dropped` when it is not told at all (a stopped worker's). */
+export type NoteItem = { id: string; text: string; dropped?: true };
+
+/** What agy is told of `items`: the words of those not dropped. */
+export function noteText(items: readonly NoteItem[]): string {
+  return items.map((item) => item.text).filter(Boolean).join("\n");
+}
+
 /** agy's worker a notification is about (by the `Agent` call that started it, or its agent id), if it is one. */
-export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined }) => { jobId: string; description: string } | undefined;
+export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined; noteId?: string | undefined }) => { jobId: string; description: string; stopped?: true } | undefined;
 
 /** Claude Code's note on an agent that ended its turn with background work of its own still running (measured 2026-12-11), and its summary's ending. */
 const WAITING_NOTE = /stopped with background work of its own still running/i;
@@ -456,14 +469,14 @@ export const NOTIFICATION_TURN = Symbol("clauderipple.notificationTurn");
  * message of the router's (`NOTIFICATION_TURN`) before those notifications, so the newest user message is
  * this turn and the history is the conversation up to its newest reply.
  */
-export function notificationTurn(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: { id: string; text: string }[]; messages?: unknown[] } | undefined {
+export function notificationTurn(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: NoteItem[]; messages?: unknown[] } | undefined {
   if (!Array.isArray(messages)) return undefined;
   const list = messages as Message[];
   const at = newestUserIndex(list);
   if (at >= 0 && onlyNotifications(list[at])) {
     const items = notificationItems(list[at]!, at, worker);
-    const text = items.map((item) => item.text).join("\n");
-    return text ? { text, ids: items.map((item) => item.id), items } : undefined;
+    const text = noteText(items);
+    return items.length ? { text, ids: items.map((item) => item.id), items } : undefined;
   }
   let reply = -1;
   for (let i = list.length - 1; i > at; i--) if (list[i]?.role === "assistant") { reply = i; break; }
@@ -471,7 +484,7 @@ export function notificationTurn(messages: unknown, worker?: NotifiedWorker): { 
   const notes = list.map((message, i) => ({ message, i })).filter(({ message, i }) => i > reply && message?.role === "system" && !!notificationText(message));
   if (!notes.length) return undefined;
   const items = notes.flatMap(({ message, i }) => notificationItems(message, i, worker));
-  const text = items.map((item) => item.text).join("\n");
+  const text = noteText(items);
   const turn = { role: "user", content: [{ type: "text", text }], [NOTIFICATION_TURN]: true };
   const first = notes[0]!.i;
   return { text, ids: items.map((item) => item.id), items, messages: [...list.slice(0, first), turn, ...list.slice(first)] };
@@ -485,7 +498,7 @@ export function notificationTurn(messages: unknown, worker?: NotifiedWorker): { 
  * notification's report quoting that note, or a whole reminder, is still the report (`notificationSpans`;
  * red-team round 2, 2026-12-11: the first skipped the notification, the second leaked the rest as the person's).
  */
-function remindedNotifications(message: Message, position: number, worker?: NotifiedWorker): { id: string; text: string }[] {
+function remindedNotifications(message: Message, position: number, worker?: NotifiedWorker): NoteItem[] {
   const texts: string[] = [];
   for (const block of blocksOf(message.content) as (Block & { content?: unknown })[]) {
     if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
@@ -505,7 +518,7 @@ function remindedNotifications(message: Message, position: number, worker?: Noti
  * Code never sends them again, so whatever runs agy for this request tells them, once (`Binding.notes`).
  * Undefined when there are none, or when the request is a notification turn (`notificationTurn`).
  */
-export function notificationsBeside(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: { id: string; text: string }[] } | undefined {
+export function notificationsBeside(messages: unknown, worker?: NotifiedWorker): { text: string; ids: string[]; items: NoteItem[] } | undefined {
   if (!Array.isArray(messages)) return undefined;
   const list = messages as Message[];
   const at = newestUserIndex(list);
@@ -515,7 +528,7 @@ export function notificationsBeside(messages: unknown, worker?: NotifiedWorker):
   for (let i = list.length - 1; i >= 0; i--) if (list[i]?.role === "assistant") { reply = i; break; }
   for (let i = reply + 1; i < list.length; i++) if (list[i]?.role === "system") items.push(...notificationItems(list[i]!, i, worker));
   if (!items.length) return undefined;
-  return { text: items.map((item) => item.text).join("\n"), ids: items.map((item) => item.id), items };
+  return { text: noteText(items), ids: items.map((item) => item.id), items };
 }
 
 /** A user message's text blocks, joined. */
@@ -598,7 +611,7 @@ function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly 
   // agy's own workers (`worker`) are told as when their report came: by job id, the report whole up to
   // `WORKER_REPORT_MAX` (red-team round 2, 2026-12-11: a replay told them as anyone's agent, cut to 4,000).
   if (m?.role === "system" || onlyNotifications(m ?? undefined)) {
-    const notified = notificationItems(m!, position, worker).filter(fresh).map((item) => item.text).join("\n");
+    const notified = noteText(notificationItems(m!, position, worker).filter(fresh));
     return notified ? { role: "user", text: notified } : undefined;
   }
   const turn = normaliseMessage(message);
@@ -606,7 +619,7 @@ function shownMessage(message: unknown, questions: ReadonlyMap<string, readonly 
   // The person's words Claude Code handed over mid-turn (`queuedWords`), which `normaliseMessage` drops with its reminders.
   const queued = m?.role === "user" ? queuedWords([m])?.text : undefined;
   // Claude Code's notifications beside them (`remindedNotifications`), which it drops too.
-  const reminded = m?.role === "user" ? remindedNotifications(m, position, worker).filter(fresh).map((item) => item.text).join("\n") : "";
+  const reminded = m?.role === "user" ? noteText(remindedNotifications(m, position, worker).filter(fresh)) : "";
   const cards = [carded, ...(queued ? [`The person added while you were working: ${queued}`] : []), ...(reminded ? [reminded] : [])].filter(Boolean).join("\n");
   if (!cards) return turn;
   return { role: m!.role as Turn["role"], text: turn ? `${turn.text}\n\n${cards}` : cards };
