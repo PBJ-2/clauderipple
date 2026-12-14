@@ -199,3 +199,121 @@ test("every language the dashboard speaks has the classifier rows", () => {
     for (const key of keys) assert.ok(dict[key], `${lang}: ${key}`);
   }
 });
+
+// #190: left to Claude Code, the classifier asks for `claude-sonnet-5` and takes ordinary routing, so
+// a provider whose model list carries that id, or a mapping that sends it elsewhere, also gets every
+// check with the whole session context. The page says so where that routing is set.
+type Node = { tag: string; attrs: Record<string, unknown>; children: unknown[] };
+type Follows = { provider: string; via: string } | null;
+type Page = {
+  follows: (config: unknown) => Follows;
+  panel: (config: Record<string, unknown>, name: string) => string[];
+  slots: (config: Record<string, unknown>, rows: { id: string; route: { provider: string; model: string } | null }[]) => boolean;
+};
+
+function loadFollows(): Page {
+  const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+  const block = (from: string, to: string) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start > 0 && end > start, `app.js no longer holds ${from}`);
+    return source.slice(start, end);
+  };
+  return new Function(`
+    let currentConfig = null;
+    const t = (key) => key;
+    const el = (tag, attrs, children) => ({ tag, attrs: attrs || {}, children: (children || []).filter((child) => child != null) });
+    const cell = (label, value, sub) => el("div", {}, [label, value, ...(Array.isArray(sub) ? sub : [sub])].filter(Boolean));
+    const section = (title, rows, footer, action) => el("section", {}, [title, ...rows, footer, action].filter(Boolean));
+    const modelEffortTag = () => "";
+    const modelWindowNote = () => "";
+    const openProviderForm = () => {};
+    const claudeModels = [{ id: "claude-sonnet-5", name: "Sonnet 5" }];
+    const groupedModels = () => [];
+    const nodes = { summary: { textContent: "" }, warn: { hidden: true } };
+    let rows = [];
+    const $ = (selector) => selector === "#slots-summary" ? nodes.summary : selector === "#slots-classifier-warn" ? nodes.warn : null;
+    const $all = () => rows.map((row) => ({ _get: () => row }));
+    ${block("function modelsOf(", "function safeName(")}
+    ${block("/** The two rows a setting shows", "// Claude Code refuses these")}
+    ${block("// The Claude id Claude Code's own classifier requests ask for", "// A Claude account-pool provider answers")}
+    ${block("function providerModelsPanel(", "async function saveAnthropicRotation(")}
+    ${block("function updateSlotSummary(", "// Changes save themselves")}
+    const texts = (node) => typeof node === "string" ? [] : [node.attrs.text, ...node.children.flatMap(texts)].filter((text) => typeof text === "string");
+    return {
+      follows: classifierFollowsTo,
+      panel: (config, name) => { currentConfig = config; return texts(providerModelsPanel(name, config.providers[name])); },
+      slots: (config, next) => { currentConfig = config; rows = next; updateSlotSummary(); return !nodes.warn.hidden; },
+    };
+  `)() as Page;
+}
+
+const sonnet5 = "claude-sonnet-5";
+const followProviders = {
+  deepseek: { type: "anthropic-compatible", url: "http://127.0.0.1:8789", models: [{ id: sonnet5 }, { id: "deepseek-v4-pro" }] },
+  claude: { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: sonnet5 }] },
+  chatgpt: { type: "chatgpt" },
+} satisfies Config["providers"];
+const WARNING = "providers.classifierFollows";
+
+test("a non-Claude provider listing claude-sonnet-5 warns that Auto mode's checks go there too", () => {
+  const page = loadFollows();
+  const config = { providers: { deepseek: followProviders.deepseek, chatgpt: followProviders.chatgpt } };
+  assert.deepEqual(page.follows(config), { provider: "deepseek", via: "list" });
+  assert.equal(page.panel(config, "deepseek").filter((text) => text === WARNING).length, 1, "one warning, on the Sonnet 5 row");
+  const dated = { providers: { deepseek: { ...followProviders.deepseek, models: [{ id: "claude-sonnet-5-20260301" }] } } };
+  assert.ok(page.panel(dated, "deepseek").includes(WARNING), "a dated id routes the undated request too (targets.ts rawDeclaredBy)");
+});
+
+test("the warning is hidden once a classifier target answers every check", () => {
+  const page = loadFollows();
+  const base = { providers: { deepseek: followProviders.deepseek, chatgpt: followProviders.chatgpt } };
+  const set = { ...base, autoModeClassifier: { provider: "chatgpt", model: "gpt-6-luna" } };
+  assert.equal(page.follows(set), null);
+  assert.ok(!page.panel(set, "deepseek").includes(WARNING));
+  // One side still left to Claude Code keeps taking ordinary routing, so the warning stays.
+  for (const partial of [{ stage1: { provider: "chatgpt", model: "gpt-6-luna" } }, { provider: "chatgpt", model: "gpt-6-luna", stage1: "native" }]) {
+    assert.ok(page.panel({ ...base, autoModeClassifier: partial }, "deepseek").includes(WARNING), JSON.stringify(partial));
+  }
+});
+
+test("the warning is hidden for a Claude provider and where no Claude classifier id is listed", () => {
+  const page = loadFollows();
+  const claudeOnly = { providers: { claude: followProviders.claude } };
+  assert.equal(page.follows(claudeOnly), null);
+  assert.ok(!page.panel(claudeOnly, "claude").includes(WARNING), "a Claude provider answers with Claude, where the check goes anyway");
+  const noSonnet = { providers: { deepseek: { ...followProviders.deepseek, models: [{ id: "deepseek-v4-pro" }, { id: "claude-sonnet-5-5" }] } } };
+  assert.equal(page.follows(noSonnet), null);
+  assert.ok(!page.panel(noSonnet, "deepseek").includes(WARNING), "only the id the classifier asks for routes the check");
+  // A mapping decides before any model list does, so the list's provider no longer gets the checks.
+  const mapped = { providers: { deepseek: followProviders.deepseek, chatgpt: followProviders.chatgpt }, routes: { [sonnet5]: { provider: "chatgpt", model: "gpt-6-luna" } } };
+  assert.ok(!page.panel(mapped, "deepseek").includes(WARNING));
+});
+
+test("Model mapping warns while Sonnet 5 is mapped to another provider", () => {
+  const page = loadFollows();
+  const config = { providers: { deepseek: { ...followProviders.deepseek, models: [{ id: "deepseek-v4-pro" }] }, claude: followProviders.claude } };
+  assert.equal(page.slots(config, [{ id: sonnet5, route: { provider: "deepseek", model: "deepseek-v4-pro" } }]), true);
+  assert.equal(page.slots(config, [{ id: sonnet5, route: null }]), false, "passed through to Claude");
+  assert.equal(page.slots(config, [{ id: "claude-opus-5", route: { provider: "deepseek", model: "deepseek-v4-pro" } }]), false, "another Claude model");
+  assert.equal(page.slots(config, [{ id: sonnet5, route: { provider: "claude", model: sonnet5 } }]), false, "a Claude provider");
+  assert.equal(page.slots({ ...config, autoModeClassifier: { provider: "claude", model: "claude-haiku-5-5" } }, [{ id: sonnet5, route: { provider: "deepseek", model: "deepseek-v4-pro" } }]), false, "a classifier target is set");
+});
+
+test("the page's reading of where a check goes matches the router's", async () => {
+  const { decide } = await import("../src/routing.ts");
+  const page = loadFollows();
+  const cases: [string, Partial<Config>][] = [
+    ["listed by DeepSeek", { providers: { deepseek: followProviders.deepseek } }],
+    ["listed by DeepSeek and a Claude pool", { providers: followProviders }],
+    ["mapped to DeepSeek", { providers: followProviders, routes: { [sonnet5]: { provider: "deepseek", model: "deepseek-v4-pro" } } }],
+    ["a prefix rule to ChatGPT", { providers: followProviders, direct: [{ prefix: "claude-sonnet", provider: "chatgpt" }] }],
+    ["nothing routes it", { providers: { chatgpt: followProviders.chatgpt } }],
+    ["a classifier target", { providers: followProviders, autoModeClassifier: { provider: "chatgpt", model: "gpt-6-luna" } }],
+  ];
+  for (const [name, part] of cases) {
+    const cfg = { ...DEFAULTS, ...part } as Config;
+    const route = decide(sonnet5, { messages: [] }, cfg, "auto-mode-classifier", true).route;
+    const routerSays = route && !part.autoModeClassifier && cfg.providers[route.provider]?.type !== "anthropic" ? route.provider : null;
+    assert.equal(page.follows(cfg)?.provider ?? null, routerSays, name);
+  }
+});

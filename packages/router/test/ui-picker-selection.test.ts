@@ -846,6 +846,8 @@ test('a model with no known window says so on its provider, naming the fallback 
   const panel = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: { autoCompactWindow: 258400 } }, pickerContextWindows = { windows: {}, catalogWindows: { 'gpt-6.1-sol': 475000 } };
     const formatNumber = value => value.toLocaleString('en-US');
+    // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
+    const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
     ${block('function providerModelsPanel(', 'async function saveAnthropicRotation(')}
     return providerModelsPanel;
@@ -875,6 +877,8 @@ test('a model with no known window says so on its provider, naming the fallback 
   const bare = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: {} }, pickerContextWindows = { windows: {}, catalogWindows: {} };
     const formatNumber = value => value.toLocaleString('en-US');
+    // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
+    const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
     ${block('function providerModelsPanel(', 'async function saveAnthropicRotation(')}
     return providerModelsPanel;
@@ -902,6 +906,8 @@ test('a native Claude model on a Claude Code provider takes its window from the 
   const panel = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: { autoCompactWindow: 200000 } }, pickerContextWindows = { windows: { 'claude-mythos-5-2': 1000000, 'claude-haiku-4-5': 200000 }, catalogWindows: {} };
     const formatNumber = value => value.toLocaleString('en-US');
+    // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
+    const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
     ${block('function providerModelsPanel(', 'async function saveAnthropicRotation(')}
     return providerModelsPanel;

@@ -414,7 +414,11 @@ function showView(name) {
   if (name === "phone") queueMicrotask(() => void loadPhone());
   if (name === "mac") queueMicrotask(() => void loadMac());
   if (name === "slots" && !slotsLoaded) void loadSlots();
+  // A page already drawn redraws its classifier note: the Clients page may have set a classifier,
+  // or a mapping may have taken `claude-sonnet-5`, since it was drawn (#190).
+  else if (name === "slots" && currentConfig) updateSlotSummary();
   if (name === "providers" && !providersLoaded) void loadProviders();
+  else if (name === "providers" && currentConfig && providerDetailTab === "models") renderProviderDetail();
   if (name === "clients" && !clientsLoaded) void openClients();
   if (name === "logs") queueMicrotask(() => void refreshRequests());
   // Read again on every visit: the bar's ⚙ panel saves the same settings.
@@ -1970,6 +1974,40 @@ function classifierWithout(settings, provider) {
 // stage on them (CLI 2.1.310; measured for Sonnet 5.5, ARCHITECTURE §2). They answer the first.
 const CLASSIFIER_REFUSES_STAGE2 = new Set(["claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5"]);
 
+// The Claude id Claude Code's own classifier requests ask for when nothing pins another: the CLI
+// (2.1.339) falls back to "the Sonnet 5 default", and every `auto-mode-classifier` request in
+// requests.jsonl asked for it (2026-12-14, #190).
+const CLASSIFIER_ASKS = "claude-sonnet-5";
+
+/**
+ * Where ordinary routing sends those requests when it is not Claude: `{ provider, via }`, with `via`
+ * the rule that decided ("rule" for a prefix rule, "mapping", or "list" for a provider's model list),
+ * or null. Null too when both classifier rows have a target, since then the setting answers every
+ * classifier request before routing does. The same order as routing.ts `decide`: a prefix rule, a
+ * mapping, then the one provider whose list carries the id (`bareOwners`: a metered provider stands
+ * back from a plan, and two owners route nowhere). #190: a session moved onto DeepSeek by mapping
+ * `claude-sonnet-5` sent every check, with the whole session context, there as well.
+ */
+function classifierFollowsTo(config) {
+  const rows = classifierRowsOf(config && config.autoModeClassifier);
+  if (!config || (rows.first && rows.rest)) return null;
+  const providers = config.providers || {};
+  const undated = (id) => String(id).replace(/-\d{8}$/, "");
+  const rule = (config.direct || []).find((entry) => CLASSIFIER_ASKS.startsWith(entry.prefix));
+  const route = (config.routes || {})[CLASSIFIER_ASKS];
+  let found = rule ? { provider: rule.provider, via: "rule" } : route ? { provider: route.provider, via: "mapping" } : null;
+  if (!found) {
+    const owners = Object.keys(providers).filter((name) => modelsOf(providers[name]).some((model) => undated(model.id) === CLASSIFIER_ASKS));
+    const metered = (provider) => provider.type === "anthropic" ? provider.auth === "api-key" : provider.type === "openai-compatible" && provider.preset === "openai";
+    const plan = owners.filter((name) => !metered(providers[name]));
+    const chosen = plan.length ? plan : owners.filter((name) => providers[name].type !== "anthropic");
+    if (chosen.length === 1) found = { provider: chosen[0], via: "list" };
+  }
+  const provider = found && providers[found.provider];
+  // A Claude provider answers with Claude, which is where the check would go anyway.
+  return provider && provider.type !== "anthropic" ? found : null;
+}
+
 // A Claude account-pool provider answers with whatever the signed-in account can use, so one without
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
@@ -3067,6 +3105,13 @@ function updateSlotSummary() {
     return `${labelOf(source || { id: item.id })} → ${labelOf(target || { id: item.route.model })}${item.effort ? ` (${item.effort})` : ""}`;
   });
   $("#slots-summary").textContent = summaries.length ? summaries.join(" · ") : t("slots.noChanges");
+  // Read from the rows as they stand, so the note follows a choice before it is saved (#190).
+  const warn = $("#slots-classifier-warn");
+  if (warn && currentConfig) {
+    const routes = Object.fromEntries($all("#slots-list .map-row").map((row) => row._get()).filter((item) => item.route).map((item) => [item.id, item.route]));
+    const follows = classifierFollowsTo({ ...currentConfig, routes });
+    warn.hidden = !(follows && follows.via === "mapping");
+  }
 }
 // Changes save themselves (debounced); there is no Save button. `slotsStatus` shows saving/saved/error.
 let slotsSaveTimer = null;
@@ -3524,14 +3569,19 @@ function refreshProviderUsage() {
 function providerModelsPanel(name, provider) {
   const models = modelsOf(provider);
   const edit = el("button", { class: "btn secondary compact", type: "button", text: t("common.edit"), onclick: () => openProviderForm({ name, provider }) });
+  // This list, not a rule, is what routes Claude Code's own classifier id here (#190).
+  const follows = classifierFollowsTo(currentConfig);
+  const checksHere = Boolean(follows && follows.via === "list" && follows.provider === name);
   return el("div", { class: "provider-panel" }, [
     section(t("providers.selectedModels"), models.length
       ? models.map((model) => {
           const tag = modelEffortTag(model);
           const note = modelWindowNote(model, provider);
+          const checks = checksHere && String(model.id).replace(/-\d{8}$/, "") === CLASSIFIER_ASKS;
           return cell(labelOf(model), tag ? el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag }) : null, [
             el("span", { class: "cell-sub mono", text: model.id }),
             note ? el("span", { class: "cell-sub warn-text", text: note }) : null,
+            checks ? el("span", { class: "cell-sub warn-text", text: t("providers.classifierFollows") }) : null,
           ], "provider-model-row");
         })
       : [el("div", { class: "cell-note", text: t("providers.noModels") })], t("providers.modelsHelp"), edit),
