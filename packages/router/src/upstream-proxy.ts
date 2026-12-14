@@ -1,9 +1,13 @@
+import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
+
 // Which proxy, if any, the router's own outbound connections go through.
 //
 // Where a network refuses a direct connection to the upstream (a region block, a corporate
 // gateway), the router has to leave through the same proxy the rest of the machine uses. The
-// address is never fixed here: the saved `upstreamProxy` wins, then the standard proxy variables
-// of the process, and with neither the connection is direct.
+// address is never fixed here: the saved `upstreamProxy`, else, only when the process opts in with
+// CLAUDERIPPLE_PROXY_FROM_ENV=1, its standard proxy variables; with neither the connection is direct.
+// The variables are not read by default: a proxy program that is later closed would then take every
+// upstream connection down with it, with the network itself perfectly fine.
 
 /** What Node's `proxyEnv` agent option reads. */
 export type UpstreamProxyEnv = { HTTP_PROXY?: string; HTTPS_PROXY?: string; NO_PROXY?: string };
@@ -32,7 +36,8 @@ export function parseProxyUrl(value: string): { ok: true; url: URL } | { ok: fal
   return { ok: true, url };
 }
 
-function isLoopbackHost(hostname: string): boolean {
+/** Any 127.x.x.x, localhost or ::1: this machine itself. NO_PROXY cannot say "all of 127/8", so callers check this. */
+export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   return LOOPBACK_HOSTS.includes(host) || host.startsWith("127.");
 }
@@ -57,8 +62,9 @@ export function upstreamProxyEnv(configured: string | undefined, env: NodeJS.Pro
     const parsed = parseProxyUrl(value);
     return parsed.ok && !pointsAtSelf(parsed.url, selfPorts) ? value : undefined;
   };
-  const https = usable(configured) ?? usable(envValue(env, "HTTPS_PROXY")) ?? usable(envValue(env, "ALL_PROXY"));
-  const http = usable(configured) ?? usable(envValue(env, "HTTP_PROXY")) ?? usable(envValue(env, "ALL_PROXY"));
+  const fromEnv = ["1", "true"].includes(envValue(env, "CLAUDERIPPLE_PROXY_FROM_ENV")?.toLowerCase() ?? "");
+  const https = usable(configured) ?? (fromEnv ? usable(envValue(env, "HTTPS_PROXY")) ?? usable(envValue(env, "ALL_PROXY")) : undefined);
+  const http = usable(configured) ?? (fromEnv ? usable(envValue(env, "HTTP_PROXY")) ?? usable(envValue(env, "ALL_PROXY")) : undefined);
   if (!https && !http) return undefined;
   const bypass = [...(envValue(env, "NO_PROXY")?.split(",").map((part) => part.trim()).filter(Boolean) ?? []), ...LOOPBACK_HOSTS];
   return {
@@ -79,4 +85,41 @@ const MAX_SOCKETS = 64;
 /** Keep-alive agent options for the router's outbound connections. */
 export function agentOptions(proxy: UpstreamProxyEnv | undefined): { keepAlive: true; maxSockets: number; proxyEnv?: UpstreamProxyEnv } {
   return { keepAlive: true, maxSockets: MAX_SOCKETS, ...(proxy ? { proxyEnv: proxy } : {}) };
+}
+
+/**
+ * True when `e` is a failure to reach the proxy itself rather than the upstream behind it: the
+ * socket error carries the port it dialled, and that is the proxy's. Such an error says nothing
+ * about whether the upstream is stuck, so it must not count toward the router's health verdict.
+ */
+export function isProxyConnectError(e: unknown, proxy: UpstreamProxyEnv | undefined): boolean {
+  if (!proxy) return false;
+  const { port } = e as { port?: unknown };
+  if (typeof port !== "number") return false;
+  return [proxy.HTTPS_PROXY, proxy.HTTP_PROXY].some((value) => {
+    const parsed = value ? parseProxyUrl(value) : undefined;
+    return parsed?.ok === true && port === Number(parsed.url.port || (parsed.url.protocol === "https:" ? 443 : 80));
+  });
+}
+
+const dispatchers = new Map<string, EnvHttpProxyAgent>();
+
+/**
+ * `fetch` for the calls that are not made on one of the router's agents (a provider's connection
+ * test, a model list): through the same proxy as the traffic they test, so a green test means the
+ * real path works. Plain global `fetch` when there is no proxy.
+ */
+export function fetchVia(proxy: UpstreamProxyEnv | undefined, url: string, init: RequestInit): Promise<Response> {
+  if (!proxy || isLoopbackHost(new URL(url).hostname)) return fetch(url, init);
+  const key = proxyKey(proxy);
+  let dispatcher = dispatchers.get(key);
+  if (!dispatcher) {
+    dispatcher = new EnvHttpProxyAgent({
+      ...(proxy.HTTP_PROXY ? { httpProxy: proxy.HTTP_PROXY } : {}),
+      ...(proxy.HTTPS_PROXY ? { httpsProxy: proxy.HTTPS_PROXY } : {}),
+      ...(proxy.NO_PROXY ? { noProxy: proxy.NO_PROXY } : {}),
+    });
+    dispatchers.set(key, dispatcher);
+  }
+  return undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
 }

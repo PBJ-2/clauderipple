@@ -35,6 +35,21 @@ export function parseConnectionState(output: string): ConnectionState | null {
   }
 }
 
+/**
+ * `direct on|off --json`'s last line. The CLI exits 0 even when it declines to switch (another
+ * proxy is set, no snapshot to restore), so the exit code alone cannot say whether Claude moved.
+ * Null for any other output: the caller then goes by the exit code, as before.
+ */
+export function parseDirectResult(output: string): { ok: boolean; detail: string; changed: boolean } | null {
+  try {
+    const r = JSON.parse(output.trim().split("\n").pop() ?? "") as { ok?: unknown; detail?: unknown; changed?: unknown } | null;
+    if (!r || typeof r.ok !== "boolean") return null;
+    return { ok: r.ok, detail: typeof r.detail === "string" ? r.detail : "", changed: r.changed !== false };
+  } catch {
+    return null;
+  }
+}
+
 /** paths.json is written by install; a checkout has no such file. */
 function cliInvocation(): { node: string; cli: string; env: NodeJS.ProcessEnv } {
   let node = process.execPath;

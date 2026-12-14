@@ -173,8 +173,10 @@ Say so in `config.json` (`clauderipple config` prints its path) and restart:
 
 The router then reaches `api.anthropic.com`, and the providers it connects to itself, through
 that `http://` or `https://` proxy; loopback and your `NO_PROXY` entries are never proxied. Without
-the setting it uses the `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` of its own process, which a
-router started by launchd or systemd does not inherit from your shell, so write it in the file.
+the setting the connection is direct: the `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` of the router's
+process are read only when it is started with `CLAUDERIPPLE_PROXY_FROM_ENV=1` (a closed proxy program
+would otherwise take every upstream connection down with it). A router started by launchd or systemd
+does not inherit your shell's variables anyway, so write the setting in the file.
 A proxy that points at the router itself is ignored, and a `socks5://` one is not supported.
 Providers that call `fetch` directly (ChatGPT, for one) and the OpenAI ingress do not use it.
 A network that answers `403 Request not allowed` to a direct connection is the usual reason.

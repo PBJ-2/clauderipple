@@ -64,8 +64,8 @@ import { guardDir } from "./providers/antigravity-cli/guard.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
-import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
-import { agentOptions, proxyKey, upstreamProxyEnv, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { adminPort, outboundProxy, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
+import { agentOptions, isLoopbackHost, isProxyConnectError, proxyKey, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -383,9 +383,7 @@ export class Proxy {
   }
   /** The proxy this router's own outbound connections go through now (see upstream-proxy.ts). */
   private outboundProxy(): UpstreamProxyEnv | undefined {
-    const cfg = this.deps.config();
-    const own = [cfg.listen.port, cfg.listen.openaiPort ?? cfg.listen.port + 2, adminPort(cfg)];
-    return upstreamProxyEnv(cfg.upstreamProxy, process.env, own);
+    return outboundProxy(this.deps.config());
   }
   private readonly providerAgents = new Map<string, http.Agent | https.Agent>();
   private readonly chatgptAdapters = new Map<string, { key: string; adapter: ChatGptAdapter }>();
@@ -2459,7 +2457,7 @@ export class Proxy {
             protocol,
             host: u.hostname,
             port: Number(u.port) || (protocol === "https:" ? 443 : 80),
-            agent: this.agentFor(route.provider, protocol),
+            agent: this.agentFor(route.provider, protocol, u.hostname),
             // The caller's own User-Agent is forwarded as it is. Only a caller that sends none gets the
             // preset's default (issue #132); a User-Agent the provider's headers set wins over both.
             extraHeaders: req.headers["user-agent"] === undefined ? withDefaultUserAgent(keyedHeaders, presetUserAgent(provider.preset)) : keyedHeaders,
@@ -2705,7 +2703,9 @@ export class Proxy {
         // Our own abort is neither a stuck router nor a failed credential. The close
         // handler records it; do not count the ECONNRESET that destroy() caused.
         if (clientAborted) return;
-        if (target.host === cfg.upstream) this.deps.health.failure(e);
+        // A dead proxy is not a stuck upstream: the connectivity check goes round the proxy, finds the
+        // network fine, and would take the whole router down for it.
+        if (target.host === cfg.upstream && !isProxyConnectError(e, this.outboundProxy())) this.deps.health.failure(e);
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
         if (penalised) this.pool.penalise(penalised.provider, penalised.id, 0);
@@ -3571,8 +3571,9 @@ export class Proxy {
     return out;
   }
 
-  private agentFor(provider: string, protocol: "http:" | "https:"): http.Agent | https.Agent {
-    const proxy = this.outboundProxy();
+  private agentFor(provider: string, protocol: "http:" | "https:", host?: string): http.Agent | https.Agent {
+    // This machine is never reached through a proxy; NO_PROXY cannot spell out all of 127/8.
+    const proxy = host && isLoopbackHost(host) ? undefined : this.outboundProxy();
     const key = `${provider}|${protocol}|${proxyKey(proxy)}`;
     let a = this.providerAgents.get(key);
     if (!a) {

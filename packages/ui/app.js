@@ -2206,7 +2206,7 @@ const FRESH_TRAFFIC_MS = 2 * 60 * 1000;
  * settings files say (configured: "ripple" | "direct" | "mixed", with a text) and what a probe and
  * the router's own counters show right now (probe: the /api/connection-probe answer, or null).
  */
-function connEffectLines(configured, probe) {
+function connEffectLines(configured, probe, switchedAt) {
   const lines = [];
   if (probe === undefined) lines.push(t("conn.fx.probing"));
   else if (!probe) lines.push(t("conn.fx.unknown"));
@@ -2215,32 +2215,46 @@ function connEffectLines(configured, probe) {
     if (configured !== "direct") lines.push(probe.ok ? t("conn.fx.probeOk", { ms: probe.ms }) : t("conn.fx.probeFail", { detail: probe.detail }));
     const ago = agoText(probe.lastRequestAt);
     if (!ago) lines.push(t(configured === "direct" ? "conn.fx.noneDirect" : "conn.fx.none"));
-    else if (configured === "direct" && Date.now() - probe.lastRequestAt < FRESH_TRAFFIC_MS) lines.push(t("conn.fx.stillRouted", { ago }));
+    else if (configured === "direct" && Date.now() - probe.lastRequestAt < FRESH_TRAFFIC_MS && !(switchedAt && probe.lastRequestAt < switchedAt)) lines.push(t("conn.fx.stillRouted", { ago }));
     else lines.push(t("conn.fx.seen", { ago }));
   }
   return lines;
 }
-function connFacts(configText, configured, probe) {
+function connFacts(configText, configured, probe, switchedAt) {
   const block = (title, lines) => el("div", { class: "cell" }, [el("div", { class: "cell-text" }, [el("strong", { text: title }), ...lines.map((line) => el("span", { class: "cell-sub", text: line }))])]);
-  return [block(t("conn.fx.cfgTitle"), [configText]), block(t("conn.fx.fxTitle"), connEffectLines(configured, probe))];
+  return [block(t("conn.fx.cfgTitle"), [configText]), block(t("conn.fx.fxTitle"), connEffectLines(configured, probe, switchedAt))];
 }
 /** The Status tile: two labelled facts under one badge that follows only the one that was observed. */
 function renderConnTile() {
   const tile = $("#health-desktop");
   if (!tile || !status) return;
-  const configured = status.settings.pointsAtRouter ? "ripple" : "direct";
+  // Claude Code's HTTPS_PROXY alone cannot tell "mixed" (Desktop on the picker, Code direct) from
+  // direct, so the tile follows the connection state the clients card reads, once it has it.
+  const configured = directState ? directState.mode : status.settings.pointsAtRouter ? "ripple" : "direct";
   const draw = () => {
     const probe = connProbe;
     const kind = configured === "direct" ? badge("", t("conn.fx.badgeDirect")) : probe === undefined ? badge("warn", t("conn.fx.probing")) : probe && probe.ok ? badge("ok", t("conn.fx.badgeOk")) : badge("bad", t("conn.fx.badgeBad"));
+    const cfgText = configured === "mixed" ? t("conn.fx.cfgMixed", { desktop: connRoute(directState.desktop), cli: connRoute(directState.cli) }) : t(configured === "ripple" ? "conn.fx.cfgRipple" : "conn.fx.cfgDirect");
     const fact = (title, lines) => el("p", { class: "stat-sub" }, [el("strong", { text: title }), ...lines.flatMap((line) => [el("br"), el("span", { text: line })])]);
     tile.replaceChildren(
       el("div", { class: "stat-value" }, [kind]),
-      fact(t("conn.fx.cfgTitle"), [t(configured === "ripple" ? "conn.fx.cfgRipple" : "conn.fx.cfgDirect")]),
-      fact(t("conn.fx.fxTitle"), connEffectLines(configured, probe)),
+      fact(t("conn.fx.cfgTitle"), [cfgText]),
+      fact(t("conn.fx.fxTitle"), connEffectLines(configured, probe, directState && directState.switchedAt)),
     );
   };
   draw();
-  void loadConnProbe(configured === "ripple").then(draw);
+  void loadConnProbe(configured !== "direct").then(draw);
+  void refreshConnMode(draw);
+}
+/** The tile's mode comes from the doctor, which is a CLI run: asked at most every 30 s, not on every 5 s refresh. */
+let connModeAt = 0;
+async function refreshConnMode(draw) {
+  if (directBusy || Date.now() - connModeAt < 30_000) return;
+  connModeAt = Date.now();
+  const before = directState && directState.mode;
+  try { directState = await api("/api/direct"); } catch { return; }
+  if (!directState || directState.mode !== before) renderConnTile();
+  else draw();
 }
 async function loadConnProbe(chain = true) {
   try { connProbe = await api(chain ? "/api/connection-probe" : "/api/connection-probe?chain=0"); } catch { connProbe = null; }
@@ -2263,7 +2277,7 @@ function renderDirect() {
     : mode === "mixed" ? t("conn.mixedBody", { desktop: connRoute(directState.desktop), cli: connRoute(directState.cli) })
     : t("conn.directOnHint");
   const cfgText = mode === "direct" ? t("conn.fx.cfgDirect") : mode === "mixed" ? t("conn.fx.cfgMixed", { desktop: connRoute(directState.desktop), cli: connRoute(directState.cli) }) : t("conn.fx.cfgRipple");
-  $("#client-direct-facts").replaceChildren(...connFacts(cfgText, mode, connProbe));
+  $("#client-direct-facts").replaceChildren(...connFacts(cfgText, mode, connProbe, directState.switchedAt));
   const button = (direct, primary) => el("button", {
     class: primary ? "btn" : "btn secondary", type: "button", disabled: directBusy ? "" : undefined,
     text: t(direct ? "conn.directOn" : "conn.directOff"), onclick: () => void switchDirect(direct),
@@ -2280,9 +2294,14 @@ async function switchDirect(direct) {
   directBusy = true;
   renderDirect();
   try {
-    await api("/api/direct", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
-    directSwitched = true;
-    toast(t(direct ? "conn.res.directOnOk" : "conn.res.directOffOk"));
+    const reply = await api("/api/direct", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
+    if (reply && reply.changed === false) {
+      // It ran, but Claude was not touched (nothing to switch): say that, not that it switched.
+      toast(reply.detail || t("conn.res.fail"));
+    } else {
+      directSwitched = true;
+      toast(t(direct ? "conn.res.directOnOk" : "conn.res.directOffOk"));
+    }
   } catch (error) {
     toast(t("conn.res.fail"), true, error.message);
   } finally {
@@ -2342,6 +2361,8 @@ async function toggleCodex(enabled) {
 showHealthLoading();
 void Promise.all([loadCatalogs(), refreshHealth()]);
 setInterval(refreshHealth, 5000);
+// The clients page's connection card reads the router's request counters, so it follows them too.
+setInterval(() => { if (document.visibilityState === "visible" && !offline() && $("#view-clients").classList.contains("active") && !directBusy) void loadDirect(); }, 5000);
 // Status names providers by the names people know (the one the user typed, a preset's name), which only
 // the config carries; read it once here unless another page already has. refreshHealth reads it again when
 // the router's live provider list names other providers than it does.

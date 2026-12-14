@@ -35,13 +35,14 @@ import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./
 import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
 import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
 import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
-import { runCli, startCliDetached, parseUpdateCheck, parseConnectionState, type DetachedCli } from "./cli-control.ts";
+import { runCli, startCliDetached, parseUpdateCheck, parseConnectionState, parseDirectResult, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
 import { fileURLToPath } from "node:url";
 import type { Config, Provider, ProviderCredential, ProviderModel } from "./config.ts";
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
-import { adminPort, headerValueProblem, homeDir, searchProviderFor, ssidProblem, validate } from "./config.ts";
+import { fetchVia, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { adminPort, headerValueProblem, homeDir, outboundProxy, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
 import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
@@ -1809,8 +1810,11 @@ function withPresetOverrides(models: ModelEntry[], presetId: string | undefined)
   });
 }
 
+/** The proxy the router's own outbound traffic uses now; set by startAdmin from the live config. */
+let currentProxy: () => UpstreamProxyEnv | undefined = () => undefined;
+
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+  return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(8_000) });
 }
 
 /**
@@ -1930,7 +1934,7 @@ const MEASURE_TIMEOUT_MS = 20_000;
 const MEASURE_CONCURRENCY = 4;
 
 async function measureFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
+  return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
 }
 
 /** Drop finished jobs past their TTL. Run on each measure request, so no timer keeps the process up. */
@@ -2417,6 +2421,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
     runCli: deps.runCli ?? runCli, startCliDetached: deps.startCliDetached ?? startCliDetached,
   });
   deps = { ...deps, autoUpdater: updater };
+  currentProxy = () => outboundProxy(deps.config());
   // Every dataset the catalog loads or fetches also prices the requests from then on (prices.ts).
   const scores = new ModelScoreCatalog({ home: homeDir(), warn: message => deps.log.warn(message), onDataset: setAaPriceDataset, ...(deps.modelScoresFetch ? { fetch: deps.modelScoresFetch } : {}) });
   // Set again once the socket is bound (port 0 in tests); the Origin check below compares against it.
@@ -3806,7 +3811,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
             sendJson(res, 502, { error: "could not read the connection state", output: r.output.slice(-2000) });
             return;
           }
-          sendJson(res, 200, state);
+          // When Claude was taken off the router (the snapshot `direct on` keeps is written then): a
+          // request after that instant is from a Claude that has not been reopened, one before it is not.
+          let switchedAt: number | undefined;
+          try { switchedAt = Math.round(fs.statSync(path.join(homeDir(), "direct.json")).mtimeMs); } catch { /* no snapshot: not switched here */ }
+          sendJson(res, 200, switchedAt === undefined ? state : { ...state, switchedAt });
           return;
         }
         let body: Buffer;
@@ -3829,7 +3838,13 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         const r = await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000);
         deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
-        sendJson(res, r.ok ? 200 : 500, cliReply(r));
+        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code.
+        const verdict = r.ok ? parseDirectResult(r.output) : null;
+        if (verdict && !verdict.ok) {
+          sendJson(res, 409, { ok: false, output: r.output, error: verdict.detail || "the switch was refused" });
+          return;
+        }
+        sendJson(res, r.ok ? 200 : 500, { ...cliReply(r), ...(verdict && !verdict.changed ? { changed: false, detail: verdict.detail } : {}) });
         return;
       }
       if (pathname === "/api/update" && (method === "GET" || method === "POST")) {

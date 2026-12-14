@@ -5043,7 +5043,7 @@ test("/api/direct reads the connection state and switches it through the CLI", a
   await withAdmin(makeCfg(), async ({ port }) => {
     const read = await fetch(`${base()}:${port}/api/direct`);
     assert.equal(read.status, 200);
-    assert.deepEqual(await read.json(), { mode: "direct", desktop: "none", cli: "none" });
+    assert.deepEqual(await read.json(), { mode: "direct", desktop: "none", cli: "none" }, "no snapshot in the test home: no switch time");
     assert.deepEqual(calls.at(-1), ["doctor", "--json"]);
     for (const [direct, word] of [[true, "on"], [false, "off"]] as const) {
       const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
@@ -5052,6 +5052,15 @@ test("/api/direct reads the connection state and switches it through the CLI", a
       assert.deepEqual(calls.at(-1), ["direct", word, "--json"]);
     }
   }, { runCli });
+});
+
+test("/api/direct tells when Claude was taken off the router, from the snapshot `direct on` keeps", async () => {
+  const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  await withAdmin(makeCfg(), async ({ port }) => {
+    fs.writeFileSync(path.join(process.env.CLAUDERIPPLE_HOME!, "direct.json"), "{}");
+    const state = await (await fetch(`${base()}:${port}/api/direct`)).json() as { switchedAt?: number };
+    assert.ok(typeof state.switchedAt === "number" && Math.abs(state.switchedAt - Date.now()) < 60_000);
+  }, { runCli: async () => ({ ok: true, output: doctor }) });
 });
 
 test("/api/direct refuses a body that is not {direct: boolean}, and reports a failed switch", async () => {
@@ -5071,6 +5080,24 @@ test("/api/direct refuses a body that is not {direct: boolean}, and reports a fa
     // A doctor answer that is not the expected JSON is a bad gateway, not an empty state.
     const unreadable = await fetch(`${base()}:${port}/api/direct`);
     assert.equal(unreadable.status, 502);
+  }, { runCli });
+});
+
+test("/api/direct goes by the CLI's own verdict, since it exits 0 when it declines or has nothing to do", async () => {
+  const answers: string[] = [];
+  const runCli = async () => ({ ok: true, output: `note\n${answers.shift()}` });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const post = () => fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: false }) });
+    answers.push(JSON.stringify({ ok: false, mode: "direct", restartClaude: true, detail: "settings.json now sets another proxy" }));
+    const refused = await post();
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { error: string }).error, /another proxy/);
+    answers.push(JSON.stringify({ ok: true, mode: "direct", restartClaude: true, detail: "No direct snapshot; settings left untouched.", changed: false }));
+    const idle = await (await post()).json() as { ok: boolean; changed?: boolean; detail?: string };
+    assert.deepEqual([idle.ok, idle.changed, idle.detail], [true, false, "No direct snapshot; settings left untouched."]);
+    answers.push(JSON.stringify({ ok: true, mode: "ripple", restartClaude: true, detail: "Restored" }));
+    const done = await (await post()).json() as { ok: boolean; changed?: boolean };
+    assert.deepEqual([done.ok, done.changed], [true, undefined]);
   }, { runCli });
 });
 

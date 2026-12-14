@@ -12,7 +12,7 @@ import { tightenToOwnerOnly } from "./locked-file.ts";
 import { PRESETS } from "./presets.ts";
 import { hostProblem, portProblem } from "./remote-host.ts";
 import { ingressOnly } from "./targets.ts";
-import { parseProxyUrl } from "./upstream-proxy.ts";
+import { parseProxyUrl, upstreamProxyEnv, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 
 export type ProcessPriority = "below-normal" | "normal" | "above-normal" | "high";
 export const PROCESS_PRIORITIES: readonly ProcessPriority[] = ["below-normal", "normal", "above-normal", "high"];
@@ -745,6 +745,11 @@ export const DEFAULTS: Config = {
 
 export function adminPort(cfg: Config): number {
   return cfg.admin?.port ?? cfg.listen.port + 1;
+}
+
+/** The proxy the router's own outbound connections go through now (see upstream-proxy.ts). */
+export function outboundProxy(cfg: Config, env: NodeJS.ProcessEnv = process.env): UpstreamProxyEnv | undefined {
+  return upstreamProxyEnv(cfg.upstreamProxy, env, [cfg.listen.port, cfg.listen.openaiPort ?? cfg.listen.port + 2, adminPort(cfg)]);
 }
 
 export function homeDir(): string {

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
+import { fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
 
 const OWN = [8790, 8791, 8792];
 
@@ -22,28 +22,33 @@ test("the saved setting wins over the environment", () => {
   assert.equal(got?.HTTPS_PROXY, "http://saved.test:1");
 });
 
-test("without a saved setting the standard variables apply, lower case first", () => {
-  const got = upstreamProxyEnv(undefined, { HTTPS_PROXY: "http://upper.test:1", https_proxy: "http://lower.test:2", HTTP_PROXY: "http://plain.test:3" }, OWN);
+test("the standard variables are ignored unless the process opts in", () => {
+  assert.equal(upstreamProxyEnv(undefined, { HTTPS_PROXY: "http://env.test:2", ALL_PROXY: "http://all.test:9" }, OWN), undefined);
+  assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "0", HTTPS_PROXY: "http://env.test:2" }, OWN), undefined);
+});
+
+test("with the opt-in and no saved setting the standard variables apply, lower case first", () => {
+  const got = upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", HTTPS_PROXY: "http://upper.test:1", https_proxy: "http://lower.test:2", HTTP_PROXY: "http://plain.test:3" }, OWN);
   assert.equal(got?.HTTPS_PROXY, "http://lower.test:2");
   assert.equal(got?.HTTP_PROXY, "http://plain.test:3");
 });
 
 test("ALL_PROXY fills what the specific variables leave out", () => {
-  const got = upstreamProxyEnv(undefined, { ALL_PROXY: "http://all.test:9" }, OWN);
+  const got = upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", ALL_PROXY: "http://all.test:9" }, OWN);
   assert.equal(got?.HTTPS_PROXY, "http://all.test:9");
   assert.equal(got?.HTTP_PROXY, "http://all.test:9");
 });
 
 test("a proxy that is the router itself is ignored, so upstream traffic cannot loop", () => {
   for (const value of ["http://127.0.0.1:8790", "http://localhost:8791", "http://[::1]:8792"]) {
-    assert.equal(upstreamProxyEnv(undefined, { HTTPS_PROXY: value }, OWN), undefined, value);
+    assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", HTTPS_PROXY: value }, OWN), undefined, value);
   }
   // Another loopback port is a real local proxy (Clash and the like), not the router.
-  assert.equal(upstreamProxyEnv(undefined, { HTTPS_PROXY: "http://127.0.0.1:7000" }, OWN)?.HTTPS_PROXY, "http://127.0.0.1:7000");
+  assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", HTTPS_PROXY: "http://127.0.0.1:7000" }, OWN)?.HTTPS_PROXY, "http://127.0.0.1:7000");
 });
 
 test("a scheme the agent cannot speak is ignored rather than breaking every request", () => {
-  assert.equal(upstreamProxyEnv(undefined, { ALL_PROXY: "socks5h://127.0.0.1:1080", HTTPS_PROXY: "socks5://x:1" }, OWN), undefined);
+  assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", ALL_PROXY: "socks5h://127.0.0.1:1080", HTTPS_PROXY: "socks5://x:1" }, OWN), undefined);
 });
 
 test("loopback is always bypassed and the caller's NO_PROXY is kept", () => {
@@ -77,4 +82,38 @@ test("validate accepts an http(s) proxy and says why it refuses the rest", () =>
   assert.match(check("socks5://127.0.0.1:1080")[0] ?? "", /not supported/);
   assert.match(check("not a url")[0] ?? "", /not a URL/);
   assert.match(check(42)[0] ?? "", /must be a string/);
+});
+
+test("a failure to reach the proxy itself is told from one reaching the upstream", () => {
+  const proxy = upstreamProxyEnv("http://127.0.0.1:7897", {}, OWN);
+  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", address: "127.0.0.1", port: 7897 }, proxy), true);
+  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", address: "160.79.104.10", port: 443 }, proxy), false);
+  assert.equal(isProxyConnectError({ code: "ECONNRESET" }, proxy), false);
+  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", port: 7897 }, undefined), false);
+});
+
+test("every 127.x address counts as this machine, not just 127.0.0.1", () => {
+  for (const host of ["localhost", "127.0.0.1", "127.0.0.2", "127.1.2.3", "[::1]", "::1"]) assert.equal(isLoopbackHost(host), true, host);
+  for (const host of ["128.0.0.1", "example.com", "127.example.com"]) assert.equal(isLoopbackHost(host), host === "127.example.com", host);
+});
+
+test("fetchVia goes through the proxy, except to this machine", async () => {
+  const http = await import("node:http");
+  const seen: string[] = [];
+  // A tunnelling proxy: it is asked to CONNECT to the target; refusing is enough to see who was asked.
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket) => { seen.push(req.url ?? ""); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); });
+  const direct = http.createServer((_req, res) => res.end("direct"));
+  await Promise.all([proxy, direct].map((server) => new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok))));
+  try {
+    const port = (server: typeof proxy) => (server.address() as { port: number }).port;
+    const env = upstreamProxyEnv(`http://127.0.0.1:${port(proxy)}`, {}, OWN);
+    await assert.rejects(fetchVia(env, "http://upstream.test/path", { signal: AbortSignal.timeout(3000) }));
+    assert.deepEqual(seen, ["upstream.test:80"]);
+    const local = await (await fetchVia(env, `http://127.0.0.1:${port(direct)}/`, {})).text();
+    assert.equal(local, "direct");
+    assert.equal(seen.length, 1, "a loopback target never reaches the proxy");
+  } finally {
+    proxy.closeAllConnections(); direct.closeAllConnections(); proxy.close(); direct.close();
+  }
 });

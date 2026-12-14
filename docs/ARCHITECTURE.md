@@ -46,8 +46,10 @@ supported ladder. A saved effort level overrides the app's choice.
 **Outbound proxy (2026-12-13).** On a network that refuses a direct connection to the upstream
 (measured: `403 Request not allowed` direct, `401 x-api-key header is required` through the
 local proxy, same machine) the router's own connection has to leave through a proxy. `upstream-proxy.ts`
-decides it: the saved `upstreamProxy`, else the process's `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, else
-direct; only `http://` and `https://` proxies (Node's `proxyEnv` agent option, Node ≥ 24.5); a
+decides it: the saved `upstreamProxy`, else (only with `CLAUDERIPPLE_PROXY_FROM_ENV=1`) the process's
+`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, else direct; a failure to reach the proxy itself
+(`isProxyConnectError`) is not counted by `UpstreamHealth`, whose connectivity check goes round the
+proxy and would otherwise exit a router whose network is fine; only `http://` and `https://` proxies (Node's `proxyEnv` agent option, Node ≥ 24.5); a
 proxy that is one of the router's own listeners is ignored so upstream traffic cannot loop;
 loopback and `NO_PROXY` always bypass. It applies to the upstream agent and `Proxy.agentFor`
 only. Providers that call the global `fetch` (ChatGPT) and the OpenAI ingress's own agents do
