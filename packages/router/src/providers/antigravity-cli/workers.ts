@@ -27,6 +27,7 @@ export const WORKER_MCP_NAME = "ripple";
 export const WORKER_TOOL_SINGLE = "delegate_worker";
 export const WORKER_TOOL_PARALLEL = "delegate_workers";
 export const WORKER_TOOL_WAIT = "wait_workers";
+export const WORKER_TOOL_STOP = "stop_workers";
 
 export const WORKER_TIERS = ["light", "standard", "hard", "max"] as const;
 export type WorkerTier = (typeof WORKER_TIERS)[number];
@@ -632,6 +633,28 @@ export class WorkerBridge {
       }
       return { kind: "missing", jobId };
     });
+  }
+
+  /**
+   * agy asks to stop one of its workers (`stop_workers`). A queued or running job of `session` is cancelled
+   * through the same path a session end takes (`markCancelled`, so the mod's next poll lists it in `cancelled`
+   * and stops the agent), but nothing of it is told to agy afterwards: a job settled "cancelled" never
+   * becomes an undelivered report (`settle`), and agy asked for the stop. A finished job is left as it is.
+   * Answers at once, never waits.
+   */
+  stop(session: string, jobId: string): { kind: "stopped" } | { kind: "finished"; status: WorkerOutcomeStatus } | { kind: "missing" } {
+    const entry = this.jobs.get(jobId);
+    if (entry && entry.offer.session === session && (entry.state === "queued" || entry.state === "running")) {
+      this.markCancelled(session, jobId);
+      this.settle(entry, "cancelled", { ok: false, status: "cancelled", text: "Stopped by the main session." });
+      return { kind: "stopped" };
+    }
+    this.pruneCompleted(session, Date.now());
+    const done = this.completed.get(session)?.get(jobId);
+    if (done) return { kind: "finished", status: done.outcome.status };
+    const kept = this.undelivered.get(session)?.get(jobId);
+    if (kept) return { kind: "finished", status: kept.outcome.status };
+    return { kind: "missing" };
   }
 
   /** Mod claims a queued job before spawning its subagent. */
@@ -1266,6 +1289,7 @@ const WORKER_MCP_INSTRUCTIONS_REST = [
   "Use `delegate_workers` when running two or more independent tasks concurrently so they execute in parallel.",
   "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running after your turn ends.",
   "When a worker finishes, its report comes to you as a new message. Do not wait for it: tell the person what is under way and end your turn, or go on with other work that does not need the report.",
+  "Use `stop_workers` with their `job_id`s to stop workers you started when the person asks or their work is no longer needed; a stopped worker's report does not come.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
   "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
@@ -1310,6 +1334,23 @@ const WORKER_MCP_TOOLS = [
         },
       },
       required: ["workers"],
+    },
+  },
+  {
+    name: WORKER_TOOL_STOP,
+    description: "Stop background workers you started, by job_id, when the person asks or their work is no longer needed. Answers at once. A stopped worker's report does not come.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_PARALLEL_WORKERS,
+          items: { type: "string" },
+          description: "The job_ids of the workers to stop.",
+        },
+      },
+      required: ["job_ids"],
     },
   },
 ] as const;
@@ -1545,6 +1586,31 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
           const turn = currentTurn;
           const waitSignal = turn ? AbortSignal.any([httpClosed.signal, turn.signal]) : httpClosed.signal;
 
+          if (name === WORKER_TOOL_STOP) {
+            const rawIds = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>).job_ids : undefined;
+            if (!Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > MAX_PARALLEL_WORKERS) {
+              send({ error: { code: -32602, message: `\`job_ids\` must be an array of 1-${MAX_PARALLEL_WORKERS} strings.` } });
+              return;
+            }
+            const jobIds: string[] = [];
+            for (let i = 0; i < rawIds.length; i++) {
+              const id = typeof rawIds[i] === "string" ? rawIds[i].trim() : "";
+              if (!id || id.length > 80) {
+                send({ error: { code: -32602, message: `job_ids[${i}] must be a non-empty string.` } });
+                return;
+              }
+              if (!jobIds.includes(id)) jobIds.push(id);
+            }
+            const lines = jobIds.map((id) => {
+              const result = bridge.stop(session, id);
+              if (result.kind === "stopped") return `${id}: stopped. Its report will not come.`;
+              if (result.kind === "finished") return `${id}: already finished (${result.status}); nothing to stop.`;
+              return `${id}: not found (not a worker of this session, or too old).`;
+            });
+            send({ result: { content: [{ type: "text", text: lines.join("\n") }], isError: false } });
+            return;
+          }
+
           if (name === WORKER_TOOL_WAIT) {
             const rawIds = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>).job_ids : undefined;
             if (!Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > MAX_PARALLEL_WORKERS) {
@@ -1673,7 +1739,7 @@ export async function openWorkerMcp(options: { bridge: WorkerBridge; session: st
   };
 }
 
-const WORKER_TOOL_NAMES = new Set<string>([WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT]);
+const WORKER_TOOL_NAMES = new Set<string>([WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, WORKER_TOOL_STOP]);
 
 /** Whether an `agy` permission request is for ClaudeRipple's own worker MCP tool. */
 export function isWorkerMcpPermission(request: RequestPermissionRequest): boolean {

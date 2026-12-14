@@ -58,7 +58,7 @@ export { AgyPool } from "./pool.ts";
 export { AgentProgress, stepLine, type LiveStep, type StepInfo } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 export { agyConversationsDir, type AgyCall } from "./generations.ts";
-export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, workersFile, workerNotice, noticeIn, NOTICE_TAG, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, DEFAULT_MCP_WAIT_MS, DEFAULT_DELEGATE_WAIT_MS, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions, type WorkerWaitResult } from "./workers.ts";
+export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, workersFile, workerNotice, noticeIn, NOTICE_TAG, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, WORKER_TOOL_STOP, DEFAULT_MCP_WAIT_MS, DEFAULT_DELEGATE_WAIT_MS, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions, type WorkerWaitResult } from "./workers.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
 

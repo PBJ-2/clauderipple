@@ -211,7 +211,7 @@ test("delegate in a main session: the response ends on Claude Code's own Agent c
     const rest = await serve(r.adapter, request(cwd, history));
     assert.equal(rest.status, 200);
     const said = answer(rest.text);
-    assert.match(said, /^tools=delegate_worker,delegate_workers isError=false :: \[UI check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)\nStarted in the background\. Its report will come to you as a new message when it finishes\.\n\n---\n\n\[API check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)/);
+    assert.match(said, /^tools=delegate_worker,delegate_workers,stop_workers isError=false :: \[UI check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)\nStarted in the background\. Its report will come to you as a new message when it finishes\.\n\n---\n\n\[API check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)/);
     assert.match(said, /end your turn now/);
     assert.equal(stopReason(rest.text), "end_turn");
     assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
@@ -316,7 +316,7 @@ test("an Agent call Claude Code refused is told to agy as not started, in the ro
     const card = await serve(r.adapter, request(cwd, first));
     const [use] = toolUses(card.text);
     const rest = await serve(r.adapter, request(cwd, [...first, cardMessage(card.text), results([{ id: use!.id, text: "<tool_use_error>Agent type 'ripple:auto' not found. Available agents: general-purpose</tool_use_error>", isError: true }])]));
-    assert.equal(answer(rest.text), "tools=delegate_worker,delegate_workers isError=true :: [Review patch] (status: failed)\nThe app could not start this worker: the kind of worker it needs is not available in the app right now.");    assert.equal(stopReason(rest.text), "end_turn");
+    assert.equal(answer(rest.text), "tools=delegate_worker,delegate_workers,stop_workers isError=true :: [Review patch] (status: failed)\nThe app could not start this worker: the kind of worker it needs is not available in the app right now.");    assert.equal(stopReason(rest.text), "end_turn");
     // A refused call is no worker of agy's: a notification naming it is not told as one.
     assert.equal(r.bridge.launchedWorker("s-launch", { toolUseId: use!.id }), undefined);
   } finally {

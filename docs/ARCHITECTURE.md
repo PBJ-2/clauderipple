@@ -3256,6 +3256,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     was never tried again); a retry kept for a key the router no longer offers (its reports went by a steer
     or a wait, or are offered under a new key) is dropped at the next poll (`offered`; red-team round 2,
     2026-12-11: one such retry kept the idle poll running every second for ever).
+    **`stop_workers` (2026-12-14).** agy had no way to stop a worker it started: an agy session handed
+    off saying it could not stop `wk_539bee018de68b79` and the person had to do it in the ClaudeRipple
+    screen, though the cancel path (`markCancelled` + `settle(…, "cancelled")`, the mod's poll `cancelled`
+    ids → `stopBridgedWorker`/`TaskStop`) already existed end to end. The tool takes `job_ids` (1 to 8),
+    answers at once with one line per id and never waits: `WorkerBridge.stop` cancels a queued or running
+    job of *this* session ("Stopped by the main session."), says "already finished (<status>)" for a
+    finished one, and "not found" for an unknown id or another session's. The mod stops a running worker
+    (claimed, agent id known) as it stops a queued one: `rec.agentId` → `TaskStop`, and its late report
+    is dropped (`cancelled`). A job settled `cancelled` never becomes an undelivered report (`settle` adds
+    only `done` ones), so no notice or steer comes to agy for a stop it asked for, and the worker's late
+    report is refused (`complete` on a job no longer live, 409). It never stops a worker of another
+    session, never touches agy's own subagents, never waits, and a session's end keeps cancelling as before.
     **Accepted is not read (red-team round 2, 2026-12-11).** The engine accepting the submit means it holds
     it — queued behind a running turn, or starting one — and an Esc before it runs drops it from the queue.
     When acceptance counted as delivery, such a notification was marked `submitted` and never offered or

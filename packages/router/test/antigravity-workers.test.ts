@@ -325,7 +325,7 @@ test("AntigravityAgentAdapter delegates single + parallel workers across warm tu
     const t1 = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-main" } });
     assert.equal(t1.outcome.status, 200);
     // `wait_workers` is no longer offered (2026-12-11): agy ends its turn and hears reports as messages.
-    assert.match(t1.text, /tools=delegate_worker,delegate_workers /);
+    assert.match(t1.text, /tools=delegate_worker,delegate_workers,stop_workers /);
     assert.match(t1.text, /REPORT\(Review patch\|standard\|review\)/);
 
     // Turn 2: warm session reuse -> delegate_workers runs 2 jobs concurrently in one poll batch
@@ -949,7 +949,7 @@ test("openWorkerMcp returns running job_ids at waitMs; a legacy wait_workers ans
 
     // `wait_workers` is no longer listed (agy held its turn open on it: router.log 12-11 09:37:32/09:38:03).
     const listed = await rpc("tools/list");
-    assert.deepEqual((listed.result as unknown as { tools: { name: string }[] }).tools.map((t) => t.name), ["delegate_worker", "delegate_workers"]);
+    assert.deepEqual((listed.result as unknown as { tools: { name: string }[] }).tools.map((t) => t.name), ["delegate_worker", "delegate_workers", "stop_workers"]);
     // 2. A session that still calls it gets the state at once, told to end its turn: nothing waits.
     const t0 = Date.now();
     const early = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
@@ -1332,6 +1332,68 @@ test("an interim report keeps the text with the highest sequence: an older one a
     void promise;
     life.abort();
   } finally {
+    bridge.close();
+  }
+});
+
+test("stop_workers (2026-12-14): stops a queued or running worker of this session at once, tells agy no report, and the mod's next poll lists it cancelled", async () => {
+  const bridge = new WorkerBridge();
+  const mcp = await openWorkerMcp({ bridge, session: "s-stop", cwd: "/work" });
+  const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return r.json() as Promise<{ result?: { content?: { text: string }[]; isError?: boolean }; error?: { code: number; message: string } }>;
+  };
+  const stop = (job_ids: unknown) => rpc("tools/call", { name: "stop_workers", arguments: { job_ids } });
+  try {
+    const listed = (await rpc("tools/list")).result as unknown as { tools: { name: string; description: string }[] };
+    const tool = listed.tools.find((t) => t.name === "stop_workers");
+    assert.ok(tool);
+    assert.match(tool.description, /report does not come/);
+    assert.match(String((await rpc("initialize")).result && JSON.stringify((await rpc("initialize")).result)), /stop_workers/);
+
+    const life = bridge.sessionSignal("s-stop");
+    const { jobId: running } = bridge.start("s-stop", { description: "Run", task: "x" }, life);
+    const { jobId: queued } = bridge.start("s-stop", { description: "Queue", task: "y" }, life);
+    const { jobId: finished } = bridge.start("s-stop", { description: "Fin", task: "z" }, life);
+    const { jobId: other } = bridge.start("s-other", { description: "Other", task: "o" }, bridge.sessionSignal("s-other"));
+    assert.equal(bridge.claim(running, "s-stop", { agentId: "a-run" }), "claimed");
+    assert.equal(bridge.claim(finished, "s-stop"), "claimed");
+    bridge.complete(finished, "s-stop", { ok: true, status: "completed", text: "ok" });
+    bridge.delivered("s-stop", [finished]);
+
+    const t0 = Date.now();
+    const answer = await stop([running, queued, finished, other, "wk_0000000000000000", running]);
+    assert.ok(Date.now() - t0 < 100, "answers at once");
+    assert.equal(answer.result?.isError, false);
+    const lines = (answer.result?.content?.[0]?.text ?? "").split("\n");
+    assert.equal(lines.length, 5, "a repeated id is told once");
+    assert.match(lines[0]!, new RegExp(`${running}: stopped`));
+    assert.match(lines[1]!, new RegExp(`${queued}: stopped`));
+    assert.match(lines[2]!, new RegExp(`${finished}: already finished \\(completed\\)`));
+    assert.match(lines[3]!, new RegExp(`${other}: not found`));
+    assert.match(lines[4]!, /wk_0000000000000000: not found/);
+
+    // The other session's job is untouched; the stopped ones are told to the mod and settled cancelled.
+    assert.equal(bridge.hasInflight("s-other"), true);
+    assert.equal(bridge.hasInflight("s-stop"), false);
+    const polled = bridge.poll("s-stop", [running, queued]);
+    assert.deepEqual([...polled.cancelled].sort(), [running, queued].sort());
+    // No report or notice of a stop agy asked for ever comes to agy.
+    assert.equal(polled.deliver, undefined);
+    assert.equal(polled.waiting, undefined);
+    // The worker's late report is refused, and stays unheard.
+    assert.equal(bridge.complete(running, "s-stop", { ok: true, status: "completed", text: "late", agentId: "a-run" }), false);
+    assert.equal(bridge.poll("s-stop").deliver, undefined);
+    const again = await stop([running]);
+    assert.match(again.result?.content?.[0]?.text ?? "", /already finished \(cancelled\)/);
+
+    // Bad input.
+    for (const bad of [undefined, [], "wk_x", [""], [1], Array.from({ length: 9 }, (_, i) => `wk_${i}`)]) {
+      const r = await stop(bad);
+      assert.equal(r.error?.code, -32602, JSON.stringify(bad));
+    }
+  } finally {
+    await mcp.close();
     bridge.close();
   }
 });
