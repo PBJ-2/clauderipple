@@ -1650,6 +1650,9 @@ async function plainAgent() {
                   fs.writeFileSync(path.join(dir, "report_v8.md"), "REPORT-V8");
                   chunk(`\nThe report: [report_v8.md](${fileUrl(path.join(dir, "report_v8.md"))}#L1-L2) and also [again](${path.join(dir, "report_v8.md")}).`);
                 }
+                // RIPPLE_TEST_AGY_HOLD_MS: the turn ends this long after the delegate call returned, so a prompt sent as the
+                // call is answered (a notification beside the Agent calls' result) lands in the running prompt, as a steer.
+                if (process.env.RIPPLE_TEST_AGY_HOLD_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RIPPLE_TEST_AGY_HOLD_MS)));
                 done({ inputTokens: 20, outputTokens: 10 });
               } catch (err) {
                 chunk(`MCP_ERR:${err instanceof Error ? err.message : String(err)}`);

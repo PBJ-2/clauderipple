@@ -404,8 +404,22 @@ const SUMMARY = "This session is being continued from a previous conversation th
 const LINT = { taskId: "aLint00000000001", summary: "Agent \"Lint\" finished", result: "LINT_REPORT" };
 const LINT_TOLD = "A background agent (Agent \"Lint\" finished) ended: completed. Its report: LINT_REPORT";
 const MAIN = conversationKey("agy", "main\0s-launch");
-/** Every prompt or steer agy got that mentions `marker`. */
-const toldOf = (marker: string): string[] => agyLog().map((e) => e.steered ?? e.prompt ?? "").filter((text) => text.includes(marker));
+// What agy was told, one entry per telling. The scripted agy logs every `session/prompt` as a prompt, and one that
+// lands in a prompt still running (a steer) once more as `steered`, right after: that pair is one telling. Which
+// of the two forms a notification beside the Agent calls' result takes depends on whether agy's turn has ended
+// when it arrives (a few ms either way; CI's load decides), so a count must not depend on it. Another prompt
+// with the same words stays a second telling. Every prompt or steer agy got that mentions `marker`.
+const toldOf = (marker: string): string[] => {
+  const told: string[] = [];
+  for (const e of agyLog()) {
+    if (e.steered !== undefined) {
+      const carried = told.lastIndexOf(e.steered);
+      if (carried >= 0) told.splice(carried, 1);
+      told.push(e.steered);
+    } else if (e.prompt !== undefined) told.push(e.prompt);
+  }
+  return told.filter((text) => text.includes(marker));
+};
 const until = async (check: () => boolean, ms = 4_000): Promise<void> => {
   const end = Date.now() + ms;
   while (!check()) {
@@ -600,8 +614,11 @@ test("a report quoting Claude Code's notes, reminders and closing tags is still 
   assert.equal(notificationsBeside(typed)?.text, REVIEW_TOLD);
 });
 
-test("beside the Agent calls' result, a report quoting reminders goes into agy's turn whole and the card is not withdrawn as if the person wrote", async () => {
+// Told after agy's turn ended (as a prompt of its own) or into the turn still running (a steer, held open for it):
+// the same words, once.
+for (const steer of [false, true]) test(`beside the Agent calls' result, a report quoting reminders goes into agy's turn whole and the card is not withdrawn as if the person wrote (${steer ? "into agy's running turn" : "after agy's turn"})`, async () => {
   const cwd = workdir();
+  if (steer) process.env.RIPPLE_TEST_AGY_HOLD_MS = "300";
   const r = rig();
   try {
     const first = [user("delegate worker"), TYPES];
@@ -618,8 +635,10 @@ test("beside the Agent calls' result, a report quoting reminders goes into agy's
     const told = toldOf("REVIEW_END");
     assert.equal(told.length, 1, "told once");
     assert.ok(told[0]!.includes(REVIEW_TOLD), told[0]);
+    if (steer) assert.ok(agyLog().some((e) => e.steered?.includes("REVIEW_END")), "agy took it into its running turn");
     assert.equal(toldOf("REAL_WORDS").length + toldOf("QUOTED_WORDS").filter((text) => !text.includes(REVIEW_TOLD)).length, 0, "the quoted note is never told as the person's");
   } finally {
+    delete process.env.RIPPLE_TEST_AGY_HOLD_MS;
     await r.close();
   }
 });
