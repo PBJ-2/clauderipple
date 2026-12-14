@@ -363,6 +363,29 @@ test("an Antigravity agent never gets a warning: the proxy declines classifier r
   assert.equal(page.slots(cases[1]![1], [{ id: sonnet5, route: { provider: "agy", model: "gemini-4-neon" } }]), false, "the Mapping page stays quiet too");
 });
 
+test("an agent mapping follows its configured fallback, as the proxy's declined-request walk does", async () => {
+  const { decide } = await import("../src/routing.ts");
+  const page = loadFollows();
+  const agy = { type: "antigravity-cli", models: [{ id: "gemini-4-neon" }] } as const;
+  const agy2 = { type: "antigravity-cli", models: [{ id: "gemini-4-argon" }] } as const;
+  const mapped = (fallbacks?: { provider: string; model: string }[]) => ({
+    providers: { agy, agy2, deepseek: followProviders.deepseek, claude: followProviders.claude },
+    routes: { [sonnet5]: { provider: "agy", model: "gemini-4-neon", ...(fallbacks ? { fallbacks } : {}) } },
+  });
+  const ds = { provider: "deepseek", model: "deepseek-v4-pro" };
+  const withFallback = mapped([ds]);
+  assert.deepEqual(decide(sonnet5, { messages: [] }, { ...DEFAULTS, ...withFallback } as unknown as Config, "auto-mode-classifier", true).route?.fallbacks, [ds], "routing hands the fallbacks to the proxy, which tries them after the refusal");
+  assert.deepEqual(page.follows(withFallback), { provider: "deepseek", via: "mapping", model: "deepseek-v4-pro" });
+  assert.ok(page.panel(withFallback, "deepseek").includes(WARNING), "the fallback's Models tab names the check");
+  assert.ok(!page.panel(withFallback, "agy").includes(WARNING));
+  assert.equal(page.slots(withFallback, [{ id: sonnet5, route: { provider: "agy", model: "gemini-4-neon" } }]), true, "the Mapping page warns too");
+  assert.deepEqual(page.follows(mapped([{ provider: "agy2", model: "gemini-4-argon" }, ds])), { provider: "deepseek", via: "mapping", model: "deepseek-v4-pro" }, "a fallback that is an agent declines as well; the walk goes on");
+  assert.equal(page.follows(mapped([{ provider: "claude", model: "claude-sonnet-5" }, ds])), null, "a Claude fallback answers first");
+  assert.equal(page.follows(mapped()), null, "no fallback: nothing is sent anywhere");
+  assert.equal(page.follows(mapped([])), null);
+  assert.equal(page.follows(mapped([{ provider: "agy2", model: "gemini-4-argon" }])), null, "only agents to fall back to");
+});
+
 // The classifier save and the mapping save each leave the warnings drawn from what was stored.
 function loadStoredWarnings(extra: { stored: Record<string, unknown>; server?: Record<string, unknown>; rows?: unknown[] }) {
   const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
@@ -441,4 +464,14 @@ test("saving a mapping computes the warning from the stored config, not the rows
   await saveSlots();
   assert.deepEqual((h.server as { routes: Record<string, unknown> }).routes[sonnet5], luna2, "the untouched row keeps the other window's mapping");
   assert.equal(h.warn.hidden, false, "the warning reads the stored mapping");
+});
+
+test("saving a mapping redraws an open Models tab from the stored config", async () => {
+  const providers = { chatgpt: followProviders.chatgpt, claude: followProviders.claude, deepseek: { ...followProviders.deepseek, models: [{ id: "deepseek-v4-pro" }] } };
+  const rows = [{ id: sonnet5, route: { provider: "deepseek", model: "deepseek-v4-pro" } }];
+  const { h, saveSlots } = loadStoredWarnings({ stored: { providers }, rows });
+  h.baseline = { [sonnet5]: null };
+  await saveSlots();
+  assert.equal(h.warn.hidden, false);
+  assert.equal(h.detailDrawn, 1, "the Models tab is drawn again after the mapping save");
 });

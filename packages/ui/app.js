@@ -2003,11 +2003,21 @@ function classifierFollowsTo(config) {
     const chosen = plan.length ? plan : owners.filter((name) => providers[name].type !== "anthropic");
     if (chosen.length === 1) found = { provider: chosen[0], via: "list", model: CLASSIFIER_ASKS };
   }
-  const provider = found && providers[found.provider];
-  // A Claude provider answers with Claude, which is where the check would go anyway. An Antigravity
-  // agent is not asked at all: the proxy declines every classifier request for it before contacting
-  // it (proxy.ts, the agent branch: `route.kind !== "turn"` is a refusal), so nothing is sent there.
-  return provider && provider.type !== "anthropic" && !isAgentProvider(provider) ? found : null;
+  let provider = found && providers[found.provider];
+  // An Antigravity agent is not asked at all: the proxy declines every classifier request for it
+  // before contacting it (proxy.ts, the agent branch: `route.kind !== "turn"` is a refusal). A
+  // mapping's configured fallbacks take the declined request in order (unwrittenFallback: the first
+  // usable one that is not the agent; a fallback that is an agent declines too and the walk goes on).
+  // A list or prefix-rule route has no fallbacks, so nothing is sent anywhere.
+  if (found && provider && isAgentProvider(provider)) {
+    if (found.via !== "mapping") return null;
+    const next = (route.fallbacks || []).find((fallback) => fallback && providers[fallback.provider] && !isAgentProvider(providers[fallback.provider]));
+    if (!next) return null;
+    found = { provider: next.provider, via: "mapping", model: next.model };
+    provider = providers[next.provider];
+  }
+  // A Claude provider answers with Claude, which is where the check would go anyway.
+  return provider && provider.type !== "anthropic" ? found : null;
 }
 
 // A Claude account-pool provider answers with whatever the signed-in account can use, so one without
@@ -3110,7 +3120,12 @@ function updateSlotSummary() {
   $("#slots-summary").textContent = summaries.length ? summaries.join(" · ") : t("slots.noChanges");
   // Read from the rows as they stand, so the note follows a choice before it is saved (#190).
   if (currentConfig) {
-    const routes = Object.fromEntries($all("#slots-list .map-row").map((row) => row._get()).filter((item) => item.route).map((item) => [item.id, item.route]));
+    const routes = Object.fromEntries($all("#slots-list .map-row").map((row) => row._get()).filter((item) => item.route).map((item) => {
+      // The rows have no fallbacks field (they live in the config file); a route kept as it was keeps them.
+      const kept = (currentConfig.routes || {})[item.id];
+      const same = kept && kept.provider === item.route.provider && kept.model === item.route.model && Array.isArray(kept.fallbacks);
+      return [item.id, same ? { ...item.route, fallbacks: kept.fallbacks } : item.route];
+    }));
     showSlotsClassifierWarn({ ...currentConfig, routes });
   }
 }
@@ -3196,6 +3211,8 @@ async function saveSlots() {
     // The note is about what is stored now, which can differ from the rows: a merge keeps the
     // router's newer routes, and rows edited since belong to the save that follows.
     showSlotsClassifierWarn(next);
+    // The Models tab of a provider open behind this page draws the same note; it reads currentConfig.
+    if (providersLoaded && selectedProviderName && providerDetailTab === "models") renderProviderDetail();
   } catch (error) {
     slotsStatus(`${t("common.saveFailed")} ${error.message}`, true);
   } finally {

@@ -125,7 +125,8 @@ async function harness(initial = fixture()) {
   };
   const ui = new Function('document', 'window', 'Node', 'fetch', 'setTimeout', 'clearTimeout', `
     const t = key => key, APP = null;
-    let currentConfig = null, slotsLoaded = false, effortCatalog = null;
+    let currentConfig = null, slotsLoaded = false, providersLoaded = false, selectedProviderName = null, providerDetailTab = "overview", effortCatalog = null;
+    const renderProviderDetail = () => {};
     const claudeModels = ['a', 'b', 'c'].map(id => ({id})), CHATGPT_MODELS = [];
     const loadCatalogs = async () => {}, presets = [];
     ${block('function $(', '// Inside the ClaudeRipple app')}
