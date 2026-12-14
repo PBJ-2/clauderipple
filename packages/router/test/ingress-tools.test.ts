@@ -341,7 +341,10 @@ test("malformed custom wrappers and unknown upstream names never become executab
   const malformed = new ResponsesEventMapper("claude-sonnet-5", table);
   malformed.feed({ type: "content_block_start", index: 0, content_block: { type: "tool_use", name: table.toWire(identities[1]!) } });
   malformed.feed({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "private malformed input" } });
-  assert.throws(() => malformed.feed({ type: "content_block_stop", index: 0 }), { message: "Custom tool response contains invalid JSON" });
+  // Unparseable input could be a cut-off call, so it waits for the stop reason; a turn that did not
+  // hit a limit then rejects it, still without quoting the private input.
+  assert.deepEqual(malformed.feed({ type: "content_block_stop", index: 0 }), []);
+  assert.throws(() => malformed.feed({ type: "message_delta", delta: { stop_reason: "tool_use" } }), { message: "Custom tool response contains invalid JSON" });
 });
 
 async function listen(server: http.Server): Promise<number> {
@@ -352,7 +355,7 @@ async function listen(server: http.Server): Promise<number> {
 for (const native of [false, true]) {
   test(`server tool-result images follow provider type (${native ? "native" : "compatible"})`, async (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-images-"));
-    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const seen: Json[] = [];
     const upstream = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -396,7 +399,7 @@ for (const native of [false, true]) {
 for (const oauth of [false, true]) for (const stream of [false, true]) for (const upstreamSse of [false, true]) {
   test(`tool definition → response → history round trip (${oauth ? "OAuth" : "API key"}, client ${stream ? "SSE" : "JSON"}, upstream ${upstreamSse ? "SSE" : "JSON"})`, async (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-tools-"));
-    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const seen: Json[] = [];
     const upstream = http.createServer((req, res) => {
       const chunks: Buffer[] = [];

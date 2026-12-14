@@ -9,7 +9,7 @@ import path from "node:path";
 import { homeDir } from "../../router/src/config.ts";
 import { BUNDLE_ID, launcherPath } from "./bundle.ts";
 import { type AgentRemove, type AgentRestart, type AgentStart, type AgentStop, type Ownership, ownerOf, plistEnvironment } from "./ownership.ts";
-import { type IdentityWait, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
+import { type RestartOptions, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
 import { withServiceFile } from "./service-definition.ts";
 
 /** Whose router answers this installation's admin port. Injected in tests that must not probe. */
@@ -357,8 +357,11 @@ function waitForPid(run: Launchctl, budgetMs: number, pollMs = 250): boolean {
  * SIGTERM ourselves, let the router drain (up to 90s), wait for the process to exit, and let
  * launchd's KeepAlive relaunch it. Falls back to kickstart only if there is no pid or the
  * process ignores SIGTERM for longer than the drain budget.
+ *
+ * Antigravity agent turns are not waited for here: `clauderipple restart` waits for them before it
+ * calls this (supervisor.restartRouter), outside the service lock this holds.
  */
-export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; onProgress?: (msg: string) => void; identityWait?: IdentityWait } = {}, run: Launchctl = launchctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
+export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}, run: Launchctl = launchctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
   return withServiceFile(plistPath(), run, guard => {
     run = guard.run;
     const owner = agentOwnership(home);

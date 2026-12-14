@@ -27,3 +27,12 @@ export function questionsComplete(questions: readonly Question[], draft: Questio
   const answers = questionAnswers(questions, draft);
   return questions.length > 0 && questions.every(question => !!answers[question.question]);
 }
+/** The first question after `from` (wrapping round) that has no answer yet, or -1 when every one has. */
+export function nextUnanswered(questions: readonly Question[], draft: QuestionDraft, from: number): number {
+  const answers = questionAnswers(questions, draft);
+  for (let step = 1; step <= questions.length; step++) {
+    const index = (from + step) % questions.length;
+    if (!answers[questions[index]!.question]) return index;
+  }
+  return -1;
+}

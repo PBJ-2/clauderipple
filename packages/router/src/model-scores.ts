@@ -5,7 +5,7 @@ import type { Dataset, Effort, Model } from "../../../scripts/aa-dataset-lib.mjs
 import { homeDir, type Config } from "./config.ts";
 import { declaredBy, qualifiedModel, resolve } from "./routing.ts";
 import { isTargetProvider } from "./targets.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 
 export const AA_DATA_URL = "https://raw.githubusercontent.com/PBJ-2/clauderipple/data/aa-models.json";
 const ATTRIBUTION = "Data: Artificial Analysis (artificialanalysis.ai)";
@@ -165,7 +165,7 @@ export class ModelScoreCatalog {
 export function buildModelScores(cfg: Config, dataset: ScoreDataset | null): ModelScores {
   const targets = new Map<string, { model: string; provider: string }>();
   const add = (model: string, provider: string): void => {
-    if (cfg.providers[provider] && !isJudgeOnlyModel(model)) targets.set(`${provider}\0${model}`, { model, provider });
+    if (cfg.providers[provider] && !isJudgeOnlyModel(model) && !isOrchestratorModel(model)) targets.set(`${provider}\0${model}`, { model, provider });
   };
   const declared = new Set(Object.entries(cfg.providers).flatMap(([provider, p]) => (p.models ?? []).map(m => declaredBy(m.id, cfg).length > 1 ? `${provider}:${m.id}` : m.id)));
   const candidates = new Set([...declared, ...Object.values(cfg.aliases), ...cfg.cli.extraModels.map(m => m.model), ...Object.values(cfg.cli.models ?? {}), ...Object.keys(cfg.routes)]);

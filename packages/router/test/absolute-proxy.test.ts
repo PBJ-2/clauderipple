@@ -114,7 +114,7 @@ test("a live absolute-form request reaches the TLS origin with its body and clos
   } finally {
     proxy.close();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -164,6 +164,6 @@ test("a live plain-HTTP absolute-form request reaches a loopback origin", async 
   } finally {
     proxy.close();
     await new Promise<void>((resolve) => origin.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

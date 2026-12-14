@@ -15,6 +15,11 @@ export type ClaudeModel = ProviderModel & {
   createdAt?: number;
 };
 
+/** `claude-haiku-4-5-20251001` as `claude-haiku-4-5`: the id the catalog and Claude Code's aliases use. */
+export function undatedClaudeId(id: string): string {
+  return id.replace(/-\d{8}$/, "");
+}
+
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
 
 /**
@@ -30,11 +35,11 @@ export function claudeModelsFromBody(body: unknown): ClaudeModel[] {
     if (!raw || typeof raw !== "object") continue;
     const m = raw as {
       id?: unknown; display_name?: unknown; created_at?: unknown; line?: unknown; lifecycle?: unknown;
-      max_input_tokens?: unknown; capabilities?: { effort?: Record<string, unknown> };
+      max_input_tokens?: unknown; max_tokens?: unknown; capabilities?: { effort?: Record<string, unknown> };
     };
     if (typeof m.id !== "string" || !m.id.startsWith("claude-")) continue;
     if (m.lifecycle !== undefined && m.lifecycle !== "active") continue;
-    const id = m.id.replace(/-\d{8}$/, "");
+    const id = undatedClaudeId(m.id);
     if (out.some((entry) => entry.id === id)) continue;
     const name = typeof m.display_name === "string" ? m.display_name.replace(/^Claude\s+/, "") : id;
     const effort = m.capabilities?.effort;
@@ -46,6 +51,8 @@ export function claudeModelsFromBody(body: unknown): ClaudeModel[] {
     // Haiku 4.5 reports the effort block with every level unsupported: it takes no effort at all.
     if (effort && typeof effort === "object") entry.effortLevels = (effort as { supported?: unknown }).supported === true ? EFFORT_ORDER.filter(supported) : [];
     if (typeof m.max_input_tokens === "number" && m.max_input_tokens > 0) entry.contextWindow = m.max_input_tokens;
+    // `max_tokens`: "Maximum value for the `max_tokens` parameter when using this model" (List Models reference, 2026-11-28).
+    if (typeof m.max_tokens === "number" && Number.isFinite(m.max_tokens) && m.max_tokens > 0) entry.maxOutputTokens = Math.floor(m.max_tokens);
     if (typeof m.line === "string") entry.line = m.line;
     const created = typeof m.created_at === "string" ? Date.parse(m.created_at) : NaN;
     if (Number.isFinite(created)) entry.createdAt = created;
@@ -104,6 +111,15 @@ export class ClaudeModelCatalog {
       timer.unref();
     });
     return Promise.race([inFlight, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * The last list had, and nothing else: no lookup is started and nothing is waited for. A request
+   * path reads this because a refresh can reach the Keychain (a synchronous read of up to 5 s on macOS).
+   * The list is kept fresh by the callers of list().
+   */
+  peek(): ClaudeModel[] | null {
+    return this.last;
   }
 
   /** Call `listener` once, right after the first lookup that gets a list; never once a list is had. */
@@ -194,11 +210,11 @@ export function newClaudeReleases(live: ClaudeModel[], declared: string[], offer
   const byId = new Map(live.map((model) => [model.id, model]));
   const newest = new Map<string, number>();
   for (const id of declared) {
-    const model = byId.get(id.replace(/-\d{8}$/, ""));
+    const model = byId.get(undatedClaudeId(id));
     if (!model?.line || model.createdAt === undefined) continue;
     newest.set(model.line, Math.max(newest.get(model.line) ?? Number.NEGATIVE_INFINITY, model.createdAt));
   }
-  const declaredIds = new Set(declared.map((id) => id.replace(/-\d{8}$/, "")));
+  const declaredIds = new Set(declared.map(undatedClaudeId));
   return live.filter((model) => {
     if (declaredIds.has(model.id) || offered.has(model.id) || !model.line || model.createdAt === undefined) return false;
     const floor = newest.get(model.line);

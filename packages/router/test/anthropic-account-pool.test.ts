@@ -56,7 +56,7 @@ test("the current Claude login is first and stored accounts follow without expos
     assert.equal(credentials[1]!.headers.authorization, "Bearer stored-access");
     assert.doesNotMatch(JSON.stringify(credentials), /stored-refresh/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -88,7 +88,7 @@ test("the current login's pause survives a new pool and account writes, and resu
     setCurrentClaudeAccountPaused(dir, false);
     assert.equal(fs.existsSync(path.join(dir, "claude-current-paused")), false);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -111,7 +111,7 @@ test("resuming the current login does not bypass a paused stored copy of the sam
     updateClaudeAccount(dir, stored.id, { paused: false });
     assert.deepEqual(pool.peekCredentials().map((c) => c.ownerId), ["current"]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -143,7 +143,7 @@ test("a preferred stored account leads the current login, and clearing it hands 
     assert.equal(setPreferredClaudeAccount(dir, null), true);
     assert.deepEqual(order(), ["current", first.id, second.id]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -172,7 +172,7 @@ test("a changed current Claude login gets a fresh runtime identity", () => {
     assert.notEqual(after.id, before.id);
     assert.equal(after.headers.authorization, "Bearer current-new");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -207,7 +207,7 @@ test("concurrent callers share one refresh and persist the rotated grant", async
     assert.ok(lines.info.some((line) => /token refreshed/.test(line)));
     assert.doesNotMatch(lines.info.join("\n"), /old-refresh|new-refresh|old-access|new-access/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -237,7 +237,7 @@ test("separate account-pool projections share one refresh for the same grant gen
     assert.equal(a[0]!.headers.authorization, "Bearer new-access");
     assert.equal(b[0]!.headers.authorization, "Bearer new-access");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -270,7 +270,7 @@ test("a slow refresh does not block an independent current login", async () => {
     release();
     await pool.refreshIfNeeded();
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -292,7 +292,7 @@ test("a refreshed or re-signed-in grant gets a new runtime identity without chan
     assert.equal(afterBoth.ownerId, first.id);
     assert.notEqual(afterBoth.id, afterAccessOnly.id);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -323,7 +323,7 @@ test("use through the pool keeps the observed current login inside the 12 h guar
     time += 13 * HOUR;
     assert.equal(current.describeSource(), null);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -354,7 +354,7 @@ test("a 401 drops the observed current login and the same dead token is not read
     assert.equal(current.describeSource(), "observed");
     assert.equal(pool.peekCredentials()[0]?.headers.authorization, "Bearer fresh-token");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -398,7 +398,7 @@ test("a token refresh keeps a resting account's cooldown, and a re-login starts 
     assert.equal(pool.hasUsable("claude", accounts.peekCredentials()), true, "a fresh token is not the refused one");
     assert.deepEqual(pool.report("claude", accounts.peekCredentials()).map((row) => row.state), ["ready"]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -441,7 +441,7 @@ test("switching the app's own login does not carry the old account's rest onto t
     observed.observe(["authorization", "Bearer token-a3"], now());
     assert.equal(pool.hasUsable("claude", accounts.peekCredentials()), false, "the first account is still resting");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -457,7 +457,7 @@ test("a 401 from an old runtime generation cannot quarantine a refreshed grant",
     assert.notEqual(stored.needsReauth, true);
     assert.equal(pool.peekCredentials()[0]!.headers.authorization, "Bearer new-access");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -479,7 +479,7 @@ test("refresh transport errors cannot reflect account secrets into logs", async 
     assert.doesNotMatch(lines.warn.join("\n"), /\n/);
     assert.match(lines.warn.join("\n"), /\[REDACTED\]/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -506,7 +506,7 @@ test("invalid_grant requires reauthentication, while a transient endpoint failur
       assert.equal(pool.peekCredentials().length, scenario.needsReauth ? 0 : 1, scenario.name);
       assert.doesNotMatch(lines.warn.join("\n"), new RegExp(`${scenario.name}-(?:access|refresh)`));
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });

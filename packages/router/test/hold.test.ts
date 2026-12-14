@@ -159,7 +159,7 @@ async function proxyRig(hold: HoldGate) {
     });
     return { status, firstByteAt: () => firstByteAt, bytes: () => received.length };
   };
-  return { proxy, up, send, requests, lines, stop: () => { proxy.close(); up.close(); fs.rmSync(home, { recursive: true, force: true }); } };
+  return { proxy, up, send, requests, lines, stop: () => { proxy.close(); up.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } };
 }
 
 const until = async (cond: () => boolean, what: string, ms = 5_000): Promise<void> => {
@@ -328,6 +328,6 @@ test("the OpenAI ingress holds a model call the same way, and never holds anythi
   } finally {
     await ingress.drain(100);
     up.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

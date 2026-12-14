@@ -13,7 +13,7 @@ const ROOM = 30 * 1024 * 1024;
 
 function folder(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "photo-blocks-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return path.join(dir, "mod-photos");
 }
 

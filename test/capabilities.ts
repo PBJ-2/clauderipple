@@ -21,7 +21,7 @@ function probePosixModes(): boolean {
   } finally {
     if (dir) {
       try {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         supported = false;
       }
@@ -45,7 +45,7 @@ function probeFileSymlinks(): boolean {
   } finally {
     if (dir) {
       try {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         supported = false;
       }

@@ -22,6 +22,11 @@ export type StatusRequest = {
   /** The service tier the request asked for ('priority' is Fast); the tier served often differs. */
   requestedTier?: string
   usage?: { input: number; cached: number; cacheWrite?: number; output: number }
+  /**
+   * An Antigravity agent turn whose model calls are rows of their own: their count and the turn's
+   * totals, for showing the turn. Its `usage` is only what those rows missed (usually none).
+   */
+  agentCalls?: { n: number; total: { input: number; cached: number; cacheWrite?: number; output: number } }
   /** 'messages' for a model call; the log polls only those. */
   kind?: string
   /** A side request, such as 'web-search', answered in one piece after the search. */
@@ -333,8 +338,13 @@ export type AgentRec = {
   /** When its current run started; a resumed agent's restarts. */
   startedAt: number
   endedAt?: number
-  /** Time its earlier runs took, set once a message resumed it; the card adds the current run's. */
+  /** Time its earlier runs took, set once a message or its own background work woke it; the card adds the current run's. */
   ranMs?: number
+  /**
+   * Its turn ended while commands of its own still run: it stays `running`, as the Claude app lists
+   * it, until the last of them ends or it wakes (a new run, tasks.ts agentsAfterNotice).
+   */
+  waiting?: true
   /** Weighted tokens (spec §5 stats weights). */
   cost: number
   /** The provider it runs on by config name (`anthropic` for Claude's own), for its card's dot. */
@@ -357,6 +367,11 @@ export type AgentRec = {
   tools?: number
   /** Coordinator deliveries, newest 20, anchored after the transcript rows visible at receipt. */
   instructions?: { text: string; after: number; ordinal: number }[]
+  /**
+   * One of Antigravity's own subagents (agy's `invoke_subagent`), read by the router from agy's files
+   * (worker-bridge.ts `nativeAgentRec`): no conversation of the engine's, so the pane draws these.
+   */
+  native?: { prompt?: string; report?: string }
 }
 
 /**
@@ -527,6 +542,8 @@ declare module 'claude-code' {
       /** What the phone queued for this chat, from the host's queue.json; null when nothing. */
       phoneQueue: { count: number; first: string } | null
       last: StatusRequest | null
+      /** The router's live step of this chat's running Antigravity agent turn (`/api/requests?session=` `live.line`); null when none. */
+      progress: string | null
       requests: StatusRequest[]
       logOpen: boolean
       onlySession: boolean

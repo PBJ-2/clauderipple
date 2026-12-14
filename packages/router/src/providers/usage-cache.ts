@@ -11,9 +11,18 @@ import type { FetchLike } from "./google/antigravity.ts";
 /**
  * One window a plan's quota is read from. `read_at` (epoch milliseconds) is when the request for the
  * reading was sent. The cache stamps it; a reading kept after a failed lookup keeps its own time. It is
- * internal: `/api/limits` strips it, so the forecast judges a cached reading at the time it was taken.
+ * internal: `/api/limits` strips it (along with `has_credits`), so the forecast judges a cached reading at
+ * the time it was taken.
  */
-export type UsageWindow = { kind: "five_hour" | "seven_day" | "window"; used_percent: number; window_minutes?: number; reset_at?: number; read_at?: number };
+export type UsageWindow = {
+  kind: "five_hour" | "seven_day" | "window";
+  used_percent: number;
+  window_minutes?: number;
+  reset_at?: number;
+  read_at?: number;
+  /** True when purchased/free balance remains so a 100% monthly window should not exclude the provider. */
+  has_credits?: boolean;
+};
 
 export type UsageCacheOptions = {
   fetch?: FetchLike;

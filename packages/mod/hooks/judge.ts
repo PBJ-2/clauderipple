@@ -345,6 +345,30 @@ export function choosePick(input: { verdict?: Verdict; text: string; current?: P
  * Claude Code 2.1.321 -p: low→max and high→medium on a resumed session wrote 14 and 17 tokens of
  * cache against ~60k read (a plain resume without an effort change rewrites ~22k by itself).
  */
+/**
+ * An Antigravity agent model (`agy-…`, maybe `@effort`, `[1m]`). The agent keeps its own conversation
+ * and context; Claude Code's cache keep-warm and its idle compaction have nothing to serve there.
+ */
+export function isAgyModel(modelId: string | null | undefined): boolean {
+  return typeof modelId === 'string' && /^agy-/i.test(modelId.trim())
+}
+
+/** What the mod last told the router of a session's permission mode (`POST /api/agy-permission-mode`). */
+export type ModeReport = { session: string; mode: string | undefined; turnId: string; at: number }
+
+/**
+ * Whether a main turn's request reports the session's permission mode to the router first. Every
+ * request of an `agy-` model does. Any other model may still run on the Antigravity agent (a Model Links
+ * route keeps the Claude id; only the router knows where it goes), so its request reports too, once per
+ * mode and turn, and again after five minutes (the router keeps a report ten): with no report the router
+ * fails closed and agy asks the person (audit 2026-12-11: only `agy-` ids reported, and a linked Claude
+ * id ran agy approving everything).
+ */
+export function modeReportDue(model: string | null | undefined, now: ModeReport, last: ModeReport | undefined): boolean {
+  if (isAgyModel(model)) return true
+  return !last || last.session !== now.session || last.mode !== now.mode || last.turnId !== now.turnId || now.at - last.at >= 5 * 60_000
+}
+
 export function isCacheSafeModel(modelId: string): boolean {
   return /(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|[^\d])/.test(modelId)
 }

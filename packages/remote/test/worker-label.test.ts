@@ -36,7 +36,7 @@ test("unpinned ids and empty values stay as they are", () => {
 test("the host labels a pinned worker's event and leaves another model alone", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ripple-worker-label-"));
   const log = EventLog.open({ dir, now: () => 1 });
-  t.after(() => { log.close(); setWorkerAccounts({}); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { log.close(); setWorkerAccounts({}); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   setWorkerAccounts(ACCOUNTS);
   const body = { kind: "subagent" as const, toolUseId: "t1", sub: "sub-t1", description: "x", status: "running" as const, steps: 0 };
   const pinned = log.append({ ...body, model: "anthropic#f952fac6:claude-opus-5-5" });

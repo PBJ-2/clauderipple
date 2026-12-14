@@ -410,7 +410,7 @@ test("bootstrap advertises a pinned agent's model id so the CLI runs it", () => 
     const out = JSON.parse(injectBootstrap(Buffer.from("{}"), pinned, [dir]).toString()) as { additional_model_options: { model: string }[] };
     assert.deepEqual(out.additional_model_options.map((m) => m.model), ["anthropic#3f2a9c1b:claude-opus-5-5@high"]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -559,7 +559,7 @@ test("a marker naming an agent file resolves through the derived alias", () => {
   // `declared`, so it is still ambiguous — the alias resolves, and the ambiguity is what stops it.
   const reason = decide("vendor-model", body("[[ripple: deepseek@high]] do it"), cfg, "turn").refusal;
   assert.equal(reason, '"deepseek-v4-pro" is declared by two providers (opencode-go, deepseek); use "opencode-go:deepseek-v4-pro" or "deepseek:deepseek-v4-pro", or add a route or direct rule');
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("a marker naming an agent file routes when exactly one provider declares its model", () => {
@@ -569,7 +569,7 @@ test("a marker naming an agent file routes when exactly one provider declares it
   const r = resolve("some-unknown-model", body("[[ripple: kimi@high]] do it"), cfg)!;
   assert.equal(r.provider, "opencode-go");
   assert.equal(r.model, "kimi-k3");
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test("decide: marker alias that resolves to an undeclared model", () => {

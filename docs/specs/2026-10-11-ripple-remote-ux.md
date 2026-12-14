@@ -1,5 +1,9 @@
 # Ripple Remote — UX (2026-10-11)
 
+> 2026-11-30: the mascot this spec names was dropped. The web client's broken moments show a plain
+> ring-and-dot glyph (`packages/remote/web/glyph.ts`), its empty home shows no picture, and pairing shows
+> the app icon.
+
 Status: **M1 built** on `feat/remote-app` (`packages/remote`). Facts marked *measured* have a
 source; the rest are decisions and say so. Companion to
 [2026-10-11-ripple-remote.md](2026-10-11-ripple-remote.md) (architecture, market, milestones).

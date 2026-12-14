@@ -61,7 +61,8 @@ export async function listSessionFolder(cwd: string, requested?: string): Promis
     path: path.relative(root, real).split(path.sep).join("/") || ".",
     parent: real === root ? null : path.relative(root, path.dirname(real)).split(path.sep).join("/") || ".",
     entries: entries.slice(0, LIST_CAP),
-    truncated: entries.length > LIST_CAP,
+    // Entries we never looked at (past the sample) count too, however many of the sampled ones were hidden.
+    truncated: entries.length > LIST_CAP || dirents.length > LIST_CAP * 4,
   };
 }
 

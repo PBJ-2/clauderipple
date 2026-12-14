@@ -1,14 +1,15 @@
 // Engine wiring lives here: imported logic and drawings never receive the engine interface.
 // Timers own background work; hooks only admit/rewrite a request and record its result.
 import { atom, read, update } from 'claude-code'
-import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepInput, TurnUsage } from 'claude-code'
-import type { AgentRec, CacheMemory, CostSummary, Effort, JudgeInput, JudgeKind, JudgeRun, LimitItem, ModSettingsSnapshot, Pick, Settings, StatusRequest, TierTarget, Verdict, WorkerCandidate, WorkerPick, WorkerVerdict } from '../types'
+import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
+import type { AgentRec, BgTask, CacheMemory, CostSummary, Effort, JudgeInput, JudgeKind, JudgeRun, LimitItem, ModSettingsSnapshot, Pick, Settings, StatusRequest, TierTarget, Verdict, WorkerCandidate, WorkerPick, WorkerVerdict } from '../types'
 import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normalizeSettings, settingsChanges } from './settings'
 import { rungOf, workerLadderLine } from './ladder'
 import { debugText, langFrom, langFromEnv, t } from './i18n'
 import type { Lang } from './i18n'
-import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge } from './judge'
+import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
+import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -19,7 +20,12 @@ import type { ScopedLimit } from './session'
 import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
-import { addTask, endTasks, endWithAgent, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted } from './tasks'
+import { steersTurn, stopsTurn } from './inbox'
+import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
+import { ActivityRecorder, observed, producerId } from './desktop-activity'
+import { AppStateReporter } from './desktop-state'
+import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
+import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
 import { besideBand, renderBand, renderFooter } from './ui/band'
 import { renderAlert } from './ui/alerts'
@@ -33,12 +39,22 @@ import { renderLimits, renderLimitsFallback } from './ui/limits'
 import { toolDetail } from './ui/tools'
 import { renderLog } from './ui/log'
 import { displayText } from './ui/display'
-import { EFFORTS, isRich, modelName, nextMinuteChange, routeOf, targetLabel } from './ui/view'
+import { EFFORTS, isRich, liveStep, modelName, nextMinuteChange, routeOf, targetLabel } from './ui/view'
 import type { AgentTalk, AgentsActions, AlertActions, AlertView, BandActions, DashboardView, Frame, LimitsActions, SettingsActions, SettingsView, SetupActions } from './ui/view'
 
 const line = atom({ plugin: 'ripple', key: 'line' } as const, null)
+/** Which state the band's notice (`line`) is, so the glyph reads the state and not the notice's words: the router not answering, or restarted. */
+const lineKind = atom({ plugin: 'ripple', key: 'lineKind' } as const, null)
+/** Writes the router notice and its kind together; null for both clears it. */
+async function setNotice($: EngineInterface, kind: 'down' | 'restart' | null): Promise<void> {
+  const text = kind === 'down' ? t(await read($, lang), 'band.routerDown') : kind === 'restart' ? t(await read($, lang), 'band.routerRestart') : null
+  if (text !== await read($, line)) await update($, line, () => text)
+  if (kind !== await read($, lineKind)) await update($, lineKind, () => kind)
+}
 const phoneQueue = atom({ plugin: 'ripple', key: 'phoneQueue' } as const, null)
 const last = atom({ plugin: 'ripple', key: 'last' } as const, null)
+/** What this chat's running Antigravity agent turn is doing now, one line from the router's request poll; null when nothing. */
+const progress = atom({ plugin: 'ripple', key: 'progress' } as const, null)
 const requests = atom({ plugin: 'ripple', key: 'requests' } as const, [])
 const logOpen = atom({ plugin: 'ripple', key: 'logOpen' } as const, false)
 const onlySession = atom({ plugin: 'ripple', key: 'onlySession' } as const, false)
@@ -359,8 +375,7 @@ function settingsSnapshot(text: string): ModSettingsSnapshot {
   return { settings: normalizeSettings(value.settings), revision: Number(value.revision), stored: value.stored, compactAt: typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null }
 }
 async function routerSettingsDown($: EngineInterface, error: unknown): Promise<void> {
-  const notice = t(await read($, lang), 'band.routerDown')
-  if (await read($, line) !== notice) await update($, line, () => notice)
+  await setNotice($, 'down')
   await report($, 'router settings', error)
 }
 async function acceptSettings($: EngineInterface, snapshot: ModSettingsSnapshot, sent = 0): Promise<void> {
@@ -495,6 +510,21 @@ async function rememberAsked($: EngineInterface, level: Pick['asked']): Promise<
   } catch (error) { await report($, 'asked effort store', error) }
 }
 
+/** The panes whose side-panel seat was told this session (reset at session.start). */
+const seatTold = new Set<string>()
+/**
+ * In the Claude desktop app a pane opened beside a file tab is seated behind it as a tab in the
+ * panel's list, and the app refuses `focus` (owner, 2026-12-11). Said once per pane per session,
+ * and only where the desktop app draws: a terminal has no side panel tabs.
+ */
+async function tellSeat($: EngineInterface, pane: string, title: string, language: Lang): Promise<void> {
+  if (seatTold.has(pane)) return
+  try {
+    if (!(await $.session.surfaces()).includes('desktop')) return
+  } catch { return }
+  seatTold.add(pane)
+  $.ui.toast(t(language, 'toasts.paneSeat', { panel: title }))
+}
 // The engine's pane list is authoritative: a reload can close panes without sending ui.close.
 async function isLogUp($: EngineInterface): Promise<boolean> {
   return (await $.ui.panes()).some(p => p.id === LOG_PANE)
@@ -512,12 +542,12 @@ async function toggleLog($: EngineInterface): Promise<boolean> {
   if (open) await $.ui.close({ id: LOG_PANE })
   else {
     // The surface may decline to draw the pane; say why rather than doing nothing on a press.
-    const opened = await $.ui.open({ id: LOG_PANE, title: t(language, 'commands.logTitle') })
+    const opened = await $.ui.open({ id: LOG_PANE, title: t(language, 'commands.logTitle'), focus: true })
     if (!opened.isPlaced) {
       const why = 'reason' in opened && opened.reason ? String(opened.reason) : 'not placed'
       $.ui.toast(t(language, 'toasts.logNotPlaced', { reason: why }))
       await report($, 'log pane', why)
-    }
+    } else await tellSeat($, LOG_PANE, t(language, 'band.log'), language) // the band's name ("로그"); the pane's title is the product name
   }
   await syncPanes($)
   if (!open) await refreshRouter($)
@@ -527,7 +557,11 @@ async function toggleAgents($: EngineInterface): Promise<void> {
   const language = await read($, lang)
   const open = (await $.ui.panes()).some(p => p.id === AGENTS_PANE)
   if (open) await $.ui.close({ id: AGENTS_PANE })
-  else await $.ui.open({ id: AGENTS_PANE, title: t(language, 'commands.agentsTitle') })
+  else {
+    const title = t(language, 'commands.agentsTitle')
+    const opened = await $.ui.open({ id: AGENTS_PANE, title, focus: true })
+    if (opened.isPlaced) await tellSeat($, AGENTS_PANE, title, language)
+  }
   await syncPanes($)
 }
 /**
@@ -584,7 +618,11 @@ async function toggleLimits($: EngineInterface): Promise<void> {
   if ((await $.ui.panes()).some(p => p.id === LIMITS_PANE)) await $.ui.close({ id: LIMITS_PANE })
   else {
     await Promise.all([refreshLimits($), refreshCost($, true)])
-    await $.ui.open({ id: LIMITS_PANE, title: t(language, 'commands.limitsTitle') })
+    // focus asks the app to bring the pane to the front: opened beside a file tab, it was seated behind
+    // it (owner, 2026-12-11); a refused focus costs nothing.
+    const title = t(language, 'commands.limitsTitle')
+    const opened = await $.ui.open({ id: LIMITS_PANE, title, focus: true })
+    if (opened.isPlaced) await tellSeat($, LIMITS_PANE, title, language)
   }
 }
 /**
@@ -662,16 +700,21 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     // Read even with the band hidden: the strip shows over whatever is above the prompt.
     await refreshPhoneQueue($, session)
     const open = await isLogUp($)
-    if (!open && await read($, bandHidden)) { await update($, line, () => null); return }
+    if (!open && await read($, bandHidden)) { await setNotice($, null); return }
     const own = await $.http.fetch(`${admin}/api/requests?kind=messages&n=${open ? 60 : 20}&session=${encodeURIComponent(session)}`)
     if (!own.ok) throw new Error(t(language, 'commands.routerHttp', { status: own.status }))
-    const mine = (object(JSON.parse(own.text)).requests ?? []) as StatusRequest[]
+    const answer: unknown = JSON.parse(own.text)
+    const mine = (object(answer).requests ?? []) as StatusRequest[]
+    // The Antigravity agent's current step in this chat's running turn, written only when it changes:
+    // each write redraws the band.
+    const step = liveStep(answer, language)
+    if (step !== await read($, progress)) await update($, progress, () => step)
     const newest = mine[0] ?? null
-    const notice = newest && newest.session === undefined ? t(language, 'band.routerRestart') : null
-    if (notice !== await read($, line)) await update($, line, () => notice)
+    const notice = newest && newest.session === undefined ? 'restart' : null
+    await setNotice($, notice)
     // Do not show a route belonging to another chat from a router without session support. The
     // route is this chat's own: subagents share its session id, and a route that moved with each
-    // worker request redrew the band every poll, starting 리플이's motion over each time.
+    // worker request redrew the band every poll, starting the glyph's motion over each time.
     const route = notice ? null : mine.find(r => !r.subagent) ?? await read($, last)
     if (JSON.stringify(route) !== JSON.stringify(await read($, last))) await update($, last, () => route)
     if (!open) return
@@ -684,7 +727,7 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     const rows = shown.map(record => ({ ...record, mine: record.session === session }))
     if (JSON.stringify(rows) !== JSON.stringify(await read($, requests))) await update($, requests, () => rows)
   } catch (error) {
-    if (await read($, line) !== t(language, 'band.routerDown')) await update($, line, () => t(language, 'band.routerDown'))
+    await setNotice($, 'down')
     await report($, 'router poll', error)
   } finally { polling = false }
 }
@@ -1133,11 +1176,21 @@ async function toggleAuto($: EngineInterface): Promise<void> {
 async function keepWarmOn($: EngineInterface, s: Settings): Promise<boolean> {
   return await read($, warmHere) ?? s.keepWarm
 }
-async function toggleWarm($: EngineInterface): Promise<void> {
+/** Whether this chat's model is an Antigravity agent, which keeps its own context (no Anthropic cache to warm). */
+async function onAgyModel($: EngineInterface): Promise<boolean> {
+  // The session's current model decides (the one the band and judge read): the cached one is the previous turn's,
+  // and a pick of native Claude after an agy turn must not keep reading as agy. It is only the fallback.
+  let current: string | null | undefined
+  try { current = await $.session.model() } catch { current = null }
+  return isAgyModel(current || await read($, modelIs))
+}
+/** Returns the new state and whether Settings agree with it, so a reply can say what a new chat will do. */
+async function toggleWarm($: EngineInterface): Promise<{ on: boolean, followsSettings: boolean }> {
   const s = await currentSettings($)
   const on = !await keepWarmOn($, s)
   await update($, warmHere, () => on === s.keepWarm ? null : on)
   if (on) await update($, warm, value => ({ ...value, stopped: undefined }))
+  return { on, followsSettings: on === s.keepWarm }
 }
 async function toggleSave($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
@@ -1664,7 +1717,8 @@ async function tick($: EngineInterface): Promise<void> {
     await scheduleCountdown($)
     if (await read($, handoff)) await driveHandoff($)
     const s = { ...await currentSettings($) }
-    s.keepWarm = await keepWarmOn($, s)
+    // An Antigravity agent has no Claude prompt cache to keep through Claude Code: a ping would only spend a turn.
+    s.keepWarm = await keepWarmOn($, s) && !await onAgyModel($)
     const decision = shouldPing({ settings: s, memo: await read($, cache), warm: await read($, warm), now: await $.clock.now(), idle: !await read($, busy) && !await read($, deciding) && !forking,
       // A restarted process has no live count until its next reply: the store's figure stands in.
       contextTokens: liveContextTokens((await read($, context))?.tokens, rememberedContext), lastRealReplyAt: await read($, lastRealReplyAt) })
@@ -1692,17 +1746,93 @@ async function tick($: EngineInterface): Promise<void> {
   } catch (error) { await report($, 'session tick', error) }
   finally { ticking = false }
 }
+/**
+ * Live activity for the phone (desktop-activity.ts): one recorder per mod instance, made with the first `$` a hook
+ * hands it (timers run on that engine handle, as startTimers' do). Only the Claude app's own CLI reports: a terminal
+ * or SDK run of the same session is the host's to observe some other way.
+ */
+let activityRecorder: ActivityRecorder | null = null
+let activityAdmin: { url: string; at: number } | null = null
+let activityDesktop: boolean | null = null
+function activityOf($: EngineInterface): ActivityRecorder {
+  activityRecorder ??= new ActivityRecorder({
+    now: () => $.clock.now(),
+    after: (ms, fn) => { $.clock.after(ms, async () => { await fn() }) },
+    session: async () => {
+      activityDesktop ??= await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop'
+      if (!activityDesktop) return null
+      return { id: await $.session.id(), cwd: await $.session.cwd().catch(() => '') }
+    },
+    post: async body => {
+      const now = await $.clock.now()
+      if (!activityAdmin || now - activityAdmin.at > 30_000) activityAdmin = { url: await adminUrl($), at: now }
+      const answer = await $.http.fetch(`${activityAdmin.url}/api/phone-activity`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      let reset = false
+      let running: number | undefined
+      if (answer.status === 200) {
+        try {
+          const said = object(JSON.parse(answer.text))
+          reset = said.reset === true
+          if (typeof said.running === 'number' && Number.isSafeInteger(said.running) && said.running >= 0) running = said.running
+        } catch { reset = false }
+      }
+      return { status: answer.status, ...(reset ? { reset } : {}), ...(running !== undefined ? { running } : {}) }
+    },
+    generation: () => generation,
+    failed: (where, error) => { void report($, where, error).catch(() => undefined) },
+  }, producerId())
+  return activityRecorder
+}
+/**
+ * The Claude app's own directory for the host (desktop-state.ts, phase 3): every app session's mod names its conversation
+ * to the host, and the one the host gives the reporter lease reads the app's session list and sidebar sections. Run from
+ * a timer only (startTimers): a read never holds a hook, and nothing is read of the app until the host has answered.
+ */
+let appStateReporter: AppStateReporter | null = null
+let appStateAdmin: { url: string; at: number } | null = null
+function appStateOf($: EngineInterface): AppStateReporter {
+  appStateReporter ??= new AppStateReporter({
+    now: () => $.clock.now(),
+    sleep: ms => $.clock.sleep(ms),
+    random: () => Math.random(),
+    desktop: async () => await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop',
+    cli: () => $.session.id(),
+    generation: () => generation,
+    listSessions: limit => $.mcp.call('ccd_session_mgmt', 'list_sessions', { include_archived: true, limit }),
+    self: () => $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: 'self' }),
+    sections: () => $.mcp.call('ccd_sidebar', 'list_sections', {}),
+    post: async body => {
+      const now = await $.clock.now()
+      if (!appStateAdmin || now - appStateAdmin.at > 30_000) appStateAdmin = { url: await adminUrl($), at: now }
+      const answer = await $.http.fetch(`${appStateAdmin.url}/api/phone-appstate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      return { status: answer.status, text: answer.text }
+    },
+    failed: (where, detail) => { void report($, where, detail).catch(() => undefined) },
+  }, producerId())
+  return appStateReporter
+}
 let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
 let currentTurn: string | null = null
+/**
+ * When `currentTurn` started, on this computer's clock: a steer enters, and a Stop stops, only a turn that ran
+ * when the person sent it.
+ */
+let currentTurnAt = 0
 /** The session id a /clear in place gave the session (classic.SessionStart, source clear), until the inbox run reads it. */
 let clearedTo: string | null = null
 
-/** Stops the main turn the mod saw start. The host then sends the phone's message as the turn after it. */
-async function stopTurn($: EngineInterface): Promise<boolean> {
+/**
+ * Stops the main turn the mod saw start, if it ran when the host received the Stop (`offer.sentAt`: stopsTurn).
+ * The host then sends the phone's message as the turn after it.
+ */
+async function stopTurn($: EngineInterface, offer: { sentAt?: unknown }): Promise<boolean> {
   const turnId = currentTurn
-  if (!turnId) return false
+  if (!turnId || !stopsTurn(offer, currentTurnAt)) return false
+  // A Stop is no "send now": an Antigravity agent turn the router holds for one is let go at once (the abort does not
+  // raise session.stop).
+  void signalAgySteer($, turnId, true).catch(() => undefined)
   await $.turn.abort({ turnId })
   return true
 }
@@ -1795,8 +1925,181 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
   return await forgetAsk($, admin, ask)
 }
 
-/** The inbox kinds this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). */
-const INBOX_CAPS = 'command'
+/**
+ * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
+ * marks `steer` goes into the running turn (`wait: false`), not after it. `applaunch`: it starts a Claude app session for
+ * a phone create with the checks in runPhoneLaunch (an earlier build announced `launch` without them; the host offers it none).
+ */
+const INBOX_CAPS = 'command,steer,applaunch'
+/** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
+const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
+/**
+ * `&mode=<mode>` for an inbox read: the session's permission mode as the engine holds it now. The host changes a
+ * mode through the Remote Control bridge, whose answer is no proof the app made the change, and counts it applied
+ * only once a read reports it. Nothing when the engine serves no mode, or one that is not a mode's letters.
+ */
+async function modeParam($: EngineInterface): Promise<string> {
+  const mode = await engineMode($)
+  return mode ? `&mode=${mode}` : ''
+}
+/**
+ * Tells the router this session's permission mode (`POST /api/agy-permission-mode`), before an Antigravity agent
+ * request: the router asks the person on Claude Code's own cards only where that mode asks first. Nothing when the
+ * engine serves no mode; a router that does not answer within a second leaves the turn as before.
+ */
+let lastModeReport: ModeReport | undefined
+async function reportAgyMode($: EngineInterface, turnId: string, model: string | null | undefined): Promise<void> {
+  const mode = await engineMode($)
+  const session = await $.session.id()
+  const now: ModeReport = { session, mode, turnId, at: await $.clock.now() }
+  if (!modeReportDue(model, now, lastModeReport)) return
+  // The turn goes too: a card the request puts out is that turn's, so a late Stop of an earlier turn leaves it alone.
+  const body = mode ? { session, mode, turnId } : { session, turnId }
+  const response = await $.http.fetch(`${await adminUrl($)}/api/agy-permission-mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
+  // Only a report the router took counts: one it missed is sent again with the next request.
+  if (response.ok) lastModeReport = now
+}
+/** The do-nothing tool whose call the router ends an Antigravity agent response on, so Claude Code hands over a queued message (§4d-iii "Steering"). */
+const AGY_STEER_TOOL = 'agy_steer_point'
+/** Its name as Claude Code calls it: `mcp__<plugin>__<name>`, this plugin being `ripple`. */
+const AGY_STEER_CALL = `mcp__ripple__${AGY_STEER_TOOL}`
+/**
+ * Tells the router the person sent a message while this session's Antigravity agent turn runs (`POST /api/agy-steer`,
+ * no words: Claude Code hands those over itself beside the steer point's result), or (`stop`) that they stopped the
+ * turn `turnId` (null when the mod saw no turn start: the router then withdraws whatever card is out). Nothing on
+ * another model; a router that does not answer within a second changes nothing.
+ */
+async function signalAgySteer($: EngineInterface, turnId: string | null, stop = false): Promise<void> {
+  if (!await onAgyModel($)) return
+  const session = await $.session.id()
+  const body = stop ? (turnId === null ? { session, stop: true } : { session, stop: true, turnId }) : { session, turnId }
+  await $.http.fetch(`${await adminUrl($)}/api/agy-steer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
+}
+/** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
+async function engineMode($: EngineInterface): Promise<string | undefined> {
+  try {
+    const { value } = await $.state.get(ENGINE_MODE)
+    return typeof value === 'string' && /^[A-Za-z]{1,30}$/.test(value) ? value : undefined
+  } catch { return undefined }
+}
+/**
+ * Why a phone offer failed, as a class the host acts on (never the engine's words, which may quote the message).
+ * `drop:stopped` is the engine's refusal while a Stop stands and nobody has typed since: nothing entered.
+ */
+type InboxReason = 'drop:stopped' | 'drop:other' | 'threw' | 'late' | 'no-turn'
+/** The start of the engine's own refusal while a Stop stands (Claude Code 2.1.335: "the session was stopped and nobody has sent input since"). */
+const STOPPED_DROP = 'the session was stopped'
+function dropReason(drop: unknown): InboxReason {
+  return typeof drop === 'string' && drop.startsWith(STOPPED_DROP) ? 'drop:stopped' : 'drop:other'
+}
+/**
+ * Reports a claimed offer's outcome, with why it failed. A router or host that predates reasons answers
+ * 400 to the extra field: the result is sent again without it, so the host still hears the outcome.
+ */
+/** What makes two offers of one item the same message: a Send Now offers it again dated anew (`sentAt`), maybe as a steer. */
+function sameOffer(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return (['text', 'sentAt', 'kind', 'command', 'steer'] as const).every(key => a[key] === b[key])
+}
+/**
+ * Claims an inbox offer, naming the revision it was read with: the host refuses (409) a claim for an offer it has
+ * since replaced (a Send Now offers the same message again, dated anew), and the next read finds the new one. A host
+ * or router that predates revisions refuses the field (400). The claim then names no offer, so it goes again without
+ * the field only for the offer as the inbox holds it now, unchanged since it was read (`reread`); one replaced
+ * meanwhile is not claimed (`superseded`), and the next read takes the new one, never the payload read before it.
+ */
+async function claimOffer($: EngineInterface, admin: string, offer: Record<string, unknown>, reread: () => Promise<unknown[]>): Promise<{ status: number; superseded?: true; claim?: number }> {
+  const itemId = offer.itemId as string
+  const rev = offer.rev
+  const post = async (body: Record<string, unknown>) => {
+    const answer = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    const claim = answer.status === 200 ? claimNumber(answer.text) : undefined
+    return { status: answer.status, ...(claim !== undefined ? { claim } : {}) }
+  }
+  const withRev = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0
+  const claim = await post(withRev ? { itemId, rev } : { itemId })
+  if (claim.status !== 400 || !withRev) return claim
+  const now = (await reread()).map(object).find(fresh => fresh.itemId === itemId)
+  if (!now) return { status: 409 }
+  if (!sameOffer(now, offer)) return { status: 409, superseded: true }
+  return post({ itemId })
+}
+/**
+ * The number the host gave this claim in its answer (a host that predates it gives none). The result echoes it: a
+ * result sent again after the item was offered and claimed anew must not settle the new claim.
+ */
+function claimNumber(text: string): number | undefined {
+  try {
+    const claim = object(JSON.parse(text)).claim
+    return typeof claim === 'number' && Number.isSafeInteger(claim) && claim > 0 ? claim : undefined
+  } catch { return undefined }
+}
+/**
+ * Offers this mod claimed and has not yet answered, by item id → the session it claimed them for: in its engine (a
+ * steer held behind the running turn), running (a command), or a result the host has not taken yet. Every inbox read
+ * names the session's (`holding`): the host waits on a claimed steer only while the mod says it holds it, so one this
+ * mod no longer holds (it restarted, or gave up sending the result) becomes the person's to decide, never a resend.
+ */
+const inboxHeld = new Map<string, string>()
+/** Item id → the number the host gave the claim this mod holds (absent when the host gave none). */
+const inboxClaims = new Map<string, number>()
+/** Results the host did not take (no answer, or one neither 200 nor 409), sent again on later ticks for UNSENT_RESULT_MS. */
+const unsentResults = new Map<string, { outcome: 'submitted' | 'failed'; reason?: InboxReason; claim?: number; since: number; retryAt: number }>()
+/** How long a result the host did not take is sent again: well past the host's own window, which it renews meanwhile. */
+const UNSENT_RESULT_MS = 10 * 60_000
+/** How often an unsent result goes again. */
+const UNSENT_RESULT_RETRY_MS = 5_000
+/** The `holding` the host's MOD_HOLDING accepts: at most 20 ids, the latest claims kept. */
+function holdingParam(session: string): string {
+  const ids = [...inboxHeld].filter(([, held]) => held === session).map(([itemId]) => itemId).slice(-20)
+  return `&holding=${ids.join(',')}`
+}
+/**
+ * Sends a claimed offer's result. Taken (200), or the offer already settled or given up on (409, as when an earlier
+ * send got through but its answer was lost): the mod holds it no more. Anything else keeps the result to send again
+ * (sendUnsentResults): an accepted steer whose result was lost would otherwise end, once the host's window runs out,
+ * as unknown though it went in. False when it was not taken.
+ */
+async function deliverResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason, claim?: number): Promise<boolean> {
+  let status = 0
+  try { status = await postInboxResult($, admin, itemId, outcome, reason, claim) } catch { /* kept to send again below */ }
+  // The item was claimed anew since this claim (the host offered it again): what is held and unsent now is the new claim's.
+  const current = inboxClaims.get(itemId)
+  const replaced = claim !== undefined && current !== undefined && current !== claim
+  if (status === 200 || status === 409) {
+    if (!replaced) { unsentResults.delete(itemId); inboxHeld.delete(itemId); inboxClaims.delete(itemId) }
+    return true
+  }
+  // A result for a claim since replaced is not kept to send again: the new claim has its own.
+  if (replaced) return false
+  const now = await $.clock.now()
+  const unsent = unsentResults.get(itemId)
+  unsentResults.set(itemId, { outcome, ...(reason !== undefined ? { reason } : {}), ...(claim !== undefined ? { claim } : {}), since: unsent?.since ?? now, retryAt: now + UNSENT_RESULT_RETRY_MS })
+  return false
+}
+/** This mod now holds a claim: a result still unsent for an earlier claim of the item is moot (the host offered it again). */
+function holdClaim(itemId: string, session: string, claim?: number): void {
+  unsentResults.delete(itemId)
+  inboxHeld.set(itemId, session)
+  if (claim !== undefined) inboxClaims.set(itemId, claim); else inboxClaims.delete(itemId)
+}
+/** Sends again the results the host has not taken, each at most every UNSENT_RESULT_RETRY_MS; one past UNSENT_RESULT_MS is let go. */
+async function sendUnsentResults($: EngineInterface, admin: string): Promise<void> {
+  for (const [itemId, unsent] of [...unsentResults]) {
+    const now = await $.clock.now()
+    if (now - unsent.since > UNSENT_RESULT_MS) { unsentResults.delete(itemId); inboxHeld.delete(itemId); inboxClaims.delete(itemId); continue }
+    if (now < unsent.retryAt) continue
+    await deliverResult($, admin, itemId, unsent.outcome, unsent.reason, unsent.claim)
+  }
+}
+async function postInboxResult($: EngineInterface, admin: string, itemId: string, outcome: 'submitted' | 'failed', reason?: InboxReason, claim?: number): Promise<number> {
+  const post = (body: Record<string, string | number>) => $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const withReason = outcome === 'failed' && reason !== undefined
+  // `claim` says which claim of the item this answers: the host ignores a result for one it has since replaced.
+  const named: Record<string, number> = claim !== undefined ? { claim } : {}
+  const result = await post({ itemId, outcome, ...(withReason ? { reason } : {}), ...named })
+  if (result.status === 400 && withReason) return (await post({ itemId, outcome, ...named })).status
+  return result.status
+}
 /** The command a claimed phone offer is running, until it settles: the inbox poll goes on meanwhile (it is the host's heartbeat). */
 let phoneCommandRunning = false
 
@@ -1806,25 +2109,268 @@ let phoneCommandRunning = false
  * or it threw. The caller does not wait for it, so a slow command (/compact) never stops the inbox poll; the
  * host waits for the result much longer than for a prompt's submit.
  */
-async function runPhoneCommand($: EngineInterface, admin: string, itemId: string, command: string, args: string): Promise<void> {
+async function runPhoneCommand($: EngineInterface, admin: string, itemId: string, command: string, args: string, claim?: number): Promise<void> {
   let outcome: 'submitted' | 'failed' = 'failed'
   try {
     await $.command.run({ command, args })
     outcome = 'submitted'
   } catch { /* the host shows the failed item for a deliberate resend */ }
   try {
-    const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId, outcome }) })
-    // 409: the host already gave this offer up (its result window ran out); that is no poll failure, so polling goes on.
-    if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+    // A result the host did not take goes again on later ticks; the inbox poll goes on meanwhile.
+    if (!await deliverResult($, admin, itemId, outcome, outcome === 'failed' ? 'threw' : undefined, claim)) await report($, 'phone inbox', 'request failed')
+  } finally { phoneCommandRunning = false }
+}
+
+/**
+ * Claims the phone's stop and runs it: `$.turn.abort` on the main turn the mod saw start, if that turn ran when the
+ * host received the Stop (`offer.sentAt`); otherwise it reports `no-turn`. False when the host gave it to no one
+ * (409). Throws on any other claim or result answer, as the inbox run does.
+ */
+async function takePhoneStop($: EngineInterface, admin: string, session: string, offer: { itemId: string; sentAt?: unknown }): Promise<boolean> {
+  const itemId = offer.itemId
+  const claimAt = await $.clock.now()
+  const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId }) })
+  if (claim.status === 409) return false
+  if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
+  const claimed = claimNumber(claim.text)
+  holdClaim(itemId, session, claimed)
+  let outcome: 'submitted' | 'failed' = 'failed'
+  let reason: InboxReason = 'late'
+  try {
+    const now = await $.clock.now()
+    // A claim answered this late is not run: the host may be close to giving up on it.
+    if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
+      reason = 'threw'
+      if (await stopTurn($, offer)) outcome = 'submitted'; else reason = 'no-turn'
+    }
+  } catch { /* `reason` stays `threw` (or `late`) */ }
+  // A result the host did not take goes again on later ticks (deliverResult).
+  if (!await deliverResult($, admin, itemId, outcome, reason, claimed)) await report($, 'phone inbox', 'request failed')
+  return true
+}
+
+let stopsPolling = false
+/**
+ * A tick that finds the inbox run still busy (a steer waits for the running turn's next step, which may be
+ * minutes of tool calls; a submit hook is slow) reads the inbox for a stop alone and runs it. The phone's Stop
+ * expired unread after 6 s while a steer waited, and the turn ran on (red team 2026-12-08). The read is marked
+ * `stops` (the host's STOPS_ONLY): it keeps the Stop's route alive without telling the host the mod would take a
+ * message now; a message offered meanwhile would expire unclaimed, so the host keeps it waiting instead. Everything
+ * else stays for the inbox run, which takes one thing at a time, in order. Results the host has not taken are sent
+ * again here too (the inbox run does so only when it is free).
+ */
+async function pollPhoneStops($: EngineInterface): Promise<void> {
+  if (stopsPolling) return
+  stopsPolling = true
+  try {
+    if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') return
+    if (await $.clock.now() < inboxRetryAt) return
+    const session = await $.session.id()
+    const admin = await adminUrl($)
+    // Results the host did not take go again from here too: a Stop's result lost while the inbox run is blocked behind a
+    // steer would otherwise wait for that run to end, and the host gives the Stop up as unknown though it ran.
+    await sendUnsentResults($, admin)
+    // It names what the mod holds too: a steer the engine holds is what keeps the inbox run busy.
+    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops${await modeParam($)}${holdingParam(session)}`)
+    if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
+    const offers = object(JSON.parse(list.text)).offers
+    if (!Array.isArray(offers)) throw new Error('invalid inbox response')
+    for (const raw of offers) {
+      const offer = object(raw)
+      if (offer.kind !== 'abort') continue
+      if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId)) throw new Error('invalid inbox offer')
+      if (await $.session.id() !== session) return
+      await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })
+    }
   } catch {
     inboxRetryAt = await $.clock.now() + 15_000
     await report($, 'phone inbox', 'request failed')
-  } finally { phoneCommandRunning = false }
+  } finally { stopsPolling = false }
+}
+
+/**
+ * Desktop-first create: the launch this mod is running (one at a time), and the results the host has not taken yet,
+ * kept in the store too so a restarted mod (its CLI restarted by the app) still sends them: a launch whose result is
+ * lost is left unknown on the phone, and only this result can settle it. The call itself is never made again.
+ */
+let launchRunning = false
+const LAUNCH_STORE_PREFIX = 'phone-launch-result:'
+/** How long a started child's detach may run before its result goes to the host without it (as nested). */
+const LAUNCH_DETACH_WAIT_MS = 10_000
+const unsentLaunches = new Map<string, { body: Record<string, unknown>; since: number; retryAt: number }>()
+let launchStoreRead = false
+
+async function postLaunch($: EngineInterface, admin: string, route: 'claim' | 'result', body: Record<string, unknown>): Promise<number> {
+  const answer = await $.http.fetch(`${admin}/api/phone-launch/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  return answer.status
+}
+
+/** Sends a launch result; taken (200) or refused for good (409): forgotten. Anything else: kept and sent again later. */
+async function deliverLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+  const launchId = body.launchId as string
+  let status = 0
+  try { status = await postLaunch($, admin, 'result', body) } catch { /* kept below */ }
+  // A router older than the `changed` reason refuses it (400): the same "nothing was started" goes as a refusal
+  // without a reason, which every router takes, never left for the host to answer as unknown.
+  if (status === 400 && body.outcome === 'refused' && body.reason === 'changed') {
+    const older: Record<string, unknown> = { launchId, outcome: 'refused' }
+    await keepLaunch($, older)
+    await deliverLaunch($, admin, older)
+    return
+  }
+  const now = await $.clock.now()
+  if (status === 200 || status === 409) {
+    if (unsentLaunches.get(launchId)?.body === body || !unsentLaunches.has(launchId)) {
+      unsentLaunches.delete(launchId)
+      try { await $.store.delete(LAUNCH_STORE_PREFIX + launchId) } catch { /* the next start sends it once more; the host takes a repeat */ }
+    }
+    return
+  }
+  unsentLaunches.set(launchId, { body, since: unsentLaunches.get(launchId)?.since ?? now, retryAt: now + UNSENT_RESULT_RETRY_MS })
+}
+
+/** Results the host has not taken, and those a restarted mod left in the store, sent again at most every UNSENT_RESULT_RETRY_MS for UNSENT_RESULT_MS. */
+async function sendUnsentLaunches($: EngineInterface, admin: string): Promise<void> {
+  if (!launchStoreRead) {
+    launchStoreRead = true
+    try {
+      for (const key of await $.store.keys()) {
+        if (!key.startsWith(LAUNCH_STORE_PREFIX)) continue
+        const saved = object(await $.store.get(key))
+        const body = object(saved.body)
+        if (typeof body.launchId !== 'string' || typeof saved.since !== 'number' || unsentLaunches.has(body.launchId)) continue
+        unsentLaunches.set(body.launchId, { body, since: saved.since, retryAt: 0 })
+      }
+    } catch { /* nothing kept to send */ }
+  }
+  for (const [launchId, unsent] of [...unsentLaunches]) {
+    const now = await $.clock.now()
+    if (now - unsent.since > UNSENT_RESULT_MS) {
+      unsentLaunches.delete(launchId)
+      try { await $.store.delete(LAUNCH_STORE_PREFIX + launchId) } catch { /* let go */ }
+      continue
+    }
+    if (now >= unsent.retryAt) await deliverLaunch($, admin, unsent.body)
+  }
+}
+
+/** Keeps the result to send, in memory and in the store: a crash between the call and the post still leaves it to send. */
+async function keepLaunch($: EngineInterface, body: Record<string, unknown>): Promise<void> {
+  const now = await $.clock.now()
+  const since = unsentLaunches.get(body.launchId as string)?.since ?? now
+  unsentLaunches.set(body.launchId as string, { body, since, retryAt: now + UNSENT_RESULT_RETRY_MS })
+  try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since }) } catch { /* kept in memory */ }
+}
+
+/** Keeps the result in the store only: a restarted mod sends it, this one's poll does not (runPhoneLaunch sends it once complete). */
+async function storeLaunch($: EngineInterface, body: Record<string, unknown>): Promise<void> {
+  try { await $.store.set(LAUNCH_STORE_PREFIX + (body.launchId as string), { body, since: await $.clock.now() }) } catch { /* sent from memory once complete */ }
+}
+
+/** Keeps the result (keepLaunch), then sends it. */
+async function reportLaunch($: EngineInterface, admin: string, body: Record<string, unknown>): Promise<void> {
+  await keepLaunch($, body)
+  await deliverLaunch($, admin, body)
+}
+
+/** Why this mod would not start the offered session, checked with nothing called; null when it may claim. */
+async function launchDecline($: EngineInterface, session: string, offer: PhoneLaunch): Promise<LaunchDecline | null> {
+  try {
+    if (await $.session.id() !== session) return 'session'
+    const settings = await launchSettings($, offer)
+    if (settings) return settings
+    // The app starts a child that names this session's own folder in that folder as this session holds it (its
+    // worktree, when it has one), so only a session that runs, and started, in the very folder asked for may start it.
+    const folder = (value: string) => value.length > 1 ? value.replace(/[\\/]+$/, '') : value
+    if (folder(await $.session.cwd()) !== folder(offer.cwd) || folder(await $.session.root()) !== folder(offer.cwd)) return 'cwd'
+    if (await imagesRide($, session)) return 'images'
+    if (!(await $.tool.list()).some(tool => tool.name === START_TOOL)) return 'tool'
+    return null
+  } catch { return 'invalid' }
+}
+
+/** Whether this session's engine still holds the mode and model the offer names: read before the claim and again right before the call. */
+async function launchSettings($: EngineInterface, offer: PhoneLaunch): Promise<'mode' | 'model' | null> {
+  const mode = await engineMode($)
+  if (mode === undefined || mode !== offer.expect.mode || !START_MODES.includes(mode)) return 'mode'
+  if (!sameModel(offer.expect.model!, await $.session.model())) return 'model'
+  return null
+}
+
+/**
+ * Whether this session's latest person input carried an image, by session (`prompt.submit`): the app hands those
+ * images to a child this session starts in its own folder (desktop-create.ts imagesMayRide). Absent: not seen yet.
+ */
+const humanImages = new Map<string, boolean>()
+
+/** Whether a person's image would ride into a child this session starts now (imagesMayRide): read before the claim and again right before the call. */
+async function imagesRide($: EngineInterface, session: string): Promise<boolean> {
+  // Read only when the mod saw no input itself; the engine takes no `last` with `as` (2026-12-08), so the tail is cut here.
+  const recent = humanImages.has(session) ? [] : await $.session.messages({ as: 'api' }).then(rows => Array.isArray(rows) ? rows.slice(-40) : null, () => null)
+  return imagesMayRide(humanImages.get(session), recent)
+}
+
+/**
+ * Runs one launch offer beside the inbox poll: declines it (nothing called) or claims it, reads the settings once more
+ * and makes the one start_session call, keeps what the app answered, moves a started child to top level at once
+ * (detach_session, before the host hears of it: a short first turn must not end under this session, which would then
+ * be told and may continue), reports, then reports again with the child's settings as the app reads them.
+ */
+async function runPhoneLaunch($: EngineInterface, admin: string, session: string, raw: unknown): Promise<void> {
+  const offer = phoneLaunch(raw, session)
+  const launchId = object(raw).launchId
+  if (!offer) {
+    if (typeof launchId === 'string' && /^[\w-]{1,100}$/.test(launchId)) await postLaunch($, admin, 'claim', { launchId, decline: 'invalid' })
+    return
+  }
+  const named = offer.rev !== undefined ? { launchId: offer.launchId, rev: offer.rev } : { launchId: offer.launchId }
+  const decline = await launchDecline($, session, offer)
+  if (decline) { await postLaunch($, admin, 'claim', { ...named, decline }); return }
+  // Without a 200 nothing is called: a lost answer may have claimed it, and the host then reports the create unknown.
+  if (await postLaunch($, admin, 'claim', named) !== 200) return
+  // The person may have changed this session's mode or model since the read above, or sent it an image (which the app
+  // would hand to the child): then nothing is called (the app would refuse a mode above the session's, and the host
+  // chose this session for the settings it had). Read last, right before the call.
+  let changed: 'mode' | 'model' | 'images' | null
+  try { changed = await launchSettings($, offer) ?? (await imagesRide($, session) ? 'images' : null) } catch { changed = 'mode' }
+  let result: LaunchResult
+  if (changed) result = { outcome: 'refused', reason: 'changed' }
+  else {
+    try { result = launchOutcome(await $.tool.call({ tool: START_TOOL, ...startInput(offer) } as never)) }
+    catch { result = { outcome: 'unknown', reason: 'threw' } }
+  }
+  const first: Record<string, unknown> = result.outcome === 'started' ? { launchId: offer.launchId, outcome: 'started', childId: result.childId } : { launchId: offer.launchId, outcome: result.outcome, reason: result.reason }
+  if (result.outcome !== 'started') { await reportLaunch($, admin, first); return }
+  // The session that starts another nests it and is told when its turns end (the app may then wake it to continue):
+  // the child goes to top level before anything else, the detach call made first, before even the store write.
+  // Refused or unavailable, it stays nested and the host says so; the create stands. What remains open: a child whose
+  // first turn ends before the app has run the detach still leaves its turn-end note on this session, and the app may
+  // wake this one for it. start_session has no option to start a child un-nested and the app only detaches a session
+  // that exists (Claude desktop 18.35363.2, app.asar: detach_session → detachFromParent; side-session turn end →
+  // queuedSideSessionNotes, maybeWakeParentAfterSideSessions), so that window, as long as one detach call, stays.
+  const childId = result.childId
+  const detaching = (async () => object(await $.tool.call({ tool: DETACH_TOOL, session_id: childId } as never)))().then(answer => ({ answer }), () => null)
+  // Kept in the store only, not in the queue the inbox poll sends from: a mod that stops here still sends it when it
+  // starts again, and the poll never sends this result without its placement while the detach runs.
+  await storeLaunch($, first)
+  // The host waits LAUNCH_RESULT_MS (30 s) for this result and then says the create is unknown, although the child
+  // exists: a detach still unanswered after LAUNCH_DETACH_WAIT_MS is reported as nested (it is, until the app moves it),
+  // and its late answer, if it moved the child, is reported again then.
+  const moved = (detach: { answer: Record<string, unknown> } | null): boolean => !!detach && typeof detach.answer.deny !== 'string' && detach.answer.isError !== true
+  const detach = await Promise.race([detaching, $.clock.sleep(LAUNCH_DETACH_WAIT_MS).then(() => 'late' as const)])
+  const placed = { ...first, detached: detach === 'late' ? false : moved(detach) }
+  await reportLaunch($, admin, placed)
+  let settings: ReturnType<typeof childSettings> = {}
+  try { settings = childSettings(await $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: result.childId })) } catch { /* reported without them */ }
+  if (Object.keys(settings).length) await reportLaunch($, admin, { ...placed, ...settings })
+  // Followed apart from this run: the next offer is not held behind a detach that may never answer.
+  if (detach === 'late') void detaching.then(async late => { if (moved(late)) await reportLaunch($, admin, { ...placed, ...settings, detached: true }) })
+    .catch(async () => { await report($, 'phone launch', 'request failed') })
 }
 
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
 async function pollPhoneInbox($: EngineInterface): Promise<void> {
-  if (inboxPolling) return
+  if (inboxPolling) { await pollPhoneStops($); return }
   inboxPolling = true
   try {
     // Only the app's own CLI process types a phone message in (measured 2026-10-27: the app sets
@@ -1835,48 +2381,86 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     const admin = await adminUrl($)
     // `caps` tells the host which kinds beyond a prompt this mod runs: it offers a slash command only to a mod that says so
     // (an older mod would submit the arguments as a prompt), and an offer no mod takes expires on the host as it always did.
-    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}`)
-    if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
-    const offers = object(JSON.parse(list.text)).offers
-    if (!Array.isArray(offers)) throw new Error('invalid inbox response')
-    for (const raw of offers) {
-      const offer = object(raw)
-      if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
-      // `kind` is the host's: an offer without one is a phone message to submit, as before.
-      const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
-      if (await $.session.id() !== session) return
-      // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
-      if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
-      // A clear the host cannot be told about is left unclaimed: the offer expires and the /clear waits.
-      if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
-      // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
-      if (phoneCommandRunning && kind !== 'abort') continue
-      const claimAt = await $.clock.now()
-      const claim = await $.http.fetch(`${admin}/api/phone-inbox/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId }) })
-      if (claim.status === 409) continue
-      if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
-      let outcome: 'submitted' | 'failed' = 'failed'
-      try {
-        const now = await $.clock.now()
-        // A claim answered this late is not submitted: the host may be close to giving up on it.
-        if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
-          if (kind === 'command') {
-            // Run beside the poll, not inside it: the host reads a silent inbox as a mod that left. It gets the result when the command settles.
-            phoneCommandRunning = true
-            void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text)
-            continue
+    // Read again at once after taking something: the host offers a Send now's message only once its stop is reported,
+    // and waiting a whole tick for it left the phone between the stopped turn and the next (2026-12-01). Three rounds at most.
+    // Results the host did not take before go first: each read names them as held, until the host has them.
+    await sendUnsentResults($, admin)
+    await sendUnsentLaunches($, admin)
+    // Launch offers ride the same read (a host that predates them, or a mod it did not choose, gets none).
+    let launches: unknown[] = []
+    const readInbox = async (): Promise<unknown[]> => {
+      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}${await modeParam($)}${holdingParam(session)}`)
+      if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
+      const answer = object(JSON.parse(list.text))
+      const offers = answer.offers
+      if (!Array.isArray(offers)) throw new Error('invalid inbox response')
+      if (Array.isArray(answer.launches)) launches = answer.launches
+      return offers
+    }
+    for (let round = 0, took = true; took && round < 3; round++) {
+      took = false
+      const offers = await readInbox()
+      for (const raw of offers) {
+        const offer = object(raw)
+        if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
+        // `kind` is the host's: an offer without one is a phone message to submit, as before.
+        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
+        if (await $.session.id() !== session) return
+        // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
+        if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
+        // A clear the host cannot be told about is left unclaimed: the offer expires and the /clear waits.
+        if (kind === 'clear' && !await moveRouteReady($, admin, session, offer.itemId)) continue
+        // While a command runs the app is busy with it: nothing else is taken (the host keeps what follows queued behind it), except a stop.
+        if (phoneCommandRunning && kind !== 'abort') continue
+        if (kind === 'abort') { if (await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })) took = true; continue }
+        const claimAt = await $.clock.now()
+        const claim = await claimOffer($, admin, offer, readInbox)
+        // Replaced since it was read (a router that predates revisions): read again, and take the new offer as it is.
+        if (claim.status === 409) { if (claim.superseded) took = true; continue }
+        if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
+        holdClaim(offer.itemId, session, claim.claim)
+        let outcome: 'submitted' | 'failed' = 'failed'
+        // Why it failed, sent with the result: the host retries only what surely did not enter.
+        let reason: InboxReason = 'late'
+        try {
+          const now = await $.clock.now()
+          // A claim answered this late is not submitted: the host may be close to giving up on it.
+          if (now >= claimAt && now - claimAt < 10_000 && await $.session.id() === session) {
+            if (kind === 'command') {
+              // Run beside the poll, not inside it: the host reads a silent inbox as a mod that left. It gets the result when the command settles.
+              phoneCommandRunning = true
+              void runPhoneCommand($, admin, offer.itemId, offer.command as string, offer.text, claim.claim)
+              continue
+            }
+            reason = 'threw'
+            if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
+            else {
+              // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
+              // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.
+              // Only into the turn that ran when the person sent it (steersTurn).
+              const steer = steersTurn(offer, currentTurn !== null ? currentTurnAt : null)
+              // An Antigravity agent turn makes no tool call for the message to enter at: the router opens one when told.
+              // Told first, without waiting: the submit resolves only once the message entered the turn.
+              if (steer && currentTurn) void signalAgySteer($, currentTurn).catch(() => undefined)
+              const sent = await $.prompt.submit(steer ? { text: offer.text, asUser: true, wait: false } : { text: offer.text, asUser: true })
+              if (!('drop' in sent)) outcome = 'submitted'
+              else reason = dropReason(sent.drop)
+            }
           }
-          if (kind === 'abort') { if (await stopTurn($)) outcome = 'submitted' }
-          else if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted' }
-          else {
-            const sent = await $.prompt.submit({ text: offer.text, asUser: true })
-            if (!('drop' in sent)) outcome = 'submitted'
-          }
-        }
-      } catch { /* The host shows the failed item for a deliberate resend. */ }
-      const result = await $.http.fetch(`${admin}/api/phone-inbox/result`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ itemId: offer.itemId, outcome }) })
-      // 409: the host already gave this offer up; that is no poll failure, so polling goes on.
-      if (result.status !== 200 && result.status !== 409) throw new Error(`inbox result HTTP ${result.status}`)
+        } catch { /* The host shows the failed item for a deliberate resend; `reason` stays `threw` (or `late`). */ }
+        // A command runs beside the poll (above) and is not counted: nothing follows it in until it settles.
+        took = true
+        // 409: the host already gave this offer up; that is no poll failure, so polling goes on. A result the host did
+        // not take is sent again on later ticks, and the reads meanwhile name the item as held, so the host waits for it.
+        if (!await deliverResult($, admin, offer.itemId, outcome, reason, claim.claim)) { await report($, 'phone inbox', 'request failed'); took = false; break }
+      }
+    }
+    // One launch at a time, run beside the poll: the host reads a silent inbox as a mod that left.
+    if (!launchRunning && launches.length && await $.session.id() === session) {
+      launchRunning = true
+      void runPhoneLaunch($, admin, session, launches[0])
+        .catch(async () => { await report($, 'phone launch', 'request failed') })
+        .finally(() => { launchRunning = false })
     }
     inboxRetryAt = 0
   } catch {
@@ -2010,10 +2594,440 @@ function startTimers($: EngineInterface): void {
   timersStarted = true
   $.clock.after(1, async () => { await refreshRouter($); await tick($) })
   $.clock.every(1500, async () => { await pollPhoneInbox($) })
+  // Its own cadence inside (hello every 5 s ± 20%, apart from the reads; the holder's list every ~2 s with a phone
+  // connected, ~20 s otherwise).
+  $.clock.every(1000, async () => { await appStateOf($).tick() })
   $.clock.every(3000, async () => { await pollSettingsJobs($) })
   $.clock.every(3000, async () => { await refreshRouter($) })
   $.clock.every(15000, async () => { await tick($) })
-  $.clock.every(1000, async () => { await agentsClock($) })
+  $.clock.every(1000, async () => { await agentsClock($); await pollWorkerJobs($) })
+}
+
+// ---- Antigravity main-session worker delegation bridge -----------------------------------------
+// The router exposes `/api/mod/worker-jobs` so an Antigravity (`agy acp`) main session can delegate
+// tasks through this mod's real `$.agent.spawn(...)` + `requestPick` ladder, keeping Agents panel
+// cards, pins, availability checks, and `worker-picks.jsonl` intact while consuming `agent.report`
+// so no stray `<task-notification>` enters the main chat.
+/** `interims`: how many interim reports of the worker were posted, each numbered (`interimSeq`) so the router keeps the newest. */
+type BridgedWorker = { jobId: string; session: string; model?: string; effort?: Effort; claudeWorker?: boolean; cancelled: boolean; interims?: number }
+type PendingBridgeRoute = { description: string; type: string; model?: string; effort?: Effort; claudeWorker?: boolean; agentId?: string }
+const bridgedByAgent = new Map<string, BridgedWorker>()
+/**
+ * `waitTicks`: minutes the worker spent waiting on a background command of its own (its turn over, the
+ * command still running), added to its progress mark so the router's no-progress stall does not count the
+ * wait (`waitTickAt`: when the last tick was taken, `waitTools`: the worker's tool-call count then; a tick counts
+ * only when that count has not moved since).
+ */
+const bridgedByJob = new Map<string, { agentId?: string; session: string; cancelled: boolean; waitTicks?: number; waitTickAt?: number; waitTools?: number }>()
+/**
+ * Bridged workers whose report was posted, by agent id: a later report of the same agent (it woke when background
+ * work of its own ended, or was resumed) goes to the router as a later report of that job, never to the main chat
+ * (saju-app, 2026-12-11 03:44 KST: seven later reports reached agy's chat as raw notifications). `later`: the last
+ * later report's sequence number, sent as `followUp` so the router tells a retried POST once. Kept as long as the
+ * router keeps finished jobs (`FINISHED_BRIDGES_MAX`, `FINISHED_BRIDGES_MS`); one forgotten reaches the chat.
+ */
+const finishedBridges = new Map<string, { jobId: string; session: string; model?: string; later: number; at: number }>()
+const FINISHED_BRIDGES_MAX = 500
+const FINISHED_BRIDGES_MS = 24 * 60 * 60_000
+/** How long a bridged worker's wait on background work of its own counts as progress, in one-minute ticks (2 hours). */
+const WAIT_TICKS_MAX = 120
+const pendingBridges: PendingBridgeRoute[] = []
+const unsentWorkerResults = new Map<string, { body: string; since: number; retryAt: number }>()
+let workerJobsPolling = false
+let workerJobsRetryAt = 0
+/**
+ * Until when polling goes on with no turn and no worker of ours running: a worker's report was just posted,
+ * or the router said reports wait for a turn's end, so a notification may be offered (§4d-iii "Workers").
+ */
+let workerDeliveryUntil = 0
+/**
+ * The worker notifications by the router's offer key: one the engine accepted is held (not submitted again)
+ * until the router sees it read, or the idle session shows the engine dropped it; a refused one is retried.
+ */
+const deliveries = new DeliveryLedger()
+/** When the main loop's last turn ended (the session idle since then, while `currentTurn` is null). */
+let mainIdleSince = 0
+/** One of Antigravity's own subagents ran at the last poll: polling goes on past the turn until it ends. */
+let nativeLive = false
+
+async function heldBridgeRoute($: EngineInterface, agentId: string): Promise<PendingBridgeRoute | undefined> {
+  if (!pendingBridges.length) return undefined
+  const bound = pendingBridges.find(p => p.agentId === agentId)
+  if (bound) return bound
+  let info: { description: string; type: string } | undefined
+  try { info = (await $.agent.list()).find(x => x.id === agentId) } catch { return undefined }
+  if (!info) return undefined
+  const titled = pendingBridges.filter(p => p.agentId === undefined && p.description === info.description && p.type === info.type)
+  if (!titled.length) return undefined
+  if (titled.length === 1) {
+    titled[0]!.agentId = agentId
+    return titled[0]!
+  }
+  const first = titled[0]!
+  if (titled.every(p => p.model === first.model && p.effort === first.effort && p.claudeWorker === first.claudeWorker)) return first
+  return undefined
+}
+
+async function stopBridgedWorker($: EngineInterface, agentId: string): Promise<void> {
+  try { await $.tool.call({ tool: 'TaskStop', task_id: agentId } as ToolCallInput) } catch { /* already ended or denied */ }
+}
+
+/**
+ * Whether a report of the queue (`unsentWorkerResults`) must go before the one under `key`: a later report of a
+ * job (`<jobId>#<n>`, or its interim one) goes after the job's own report and after every earlier later report
+ * (`<jobId>#<m>`, m below n), so the router hears them in order (red-team round 2, 2026-12-11).
+ */
+function queuedAhead(key: string): boolean {
+  const at = key.indexOf('#')
+  if (at < 0) return false
+  const base = key.slice(0, at)
+  const n = Number(key.slice(at + 1))
+  for (const other of unsentWorkerResults.keys()) {
+    if (other === key) continue
+    if (other === base) return true
+    if (Number.isInteger(n) && other.startsWith(`${base}#`)) {
+      const m = other.slice(base.length + 1)
+      if (m === 'interim' || Number(m) < n) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Posts a worker's report (`key`: the job's id, `<jobId>#<n>` for its n-th later report, `<jobId>#interim` for its
+ * latest interim one). A later report waits while the job's own report is still unsent, so the router never takes
+ * it for the job's result. `sent`: the router took it; `refused`: it answered 409 (it does not know the job, or it
+ * is no longer running); `queued`: not reached, sent again later.
+ */
+async function sendWorkerResult($: EngineInterface, admin: string, jobId: string, payload: Record<string, unknown>, key = jobId): Promise<'sent' | 'refused' | 'queued'> {
+  const body = JSON.stringify(payload)
+  if (!queuedAhead(key)) try {
+    const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    })
+    if (reply.status === 200 || reply.status === 409) {
+      unsentWorkerResults.delete(key)
+      workerDeliveryUntil = await $.clock.now() + 60_000
+      return reply.status === 200 ? 'sent' : 'refused'
+    }
+  } catch { /* queued below for retry */ }
+  const now = await $.clock.now()
+  const prior = unsentWorkerResults.get(key)
+  unsentWorkerResults.set(key, { body, since: prior?.since ?? now, retryAt: now + 2_000 })
+  while (unsentWorkerResults.size > 40) unsentWorkerResults.delete(unsentWorkerResults.keys().next().value!)
+  return 'queued'
+}
+
+/** The router's word that a worker notification entered the session, kept to send again if the router was not reached. */
+const unsentDeliveryAcks = new Map<string, { body: string; since: number; retryAt: number }>()
+
+/** Tells the router the engine accepted the notification naming these jobs (`/api/mod/worker-jobs/delivered`). */
+async function ackDelivery($: EngineInterface, admin: string, session: string, text: string): Promise<void> {
+  const jobs = noticeJobs(text)
+  if (!jobs.length) return
+  const body = JSON.stringify({ session, jobs })
+  const key = `${session}:${jobs.join(',')}`
+  try {
+    const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/delivered`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+    // 404: a router that predates the word; 400: nothing it can use. Neither is sent again.
+    if (reply.status === 200 || reply.status === 400 || reply.status === 404) { unsentDeliveryAcks.delete(key); return }
+  } catch { /* sent again below */ }
+  const now = await $.clock.now()
+  unsentDeliveryAcks.set(key, { body, since: unsentDeliveryAcks.get(key)?.since ?? now, retryAt: now + 2_000 })
+  while (unsentDeliveryAcks.size > 40) unsentDeliveryAcks.delete(unsentDeliveryAcks.keys().next().value!)
+}
+
+async function flushDeliveryAcks($: EngineInterface, admin: string): Promise<void> {
+  if (!unsentDeliveryAcks.size) return
+  const now = await $.clock.now()
+  for (const [key, item] of [...unsentDeliveryAcks]) {
+    if (now - item.since > 10 * 60_000) { unsentDeliveryAcks.delete(key); continue }
+    if (now < item.retryAt) continue
+    try {
+      const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/delivered`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: item.body })
+      if (reply.status === 200 || reply.status === 400 || reply.status === 404) unsentDeliveryAcks.delete(key)
+      else item.retryAt = now + 2_000
+    } catch { item.retryAt = now + 5_000 }
+  }
+}
+
+async function flushUnsentWorkerResults($: EngineInterface, admin: string): Promise<void> {
+  if (!unsentWorkerResults.size) return
+  const now = await $.clock.now()
+  for (const [jobId, item] of [...unsentWorkerResults]) {
+    if (now - item.since > 5 * 60_000) { unsentWorkerResults.delete(jobId); continue }
+    if (now < item.retryAt) continue
+    // A later report (`<jobId>#<n>`) goes only after its job's own report and every earlier one did.
+    if (queuedAhead(jobId)) continue
+    try {
+      const reply = await $.http.fetch(`${admin}/api/mod/worker-jobs/result`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: item.body,
+      })
+      if (reply.status === 200 || reply.status === 409) {
+        unsentWorkerResults.delete(jobId)
+        workerDeliveryUntil = now + 60_000
+      } else item.retryAt = now + 2_000
+    } catch { item.retryAt = now + 5_000 }
+  }
+}
+
+async function runBridgedWorkerJob($: EngineInterface, admin: string, session: string, job: BridgeJobOffer): Promise<void> {
+  if (bridgedByJob.has(job.jobId)) return
+  const jobRec: { agentId?: string; session: string; cancelled: boolean } = { session, cancelled: false }
+  bridgedByJob.set(job.jobId, jobRec)
+  let pending: PendingEffort | undefined
+  let pendingBridge: PendingBridgeRoute | undefined
+  const dropPending = () => {
+    if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) }
+    if (pendingBridge) { const at = pendingBridges.indexOf(pendingBridge); if (at >= 0) pendingBridges.splice(at, 1) }
+  }
+  try {
+    const claim = await $.http.fetch(`${admin}/api/mod/worker-jobs/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jobId: job.jobId, session }),
+    })
+    if (claim.status === 409) { bridgedByJob.delete(job.jobId); return }
+    if (claim.status !== 200) { bridgedByJob.delete(job.jobId); return }
+    if (jobRec.cancelled) { bridgedByJob.delete(job.jobId); return }
+    const s = await currentSettings($)
+    const files = await workerFiles($)
+    const subagentType = resolveBridgeSubagentType(job, s.agentAuto, files.keys())
+    const parentModel = await $.session.model()
+    let input: AgentSpawnInput = {
+      tool_use_id: '',
+      subagentType,
+      description: job.description,
+      prompt: buildBridgePrompt(job),
+      parentModel,
+      provider: { plugin: 'ripple', tier: 'user' },
+      background: true,
+      fork: false,
+      ...(job.cwd ? { cwd: job.cwd } : {}),
+    }
+    let chosen: WorkerPick | undefined
+    if (takesOver(input, s)) {
+      const routed = await requestPick($, input, s)
+      if ('deny' in routed) {
+        bridgedByJob.delete(job.jobId)
+        if (!jobRec.cancelled) {
+          await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'denied', text: routed.deny })
+        }
+        return
+      }
+      input = routed.input
+      chosen = routed.pick
+    } else if (!NATIVE_AGENTS.includes(input.subagentType)) {
+      const marker = readMarker(input.prompt)
+      if (tierOf(marker)) input = { ...input, prompt: input.prompt.replace(MARKER, '').replace(/^\s*\n/, '') }
+      const fix = await workerFix($, input)
+      if (fix) input = { ...input, prompt: fix.prompt, model: fix.model }
+    }
+    const bare = withoutReason(input.prompt)
+    if (bare !== input.prompt) input = { ...input, prompt: bare }
+    try {
+      if (!NATIVE_AGENTS.includes(input.subagentType) && input.description.trim()) {
+        const file = files.get(input.subagentType)
+        const model = input.model ?? (file ? agentModel(file) : undefined) ?? await definitionModel($, input.subagentType) ?? parentModel
+        const effort = chosen?.effort ?? /@([a-z]+)$/.exec(model)?.[1]
+        input = { ...input, description: spawnTitle(input.description, model, effort, await read($, routerModels), pinnedAccountName(model, files.values()), pinnedAccountNames(files.values())) }
+      }
+    } catch (error) { await report($, 'worker bridge title', error) }
+    const claudeWorker = !!(chosen && (chosen.target.agent === 'general-purpose' || input.subagentType === 'ripple:auto'))
+    pending = claudeWorker && chosen ? { description: input.description, type: input.subagentType, effort: chosen.effort } : undefined
+    if (pending) pendingEfforts.push(pending)
+    pendingBridge = (input.model || (claudeWorker && chosen?.effort))
+      ? {
+          description: input.description,
+          type: input.subagentType,
+          ...(input.model ? { model: input.model } : {}),
+          ...(claudeWorker && chosen?.effort ? { effort: chosen.effort, claudeWorker: true } : {}),
+        }
+      : undefined
+    if (pendingBridge) pendingBridges.push(pendingBridge)
+    const spawnModelArg = bridgeSpawnModelArg(input.model, input.subagentType)
+    const spawned = await $.agent.spawn({
+      subagentType: input.subagentType,
+      description: input.description,
+      prompt: input.prompt,
+      ...(spawnModelArg ? { model: spawnModelArg } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+    })
+    if ('deny' in spawned && typeof spawned.deny === 'string') {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      if (!jobRec.cancelled) {
+        await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'denied', text: spawned.deny })
+      }
+      return
+    }
+    const agentId = spawned.agentId
+    if (!agentId) {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      if (!jobRec.cancelled) {
+        await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'failed', text: 'Worker did not start.' })
+      }
+      return
+    }
+    if (pending) pending.agentId = agentId
+    if (pendingBridge) pendingBridge.agentId = agentId
+    const resolvedModel = input.model ?? (typeof spawned.model === 'string' && spawned.model ? spawned.model : undefined)
+    jobRec.agentId = agentId
+    bridgedByAgent.set(agentId, {
+      jobId: job.jobId,
+      session,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(claudeWorker && chosen?.effort ? { effort: chosen.effort, claudeWorker: true } : {}),
+      cancelled: jobRec.cancelled,
+    })
+    if (jobRec.cancelled) {
+      dropPending()
+      bridgedByJob.delete(job.jobId)
+      void stopBridgedWorker($, agentId)
+      return
+    }
+    try {
+      const provider = await spawnProvider($, input.subagentType, resolvedModel ?? '')
+      const effort = chosen?.effort ?? /@([a-z]+)$/.exec(resolvedModel ?? '')?.[1]
+      const now = await $.clock.now()
+      const early = endedEarly.get(agentId)
+      endedEarly.delete(agentId)
+      const rec: AgentRec = { id: agentId, description: input.description, type: input.subagentType, model: resolvedModel ?? '', ...(chosen ? { pick: chosen } : {}), ...(provider ? { provider } : {}), ...(effort ? { effort } : {}), state: early?.state ?? 'running', startedAt: Math.min(now, early ? early.endedAt - (Number(early.outcome.ms) || 0) : now), ...(early ? { endedAt: early.endedAt } : {}), cost: 0 }
+      await update($, agents, list => retainAgents([...list.filter(a => a.id !== rec.id), rec]))
+      await countAgents($)
+      if (early && chosen?.id) await persistWorkerPick($, { ...early.outcome, pick: chosen.id, model: resolvedModel ?? null, cost: 0 })
+    } catch (error) { await report($, 'worker bridge record', error) }
+    finally { dropPending() }
+  } catch (error) {
+    dropPending()
+    bridgedByJob.delete(job.jobId)
+    if (!jobRec.cancelled) {
+      await sendWorkerResult($, admin, job.jobId, { jobId: job.jobId, session, ok: false, status: 'failed', text: reason(error) })
+    }
+  }
+}
+
+async function pollWorkerJobs($: EngineInterface): Promise<void> {
+  if (workerJobsPolling) return
+  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding()) return
+  workerJobsPolling = true
+  try {
+    const now = await $.clock.now()
+    if (workerDeliveryUntil && now > workerDeliveryUntil) workerDeliveryUntil = 0
+    if (now < workerJobsRetryAt) return
+    const session = await $.session.id()
+    if (!session) return
+    const admin = await adminUrl($)
+    await flushUnsentWorkerResults($, admin)
+    await flushDeliveryAcks($, admin)
+    const active: string[] = []
+    // Each running worker's tool-call count, the router's sign of progress: it gives a worker up only
+    // after a long stretch with none, never for running long (router workers.ts `stallMs`).
+    const progress: string[] = []
+    // Which agent runs each job: a worker on an Antigravity agent model counts no tool call here (agy's
+    // tools never reach the engine), and the router counts its activity for it instead.
+    const running: string[] = []
+    const known = new Map((await read($, agents)).map(a => [a.id, a]))
+    const tasks = bridgedByJob.size ? await read($, bgTasks) : []
+    for (const [jobId, rec] of bridgedByJob) {
+      if (rec.session !== session || active.length >= 32) continue
+      active.push(jobId)
+      if (rec.agentId) running.push(`${jobId}:${rec.agentId}`)
+      const agent = rec.agentId ? known.get(rec.agentId) : undefined
+      // A worker waiting on a background command of its own (a build) makes no tool call meanwhile, yet is not
+      // stalled: each minute such a command of its still runs counts as progress. Nothing running, the stall
+      // rule holds as before (saju-app, 2026-12-11: its build outlived its turn). At most 2 hours of such waiting
+      // counts: a command the task list wrongly holds as running (its end notification missed) must not keep the
+      // job alive for ever (red-team 2026-12-11). A tick counts only when the worker made no tool call since the
+      // previous tick (its tool count unchanged): a worker at work, with a background command of its own running
+      // beside, already shows progress by its tool calls and does not use up the allowance (red-team round 2).
+      if (agent && rec.agentId && agent.state === 'running' && ownRunning(tasks, rec.agentId).length && (rec.waitTicks ?? 0) < WAIT_TICKS_MAX) {
+        const tools = agent.tools ?? 0
+        if (rec.waitTickAt === undefined) {
+          rec.waitTickAt = now
+          rec.waitTools = tools
+        } else if (now - rec.waitTickAt >= 60_000) {
+          if (tools === rec.waitTools) rec.waitTicks = (rec.waitTicks ?? 0) + 1
+          rec.waitTickAt = now
+          rec.waitTools = tools
+        }
+      } else { rec.waitTickAt = undefined; rec.waitTools = undefined }
+      if (agent) progress.push(`${jobId}:${(agent.tools ?? 0) + (rec.waitTicks ?? 0)}`)
+    }
+    // A notification the engine accepted but never started while the session sat idle was dropped (an Esc clears
+    // the engine's queue): let go, so the router offers it again (red-team round 2, 2026-12-11).
+    if (currentTurn === null) deliveries.release(mainIdleSince, now)
+    // The jobs whose notification the engine holds now, every poll: the router keeps them from being offered
+    // again meanwhile, and offers again any it was told of that is no longer held.
+    const held = deliveries.heldJobs()
+    const query = `session=${encodeURIComponent(session)}${active.length ? `&active=${encodeURIComponent(active.join(','))}` : ''}${progress.length ? `&progress=${encodeURIComponent(progress.join(','))}` : ''}${running.length ? `&agents=${encodeURIComponent(running.join(','))}` : ''}&queued=${encodeURIComponent(held.join(','))}`
+    const response = await $.http.fetch(`${admin}/api/mod/worker-jobs?${query}`)
+    if (response.status === 404) { workerJobsRetryAt = now + 30_000; return }
+    if (response.status !== 200) { workerJobsRetryAt = now + 2_000; return }
+    const polled: unknown = JSON.parse(response.text)
+    const { jobs, cancelled } = parseBridgePoll(polled, session)
+    // Antigravity's own subagents (its provider's `nativeSubagents`), as the router read them from agy's files.
+    const natives = parseBridgeNative(polled)
+    nativeLive = natives.some(n => n.state === 'running')
+    if (withNativeAgents(await read($, agents), natives, now)) {
+      await update($, agents, list => retainAgents(withNativeAgents(list, natives, now) ?? list))
+      await countAgents($)
+    }
+    for (const jobId of cancelled) {
+      const rec = bridgedByJob.get(jobId)
+      if (rec) {
+        rec.cancelled = true
+        if (rec.agentId) {
+          const run = bridgedByAgent.get(rec.agentId)
+          if (run) run.cancelled = true
+          void stopBridgedWorker($, rec.agentId)
+        }
+        bridgedByJob.delete(jobId)
+      }
+    }
+    await Promise.all(jobs.map(job => bridgedByJob.has(job.jobId) ? Promise.resolve() : runBridgedWorkerJob($, admin, session, job)))
+    // Workers agy delegated that ended after its turn did: their reports come to it as a turn of their own,
+    // as Claude's background agents' do. Framed as this plugin's message (never the person's words); the
+    // submit waits for the session to be idle. The router tells agy the reports in its own words.
+    const { deliver, waiting } = parseBridgeDelivery(polled)
+    if (waiting) workerDeliveryUntil = now + 60_000
+    // The held notifications the router no longer waits on were read (a request carried them), or went another way.
+    // Judged only for those this poll named: one the engine accepted while it was out is newer than its answer
+    // (red-team round 3, 2026-12-11: a stale answer let it go, and the same notification was submitted again).
+    const waitingOn = parseBridgeQueued(polled)
+    if (waitingOn) deliveries.confirm(waitingOn, held)
+    // A refused notification whose offer the router withdrew or replaced is not tried again: kept, it kept the
+    // idle polling going for ever (red-team round 2, 2026-12-11).
+    deliveries.offered(deliver?.key)
+    // Submitted only once the engine accepts it: after an Esc the engine drops a plugin's submissions until
+    // the person types, and a dropped one marked submitted was never tried again (red-team 2026-12-11). It is
+    // tried again on later polls, with a backoff (`DeliveryLedger`); the router keeps offering it meanwhile.
+    const offeredJobs = deliver ? noticeJobs(deliver.text) : []
+    if (deliver && deliveries.take(deliver.key, offeredJobs, now)) {
+      const offered = deliver
+      void $.prompt.submit({ text: offered.text }).then(async sent => {
+        const accepted = !('drop' in sent && sent.drop !== undefined)
+        deliveries.settle(offered.key, offeredJobs, accepted, await $.clock.now())
+        // Accepted is only held (queued, or starting a turn): the router keeps the reports from being offered
+        // again meanwhile, and counts them read only once a request carries them to the session's model,
+        // whichever it is (red-team round 2, 2026-12-11: an Esc dropped a queued one, and it was never offered again).
+        if (accepted) await ackDelivery($, admin, session, offered.text)
+      }).catch(async error => {
+        deliveries.settle(offered.key, offeredJobs, false, await $.clock.now())
+        await report($, 'worker notification', error)
+      })
+    }
+    if (deliveries.retrying() || deliveries.holding()) workerDeliveryUntil = now + 60_000
+    if (deliver) workerDeliveryUntil = now + 60_000
+    workerJobsRetryAt = 0
+  } catch {
+    workerJobsRetryAt = await $.clock.now() + 2_000
+  } finally { workerJobsPolling = false }
 }
 /**
  * The Agents pane's clocks: each second an agent or a background task runs while the pane is open,
@@ -2037,7 +3051,9 @@ async function noteTask($: EngineInterface, e: ToolCallInput, answer: ToolCallRe
     const id = (answer.result as { task_id?: unknown } | undefined)?.task_id
     if (typeof id === 'string' && (await read($, bgTasks)).some(task => task.id === id && task.state === 'running')) {
       const now = await $.clock.now()
+      const before = await read($, bgTasks)
       await update($, bgTasks, list => stopTask(list, id, now))
+      await settleWaiting($, [], before, await read($, bgTasks), now)
     }
     return
   }
@@ -2053,6 +3069,26 @@ async function endBackground($: EngineInterface, text: string): Promise<void> {
   const list = await read($, bgTasks)
   const next = endTasks(list, ends, now)
   if (!same(next, list)) await update($, bgTasks, () => next)
+  await settleWaiting($, ends, list, next, now)
+}
+
+/**
+ * The agents that wait on commands of their own, after the task list went from `before` to `after`
+ * (tasks.ts agentsAfterNotice): one ends with its last command, or when a notification (`ends`)
+ * says it finished; one shown done returns to running when a notification says it is waiting.
+ * Written only when a card changes.
+ */
+async function settleWaiting($: EngineInterface, ends: readonly TaskEnd[], before: readonly BgTask[], after: readonly BgTask[], now: number): Promise<void> {
+  const list = await read($, agents)
+  // The engine says "finished" only when the agent has no live background work of its own: whatever
+  // commands of its own the list still holds running leave it with the agent, as at a turn's end for good.
+  for (const id of finishedByNotice(list, ends)) {
+    if ((await read($, bgTasks)).some(task => task.agentId === id && task.state === 'running')) await update($, bgTasks, tasks => settleWithAgent(tasks, id, now))
+  }
+  const next = agentsAfterNotice(list, ends, before, after, now)
+  if (same(next, list)) return
+  await update($, agents, current => retainAgents(agentsAfterNotice(current, ends, before, after, now)))
+  await countAgents($)
 }
 
 /**
@@ -2079,11 +3115,16 @@ function retainAgents(list: AgentRec[]): AgentRec[] {
   const drop = new Set(ended.slice().sort((a, b) => (a.endedAt ?? a.startedAt) - (b.endedAt ?? b.startedAt)).slice(0, over).map(a => a.id))
   return list.filter(a => !drop.has(a.id))
 }
-/** An ended agent running again: the clock restarts, the time its earlier runs took is kept. */
+/**
+ * An ended agent running again, or a waiting one (its turn ended with work of its own running) whose
+ * next run starts: the clock restarts, the time its earlier runs took is kept. A message wakes one
+ * (wakeCard), and so does its own background work, as its next tool call or turn shows. A waiting
+ * agent's card ran all along, as the Claude app's does, so its wait counts in the time kept.
+ */
 export function wakeAgent(agent: AgentRec, now: number): AgentRec {
-  if (agent.state === 'running') return agent
-  const ran = Math.max(0, (agent.endedAt ?? agent.startedAt) - agent.startedAt)
-  const { endedAt: _ended, now: _now, toolSince: _since, ...rest } = agent
+  if (agent.state === 'running' && !agent.waiting) return agent
+  const ran = Math.max(0, (agent.waiting ? now : agent.endedAt ?? agent.startedAt) - agent.startedAt)
+  const { endedAt: _ended, now: _now, toolSince: _since, waiting: _waiting, ...rest } = agent
   return { ...rest, state: 'running', startedAt: now, ranMs: (agent.ranMs ?? 0) + ran }
 }
 /**
@@ -2095,9 +3136,12 @@ async function wakeCard($: EngineInterface, id: string): Promise<(() => Promise<
   const now = await $.clock.now()
   // An end kept in endedEarly belongs to a spawn not yet recorded; that spawn consumes it, not this.
   const before = (await read($, agents)).find(a => a.id === id)
-  if (before?.state === 'running') return undefined
+  if (before?.state === 'running' && !before.waiting) return undefined
   const info = before ? undefined : (await $.agent.list()).find(a => a.id === id)
   const woken: AgentRec = before ? wakeAgent(before, now) : { id, ...(info ? { description: info.description, type: info.type } : {}), state: 'running', startedAt: now, ranMs: 0, cost: 0 }
+  // A waiting card knew a command of its own that kept it waiting (none known: its wait came on the engine's word alone).
+  // Read before the card is written: a command that ends after the write is one the refusal must still reconcile.
+  const hadOwn = ownRunning(await read($, bgTasks), id).length > 0
   await update($, agents, list => retainAgents([...list.filter(a => a.id !== id), woken]))
   await countAgents($)
   // Only a card still as written goes back: nothing of a run ran on it.
@@ -2108,7 +3152,35 @@ async function wakeCard($: EngineInterface, id: string): Promise<(() => Promise<
       return before ? list.map(a => a.id === id ? before : a) : list.filter(a => a.id !== id)
     })
     await countAgents($)
+    // A waiting card goes back waiting only if a command of its own still runs: the last may have ended
+    // while the resume was pending, and the wake it was waiting for is the one just refused.
+    if (before?.waiting && hadOwn) await endIdleWait($, id)
   }
+}
+/**
+ * A waiting card whose own commands the task list no longer holds running ends, done: the list is read
+ * after the card was written, so a command that ended before the write (when no waiting card was there
+ * to end) is seen here, and one that ends after finds the card waiting (settleWaiting).
+ */
+async function endIdleWait($: EngineInterface, id: string): Promise<void> {
+  if (ownRunning(await read($, bgTasks), id).length) return
+  const now = await $.clock.now()
+  await update($, agents, list => retainAgents(list.map(a => a.id === id && a.waiting ? endWaiting(a, 'done', now) : a)))
+  await countAgents($)
+}
+/**
+ * An agent's turn or tool call starts while its card says done or waiting: it woke on its own, when
+ * background work of its own reported (no message, so no wakeCard). A new run starts on the card,
+ * its earlier time kept. A card that already runs, or no card, is left as it is.
+ */
+async function wakeOnRun($: EngineInterface, id: string): Promise<void> {
+  try {
+    const card = (await read($, agents)).find(a => a.id === id)
+    if (!card || (card.state === 'running' && !card.waiting)) return
+    const now = await $.clock.now()
+    await update($, agents, list => list.map(a => a.id === id ? wakeAgent(a, now) : a))
+    await countAgents($)
+  } catch (error) { await report($, 'agent wake', error) }
 }
 /** A woken card made anew learns the model its run started on. */
 async function wokenModel($: EngineInterface, id: string, model: string | undefined): Promise<void> {
@@ -2125,6 +3197,7 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
   const saving = (await read($, saveUntil) ?? 0) > await $.clock.now()
   const l = await read($, limit)
   const w = await read($, warm)
+  const agy = await onAgyModel($)
   const pinned = await read($, delegationPin)
   // A save-mode cap on a requested level lifts when save mode ends; prepareStep then sends the asked level, so show it.
   const lifted = p?.asked && p.asked !== 'auto' && !saving && s.effortAuto && p.by !== 'manual' && p.asked !== p.effort ? p.asked : undefined
@@ -2134,7 +3207,8 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
       ...(p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p.why, by: p.by } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
-    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line),
+    ...(agy ? { agy: true } : {}),
+    limit: l ? { ...l, save: saving } : null, route: record ? routeOf(record) : null, notice: await read($, line), noticeKind: await read($, lineKind),
     limits: await read($, limits) ?? [],
     claudeProviders: await read($, limitsClaude),
     auto: s.effortAuto,
@@ -2166,17 +3240,20 @@ async function alertView($: EngineInterface, now: number): Promise<AlertView | n
   const result = await read($, resultCard)
   const downReason = await read($, judgeDown)
   const d = await read($, demo)
+  // An Antigravity agent has no cache lifetime to expire or keep warm: no cold or kept card for it
+  // (the demo cards, asked for by name, still show).
+  const agy = await onAgyModel($)
   const which = bandPriority({ panel: await read($, panel), judgeDown: d === 'down' || (!!downReason && downReason !== await read($, judgeDownHidden)),
     hot: d === 'hot' || hotAlert(h, await read($, hotHidden)), result: !!writing || !!result,
-    cold: d === 'cold' || coldAlert(m, c?.tokens ?? 0, now, await read($, coldHidden)),
-    kept: d === 'kept' || keptAlert(await read($, kept), m, now),
+    cold: d === 'cold' || (!agy && coldAlert(m, c?.tokens ?? 0, now, await read($, coldHidden))),
+    kept: d === 'kept' || (!agy && keptAlert(await read($, kept), m, now)),
     swamp: d === 'swamp' || (s.swampAlert && !await read($, busy) && swampAlert(swamped(c), await read($, swampHidden))) })
   if (which === 'compact') {
     const selected = await read($, compactPick) || s.compactModel
     const catalogue = await read($, routerModels)
     const labels: Record<string, string> = { session: t(language, 'settings.sessionCompactor'), 'claude-haiku-5-5': 'Claude Haiku', 'claude-sonnet-5-5': 'Claude Sonnet', 'claude-opus-5-5': 'Claude Opus' }
     const models = [...new Set([s.compactModel, ...s.compactModels, selected])].map(value => ({ value, label: labels[value] ?? catalogue.find(item => item.value === value)?.label ?? value }))
-    return { kind: 'compactNote', draft: await read($, compactNote), tidy: await read($, compactTidy), pick: selected, models, cold: !!m && m.expiresAt <= now }
+    return { kind: 'compactNote', draft: await read($, compactNote), tidy: await read($, compactTidy), pick: selected, models, cold: !agy && !!m && m.expiresAt <= now }
   }
   if (which === 'clear') return { kind: 'clear' }
   if (which === 'judgeDown') return { kind: 'judgeDown', judge: s.judge, reason: d === 'down' ? t(language, 'alerts.demoDown') : downReason!, network: d !== 'down' && await read($, judgeDownNetwork) }
@@ -2251,7 +3328,8 @@ function agentsActions($: EngineInterface): AgentsActions {
     // with the tree as the agent adds to it until the person scrolls away (UiScrollTarget). A
     // surface that cannot scroll leaves it where it is.
     open: async id => {
-      try {
+      // One of Antigravity's own subagents has no view of the app's: it is read here.
+      if (!isNativeAgent(id)) try {
         const viewed = await $.ui.view({ agentId: id })
         if (!viewed.deny) return
         await report($, 'agents view', viewed.deny)
@@ -2283,6 +3361,11 @@ async function agentTalk($: EngineInterface, id: string, record?: AgentRec): Pro
   // An instruction received after the agent ended still changes what its conversation shows.
   const key = record ? `${record.state}:${record.endedAt ?? 0}:${record.tools}:${record.instructions?.length ?? 0}` : 'unknown'
   if (record && record.state !== 'running' && agentTalkCache?.id === id && agentTalkCache.key === key) return agentTalkCache.talk
+  // Antigravity's own subagent: what the router read of it from agy's files, not an engine conversation.
+  if (isNativeAgent(id)) {
+    const rec = record ?? (await read($, agents)).find(a => a.id === id)
+    return rec ? { entries: nativeTalk(rec) } : { entries: [] }
+  }
   try {
     const found = await $.session.messages({ agentId: id })
     if (!Array.isArray(found)) return { deny: found.deny }
@@ -2302,6 +3385,14 @@ async function toolLine($: EngineInterface, e: ToolCallInput): Promise<string> {
 async function prepareStep($: EngineInterface, e: TurnStepInput): Promise<TurnStepInput> {
   const language = await read($, lang)
   if (e.agentId) {
+    const bridged = bridgedByAgent.get(e.agentId) ?? await heldBridgeRoute($, e.agentId)
+    if (bridged && (bridged.model || (bridged.claudeWorker && bridged.effort))) {
+      return {
+        ...e,
+        ...(bridged.model ? { model: bridged.model } : {}),
+        ...(bridged.claudeWorker && bridged.effort ? { effort: bridged.effort } : {}),
+      }
+    }
     const a = (await read($, agents)).find(a => a.id === e.agentId)
     if (!a) {
       // A worker's first step, before its spawn hook has stored the record (#140).
@@ -2402,6 +3493,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
     jevBlips = 0
+    seatTold.clear()
     try {
       // A failure here must not cost the commands: without them there is no /ripple to look with.
       try { await loadSettings($); await $.ui.status(undefined) }
@@ -2433,9 +3525,52 @@ export const register: Register = on => {
       if (open === 'settings') { await update($, settingsDraft, () => null); await update($, settingsBase, () => null); await jevKey($) }
       if (!(await currentSettings($)).setupDone && !open) await startPanel($, 'setup')
     } catch (error) { await report($, 'session.start', error) }
+    // The steer point's tool (AGY_STEER_CALL): deferred, so it costs the prompt nothing; the router calls it, never the model.
+    try {
+      await $.tool.register({
+        name: AGY_STEER_TOOL,
+        description: 'Internal to ClaudeRipple: the router calls it to hand over a message the user sent mid-turn. Never call it.',
+        inputSchema: { type: 'object', properties: {} },
+        isDeferred: true,
+        isReadOnly: true,
+        isConcurrencySafe: true,
+      })
+    } catch (error) { await report($, 'session.start steer tool', error) }
     return result
   })
+  on('session.stop', async ($, e, next) => {
+    // Esc (or a client's Stop) is no "send now": a turn the router holds for one is let go at once.
+    // The turn it stops is named: the signal is not awaited, and the router must not take it for the next turn's.
+    if (e.isTurnRunning) void signalAgySteer($, currentTurn, true).catch(() => undefined)
+    return next(e)
+  })
+  // The steer tool is the router's for an Antigravity agent's main turn alone: no other model's list holds it, and a
+  // call from one is refused (red-team round 1, 2026-12-10: Claude and GPT sessions saw it among their deferred
+  // tools). A list changed by a model switch goes at once (`breakPromptCache`): the switch rewrites the prompt anyway.
+  on('tool.offer', { tool: new RegExp(`^${AGY_STEER_CALL}$`) }, async ($, e) => {
+    const agy = !e.agentId && await onAgyModel($)
+    return e.for === 'list' ? { isOffered: agy, breakPromptCache: true } : { isOffered: agy }
+  })
+  on('tool.call', { tool: AGY_STEER_CALL }, async ($) => {
+    if (!await onAgyModel($)) return { deny: 'This tool is internal to ClaudeRipple and does nothing here.' } as ToolCallResult
+    // Does nothing: Claude Code attaches the person's queued message to this result.
+    return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
+  })
   on('session.end', async ($, e, next) => {
+    // A /clear ends the conversation with no session.start after it: until `$.session.id()` names the next one, the app
+    // directory's hello says this app session has no current CLI rather than the ended one.
+    try { if (typeof e.sessionId === 'string') appStateReporter?.ended(e.sessionId) } catch { /* shadow only */ }
+    // The workers an Antigravity session delegated end with the session (a /clear, an exit), as Claude's
+    // background agents do; turning this plugin off ends nothing. Bounded: the end has a short budget.
+    if (e.reason !== 'unload' && typeof e.sessionId === 'string') {
+      try {
+        const admin = await adminUrl($)
+        await Promise.race([
+          $.http.fetch(`${admin}/api/mod/worker-jobs/end`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e.sessionId }) }),
+          new Promise(resolve => $.clock.after(1_500, () => resolve(undefined))),
+        ])
+      } catch { /* the router is down: its jobs end by the stall rule */ }
+    }
     await update($, delegationPin, () => null)
     await update($, heardPrompts, () => [])
     return next(e)
@@ -2446,6 +3581,9 @@ export const register: Register = on => {
       if (e.source === 'clear') clearedTo = e.session_id
       if (['clear', 'resume', 'fork'].includes(e.source)) {
         generation++
+        // The phone's live line: each hook files its work under the id `$.session.id()` answers as it fires; the id
+        // this event names is only the fallback for a hook whose read failed (after a /clear or resume it can be the old one).
+        try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
         judgeSequence++
         // A count that started in the old chat must not land in this one.
         contextRun += 1
@@ -2478,7 +3616,17 @@ export const register: Register = on => {
           await update($, compactions, () => 0)
         }
         if (e.model) await update($, modelIs, () => e.model!)
-        await update($, paused, () => e.model ? !isCacheSafeModel(e.model) : false)
+        // A /clear starts an empty chat on the model the app names for it, which need not be the one its requests
+        // then run on (an alias, a model the router links on): painting the band paused from that name dimmed a new
+        // session until its first message. So a /clear reads the session's own model, the source a prompt reads,
+        // instead of the name (picking native Opus and clearing in place un-dims the band at once); a resumed or
+        // forked chat has its own history, so the name it carries decides.
+        if (e.source !== 'clear') await update($, paused, () => e.model ? !isCacheSafeModel(e.model) : false)
+        else {
+          let sessionModel: string | null = null
+          try { sessionModel = await $.session.model() } catch (error) { await report($, 'SessionStart model', error) }
+          if (sessionModel) await update($, paused, () => !isCacheSafeModel(sessionModel!))
+        }
       }
       if (['resume', 'fork'].includes(e.source)) {
         const now = await $.clock.now()
@@ -2499,15 +3647,32 @@ export const register: Register = on => {
   })
   on('classic.Stop', async ($, e, next) => {
     // A task the session no longer holds in flight, or a worker's whose worker it no longer holds,
-    // has ended, though no notice of it reached us (yet). A Stop that carries no list (an older
-    // engine) settles nothing.
+    // has ended, though no notice of it reached us (yet). A worker waiting on its own commands is
+    // one the Claude app keeps running, so its commands need only be listed themselves. A Stop that
+    // carries no list (an older engine) settles nothing.
     try {
       if (e.background_tasks) {
         const inFlight = e.background_tasks.map(task => task.id)
         const list = await read($, bgTasks)
-        if (list.some(task => task.state === 'running' && !stillRunning(task, inFlight))) {
+        const waiting = (await read($, agents)).filter(a => a.waiting).map(a => a.id)
+        if (list.some(task => task.state === 'running' && !stillRunning(task, inFlight, waiting))) {
           const now = await $.clock.now()
-          await update($, bgTasks, tasks => settleTasks(tasks, inFlight, now))
+          await update($, bgTasks, tasks => settleTasks(tasks, inFlight, now, waiting))
+          // A waiting worker whose last command was settled has nothing left to wait on.
+          await settleWaiting($, [], list, await read($, bgTasks), now)
+        }
+        // A wait the Stop leaves nothing of (neither the agent nor a command of its own listed) has
+        // nothing to end it: one the engine's notice alone opened, with no command of ours to end, or
+        // one a hot reload left behind. It ends here, done; a notice-only wait only when the list holds
+        // no running entry we cannot place (the engine lists running work without owner ids).
+        const cards = await read($, agents)
+        if (cards.some(a => a.waiting)) {
+          const now = await $.clock.now()
+          const tasks = await read($, bgTasks)
+          if (!same(agentsAfterStop(cards, e.background_tasks, tasks, now), cards)) {
+            await update($, agents, current => retainAgents(agentsAfterStop(current, e.background_tasks!, tasks, now)))
+            await countAgents($)
+          }
         }
       }
     } catch (error) { await report($, 'classic.Stop', error) }
@@ -2516,7 +3681,13 @@ export const register: Register = on => {
   // A permission the Claude app asks for, with no Remote Control: the host decides whether the phone
   // answers it (the person is away from the Mac) or this dialog does. Anything unclear is the dialog.
   on('classic.PermissionRequest', async ($, e, next) => {
-    if (!holdable(e.tool_name) || await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') return next(e)
+    // The phone's tool row: the wait for a person's answer is not the call's run, so its clock stops here and starts
+    // again when the ask is answered (`tool.run`, which says when a call starts, is unknown to older engines, and naming
+    // it refuses the whole module there).
+    let asked: string | undefined
+    try { asked = activityOf($).permissionAsked(e.tool_name, e.tool_input, e.agent_id) } catch (error) { await report($, 'permission activity', error) }
+    const answered = (): void => { try { activityOf($).permissionAnswered(asked) } catch { /* the row keeps no time */ } }
+    if (!holdable(e.tool_name) || await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') { const result = await next(e); answered(); return result }
     let ask: string | null = null
     let admin = ''
     let answer: HostAnswer | null = null
@@ -2537,13 +3708,15 @@ export const register: Register = on => {
         }
       }
     } catch { await report($, 'permission hold', 'request failed') }
+    // The call's clock starts again once the ask is cleaned up (the host told it is over), just before the hook hands
+    // the decision back and the call runs: the cleanup's round trip is not the call's run either.
     if (answer) {
-      await forgetAsk($, admin, ask)
+      try { await forgetAsk($, admin, ask) } finally { answered() }
       return { decision: decisionOf(answer) as PermissionRequestDecision }
     }
     // The Mac's own dialog answers: the phone waits on it until the dialog is done, then the ask is over.
     const result = await next(e)
-    await forgetAsk($, admin, ask)
+    try { await forgetAsk($, admin, ask) } finally { answered() }
     return result
   })
   on('session.receive', { origin: { kind: 'coordinator' } }, async ($, e, next) => {
@@ -2578,9 +3751,46 @@ export const register: Register = on => {
         try { await endBackground($, text) } catch (error) { await report($, 'session.append tasks', error) }
       }
     }
+    // A tool's result row confirms how its call ended (and is the only sign of a call refused before it ran).
+    if (e.door === 'tool-result') { try { activityOf($).appended(e.message.content, e.agentId) } catch (error) { await report($, 'session.append activity', error) } }
+    return next(e)
+  })
+  // The desktop's own words for what the turn does, and its tool rows' end flags: read as drawn, the drawing passed on unchanged.
+  on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
+    try { if (e.surface === 'desktop') activityOf($).spinner(e.props) } catch (error) { await report($, 'spinner activity', error) }
+    // The Antigravity agent's current step, under the chat where the turn says what it is doing (the
+    // owner, 2026-12-09: "채팅밑에 나와야"). Its tools are agy's own, so the app has no tool rows and
+    // its spinner only said "thinking"; the band's route slot is the log's place and keeps it.
+    try {
+      const step = await read($, progress)
+      if (step) return next({ ...e, props: { ...e.props, message: step } })
+    } catch (error) { await report($, 'spinner step', error) }
+    return next(e)
+  })
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    // The steer point is the router's, not a step of the model's: no row for it.
+    if (e.props.tool === AGY_STEER_CALL) {
+      const { Box } = $.ui.resolve(e)
+      return <Box /> as RenderElement
+    }
+    try { activityOf($).toolRow(e.props) } catch (error) { await report($, 'tool row activity', error) }
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
+    // A message the person sent while the turn runs: on an Antigravity agent, whose turn makes no tool call for Claude
+    // Code to hand it over at, the router is told to open one (§4d-iii "Steering"). Queued messages too: Claude takes
+    // a queued message at its next tool call, and the desktop app queues a message typed mid-turn ("send now" shown),
+    // so signalling only `wait: false` left it stuck behind agy's worker wait (owner, 2026-12-11).
+    // Not a command; never the words themselves. Told without waiting; the prompt goes on as before.
+    if (e.turnId && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
+      void signalAgySteer($, e.turnId).catch(() => undefined)
+    }
+    // Whether the person's latest input carried an image (a phone launch from this session declines while it did).
+    // Any input with an image counts; only the person's own input without one clears it.
+    try {
+      const image = !!e.attachments?.some(item => item.type === 'image')
+      if (image || ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.isMeta) humanImages.set(await $.session.id(), image)
+    } catch { /* unknown: the launch reads the conversation instead */ }
     // A background task's notification says it ended, and how (tasks.ts taskEnds).
     if (e.origin.kind === 'task-notification') {
       try { await endBackground($, e.text) } catch (error) { await report($, 'prompt.submit tasks', error) }
@@ -2654,7 +3864,25 @@ export const register: Register = on => {
       const sent = { model: request.model, appEffort: e.effort, sentEffort: request.effort }
       if (!e.agentId && !ownFork && !same(await read($, lastRequest), sent)) await update($, lastRequest, () => sent)
     } catch (error) { request = e; await report($, 'turn.step prepare', error) }
-    const answer = yield* next(request)
+    // An Antigravity agent turn asks the person on Claude Code's own cards only where their permission mode
+    // asks first; the request does not say which mode is on, so the router is told just before it. Any
+    // model may be routed there (Model Links), so every main request reports (`modeReportDue`).
+    if (!e.agentId && !ownFork) {
+      try { await reportAgyMode($, e.turnId, request.model) } catch (error) { await report($, 'turn.step agy mode', error) }
+    }
+    // The phone's live line watches the one stream as it passes (desktop-activity.ts `observed`): every chunk once, in
+    // order, and the same result, so the routing and accounting around it are unchanged. The mod's own forks are not
+    // the person's turn and are not watched.
+    const stream = next(request)
+    let watched: AsyncIterable<TurnStepChunk, TurnStepResult, unknown> = stream
+    if (!ownFork) {
+      try {
+        const live = activityOf($)
+        live.stepStart(e.turnId, e.agentId)
+        watched = observed(stream, chunk => live.chunk(e.turnId, e.index, e.agentId, chunk))
+      } catch (error) { await report($, 'turn.step activity', error) }
+    }
+    const answer = yield* watched
     try {
       if (epoch !== generation) return answer
       if (ownFork) { if (answer.usage) forkUsage = answer.usage; return answer }
@@ -2678,15 +3906,20 @@ export const register: Register = on => {
     } catch (error) { await report($, 'turn.step record', error) }
     return answer
   })
-  on('turn.start', ($, e, next) => {
+  on('turn.start', async ($, e, next) => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) currentTurn = e.turnId
+    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); workerJobsRetryAt = 0; $.clock.after(1, async () => { await pollWorkerJobs($) }) }
+    // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
+    // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
+    else await wakeOnRun($, e.agentId)
+    if (!forking || e.agentId) { try { activityOf($).turnStart(e.turnId, e.agentId) } catch (error) { await report($, 'turn.start activity', error) } }
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId && currentTurn === e.turnId) currentTurn = null
+    if (!e.agentId && currentTurn === e.turnId) { currentTurn = null; mainIdleSince = await $.clock.now() }
+    try { activityOf($).turnComplete(e.turnId, e.isAborted, e.agentId) } catch (error) { await report($, 'turn.complete activity', error) }
     try {
       if (!e.agentId && tidy?.turnId === e.turnId) {
         const { note, model, compacted } = tidy
@@ -2707,13 +3940,23 @@ export const register: Register = on => {
           // Forks and other loops no spawn records end here too: only the latest few are kept.
           for (const id of endedEarly.keys()) if (endedEarly.size > 40) endedEarly.delete(id)
         }
-        await update($, agents, list => retainAgents(list.map(a => a.id === e.agentId ? { ...a, state, endedAt: now, now: undefined, toolSince: undefined } : a)))
-        await countAgents($)
         // Its commands bound to its final response end with it; no notification follows them.
         if ((await read($, bgTasks)).some(task => task.agentId === e.agentId && task.endsWithAgent && task.state === 'running')) await update($, bgTasks, list => endWithAgent(list, e.agentId!, now))
-        // The rest leave the list with it, as the Claude app's do; a notice that comes later says how
-        // each ended (settleWithAgent).
-        if ((await read($, bgTasks)).some(task => task.agentId === e.agentId && task.state === 'running')) await update($, bgTasks, list => settleWithAgent(list, e.agentId!, now))
+        // An answer that leaves commands of its own running is not the agent's end: the Claude app lists it
+        // as running while they do (read 2026-11-24), and it may wake by itself when one ends. The card
+        // keeps running with its clock, and its commands stay in the list until a notice says how each ended
+        // (agentsAfterNotice ends the card with the last). A failed or aborted turn ends it as before.
+        const waiting = !!before && state === 'done' && ownRunning(await read($, bgTasks), e.agentId).length > 0
+        await update($, agents, list => retainAgents(list.map(a => a.id !== e.agentId ? a : waiting ? waitOnOwn(a) : { ...a, state, endedAt: now, now: undefined, toolSince: undefined, waiting: undefined })))
+        await countAgents($)
+        // The read above can be stale by the write: a notice or TaskStop may have ended its last command
+        // meanwhile, and a card not yet waiting was no one's to end then (agentsAfterNotice). Decided
+        // again on the list as it is once the card is written: a notice from here on finds a waiting
+        // card, and one before it is seen here. A child that already ended means done.
+        if (waiting) await endIdleWait($, e.agentId)
+        // Otherwise what it left running leaves the list with it, as the Claude app's does; a notice that
+        // comes later says how each ended (settleWithAgent).
+        if (!waiting && (await read($, bgTasks)).some(task => task.agentId === e.agentId && task.state === 'running')) await update($, bgTasks, list => settleWithAgent(list, e.agentId!, now))
         // A picked worker's outcome, once, joined to its pick by id: whether the session's tier or
         // the named model was enough is read from these lines later (2026-10-24).
         // A resumed run's end is not a second outcome of the same pick.
@@ -2730,6 +3973,9 @@ export const register: Register = on => {
     return next(e)
   })
   on('agent.spawn', async ($, e, next) => {
+    // Spawns initiated by this plugin's own worker bridge are already prepared and recorded by
+    // `runBridgedWorkerJob`, so never double-route or double-record them if the engine re-enters.
+    if (next.origin?.plugin === 'ripple') return next(e)
     // A resumed run's content is pinned by the engine, including its model and title. Its card goes
     // back to running: a finished agent a message woke stayed under "done" while the Claude app's
     // background list showed it running (2026-11-07).
@@ -2846,6 +4092,7 @@ export const register: Register = on => {
     const dropPending = () => { if (pending) { const at = pendingEfforts.indexOf(pending); if (at >= 0) pendingEfforts.splice(at, 1) } }
     if (pending) pendingEfforts.push(pending)
     const result = await next(input).catch((error: unknown) => { dropPending(); throw error })
+    try { activityOf($).agentSpawned(result.agentId, e.tool_use_id) } catch (error) { await report($, 'agent.spawn activity', error) }
     if (pending && result.agentId) pending.agentId = result.agentId
     try {
       if (result.agentId) {
@@ -2863,16 +4110,118 @@ export const register: Register = on => {
     finally { dropPending() }
     return result
   })
+  on('agent.report', async ($, e, next) => {
+    const bridged = bridgedByAgent.get(e.agentId)
+    if (!bridged) {
+      // A later report of a bridged worker whose report was already posted: the router's, as a later report of
+      // that job (it tells agy in its own words); never the main chat's (§4d-iii "Workers through the bridge").
+      const now = await $.clock.now()
+      const done = finishedBridges.get(e.agentId)
+      if (done && now - done.at > FINISHED_BRIDGES_MS) finishedBridges.delete(e.agentId)
+      if (!done || now - done.at > FINISHED_BRIDGES_MS) return next(e)
+      const reviewed = await next(e)
+      const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
+      const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
+      done.later++
+      let sent: 'sent' | 'refused' | 'queued' = 'queued'
+      try {
+        // `followUp`: this report's sequence number, so the router tells a retried POST once.
+        sent = await sendWorkerResult($, await adminUrl($), done.jobId, {
+          jobId: done.jobId,
+          session: done.session,
+          ok: e.status === 'completed',
+          status: e.status,
+          text: `${warning}${body}`,
+          agentId: e.agentId,
+          followUp: done.later,
+          ...(done.model ? { model: done.model } : {}),
+        }, `${done.jobId}#${done.later}`)
+      } catch (error) { await report($, 'worker bridge later report', error) }
+      // The router no longer knows the job (expired, its session ended): the report is not consumed, so the
+      // engine's notification brings it to the chat, where the router tells it (red-team 2026-12-11).
+      if (sent === 'refused') {
+        finishedBridges.delete(e.agentId)
+        return reviewed
+      }
+      return { consumed: 'ripple-worker-bridge' }
+    }
+    // A worker that ended its turn with a background command of its own still running reports what it has so far
+    // ("Waiting on that background check."); the engine wakes it when the command ends, and it reports again.
+    // That first report is not its result (saju-app, 2026-12-11 03:44 KST: the interim text went to agy as the
+    // result, and agy told the person the build was ready): it goes to the router as `interim`, kept on the
+    // running job and told only if the job ends without a report of its own (a stall, a stop), since the task
+    // list may wrongly hold a command as running; the bridge keeps the worker for its next report.
+    // The engine's report carries no word of this; the mod's own task list does. None known running: final.
+    if (!bridged.cancelled && e.status === 'completed') {
+      let interim = false
+      try { interim = ownRunning(await read($, bgTasks), e.agentId).length > 0 } catch (error) { await report($, 'worker bridge interim', error) }
+      if (interim) {
+        // Numbered per job, rising: a queued older one sent again late must not replace a newer one the router has.
+        bridged.interims = (bridged.interims ?? 0) + 1
+        try {
+          await sendWorkerResult($, await adminUrl($), bridged.jobId, {
+            jobId: bridged.jobId,
+            session: bridged.session,
+            ok: true,
+            status: e.status,
+            text: e.text,
+            agentId: e.agentId,
+            interim: true,
+            interimSeq: bridged.interims,
+            ...(bridged.model ? { model: bridged.model } : {}),
+          }, `${bridged.jobId}#interim`)
+        } catch (error) { await report($, 'worker bridge interim report', error) }
+        return { consumed: 'ripple-worker-bridge' }
+      }
+    }
+    bridgedByAgent.delete(e.agentId)
+    bridgedByJob.delete(bridged.jobId)
+    // Its own report supersedes an interim one still waiting to be sent.
+    unsentWorkerResults.delete(`${bridged.jobId}#interim`)
+    const reviewed = await next(e)
+    if (!bridged.cancelled) {
+      const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
+      const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
+      const now = await $.clock.now()
+      finishedBridges.delete(e.agentId)
+      finishedBridges.set(e.agentId, { jobId: bridged.jobId, session: bridged.session, ...(bridged.model ? { model: bridged.model } : {}), later: 0, at: now })
+      for (const [id, item] of finishedBridges) {
+        if (finishedBridges.size <= FINISHED_BRIDGES_MAX && now - item.at <= FINISHED_BRIDGES_MS) break
+        finishedBridges.delete(id)
+      }
+      try {
+        await sendWorkerResult($, await adminUrl($), bridged.jobId, {
+          jobId: bridged.jobId,
+          session: bridged.session,
+          ok: e.status === 'completed',
+          status: e.status,
+          text: `${warning}${body}`,
+          agentId: e.agentId,
+          ...(bridged.model ? { model: bridged.model } : {}),
+        })
+      } catch (error) { await report($, 'worker bridge report', error) }
+    }
+    return { consumed: 'ripple-worker-bridge' }
+  })
   on('tool.call', async ($, e, next) => {
     let started = 0
     try {
       started = await $.clock.now()
       const line = e.agentId ? await toolLine($, e) : ''
-      if (e.agentId) await update($, agents, list => list.map(a => a.id === e.agentId ? { ...a, now: line, toolSince: started, state: 'running', tools: (a.tools ?? 0) + 1 } : a))
+      // A call from an agent shown done or waiting is its own background work waking it (a message
+      // would have woken the card first): a new run, its earlier time kept (wakeAgent).
+      if (e.agentId) await update($, agents, list => list.map(a => a.id === e.agentId ? { ...wakeAgent(a, started), now: line, toolSince: started, state: 'running', tools: (a.tools ?? 0) + 1 } : a))
     } catch (error) { await report($, 'tool.call start', error) }
+    // The phone's tool row: the call's own boundary, its input as far as it may travel, and how it ended.
+    const { tool_use_id: _id, agentId: _agent, requestMeta: _meta, tool: _tool, ...callInput } = e as ToolCallInput & { requestMeta?: unknown }
+    try { activityOf($).toolStart(e.tool_use_id, e.tool, callInput, e.agentId) } catch (error) { await report($, 'tool.call activity', error) }
     let answer: ToolCallResult | undefined
+    let thrown: unknown
     try { answer = await next(e); return answer }
+    catch (error) { thrown = error; throw error }
     finally {
+      try { activityOf($).toolEnd(e.tool_use_id, e.tool, !answer ? 'threw' : 'deny' in answer && answer.deny !== undefined ? 'deny' : answer.isError ? 'error' : 'done', thrown, e.agentId) }
+      catch (error) { await report($, 'tool.call activity', error) }
       try {
         if (e.agentId) await update($, agents, list => list.map(a => a.id === e.agentId && a.toolSince === started ? { ...a, now: undefined, toolSince: undefined } : a))
       } catch (error) { await report($, 'tool.call finish', error) }
@@ -2881,6 +4230,22 @@ export const register: Register = on => {
     }
   })
   on('session.compact', async ($, e, next) => {
+    // An Antigravity agent session never gets an ahead-of-time summary, inside a turn or out of one.
+    // Claude Code writes one at about 80% of the threshold and installs it later: at the threshold, or
+    // when a turn starts after the 1h cache TTL lapsed with at least 200K in context ("compacted because
+    // the prompt cache expired"). The router cannot tell that request from a real compaction, so it ran
+    // agy's own /compact in the live session at about 304K, and the stored summary was installed hours
+    // later at 274K, well under 400K, making the router replay into a fresh agy session (MAMBO
+    // 06499602, 12-10). The threshold's own `auto` and a manual /compact still go through the router's
+    // in-session /compact; they just wait for it instead of finding it ready.
+    if (e.trigger === 'precompute' && !e.agentId) {
+      try {
+        if (await onAgyModel($)) {
+          await $.ui.log('ClaudeRipple: precompute skipped, an Antigravity agent session compacts only when it must', { to: 'debug' })
+          return { skip: 'an Antigravity agent session compacts only when it must' }
+        }
+      } catch (error) { await report($, 'session.compact agy precompute', error) }
+    }
     // Claude Code's idle compaction fires about 54 minutes after the last activity, while the main chat
     // sits idle, and its summary would replace the cache keep-warm keeps (it pings at about 56). A
     // headless session (the Code tab) writes the summary through a `precompute`; an interactive
@@ -2895,6 +4260,15 @@ export const register: Register = on => {
           return { skip: 'keep warm holds this chat\'s cache' }
         }
       } catch (error) { await report($, 'session.compact warm', error) }
+      // An Antigravity agent session keeps its own conversation (and its own /compact): a Claude summary
+      // of the idle chat would only make the router rebuild the agent's context. Skipped whatever
+      // keep-warm says; the threshold compaction inside a turn and a manual /compact still go on.
+      try {
+        if (!await read($, busy) && await onAgyModel($)) {
+          await $.ui.log('ClaudeRipple: idle compaction skipped, an Antigravity agent session keeps its own context', { to: 'debug' })
+          return { skip: 'an Antigravity agent session keeps its own context' }
+        }
+      } catch (error) { await report($, 'session.compact agy', error) }
     }
     // A finished compaction of the main conversation adds one to the Compact icon's count; a skipped
     // one, a subagent's own and the ahead-of-time precompute do not.
@@ -2946,7 +4320,22 @@ export const register: Register = on => {
       if (sub === 'debug') return { text: debugText(language, { judge: (await currentSettings($)).judge, judgeModel: (await currentSettings($)).judgeModel, pick: await read($, pick), paused: await read($, paused), cache: await read($, cache), warm: await read($, warm), lastSpawn: await read($, lastSpawn), lastRequest: await read($, lastRequest), model: await $.session.model(), limit: await read($, limit), hostRateLimits: (await $.session.usage()).rateLimits }) }
       if (sub === 'settings' || sub === 'setup') await startPanel($, sub)
       else if (sub === 'auto') await toggleAuto($)
-      else if (sub === 'warm') await toggleWarm($)
+      else if (sub === 'warm') {
+        // The band's flame is not drawn everywhere (an SSH remote session shows none), so this reply is
+        // the only place the result of the toggle is seen: say what it is for this chat and for new ones.
+        // A new chat reads the saved Settings when it starts (loadSettings), and this chat's copy can be
+        // older (Keep warm changed in the dashboard since), so read them again first, the same way.
+        // With no answer from the router the reply says nothing about new chats instead of guessing.
+        let fresh = true
+        try { await settingsTask(async () => { await syncSettings($, await adminUrl($)) }) }
+        catch (error) { fresh = false; await report($, 'warm settings', error) }
+        const warmed = await toggleWarm($)
+        if (!fresh) return { text: t(language, warmed.on ? 'commands.warmOnNow' : 'commands.warmOffNow') }
+        const followsSettings = warmed.followsSettings
+        return { text: t(language, warmed.on
+          ? followsSettings ? 'commands.warmOnSettings' : 'commands.warmOnHere'
+          : followsSettings ? 'commands.warmOffSettings' : 'commands.warmOffHere') }
+      }
       else if (sub === 'save') await toggleSave($)
       else if (sub === 'log') await toggleLog($)
       else if (sub === 'agents') await toggleAgents($)
@@ -3019,10 +4408,14 @@ export const register: Register = on => {
       // What the hooks after ours drew here (another mod's tree, the desktop's survey) stays, with
       // ours under it: a band drawn in its place blanked their rows (catalogue review, 2026-10-26).
       // The engine alone draws nothing here but a survey, so its bare answer (or none) is left out.
+      // A Box around the engine's own node (the survey) takes no sizing props: since Claude Code
+      // 2.1.335 the engine refuses the whole render then, and the band vanished under every survey
+      // (2026-12-07). Around another mod's tree or the phone queue alone they stay.
       const drawn = await next(e)
       const theirs = drawn != null && (e.props.hasSurvey || drawn.type !== 'engine') ? drawn : null
+      const fill = theirs?.type === 'engine' ? {} : { width: '100%', minWidth: 0 }
       const after = (node: RenderNode): RenderElement => (theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{theirs}{node}</Box>
         : node) as RenderElement
       if (which === 'settings') return after(renderSettings(el, frame, await settingsView($), settingsActions($)))
       if (which === 'compact' || which === 'clear') {
@@ -3036,7 +4429,7 @@ export const register: Register = on => {
       const queued = await read($, phoneQueue)
       // Theirs sits under what the phone queued and over the band.
       const over = (node: RenderNode | null): RenderElement => (queued || theirs
-        ? <Box flexDirection="column" rowGap={0.5} width="100%" minWidth={0}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
+        ? <Box flexDirection="column" rowGap={0.5} {...fill}>{queued ? renderPhoneQueue(el, frame, queued) : null}{theirs}{node}</Box>
         : node ?? drawn) as RenderElement
       const below = queued ? { ...frame, maxRows: Math.max(1, frame.maxRows - PHONE_QUEUE_ROWS) } : frame
       if (await read($, bandHidden)) return over(null)
@@ -3072,7 +4465,10 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: LOG_PANE }, async ($, e, next) => {
     try {
       startTimers($)
-      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, { toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) } }) as RenderElement
+      return renderLog($.ui.resolve(e), await frameOf($, e), { rows: await read($, requests), mineOnly: await read($, onlySession), judges: await read($, judgeRuns) }, {
+        toggleScope: async () => { await update($, onlySession, value => !value); await refreshRouter($) },
+        close: () => $.ui.close({ id: LOG_PANE }),
+      }) as RenderElement
     } catch (error) { return renderFailure($, e, error) }
   }).catch(($, e, next) => renderFailure($, e, next.error.message ?? next.error.kind))
   on('ui.render', { component: 'Pane', requestId: AGENTS_PANE }, async ($, e) => {

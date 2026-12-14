@@ -5,9 +5,12 @@ import type http from "node:http";
 import qrcode from "qrcode-generator";
 import { DEFAULT_RELAY, loadConfig, newToken, normalizeRelay, pairingUrl, relayPairingUrl, resolveBind, saveConfig, tokenMatches } from "./config.ts";
 import type { HostConfig } from "./config.ts";
-import type { ModInbox } from "./mod-inbox.ts";
+import { MOD_HOLDING, MOD_MODE, STOPS_ONLY, validInboxAction, type ModInbox } from "./mod-inbox.ts";
+import { LAUNCH_CAP, validLaunchClaim, validLaunchResult, type LaunchDecline, type LaunchOffer, type LaunchResultBody } from "./desktop-create.ts";
 import type { ApprovalAnswer } from "./mod-approval.ts";
 import { settingsId, validSettingsJobAction, type SettingsJobs } from "./settings-jobs.ts";
+import { ACTIVITY_BODY_CAP, APPSTATE_BODY_CAP, validActivityPush, validAppStatePush, type ActivityPush } from "./desktop-observation.ts";
+import type { AppStateHello, AppStateReport } from "./protocol.ts";
 
 export interface Phone { clientId: string; connected: boolean; lastSeen: number | null; push: boolean }
 export interface LocalControlOptions {
@@ -26,6 +29,16 @@ export interface LocalControlOptions {
   settingsJobs?: SettingsJobs;
   /** The Claude app sessions' mod: its approvals (classic.PermissionRequest) and its own /clear moves. */
   mod?: ModHost;
+  /** Desktop-first create: the launch offers a parent's mod reads with its inbox, its claims and its results. */
+  launches?: LaunchHost;
+  /** Live activity (activityV1): a Claude app session's mod reports what its engine does. Not ok: an older producer's
+   * late push; `reset`: nothing earlier of this producer is held (activity-projection.ts PushOutcome). */
+  activity?(body: ActivityPush): { ok: boolean; reset?: boolean; running?: number };
+  /** The Claude app's own directory (appStateV1, app-session-directory.ts): the mods' hellos and the lease holder's reports. */
+  appState?: AppStateHost;
+  /** The OS is about to sleep (the tray's power monitor): take the relay's watch away now (RelayWatch.sleeping).
+   * True once the `unwatch` has left this process, not when it was only queued. */
+  sleeping?(): boolean | Promise<boolean>;
 }
 
 /** What the mod reports about its own permission asks and /clear runs (see Sessions). */
@@ -36,6 +49,21 @@ export interface ModHost {
   /** The hook is done with its ask. An ask the phone answered first comes back with its answer (the hook applies it). */
   modApprovalDone(askId: string): { answer?: ApprovalAnswer };
   reportMoved(itemId: string, from: string, to: string): boolean;
+}
+
+/** What the mod reports about the Claude app sessions it starts for phone creates (Sessions, desktop-create.ts). */
+export interface LaunchHost {
+  launchOffers: { pending(sessionId: string): LaunchOffer[] };
+  launchClaim(launchId: string, rev?: number, decline?: LaunchDecline): boolean;
+  launchResult(body: LaunchResultBody): boolean;
+}
+
+/** What the host does with the app's directory as the mods report it (AppSessionDirectory). Each answer is an HTTP status and its body. */
+export interface AppStateHost {
+  hello(body: AppStateHello): { status: number; body: unknown };
+  report(body: AppStateReport): { status: number; body: unknown };
+  /** counts only (no id, title or path), for /local/status */
+  status(): unknown;
 }
 
 /** A mod's approval request carries the tool's whole input (a Write's content): larger than the settings cap. */
@@ -131,9 +159,20 @@ export class LocalControl {
         const session = url.searchParams.get("session");
         if (!session || session.length > 200 || url.searchParams.getAll("session").length !== 1) { json(res, 400, { error: "invalid session" }); return; }
         // Every poll is the mod's heartbeat: the host offers clear-in-place and abort only to a mod that reads.
-        // `caps` is what the mod says it can run beyond a prompt (an older mod, or a router that predates it, sends none).
-        this.opts.inbox.listen(session, Date.now(), (url.searchParams.get("caps") ?? "").split(",").filter(Boolean));
-        json(res, 200, { offers: this.opts.inbox.pending(session) });
+        // `caps` is what the mod says it can run beyond a prompt (an older mod, or a router that predates it, sends none);
+        // `stops` among them marks a read for a Stop alone, beside a busy inbox run (ModInbox.listen, STOPS_ONLY).
+        // `mode` is the session's permission mode as the mod read it from its engine: a mode change is checked by it.
+        const modes = url.searchParams.getAll("mode");
+        if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { json(res, 400, { error: "invalid mode" }); return; }
+        // `holding` is what the mod has claimed and not yet answered: a held steer is waited for only while it says so.
+        const holding = url.searchParams.getAll("holding");
+        if (holding.length > 1 || holding.length === 1 && !MOD_HOLDING.test(holding[0]!)) { json(res, 400, { error: "invalid holding" }); return; }
+        const caps = (url.searchParams.get("caps") ?? "").split(",").filter(Boolean);
+        this.opts.inbox.listen(session, Date.now(), caps, modes[0], holding.length ? holding[0]!.split(",").filter(Boolean) : undefined);
+        // Launch offers go only to a mod that said it starts sessions, and never in a read for a Stop alone (its inbox
+        // run is busy, and a launch is no stop). An older mod's read carries none: the field is new, and it ignores it.
+        const launches = this.opts.launches && caps.includes(LAUNCH_CAP) && !caps.includes(STOPS_ONLY) ? this.opts.launches.launchOffers.pending(session) : [];
+        json(res, 200, { offers: this.opts.inbox.pending(session), ...(launches.length ? { launches } : {}) });
         return;
       }
       if (route.startsWith("/local/mod/") && this.opts.mod) {
@@ -173,14 +212,44 @@ export class LocalControl {
       if ((route === "/local/inbox/claim" || route === "/local/inbox/result") && req.method === "POST" && this.opts.inbox) {
         let raw: unknown;
         try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid inbox request" }); return; }
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) { json(res, 400, { error: "invalid inbox request" }); return; }
-        const body = raw as Record<string, unknown>;
         const result = route.endsWith("/result");
-        if (typeof body.itemId !== "string" || !/^[\w-]{1,100}$/.test(body.itemId) || Object.keys(body).some(key => key !== "itemId" && (!result || key !== "outcome")) || result && body.outcome !== "submitted" && body.outcome !== "failed") {
-          json(res, 400, { error: "invalid inbox request" }); return;
-        }
-        const ok = result ? this.opts.inbox.result(body.itemId, body.outcome as "submitted" | "failed") : this.opts.inbox.claim(body.itemId);
-        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "offer unavailable" });
+        if (!validInboxAction(raw, result)) { json(res, 400, { error: "invalid inbox request" }); return; }
+        const ok = result ? this.opts.inbox.result(raw.itemId, raw.outcome!, raw.reason, raw.claim) : this.opts.inbox.claim(raw.itemId, raw.rev);
+        // A claim's answer carries its number: the mod echoes it on the result, so a result sent again cannot settle a later claim.
+        const claim = ok && !result ? this.opts.inbox.claimToken(raw.itemId) : undefined;
+        json(res, ok ? 200 : 409, ok ? { ok: true, ...(claim !== undefined ? { claim } : {}) } : { error: "offer unavailable" });
+        return;
+      }
+      if ((route === "/local/launch/claim" || route === "/local/launch/result") && req.method === "POST" && this.opts.launches) {
+        let raw: unknown;
+        try { raw = await settingsBody(req); } catch { json(res, 400, { error: "invalid launch request" }); return; }
+        const result = route.endsWith("/result");
+        if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { json(res, 400, { error: "invalid launch request" }); return; }
+        const ok = result ? this.opts.launches.launchResult(raw as LaunchResultBody) : this.opts.launches.launchClaim((raw as { launchId: string }).launchId, (raw as { rev?: number }).rev, (raw as { decline?: LaunchDecline }).decline);
+        json(res, ok ? 200 : 409, ok ? { ok: true } : { error: "launch unavailable" });
+        return;
+      }
+      if (route === "/local/activity" && req.method === "POST" && this.opts.activity) {
+        let raw: unknown;
+        // 413 (too large) is told apart from 400: the mod sends the same rows again in smaller pushes, never drops them.
+        try { raw = await settingsBody(req, ACTIVITY_BODY_CAP); }
+        catch (error) { json(res, error instanceof SyntaxError ? 400 : 413, { error: error instanceof SyntaxError ? "invalid activity" : "activity too large" }); return; }
+        if (!validActivityPush(raw)) { json(res, 400, { error: "invalid activity" }); return; }
+        // 409 tells the mod that a newer producer (or a later push of its own) is in force: it drops this one.
+        // `reset`: the host holds nothing earlier of this producer (it restarted): the mod sends its live rows again.
+        const outcome = this.opts.activity(raw);
+        // `running`: the rows the host now holds as running for the session; a mod that counts more sends them again.
+        json(res, outcome.ok ? 200 : 409, outcome.ok ? { ok: true, ...(outcome.reset ? { reset: true } : {}), ...(outcome.running !== undefined ? { running: outcome.running } : {}) } : { error: "stale activity" });
+        return;
+      }
+      if (route === "/local/appstate" && req.method === "POST" && this.opts.appState) {
+        let raw: unknown;
+        // As for activity: 413 apart from 400, so a mod can tell a body too large from a malformed one.
+        try { raw = await settingsBody(req, APPSTATE_BODY_CAP); }
+        catch (error) { json(res, error instanceof SyntaxError ? 400 : 413, { error: error instanceof SyntaxError ? "invalid app state" : "app state too large" }); return; }
+        if (!validAppStatePush(raw)) { json(res, 400, { error: "invalid app state" }); return; }
+        const answer = raw.kind === "hello" ? this.opts.appState.hello(raw) : this.opts.appState.report(raw);
+        json(res, answer.status, answer.body);
         return;
       }
       if (route === "/local/status" && req.method === "GET") {
@@ -193,7 +262,17 @@ export class LocalControl {
           phones: this.opts.phones(), settings: { bind: saved.bind, ...(saved.relay ? { relay: saved.relay } : {}) }, defaultRelay: DEFAULT_RELAY,
           restartRequired: saved.bind !== cfg.bind || saved.relay !== cfg.relay,
           busy: this.opts.busy?.() ?? false,
+          // The app directory's counts (shadow comparison included): no id, title or path.
+          ...(this.opts.appState ? { appState: this.opts.appState.status() } : {}),
         });
+        return;
+      }
+      // The frame goes out before the answer: the caller is racing the sleep and may never read it.
+      // `unwatched` is true only once the frame has left this process (bounded, inside the tray's timeout).
+      if (route === "/local/sleeping" && req.method === "POST" && this.opts.sleeping) {
+        let unwatched = false;
+        try { unwatched = await this.opts.sleeping(); } catch { /* answered as not taken away */ }
+        json(res, 200, { ok: true, unwatched });
         return;
       }
       if (route === "/local/refresh" && req.method === "POST" && this.opts.prepareRefresh && this.opts.refresh) {

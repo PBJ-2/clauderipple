@@ -74,7 +74,7 @@ async function rig(t: TestContext, reply: (n: number, body: string) => Reply, ac
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const call = async (body: AnthropicRequest) => {
     const r = await fetch(`http://127.0.0.1:${(front.address() as { port: number }).port}/v1/messages`, {

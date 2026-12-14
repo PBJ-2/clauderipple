@@ -1,12 +1,44 @@
 // Downgrade at the connection boundary only: logs and other clients retain the full truth.
-import { CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SettingsResult } from "./protocol.ts";
+import { handoffUnavailableText } from "./handoff.ts";
+import { APP_VIEW, CLIENT_FEATURES, type ClientFeature, type HostMsg, type SessionEvent, type SessionSummary, type SettingsResult } from "./protocol.ts";
 
 export function clientFeatures(value: unknown): Set<ClientFeature> {
   return new Set(CLIENT_FEATURES.filter(feature => Array.isArray(value) && value.includes(feature)));
 }
 
+/**
+ * A delivered message and its later update (deliveryV1) are lines an older app never had and cannot draw. They are not
+ * sent to it at all (see `clientEvents`), so they do not take a slot in its bounded event cache and push rows it does
+ * draw out to an older page.
+ */
+export function undrawn(event: SessionEvent, features: ReadonlySet<ClientFeature>): boolean {
+  return (event.kind === "user" && !!event.delivery || event.kind === "delivery_update") && !features.has("deliveryV1");
+}
+
+/**
+ * The events of a frame for one client. An app without deliveryV1 gets no line it does not draw: its replay then has
+ * a gap in `seq`, which it already meets (a streamed delta its message later replaced is skipped the same way), and the
+ * host's own cursor for it follows the log, not the frame, so a reconnect resumes from the last line it drew.
+ */
+export function clientEvents(events: readonly SessionEvent[], features: ReadonlySet<ClientFeature>): SessionEvent[] {
+  return events.filter(event => !undrawn(event, features)).map(event => clientEvent(event, features));
+}
+
 export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFeature>): SessionEvent {
   let next = event;
+  // An app without genericItemsV1 shows a visible record's words as the one notice it draws as plain text, in the
+  // same place (seq and at kept: no gap in its replay); a record with nothing to show goes as it is, a kind its
+  // timeline does not draw.
+  // An app without deliveryV1 never had these lines (a delivered message was a meta line the host dropped), and would
+  // draw one as the person's own bubble. A frame to it leaves them out (`clientEvents`); a single event that reaches
+  // here anyway goes as an update its timeline does not draw (the same seq and at), with nothing of the sender in it.
+  if (undrawn(event, features)) {
+    return { kind: "delivery_update", clientMsgId: (event as { clientMsgId: string }).clientMsgId, delivery: { kind: "peer", relationship: "unknown" }, seq: event.seq, at: event.at };
+  }
+  if (event.kind === "generic_item" && !features.has("genericItemsV1")) {
+    if (event.visibility !== "visible" || !event.preview) return event;
+    return { kind: "notice", code: "desktop_settings_failed", text: event.preview, seq: event.seq, at: event.at };
+  }
   if (!features.has("scopedAlways")) {
     if (event.kind === "permission") {
       const { alwaysAllow: _scope, ...card } = event;
@@ -14,6 +46,10 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
     } else if (event.kind === "permission_decided" && event.decision === "allow_always") {
       next = { ...event, decision: "allow" };
     }
+  }
+  // An older app renders an unknown notice code as its key; "{text}" is the one code it can show.
+  if (event.kind === "notice" && event.code === "desktop_handoff_unavailable" && !features.has("handoffUnavailableNotice")) {
+    next = { ...event, code: "desktop_settings_failed", text: handoffUnavailableText() };
   }
   if (features.has("sessionFiles")) return next;
   // Message-level files come from image references, including ones without an extension or trusted MIME.
@@ -23,6 +59,36 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
   // Replace unsupported metadata instead of inflating a page beyond the event log's frame budget.
   const { files: _files, ...legacy } = next;
   return { ...legacy, images: [...(next.images ?? []), ...placeholders] };
+}
+
+/**
+ * A client that does not announce `activityV1` never gets the `activity` field (nor an `activity` frame: server.ts sends
+ * those only to clients that asked). An app that does not announce `queueSending` draws every listed queue item with Edit, Remove and Send Now, so an item
+ * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
+ * it sees the queue as it was before such items were listed. One that announces `appStateV1` gets each Claude app
+ * session's APP_VIEW (as the app's fresh row says it, with `stateSource` and `stateObservedAt`); one that does not gets
+ * the file-based summary, the same bytes as before the app's directory was read at all.
+ */
+export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
+  // The view is the session's whole summary but for the status line the server adds after listing (server.ts listed).
+  const sourced = !features.has("appStateV1") ? sessions : sessions.map(session => {
+    const view = session[APP_VIEW];
+    if (!view) return session;
+    return session.activity ? { ...view, activity: session.activity } : view;
+  });
+  // The live status line (activityV1) is new: a client that did not ask gets the summary it always had.
+  const listed = features.has("activityV1") ? sourced : sourced.map(session => {
+    if (!session.activity) return session;
+    const { activity: _, ...rest } = session;
+    return rest;
+  });
+  if (features.has("queueSending")) return listed;
+  return listed.map(session => {
+    if (!session.queue?.some(item => item.sending || item.modHeld)) return session;
+    const { queue, ...rest } = session;
+    const waiting = queue.filter(item => !item.sending && !item.modHeld);
+    return waiting.length ? { ...rest, queue: waiting } : rest;
+  });
 }
 
 export function settingsResponse(reqId: string, result: SettingsResult, features: ReadonlySet<ClientFeature>): HostMsg {

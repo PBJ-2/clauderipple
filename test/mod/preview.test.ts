@@ -63,7 +63,7 @@ for (const scenario of [
       if (scenario.exit) assert.ok(run.stderr.includes('fixture failure diagnostic'))
       else assert.equal(run.stderr, '')
     } finally {
-      rmSync(root, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   })
 }

@@ -1,5 +1,509 @@
 # Changelog
 
+## 0.12.84 — 2026-12-11
+
+### Fixed
+
+- **Files Gemini links stay openable after a compaction.** After Claude Code compacts a
+  conversation, the message that names the session's scratchpad also carries a block for a tool
+  that just became available. The router set that whole message aside, so it found no scratchpad
+  and linked the files Gemini made in its own folder as they were; the app refused to open them as
+  outside the session's folders. Only the message's text is read now, and the links point at
+  copies the app opens again.
+
+### Changed
+
+- **The band says where a pane it opened went.** Beside a file tab, the desktop app opens the
+  limits, agents and log panes as a background tab in the side panel's tab list and does not bring
+  them forward. The first time each opens in a session, a short notice says so and where to find
+  it. A terminal session, which has no such tabs, shows nothing.
+
+## 0.12.83 — 2026-12-11
+
+### Added
+
+- **A Gemini session gets your Claude skills.** The Antigravity agent reads skills from a folder it
+  is given, so the router now copies your project skills, your personal skills and the skills of
+  your enabled plugins into a folder of its own and passes that folder to every agent it starts. A
+  project skill wins over a personal one of the same name, and that over a plugin's. Only the files
+  inside each skill's folder are copied, never a secret file, at most 2000 entries and 20 MB per
+  skill, and again only when a skill has changed, so a skill you add or edit is seen at the next
+  turn. Nothing of yours is written or changed. The `claudeSkills` setting of the Antigravity agent
+  connection turns it off; it is on by default.
+
+### Changed
+
+- **The Antigravity agent's own orchestrator models are no longer offered.** They plan with a
+  larger model and run on a fixed cheaper one, have no thinking levels, and spend 20 to 170 seconds
+  or more planning. Under Claude Code the session and its workers already do the orchestrating. A
+  rung you saved with one of them keeps working and is shown only on that rung.
+- **Gemini workers run in the background and report once, finished.** A delegated worker that is
+  still waiting on a command of its own no longer has its interim "waiting" note taken for the
+  result, which had let Gemini announce a build as ready before it was. The worker's final report
+  reaches Gemini once, in the router's words, in order; a report the router no longer knows goes to
+  the chat instead of being dropped. The `wait_workers` tool is gone: delegation waits 20 seconds for
+  a quick report, then Gemini is told to end its turn, which cancels nothing.
+- **In a main Gemini session the workers start as Claude Code's own background agents.** The turn
+  ends and the session wakes on each report, as with Claude's own background agents, and the report
+  no longer arrives as a large "The ripple plugin sent a message" bubble. A plan-mode session, a
+  worker session and a request without the Agent tool keep the earlier route.
+- **The panes the band opens are asked to come forward.** The limits, agents and log buttons now
+  ask the app to raise their pane. It is a request the app may refuse, and the desktop app does
+  refuse it today: while a file tab is in front, the pane still opens behind it, in the side panel's
+  tab list.
+- **README:** it now describes the Antigravity agent connection, what a Gemini session can and
+  cannot do, and why it stays within Antigravity's terms.
+
+### Fixed
+
+- **An image Gemini links appears where its answer links it.** An image on a line of its own now
+  shows at that point of the answer, and the answer goes on after it, as Claude's own answers do. An
+  image inside running text shows at the end of that paragraph. Images adjacent to each other share a
+  card, and they no longer carry an English caption. If the app refuses a card, the link is written
+  back into the answer.
+- **An answer with nothing to show no longer makes Claude Code ask for "visible output".** An empty
+  response used to carry an empty text block that prompted a retry; it now has no block.
+- **A turn made only of background-agent notifications no longer fails with "invalid request".**
+  Claude Code starts a turn from those notifications alone, and the router refused it with a 400.
+  Gemini now runs it with the notifications in the router's words; ones it was already told end the
+  turn without running it again, also on a retry after a cut or a restart.
+- **Notifications are recognised wherever they arrive.** A background-agent notification beside a
+  tool result, in typed words or in a compaction summary is found by its own envelope, including the
+  ones Claude Code 2.1.341 wraps in a reminder, which used to count as an empty turn. A report that
+  merely quotes such tags is no longer mistaken for one.
+- **A Gemini worker session's refusal of the agent's own subagents says what to do.** The worker has
+  no ripple worker tools, so the message now tells it to do the work itself.
+- **A keep-alive timer no longer leaks** when a response stream opens only at its end.
+- **A flaky test of steering a Gemini turn** waited on a timer; it now waits for the steer.
+
+## 0.12.82 — 2026-12-11
+
+### Added
+
+- **The Antigravity agent answers the Code tab, so Gemini works like a Claude session.** Add an
+  "Antigravity agent" connection and its Gemini models appear in the app's model picker, Model
+  Links, the main and worker slots and the compaction choices. Each turn is one message to the
+  unmodified Antigravity agent through the official `agy acp`: it does the work in the session's
+  folder with its own tools, and Claude Code shows its streamed answer. Nothing of Claude Code's
+  own prompt or tool text is sent to Antigravity. It replaces both the Antigravity CLI (ACP) model
+  route and the `agy -p` worker delegate; the provider type and its `agy-` model ids are unchanged,
+  so no config migration is needed.
+- **One Claude Code conversation stays one Antigravity conversation for life.** A model or effort
+  switch, a router restart, a rewind or edit, another model's turns in between, a compaction and a
+  stop with Esc all continue the same agy session and tell it in plain words what changed, where
+  every one of them used to replay the whole history into a fresh session and lose what agy had
+  worked out. A conversation switched over from Claude brings the tool work Claude already did. A
+  Claude Code compaction is written by agy from its own memory and followed by agy's own `/compact`,
+  so the context stays small without agy forgetting the work.
+- **Antigravity's questions, plans, permissions and task lists appear as Claude Code's own cards.**
+  A question agy asks becomes the question card, a plan it writes in plan mode becomes the plan
+  approval card (a rejection's words go back to agy), and a permission request shows the whole
+  command, where it runs, or the change it would make. Its task list shows as the task card. Agy
+  follows the permission mode you set on any route: dontAsk denies what would ask, and a mode it
+  cannot read makes it ask instead of approving. An answer that arrives after a restart still
+  reaches the same agy session.
+- **A running Antigravity turn shows what it is doing.** Agy's thoughts and progress stream into the
+  thinking block as they happen, the current step is one live line under the chat, a finished
+  command shows its exit code and the tail of its output, and an edit shows the file, the counts
+  and the changed lines. Each of agy's model calls gets a request-log row of its own, the band reads
+  the turn's cache share and rate from them, the limits rows show the Gemini plan's five-hour and
+  weekly windows, and Claude Code's session title is answered with the title agy gave the session.
+- **Antigravity delegates to your workers, which keep running in the background.** A delegated
+  worker now lives as long as the session, like Claude's own background agents: agy waits briefly
+  for a quick report, may then end its turn, and each report comes back as a message that wakes it.
+  A worker is stopped only after 30 minutes with no progress, not after 30 minutes in all, and says
+  so. The person's own message ends agy's wait without stopping the workers, and "send now" no
+  longer cancels them. A report is kept until agy, or another model after a switch, has actually
+  read it, and a notification names at most 32 reports at a time.
+- **A message typed during an Antigravity turn steers it.** Claude Code hands a queued message to a
+  model only beside a tool result, which an agy turn never makes, so the message used to wait for
+  the whole turn and "send now" replayed the conversation. The mod now opens a steer point; the
+  message and its images reach the running turn exactly once, through retries and a cut, and a Stop
+  cancels agy at once whatever card is out.
+- **The phone's Send Now steers a running Claude app turn.** A message sent from the phone during a
+  turn used to wait in the host's queue until the turn ended. When the session's mod can steer, the
+  host now offers it into the running turn at once, dated by the tap; a Stop that stands wins, and
+  an offer nobody takes still waits for the turn as before.
+- **Files and images go both ways with Antigravity.** An `@` file or an attached document reaches
+  agy as a path on the computer that runs the router, and one it cannot take is refused by name
+  instead of being dropped silently. Images agy makes are shown in the conversation through the
+  app's own SendUserFile, and the phone gets them too. A file agy links outside the session's
+  folders is copied into the session's scratchpad so the app's file pane can open it; credentials,
+  key files and the router's own folders are never copied.
+- **Antigravity follows your CLAUDE.md files.** The global, project and nested CLAUDE.md files and
+  the auto-memory index reach agy once per session, and again in the next prompt when one changes.
+  Only the file contents are sent, never Claude Code's own wrapper text, and text inside a tool
+  result is never promoted to an instruction.
+- **Antigravity can use the Claude app's tools through Claude Code.** Agy gets a `claude_app` tool
+  server with the router's own descriptions: list and read sessions, message another session, start
+  one, publish an artifact, show a pane, open the app's browser. Claude Code runs the real tool with
+  its own permission prompt and only the result goes back to agy. A long wait answers "still
+  waiting" and agy collects it later, so a turn does not hit agy's 180-second tool limit.
+- **A setting lets Antigravity run its own subagents.** In the Antigravity agent form,
+  "Allow Antigravity's own subagents" (off by default, in every dashboard language) lifts the guard
+  that refused agy's `invoke_subagent`. They are not in the Claude app's Agents list, so each shows
+  in the ClaudeRipple Agents panel with its role, model, state, elapsed time, tool count and report.
+- **A message from the phone can start a real Claude app session.** A text-first create on the phone
+  asks a Claude app session's mod to start the session itself, with the parent's model, effort and
+  mode, so one conversation no longer has two writers in turn. A launch runs once: an offer that is
+  claimed and answered with nothing is reported as unknown and never started again, and one nobody
+  claims falls back to the earlier path.
+- **The phone shows what a desktop session is doing right now.** The session's mod reports its
+  turn's live state to the host, so the phone's list and the conversation show a running line with
+  its clock ("Reading notes.md"), a tool's duration and end before the transcript catches up, and
+  Antigravity's thinking as it streams. Phones without the feature are unchanged, and the browser
+  client draws all of it.
+- **A message another Claude app session sent says so on the phone.** It shows the sender's words
+  with a label naming the sender, and whether it came from a nested session or a peer, instead of
+  being dropped or shown as the engine's raw wrapper. A record of a kind the host does not know now
+  shows as a plain item, and a broken record no longer stops the rest of the transcript.
+- **The host checks Claude Code's plugin API after each update.** It compares the part the mod
+  relies on with a reviewed snapshot, classes a change as cosmetic, additive or breaking, and shows
+  the result to phones as an optional compatibility notice. The check never stops the host.
+
+### Changed
+
+- **The Antigravity CLI (ACP) model route is retired.** Requests on that route started failing
+  with 429 and the route no longer works; the Antigravity agent replaces it. A provider that still has it
+  saved shows it labelled retired, and the help points to the Antigravity agent.
+- **A side request the Antigravity agent declines goes to the small/fast slot.** Titles, suggestions
+  and summaries (about four per turn) used to answer 400 and turn the band's logo red. They now go
+  to the slot's model, once, and are logged as a fallback; a Claude model linked straight to the
+  agent keeps those requests on Claude.
+- **`clauderipple restart` waits for running Antigravity turns.** The router drains at once on any
+  shutdown, as before. The command waits up to 30 minutes for an agy turn to finish, printing
+  progress, and `--force` skips it. A restart that agy's own background command asks for does not
+  wait on its own turn, and an older router that cannot report turns restarts without waiting.
+- **A Claude app session's phone list follows the app's own state while it is fresh.** The app's
+  mod reports its session rows, and the title, status, archive flag, pin and group come from the
+  fresh row, so the phone and the desktop sort by one standard. Older phones and stale rows keep
+  the file-based state, and a session's review mark follows the app's unread dot instead of the
+  host's own finished mark.
+- **A new session's band and an Antigravity chat are quieter.** A session started with `/clear` is
+  not drawn paused from the model its command names, keeps its dark ground before the first message,
+  and an Antigravity chat shows no cache timer, keep-warm control or cold card, since there is no
+  Claude cache to keep warm.
+
+### Fixed
+
+- **A phone Stop no longer makes the next messages fail.** A Stop through Remote Control left a
+  standing Stop that dropped every later message until someone typed in the app. A Claude app
+  session now stops through the mod's own abort, a message the engine refuses for a standing Stop
+  waits as "stopped", and a mod that fails three messages in a row waits as unhealthy instead of
+  being handed more.
+- **Messages from the phone are never lost or sent twice.** A failed send says why, the host logs
+  every offer, claim and result, a message whose delivery is unknown is never run again, Send Now
+  answers with the mod's real result before the phone gives up, and "queued" is said only for a
+  message that waits.
+- **A mode or model change from the phone is confirmed before it is shown.** The host answers
+  "applied" only once the mod reports the new mode, otherwise "unknown" with the mode in force, and
+  says so with its own code when Remote Control is off.
+- **A Code-tab `/clear` no longer breaks the phone's list.** The new conversation is listed at once
+  instead of after the 30-second scan, the cleared one is never listed as the session, repeated
+  clears keep one row, and a queued `/clear` never forks the session.
+- **Files from a session's scratchpad reach the phone again.** The CLI's scratchpad moved to a path
+  the host did not trust, so Claude's screenshots and Antigravity's deliverables never arrived. The
+  host now learns the folder from the session's own transcript and trusts only the CLI's shape.
+- **A routine's run stays under Routines on the phone, and the phone's context gauge for an
+  Antigravity session reads agy's own context.** The gauge matches the desktop band.
+- **The phone's session list hides a masked value past an escaped quote.** A masked value with a
+  quote inside it no longer showed its tail to a list watcher.
+- **The menu-bar app relaunches after an in-place update.** The tray re-read its version from disk,
+  so an `npm install` under it made it report the new version and keep running old code. It now
+  keeps the version it started with.
+- **A router restart no longer cuts an Antigravity turn it did not need to.** A turn waiting for
+  your answer, an overdue task card, an app-tool call and a background command no longer hold a
+  restart up, and a card, a saved plan or a late answer survives a restart and a dropped
+  connection.
+- **A cut Antigravity turn resumes instead of replaying.** After a restart, a watchdog stop or Esc,
+  Claude Code's resume note or your next message continues the same agy session with the task told
+  again, and a retry of an ordinary request is never run twice. A failure after agy only read
+  files says nothing was changed and may be retried.
+- **Antigravity runs where the session runs.** A worktree-isolated agent works in its worktree and
+  not the parent checkout, an agy turn with no environment block finds its folder in its own
+  transcript, and a Code-tab session on another computer is refused with a clear message instead of
+  running in the router's copy of its folder.
+- **A question card's answer reaches agy exactly once.** An answer resent with your words beside it,
+  an image sent after the card closed, an answer after a compaction, and agy dying while the card
+  is open are each handled, and a card is withdrawn only when a real turn goes to another model.
+- **Antigravity's plan mode can look and write its plan.** Reads and edits inside agy's own plan
+  folder are allowed, the plan's text is shown, an edit is judged by its real path, a plan card
+  appears only after Claude Code saved the plan, and an approved plan runs on the model and effort
+  chosen at the approval.
+
+## 0.12.48 — 2026-12-02
+
+### Added
+
+- **The dashboard shows each account's remaining credits (#197, thanks @BertranK).** An account
+  whose usage reading carries a credit balance now shows "N credits remaining" (or "Unlimited
+  credits") under its limits in the Status card and on its ChatGPT account row; a paused account or
+  one that needs a sign-in shows none.
+- **The model history pane has a close button (#199, thanks @BertranK).** The pane that lists the
+  recent requests had no control of its own to leave it; it now carries one beside the scope
+  toggle, also when the list is empty.
+- **A message queued from the phone can be sent now, or after stopping the running turn.** The
+  host takes the chosen message past the queue, delivers only that message, and says so when it
+  could not; a Stop asked for after Send Now wins, and a second tap joins the first instead of
+  sending twice.
+- **Codex lists a model once per provider when two providers declare it (#192, thanks
+  @gwanwoo11).** With two API keys on the same model (two Anthropic providers on Opus 5.5), the
+  Codex picker showed one row, so a conversation could not choose which API it used. The bare id
+  stays as it was, and each declaring provider now adds a `provider:model` row named after the
+  provider; the request goes upstream with the plain model id and the log names the provider.
+  Providers with the same name are told apart by their keys. A `provider:model` whose provider has
+  since been removed is refused instead of going to the first native login or to ChatGPT.
+
+### Changed
+
+- **The dashboard says "used" next to a plan window's percentage (#196, thanks @BertranK).** A
+  window read "5h 32%", which could be taken for what is left; it now reads "5h 32% used" in
+  every dashboard language.
+- **A large pass-through upload is piped to the upstream as it arrives.** The proxy collected every
+  request body, up to 64 MiB, before it knew whether anything would read it, so a big upload to
+  claude.ai or another non-model path sat in memory and reached the upstream only after the last
+  byte. A POST, PUT or PATCH to anything but `/v1/messages` with a body of 256 KiB or more, or of
+  unknown length, is now piped with the client's own framing and the same 64 MiB cap. Small bodies
+  and every `/v1/messages` turn are collected as before, and a POST is still never resent.
+- **The router's hot path no longer blocks on the disk, the Keychain or repeated work.** Log lines
+  and request records are queued and written one at a time off the event loop (a lagging disk costs
+  the oldest queued lines, counted and reported, never memory); the Claude Code Keychain is read
+  with a background read instead of a synchronous call that froze every relayed stream for up to
+  five seconds; agent aliases and provider settings are derived once and rebuilt only when they
+  change, instead of listing `~/.claude/agents` and hashing every provider on each request; the
+  usage tap and its gzip, deflate, Brotli and zstd decoding run only for `/v1/messages` and
+  `count_tokens`; the SSE parser no longer rescans an unfinished frame from its start; and
+  translated streams (OpenAI, Google, ChatGPT, Codex) wait for a slow client to drain before
+  reading more upstream, so a stalled client no longer piles the model's output up in memory. A
+  restart still leaves every finished turn's row on disk, and a turn still waits for the Keychain
+  reread it is due, so the first turn after Claude Code refreshes its login does not go out with
+  the replaced token.
+- **Usage summaries and the Usage view are lighter.** Range summaries use an hour index and a kept
+  sum for closed hours, and the last hour is now exact: a busy hour's older requests were silently
+  dropped from it once the 2,000-record ring filled. The Logs poll runs only while the Logs view is
+  open in a visible tab, starts a read only when none of that kind is in flight, and gives up a read
+  after 20 seconds, so one stalled answer no longer freezes Usage until a reload.
+- **The phone host is much lighter on long sessions.** A watched Claude app transcript is tailed
+  by offset and its snapshot grows in place, instead of being rebuilt from the first byte on every
+  write with a new epoch and a full tail for every phone; sealed event-log segments are indexed
+  from a sidecar and hold no file handle, so a host with hundreds of history logs no longer parses
+  gigabytes at start; the tail's offset goes to a small `cursors.json` instead of rewriting the
+  whole session registry up to 12 times a second; a big image is served by positioned reads instead
+  of rereading the file for every chunk; and Git diff reads stop at a file's cap. The phone web
+  client folds only the events that arrived since the last batch, so a long conversation no longer
+  costs more with every word of an answer. Remote Control approval streams that lost their
+  connection back off with jitter, up to 30 seconds, instead of retrying every second from every
+  session at once.
+- **The phone web client reconnects at once when the phone's network returns.** A link waiting out
+  its backoff could take up to 30 seconds after the network came back, and could not tell a phone
+  without a network from a computer that did not answer. The app can now pass the platform's
+  reachability on: back means one immediate attempt, gone shows "offline" immediately.
+- **The mascot is gone.** 리플이 no longer appears in the band, the cards or the panels; a plain
+  status glyph takes its place: a ring and a dot that wait, turn while a request is out, go amber
+  or red with the plan window as their gauge, break on an error and fade with the cache. The band
+  now also shows when the router is not answering or the last request failed, and when the hottest
+  plan window passes 80%. The quick settings, the Agents pane and the empty panes carry no picture.
+  The README, the dashboard's favicon, the social preview and the phone web client wear the Ripple
+  Remote app icon.
+
+### Fixed
+
+- **Hotspot failover no longer mistakes the office Wi-Fi for the phone's hotspot, and no longer
+  keeps a Mac offline by asking for a hotspot that is not there.** When joining the hotspot took
+  minutes, macOS could join a known Wi-Fi meanwhile, and its network was remembered as the
+  hotspot's; from then on the way back disassociated that Wi-Fi at every return point (seven times
+  in one day), and the once-a-minute join of the absent hotspot cancelled macOS's own auto-join
+  until the Mac had been offline for 52 minutes. The router now asks a fresh directed scan whether
+  the hotspot is in range: a new network is not remembered when it is not (nor when the address
+  moves during that scan); a remembered network the Mac
+  is on while the hotspot is out of range is forgotten (before every return, and once after the Mac
+  lands on it) and read as Wi-Fi, with nothing left; and an out-of-range hotspot is not joined,
+  with the same retry timing as a failed join. When the scan cannot tell (cache, error, Location,
+  an empty list), everything behaves as before. Mac and Windows.
+- **A tool call cut off by the output limit is no longer handed to Codex as a finished call
+  (#191, thanks @gwanwoo11).** Codex leaves its output ceiling out for its own models, where that
+  means the model's limit, but the ingress filled in 16,384, so long Opus 5.5 answers stopped
+  there. An omitted ceiling now takes the target Claude model's own limit (32,000 when it is not
+  known); a caller's ceiling is kept. A tool call cut by the ceiling or by a full context window
+  is marked incomplete (`response.incomplete`, or `finish_reason` "length" in Chat output) instead
+  of going out as a completed call with partial arguments, and the request log records the stop
+  reason Anthropic gave, so a cut answer no longer looks finished.
+- **An upstream error through the Codex and Chat ingress is a failure, and it no longer echoes the
+  credential.** An error envelope on a 200 became an empty success and a streamed error vanished
+  from Chat output; both forms and the request row now carry the failure. A client that cancels
+  during sign-in preflight no longer opens a billable turn, and the streamed error chunk and the
+  Responses error event carry the same redacted message as the log.
+- **A DeepSeek tool call keeps its name when later deltas repeat it empty (#187, thanks @qqeet).**
+  OpenCode Go's DeepSeek repeats a call's name and id as `""` in later Chat deltas, so the tool
+  call came out nameless: Claude Code answered "No such tool available", and the same session on a
+  native Claude model got HTTP 400. An empty value now counts as absent. A Chat tool call cut by
+  the output limit is dropped instead of becoming a `tool_use` with `{}`.
+- **An upload over the 64 MiB cap is refused before it is sent.** A body whose length was already
+  over the cap was partly sent upstream first, and the cut-off was reported as an upstream 502 and
+  counted against the upstream's health. It is now refused up front as the local limit (400).
+- **A turn whose client has already left no longer goes upstream, and a hung-up client is not
+  counted as having cancelled.** A cancel that arrived while the turn waited for the Keychain still
+  sent the request, and a client that closed right after receiving a whole compressed answer had
+  the turn recorded as aborted. A client leaving after the answer has ended cancels nothing.
+- **The dashboard's first Claude sign-in check waits for the Keychain read.** With the Keychain or
+  the credential file as the only source, the first check said "not signed in" because it ran
+  before the first read had finished.
+- **The dashboard sign-in no longer stalls the router if the browser launcher hangs.** It opens
+  the browser asynchronously with a 10-second deadline, and the dashboard shows the sign-in URL when
+  the launch fails.
+- **Awake setup no longer quits or trashes Kong's Insomnia (#188, thanks @RedBoardDev).** Both
+  apps are `Insomnia.app` with a process named Insomnia, and setup closed any of them with
+  `killall`. It now acts only on the keep-awake Insomnia, identified by its bundle identifier, and
+  says why when it leaves another app alone.
+- **Turning hotspot switching off during the forced return no longer drops the hotspot.** The
+  return read the settings before waiting up to 60 seconds for running calls, so a person who
+  disabled switching or chose another hotspot in that time was still disconnected. The settings
+  are read again after the wait.
+- **A phone message that waits behind a stop goes in on the same inbox read.** The mod took a Send
+  now's message on its next read, 1.5 seconds after the stop, leaving the phone between the stopped
+  turn and the next one. After a stop, a `/clear` or a message, the mod now reads the inbox again
+  at once, three rounds at most.
+- **A Claude app session opened on the phone pushes when its turn ends, and says how it ended.**
+  A bridged session's transcript has no result line, so a finished turn or its closing question
+  sent no push, short turns between two list polls were missed, and a turn that ended on an API
+  error was pushed as "finished". The turn end is now read from the record's own state, an API error
+  reads as failed, a session archived in the Claude app pushes nothing, and a host restart no
+  longer appends "the turn was stopped" to turns that run on in the app.
+- **Approval pushes say what is asked, and keep secrets and the account name off the lock
+  screen.** The watch showed a raw tool id and the whole prompt; the body is now "Approval needed ·
+  verb: short object" with the phone app's own verbs. A password after `curl --user`, `docker login
+  -p`, `sshpass -p` or `mysql -p`, a bearer token, `KEY=value` and a long hex or base64 string are
+  masked before the text is cut, a git commit id is shown as its first 7 characters, a file in the
+  home folder reads `~/name` rather than carrying the account name, and files of the same name are
+  told apart by their folder.
+- **Messages queued from the phone show their real state.** A message the Claude app is running
+  is listed as sending instead of waiting, so a second message sent behind it stays queued after
+  it and keeps its controls; an item whose post to Remote Control is in flight can no longer be
+  edited or removed into a second run; a message taken back or edited on one phone leaves no false
+  "delivered" bubble on another, and its id is refused if a phone resends it, also after a restart;
+  and a first message refused for its permission mode is refused again when replayed after a lost
+  connection, not run under the wrong mode. Only an app that announces `queueSending` is shown the
+  sending item.
+- **A session can start from the phone with photos alone, and a `/clear` keeps it open.** A
+  create needed text, so people sent a stray letter to get past it; it may now carry only photos,
+  and nothing reaches Claude until the first message follows. A `/clear` the mod runs in place
+  moves the Claude app's conversation to a new transcript: the session now follows it instead of
+  showing "session deleted or not found", the `/clear` bubble leaves, and a message the phone had
+  queued before a `/clear` typed in the Code tab goes under the new id. A saved tail position is
+  used only for the transcript it was taken from, so a second `/clear` no longer skips the new
+  reply's first lines.
+- **A Claude app answer reaches the phone as it is written.** The phone got an answer only when
+  its whole message reached the transcript, in chunks and sometimes above or below earlier work.
+  The text deltas Remote Control streams every 420 ms now fill the row in place, after the lines of
+  earlier messages so they never stand above that work.
+- **The phone's timeline keeps a Claude app turn in order.** The closing question box stays under
+  its answer instead of sinking below later turns and showing as unanswered; a finished worker's
+  notice keeps its own row so rows no longer blink and reorder; a worker woken by SendMessage shows
+  as running again; a reply sent after the app's own context is no longer dropped, so a closing box
+  closes; an interruption in the form the app writes ends the turn instead of leaving it running;
+  `/compact` and other commands settle when the turn goes idle; a worker's compaction summary is
+  not shown as the person's message; a session-only cron no longer stays listed after its process
+  exits; and a background worker that finishes under a parent whose transcript is unchanged now
+  stops showing as running.
+- **The phone shows a cut diff as cut, and an untracked file keeps its counts.** A patch clipped at
+  the display limit looked like the whole change, and once the answer's byte budget was spent an
+  untracked file lost its line counts and a binary showed as text.
+- **An expired Claude Code login is told once, in words the person can act on.** CLI 2.1.331
+  reports it as "OAuth session expired and could not be refreshed", which was not recognised: the
+  phone showed the raw line and a session made there retried its move to the Claude app for good.
+  The move is no longer retried and a single notice says to run Claude Code and `/login` on the
+  computer.
+- **The host's notices use the phone app's own words.** Permission modes that approve by
+  themselves, bypass included, read the same on the phone and in the host's notices, the login
+  sentences ask the way the rest of the app does, and a task the session set to run later is called
+  a scheduled run on the phone and in the web dashboard.
+
+## 0.12.47 — 2026-11-24
+
+### Fixed
+
+- **An agent waiting on its own background work stays running in the Agents pane.** When a
+  subagent ended its turn while a background command it started was still running, the Claude app
+  kept it listed as running but the band's Agents pane marked it done, and when the command ended
+  and the agent woke by itself the pane counted on from its first start. Such an agent now stays
+  running until its own work ends, the engine reports it finished, or a Stop no longer lists any of
+  its work; a self-wake starts a new run while the card keeps the agent's total time.
+
+## 0.12.46 — 2026-11-23
+
+### Added
+
+- **A ChatGPT account can be capped at a share of its plan (#184, thanks @Lahai-Roi).** Each of your
+  own ChatGPT accounts takes a usage cap from 1 to 99 percent. Once either the 5-hour or the weekly
+  window has used that much, the account gets no more turns until that window frees, so part of the
+  shared Codex/ChatGPT allowance stays free for chat. With no cap the account behaves as before. The
+  account row shows the cap, the reading that reached it and a "cap reached" badge with the time left;
+  credits are not used under a cap, and one request can go slightly over it. A cap hold has no "use
+  now", and when every account waits on a cap the answer names the caps and tells the client not to
+  retry. The cap belongs to the account, so every ChatGPT provider on the same account honours it.
+- **The dashboard picks which providers and accounts the band's limits row shows (#179, thanks
+  @csa906).** In the Look card, each provider the limits read lists gets a choice: the account in use
+  (the default), all accounts, chosen accounts, or hidden. The compact Claude figure follows the same
+  choice, and a chosen account that has no reading shows nothing rather than another account's figure.
+  The choice survives a mod that predates this release saving its settings.
+- **`/ripple warm` says what it did, and works without the band (#182, thanks @lucas-distill).** Over
+  SSH, where no band is drawn and the flame cannot be pressed, the command now answers with the new
+  state for this chat and what new chats do. It reads the saved Settings first, so the answer is right
+  just after Keep warm was changed in the dashboard; when the router cannot be read, it says so
+  instead of guessing. The READMEs list it as the way to toggle keep-warm without the band.
+- **A phone session on a host that cannot hand sessions to the Claude app says so (#181, thanks
+  @lucas-distill).** On Linux, and on an SSH server whose Claude app lives on another computer, a
+  session started from the phone stayed "pending" with nothing said. A notice now appears once in the
+  session: it is not in the Claude desktop app, this computer cannot move sessions there, and the
+  phone keeps working.
+
+### Fixed
+
+- **Claude models show the context window the account's own model list states (#178, thanks
+  @115dkk).** `claude-mythos-5-1` and `claude-mythos-5-2` showed an unknown window in the dashboard
+  although the API states 1,000,000 for each. A native Claude model's window now comes from the
+  current login's list, and a window you set yourself is never overwritten.
+- **A failed Claude model lookup is retried within seconds, not after an hour (#178, thanks
+  @115dkk).** One refused lookup right after a restart left the dashboard with only the offline list,
+  with no Mythos and no windows, for the next hour. A failure is now tried again after 30 seconds,
+  waiting longer on repeated misses and honouring a Retry-After from Anthropic; a good list is still
+  kept for the hour, and the last good list stays when a refresh fails.
+- **Saving the configuration from two places at once no longer loses one change (#178, thanks
+  @115dkk).** Every rewrite of `config.json` (the dashboard, the power settings, `clauderipple remote
+  add`, and the router's own background updates) now reads, changes and writes under one lock.
+- **A thread continue keeps the effort set by its `@effort` marker (#180, thanks @csa906).**
+  Anthropic stores a thread's effort and refuses a continue that differs, so a Workflow worker sent
+  with `[[ripple: x@xhigh]]` had every continue refused with a 400 and replayed in full (579 times in
+  one week). A continue now repeats the effort its thread was sent with, but only when that effort
+  came from the marker and nothing else about the request changed, so a real change still reaches
+  Anthropic.
+- **Picker and settings failures say why (#183, thanks @lucas-distill).** On a headless Linux server
+  the dashboard's picker switch flipped back with only "HTTP 500". The picker, Codex, agent-title,
+  status-mod and the Claude and Google login/logout actions now show the command's own last line
+  as the reason. Anything that looks like a credential in that line is masked before it is shown or
+  logged, including a fragment quoted by a JSON error message.
+- **A computer without the Claude desktop app says so, and nothing is refused (#183, thanks
+  @lucas-distill).** The dashboard and `clauderipple picker on` now only advise when the app is not
+  found, since the check is a guess and an app in an unusual place is still valid. A folder holding
+  only what ClaudeRipple itself makes no longer counts as the app.
+- **The host no longer keeps a stale Claude Desktop CLI folder on its PATH (#162, thanks
+  @Lahai-Roi).** After Claude Code updated, a Windows phone host kept starting the old versioned
+  folder. It now drops those folders from its own PATH when it starts, so an installed service
+  recovers without a reinstall, and keeps the rest of the PATH order as it was. The cleanup cannot
+  keep the host from starting, and a configured Claude path still wins.
+- **Stop on the phone no longer ends the host silently (#162, thanks @Lahai-Roi).** Stop waits for
+  the Claude CLI to exit as before, now logging that it asked, how long the answer took, and a line
+  once it has waited 10 seconds. A stray unhandled rejection is logged with its stack and the
+  host exits so the supervisor restarts it, as it already did for an uncaught exception; the crash
+  line is written before the host exits.
+- **Renaming an account and setting the usage cap work in the desktop app (#184, thanks
+  @Lahai-Roi).** Both asked the browser for a dialog, which the desktop app does not support, so the
+  buttons did nothing. They now open a small box in the account row: Enter saves, Escape cancels, and
+  a blank name cannot be saved. What you type, the cursor and an input method's unfinished text stay
+  through the list's ten-second refresh, and a failed refresh leaves an open box alone.
+- **A Korean `/ripple warm` reply says plainly what cannot be known.** When Settings cannot be read,
+  the reply now says it cannot confirm what new chats start with.
+
 ## 0.12.45 — 2026-11-20
 
 ### Fixed

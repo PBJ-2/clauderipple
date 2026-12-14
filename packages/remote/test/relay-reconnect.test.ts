@@ -542,3 +542,36 @@ test("the host that was replaced comes back within 30 s once the other one stops
   assert.ok(logs.length >= before);
   a.stop();
 });
+
+test("host: `flushed` is true only once the control socket's send buffer is empty, within the deadline", async () => {
+  const { net, makeHost, controls } = setup();
+  const host = makeHost();
+  host.start();
+  net.clock.advance(1000);
+  const sock = controls[0]!;
+  assert.equal(host.state, "open");
+  assert.equal(await host.flushed(1_000), true, "nothing queued");
+  // The unwatch is still in the buffer; it drains 300 ms later.
+  sock.bufferedAmount = 64;
+  const drains = host.flushed(1_000);
+  net.clock.advance(300);
+  sock.bufferedAmount = 0;
+  net.clock.advance(100);
+  assert.equal(await drains, true);
+  // A buffer that never drains (the network has already stopped): false at the deadline, not before.
+  sock.bufferedAmount = 64;
+  let answered: boolean | null = null;
+  const stuck = host.flushed(1_000).then((v) => { answered = v; });
+  net.clock.advance(900);
+  await Promise.resolve();
+  assert.equal(answered, null, "still waiting before the deadline");
+  net.clock.advance(200);
+  await stuck;
+  assert.equal(answered, false);
+  // A socket that closes while waiting answers false at once.
+  const closing = host.flushed(1_000);
+  sock.close();
+  net.clock.advance(50);
+  assert.equal(await closing, false);
+  host.stop();
+});

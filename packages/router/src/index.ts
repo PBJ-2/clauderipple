@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { codexEnabled, followCodexCache, writeCodexCatalog } from "../../cli/src/codex.ts";
+import { claudeDesktopPresent } from "../../cli/src/picker.ts";
 import { ingressModels } from "./ingress/models.ts";
 import { ConfigStore, awakeSettings, configPath, homeDir, terminateHosts, tetherSettings } from "./config.ts";
 import { targetWarnings } from "./targets.ts";
@@ -35,6 +36,8 @@ import { RemoteTunnels, proxyConnectHost } from "./remote-tunnel.ts";
 import { syncContextWindows } from "./context-windows.ts";
 import { reconcileIdleCompaction } from "./mod-settings.ts";
 import { applyProcessPriority } from "./process-priority.ts";
+import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
+import { describeTurns, restartReport } from "./restart-wait.ts";
 
 // Startup timing. Claude Desktop routes *all* its traffic through us in picker mode, so every
 // second before the socket is open is a second the app cannot reach anything (ERR_PROXY_-
@@ -147,7 +150,7 @@ const observedClaudeCodeAuth = new ObservedClaudeCodeAuth(path.join(home, "claud
 allowLongSilences();
 const proxy = new Proxy({ config: () => store.get(), log, certs, health, home, requests, observedClaudeCodeAuth, hold });
 reconcileProxyConfig = config => proxy.reconcileConfig(config);
-const ingress = new OpenAiIngress({ config: () => store.get(), log, requests, home, observedClaudeCodeAuth, chatgpt: (name) => proxy.chatgptForCodex(name), claudeIdentity: (headers) => proxy.claudeIdentity.identifyWith(headers), hold });
+const ingress = new OpenAiIngress({ config: () => store.get(), log, requests, home, observedClaudeCodeAuth, chatgpt: (name) => proxy.chatgptForCodex(name), claudeIdentity: (headers) => proxy.claudeIdentity.identifyWith(headers), claudeModels: () => proxy.claudeModels.peek(), hold });
 
 // Lid-closed awake and hotspot failover (macOS and Windows; no-ops elsewhere, off until configured).
 // They read Claude's activity from the two servers' counters. Started after listen(), below.
@@ -205,22 +208,35 @@ const regenerateAgents = (): void => agentSync.regenerate();
  * has no SIGTERM — `process.kill(pid, "SIGTERM")` terminates the target outright there, which
  * would cut the drain — so a supervisor asks over the admin API instead and waits for the process
  * to go. The same path serves both platforms rather than only being exercised on one.
+ *
+ * It drains at once, Antigravity agent turns or not: installers stop the router on a deadline of
+ * their own, so waiting here would only get it killed undrained. `clauderipple restart` waits for
+ * those turns before it asks (restart-wait.ts); what is still running now is named in the log.
  */
 function beginDrain(reason: string): void {
   if (draining) return;
   draining = true;
   autoUpdater.stop();
   log!.info(`${reason}: draining, proxy=${proxy.stats.messagesInFlight} ingress=${ingress.stats.messagesInFlight} model calls`);
+  const turns = proxy.agyTurns();
+  if (turns.length) log!.warn(`${reason}: ${turns.length} Antigravity agent turn(s) in progress are cut if they outlast the drain: ${describeTurns(turns, Date.now())}`);
   let lastReported = -1;
   // Each drain() closes the shared hold gate first (hold.ts): a call held for a network switch is
   // let go, refused with the retryable 503 like any new call, and waited for.
-  void Promise.all([
+  // A failed cleanup (an ACP workspace Windows keeps locked) is logged, never a reason to stay up:
+  // the listeners are already closed, so a process that does not exit serves nobody.
+  void Promise.allSettled([
     proxy.drain(DRAIN_MS, () => {}),
     ingress.drain(DRAIN_MS, () => {}),
   ])
-    .then(() => {
+    .then(async (drains) => {
+      for (const d of drains) if (d.status === "rejected") log!.error(`drain: ${(d.reason as Error)?.stack ?? d.reason}`);
       const left = proxy.stats.messagesInFlight + ingress.stats.messagesInFlight;
       if (left !== lastReported) log!.info(`drain complete, exiting (model calls still open: ${left})`);
+      // Each drain has waited for its own rows; this is the last stage, for what was written since (this
+      // line, the tunnels' and the updater's) and for the request history, in the files before the exit.
+      // Bounded: a disk that stalls must not carry the restart past the 120 s its command waits.
+      await flushWithin(DRAIN_FLUSH_MS, requests, log!);
       // The sleep bit is left as it is (awake.ts header): the successor reconciles it within one
       // tick, and the journal carries the working window across the restart.
       tether.stop();
@@ -331,6 +347,8 @@ proxy
       version: VERSION,
       requests,
       compactPick: (session, model) => model === null ? proxy.compactPicks.clear(session) : proxy.compactPicks.set(session, model),
+      agentProgress: (session) => proxy.agentProgress.get(session),
+      workerBridge: proxy.workerBridge,
       chatgpt: () => ({
         quota: proxy.chatgptRateLimits,
         auth: proxy.chatgptAuthStatus(),
@@ -338,6 +356,7 @@ proxy
         models: (name) => proxy.chatgptFetchModels(name),
         accounts: () => proxy.chatgptAccounts(),
         clearCooldown: (id) => proxy.chatgptClearCooldown(id),
+        usageCapChanged: (id) => proxy.chatgptUsageCapChanged(id),
       }),
       google: () => ({
         accounts: () => proxy.googleAccounts(),
@@ -350,7 +369,7 @@ proxy
       credentials: () => proxy.credentialHealth(),
       clearCredentialCooldown: (provider, id) => proxy.clearCredentialCooldown(provider, id),
       claudeClearCooldown: (id) => proxy.claudeClearCooldown(id),
-      picker: () => ({ enabled: !!store.get().picker?.enabled, hosts: terminateHosts(store.get()).slice(1), last: proxy.lastPickerInjection }),
+      picker: () => ({ enabled: !!store.get().picker?.enabled, hosts: terminateHosts(store.get()).slice(1), last: proxy.lastPickerInjection, desktopPresent: claudeDesktopPresent() }),
       observedClaudeCodeAuth,
       claudeUsage: () => proxy.claudeUsage.snapshot(),
       claudeModels: () => proxy.claudeModels.list(),
@@ -362,10 +381,15 @@ proxy
       },
       opencodeUsage: (name, credentialId) => proxy.opencodeLimits(name, credentialId),
       minimaxUsage: (name, credentialId) => proxy.minimaxLimits(name, credentialId),
+      commandCodeUsage: (name: string) => proxy.commandCodeLimits(name),
       grokUsage: (name: string) => proxy.grokLimits(name),
+      agyUsage: (name: string) => proxy.agyLimits(name),
       image: (req, signal, meta) => proxy.generateImage(req, signal, meta),
       modelCatalog: () => loadModelCatalog(),
       shutdown: () => beginDrain("shutdown requested"),
+      restartState: (exclude) => restartReport(proxy.agyTurns(), process.pid, Date.now(), exclude),
+      notePermissionMode: (session, mode, turnId) => proxy.notePermissionMode(session, mode, turnId),
+      noteAgySteer: (session, stop, turnId) => proxy.noteAgySteer(session, stop, turnId),
       remote: {
         status: () => tunnels!.status(),
         reload: () => {

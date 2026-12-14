@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { ChatGptProvider, ProviderModel } from "../../config.ts";
 import type { Logger } from "../../log.ts";
-import { CredentialPool, pinnedCredential, retryAfterMs } from "../../pool.ts";
+import { CredentialPool, pinnedCredential, retryAfterMs, UPSTREAM_AT_CAPACITY } from "../../pool.ts";
 import { CODEX_LOGIN_ID, ChatGptAccountPool, type ChatGptAccountSummary, type ChatGptCredential, type FetchLike } from "./accounts.ts";
 import { SseParser } from "./sse.ts";
 import { fetchWithRetry } from "../retry.ts";
@@ -24,6 +24,7 @@ import path from "node:path";
 import { homeDir, fastSwitches } from "../../config.ts";
 import { promptAdditions } from "../../identity.ts";
 import type { RequestKind } from "../../routing.ts";
+import { drained, mayPing } from "../stream-writer.ts";
 
 export const DEFAULT_BASE = "https://chatgpt.com/backend-api";
 const PING_MS = 15_000;
@@ -220,13 +221,13 @@ export function codexForwardHeaders(headers: http.IncomingHttpHeaders): Record<s
   return out;
 }
 
-function sendOpenAiError(res: http.ServerResponse, status: number, type: string, message: string, note: string, resetsInSeconds?: number): ChatGptOutcome {
+function sendOpenAiError(res: http.ServerResponse, status: number, type: string, message: string, note: string, resetsInSeconds?: number, extraHeaders: Record<string, string> = {}): ChatGptOutcome {
   const body = JSON.stringify({ error: { type, message, ...(resetsInSeconds ? { resets_in_seconds: resetsInSeconds } : {}) } });
-  if (!res.headersSent) res.writeHead(status, { "content-type": "application/json", ...(resetsInSeconds ? { "retry-after": String(resetsInSeconds) } : {}) }).end(body);
+  if (!res.headersSent) res.writeHead(status, { "content-type": "application/json", ...(resetsInSeconds ? { "retry-after": String(resetsInSeconds) } : {}), ...extraHeaders }).end(body);
   return { status, bytes: Buffer.byteLength(body), note };
 }
 
-type Window = { used_percent?: number; reset_after_seconds?: number; reset_at?: number };
+type Window = { used_percent?: number; window_minutes?: number; reset_after_seconds?: number; reset_at?: number };
 
 /** When a window is back, in ms from now: its own countdown, else its reset time (epoch seconds). */
 function windowResetMs(w: Window, now: number): number | undefined {
@@ -246,18 +247,58 @@ function windowResetMs(w: Window, now: number): number | undefined {
  * is full — the account is not out, whatever else the snapshot says — and undefined when the
  * account has credits to spend past the window: the backend keeps serving it, and when the credits
  * run out it says so with a 429, which rests the account the ordinary way.
+ *
+ * With a `cap` (the account's own usage cap, a whole percent below 100) a window counts as used up
+ * at `used_percent >= cap`, and credits never keep the account usable: the cap is the owner saying
+ * "stop here", and credits only start being spent past 100%.
  */
-export function exhaustedForMs(snapshot: Record<string, unknown> | null | undefined, now = Date.now(), creditsCount = true): number | undefined {
+export function exhaustedForMs(snapshot: Record<string, unknown> | null | undefined, now = Date.now(), creditsCount = true, cap?: number): number | undefined {
+  const capped = cap !== undefined && cap < 100;
   const credits = snapshot?.credits as { has_credits?: unknown; unlimited?: unknown; overage_limit_reached?: unknown } | undefined;
-  if (creditsCount && credits && (credits.has_credits === true || credits.unlimited === true) && credits.overage_limit_reached !== true) return undefined;
+  if (creditsCount && !capped && credits && (credits.has_credits === true || credits.unlimited === true) && credits.overage_limit_reached !== true) return undefined;
+  if (!capped) return windowsAtLeast(snapshot, 100, now)[0]?.resetMs;
+  // Under a cap the snapshot may be old (the dashboard reads the last one it kept): its countdown
+  // runs from when it was taken, and a window whose reset has passed is not over the cap any more.
+  const takenAt = typeof snapshot?.at === "number" && snapshot.at <= now ? snapshot.at : now;
+  const spent = windowsAtLeast(snapshot, cap, takenAt, now, true)[0];
+  return spent ? takenAt + spent.resetMs - now : undefined;
+}
+
+/** A plan window at or over a percent, named the way the dashboard's meters name it. */
+export type SpentWindow = { name: string; windowMinutes?: number; used: number; resetMs: number };
+
+/**
+ * A window's name from its length, as the quota meter on the dashboard names it. Only a reading with
+ * no length falls back to the slot, where the 5-hour window is `primary` and the weekly one `secondary`;
+ * a plan with a weekly window alone reports it in `primary`, so the slot alone would mislabel it.
+ */
+export function windowName(minutes: unknown, slot: "primary" | "secondary"): string {
+  if (typeof minutes !== "number" || !(minutes > 0)) return slot === "primary" ? "5-hour" : "weekly";
+  if (minutes >= 28 * 24 * 60) return "monthly";
+  if (minutes >= 7 * 24 * 60) return "weekly";
+  if (minutes === 300) return "5-hour";
+  return `${Math.round(minutes / 60)}-hour`;
+}
+
+/**
+ * The windows whose `used_percent` is at least `threshold`, the one that frees last first. `readAt` is
+ * when the snapshot was taken, which its countdowns (`resetMs`, from that moment) run from; a window
+ * whose reset has already passed by `now` (default: the moment of the reading) is left out. For a usage
+ * cap (`forCap`) a window whose stated reset time is already behind the reading is left out too, where
+ * a full window with that reading (the uncapped rule, as it always was) still rests a minute.
+ */
+export function windowsAtLeast(snapshot: Record<string, unknown> | null | undefined, threshold: number, readAt = Date.now(), now = readAt, forCap = false): SpentWindow[] {
   const limits = (snapshot?.rate_limits ?? null) as { primary?: Window | null; secondary?: Window | null } | null;
-  let out: number | undefined;
-  for (const w of [limits?.primary, limits?.secondary]) {
-    if (!w || typeof w.used_percent !== "number" || w.used_percent < 100) continue;
-    const ms = windowResetMs(w, now) ?? 60_000;
-    out = Math.max(out ?? 0, ms);
+  const out: SpentWindow[] = [];
+  for (const [slot, w] of [["primary", limits?.primary], ["secondary", limits?.secondary]] as const) {
+    if (!w || typeof w.used_percent !== "number" || w.used_percent < threshold) continue;
+    const known = windowResetMs(w, readAt);
+    if (forCap && known === undefined && typeof w.reset_at === "number") continue;
+    const resetMs = known ?? 60_000;
+    if (now > readAt && readAt + resetMs <= now) continue;
+    out.push({ name: windowName(w.window_minutes, slot), ...(typeof w.window_minutes === "number" ? { windowMinutes: w.window_minutes } : {}), used: w.used_percent, resetMs });
   }
-  return out;
+  return out.sort((a, b) => b.resetMs - a.resetMs);
 }
 
 /** How a send across the accounts ended. Each caller speaks its own client's wire for the failures. */
@@ -265,7 +306,8 @@ export type SendResult =
   | { kind: "ok"; upstream: Response; credential: ChatGptCredential }
   /** The last account's refusal (or the first one that was the request's fault), body redacted. */
   | { kind: "refused"; status: number; text: string; headers: Headers; account: string; borrowedLabel?: string; retryAfterSeconds?: number }
-  | { kind: "all-resting"; backMs?: number }
+  /** `capped`: "all" when every resting account is held by the owner's usage cap, "some" when a cap holds one of them and the backend's own limit the rest. */
+  | { kind: "all-resting"; backMs?: number; capped?: "all" | "some" }
   | { kind: "no-account" }
   | { kind: "unreachable"; error: Error }
   | { kind: "aborted" };
@@ -274,10 +316,28 @@ export type SendResult =
 export type ChatGptAccountStatus = ChatGptAccountSummary & {
   state: "ready" | "cooling" | "quarantined" | "paused" | "needs-login";
   cooldownSeconds?: number;
+  /** Seconds the backend's own refusal still rests the account; absent when only a usage cap holds it (nothing for "use now" to end). */
+  restSeconds?: number;
   quota: Record<string, unknown> | null;
+  /** Set while the account rests because a window reached its usage cap (not because the backend refused it). */
+  capRest?: { window: string; windowMinutes?: number; used: number; cap: number };
   active: boolean;
   inUse: boolean;
 };
+
+const readingsByPool = new WeakMap<CredentialPool, Map<string, { snapshot: Record<string, unknown>; at: number }>>();
+
+function readingsOf(pool: CredentialPool): Map<string, { snapshot: Record<string, unknown>; at: number }> {
+  let readings = readingsByPool.get(pool);
+  if (!readings) readingsByPool.set(pool, readings = new Map());
+  return readings;
+}
+
+/** When a window is back, as the message to the user says it: the time today, the date and time otherwise. */
+function backAtText(at: Date, now: Date): string {
+  const time = at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return at.toDateString() === now.toDateString() ? `at ${time}` : `on ${at.toLocaleDateString([], { month: "short", day: "numeric" })} at ${time}`;
+}
 
 export class ChatGptAdapter {
   readonly name: string;
@@ -286,16 +346,25 @@ export class ChatGptAdapter {
   /** Cooldowns and conversation stickiness, shared with the proxy's other credential pools. */
   private readonly pool: CredentialPool;
   private readonly log: Logger;
-  /** Latest quota per account (owner id), from response headers or `/wham/usage`. */
+  /** What this adapter last noted per account (owner id), from response headers or `/wham/usage`; readers use `quotaOf`, which takes the pool's newest reading for an account with a usage cap. */
   private readonly rateLimitsByAccount = new Map<string, Record<string, unknown>>();
   /** The account that answered last: the one whose quota the single-number readers see. */
   private activeOwner: string | null = null;
+  /**
+   * Each account's newest quota reading from any provider on this pool, with when it was taken: the
+   * evidence a usage cap is judged on. Shared like the holds it produces, so two providers on the same
+   * accounts judge one account on its newest reading, and a rebuilt adapter still has it.
+   */
+  private readonly readings: Map<string, { snapshot: Record<string, unknown>; at: number }>;
+  private readonly now: () => number;
 
-  constructor(name: string, cfg: ChatGptProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike) {
+  constructor(name: string, cfg: ChatGptProvider, home: string, log: Logger, pool = new CredentialPool(), fetchImpl?: FetchLike, now: () => number = Date.now) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
     this.pool = pool;
+    this.now = now;
+    this.readings = readingsOf(pool);
     this.accounts = new ChatGptAccountPool({ home, mode: cfg.auth ?? "auto", log, ...(fetchImpl ? { fetch: fetchImpl } : {}) });
   }
 
@@ -307,19 +376,82 @@ export class ChatGptAdapter {
   get lastRateLimits(): Record<string, unknown> | null {
     const credentials = this.accounts.peekCredentials();
     const active = credentials.find((c) => c.ownerId === this.activeOwner);
-    if (active && this.pool.hasUsable(this.name, [active]) && this.rateLimitsByAccount.has(active.ownerId)) return this.rateLimitsByAccount.get(active.ownerId)!;
+    if (active && this.pool.hasUsable(this.name, [active]) && this.quotaOf(active.ownerId)) return this.quotaOf(active.ownerId)!;
     // Otherwise the account the next turn would go to: a spent account's 100% is not what is left.
-    const next = credentials.find((c) => this.pool.hasUsable(this.name, [c]) && this.rateLimitsByAccount.has(c.ownerId))
-      ?? credentials.find((c) => this.rateLimitsByAccount.has(c.ownerId));
-    return next ? this.rateLimitsByAccount.get(next.ownerId)! : null;
+    const next = credentials.find((c) => this.pool.hasUsable(this.name, [c]) && this.quotaOf(c.ownerId))
+      ?? credentials.find((c) => this.quotaOf(c.ownerId));
+    return next ? this.quotaOf(next.ownerId)! : null;
+  }
+
+  /**
+   * An account's quota as the meter shows it. An account with a stored usage cap shows its newest reading
+   * from any provider on this pool: the hold and the cap notice are judged on that one, and with a reading
+   * of this provider's own beside another's newer one the meter would say 40% next to a notice that the
+   * account reached 80%. Every other account (no cap, or the borrowed Codex login, whose one shared key
+   * would carry a previous login's reading over to a new one) shows what this provider itself last saw,
+   * exactly as before the cap existed.
+   */
+  private quotaOf(ownerId: string): Record<string, unknown> | null {
+    const own = this.rateLimitsByAccount.get(ownerId) ?? null;
+    if (!this.currentCap(ownerId)?.cap) return own;
+    return this.readings.get(ownerId)?.snapshot ?? own;
   }
 
   /** Record a snapshot for an account; a full window takes it out of rotation until that window resets. */
   private noteRateLimits(credential: ChatGptCredential, snapshot: Record<string, unknown> | null): void {
     if (!snapshot) return;
     this.rateLimitsByAccount.set(credential.ownerId, snapshot);
+    const at = this.now();
+    // Another provider may have read the same account a moment later; the newest reading is the evidence.
+    if (at >= (this.readings.get(credential.ownerId)?.at ?? 0)) this.readings.set(credential.ownerId, { snapshot, at });
     const outMs = exhaustedForMs(snapshot);
     if (outMs !== undefined) this.pool.penalise(this.name, credential.id, 429, outMs);
+    this.applyUsageCap(credential.ownerId);
+  }
+
+  /**
+   * The account's usage cap as stored now, not as it was when a turn began: a turn can outlive the owner's
+   * change. `null` when this adapter cannot read the account's record at all (a provider on the borrowed
+   * Codex login keeps no store, and an account may have been removed): that is not "no cap", only "not
+   * my business", so such an adapter neither sets nor releases a hold.
+   */
+  private currentCap(ownerId: string): { cap: number | undefined } | null {
+    const stored = this.accounts.ownAccounts().find((account) => account.id === ownerId);
+    return stored ? { cap: stored.usageCap } : null;
+  }
+
+  /**
+   * Judge an account's newest reading against its stored usage cap. At or over the cap, the account is
+   * held out, for every provider, until the window that is over frees (not clamped to the pool's six
+   * hours, so a weekly window days away does not bring the account back every six hours to spend one
+   * more real request); under it, or with no cap, any hold is lifted. One log line when a hold starts,
+   * never one per reading. A genuine 429 rest is the pool's own and is not touched here.
+   */
+  private applyUsageCap(ownerId: string): void {
+    const stored = this.currentCap(ownerId);
+    if (!stored) return;
+    const cap = stored.cap;
+    const reading = this.readings.get(ownerId);
+    const now = this.now();
+    const spent = cap && reading ? windowsAtLeast(reading.snapshot, cap, reading.at, now, true)[0] : undefined;
+    const until = spent ? reading!.at + spent.resetMs : 0;
+    const held = this.pool.heldAccount(ownerId);
+    if (!cap || !spent || until <= now) {
+      if (held) this.pool.releaseHold(ownerId);
+      return;
+    }
+    this.pool.hold(ownerId, until, { window: spent.name, ...(spent.windowMinutes !== undefined ? { windowMinutes: spent.windowMinutes } : {}), used: spent.used, cap });
+    if (held) return;
+    this.log.info(`chatgpt ${this.name}: account ${ownerId.slice(0, 8)} at ${Math.round(spent.used)}% of ${spent.name} (cap ${cap}%); resting until ${new Date(until).toISOString()}, next account`);
+  }
+
+  /**
+   * The dashboard changed (or cleared) an account's usage cap: judge the reading we already hold
+   * against the new cap now, rather than at the next response. Reads the cap from the store, since
+   * a paused account is not among the credentials a turn sees.
+   */
+  usageCapChanged(ownerId: string): void {
+    this.applyUsageCap(ownerId);
   }
 
   describeAuth(): string {
@@ -345,18 +477,25 @@ export class ChatGptAdapter {
       const credential = credentials.find((c) => c.ownerId === summary.id);
       const report = credential ? reports.get(credential.id) : undefined;
       const state: ChatGptAccountStatus["state"] = summary.paused ? "paused" : !credential ? "needs-login" : report?.state ?? "ready";
+      const held = summary.usageCap ? this.pool.heldAccount(summary.id)?.detail as { window: string; windowMinutes?: number; used: number; cap: number } | undefined : undefined;
+      const capRest = held ? { window: held.window, ...(held.windowMinutes !== undefined ? { windowMinutes: held.windowMinutes } : {}), used: held.used, cap: held.cap } : undefined;
       return {
         ...summary,
         state,
+        ...(capRest ? { capRest } : {}),
         ...(report?.cooldownSeconds ? { cooldownSeconds: report.cooldownSeconds } : {}),
-        quota: this.rateLimitsByAccount.get(summary.id) ?? null,
+        ...(report?.restSeconds ? { restSeconds: report.restSeconds } : {}),
+        quota: this.quotaOf(summary.id),
         active: summary.id === this.activeOwner,
         inUse: report?.inUse === true,
       };
     });
   }
 
-  /** Put a cooling account back into rotation now (dashboard action). */
+  /**
+   * Put an account the backend refused back into rotation now (dashboard action). A hold for the
+   * owner's usage cap stays: it ends when the cap is changed or cleared, or when its window resets.
+   */
   clearCooldown(ownerId: string): void {
     this.pool.clear(this.name, ownerId);
   }
@@ -382,18 +521,31 @@ export class ChatGptAdapter {
     return next;
   }
 
-  /** For side calls (search, catalogue, quota) with no conversation: a usable account, else any. */
-  private async anyCredential(): Promise<ChatGptCredential | Error> {
+  /**
+   * For side calls (search, catalogue, quota, image) with no conversation: a usable account, else any.
+   * A call that spends plan usage (`spends`: a web search, an image) never falls back to an account
+   * the owner's usage cap holds: the cap is the owner saying stop, and a resting account the backend
+   * refused is the only kind this fallback may still try.
+   */
+  private async anyCredential(spends = false): Promise<ChatGptCredential | Error> {
     const all = await this.accounts.credentials();
     if (all.length === 0) return new Error("no ChatGPT credentials: run `clauderipple login`, or sign in to the Codex CLI once");
-    return (this.pool.pick(this.name, all) as ChatGptCredential | null) ?? all[0]!;
+    const usable = this.pool.pick(this.name, all) as ChatGptCredential | null;
+    if (usable) return usable;
+    if (!spends) return all[0]!;
+    const open = all.find((c) => !this.pool.heldAccount(c.ownerId));
+    return open ?? new Error("ChatGPT: every signed-in account has reached the usage cap set for it");
   }
 
-  /** The soonest any account is back, for the message when all of them are out. */
-  private soonestBackMs(): number | undefined {
+  /** The soonest any account is back, and whether the owner's usage caps are part of why, for the message when all of them are out. */
+  private restingNow(): { backMs?: number; capped?: "all" | "some" } {
     const reports = this.pool.report(this.name, this.accounts.peekCredentials());
-    const cooling = reports.filter((r) => r.state === "cooling" && r.cooldownSeconds).map((r) => r.cooldownSeconds! * 1000);
-    return cooling.length ? Math.min(...cooling) : undefined;
+    const cooling = reports.filter((r) => r.state === "cooling" && r.cooldownSeconds);
+    const held = cooling.filter((r) => r.holdSeconds);
+    return {
+      ...(cooling.length ? { backMs: Math.min(...cooling.map((r) => r.cooldownSeconds! * 1000)) } : {}),
+      ...(held.length ? { capped: held.length === cooling.length ? "all" as const : "some" as const } : {}),
+    };
   }
 
   /**
@@ -413,7 +565,7 @@ export class ChatGptAdapter {
     // The Responses tool exposes an allowed-domain filter but no exclusion filter. Ignoring a block
     // would violate the caller's request; fail visibly so the proxy can choose another backend.
     if (query.blockedDomains?.length) throw new Error("ChatGPT web search does not support blocked_domains");
-    const tokens = await this.anyCredential();
+    const tokens = await this.anyCredential(true);
     if (tokens instanceof Error) throw tokens;
     const id = crypto.randomUUID();
     const filters = query.allowedDomains?.length ? { allowed_domains: query.allowedDomains } : undefined;
@@ -517,7 +669,7 @@ export class ChatGptAdapter {
    * beside the `size`, `quality` and `output_format` it chose and a `revised_prompt`; about 30 s.
    */
   async generateImage(model: string, req: ImageRequest, signal?: AbortSignal): Promise<ImageResult> {
-    const tokens = await this.anyCredential();
+    const tokens = await this.anyCredential(true);
     if (tokens instanceof Error) throw tokens;
     return this.imageOn(tokens, model, req, signal).catch((error: unknown) => {
       // The image was sent on this account, so a failure still names it in the request log.
@@ -700,9 +852,12 @@ export class ChatGptAdapter {
     // limit was reset or the plan topped up, and the account stayed refused until the old reset time
     // otherwise (2026-10-14: credits added at 15:50, still "cooling" until 21:42). Only this asked-for
     // figure does it, never the headers of the 429 that started the cooldown.
-    if (exhaustedForMs(parsed) === undefined && this.accounts.peekCredentials().some((c) => c.id === tokens.id && !this.pool.hasUsable(this.name, [c]))) {
-      this.pool.clear(this.name, tokens.id);
-      this.log.info(`chatgpt ${this.name}: account ${tokens.ownerId.slice(0, 8)} has room again; back in rotation`);
+    // Under a usage cap "room" means room under the cap, so an account the owner capped stays out.
+    // A backend-capacity rest is not a quota rest: it keeps running to its own Retry-After.
+    const current = this.accounts.peekCredentials().find((c) => c.id === tokens.id);
+    if (current && exhaustedForMs(parsed, this.now(), true, this.currentCap(tokens.ownerId)?.cap) === undefined && !this.pool.hasUsable(this.name, [current])) {
+      this.pool.clearQuotaRest(this.name, tokens.id);
+      if (this.pool.hasUsable(this.name, [current])) this.log.info(`chatgpt ${this.name}: account ${tokens.ownerId.slice(0, 8)} has room again; back in rotation`);
     }
     return parsed;
   }
@@ -842,8 +997,7 @@ export class ChatGptAdapter {
         if (last) return last;
         if (lastThrown) return { kind: "unreachable", error: lastThrown };
         // Every account was already resting when the turn arrived.
-        const backMs = this.soonestBackMs();
-        return { kind: "all-resting", ...(backMs ? { backMs } : {}) };
+        return { kind: "all-resting", ...this.restingNow() };
       }
 
       const upstreamHeaders = { ...spec.headers(credential), ...credential.headers };
@@ -866,9 +1020,8 @@ export class ChatGptAdapter {
         continue;
       }
 
-      this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
-
       if (upstream.ok && upstream.body) {
+        this.noteRateLimits(credential, rateLimitsFromHeaders(upstream.headers));
         this.pool.succeed(this.name, credential.id);
         this.activeOwner = credential.ownerId;
         return { kind: "ok", upstream, credential };
@@ -879,6 +1032,13 @@ export class ChatGptAdapter {
       const safeText = redactErrorText(text, [...credentialHeaderValues(Object.entries(upstreamHeaders)), credential.accountId]);
       const status = upstream.status;
       this.log.warn(`chatgpt ${this.name}: account ${credential.ownerId.slice(0, 8)} answered ${status}: ${safeText.slice(0, 400)}`);
+      const capacityRefusal = status === 429 && UPSTREAM_AT_CAPACITY.test(text);
+      const snapshot = rateLimitsFromHeaders(upstream.headers);
+      // Record the window even on a refusal, except on a backend-capacity 429: its 100%-window
+      // headers describe the plan window rather than this refusal, so recording them would park the
+      // account, trip usage-cap holds, or leave `/api/mod-options` marking the provider unusable
+      // once the short capacity cooldown expires.
+      if (!capacityRefusal) this.noteRateLimits(credential, snapshot);
       const credentialRefused = status === 401 || (status === 403 && looksLikeAuth(text));
 
       if (credentialRefused) {
@@ -899,14 +1059,18 @@ export class ChatGptAdapter {
       }
 
       const headerRecord = Object.fromEntries(upstream.headers.entries());
-      const snapshot = rateLimitsFromHeaders(upstream.headers);
       const retryHeader = headerRecord["retry-after"] ? retryAfterMs({ "retry-after": headerRecord["retry-after"] }) : undefined;
       // The account was refused, so whatever credits the headers report did not carry it past the window.
-      const waitMs = retryHeader ?? exhaustedForMs(snapshot, Date.now(), false) ?? retryAfterMs(headerRecord);
+      // For a capacity 429, ignore the plan-window reset headers and honour only an explicit Retry-After
+      // (capped by `classify` so the account steps aside briefly and comes back quickly).
+      const waitMs = capacityRefusal
+        ? retryHeader
+        : retryHeader ?? exhaustedForMs(snapshot, Date.now(), false) ?? retryAfterMs(headerRecord);
       // A refusal here is a rest, never a pool quarantine: "sign in again" is the store's to say
       // (needsReauth, above), and a quarantine would outlive the new token a sign-in brings.
       const verdict = this.pool.penalise(this.name, credential.id, credentialRefused ? 403 : status, waitMs, text);
-      last = { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}), ...(status === 429 && waitMs ? { retryAfterSeconds: Math.ceil(waitMs / 1000) } : {}) };
+      const replyWaitMs = capacityRefusal ? (verdict.retryable ? verdict.cooldownMs : undefined) : waitMs;
+      last = { kind: "refused", status, text: safeText, headers: upstream.headers, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}), ...(status === 429 && replyWaitMs ? { retryAfterSeconds: Math.ceil(replyWaitMs / 1000) } : {}) };
       if (!verdict.retryable) return last;
       tried.add(credential.ownerId);
     }
@@ -999,6 +1163,15 @@ export class ChatGptAdapter {
         if (sent.kind === "all-resting") {
           // The shape the backend itself uses, so Codex shows its own "usage limit" message and wait.
           const seconds = sent.backMs ? Math.ceil(sent.backMs / 1000) : undefined;
+          if (sent.capped) {
+            const when = sent.backMs ? ` The first is usable again ${backAtText(new Date(this.now() + sent.backMs), new Date(this.now()))}.` : "";
+            const message = sent.capped === "all"
+              ? `Every ChatGPT account signed in to ClaudeRipple has reached the usage cap set for it.${when}`
+              : `Every ChatGPT account signed in to ClaudeRipple has reached its usage limit or the usage cap set for it.${when}`;
+            // Only when every account waits on a cap is waiting pointless; with one on a short backend
+            // rest the client keeps main's headers and retries when that account is back.
+            return sendOpenAiError(res, 429, "usage_limit_reached", message, "all accounts at usage cap", seconds, sent.capped === "all" ? { "x-should-retry": "false" } : {});
+          }
           return sendOpenAiError(res, 429, "usage_limit_reached", "Every ChatGPT account signed in to ClaudeRipple has reached its usage limit.", "all accounts resting", seconds);
         }
         // The backend's own refusal, as Codex would have seen it without us (secrets masked).
@@ -1033,6 +1206,9 @@ export class ChatGptAdapter {
       if (upstream.body) {
         const reader = upstream.body.getReader();
         for (;;) {
+          // The Codex relay answers a slow client the way the native one does: no more upstream
+          // is read until what was written has been taken.
+          await drained(res);
           const { done, value } = await reader.read();
           if (done) break;
           bytes += value.length;
@@ -1165,14 +1341,27 @@ export class ChatGptAdapter {
       let err: { status: number; body: string };
       let retryAfterSeconds: number | undefined;
       let note: string;
+      let shouldRetry = true;
       if (sent.kind === "no-account") {
         err = anthropicError(401, "authentication_error", "no ChatGPT credentials: run `clauderipple login`, or sign in to the Codex CLI once");
         note = "no credentials";
       } else if (sent.kind === "all-resting") {
-        const when = sent.backMs ? ` The first is usable again at ${new Date(Date.now() + sent.backMs).toLocaleTimeString()}.` : "";
-        err = anthropicError(429, "rate_limit_error", `ChatGPT: every signed-in account is at its usage limit.${when}`);
+        if (sent.capped) {
+          // An owner's usage cap is not a limit that clears on its own within the hour, so the answer
+          // says so, gives the date when it is not today, and (when every account is held) tells the client not to retry.
+          const when = sent.backMs ? ` The first is usable again ${backAtText(new Date(this.now() + sent.backMs), new Date(this.now()))}.` : "";
+          err = anthropicError(429, "rate_limit_error", sent.capped === "all"
+            ? `ChatGPT: every signed-in account has reached the usage cap set for it.${when}`
+            : `ChatGPT: every signed-in account has reached its usage limit or the usage cap set for it.${when}`);
+          // Only when every account waits on a cap; a mixed wait ends with the short backend rest.
+          shouldRetry = sent.capped !== "all";
+          note = "all accounts at usage cap";
+        } else {
+          const when = sent.backMs ? ` The first is usable again at ${new Date(Date.now() + sent.backMs).toLocaleTimeString()}.` : "";
+          err = anthropicError(429, "rate_limit_error", `ChatGPT: every signed-in account is at its usage limit.${when}`);
+          note = "all accounts resting";
+        }
         if (sent.backMs) retryAfterSeconds = Math.ceil(sent.backMs / 1000);
-        note = "all accounts resting";
       } else {
         err = mapHttpError(sent.status, sent.text);
         retryAfterSeconds = sent.retryAfterSeconds;
@@ -1182,7 +1371,7 @@ export class ChatGptAdapter {
       const exhaustion = sent.kind === "refused"
         ? providerExhaustion(sent.status, sent.text, sent.retryAfterSeconds === undefined ? undefined : sent.retryAfterSeconds * 1000)
         : undefined;
-      res.writeHead(err.status, { "content-type": "application/json", ...(retryAfterSeconds ? { "retry-after": String(retryAfterSeconds) } : {}), ...(exhaustion ? exhaustionHeaders(exhaustion) : {}) }).end(err.body);
+      res.writeHead(err.status, { "content-type": "application/json", ...(retryAfterSeconds ? { "retry-after": String(retryAfterSeconds) } : {}), ...(shouldRetry ? {} : { "x-should-retry": "false" }), ...(exhaustion ? exhaustionHeaders(exhaustion) : {}) }).end(err.body);
       return { status: err.status, bytes: err.body.length, note,
         ...(sent.kind === "no-account" ? { upstreamCalled: false as const, refusal: "no-account" as const } : {}),
         ...(sent.kind === "refused" ? { account: sent.account } : {}),
@@ -1242,7 +1431,7 @@ export class ChatGptAdapter {
         }
       }, streamHold.ms);
       ping = setInterval(() => {
-        if (res.headersSent && !res.writableEnded) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
+        if (res.headersSent && mayPing(res)) bytes += write(res, formatSse({ event: "ping", data: { type: "ping" } }));
       }, PING_MS);
     }
 
@@ -1250,6 +1439,8 @@ export class ChatGptAdapter {
     const decoder = new TextDecoder();
     try {
       for (;;) {
+        // A client that is not reading holds the upstream where it is (the native relay's contract).
+        await drained(res);
         const { done, value } = await reader.read();
         if (done) break;
         for (const ev of parser.feed(decoder.decode(value, { stream: true }))) {

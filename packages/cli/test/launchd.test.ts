@@ -62,7 +62,7 @@ test("tray toggle only writes/removes the plist in the overridden directory and 
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   process.env.CLAUDERIPPLE_LAUNCH_AGENTS_DIR = path.join(root, "LaunchAgents");
   process.env.CLAUDERIPPLE_LAUNCHD_LABEL = "com.clauderipple.isolated";
@@ -114,7 +114,7 @@ async function relaunched(t: TestContext, answers: RouterIdentity[], budgetMs: n
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   // launchd reports the drained pid while it lives and the replacement once it is gone.
   const running = (): number => {

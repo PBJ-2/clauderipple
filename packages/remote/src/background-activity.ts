@@ -6,7 +6,14 @@ type Fields = Record<string, unknown>;
 const idOf = (value: unknown): string => typeof value === "string" ? value : "";
 const endState = (status: string): BackgroundTask["state"] => status === "completed" || status === "done" ? "done" : status === "failed" ? "failed" : status === "killed" || status === "stopped" ? "stopped" : undefined;
 const parse = (text: string): Fields | null => { try { return record(JSON.parse(text)); } catch { return null; } };
-const activityTools = new Set(["Agent", "Task", "Bash", "Monitor", "TaskStop", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);
+const activityTools = new Set(["Agent", "Task", "Bash", "Monitor", "TaskStop", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "SendMessage"]);
+
+/** The worker a SendMessage result woke (`resumedAgentId`, or `revivedAgentId` beside it in the structured
+ * result); empty when the message went to a worker still running, which changes nothing. */
+export function resumedAgentId(result: unknown, text = ""): string {
+  const fields = record(result) ?? parse(text);
+  return idOf(fields?.resumedAgentId) || idOf(fields?.revivedAgentId);
+}
 
 export class BackgroundActivity {
   private calls = new Map<string, { name: string; input: Fields }>();
@@ -43,6 +50,7 @@ export class BackgroundActivity {
       return;
     }
     const result = structured ?? parse(text) ?? {};
+    if (name === "SendMessage") { this.resume(result, input, at); return; }
     if (name === "TaskStop") { this.end(idOf(input.task_id) || idOf(input.shell_id), "stopped", at); return; }
     if (name === "CronDelete") { this.end(idOf(result.id) || idOf(input.id), "stopped", at); return; }
     if (name === "CronList" && Array.isArray(result.jobs)) {
@@ -51,7 +59,8 @@ export class BackgroundActivity {
         const job = record(value), taskId = idOf(job?.id);
         if (!job || !taskId) continue;
         listed.add(taskId);
-        this.put({ id: taskId, kind: "schedule", label: stringField(job, "prompt") || taskId, startedAt: at, state: "running", schedule: stringField(job, "cron") });
+        const durable = typeof job.durable === "boolean" ? job.durable : this.entries.get(taskId)?.durable === true;
+        this.put({ id: taskId, kind: "schedule", label: stringField(job, "prompt") || taskId, startedAt: at, state: "running", schedule: stringField(job, "cron"), ...(durable ? { durable: true as const } : {}) });
       }
       for (const task of this.active) if (task.kind === "schedule" && task.schedule && !listed.has(task.id)) this.end(task.id, "stopped", at);
       return;
@@ -62,7 +71,9 @@ export class BackgroundActivity {
       return;
     }
     if (name === "CronCreate" && typeof result.id === "string") {
-      this.put({ id: result.id, kind: "schedule", label: stringField(input, "prompt") || name, startedAt: at, schedule: stringField(input, "cron"), state: "running" }); return;
+      // The result says whether the job was written to disk (`durable`); the call's own choice stands in without it.
+      const durable = typeof result.durable === "boolean" ? result.durable : input.durable === true;
+      this.put({ id: result.id, kind: "schedule", label: stringField(input, "prompt") || name, startedAt: at, schedule: stringField(input, "cron"), state: "running", ...(durable ? { durable: true as const } : {}) }); return;
     }
     // Only a worker's own launch result says so: a shell's or monitor's output that quotes those words
     // (a test file, a log) launched nothing (2026-11-20: a sed of desktop.test.ts listed a running shell).
@@ -129,10 +140,13 @@ export class BackgroundActivity {
     if (event.kind === "user") this.notice(event.text, at);
     if (event.kind === "subagent") {
       const old = [...this.entries.values()].find(task => task.sub === event.sub);
+      // A worker that ended and runs again (SendMessage resumed it) shows the resume time, not its first launch.
+      const resumed = event.status === "running" && (old?.state === "done" || old?.state === "failed" || old?.state === "stopped");
+      if (resumed) this.ended.delete(old!.id);
       const model = event.model ?? old?.model;
       const effort = event.effort ?? old?.effort;
       const modelLabel = event.modelLabel ?? old?.modelLabel;
-      this.put({ id: old?.id ?? event.toolUseId, kind: "agent", label: event.description, startedAt: old?.startedAt ?? at, sub: event.sub, state: event.status, ...(model ? { model } : {}), ...(modelLabel ? { modelLabel } : {}), ...(effort ? { effort } : {}) });
+      this.put({ id: old?.id ?? event.toolUseId, kind: "agent", label: event.description, startedAt: resumed ? at : old?.startedAt ?? at, sub: event.sub, state: event.status, ...(model ? { model } : {}), ...(modelLabel ? { modelLabel } : {}), ...(effort ? { effort } : {}) });
     }
     if (event.kind === "background") {
       for (const task of event.tasks) this.put(task);
@@ -141,6 +155,19 @@ export class BackgroundActivity {
     if (event.kind === "notice" && (event.code === "host_restarted" || event.code === "interrupted")) {
       this.invalidate();
     }
+  }
+
+  /** A SendMessage that wakes a finished worker answers with `resumedAgentId` (`revivedAgentId` beside it
+   * in the record's structured result). A message to a worker still running names none and changes nothing.
+   * The worker runs again from now, until a later notification ends it. */
+  private resume(result: Fields, input: Fields, at: number | null): void {
+    const agentId = resumedAgentId(result);
+    if (!agentId) return;
+    const task = this.entries.get(agentId);
+    if (task?.state === "running") return;
+    this.ended.delete(agentId);
+    const { endedAt: _endedAt, ...rest } = task ?? { id: agentId, kind: "agent" as const, label: stringField(input, "summary") || agentId };
+    this.put({ ...rest, startedAt: at, state: "running" });
   }
 
   private end(id: string, state: BackgroundTask["state"], at: number | null): void {

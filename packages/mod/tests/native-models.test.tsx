@@ -44,7 +44,7 @@ for (const worker of CLAUDE_WORKERS) {
     const { sent, logs } = boundaries(on, { automatic: worker.target.model })
     await $.agent.spawn({ ...SPAWN, subagentType: 'ripple:auto' })
     expect(sent[0]?.model).toBe(worker.model)
-    expect(sent[0]?.description).toContain(worker.model.includes('fable') ? 'Fable5.1' : worker.model.includes('haiku') ? 'Haiku5.5' : worker.model.includes('sonnet') ? 'Sonnet5.5' : 'Opus5.5')
+    expect(sent[0]?.description).toContain(worker.model.includes('fable') ? 'Fable5.2' : worker.model.includes('haiku') ? 'Haiku5.5' : worker.model.includes('sonnet') ? 'Sonnet5.5' : 'Opus5.5')
     const entry = JSON.parse(logs.find(line => line.startsWith('ClaudeRipple worker pick: '))!.slice('ClaudeRipple worker pick: '.length))
     expect(entry.model).toBe(sent[0]?.model)
   })

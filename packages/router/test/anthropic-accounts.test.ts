@@ -70,7 +70,7 @@ test("account storage is private, exposes safe summaries, and never stores the u
     }]);
     assert.doesNotMatch(JSON.stringify(listClaudeAccounts(dir)), /access-one|refresh-one|upstream-one/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -89,7 +89,7 @@ test("signing into the same upstream account replaces its grant and preserves lo
     assert.equal(stored[0]!.createdAt, "2026-09-20T00:00:00.000Z");
     assert.equal(stored[0]!.updatedAt, "2026-09-20T01:00:00.000Z");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -104,7 +104,7 @@ test("refresh and rejection writes compare the refresh-token generation", () => 
     assert.equal(markClaudeAccountNeedsReauth(dir, account.id, "refresh-fresh"), true);
     assert.equal(readClaudeAccountsFile(dir)[0]!.needsReauth, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -118,7 +118,7 @@ test("concurrent processes preserve every account mutation", async () => {
     );
     assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes(".lock")), []);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -133,7 +133,7 @@ test("a stale process lock is recovered without leaving lock files", () => {
     assert.equal(listClaudeAccounts(dir)[0]!.id, account.id);
     assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes(".lock")), []);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -147,7 +147,7 @@ test("a malformed pool fails closed and cannot be overwritten by a mutation", ()
     assert.throws(() => saveClaudeOAuthAccount(dir, grant("replacement")), /refusing to overwrite/);
     assert.equal(fs.readFileSync(claudeAccountsPath(dir), "utf8"), malformed);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -177,7 +177,7 @@ test("replaceId renews a hashless legacy entry in place", () => {
     assert.notEqual(stored[0]!.needsReauth, true);
     assert.equal(listClaudeAccounts(dir)[0]!.needsReauth, false);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -196,7 +196,7 @@ test("replaceId does not hand a hashless entry to a login under a different emai
     const renewed = saveClaudeOAuthAccount(dir, { ...grant("me"), email: "me@example.TEST" }, undefined, { replaceId: "legacy" });
     assert.equal(renewed.id, "legacy");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -210,7 +210,7 @@ test("replaceId keeps preferred and paused on an in-place renewal", () => {
     assert.equal(only!.preferred, true);
     assert.equal(only!.paused, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -228,7 +228,7 @@ test("replaceId folds a hashless target into the entry the grant matches, handin
     assert.equal(stored[0]!.preferred, true);
     assert.notEqual(stored[0]!.paused, true, "paused does not carry over");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -244,7 +244,7 @@ test("replaceId leaves exactly one preferred entry when a hashless target folds 
     const stored = readClaudeAccountsFile(dir);
     assert.deepEqual(stored.filter((account) => account.preferred).map((account) => account.id), [hashed.id]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -258,7 +258,7 @@ test("replaceId naming an entry of a different upstream account leaves it alone 
     assert.deepEqual(stored.map((account) => account.id), [target.id, added.id]);
     assert.equal(stored[0]!.token, "access-target");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -269,7 +269,7 @@ test("an unknown replaceId behaves like no replaceId", () => {
     const added = saveClaudeOAuthAccount(dir, grant("new"), undefined, { replaceId: "no-such-id" });
     assert.deepEqual(readClaudeAccountsFile(dir).map((account) => account.id), ["legacy", added.id]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -285,7 +285,7 @@ test("without replaceId a hashless legacy entry with the same email is not touch
     assert.equal(stored[0]!.token, "a");
     assert.equal(stored[0]!.needsReauth, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -304,6 +304,6 @@ test("the legacy OAuth file is visible until the first pool mutation, then migra
     assert.deepEqual(readClaudeAccountsFile(dir).map((account) => account.id), [added.id]);
     assert.deepEqual(readClaudeOAuthAccounts(dir).map((account) => account.id), [added.id], "a retained old file cannot resurrect a removed legacy account once the pool exists");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

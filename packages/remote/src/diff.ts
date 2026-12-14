@@ -19,6 +19,8 @@ export const DIFF_FILE_COUNT = 300;
 const WIRE_BYTES = FRAME_CAP - 4 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+/** A per-file patch is read up to its cap plus this, so the cut still lands on a line boundary. */
+const PATCH_SLACK = 64 * 1024;
 /** How many per-file diffs run at once; a folder with hundreds of files must not spawn hundreds of git processes. */
 const PATCH_PARALLEL = 8;
 /** An untracked file larger than this is read only in part; `truncated` says so. */
@@ -304,18 +306,33 @@ async function assemble(root: string, entries: Entry[], refs: string[], cut: boo
   const partial = new Array<boolean>(kept.length).fill(false);
   const pending: number[] = [];
   for (let i = 0; i < kept.length; i++) if (!kept[i]!.fresh && kept[i]!.status !== "binary") pending.push(i);
+  // The answer's byte budget is spent as patches arrive, not after all of them are in memory: each
+  // git read is cut at one file's cap, and once the patches collected so far fill the budget no
+  // further git process starts (those files keep their counts and say they are cut).
+  const budget = Math.min(DIFF_TOTAL_BYTES, WIRE_BYTES);
+  let collected = 0;
   await mapLimit(pending, PATCH_PARALLEL, async (index) => {
     const entry = kept[index]!;
-    if (now() >= deadline) { truncated = true; partial[index] = true; return; }
-    const out = await git(root, ["diff", ...DIFF_FLAGS, "-M", ...refs, "--", ...entry.paths]);
-    if (!out.ok) { truncated = true; partial[index] = true; return; }
-    patches[index] = out.stdout.toString("utf8");
+    if (now() >= deadline || collected >= budget) { truncated = true; partial[index] = true; return; }
+    const out = await git(root, ["diff", ...DIFF_FLAGS, "-M", ...refs, "--", ...entry.paths], DIFF_FILE_BYTES + PATCH_SLACK);
+    const overflowed = out.error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+    if (!out.ok && !overflowed) { truncated = true; partial[index] = true; return; }
+    const capped = capBytes(out.stdout.toString("utf8"), DIFF_FILE_BYTES);
+    patches[index] = capped.text;
+    collected += Buffer.byteLength(capped.text);
+    // A patch between the display limit and git's read limit is cut here, not by the overflow: say so.
+    if (overflowed || capped.cut) { truncated = true; partial[index] = true; }
   });
   // Fresh files carry their content as added lines. Read them together; each read is bounded.
   const fresh = kept.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.fresh);
   await mapLimit(fresh, PATCH_PARALLEL, async ({ entry, index }) => {
     try {
+      // With the budget spent the body is left out, but the read is bounded and cheap, so the file keeps
+      // its line counts and its binary or deleted status.
+      const spent = collected >= budget;
       const read = await freshFile(root, entry.path);
+      if (spent && read.patch) { truncated = true; partial[index] = true; read.patch = ""; }
+      collected += Buffer.byteLength(read.patch);
       if (read.cut) { truncated = true; partial[index] = true; }
       // A file the folder no longer has, or whose bytes are not text, says so; otherwise the listing's
       // own word stands ("added" for a staged file in a repository with no commit, else "untracked").
@@ -328,7 +345,6 @@ async function assemble(root: string, entries: Entry[], refs: string[], cut: boo
   });
 
   const files: DiffFile[] = [];
-  const budget = Math.min(DIFF_TOTAL_BYTES, WIRE_BYTES);
   let spent = 0;
   for (let i = 0; i < kept.length; i++) {
     const entry = kept[i]!;

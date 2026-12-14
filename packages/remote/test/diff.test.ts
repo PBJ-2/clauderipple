@@ -29,7 +29,7 @@ function gitIn(cwd: string, ...args: string[]): string {
 /** A repository with one commit holding `files`; the temp folder goes away with the test. */
 function repo(t: TestContext, files: Record<string, string | Buffer>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-diff-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   gitIn(dir, "init", "-q", "-b", "main");
   write(dir, files);
   gitIn(dir, "add", "-A");
@@ -186,7 +186,7 @@ test("a file says it was cut, while a file beside it that fits does not", async 
 
 test("a folder that is not a git repository is refused", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-plain-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
   await assert.rejects(diffView(dir), /not a git repository/);
 });
@@ -202,6 +202,64 @@ test("a patch past the per-file limit is cut and says so", async t => {
   assert.deepEqual([big.added, big.removed], [1, 1]);
   assert.ok(Buffer.byteLength(big.patch) <= 200 * 1024, `patch is ${Buffer.byteLength(big.patch)} bytes`);
   assert.ok(Buffer.byteLength(JSON.stringify(view)) < FRAME_CAP, "the whole view must still fit one frame");
+});
+
+test("a patch far past git's own output is read only up to the cap, and the files that no longer fit the budget keep their counts", async t => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 16; i++) files[`big${String(i).padStart(2, "0")}.txt`] = "small\n";
+  const dir = repo(t, files);
+  const changed: Record<string, string> = {};
+  // Sixteen 150 KiB patches would be 2.4 MB if all were kept; the answer holds well under that, in order.
+  for (const name of Object.keys(files)) changed[name] = `${"y".repeat(150 * 1024)}\n`;
+  write(dir, changed);
+  const view = await diffView(dir);
+  assert.equal(view.files.length, 16);
+  assert.equal(view.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(view)) < FRAME_CAP);
+  assert.notEqual(view.files[0]!.patch, "", "the first files keep their patches");
+  const empty = view.files.filter(file => file.patch === "");
+  assert.ok(empty.length > 0, "some patches no longer fit the answer");
+  for (const file of empty) {
+    assert.equal(file.cut, true);
+    assert.deepEqual([file.added, file.removed], [1, 1], "the counts stay");
+  }
+  // One patch of tens of megabytes is cut at its file's cap while it is read.
+  write(dir, { "huge.txt": `${"z".repeat(20 * 1024 * 1024)}\n` });
+  gitIn(dir, "add", "huge.txt");
+  gitIn(dir, "commit", "-qm", "huge");
+  write(dir, { "huge.txt": `${"w".repeat(20 * 1024 * 1024)}\n` });
+  const huge = byPath(await diffView(dir), "huge.txt");
+  assert.equal(huge.cut, true);
+  assert.ok(Buffer.byteLength(huge.patch) <= 200 * 1024);
+});
+
+test("a tracked patch between the display limit and git's read limit is cut and says so", async t => {
+  const dir = repo(t, { "mid.txt": "small\n" });
+  // About 230 KiB of patch: over the 200 KiB shown, under the 264 KiB git is read up to, so git itself never overflows.
+  write(dir, { "mid.txt": `${"m".repeat(230 * 1024)}\n` });
+  const view = await diffView(dir);
+  const mid = byPath(view, "mid.txt");
+  assert.ok(Buffer.byteLength(mid.patch) <= 200 * 1024 && mid.patch !== "", "the patch is shown up to the limit");
+  assert.equal(mid.cut, true, "and the file says it is not whole");
+  assert.equal(view.truncated, true);
+});
+
+test("an untracked file keeps its line count and its binary status when the answer's budget is already spent", async t => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 16; i++) files[`big${String(i).padStart(2, "0")}.txt`] = "small\n";
+  const dir = repo(t, files);
+  const changed: Record<string, string | Buffer> = {};
+  for (const name of Object.keys(files)) changed[name] = `${"y".repeat(150 * 1024)}\n`;
+  changed["new-text.txt"] = "one\ntwo\nthree\n";
+  changed["new-binary.dat"] = Buffer.from([0, 1, 2, 3]);
+  write(dir, changed);
+  const view = await diffView(dir);
+  assert.ok(view.files.filter(file => file.path.startsWith("big") && file.patch === "").length > 0, "the tracked patches did spend the budget");
+  const text = byPath(view, "new-text.txt");
+  assert.equal(text.added, 3, "the line count of a file whose body does not fit is kept");
+  assert.equal(text.patch, "");
+  assert.equal(text.cut, true, "and the file says its body is left out");
+  assert.equal(byPath(view, "new-binary.dat").status, "binary", "a binary is still a binary");
 });
 
 test("more files than the listing allows are dropped, and the counts are still complete", async t => {
@@ -224,7 +282,7 @@ test("more files than the listing allows are dropped, and the counts are still c
 
 test("an untracked symlink's target is never read, only the link's own text", async t => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-outside-"));
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const secret = path.join(outside, "secret.txt");
   fs.writeFileSync(secret, "TOP-SECRET-CONTENT\n");
   const dir = repo(t, { "a.txt": "one\n" });
@@ -240,7 +298,7 @@ test("an untracked symlink's target is never read, only the link's own text", as
 
 test("a repository with no commit yet reports its files as new work", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fresh-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   gitIn(dir, "init", "-q", "-b", "main");
   write(dir, { "staged.txt": "one\n", "loose.txt": "two\n" });
   gitIn(dir, "add", "staged.txt");
@@ -328,7 +386,7 @@ test("the diff op answers through the server for the session's own folder", asyn
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   await server.listen();
   const id = await sessions.create({ clientMsgId: "diff-1", cwd, model: "claude-test", effort: "high", text: "ping" });

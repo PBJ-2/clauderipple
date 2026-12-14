@@ -23,7 +23,7 @@ function isolatedEnv(dir: string): NodeJS.ProcessEnv {
 for (const script of [cli, main]) for (const flag of ["--help", "-h"]) {
   test(`${path.basename(path.dirname(script))}/${path.basename(script)} ${flag} prints usage without opening host state`, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-help-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     const args = script === cli ? ["remote", flag] : [flag];
     const result = await exec(process.execPath, [script, ...args], { env: isolatedEnv(dir), timeout: 10_000 });
     assert.match(result.stdout, /Usage: clauderipple remote/);
@@ -39,7 +39,7 @@ test("a host that cannot bind leaves pending permissions untouched for the real 
   await new Promise<void>(resolve => occupied.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
     await new Promise<void>(resolve => occupied.close(() => resolve()));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const address = occupied.address();
   assert.ok(address && typeof address !== "string");

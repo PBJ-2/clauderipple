@@ -16,18 +16,19 @@ import { adminPort } from "../../router/src/admin.ts";
 import { CLI_WINDOW_MAX } from "../../router/src/bootstrap.ts";
 import { certsExist, certPaths, generateCerts } from "./certs.ts";
 import { applyProxyEnv, checkProxyEnv, currentProxyEnv, removeProxyEnv, settingsPath } from "./settings.ts";
-import { agentDefinitionPath, agentState, installAgent, isLinux, isSupported, isWindows, removeAgent, restartAgent, serviceOwnership, startAgent, stopAgent, supervisorName } from "./supervisor.ts";
+import { agentDefinitionPath, agentState, installAgent, isLinux, isSupported, isWindows, removeAgent, restartAgent, restartRouter, serviceOwnership, startAgent, stopAgent, supervisorName } from "./supervisor.ts";
 import { removeBundle, writeBundle } from "./bundle.ts";
 import { installTrayAgent, removeTrayAgent, trayLoginItemDecision, trayPlistPath } from "./launchd.ts";
 import { nativeSupervisor, registration, writePaths } from "./registration.ts";
 import { installLauncher, uninstallLauncher } from "./launcher.ts";
 import type { RecoveryDeps } from "./doctor.ts";
-import { applyAppProxy, caTrusted, CA_NAME, currentAppProxy, migrateLegacyAppProxy, nssDb, removeAppProxy, trustCa, untrustCa } from "./picker.ts";
+import { applyAppProxy, caTrusted, CA_NAME, claudeDesktopPresent, currentAppProxy, DESKTOP_ABSENT_WARNING, migrateLegacyAppProxy, nssDb, removeAppProxy, trustCa, untrustCa } from "./picker.ts";
 import { removeClientIntegrations, setPickerEnabled } from "./integrations.ts";
 import { withCommandHelp } from "./help-gate.ts";
 import { runtime } from "./runtime.ts";
 import { codexOff, codexOn, ingressPort } from "./codex.ts";
 import { ingressModels } from "../../router/src/ingress/models.ts";
+import { commandCodeReady } from "../../router/src/providers/command-code/index.ts";
 import { GROK_DEFAULT_URL } from "../../router/src/providers/grok/catalog.ts";
 import { claudeLogin, claudeLogout, desktopClaudeCodeDirs } from "./claude-auth.ts";
 import { openBrowser } from "./browser.ts";
@@ -43,10 +44,15 @@ async function pickerOn(): Promise<void> {
   const cfg = new ConfigStore(configPath()).get();
   const caPem = certPaths(home).caPem;
   if (!fs.existsSync(path.join(home, "ca.key"))) throw new Error("ca.key missing; run `clauderipple install` first");
+  // Advice only (#183): the probe is a guess (an app in ~/Applications, a renamed or never-started one,
+  // a virtualized profile), so what follows is the same on every computer. Said first, so the line
+  // that ends a failed run is the failure's own.
+  if (!claudeDesktopPresent()) console.warn(`warning: ${DESKTOP_ABSENT_WARNING}`);
   // With picker mode on, every byte Claude Desktop sends goes through the router (ARCHITECTURE §5):
   // pointing the app at one that is not answering leaves it a blank page, so check first.
   const ready = await probe({ host: cfg.listen.host, port: cfg.listen.port, caPem, upstream: cfg.upstream });
-  if (!ready.ok) throw new Error(`the router is not answering (${ready.detail}); picker mode not enabled. Start it with \`clauderipple start\` and try again.`);
+  // The action first: a long reason is cut at its end by whoever shows this line.
+  if (!ready.ok) throw new Error(`picker mode not enabled: start the router with \`clauderipple start\` and try again (the router is not answering: ${ready.detail})`);
   console.log("Picker mode makes Claude Desktop's own claude.ai traffic go through ClaudeRipple so the model picker can list your GPT models.");
   console.log(
     isWindows
@@ -480,6 +486,13 @@ async function status(): Promise<void> {
   const p = await probe({ host: cfg.listen.host, port: cfg.listen.port, caPem: caPath, upstream: cfg.upstream });
   rows.push(["probe", `${p.ok ? "ok" : "FAIL"}: ${p.detail} (${p.ms}ms)`]);
   for (const [name, p2] of Object.entries(cfg.providers)) {
+    // A local CLI, not a host: there is nothing to dial.
+    if (p2.type === "antigravity-cli") { rows.push([`provider ${name}`, "local Antigravity CLI (agy)"]); continue; }
+    if (p2.type === "command-code") {
+      const mode = p2.transport === "cli" ? "cli" : p2.transport === "api" ? "api" : "provider";
+      rows.push([`provider ${name}`, `${mode}: ${(await commandCodeReady(p2)).detail}`]);
+      continue;
+    }
     const providerUrl = p2.type === "chatgpt" ? (p2.url ?? "https://chatgpt.com") : p2.type === "anthropic" ? "https://api.anthropic.com" : p2.type === "google" ? (p2.url ?? "https://generativelanguage.googleapis.com") : p2.type === "grok" ? (p2.url ?? GROK_DEFAULT_URL) : p2.url;
     const u = new URL(providerUrl);
     rows.push([`provider ${name}`, await tcpCheck(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80))]);
@@ -727,7 +740,9 @@ function help(): void {
                     the router stays installed); off: go through ClaudeRipple again. Restart Claude after either.
   app --install|--uninstall [--json]
                     a double-clickable launcher for the menu-bar app (~/Applications, Start Menu, app menu)
-  start | stop | restart
+  start | stop | restart [--force]
+                    restart first waits for Antigravity agent turns in progress (up to 30 min), then the
+                    router drains; --force restarts now and cuts them
   logs [-n N] [-f]
   remote [install|uninstall|status|pair]  run or manage the phone host (macOS, Windows, Linux systemd)
   remote add <ssh-host> [--port N] [--force]
@@ -826,9 +841,16 @@ async function dispatchCommand(): Promise<void> {
       break;
     }
     case "restart": {
-      const r = restartAgent({ onProgress: (m) => console.log(`  ${m}`) });
-      console.log(describeRestart(r));
-      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown") process.exitCode = 1;
+      // Waits for Antigravity agent turns first (up to 30 min, no service lock held); `--force` does not.
+      const r = restartRouter({ onProgress: (m) => console.log(`  ${m}`), force: flag("force") });
+      console.log(
+        r === "replaced" ? "✓ router already restarted by another restart while this one waited"
+        : r === "agy-unreadable" ? "! not restarted: whether Antigravity agent turns are running could not be read. `clauderipple restart --force` restarts anyway"
+        : r === "agy-unsupported" ? "! not restarted: the running router cannot report its Antigravity agent turns. Run `clauderipple restart --force` when no Antigravity agent turn is running"
+        : r === "foreign-port" ? "! not restarted: something else holds the router's admin port (see above)"
+        : describeRestart(r),
+      );
+      if (r === "failed" || r === "other-installation" || r === "ownership-unknown" || r === "identity-unknown" || r === "agy-unreadable" || r === "agy-unsupported" || r === "foreign-port") process.exitCode = 1;
       break;
     }
     case "stop": {

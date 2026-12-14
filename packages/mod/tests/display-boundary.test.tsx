@@ -77,7 +77,7 @@ test('external controls and ANSI are removed before every surface builds its tre
     const el = $.ui.resolve(e), f = frame(e.surface)
     const jev = { source: null, test: { state: 'fail' as const, message: CONTROL } }
     const draws: Record<string, () => RenderNode> = {
-      log: () => renderLog(el, f, { rows: [record(0, CONTROL)], mineOnly: false }, { toggleScope: noop }),
+      log: () => renderLog(el, f, { rows: [record(0, CONTROL)], mineOnly: false }, { toggleScope: noop, close: noop }),
       queue: () => renderPhoneQueue(el, f, { count: 1, first: CONTROL }),
       alert: () => renderAlert(el, f, { kind: 'judgeDown', judge: 'jev', reason: CONTROL }, ALERT),
       settings: () => renderSettings(el, f, { settings: SETTINGS, jev }, QUICK),
@@ -120,7 +120,7 @@ test('sixty long request failures and judge errors retain the oldest record with
     const tree = renderLog($.ui.resolve(e), frame(e.surface), {
       rows: Array.from({ length: 60 }, (_, i) => record(i, '오'.repeat(2000))), mineOnly: true,
       judges: Array.from({ length: 40 }, (_, i) => ({ at: 1_000_001 + i, for: 'prompt', asked: 'jev', by: 'haiku', ms: 1, error: HUGE })),
-    }, { toggleScope: noop })
+    }, { toggleScope: noop, close: noop })
     expect(displayChars(tree) <= DISPLAY.log + 1000).toBe(true)
     return tree as RenderElement
   })

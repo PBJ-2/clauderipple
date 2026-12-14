@@ -39,7 +39,7 @@ test("RequestLog keeps a bounded ring and reloads persisted JSONL", () => {
     assert.deepEqual(reloaded.list(10).map((r) => r.id), ["four", "three"]);
     assert.equal(reloaded.list(1)[0]!.session, "s-1");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -70,7 +70,7 @@ test("an image record persists, reloads and counts under the image target", () =
     assert.equal(usage.providers.gpt?.count, 1);
     assert.deepEqual(usage.models.map((m) => [m.provider, m.model, m.input]), [["gpt", "image", 2249]]);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -90,7 +90,7 @@ test("RequestLog computes success, usage, cache and latency summaries", () => {
     assert.deepEqual(summary.providers.moonshot, { count: 1, ok: 0, failed: 1, input: 50, cached: 0, cacheWrite: 0, output: 0, cacheHitPercent: 0, avgMs: 300, conversationTokens: 50, ungroupedRequests: 1, costUsd: 0, unpricedRequests: 1, estimatedRequests: 0 });
     assert.deepEqual(summary.providers.anthropic, { count: 1, ok: 1, failed: 0, input: 2, cached: 98, cacheWrite: 100, output: 1, cacheHitPercent: 49, avgMs: 200, conversationTokens: 201, ungroupedRequests: 1, costUsd: 0, unpricedRequests: 1, estimatedRequests: 0 });
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -124,7 +124,7 @@ test("a web search is its own model row, and a record from before the flag reads
     assert.equal(rowOf("zai-org/glm-5.3-flash")?.count, 1);
     assert.equal(rowOf("zai-org/glm-5.3-flash")?.purpose, undefined);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -139,23 +139,24 @@ test("a resent request is counted, but neither as a success nor as a failure", (
     assert.equal(summary.total.ok, 1);
     assert.equal(summary.total.failed, 0);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
-test("RequestLog rotates once at its configured size and keeps one previous file", () => {
+test("RequestLog rotates once at its configured size and keeps one previous file", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-request-rotate-"));
   const file = path.join(dir, "requests.jsonl");
   try {
     const log = new RequestLog(file, 100, 300);
     log.add(record("one", { note: "x".repeat(180) }));
     log.add(record("two", { note: "y".repeat(180) }));
+    await log.flush();
     assert.ok(fs.existsSync(file));
     assert.ok(fs.existsSync(`${file}.1`));
     assert.match(fs.readFileSync(`${file}.1`, "utf8"), /"id":"one"/);
     assert.match(fs.readFileSync(file, "utf8"), /"id":"two"/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -367,6 +368,32 @@ test("a restart replays the unflushed hours priced from the AA cache on disk, no
     assert.equal(total.unpricedRequests, 0);
   } finally {
     setAaPriceDataset(null);
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("ResponseUsageTap reads a gzip and a Brotli SSE answer at its end: final usage, stop reason and message_stop", async () => {
+  const zlib = await import("node:zlib");
+  const sse = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_enc","usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join("");
+  for (const [encoding, bytes] of [["gzip", zlib.gzipSync(Buffer.from(sse))], ["br", zlib.brotliCompressSync(Buffer.from(sse))]] as const) {
+    const stops: string[] = [];
+    const tap = new ResponseUsageTap("text/event-stream", encoding, undefined, (id) => stops.push(id));
+    for (let i = 0; i < bytes.length; i += 5) tap.feed(bytes.subarray(i, i + 5));
+    assert.deepEqual(stops, [], `${encoding}: nothing is read before the end`);
+    const observed = tap.finish();
+    assert.equal(observed.usage?.input, 10, encoding);
+    assert.equal(observed.usage?.output, 9, encoding);
+    assert.equal(observed.stopReason, "end_turn", encoding);
+    assert.deepEqual(stops, ["msg_enc"], `${encoding}: message_stop is seen when the answer is decoded`);
+  }
+});
+
+test("ResponseUsageTap: bytes that do not inflate observe nothing and never throw", () => {
+  const tap = new ResponseUsageTap("application/json", "gzip");
+  tap.feed(Buffer.from("this is not gzip"));
+  assert.deepEqual(tap.finish(), {});
 });

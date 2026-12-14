@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/mark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="brand/mark.svg">
-    <img src="brand/mark.svg" width="120" height="120" alt="The ClaudeRipple mascot: a hollow ripple ring with a curling wave crest">
-  </picture>
+  <img src="brand/app-icon.svg" width="120" height="120" alt="The ClaudeRipple app icon: a remote with Claude's asterisk under two signal arcs">
 </p>
 
 <h1 align="center">ClaudeRipple</h1>
@@ -174,15 +170,48 @@ terms. Only Anthropic can say how an account is treated, so nothing here is a pr
 
 ### What about Gemini through a Google account?
 
-An AI Studio API key is the way Google supports, and the safe one. The Google account
-sign-in (Antigravity) is different: Google's [Antigravity terms](https://antigravity.google/terms)
+Use the **Antigravity agent**. It runs Gemini (and the Claude models Antigravity's quota
+offers) through Google's official Antigravity CLI, unmodified, as the agent behind a Code
+tab session or behind a worker. Install Antigravity CLI on the router host, run `agy` once
+there to sign in, then add **Antigravity agent** under **Providers** in the dashboard. Its
+models appear in the picker as `agy-<model>`. The sign-in stays inside `agy`: ClaudeRipple
+holds no Google credential for it.
+
+This stays within what [Antigravity's terms](https://antigravity.google/terms) (section 6)
+allow: wrapping the unmodified agent in another interface over the Agent Client Protocol,
+and calling it as a tool or subagent from another harness. Each turn is one message to
+Antigravity's own agent, which works with its own system prompt, tools and agent loop in the
+session's folder. Claude Code's system prompt and tool definitions are not passed on, and
+Claude Code never drives Antigravity as a bare model.
+
+What works in a Gemini session:
+
+- **One conversation, start to end.** A Code tab session keeps the same Antigravity
+  conversation through compaction, a router restart, Esc and a switch between models.
+- **Claude's cards.** Antigravity's questions, permission requests, plans and task list show
+  as the Claude app's own cards. A message you send mid-turn reaches the running turn.
+- **Workers in the background.** The session delegates to your ClaudeRipple workers by the
+  same rules as Claude, then ends its turn; each report arrives later as a new turn, as
+  with Claude's background agents.
+- **Some Claude app tools.** It can list and message other sessions, start a session,
+  publish or update an artifact page, open a pane, and open or read a page in the app's
+  browser. The images and files it makes open in the app and on your phone.
+- **Your instructions.** Your `CLAUDE.md` and memory files are passed to it.
+
+Limits: the iOS Simulator panel, clicking or typing in the app's browser, and the app's
+settings and session management are not available to a Gemini session; delegate those to a
+Claude worker. Antigravity's own subagents are off unless you allow them in the provider's
+settings.
+
+The separate **Antigravity sign-in** option of the Gemini API provider sends OAuth
+credentials directly from the router: Google's [Antigravity terms](https://antigravity.google/terms)
 (section 6) and the [Gemini CLI FAQ](https://geminicli.com/docs/resources/faq/) name using
 those credentials from another program as a breach. In February 2026 Google suspended
 accounts used this way — the suspension also cut off Gemini CLI and Code Assist — and
 [said](https://github.com/google-gemini/gemini-cli/discussions/20632) a second violation
 is permanent. ClaudeRipple offers the sign-in because others do and people asked, shows
 this warning before it starts, and does nothing to hide the traffic. Use a secondary
-account if you use it at all.
+account if you use it at all; the Antigravity agent above is the safe way.
 
 ### Can I use several ChatGPT accounts?
 
@@ -191,6 +220,12 @@ When an account hits its usage limit, the same request moves to the next account
 spent one rests until its window resets; a conversation stays on the account that
 answered, to keep its prompt cache. This applies to the Claude Desktop Code tab, Claude
 Code, and GPT in the Codex app and CLI.
+
+To keep part of an account's allowance for ChatGPT itself, set a **usage cap** on its row
+(a whole percent from 1 to 99). When either the 5-hour or the weekly usage reaches it, the
+account is left out until that window resets, and the next account answers. An account
+with a cap does not spend credits. Usage updates after each answer, so one request can go
+slightly over the cap.
 
 ### Can I use Claude inside Codex?
 
@@ -283,6 +318,9 @@ you map go to your provider, everything else goes to Anthropic byte for byte.
 - **Claude in the Codex app and Codex CLI.** A local OpenAI-compatible endpoint that
   Codex treats as a provider; Claude models appear in Codex's own model list. Uses
   your current Claude Code login or an Anthropic API key.
+- **Gemini as a Code tab agent.** Google's official Antigravity CLI, unmodified, runs a
+  Code tab session or a worker on Gemini: one conversation from start to end, Claude's own
+  cards, and background workers. See [the FAQ](#what-about-gemini-through-a-google-account).
 - **Multiple Claude accounts without breaking the prompt cache.** Opt a native Claude
   provider into account rotation, add subscriptions from the dashboard, and each
   conversation stays on the account that answered. Before the response starts, a
@@ -333,7 +371,9 @@ you map go to your provider, everything else goes to Anthropic byte for byte.
   80%. Press the context chip to see what fills it; **Compact** tidies up first and lets
   you pick the model that writes the summary; **Handoff** opens a fresh session with a
   resume note. The **Agents** pane follows every worker, background command and watch.
-  `Log` (or `/ripple-log`) opens the request log in a side pane. One switch on the
+  `Log` (or `/ripple-log`) opens the request log in a side pane. Where the band is not
+  drawn (an SSH remote session, for example), `/ripple warm` turns keep-warm on or off for
+  that chat and replies with what it set, for this chat and for new ones. One switch on the
   Clients screen, or `clauderipple mod on`.
 - **Images from your ChatGPT subscription.** `clauderipple image "<prompt>"`, with
   reference images and transparent backgrounds. Subagents are told how, so a GPT or
@@ -700,7 +740,9 @@ provider you configured is available the same way.
 |---|---|---|---|---|
 | ChatGPT subscription | Codex backend | several sign-ins, switching when one runs out (Codex login reused too) | read from your subscription (GPT-6 Sol, Luna, Astra, GPT-5.6 …) | effort low…max (Luna: ultra), prompt cache 94–99 % |
 | Google Gemini | Gemini API | AI Studio API key, or Google account sign-in (Antigravity, see the FAQ) | discovered | translated (Messages ⇄ generateContent), thought signatures kept across turns |
+| Antigravity agent | official Antigravity CLI (`agy acp`), unmodified | `agy`'s own sign-in | `agy models`: Gemini and Antigravity's Claude models, each as `agy-<id>` | main sessions and workers, off by default; Antigravity's own agent does the work — see the FAQ and [§4d-iii](docs/ARCHITECTURE.md#4d-iii-the-antigravity-agent-implemented-2026-12-09-the-agy--p-delegate-of-2026-12-07-before-it) |
 | Grok subscription | Grok CLI chat proxy | the Grok CLI's sign-in (`grok login`), refreshed through the CLI | read from your subscription (Grok 4.7, 4.7 Fast, 4.6, 4.5) | translated (Chat Completions), effort low…xhigh; the CLI's own channel, not a published API ([§4e](docs/ARCHITECTURE.md#4e-grok-providers-implemented-2026-10-08)) |
+| Command Code | Command Code Provider API (CLI-login modes optional) | Studio API key (or `COMMAND_CODE_API_KEY`); the opt-in modes use `commandcode login` | discovered from `/provider/v1/models` (CLI modes: `commandcode --list-models`) | client tools, per-model effort; in the CLI-login modes, plan usage (5-hour, weekly, monthly) in the limits row, prompt cache 96–97 % ([§4f](docs/ARCHITECTURE.md#4f-command-code-providers-provider-api--opt-in-cli-keycli-updated-2026-12-02)) |
 | OpenRouter | Anthropic-compatible | API key | 400+, discovered | per-model effort support read from the API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Anthropic-compatible | API key | preset | verified against vendor docs |
 | OpenCode Go, OpenCode Zen | OpenAI-compatible (Anthropic protocol for some models; Google protocol on Go) | API key | preset | Go's subscription quota and per-model prices shown |
@@ -712,6 +754,40 @@ provider you configured is available the same way.
 Requests to compatible providers are cleaned of Anthropic-only fields
 (server-side threads, deferred tools, context management, thinking bindings) and
 effort is clamped per model, so vendors do not 400 on Claude Code's request shape.
+
+### Command Code
+
+Create an API key in Command Code Studio, choose **Command Code** under
+**Add provider**, and paste the key into **API key** (or leave it blank and set
+`COMMAND_CODE_API_KEY` for the router). The default connection, **Provider API**,
+calls Command Code's documented
+[Provider API](https://commandcode.ai/docs/provider) (`/provider/v1`) with that
+key; it does not use the sign-in from `commandcode login`. Select models from
+the list the Provider API returns, then use Model mapping or run
+`claude --model command-code:<model id>` if the provider key is `command-code`.
+On a Go plan, Provider API requests are paid from purchased or free credits,
+not from the plan's monthly allowance. Your Zero Data Retention setting
+(`CMD_ZDR=1` or the CLI's saved preference) applies in every connection.
+
+Claude Code applies its own permissions, executes the requested tools, and
+returns the results to the next model turn. Anthropic-hosted tools and
+Anthropic-specific generation parameters are outside this adapter's supported
+protocol.
+
+Two other connections are opt-in under **Connection** in the provider form
+(`"transport"` on the provider). Both need the
+[Command Code CLI](https://commandcode.ai/docs) installed and signed in with
+`commandcode login`, use your plan's limits, and show its 5-hour, weekly and
+monthly usage in the limits row. Use the full executable path if the background
+router cannot find the CLI on its PATH.
+
+- **CLI-key direct HTTP** (`"transport": "api"`) calls Command Code's API with
+  the key `commandcode login` saved in `~/.commandcode/auth.json`
+  (`COMMAND_CODE_API_KEY` takes precedence). The endpoint is the CLI's own, not
+  a published one, so the form asks you to confirm before using it, and a
+  Command Code update or policy change can break it.
+- **Command Code CLI** (`"transport": "cli"`) runs `commandcode -p` per request.
+  This channel is also the CLI's own, so a Command Code update can change it.
 
 ## How it works
 

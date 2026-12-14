@@ -34,14 +34,52 @@ test("thinking, withheld or not, neither shows nor splits a run; only live think
 test("a narration sentence splits tool runs; thinking still does not", () => {
   const event = (body: EventBody, seq: number): SessionEvent => ({ ...body, seq, at: seq });
   const rows = timelineItems(reduce([
-    event({ kind: "thinking", msg: "m", block: 2, text: "Half a thought", delta: true }, 1),
-    event({ kind: "assistant", msg: "m", model: "test", text: "", tools: [{ id: "t1", name: "Read", summary: "file.ts", input: "" }] }, 2),
+    event({ kind: "assistant", msg: "m0", model: "test", text: "", tools: [{ id: "t1", name: "Read", summary: "file.ts", input: "" }] }, 1),
+    // The narration takes the row its words streamed in, which stands between the two runs.
+    event({ kind: "thinking", msg: "m", block: 2, text: "Half a thought", delta: true }, 2),
     event({ kind: "narration", msg: "m", block: 2, text: "Now the tests" }, 3),
     event({ kind: "assistant", msg: "m2", model: "test", text: "", tools: [{ id: "t2", name: "Bash", summary: "npm test", input: "" }] }, 4),
   ]));
   assert.deepEqual(rows.map(r => r.type), ["toolGroup", "assistant", "toolGroup"]);
   assert.equal(rows[1]?.type === "assistant" && rows[1].text, "Now the tests");
   assert.equal(rows[1]?.type === "assistant" && rows[1].key, "nm:2");
+});
+
+test("a narration takes the row its words streamed in, above the answer that streamed after it", () => {
+  const event = (body: EventBody, seq: number): SessionEvent => ({ ...body, seq, at: seq });
+  const events = [
+    event({ kind: "thinking", msg: "m:0", block: 0, text: "Reading the file", delta: true }, 1),
+    event({ kind: "delta", msg: "m:1", text: "The answer" }, 2),
+    event({ kind: "narration", msg: "m:0", block: 0, text: "Reading the file" }, 3),
+    event({ kind: "assistant", msg: "m:1", model: "test", text: "The answer", tools: [] }, 4),
+  ];
+  const rows = timelineItems(reduce(events));
+  assert.deepEqual(rows.flatMap(r => r.type === "assistant" ? [[r.key, r.text]] : []), [["nm:0:0", "Reading the file"], ["am:1", "The answer"]]);
+  assert.equal(reduce(events).items.filter(i => i.type === "thinking").length, 0, "no thinking row is left behind");
+});
+
+test("a late thinking final touches only its own message: the next message's live thinking stays live and shown", () => {
+  const event = (body: EventBody, seq: number): SessionEvent => ({ ...body, seq, at: seq });
+  const live = (view: ReturnType<typeof reduce>) => timelineItems(view).at(-1);
+  const running = event({ kind: "state", state: "running" }, 0.5);
+  // Its block streamed: the final replaces its own row.
+  const streamed = reduce([running,
+    event({ kind: "thinking", msg: "m1:0", block: 0, text: "first", delta: true }, 1),
+    event({ kind: "thinking", msg: "m2:0", block: 0, text: "second", delta: true }, 2),
+    event({ kind: "thinking", msg: "m1:0", block: 0, text: "first done" }, 3),
+  ]);
+  assert.deepEqual(streamed.items.flatMap(i => i.type === "thinking" ? [[i.key, i.text, i.streaming]] : []), [["hm1:0:0", "first done", false], ["hm2:0:0", "second", true]]);
+  assert.ok(live(streamed)?.type === "thinking" && live(streamed)?.key === "hm2:0:0");
+  // Its block never streamed: its row goes before the live one, not after it.
+  const unstreamed = reduce([running,
+    event({ kind: "thinking", msg: "m2:0", block: 0, text: "second", delta: true }, 1),
+    event({ kind: "thinking", msg: "m1:0", block: 0, text: "late" }, 2),
+    event({ kind: "narration", msg: "m1:1", block: 0, text: "late narration" }, 3),
+    event({ kind: "thinking", msg: "m2:0", block: 0, text: ", more", delta: true }, 4),
+  ]);
+  assert.deepEqual(unstreamed.items.map(i => i.key), ["hm1:0:0", "nm1:1:0", "hm2:0:0"]);
+  const tail = live(unstreamed);
+  assert.ok(tail?.type === "thinking" && tail.streaming && tail.text === "second, more", "later deltas update the live row, still at the tail");
 });
 
 test("worker event emitted before assistant text appears at its Agent call position", () => {
@@ -81,6 +119,31 @@ test("the Code tab's own tools: the closing box waits for the turn's end, chapte
   assert.deepEqual(box.replies, [{ label: "Yes, fix it", message: "Fix the leak." }, { label: "Not now", message: "Not now" }], "app buttons stay on the Mac; at most two replies");
   const later = timelineItems({ state: "idle", items: [wrap, result, user] });
   assert.ok(later[0]?.type === "wrapUp" && later[0].answered);
+  // A Claude app transcript has no result line, and the next turns may start with no message of the
+  // person's (a worker's notification, a side session's report): they come after the box, which stays
+  // open until the person answers (2026-12-01).
+  const bridged = timelineItems({ state: "idle", items: [
+    wrap, assistant("closing", "Here is what I found", []), assistant("next", "", ["Bash"]), assistant("report", "The worker finished", []),
+  ] });
+  assert.deepEqual(bridged.map(r => r.type), ["assistant", "wrapUp", "toolGroup", "assistant"]);
+  assert.ok(bridged[1]?.type === "wrapUp" && !bridged[1].answered);
+  const replied = timelineItems({ state: "idle", items: [wrap, assistant("closing", "Here is what I found", []), assistant("report", "A side session finished", []), user] });
+  assert.deepEqual(replied.map(r => r.type), ["assistant", "wrapUp", "assistant", "user"]);
+  assert.ok(replied[1]?.type === "wrapUp" && replied[1].answered);
+  // A progress sentence between the box and the closing words does not push the box above them.
+  const narrated = timelineItems({ state: "idle", items: [wrap, { ...assistant("nmsg:0", "Checking once more", []), key: "nmsg:0" }, assistant("closing", "Here is what I found", []), result] });
+  assert.deepEqual(narrated.map(r => r.type), ["assistant", "assistant", "wrapUp", "result"]);
+  // A Claude app transcript writes each block of the closing message as its own line: the box stays
+  // under all of them, and a later message still comes after it.
+  const blocks = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "A worker reported", [])] });
+  assert.deepEqual(blocks.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "And one more thing", "wrapUp", "A worker reported"]);
+  // A call between those blocks is the same message's work too.
+  const between = timelineItems({ state: "idle", items: [wrap, assistant("amsg_9:0", "Here is what I found", []), assistant("amsg_9:1", "", ["Bash"]), assistant("amsg_9:2", "And one more thing", []), assistant("amsg_10:0", "", ["Read"])] });
+  assert.deepEqual(between.map(r => r.type === "assistant" ? r.text : r.type), ["Here is what I found", "toolGroup", "And one more thing", "wrapUp", "toolGroup"]);
+  // A later turn's box replaces an earlier one's question.
+  const again = call("w2", "mcp__ccd_turn__wrap_up", { recap: "Fixed.", ask: "Ship it?", actions: [{ label: "Ship" }] });
+  const twice = timelineItems({ state: "idle", items: [wrap, assistant("closing", "Found it", []), again, assistant("closing2", "Fixed it", [])] });
+  assert.deepEqual(twice.map(r => r.type === "wrapUp" ? `box:${r.answered}` : r.type), ["assistant", "box:true", "assistant", "box:false"]);
   const recapOnly = timelineItems({ state: "idle", items: [call("x", "mcp__ccd_turn__wrap_up", { recap: "Done." }), assistant("y", "All set", [])] });
   assert.deepEqual(recapOnly.map(r => r.type), ["assistant"], "a box without a question is not drawn");
   const unreadable = timelineItems({ state: "idle", items: [{ ...call("z", "mcp__ccd_turn__wrap_up", {}), tools: [{ id: "z-0", name: "mcp__ccd_turn__wrap_up", summary: "", input: { preview: "{", blob: "b" } }] } as Item] });

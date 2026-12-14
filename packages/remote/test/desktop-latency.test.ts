@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Sessions } from "../src/sessions.ts";
 import { bridgeFixture, bridgeId, environmentSession, line, tick } from "./bridge-fixture.ts";
 import type { SessionEvent } from "../src/protocol.ts";
 
@@ -153,9 +155,101 @@ test("attached read-only desktop snapshots notify without polling and detach clo
   fs.appendFileSync(f.file, answer("tail-only"));
   changed();
   await until(() => events.some(e => e.kind === "assistant" && e.msg === "tail-only"));
-  assert.notEqual(f.sessions.log(bridgeId).epoch, before);
+  assert.equal(f.sessions.log(bridgeId).epoch, before, "an appended line extends the snapshot, it does not replace it");
   f.sessions.watchAttached(new Set());
   assert.equal(closed, 1);
+});
+
+test("a background worker that finishes while the parent transcript is unchanged reaches an attached phone under the same epoch", async t => {
+  const events: SessionEvent[] = [];
+  let changed = () => {};
+  const f = bridgeFixture(t, { registry: () => new Map(), watchTranscript: (_id, notify) => { changed = notify; return () => {}; }, onEvent: (_id, e) => events.push(e) });
+  const workers = path.join(path.dirname(f.file), bridgeId, "subagents");
+  fs.mkdirSync(workers, { recursive: true });
+  fs.writeFileSync(path.join(workers, "agent-bg.meta.json"), JSON.stringify({ toolUseId: "toolu_bg", model: "sol", description: "background worker" }));
+  const worker = path.join(workers, "agent-bg.jsonl");
+  fs.writeFileSync(worker, line({ isSidechain: true, type: "assistant", message: { model: "sol", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] } }));
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "launch", message: { model: "test", content: [{ type: "tool_use", id: "toolu_bg", name: "Agent", input: { description: "background worker", prompt: "go" } }] } }));
+  const log = f.sessions.log(bridgeId);
+  const epoch = log.epoch;
+  const subagentStatus = () => log.tail(1 << 20).events.filter(e => e.kind === "subagent").at(-1);
+  assert.equal(subagentStatus()?.kind === "subagent" && subagentStatus()!.status, "running");
+  f.sessions.watchAttached(new Set([bridgeId]));
+  // Something read the snapshot already (the session list does), so the poll below finds nothing new in the parent file.
+  await f.sessions.pollDesktop();
+  events.length = 0;
+  fs.appendFileSync(worker, line({ isSidechain: true, type: "assistant", message: { model: "sol", stop_reason: "end_turn", content: [{ type: "text", text: "finished" }] } }));
+  changed();
+  await until(() => events.some(e => e.kind === "subagent" && e.status === "done"));
+  assert.equal(f.sessions.log(bridgeId).epoch, epoch, "the snapshot was extended, not replaced");
+});
+
+test("a tail advance goes to cursors.json, not through the whole registry; a restart resumes from it unless the registry says otherwise", async t => {
+  const f = bridgeFixture(t, { watchTranscript: () => null });
+  await f.sessions.pollDesktop();
+  f.sessions.log(bridgeId); // the phone opening the session makes it a bridged record
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const host = path.join(f.root, "host");
+  const registry = path.join(host, "sessions.json");
+  const offsetOf = (dir: string, file = "sessions.json") => (JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as { transcriptOffset?: number }[])[0]?.transcriptOffset;
+  // The first advance may change the session's state, which is a registry write of its own; later ones only move the cursor.
+  fs.appendFileSync(f.file, answer("cursor-warm"));
+  f.sessions.tailUnwatched();
+  const started = offsetOf(host);
+  assert.equal(typeof started, "number");
+  fs.appendFileSync(f.file, answer("cursor-a"));
+  f.sessions.tailUnwatched();
+  fs.appendFileSync(f.file, answer("cursor-b"));
+  f.sessions.tailUnwatched();
+  const size = fs.statSync(f.file).size;
+  const mem = () => (f.sessions as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)!.transcriptOffset;
+  assert.equal(mem(), size, "the tail read both lines");
+  assert.equal(offsetOf(host), started, "the registry file was not rewritten for a tail advance");
+  // Shutdown writes what is pending; a new host over the same folder resumes from there.
+  f.sessions.shutdown();
+  const cursors = JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number; session: string; ino: number }>;
+  assert.deepEqual(cursors[bridgeId], { base: started, offset: size, session: bridgeId, ino: fs.statSync(f.file).ino }, "the cursor names the transcript it was read from");
+  const reopen = () => new Sessions({ dir: host, desktopProjects: path.join(f.root, "projects"), router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
+  const resumed = reopen();
+  assert.equal((resumed as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, size);
+  resumed.shutdown();
+  // A registry that was rewritten or edited since the cursor began (a different offset) outranks it.
+  const records = JSON.parse(fs.readFileSync(registry, "utf8")) as { transcriptOffset?: number }[];
+  records[0]!.transcriptOffset = 1;
+  fs.writeFileSync(registry, JSON.stringify(records));
+  const edited = reopen();
+  assert.equal((edited as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, 1);
+  edited.shutdown();
+});
+
+for (const change of ["session", "file"] as const) test(`a saved tail cursor is not used for another transcript (${change === "session" ? "the session /cleared in place to a new transcript" : "the transcript file was replaced"})`, async t => {
+  const f = bridgeFixture(t, { watchTranscript: () => null });
+  await f.sessions.pollDesktop();
+  f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const host = path.join(f.root, "host");
+  const registry = path.join(host, "sessions.json");
+  fs.appendFileSync(f.file, answer("cursor-warm"));
+  f.sessions.tailUnwatched();
+  fs.appendFileSync(f.file, answer("cursor-a"));
+  f.sessions.tailUnwatched();
+  const size = fs.statSync(f.file).size;
+  f.sessions.shutdown();
+  const records = JSON.parse(fs.readFileSync(registry, "utf8")) as { transcriptOffset?: number; sdkSessionId?: string }[];
+  const cursor = (JSON.parse(fs.readFileSync(path.join(host, "cursors.json"), "utf8")) as Record<string, { base: number; offset: number }>)[bridgeId]!;
+  assert.ok(cursor.offset > cursor.base && cursor.offset === size, "a cursor ahead of the registry was saved");
+  // Two /clears in place leave the registry at offset 0 again, the base an earlier cursor of the first new transcript also had.
+  if (change === "session") {
+    records[0]!.sdkSessionId = "99999999-9999-4999-8999-999999999999";
+    fs.writeFileSync(registry, JSON.stringify(records));
+  } else {
+    const copy = `${f.file}.copy`;
+    fs.writeFileSync(copy, fs.readFileSync(f.file));
+    fs.renameSync(copy, f.file);
+  }
+  const reopened = new Sessions({ dir: host, desktopProjects: path.join(f.root, "projects"), router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } }, permissions: f.permissions, queryFn: () => { throw new Error("unused"); }, onEvent() {}, onSessions() {} });
+  t.after(() => reopened.shutdown());
+  assert.equal((reopened as unknown as { records: Map<string, { transcriptOffset?: number }> }).records.get(bridgeId)?.transcriptOffset, cursor.base, "the registry's offset stands: the cursor was taken from another transcript");
 });
 
 test("an attached bridged session stays watched while its registry names no bridge; unattached ones wait for one", async t => {

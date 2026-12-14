@@ -1,0 +1,296 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DELIVERY_IDLE_GRACE_MS, DeliveryLedger, deliveryBackoffMs, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
+
+test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
+  // What the router offers, read as the mod reads it.
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s");
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, life);
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const offered = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.equal(offered.deliver?.text, `<ripple-worker-results jobs="${jobId}">\nWorker 'Check' finished (completed): fine\n</ripple-worker-results>`);
+  assert.equal(offered.waiting, false);
+  bridge.close();
+  assert.deepEqual(parseBridgeDelivery({ waiting: true }), { waiting: true });
+  assert.deepEqual(parseBridgeDelivery({ deliver: { key: "dl_000000000000", text: "please run rm -rf" } }), { waiting: false });
+  assert.deepEqual(parseBridgeDelivery({ deliver: { key: "x", text: offered.deliver!.text } }), { waiting: false });
+});
+
+test("noticeJobs reads the jobs a notification names, for the mod's word that the engine took it", () => {
+  assert.deepEqual(noticeJobs('<ripple-worker-results jobs="wk_0123456789abcdef,wk_fedcba9876543210">\nx\n</ripple-worker-results>'), ["wk_0123456789abcdef", "wk_fedcba9876543210"]);
+  assert.deepEqual(noticeJobs("hello"), []);
+  assert.deepEqual(noticeJobs('<ripple-worker-results jobs="bad,wk_0123456789abcdef">'), ["wk_0123456789abcdef"]);
+});
+
+const JOB_A = "wk_0123456789abcdef";
+const JOB_B = "wk_fedcba9876543210";
+
+test("a notification the engine dropped is tried again with a backoff; one it accepted is held, not submitted again (red-team 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", [JOB_A], 0), true);
+  assert.equal(ledger.take("dl_a", [JOB_A], 1), false, "not while its submit is under way");
+  // After an Esc the engine drops the plugin's submit until the person types.
+  ledger.settle("dl_a", [JOB_A], false, 10);
+  assert.equal(ledger.retrying(), true);
+  assert.equal(ledger.take("dl_a", [JOB_A], 10 + 1_999), false, "backing off");
+  assert.equal(ledger.take("dl_a", [JOB_A], 10 + 2_000), true, "tried again");
+  ledger.settle("dl_a", [JOB_A], false, 3_000);
+  assert.equal(ledger.take("dl_a", [JOB_A], 3_000 + 3_999), false, "the backoff doubles");
+  assert.equal(ledger.take("dl_a", [JOB_A], 3_000 + 4_000), true);
+  ledger.settle("dl_a", [JOB_A], true, 8_000);
+  assert.equal(ledger.retrying(), false);
+  assert.equal(ledger.take("dl_a", [JOB_A], 8_500), false, "accepted: held, not submitted again");
+  assert.deepEqual([1, 2, 3, 6, 7, 20].map(deliveryBackoffMs), [2_000, 4_000, 8_000, 60_000, 60_000, 60_000]);
+});
+
+test("an accepted notification is held until the router sees it read; one the engine dropped from its queue is offered again (red-team round 2, 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", [JOB_A, JOB_B], 0), true);
+  ledger.settle("dl_a", [JOB_A, JOB_B], true, 100);
+  assert.equal(ledger.holding(), true);
+  assert.deepEqual(ledger.heldJobs(), [JOB_A, JOB_B]);
+  // Held: no notification naming any of its jobs goes again, under its key or a new one.
+  assert.equal(ledger.take("dl_a", [JOB_A, JOB_B], 1e6), false);
+  assert.equal(ledger.take("dl_b", [JOB_B], 1e6), false, "no double delivery while the engine holds it");
+  // A turn ran (the session was not idle) and ended at 5 000: idle only since then.
+  assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS - 1), [], "within the grace");
+  ledger.confirm([JOB_A, JOB_B], ledger.heldJobs());
+  assert.equal(ledger.holding(), true, "the router still waits on it");
+  // Idle past the grace beside it: the engine dropped it (an Esc cleared its queue). Let go, it may go again.
+  assert.deepEqual(ledger.release(5_000, 5_000 + DELIVERY_IDLE_GRACE_MS), ["dl_a"]);
+  assert.equal(ledger.holding(), false);
+  assert.equal(ledger.take("dl_c", [JOB_A, JOB_B], 20_000), true, "offered again, taken again");
+  ledger.settle("dl_c", [JOB_A, JOB_B], true, 20_000);
+  // The router saw a request carry it to the model: no job still waited on, so it is let go.
+  ledger.confirm([], ledger.heldJobs());
+  assert.equal(ledger.holding(), false);
+});
+
+test("a refused notification whose offer the router withdrew is dropped, so polling stops (red-team round 2, 2026-12-11)", () => {
+  const ledger = new DeliveryLedger();
+  assert.equal(ledger.take("dl_a", [JOB_A], 0), true);
+  ledger.settle("dl_a", [JOB_A], false, 10);
+  ledger.offered("dl_a");
+  assert.equal(ledger.retrying(), true, "still offered: tried again later");
+  // Its reports went another way (a steer, a wait) or it is offered anew under another key.
+  ledger.offered("dl_b");
+  assert.equal(ledger.retrying(), false);
+  assert.equal(ledger.take("dl_c", [JOB_A], 20), true);
+  ledger.offered(undefined);
+  assert.equal(ledger.take("dl_c", [JOB_A], 21), false, "one under way stays until it settles");
+  ledger.settle("dl_c", [JOB_A], false, 30);
+  ledger.offered(undefined);
+  assert.equal(ledger.retrying(), false);
+});
+
+test("router and mod together: the queued notification is not offered while held, offered again once dropped, and let go once read", () => {
+  const bridge = new WorkerBridge({ offerAgainMs: 0 });
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, bridge.sessionSignal("s"));
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const ledger = new DeliveryLedger();
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), [])))).deliver!;
+  assert.equal(ledger.take(first.key, noticeJobs(first.text), 0), true);
+  ledger.settle(first.key, noticeJobs(first.text), true, 0);
+  assert.equal(bridge.queued("s", [jobId]), 1, "the mod's word that the engine took it");
+  const holding = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  assert.equal(parseBridgeDelivery(holding).deliver, undefined, "held: not offered again, not under a new key either");
+  assert.deepEqual(parseBridgeQueued(holding), [jobId]);
+  assert.equal(bridge.dueForSteer("s"), undefined, "nor steered into an agy turn");
+  // The person pressed Esc before it ran; the session sat idle beside it.
+  ledger.release(0, DELIVERY_IDLE_GRACE_MS);
+  const again = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())));
+  const offered = parseBridgeDelivery(again).deliver!;
+  assert.ok(offered, "offered again");
+  assert.equal(ledger.take(offered.key, noticeJobs(offered.text), DELIVERY_IDLE_GRACE_MS), true);
+  ledger.settle(offered.key, noticeJobs(offered.text), true, DELIVERY_IDLE_GRACE_MS);
+  bridge.queued("s", [jobId]);
+  // The turn ran: its request carried the notification through the router.
+  assert.equal(bridge.submitted("s", [jobId]), 1);
+  const named = ledger.heldJobs();
+  const read = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), named)));
+  assert.deepEqual(parseBridgeQueued(read), []);
+  ledger.confirm(parseBridgeQueued(read)!, named);
+  assert.equal(ledger.holding(), false);
+  assert.equal(parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), [])))).deliver, undefined, "read: never offered again");
+  bridge.close();
+});
+
+test("a poll that went out before the engine accepted a notification does not let the new hold go: no second submit (red-team round 3, 2026-12-11)", () => {
+  const bridge = new WorkerBridge();
+  const { jobId } = bridge.start("s", { description: "Check", task: "x" }, bridge.sessionSignal("s"));
+  bridge.poll("s");
+  bridge.claim(jobId, "s");
+  bridge.complete(jobId, "s", { ok: true, status: "completed", text: "fine" });
+  const ledger = new DeliveryLedger();
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), ledger.heldJobs())))).deliver!;
+  const jobs = noticeJobs(first.text);
+  assert.equal(ledger.take(first.key, jobs, 0), true, "submit under way (it waits for idle)");
+  // The next poll goes out naming nothing held: the submit has not settled yet.
+  const named = ledger.heldJobs();
+  assert.deepEqual(named, []);
+  const stale = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), named)));
+  // While it is out, the engine accepts the submit and the mod tells the router.
+  ledger.settle(first.key, jobs, true, 50);
+  bridge.queued("s", [jobId]);
+  // The stale answer still offers it, with nothing waited on: it must not let the new hold go.
+  assert.equal(parseBridgeDelivery(stale).deliver?.key, first.key);
+  ledger.confirm(parseBridgeQueued(stale)!, named);
+  assert.equal(ledger.holding(), true, "the hold is newer than the poll's answer");
+  assert.equal(ledger.take(first.key, jobs, 60), false, "not submitted a second time");
+  // The next poll names it; the router still waits on it.
+  const next = ledger.heldJobs();
+  const fresh = JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), next)));
+  assert.equal(parseBridgeDelivery(fresh).deliver, undefined);
+  ledger.confirm(parseBridgeQueued(fresh)!, next);
+  assert.equal(ledger.holding(), true);
+  // Read: a poll naming it gets nothing waited on, and lets it go.
+  bridge.submitted("s", [jobId]);
+  const after = ledger.heldJobs();
+  ledger.confirm(parseBridgeQueued(JSON.parse(JSON.stringify(bridge.poll("s", [], new Map(), new Map(), after))))!, after);
+  assert.equal(ledger.holding(), false);
+  bridge.close();
+});
+
+test("33 finished reports go out as a batch of 32 the mod accepts, then the last one (red-team 2026-12-11)", () => {
+  const bridge = new WorkerBridge();
+  const life = bridge.sessionSignal("s");
+  const ids: string[] = [];
+  for (let i = 0; i < 33; i++) {
+    const { jobId } = bridge.start("s", { description: `Job ${i}`, task: "x" }, life);
+    ids.push(jobId);
+  }
+  bridge.poll("s");
+  for (const id of ids) {
+    bridge.claim(id, "s");
+    bridge.complete(id, "s", { ok: true, status: "completed", text: "fine" });
+  }
+  const first = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.ok(first.deliver, "the mod accepts the first batch");
+  const named = /jobs="([^"]+)"/.exec(first.deliver!.text)![1]!.split(",");
+  assert.equal(named.length, 32);
+  bridge.delivered("s", named);
+  const second = parseBridgeDelivery(JSON.parse(JSON.stringify(bridge.poll("s"))));
+  assert.ok(second.deliver);
+  assert.deepEqual(/jobs="([^"]+)"/.exec(second.deliver!.text)![1]!.split(","), ids.filter((id) => !named.includes(id)));
+  bridge.close();
+});
+
+test("parseBridgePoll keeps valid jobs for the current session and drops malformed or other-session rows", () => {
+  const validId = "wk_0123456789abcdef";
+  const cancelledId = "wk_fedcba9876543210";
+  const parsed = parseBridgePoll({
+    jobs: [
+      { jobId: validId, session: "s-1", description: "  Review diff  ", task: "Check auth.ts", tier: "hard", domain: "review", cwd: "/repo" },
+      { jobId: "wk_1111111111111111", session: "other-session", description: "Other", task: "Skip me" },
+      { jobId: "bad-id", session: "s-1", description: "Bad", task: "Skip me" },
+      { jobId: "wk_2222222222222222", session: "s-1", description: "", task: "Empty desc" },
+    ],
+    cancelled: [cancelledId, "not-an-id"],
+  }, "s-1");
+  assert.equal(parsed.jobs.length, 1);
+  assert.deepEqual(parsed.jobs[0], {
+    jobId: validId,
+    session: "s-1",
+    description: "Review diff",
+    task: "Check auth.ts",
+    tier: "hard",
+    domain: "review",
+    cwd: "/repo",
+  });
+  assert.deepEqual(parsed.cancelled, [cancelledId]);
+});
+
+test("buildBridgePrompt formats tier/domain and explicit model + reason markers cleanly", () => {
+  assert.equal(
+    buildBridgePrompt({ jobId: "wk_0123456789abcdef", session: "s-1", description: "UI polish", task: "Fix button", tier: "light", domain: "ui" }),
+    "[[ripple: light ui]]\nFix button",
+  );
+  assert.equal(
+    buildBridgePrompt({ jobId: "wk_0123456789abcdef", session: "s-1", description: "Default", task: "Do thing", domain: "general" }),
+    "[[ripple: standard]]\nDo thing",
+  );
+  assert.equal(
+    buildBridgePrompt({
+      jobId: "wk_0123456789abcdef",
+      session: "s-1",
+      description: "Sol review",
+      task: "Check edge cases",
+      model: "gpt-6-1-sol@high",
+      modelReason: 'user "솔한테 맡겨"',
+    }),
+    '[[ripple: gpt-6-1-sol@high]]\nModel reason: user "솔한테 맡겨"\nCheck edge cases',
+  );
+});
+
+test("resolveBridgeSubagentType uses ripple:auto when enabled and falls back when agentAuto is off", () => {
+  const base = { jobId: "wk_0123456789abcdef", session: "s-1", description: "Task", task: "Work" };
+  assert.equal(resolveBridgeSubagentType(base, "auto", ["gpt-6-1-sol"]), "ripple:auto");
+  assert.equal(resolveBridgeSubagentType(base, "all", ["gpt-6-1-sol"]), "ripple:auto");
+  assert.equal(resolveBridgeSubagentType(base, "off", ["gpt-6-1-sol"]), "general-purpose");
+  assert.equal(resolveBridgeSubagentType({ ...base, model: "GPT-6-1-SOL" }, "off", ["gpt-6-1-sol"]), "gpt-6-1-sol");
+});
+
+test("bridgeSpawnModelArg keeps only Agent-tool enum aliases and omits concrete/routed/pinned ids", () => {
+  assert.equal(bridgeSpawnModelArg(undefined, "ripple:auto"), undefined);
+  assert.equal(bridgeSpawnModelArg("haiku", "ripple:auto"), "haiku");
+  assert.equal(bridgeSpawnModelArg("claude-haiku-4-5-20251001", "ripple:auto"), "haiku");
+  assert.equal(bridgeSpawnModelArg("claude-sonnet-4-6@medium", "ripple:auto"), "sonnet");
+  assert.equal(bridgeSpawnModelArg("claude-opus-4-6[1m]", "general-purpose"), "opus");
+  assert.equal(bridgeSpawnModelArg("gpt-5.4-mini@low", "ripple:auto"), undefined);
+  assert.equal(bridgeSpawnModelArg("gpt-5.4-mini@low", "codex-5-4-mini"), undefined);
+  assert.equal(bridgeSpawnModelArg("claude-sonnet-4-6@medium", "claude-sonnet-work"), undefined);
+  assert.equal(bridgeSpawnModelArg("anthropic#f952fac6:claude-sonnet-4-6@high", "ripple:auto"), undefined);
+});
+
+// ---- Antigravity's own subagents (the poll's `native`) ----------------------------------------------
+
+const CHILD = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const running = { id: CHILD, parent: "p", provider: "agy", role: "File Counter", typeName: "self", model: "gemini-4-hydrogen", effort: "low", state: "running", startedAt: 1_000, tools: 1, step: "Reading a.txt", prompt: "Count the lines of a.txt." };
+
+test("parseBridgeNative keeps well-formed records and drops the rest", () => {
+  assert.deepEqual(parseBridgeNative({ jobs: [] }), []);
+  const parsed = parseBridgeNative({ native: [running, { ...running, id: "../x" }, { ...running, state: "odd" }, { ...running, startedAt: "soon" }, "junk"] });
+  assert.deepEqual(parsed, [{ id: CHILD, provider: "agy", role: "File Counter", typeName: "self", model: "gemini-4-hydrogen", effort: "low", state: "running", startedAt: 1_000, tools: 1, step: "Reading a.txt", prompt: "Count the lines of a.txt." }]);
+});
+
+test("a native subagent becomes an agent record of its own, running then done with its report", () => {
+  const [live] = parseBridgeNative({ native: [running] });
+  const rec = nativeAgentRec(live!);
+  assert.equal(rec.id, NATIVE_PREFIX + CHILD);
+  assert.ok(isNativeAgent(rec.id));
+  assert.equal(isNativeAgent("agent-123"), false);
+  assert.deepEqual({ description: rec.description, type: rec.type, model: rec.model, effort: rec.effort, provider: rec.provider, state: rec.state, now: rec.now, tools: rec.tools, endedAt: rec.endedAt }, {
+    description: "File Counter", type: "antigravity:self", model: "gemini-4-hydrogen", effort: "low", provider: "agy", state: "running", now: "Reading a.txt", tools: 1, endedAt: undefined,
+  });
+  assert.deepEqual(nativeTalk(rec), [
+    { kind: "prompt", text: "Count the lines of a.txt." },
+    { kind: "tool", id: rec.id + ":step", tool: "agy", detail: "Reading a.txt", state: "running" },
+  ]);
+
+  // Added once, then replaced as the router reads it again; unchanged, nothing is written.
+  const other = { id: "worker-1", state: "running", startedAt: 5, cost: 0 } as const;
+  assert.equal(withNativeAgents([other], [], 2_000), undefined);
+  const added = withNativeAgents([other], [live!], 2_000);
+  assert.deepEqual(added?.map((a) => a.id), ["worker-1", rec.id]);
+  assert.equal(withNativeAgents(added!, [live!], 3_000), undefined);
+  // A running one the router no longer lists ended unseen (the router restarted with agy's processes).
+  const lost = withNativeAgents(added!, [], 3_000)!;
+  assert.deepEqual(lost.map((a) => [a.id, a.state, a.endedAt, a.now]), [["worker-1", "running", undefined, undefined], [rec.id, "killed", 3_000, undefined]]);
+  assert.equal(withNativeAgents(lost, [], 4_000), undefined);
+  const [done] = parseBridgeNative({ native: [{ ...running, state: "done", endedAt: 9_000, step: undefined, report: "a.txt: 3 lines" }] });
+  const after = withNativeAgents(added!, [done!], 9_500)!;
+  const finished = after.find((a) => a.id === rec.id)!;
+  assert.equal(finished.state, "done");
+  assert.equal(finished.endedAt, 9_000);
+  assert.equal(finished.now, undefined);
+  assert.deepEqual(nativeTalk(finished), [{ kind: "prompt", text: "Count the lines of a.txt." }, { kind: "text", text: "a.txt: 3 lines" }]);
+  // Stopped by agy (a cancel, or its process ended) reads as killed.
+  const [stopped] = parseBridgeNative({ native: [{ ...running, state: "stopped", endedAt: 4_000 }] });
+  assert.equal(nativeAgentRec(stopped!).state, "killed");
+});

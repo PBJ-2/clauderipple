@@ -2,6 +2,7 @@
 // it over CONNECT/TLS, tag the request log GOOGLE, and refuse a `thread: continue` the way the other
 // threadless providers do (§4d). Drives the real proxy, the way Claude Code reaches it.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -19,6 +21,7 @@ import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
 import { saveGoogleAccount } from "../src/providers/google/accounts.ts";
 import { PRESETS } from "../src/presets.ts";
+import { agyEnvironmentNames } from "../src/providers/google/acp-session.ts";
 
 function freePort(): Promise<number> {
   return new Promise((resolve) => {
@@ -30,7 +33,7 @@ function freePort(): Promise<number> {
   });
 }
 
-type Rig = { health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => string; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
+type Rig = { config: Config; proxy: () => Proxy; restart: () => Promise<void>; health: () => ReturnType<Proxy["credentialHealth"]>; home: string; logs: () => Promise<string>; send: (body: unknown, path?: string) => Promise<{ status: number; headers: string; body: string }>; records: () => RequestRecord[]; stop: () => Promise<void>; seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] };
 
 /** What the fake upstream answers: fixed, or decided per request (1-based) — a credential differs per key. */
 type Reply = { status: number; body: string; headers?: Record<string, string> };
@@ -41,6 +44,7 @@ type RigOptions = {
   /** Which google wire the test drives: a native `google` provider, or OpenCode's folded `google` model. */
   argon?: "google" | "opencode";
   reply?: (n: number, headers: http.IncomingHttpHeaders) => Reply | undefined;
+  acpFallback?: boolean;
   provider?: (url: string) => Config["providers"][string];
   /** Several keys on the OpenCode provider, in configured order; `headers` mirrors the first. */
   credentials?: { id: string; label?: string; headers: Record<string, string> }[];
@@ -105,8 +109,12 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     aliases: {},
   };
   if (options.provider) cfg.providers = { google: options.provider(`http://127.0.0.1:${upstreamPort}`) };
+  if (options.acpFallback) {
+    cfg.providers.backup = { type: "google", auth: "api-key", apiKey: "test-key", url: `http://127.0.0.1:${upstreamPort}`, models: [{ id: "gemini-backup" }] };
+    cfg.routes["claude-opus-4-8"] = { provider: "google", model: "gemini-acp", fallbacks: [{ provider: "backup", model: "gemini-backup" }] };
+  }
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
-  const proxy = new Proxy({
+  const makeProxy = () => new Proxy({
     config: () => cfg,
     log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
     certs: new CertStore(home),
@@ -115,6 +123,7 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     requests,
     agentDir: path.join(home, "agents"),
   });
+  let proxy = makeProxy();
   await proxy.listen();
   if (promptRefusal) {
     const originalFetch = globalThis.fetch;
@@ -177,15 +186,18 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
 
   return {
     home,
+    config: cfg,
+    proxy: () => proxy,
+    restart: async () => { await proxy.close(); proxy = makeProxy(); await proxy.listen(); },
     health: () => proxy.credentialHealth(),
-    logs: () => fs.readFileSync(path.join(home, "router.log"), "utf8"),
+    logs: () => readLogged(path.join(home, "router.log")),
     send,
     records: () => requests.list(20),
     seen,
     stop: async () => {
-      proxy.close();
+      await proxy.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }
@@ -319,11 +331,11 @@ test("a spent key on the google wire retries the next key before anything is wri
     assert.deepEqual(r.seen.map((row) => row.headers.authorization), [undefined, undefined], "the key is sent once, on the wire's own header");
     const record = r.records().find((row) => row.kind === "messages" && row.ok)!;
     assert.equal(record.credential, "서브 1", "the record names the key that answered, not the one it started on");
-    const logs = r.logs();
+    const logs = await r.logs();
     assert.match(logs, /KEY opencode-go credential=메인 .* reason=configured-order candidates=\[메인:ready, 서브 1:ready\]/);
     assert.match(logs, /RETRY opencode-go: 메인 answered 429, trying 서브 1/);
     assert.match(logs, /KEY opencode-go credential=서브 1 .* reason=retry candidates=\[메인:cooling, 서브 1:ready\]/, "the spent key is rested");
-    for (const text of [logs, fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) assert.doesNotMatch(text, /key-(?:main|sub)/);
+    for (const text of [logs, await readLogged(path.join(r.home, "requests.jsonl"))]) assert.doesNotMatch(text, /key-(?:main|sub)/);
 
     // The conversation's next turn stays on the key that answered.
     assert.equal((await r.send(turn)).status, 200);
@@ -356,7 +368,7 @@ for (const stream of [true, false]) {
       assert.equal(result.status, stream ? 200 : 429);
       assert.match(result.body, /rate_limit_error/);
       assert.equal(r.seen.length, 2, "a committed error must not rotate again");
-      for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+      for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
         for (const secret of secrets) assert.ok(!text.includes(secret), `leaked ${secret}`);
       }
       assert.equal(r.records()[0]!.ok, false);
@@ -376,7 +388,7 @@ test("single-key Google stream errors are redacted without changing outbound aut
     assert.equal(r.seen[0]!.headers["x-goog-api-key"], "synthetic-single-key");
     assert.equal(r.seen[0]!.headers.authorization, "Bearer synthetic-extra-auth", "same headers as before pooling");
     assert.equal(r.seen[0]!.headers["x-vendor"], "keep");
-    for (const text of [result.body, r.logs(), JSON.stringify(r.records())]) {
+    for (const text of [result.body, await r.logs(), JSON.stringify(r.records())]) {
       assert.ok(!text.includes("synthetic-single-key"));
       assert.ok(!text.includes("synthetic-extra-auth"));
     }
@@ -393,8 +405,8 @@ test("Google header-parser exceptions and retry diagnostics redact all attempted
     const result = await r.send(poolTurn);
     assert.equal(result.status, 502);
     assert.equal(r.seen.length, 1);
-    assert.match(r.logs(), /retrying/);
-    for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+    assert.match(await r.logs(), /retrying/);
+    for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
       for (const secret of [poolKeys[0]!, invalid, invalid.replace(/\s+/g, " "), JSON.stringify(invalid).slice(1, -1)]) assert.ok(!text.includes(secret));
     }
   } finally { await r.stop(); }
@@ -444,7 +456,7 @@ test("a final Google HTTP error redacts all attempted and provider credentials (
     const result = await r.send(poolTurn);
     assert.equal(result.status, 429);
     assert.equal(r.seen.length, 2);
-    for (const text of [result.body, r.logs(), fs.readFileSync(path.join(r.home, "requests.jsonl"), "utf8")]) {
+    for (const text of [result.body, await r.logs(), await readLogged(path.join(r.home, "requests.jsonl"))]) {
       for (const secret of secrets) assert.ok(!text.includes(secret));
     }
   } finally { await r.stop(); }
@@ -528,4 +540,187 @@ test("a thread: continue to a google provider is refused 400, not forwarded", as
   } finally {
     await r.stop();
   }
+});
+
+// The `antigravity-acp` route is retired (ARCHITECTURE §4d-iv): the proxy declines every turn on it
+// before the adapter is asked (proxy-antigravity-agent.test.ts), so what remains here is its probe,
+// status and on-disk housekeeping, which still run.
+function installTestAgy(t: import("node:test").TestContext) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-fake-agy-"));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  const fixture = new URL("./fixtures/agy-acp.mjs", import.meta.url);
+  const env = (key: string, value: string) => {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  };
+  // agy receives an allow-listed environment; the fake one also reads the test's own switches.
+  const passed = ["RIPPLE_TEST_AGY_REQUIRE_LOGIN", "RIPPLE_TEST_AGY_STALL", "RIPPLE_TEST_AGY_WINDOWS", ...(process.platform === "win32" ? ["NODE_OPTIONS"] : [])];
+  agyEnvironmentNames.push(...passed);
+  t.after(() => { for (const name of passed) agyEnvironmentNames.splice(agyEnvironmentNames.lastIndexOf(name), 1); });
+  if (process.platform === "win32") {
+    // Exercise the native executable and the installer's path with a stale PATH.
+    const dir = path.join(bin, "agy", "bin");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(process.execPath, path.join(dir, "agy.exe"));
+    env("LOCALAPPDATA", bin);
+    env("PATH", path.dirname(process.execPath));
+    env("NODE_OPTIONS", `--import=${fixture.href}`);
+  } else {
+    const exe = path.join(bin, "agy");
+    fs.copyFileSync(fileURLToPath(fixture), exe);
+    fs.chmodSync(exe, 0o700);
+    env("PATH", bin + path.delimiter + process.env.PATH);
+  }
+}
+
+test("Antigravity ACP probe gives each model the context window agy reports, and the known table where agy reports none", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const old = process.env.RIPPLE_TEST_AGY_WINDOWS;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_WINDOWS; else process.env.RIPPLE_TEST_AGY_WINDOWS = old; });
+  const windows = async (mode: string) => {
+    process.env.RIPPLE_TEST_AGY_WINDOWS = mode;
+    const probe = await probeAcp();
+    assert.equal(probe.ok, true, probe.error);
+    return Object.fromEntries(probe.models.map(m => [m.id, m.contextWindow]));
+  };
+  // A size agy reports applies from that model on; an unchanged size is not reported again.
+  assert.deepEqual(await windows("report"), {
+    "gemini-4-neon": 1_048_576, "gemini-4-hydrogen": 1_048_576, "claude-opus-5-5": 1_000_000, "claude-sonnet-5-5": 1_000_000, mystery: 777_000,
+  });
+  // An agy that reports nothing: only ids the known-model table has get a window, none is invented.
+  assert.deepEqual(await windows("silent"), {
+    "gemini-4-neon": undefined, "gemini-4-hydrogen": 1_048_576, "claude-opus-5-5": undefined, "claude-sonnet-5-5": undefined, mystery: undefined,
+  });
+});
+
+test("ACP tool handoff accepts only the current bridge's declared tools and restores long names", async t => {
+  const { openToolBridge } = await import("../src/providers/google/acp-tools.ts");
+  const name = "lookup_" + "a".repeat(56);
+  const pending = Promise.withResolvers<import("../src/providers/google/acp-tools.ts").ClientToolCall>();
+  const bridge = await openToolBridge([{ name, description: "Lookup", parametersJsonSchema: { type: "object" } }], pending.resolve);
+  t.after(() => bridge.close());
+  const rpc = (method: string, params: unknown = {}) => fetch(bridge.mcp.url, {
+    method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  assert.equal((await fetch(bridge.mcp.url + "wrong")).status, 403);
+  const list = await (await rpc("tools/list")).json() as { result: { tools: { name: string }[] } };
+  const wire = list.result.tools[0]!.name;
+  assert.ok(("mcp_client_" + wire).length <= 64);
+  assert.ok(bridge.allows("Run mcp_client_" + wire));
+  assert.equal(bridge.allows("Run mcp_client_absent"), false);
+  const invalid = await (await rpc("tools/call", { name: "absent" })).json() as { error: { code: number } };
+  assert.equal(invalid.error.code, -32602);
+  const waiting = rpc("tools/call", { name: wire, arguments: { key: "123" } });
+  const call = await pending.promise;
+  assert.equal(call.name, name);
+  assert.deepEqual(call.args, { key: "123" });
+  assert.ok(call.reply({ type: "tool_result", tool_use_id: "t", is_error: true, content: "lookup failed" }));
+  assert.deepEqual(((await (await waiting).json()) as { result: unknown }).result, { isError: true, content: [{ type: "text", text: "lookup failed" }] });
+});
+
+test("the polled ACP status answers at once while agy stalls on startup, and refreshes in the background", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  const started = Date.now();
+  const before = peekAcp(true);
+  assert.ok(Date.now() - started < 1_000, "the status poll did not wait for the stalled probe");
+  assert.equal(typeof before.ok, "boolean");
+  await new Promise(r => setTimeout(r, 300));
+  const pending = probeAcp(true); // joins the background probe still held by the stalled CLI
+  assert.equal(peekAcp().ok, before.ok, "still the last known state while the probe is held");
+  fs.rmSync(stall);
+  const after = await pending;
+  assert.equal(after.ok, true, after.error);
+  assert.equal(peekAcp().ok, true);
+});
+
+test("an ACP success past its TTL reads as checking, not usable, while it is checked again", { timeout: 20_000 }, async t => {
+  installTestAgy(t);
+  const { peekAcp, probeAcp } = await import("../src/providers/google/acp-session.ts");
+  assert.equal((await probeAcp(true)).ok, true);
+  assert.equal(peekAcp().ok, true);
+  const stall = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-agy-stall-")), "stall");
+  t.after(() => fs.rmSync(path.dirname(stall), { recursive: true, force: true }));
+  fs.writeFileSync(stall, "");
+  const old = process.env.RIPPLE_TEST_AGY_STALL;
+  process.env.RIPPLE_TEST_AGY_STALL = stall;
+  t.after(() => { if (old === undefined) delete process.env.RIPPLE_TEST_AGY_STALL; else process.env.RIPPLE_TEST_AGY_STALL = old; });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+  const stale = peekAcp();
+  assert.equal(stale.ok, false, "a minute-old success is not a current one");
+  assert.equal(stale.checking, true);
+  assert.equal(stale.auth, "checking");
+  const pending = probeAcp(true);
+  fs.rmSync(stall);
+  assert.equal((await pending).ok, true);
+  assert.deepEqual([peekAcp().ok, peekAcp().checking], [true, undefined]);
+});
+
+test("ACP system instructions are written owner-only", { skip: process.platform === "win32" && "POSIX modes" }, async t => {
+  const { createWorkspace, removeWorkspace } = await import("../src/providers/google/acp-session.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-mode-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const cwd = await createWorkspace("secret system instructions", root);
+  t.after(() => removeWorkspace(cwd));
+  const dir = path.join(cwd, ".agents", "agents", "clauderipple");
+  assert.equal(fs.statSync(path.join(dir, "agent.md")).mode & 0o777, 0o600);
+  for (const d of [cwd, path.join(cwd, ".agents"), path.join(cwd, ".agents", "agents"), dir]) assert.equal(fs.statSync(d).mode & 0o077, 0, d);
+});
+
+test("ACP checkpoints expire after their bounded lifetime", async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-acp-ttl-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const fresh = save("a", Date.now());
+  const old = save("b", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  // A checkpoint from before `at` existed is dated by its file.
+  const legacy = path.join(root, "workspace-c");
+  fs.mkdirSync(legacy);
+  const marker = path.join(legacy, `.ripple-${"c".repeat(64)}.json`);
+  fs.writeFileSync(marker, JSON.stringify({ key: "c".repeat(64), sessionId: "c" }));
+  const past = new Date(Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  fs.utimesSync(marker, past, past);
+  const saved = store.read();
+  assert.deepEqual([...saved.keys()], [fresh]);
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(legacy), false);
+});
+
+test("a start expires the checkpoints of a configured ACP provider nobody uses", { timeout: 20_000 }, async t => {
+  const { AcpCheckpoints, CHECKPOINT_MAX_AGE_MS } = await import("../src/providers/google/acp-checkpoints.ts");
+  const { acpSessionsDirectory } = await import("../src/providers/google/acp-conversations.ts");
+  const r = await rig({ provider: () => ({ type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] }) });
+  t.after(() => r.stop());
+  const root = acpSessionsDirectory(r.home, "google");
+  fs.mkdirSync(root, { recursive: true });
+  const store = new AcpCheckpoints(root);
+  const save = (name: string, at?: number) => {
+    const cwd = path.join(root, `workspace-${name}`);
+    fs.mkdirSync(cwd);
+    if (at !== undefined) store.save(cwd, { key: name.repeat(64).slice(0, 64), sessionId: name, at });
+    return cwd;
+  };
+  const old = save("a", Date.now() - CHECKPOINT_MAX_AGE_MS - 60_000);
+  const fresh = save("b", Date.now());
+  const active = save("c"); // no checkpoint: a worker may be using it
+  await r.restart();
+  for (let i = 0; i < 40 && fs.existsSync(old); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fs.existsSync(old), false, "the expired checkpoint and its agent file are gone");
+  assert.equal(fs.existsSync(fresh), true);
+  assert.equal(fs.existsSync(active), true);
 });

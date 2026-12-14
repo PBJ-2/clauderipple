@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { BridgeClient, bridgeCreateNotCreated, decodeSse } from "../src/bridge-client.ts";
+import { BridgeClient, bridgeCreateNotCreated, decodeSse, reconnectDelay } from "../src/bridge-client.ts";
 import type { InputBlock } from "../src/images.ts";
 
 const auth = () => ({ accessToken: "secret-not-for-phone", organizationUuid: "org", expiresAt: Date.now() + 60_000 });
@@ -134,6 +134,47 @@ test("stream reconnects from applied sequence and drops repeated durable events"
   assert.deepEqual(sequences, [4, 5]);
   assert.ok(urls[1]?.endsWith("from_sequence_num=3"), "starts at the newest event, not 0");
   assert.ok(urls[2]?.endsWith("from_sequence_num=4"));
+});
+
+test("stream reconnect waits back off with each failure, share the outage, and are jittered", async () => {
+  const low = () => 0, high = () => 1;
+  // One stream's own failures: 1 s, 2 s, 4 s ... up to 30 s, each between half and all of it.
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 9].map(failures => reconnectDelay(failures, 0, high)), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  assert.deepEqual([0, 1, 2, 5].map(failures => reconnectDelay(failures, 0, low)), [500, 1000, 2000, 15000]);
+  // A stream that joins late in an outage does not start again at 1 s: it waits at least half the outage so far.
+  assert.equal(reconnectDelay(0, 20_000, high), 10_000);
+  assert.equal(reconnectDelay(0, 600_000, high), 30_000);
+  // Streams that dropped together do not return together.
+  const seen = new Set([0, 0.2, 0.5, 0.9].map(r => reconnectDelay(3, 0, () => r)));
+  assert.equal(seen.size, 4);
+  for (const wait of seen) assert.ok(wait >= 4000 && wait <= 8000);
+});
+
+test("a stream that keeps failing to connect pauses longer each time; two streams share the outage", async () => {
+  let clock = 1_000_000;
+  const pauses: number[] = [];
+  let attempts = 0;
+  const abort = new AbortController();
+  const client = new BridgeClient({ auth, random: () => 1, now: () => clock,
+    // Each pause is recorded and the clock moves by it, so the outage ages as it would.
+    sleep: async ms => { pauses.push(ms); clock += ms; if (pauses.length === 5) abort.abort(); },
+    fetch: async url => {
+      if (String(url).includes("sort_order=desc")) return Response.json({ data: [{ sequence_num: "3" }] });
+      attempts++;
+      throw new TypeError("fetch failed");
+    } });
+  await client.stream("a", abort.signal, () => {});
+  // 1 s, 2 s, 4 s, 8 s, then the 16 s step: nothing waits a flat 1 s any more.
+  assert.deepEqual(pauses, [1000, 2000, 4000, 8000, 16000]);
+  assert.equal(attempts, 5);
+  // Another stream of the same client, joining while the outage runs, does not start over at 1 s.
+  pauses.length = 0;
+  const second = new AbortController();
+  const joined = new BridgeClient({ auth, random: () => 1, now: () => clock, sleep: async ms => { pauses.push(ms); second.abort(); },
+    fetch: async url => { if (String(url).includes("sort_order=desc")) return Response.json({ data: [{ sequence_num: "3" }] }); throw new TypeError("fetch failed"); } });
+  (joined as unknown as { outageSince: number }).outageSince = clock - 20_000;
+  await joined.stream("b", second.signal, () => {});
+  assert.deepEqual(pauses, [10_000]);
 });
 
 test("stream HTTP auth refusal is terminal", async () => {

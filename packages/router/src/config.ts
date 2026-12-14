@@ -24,6 +24,12 @@ export type ProviderModel = {
   /** The model's context window, as the vendor's `/models` reported it (`context_length`). */
   contextWindow?: number;
   /**
+   * The most output tokens one answer may have, as the vendor's model list reported it (`max_tokens`
+   * in Anthropic's `GET /v1/models`). The OpenAI ingress uses it as the ceiling when a Codex request
+   * leaves `max_output_tokens` out; absent on a provider saved before it was recorded.
+   */
+  maxOutputTokens?: number;
+  /**
    * The protocol this model speaks, when it is not the provider's own.
    *
    * One subscription can serve several on one key and one catalog: OpenCode Go answers Responses,
@@ -178,7 +184,8 @@ export type GoogleProvider = ProviderLabel & {
    * is against Google's terms — the backend returns that warning to the GUI and the CLI prints it.
    */
   type: "google";
-  auth: "api-key" | "antigravity";
+  /** antigravity-acp uses the local agy CLI and its own login. */
+  auth: "api-key" | "antigravity" | "antigravity-acp";
   /** AI Studio API key. Required for `api-key` unless GEMINI_API_KEY or GOOGLE_API_KEY is set. Never logged. */
   apiKey?: string;
   /** Override the API base (default https://generativelanguage.googleapis.com). */
@@ -254,7 +261,61 @@ export type GrokProvider = ProviderLabel & {
   limits?: boolean;
 };
 
-export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider;
+export type AntigravityCliProvider = ProviderLabel & {
+  /**
+   * The Antigravity agent (ARCHITECTURE §4d-iii): the main session's and subagents' turns are user
+   * messages to the unmodified Antigravity agent over `agy acp` — its own prompt, agent loop and tools,
+   * in the session's working directory — answered as streamed text. Not a model wire. The CLI keeps
+   * its own sign-in; nothing here holds a credential.
+   */
+  type: "antigravity-cli";
+  /** The `agy` binary. Default: PATH, then ~/.local/bin, ~/.gemini/bin (and %LOCALAPPDATA%\agy\bin on Windows). */
+  cli?: string;
+  /**
+   * The probe fills this from the agent's model selector, each as `agy-<agy's id>` so it never shares
+   * an id with another route, with agy's context window and thought levels.
+   */
+  models?: ProviderModel[];
+  /**
+   * Allow agy's own subagents (`invoke_subagent`, its orchestrator models' way of working). Off (the
+   * default, anything but `true`): the router's guard refuses them and agy is told to delegate through
+   * the person's workers. On: no guard, agy is told its own are allowed but the person's workers come
+   * first, and each one it starts is listed in the mod's agents panel (ARCHITECTURE §4d-iii "Native subagents").
+   */
+  nativeSubagents?: boolean;
+  /**
+   * Offer agy the person's Claude skills: `~/.claude/skills`, the session folder's `.claude/skills` and
+   * the skills of the plugins enabled in Claude Code, which agy lists by name and description and
+   * reads when it uses one (ARCHITECTURE §4d-iii "Claude skills"). On unless exactly `false`.
+   */
+  claudeSkills?: boolean;
+};
+
+export type CommandCodeProvider = ProviderLabel & {
+  type: "command-code";
+  /**
+   * How requests reach Command Code (ARCHITECTURE §4f):
+   * - `"provider"` (default): documented Provider API (`/provider/v1/...`) with a Studio API key (`apiKey` or `COMMAND_CODE_API_KEY`).
+   * - `"api"` (opt-in): direct `/alpha/generate` transport with the CLI key `commandcode login` saved in ~/.commandcode/auth.json.
+   * - `"cli"` (opt-in): spawns `commandcode -p` per request with a mod.
+   */
+  transport?: "provider" | "api" | "cli";
+  /** Studio API key for the `"provider"` transport (optional if COMMAND_CODE_API_KEY is set). Never logged. */
+  apiKey?: string;
+  /** API base URL. Defaults to https://api.commandcode.ai. */
+  url?: string;
+  /** Official Command Code executable: model list, version header, and the `cli` transport. Set an absolute path for a background service. */
+  cli?: string;
+  /** Read the plan's five-hour, weekly and monthly usage for the limits row (default true). */
+  limits?: boolean;
+  /** Prefix the system prompt with a one-line identity so the model knows what it is. Default true. */
+  identity?: boolean;
+  /** Fixed text appended to the system prompt. Must stay constant across turns or the prompt cache breaks. */
+  instructionsAppend?: string;
+  models?: ProviderModel[];
+};
+
+export type Provider = AnthropicCompatibleProvider | ChatGptProvider | OpenAiCompatibleProvider | GoogleProvider | AnthropicProvider | GrokProvider | CommandCodeProvider | AntigravityCliProvider;
 
 /**
  * A provider's Fast switches as two plain booleans.
@@ -327,6 +388,8 @@ function googleKeyed(headers: Record<string, string>): Record<string, string> {
  * ordinary path pays for this.
  */
 export function providerFor(provider: Provider, model: string | undefined): Provider {
+  if (provider.type === "google" && provider.auth === "antigravity-acp") return provider;
+  if (provider.type === "command-code") return provider;
   if (!model || !("models" in provider) || !provider.models) return provider;
   const entry = provider.models.find((m) => m.id === model)
     ?? provider.models.find((m) => m.id.replace(/-\d{8}$/, "") === model.replace(/-\d{8}$/, ""));
@@ -716,7 +779,7 @@ export function headerValueProblem(value: string): string | null {
 }
 
 /** Named once because three provider kinds report it, and a drifting copy would describe the wrong shape. */
-const MODELS_SHAPE = 'models must be entries with a string id and optional name, effortLevels, url, wire ("chat" | "responses" | "anthropic" | "google") and authHeader ("x-api-key" | "authorization-bearer")';
+const MODELS_SHAPE = 'models must be entries with a string id and optional name, effortLevels, maxOutputTokens (a positive number), url, wire ("chat" | "responses" | "anthropic" | "google") and authHeader ("x-api-key" | "authorization-bearer")';
 
 function validModels(models: unknown): boolean {
   return Array.isArray(models) && models.every((model) => {
@@ -725,6 +788,7 @@ function validModels(models: unknown): boolean {
     if (typeof m.id !== "string") return false;
     if (m.name !== undefined && typeof m.name !== "string") return false;
     if (m.effortLevels !== undefined && (!Array.isArray(m.effortLevels) || m.effortLevels.some((level) => typeof level !== "string"))) return false;
+    if (m.maxOutputTokens !== undefined && !(typeof m.maxOutputTokens === "number" && Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens > 0)) return false;
     // A model's own wire, endpoint and auth convention: wrong here and the request goes out in the
     // wrong shape to the wrong path, which reads as a provider that rejects a working key.
     if (m.wire !== undefined && m.wire !== "chat" && m.wire !== "responses" && m.wire !== "anthropic" && m.wire !== "google") return false;
@@ -981,7 +1045,7 @@ export function validate(c: Config): string[] {
         errors.push(`provider ${name}: caps must contain effortLevels?: string[], reasoning?: "effort"|"none"`);
       }
     } else if (p.type === "google") {
-      if (p.auth !== "api-key" && p.auth !== "antigravity") errors.push(`provider ${name}: auth must be "api-key" or "antigravity"`);
+      if (!["api-key", "antigravity", "antigravity-acp"].includes(p.auth)) errors.push(`provider ${name}: auth must be "api-key", "antigravity" or "antigravity-acp"`);
       // The api-key is required, but a key may also come from the environment. The router, not the
       // GUI save, is where that is settled — so this only refuses a key of the wrong type.
       if (p.apiKey !== undefined && typeof p.apiKey !== "string") errors.push(`provider ${name}: apiKey must be a string`);
@@ -1003,6 +1067,25 @@ export function validate(c: Config): string[] {
       if (p.models !== undefined && !validModels(p.models)) {
         errors.push(`provider ${name}: ${MODELS_SHAPE}`);
       }
+    } else if (p.type === "command-code") {
+      if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli.trim())) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.transport !== undefined && p.transport !== "provider" && p.transport !== "api" && p.transport !== "cli") {
+        errors.push(`provider ${name}: transport must be "provider", "api" or "cli"`);
+      }
+      if (p.apiKey !== undefined) {
+        if (typeof p.apiKey !== "string") errors.push(`provider ${name}: apiKey must be a string`);
+        else if (p.apiKey.trim()) {
+          const problem = headerValueProblem(p.apiKey.trim());
+          if (problem) errors.push(`provider ${name}: apiKey cannot be sent as a header: ${problem}`);
+        }
+      }
+      if (p.url !== undefined && (typeof p.url !== "string" || !/^https?:\/\//.test(p.url))) errors.push(`provider ${name}: url must start with http:// or https://`);
+      if (p.models !== undefined) {
+        if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
+        else if (p.models.some((m) => (m.wire !== undefined && m.wire !== "chat" && m.wire !== "responses" && m.wire !== "anthropic") || m.url !== undefined || m.authHeader !== undefined)) {
+          errors.push(`provider ${name}: a command-code model cannot set url, authHeader or wire "google"`);
+        }
+      }
     } else if (p.type === "grok") {
       for (const field of ["home", "cli", "clientVersion"] as const) {
         if (p[field] !== undefined && (typeof p[field] !== "string" || !p[field])) errors.push(`provider ${name}: ${field} must be a non-empty string`);
@@ -1017,6 +1100,17 @@ export function validate(c: Config): string[] {
         // provider, which would go out without the session headers this one exists to add.
         else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
           errors.push(`provider ${name}: a grok model cannot set wire, url or authHeader`);
+        }
+      }
+    } else if (p.type === "antigravity-cli") {
+      if (p.cli !== undefined && (typeof p.cli !== "string" || !p.cli)) errors.push(`provider ${name}: cli must be a non-empty string`);
+      if (p.nativeSubagents !== undefined && typeof p.nativeSubagents !== "boolean") errors.push(`provider ${name}: nativeSubagents must be true or false`);
+      if (p.claudeSkills !== undefined && typeof p.claudeSkills !== "boolean") errors.push(`provider ${name}: claudeSkills must be true or false`);
+      if (p.models !== undefined) {
+        if (!validModels(p.models)) errors.push(`provider ${name}: ${MODELS_SHAPE}`);
+        // `providerFor` would turn such a model into a model wire, and this provider has none.
+        else if (p.models.some((m) => m.wire !== undefined || m.url !== undefined || m.authHeader !== undefined)) {
+          errors.push(`provider ${name}: an antigravity-cli model cannot set wire, url or authHeader`);
         }
       }
     } else {

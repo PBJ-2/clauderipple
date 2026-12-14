@@ -10,7 +10,7 @@ const script = path.resolve(import.meta.dirname, "../../scripts/sync-mod.mts");
 
 function fixture(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sync-mod-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const home = path.join(dir, "home");
   const dest = path.join(home, ".clauderipple", "mod");
   fs.mkdirSync(dest, { recursive: true });

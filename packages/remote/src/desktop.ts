@@ -9,14 +9,16 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { deliveredFiles, EventLog, imageBlobId } from "./eventlog.ts";
 import { creationDateToFileTime, parseFileTime, processCommands, processSnapshot, sameFileTime, type ProcessSnapshot } from "./processes.ts";
-import { fileImages, messageContent, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
+import { fileImages, messageContent, rememberScratchpad, scratchpadOf, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
 import { narrationBody } from "./narration.ts";
 import { artifactOf } from "./artifact.ts";
-import { PERMISSION_MODES, type BackgroundTask, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
+import { PERMISSION_MODES, type BackgroundTask, type Delivery, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
-import { BackgroundActivity } from "./background-activity.ts";
+import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
 import { toolInput } from "./tool-details.ts";
+import { genericBlocks, genericDiagnostic, genericRecord, genericShapeDiagnostic } from "./generic-items.ts";
+import { deliveryRelationship, peerMessage, type SenderRecord } from "./delivery-origin.ts";
 export { nextPlan } from "./task-plan.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,10 +29,40 @@ const STOP_HOOK_GRACE_MS = 60_000;
 const WAKEUP_ID = "dynamic-wakeup";const RECENT_MS = 14 * 24 * 60 * 60 * 1000;
 /** How long a session the host was told of (DesktopSessions.rediscover) stays listed while the sidebar lags. */
 const NAMED_MS = 10 * 60 * 1000;
+/** How long a transcript found older than RECENT_MS is left alone before it is stat'ed again. */
+const STALE_RECHECK_MS = 5 * 60 * 1000;
+/**
+ * Discovery runs every 30 s, but a CLI id the app names that no scan has seen yet (a new conversation, or the one a
+ * /clear typed in the Code tab starts, whose id exists only once its first turn launches the CLI) is looked for at
+ * once: experiment 1b found a cleared session missing from the list. The app's names are checked at most this often.
+ */
+const NAMED_CHECK_MS = 1_000;
+/** An id the app names whose transcript a scan did not find yet is looked for again every NAMED_RESCAN_MS for this long. */
+const NAMED_YOUNG_MS = 60_000;
+const NAMED_RESCAN_MS = 2_000;
 type RecordValue = Record<string, unknown>;
 type Summarize = (tool: string, input: RecordValue, cwd: string) => string;
 interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary }
-interface Imported { size: number; mtime: number; log: EventLog; dir: string; children?: Map<string, SubagentState> }
+/** Where a snapshot import stopped in its transcript, and the conversion state needed to go on from there. */
+interface ImportCursor {
+  offset: number;
+  ino: number;
+  /** The bytes just before `offset`: a transcript rewritten in place no longer matches them. */
+  edge: string;
+  state: Map<string, SubagentState>;
+  /** The log's clock: transcript time while lines are converted, the host's own afterwards. */
+  clock: { at: number; importing: boolean };
+}
+interface Imported { size: number; mtime: number; log: EventLog; dir: string; children?: Map<string, SubagentState>; cursor?: ImportCursor }
+
+const EDGE = 64;
+/** The up-to-64 bytes of `fd` ending at `end`, as a string to compare later. */
+function edgeBytes(fd: number, end: number): string {
+  const from = Math.max(0, end - EDGE);
+  const buffer = Buffer.alloc(end - from);
+  const n = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, from) : 0;
+  return buffer.toString("latin1", 0, n);
+}
 export interface DesktopProcess { sessionId: string; pid: number; status: "busy" | "shell" | "idle" | "waiting"; bridgeSessionId?: string; /** The folder the app's worker runs in, as its registry records it. */ cwd?: string; /** A CLI running outside the Claude app, not one of the app's writers. */ external?: true; /** When this process started (epoch ms), as its registry records it. Work begun before it is not running in it. */ startedAt?: number; /** When the registry last changed `status` (epoch ms). */ statusAt?: number; /** The registry says busy, but the main turn ended after it said so: only background work runs. `status` reads idle then. */ backgroundOnly?: true; /** With backgroundOnly: when that main turn ended (epoch ms). */ turnEndedAt?: number }
 
 /**
@@ -163,7 +195,20 @@ export interface DesktopOptions {
   /** What the person sent when a user line is a message the mod ran with its photos as files named in the text:
    * the text without those lines, and the photos. The phone shows the photos, not the path lines. */
   userPhotos?: (id: string, text: string) => { text: string; photos: { data: string; mediaType: ImageMediaType }[] } | undefined;
+  /** The app's session records, for a message another session delivered (delivery-origin.ts): the receiving session's
+   * app id by its CLI id, a sender's record by its app id, and the sender's session id as the host lists it. Without
+   * them a named sender stays `peer`. */
+  appRecords?: { appIdFor: (cliId: string) => string | undefined; senderFor: (appId: string) => SenderRecord | undefined; publicIdFor: (appId: string) => string | undefined };
 }
+
+/** How long a delivered message whose sender's records were not readable yet is looked at again, and how many per log. */
+const DELIVERY_RECHECK_MS = 10 * 60 * 1000;
+const DELIVERY_PENDING_MAX = 32;
+type UserBody = Extract<EventBody, { kind: "user" }>;
+/** Delivered messages of one log whose relationship may still change, by clientMsgId: the body as appended, and since when. */
+type PendingDeliveries = Map<string, { body: UserBody; since: number }>;
+const sameDelivery = (a: Delivery | undefined, b: Delivery | undefined): boolean =>
+  a?.relationship === b?.relationship && a?.senderPublicId === b?.senderPublicId;
 
 /** The ids a process listing names through session flags, tokenized once per listing: the host asks
  * about every session against the same snapshot, and a listing is hundreds of KB. */
@@ -207,13 +252,36 @@ function text(content: unknown): string {
     return block?.type === "text" ? [str(block.text)] : block?.type === "image" ? ["[image]"] : [];
   }).join("\n\n");
 }
+/** The Claude app puts its own context (a side session's report, a hook's note) in system-reminder
+ * blocks ahead of the person's words in the same message (2026-12-01: a reply to a closing box,
+ * "사다리 고쳤어", came after a side session's report and was dropped with it). The words after are theirs. */
+const LEADING_REMINDER = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/;
+function withoutLeadingReminders(body: string): string {
+  let rest = body;
+  while (LEADING_REMINDER.test(rest)) rest = rest.replace(LEADING_REMINDER, "");
+  return rest.trim();
+}
+/** The message's content with those leading reminders taken off, as the person's bubble shows it. */
+function humanContent(content: unknown): unknown {
+  if (typeof content === "string") return withoutLeadingReminders(content);
+  if (!Array.isArray(content)) return content;
+  const blocks = [...content];
+  while (blocks.length) {
+    const block = object(blocks[0]);
+    if (block?.type !== "text") break;
+    const rest = withoutLeadingReminders(str(block.text));
+    if (rest) { blocks[0] = { ...block, text: rest }; break; }
+    blocks.shift();
+  }
+  return blocks;
+}
 function prompt(r: RecordValue): string {
   if (r.type !== "user" || r.isSidechain === true || r.isMeta === true) return "";
   // The summary compaction writes is a user line the app hides (isCompactSummary, isVisibleInTranscriptOnly;
   // seen 2026-11-19): it is neither the person's words nor the start of a turn.
   if (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true) return "";
   const message = object(r.message);
-  const body = text(message?.content).trim();
+  const body = withoutLeadingReminders(text(message?.content).trim());
   // CLI-generated command/context messages are not the person's first prompt.
   return /^(<local-command-|<command-name>|<system-reminder>|\[Request interrupted)/.test(body) ? "" : body;
 }
@@ -224,14 +292,44 @@ function humanPrompt(r: RecordValue): string {
   return body && !/^<task-notification>/.test(body) ? body : "";
 }
 function title(value: string): string { return value.trim().replace(/\s+/g, " ").slice(0, 160); }
+/** The text of a user line that may be the engine's interruption marker: a content array of exactly one
+ * text block, as every top-level and worker marker is written (170 top-level ones read 2026-12-01), or a
+ * plain string. Anything else (a tool result, a message with more blocks) is not a marker. */
+function markerText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
+}
+/** The person stopped the main turn (Esc or the stop button). */
+const interrupted = (r: RecordValue): boolean => r.type === "user" && /^\[Request interrupted/.test(markerText(object(r.message)?.content));
 
 /** A subagent's running state while its parent transcript is converted; `input` lets a terminal
  * event re-resolve its model once its own transcript has written one. */
-export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean }
+export interface SubagentState { description: string; model: string | null; steps: number; bytes: number; input: RecordValue; taskId?: string; /** started in the background: the call asked for it, or its launch result said it was async */ background?: boolean; /** when a SendMessage resumed it: a stop the worker's transcript shows from before this is the earlier run's */ resumedAt?: number }
 /** Workers a notification has ended, by call id and by task id, for the notifications that repeat
  * (keyed by the scan's state map, which lives as long as the scan or the live tail does). */
 type EndedWorker = SubagentState & { toolUseId: string };
 const endedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** Workers that finished at their own tool result (no notification), by agent id, so a SendMessage can resume one. */
+const finishedWorkers = new WeakMap<Map<string, SubagentState>, Map<string, EndedWorker>>();
+/** A worker's terminal state from its own transcript counts only if the transcript was written after
+ * the resume that started this run: until then its last record is the earlier run's final answer. */
+/** A worker leaves the running state: kept by agent id (its task id, or the id its sync result gave) in
+ * case a SendMessage wakes it again. */
+function retireWorker(state: Map<string, SubagentState> | undefined, toolUseId: string, agentId?: string): void {
+  const gone = state?.get(toolUseId);
+  if (!state || !gone) return;
+  const id = agentId || gone.taskId;
+  if (id) {
+    const kept = finishedWorkers.get(state) ?? new Map<string, EndedWorker>();
+    kept.set(id, { ...gone, taskId: id, toolUseId });
+    finishedWorkers.set(state, kept);
+  }
+  state.delete(toolUseId);
+}
+function settledTerminal<T extends { terminal: AgentTerminal; lastAt?: number | null }>(running: SubagentState, info: T): AgentTerminal {
+  if (!info.terminal || running.resumedAt === undefined) return info.terminal;
+  return (info.lastAt ?? 0) > running.resumedAt ? info.terminal : null;
+}
 /** How to convert one transcript. Omitting it is the top-level session: sidechain records are skipped
  * and no subagent events are produced. The sub pass reads a subagent's own transcript instead. */
 export interface SubagentContext {
@@ -241,7 +339,47 @@ export interface SubagentContext {
   state?: Map<string, SubagentState>;
   /** What a subagent's own transcript reports: the model that answered, its steps, its description
    * (meta.json), and its confirmed terminal state, if any. */
-  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number };
+  resolve?: (toolUseId: string, input: RecordValue) => { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; /** when its transcript's last record was written */ lastAt?: number | null };
+  /** Gives a text line the key its words streamed under (MessageKeys); without it a line keeps its uuid. */
+  keys?: MessageKeys;
+}
+
+/** The key a Claude app turn's text block streams under before its transcript line exists: the
+ * message's id and the block's index in it (`content_block_start.index`). */
+export const streamKey = (message: string, index: number): string => `${message}:${index}`;
+
+/**
+ * The key a text line's row takes, so its transcript line replaces the row its words streamed into
+ * (sessions.ts `DesktopStream`, measured 2026-12-01). Remote Control streams a turn's text as it is
+ * written, while the Claude app writes the message's lines only once the whole message has ended
+ * (a thinking line reached the file 23 s after its block closed, behind a long tool input). Every
+ * line holds exactly one content block, in the message's block order (495 and 1,008 lines checked), so
+ * a line's place among its message's lines is the block's stream index. The stream also names the
+ * line's uuid when the block closes (its durable `assistant` event); that pairing is kept as an alias
+ * and wins, so a block the transcript left out cannot shift the key. Both maps are bounded: a
+ * message's lines are written together, long before 512 others follow.
+ */
+export class MessageKeys {
+  private lines = new Map<string, string[]>();
+  private aliases = new Map<string, string>();
+  /** Record `uuid` as the next line of `message` (a line seen again keeps its place). */
+  note(message: string, uuid: string): void {
+    let list = this.lines.get(message);
+    if (!list) {
+      list = [];
+      this.lines.set(message, list);
+      if (this.lines.size > 512) this.lines.delete(this.lines.keys().next().value!);
+    }
+    if (!list.includes(uuid)) list.push(uuid);
+  }
+  /** The stream named the key of the block line `uuid` holds. */
+  alias(uuid: string, key: string): void {
+    this.aliases.set(uuid, key);
+    if (this.aliases.size > 512) this.aliases.delete(this.aliases.keys().next().value!);
+  }
+  key(message: string, uuid: string): string {
+    return this.aliases.get(uuid) ?? streamKey(message, Math.max(0, this.lines.get(message)?.indexOf(uuid) ?? 0));
+  }
 }
 
 /**
@@ -267,6 +405,11 @@ function lineFingerprint(r: RecordValue): number {
     r.is_error === true,
     typeof r.result === "string" ? r.result : null,
     typeof r.num_turns === "number" ? r.num_turns : null,
+    // A record's own top-level words (a `system` line drawn as a generic item): only when it has them, so every
+    // other line keeps the fingerprint the log already holds for it. The level is only whether it is there (it decides
+    // whether the words are drawn, generic-items.ts), not its value: a rewrite that changes the level alone draws the
+    // same notice, and would be a second one to an app that keys its rows by seq.
+    ...(typeof r.content === "string" || typeof r.level === "string" ? [typeof r.content === "string" ? r.content : null, typeof r.level === "string"] : []),
   ]);
   let hash = 0x811c9dc5;
   for (let i = 0; i < identity.length; i++) hash = Math.imul(hash ^ identity.charCodeAt(i), 0x01000193);
@@ -302,15 +445,41 @@ class LineCopies {
   }
 }
 
-/** Unknown records and malformed block shapes never become events. `seen` asks the log whether a
- * transcript line was emitted already: such a copy is skipped before anything is converted, so it
- * changes no state, emits no events and writes no blobs. */
-export function transcriptEvents(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): { at: number | null; bodies: EventBody[]; src?: string; srcHash?: number } {
+type Converted = { at: number | null; bodies: EventBody[]; src?: string; srcHash?: number };
+
+/** Known private and bookkeeping records never become events; a record of a kind the host does not know becomes a
+ * `generic_item` (generic-items.ts), and a known one whose shape breaks the conversion becomes a diagnostic item
+ * rather than an exception that stops the rest of the transcript. `seen` asks the log whether a transcript line was
+ * emitted already: such a copy is skipped before anything is converted, so it changes no state, emits no events and
+ * writes no blobs. A user line another session delivered carries `delivery` with a provisional relationship
+ * (DesktopSessions settles it against the app's records). */
+export function transcriptEvents(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): Converted {
+  try { return convertLine(line, cwd, summarize, sink, subs, seen); }
+  catch (error) {
+    const r = record(line);
+    // A meta line is never drawn (but for another session's message, which is one), so neither is a note that it
+    // could not be read.
+    if (!r || (r.isSidechain === true && !subs?.allowSidechain) || r.isMeta === true && object(r.origin)?.kind !== "peer") return { at: null, bodies: [] };
+    const time = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+    const src = str(r.uuid);
+    const srcHash = src ? lineFingerprint(r) : 0;
+    const diagnostic: EventBody = { ...genericDiagnostic(r, error), ...(src ? { src, srcHash } : {}) };
+    return { at: Number.isFinite(time) ? time : null, bodies: [diagnostic], ...(src ? { src, srcHash } : {}) };
+  }
+}
+
+function convertLine(line: string, cwd: string, summarize: Summarize, sink?: ImageSink, subs?: SubagentContext, seen?: (src: string, hash: number) => boolean): Converted {
   const r = record(line);
   const bodies: EventBody[] = [];
   if (!r) return { at: null, bodies };
-  // The session's own temp folder (pasted images, scratchpad) is derived from its id (images.ts).
-  const scope = { cwd, sessionId: str(r.sessionId) };
+  // The scratchpad the CLI recorded for this session (its `environment` attachment), noted before any
+  // skip below: a re-read after a restart must learn it again even when the line was emitted before.
+  const attached = r.type === "attachment" ? object(r.attachment) : null;
+  if (attached?.type === "environment" && str(r.sessionId)) rememberScratchpad(str(r.sessionId), object(attached.snapshot)?.scratchpadDirectory);
+  // The session's own temp folder (pasted images) is derived from its id, its scratchpad read from its
+  // transcript (images.ts); never from a path a tool call names.
+  const scratchpad = scratchpadOf(str(r.sessionId));
+  const scope = { cwd, sessionId: str(r.sessionId), ...(scratchpad ? { scratchpad } : {}) };
   const sidechain = r.isSidechain === true;
   if (sidechain && !subs?.allowSidechain) return { at: null, bodies };
   const state = subs?.state;
@@ -320,6 +489,9 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   // The line's uuid is the identity a re-append repeats; records without one keep today's behaviour.
   const src = str(r.uuid);
   const srcHash = src ? lineFingerprint(r) : 0;
+  // A line's place in its message counts lines the log already holds too, or a later line's key would shift.
+  const messageId = r.type === "assistant" ? str(object(r.message)?.id) : "";
+  if (subs?.keys && messageId && src && !sidechain) subs.keys.note(messageId, src);
   // A copy Remote Control re-appends after a reconnect is skipped before conversion, so it changes
   // no state: re-running it would replace a running worker's entry with a fresh one and lose the
   // `taskId` its result carried, leaving its completion unrecognised, and a finished worker's line
@@ -328,9 +500,22 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
   const message = object(r.message);
   // A notification that arrives mid-turn is queued, not written as a user line (BackgroundTasks.accept).
   const queued = r.type === "attachment" && object(r.attachment)?.type === "queued_command" ? str(object(r.attachment)?.prompt) : "";
-  if (r.type === "user" || queued) {
+  // A message another Claude app session sent (the engine's structured origin, never the words): the sender's words,
+  // not the engine's wrapper around them with its instructions to the model. The line is meta, so it was dropped before.
+  const peer = r.type === "user" ? peerMessage(r.origin, text(message?.content)) : queued ? peerMessage(object(r.attachment)?.origin, queued) : null;
+  if (peer) {
+    if (peer.body) {
+      const delivery: Delivery = { kind: "peer", ...(peer.senderAppId ? { senderAppId: peer.senderAppId } : {}), ...(peer.title ? { title: peer.title } : {}), relationship: peer.senderAppId ? "peer" : "unknown" };
+      // Plain text only: the sender's words never resolve an image reference or a file path, which would read them
+      // against this session's folder and could show a file of this computer the sender only named.
+      bodies.push({ kind: "user", text: peer.body, images: [], files: [], clientMsgId: src, delivery });
+    }
+  } else if (r.type === "user" || queued) {
     const content = text(message?.content).trim();
-    const p = queued || (content.startsWith("<task-notification>") || sidechain ? content : prompt(r));
+    // A worker's own compaction writes its summary as a user line the app hides, as at the top level
+    // (isCompactSummary, isVisibleInTranscriptOnly; 15 in 536 worker transcripts, 2026-12-01).
+    const hidden = sidechain && (r.isCompactSummary === true || r.isVisibleInTranscriptOnly === true);
+    const p = queued || (content.startsWith("<task-notification>") || sidechain ? hidden ? "" : content : prompt(r));
     const notification = /^<task-notification>[\s\S]*<\/task-notification>$/.test(p);
     if (notification) {
       for (const [notice] of p.matchAll(/<task-notification>[\s\S]*?<\/task-notification>/g)) {
@@ -361,10 +546,10 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
           if (gone.taskId) kept.set(gone.taskId, worker);
           endedWorkers.set(state, kept);
         }
-        state?.delete(toolUseId);
+        retireWorker(state, toolUseId);
       }
     } else if (p && r.type === "user") {
-      const converted = messageContent(message?.content, sink, scope);
+      const converted = messageContent(humanContent(message?.content), sink, scope);
       bodies.push({ kind: "user", ...converted, clientMsgId: str(r.uuid) });
     }
     for (const value of Array.isArray(message?.content) ? message.content : []) {
@@ -386,16 +571,33 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         if (running && resolve && !launched) {
           const info = resolve(b.tool_use_id, running.input);
           bodies.push({ kind: "subagent", toolUseId: b.tool_use_id, sub: `sub-${b.tool_use_id}`, description: running.description, model: info.model ?? running.model, ...effortField(info), status: b.is_error === true ? "failed" : "done", steps: info.steps });
-          state?.delete(b.tool_use_id);
+          retireWorker(state, b.tool_use_id, str(result?.agentId));
+        }
+        // A SendMessage that woke a finished worker (`resumedAgentId`) runs it again, under its first call, until its next notification.
+        const resumedId = b.is_error === true ? "" : resumedAgentId(result);
+        const finished = resumedId && state && resolve ? finishedWorkers.get(state)?.get(resumedId) : undefined;
+        if (finished && state && resolve && !state.has(finished.toolUseId)) {
+          const { toolUseId, resumedAt: _earlier, ...worker } = finished;
+          const info = resolve(toolUseId, worker.input);
+          const revived: SubagentState = { ...worker, taskId: resumedId, background: true, model: info.model ?? worker.model, steps: info.steps, bytes: info.bytes ?? 0, ...(at !== null ? { resumedAt: at } : {}) };
+          state.set(toolUseId, revived);
+          finishedWorkers.get(state)?.delete(resumedId);
+          // The end it had is over: its next notification is a new report, not a repeat of the old one.
+          const kept = endedWorkers.get(state);
+          kept?.delete(toolUseId); kept?.delete(resumedId);
+          bodies.push({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: revived.description, model: revived.model, ...effortField(info), ...backgroundField(revived), status: "running", steps: info.steps });
         }
       }
     }
   } else if (r.type === "assistant" && message && Array.isArray(message.content)) {
     const tools: ToolCall[] = [];
     const msg = str(r.uuid) || str(message.id);
+    // A thinking line takes the key its words streamed under, as a text line does (sessions.ts DesktopStream
+    // streams thinking blocks live), so it replaces that row in place and the phone shows the block once.
+    const thinkingMsg = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "thinking") ? subs.keys.key(messageId, src) : msg;
     message.content.forEach((value, index) => {
       const block = object(value);
-      if (block?.type === "thinking" && typeof block.thinking === "string") bodies.push(narrationBody(block, msg, index) ?? { kind: "thinking", msg, block: index, text: block.thinking });
+      if (block?.type === "thinking" && typeof block.thinking === "string") bodies.push(narrationBody(block, thinkingMsg, index) ?? { kind: "thinking", msg: thinkingMsg, block: index, text: block.thinking });
     });
     for (const value of message.content) {
       const b = object(value);
@@ -415,16 +617,28 @@ export function transcriptEvents(line: string, cwd: string, summarize: Summarize
         bodies.push({ kind: "subagent", toolUseId: b.id, sub: `sub-${b.id}`, description: running.description, model: running.model, ...effortField(info), ...backgroundField(running), status: "running", steps: running.steps });
       }
     }
+    // A block of a kind the host does not know shows as itself, before the message's words and calls.
+    bodies.push(...genericBlocks(message.content, msg, sidechain));
     const body = messageContent(message.content, sink, scope);
     const delivered = tools.flatMap(tool => tool.files ?? []);
     body.images.push(...fileImages(delivered));
     body.files.push(...unshownFiles(delivered));
-    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
+    // A text line takes the key its words streamed under (MessageKeys), so it replaces that row in place.
+    const spoken = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "text");
+    if (body.text || body.images.length || body.files.length || tools.length) bodies.push({ kind: "assistant", msg: spoken ? subs!.keys!.key(messageId, src) : str(r.uuid) || str(message.id), model: str(message.model), ...body, tools });
   } else if (r.type === "result") {
     const ok = r.subtype === "success" && r.is_error !== true;
     bodies.push({ kind: "result", ok, ...(!ok ? { error: str(r.result) || str(r.subtype) } : {}), ms: typeof r.duration_ms === "number" ? r.duration_ms : 0, turns: typeof r.num_turns === "number" ? r.num_turns : 0 });
   } else if (r.type === "system" && r.subtype === "turn_duration" && typeof r.durationMs === "number") {
     bodies.push({ kind: "result", ok: true, ms: r.durationMs, turns: 1 });
+  } else if (r.type === "assistant" || r.type === "system" && r.subtype === "turn_duration") {
+    // A known kind whose shape is not the one read above (an assistant line without a content list, a turn's end
+    // without its duration) says so rather than vanishing: never with its content. A meta line is never drawn, so the
+    // filter comes before the shape is judged.
+    if (r.isMeta !== true) bodies.push(genericShapeDiagnostic(r));
+  } else {
+    const generic = genericRecord(r);
+    if (generic) bodies.push(generic);
   }
   // Only the last body carries the line it came from, so the log answers `lineSeen` for that uuid
   // once every event of the line is written. A crash between them leaves the line unseen and a
@@ -456,7 +670,7 @@ function turnStep(r: RecordValue): boolean | null {
   if (r.type === "system" && r.subtype === "stop_hook_summary") return r.preventedContinuation === true;
   if (r.type === "user") {
     const content = object(r.message)?.content;
-    if (typeof content === "string" && /^\[Request interrupted/.test(content)) return false;
+    if (interrupted(r)) return false;
     return prompt(r) || (Array.isArray(content) && content.some(b => object(b)?.type === "tool_result")) ? true : null;
   }
   if (r.type === "assistant") {
@@ -485,14 +699,12 @@ type AgentTerminal = "done" | "stopped" | null;
 function agentTerminal(r: RecordValue | null): AgentTerminal {
   const message = object(r?.message);
   const content = message?.content;
-  if (r?.type === "user") {
-    const marker = typeof content === "string" ? content : Array.isArray(content) && content.length === 1 && object(content[0])?.type === "text" ? str(object(content[0])?.text) : "";
-    return /^\[Request interrupted by user(?: for tool use)?\]$/.test(marker) ? "stopped" : null;
-  }
+  if (r?.type === "user") return /^\[Request interrupted by user(?: for tool use)?\]$/.test(markerText(content)) ? "stopped" : null;
   return r?.type === "assistant" && ["end_turn", "stop_sequence"].includes(str(message?.stop_reason)) &&
     !(Array.isArray(content) && content.some(b => object(b)?.type === "tool_use")) ? "done" : null;
 }
-function agentStatus(file: string): AgentTerminal {
+/** `after`: when this run began (a SendMessage resume); a stop written at or before it is the earlier run's. */
+function agentStatus(file: string, after?: number | null): AgentTerminal {
   let fd: number;
   try { fd = fs.openSync(file, "r"); } catch { return null; }
   try {
@@ -501,7 +713,10 @@ function agentStatus(file: string): AgentTerminal {
     const end = Buffer.alloc(1);
     if (!size || fs.readSync(fd, end, 0, 1, size - 1) !== 1 || end[0] !== 10) return null;
     const last = windowLines(fd, size, true).filter(Boolean).at(-1);
-    return agentTerminal(last ? record(last) : null);
+    const lastRecord = last ? record(last) : null;
+    const wrote = typeof lastRecord?.timestamp === "string" ? Date.parse(lastRecord.timestamp) : NaN;
+    if (typeof after === "number" && Number.isFinite(wrote) && wrote <= after) return null;
+    return agentTerminal(lastRecord);
   } finally { fs.closeSync(fd); }
 }
 /** Whether a worker has a confirmed terminal record, notification or not. */
@@ -590,7 +805,7 @@ export class BackgroundTasks {
       if (Number.isFinite(at)) this.turnStartedAt = at;
       this.planState.newTurn();
     }
-    else if (r.type === "user" && typeof content === "string" && /^\[Request interrupted/.test(content)) this.turnStartedAt = null;
+    else if (interrupted(r)) this.turnStartedAt = null;
     else if (r.type === "assistant" && Array.isArray(content) && !content.some(b => object(b)?.type === "tool_use") &&
       ["end_turn", "stop_sequence"].includes(str(object(r.message)?.stop_reason))) this.turnStartedAt = null;
     // A notification that arrives mid-turn is queued, not written as a user line: the transcript has it
@@ -617,8 +832,9 @@ export class BackgroundTasks {
   }
 }
 
-/** A turn's wrap_up with its tool_use id, so one question is raised once however often it is read. */
-export interface TurnWrapUp extends WrapUpFields { key: string }
+/** A turn's wrap_up with its tool_use id, so one question is raised once however often it is read;
+ * `at` is when the transcript says it was written (epoch ms), when it says. */
+export interface TurnWrapUp extends WrapUpFields { key: string; at?: number }
 
 export class DesktopSessions {
   private opts: DesktopOptions;
@@ -632,16 +848,32 @@ export class DesktopSessions {
   private tailSubs = new Map<string, Map<string, SubagentState>>();
   /** Per-session record of the lines a tail's restart seed read, so a later copy of one is skipped. */
   private tailCopies = new Map<string, LineCopies>();
+  /** Per-session text-line keys (MessageKeys), shared by the tail and the stream that names them. */
+  private tailKeys = new Map<string, MessageKeys>();
+  /** Delivered messages whose sender's relationship may still settle: per tailed session, and per snapshot log. */
+  private tailDeliveries = new Map<string, PendingDeliveries>();
+  private logDeliveries = new WeakMap<EventLog, PendingDeliveries>();
   /** session → toolUseId → agentId, rebuilt when the subagents directory changes. */
   private agentMaps = new Map<string, { at: number; map: Map<string, string> }>();
+  /** Per worker transcript: how far it was read and what that read found, so a pass resumes (see readSubTranscript). */
+  private subScans = new Map<string, { ino: number; bytes: number; model: string; steps: number; last: RecordValue | null }>();
   /** A worker's recorded effort by meta.json path: a found one never changes, a missing one is asked again after a while. */
   private efforts = new Map<string, { at: number; effort: string | undefined }>();
+  /** Transcripts the last scan found older than RECENT_MS (no sidebar to say otherwise): id → when checked. */
+  private stale = new Map<string, number>();
   private temp: string | null = null;
   private scannedAt = -Infinity;
   private checkedAt = -Infinity;
   /** Transcripts the host was told the Claude app moved on to (a /clear in place): listed at once, even
    * before the app's sidebar names them. id → when it was named; forgotten once the sidebar lists it. */
   private named = new Map<string, number>();
+  /**
+   * CLI ids the app names (its sidebar rows, its own live processes) that the last scan did not list, with when they
+   * were first named: -Infinity for one named before this process's first scan, which is no news.
+   */
+  private unlisted = new Map<string, number>();
+  private scannedOnce = false;
+  private namedCheckAt = -Infinity;
 
   constructor(opts: DesktopOptions) {
     this.opts = opts;
@@ -773,7 +1005,7 @@ export class DesktopSessions {
   /** Tail complete transcript lines into an existing host log; never write the transcript.
    * `seen` skips a line whose uuid the log already emitted (issue #126, 2026-11-05); the seed scan below
    * consults no log but skips a line a copy repeated inside the file itself. */
-  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean): number {
+  tail(id: string, offset: number, visit: (body: EventBody) => void, sink?: ImageSink, seen?: (src: string, hash: number) => boolean, read?: (src: string) => void): number {
     const source = this.sources.get(id);
     if (!source) return offset;
     const fd = this.open(source.file);
@@ -793,32 +1025,47 @@ export class DesktopSessions {
         const seeded = state;
         const copies = new LineCopies();
         this.tailCopies.set(id, copies);
+        const keys = this.keysFor(id);
         scanLines(fd, Math.min(offset, size), line => {
           if (copies.copy(line)) return;
-          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve });
+          transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve, keys });
         });
       }
       // The seeded span's lines may have no identity in the log (an SDK handoff writes its events
       // without one), so a copy of them after the offset is caught by the seed's own record (#126).
       const copies = this.tailCopies.get(id);
+      const keys = this.keysFor(id);
       const next = scanLines(fd, size, line => {
         if (copies?.recorded(line)) return;
-        for (const body of transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve }, seen).bodies) visit(body);
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, sink, { state, resolve, keys }, seen);
+        for (const body of parsed.bodies) visit(this.delivered(id, this.tailPendingOf(id), body));
+        // Every line read is reported, with or without events (a blank text block makes none).
+        if (parsed.src) read?.(parsed.src);
       }, offset);
       // Worker transcripts grow independently of the parent, even once their model is known.
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
         const model = info.model ?? running.model;
-        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !info.terminal) continue;
+        const terminal = settledTerminal(running, info);
+        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !terminal) continue;
         running.model = model;
         running.steps = info.steps;
         running.bytes = info.bytes ?? 0;
-        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: info.terminal ?? "running", steps: info.steps });
-        if (info.terminal) state.delete(toolUseId);
+        visit({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
+        if (terminal) retireWorker(state, toolUseId);
       }
+      this.recheckDeliveries(id, this.tailDeliveries.get(id), visit);
       return next;
     } finally { fs.closeSync(fd); }
   }
+
+  private keysFor(id: string): MessageKeys {
+    let keys = this.tailKeys.get(id);
+    if (!keys) { keys = new MessageKeys(); this.tailKeys.set(id, keys); }
+    return keys;
+  }
+  /** Remote Control named the line `uuid` of a block that streamed under `key`: its row keeps that key. */
+  nameStreamedLine(id: string, uuid: string, key: string): void { this.keysFor(id).alias(uuid, key); }
 
   backgroundTasks(id: string): number { return this.backgroundTaskList(id).length; }
   backgroundTaskHistory(id: string): BackgroundTask[] { return this.backgroundState(id).history; }
@@ -835,7 +1082,8 @@ export class DesktopSessions {
     };
     // Work begun before the live process started cannot still run in it: a restarted app or CLI
     // lost it without writing an end to the transcript (#176). The registry's startedAt is the
-    // process's own start; schedules are left alone (a durable cron outlives its process).
+    // process's own start. Only a durable cron outlives its process: CronCreate answers `durable: false`
+    // for a session-only one ("dies when Claude exits", 2026-11-05), and that one goes with it.
     // A wakeup the model scheduled for itself (ScheduleWakeup) is one-shot and lives in its process, as
     // other work does; once its time is a few minutes past it has fired, and only a new call would
     // schedule another (2026-11-20: a 11-09 wakeup still read "running"). With no process holding the
@@ -844,10 +1092,10 @@ export class DesktopSessions {
     const processStart = registered?.startedAt;
     const gone = !registered && !this.externalProcess(id);
     const now = (this.opts.now ?? Date.now)();
-    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.id === WAKEUP_ID;
+    const inProcess = (task: BackgroundTask) => task.kind !== "schedule" || task.durable !== true;
     const active: BackgroundTask[] = [], history = (tracker?.history ?? []).map(withEffort), lost: BackgroundTask[] = [];
     for (const task of (tracker?.list ?? []).map(withEffort)) {
-      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`)) : null;
+      const state = source && task.kind === "agent" ? agentStatus(path.join(this.subagentsDir(source), `agent-${task.id}.jsonl`), task.startedAt) : null;
       if (state) history.unshift({ ...task, state });
       else if (inProcess(task) && (gone || processStart !== undefined && task.startedAt !== null && task.startedAt < processStart)) lost.push({ ...task, state: "unknown" });
       // Its prompt waits for a running turn, then runs as the next one: that turn's end says it fired.
@@ -909,11 +1157,11 @@ export class DesktopSessions {
   }
 
   /** What a worker's own transcript reports, for its parent's subagent events. */
-  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number } {
+  private subInfo(id: string, toolUseId: string, input: RecordValue): { model: string | null; effort?: string; steps: number; description: string; terminal: AgentTerminal; bytes?: number; lastAt?: number | null } {
     const source = this.sources.get(id);
     const agentId = source ? this.agentMap(id).get(toolUseId) : undefined;
     let model = "", steps = 0, description = "", bytes = 0, effort = "";
-    let terminal: AgentTerminal = null;
+    let terminal: AgentTerminal = null, lastAt: number | null = null;
     if (source && agentId) {
       const dir = this.subagentsDir(source);
       const meta = record(safeRead(path.join(dir, `agent-${agentId}.meta.json`)));
@@ -927,30 +1175,39 @@ export class DesktopSessions {
       steps = read.steps;
       terminal = read.terminal;
       bytes = read.bytes;
+      lastAt = read.lastAt;
     }
-    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes };
+    return { model: model || str(input.model) || null, ...(effort ? { effort } : {}), steps, description, terminal, bytes, lastAt };
   }
 
   /** The model that answered, its step count and terminal state, streamed without a full-file buffer. */
-  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number } {
+  private readSubTranscript(file: string): { model: string; steps: number; terminal: AgentTerminal; bytes: number; lastAt: number | null } {
     let fd: number;
-    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0 }; }
+    try { fd = this.openUnder(file); } catch { return { model: "", steps: 0, terminal: null, bytes: 0, lastAt: null }; }
     try {
-      let model = "", steps = 0;
-      let last: RecordValue | null = null;
-      const size = fs.fstatSync(fd).size;
-      const bytes = scanLines(fd, size, line => {
+      const stat = fs.fstatSync(fd);
+      const size = stat.size;
+      // A worker's log only grows while it runs, and every parent pass asks again: resume from the end
+      // of the last complete line instead of counting from byte 0. A shrunk or replaced file starts over.
+      let seen = this.subScans.get(file);
+      if (!seen || seen.ino !== stat.ino || size < seen.bytes) seen = { ino: stat.ino, bytes: 0, model: "", steps: 0, last: null };
+      this.subScans.delete(file);
+      const resumed = seen;
+      resumed.bytes = scanLines(fd, size, line => {
         const r = record(line);
-        last = r;
+        resumed.last = r;
         if (!r) return;
         if (r.type === "assistant") {
-          steps++;
+          resumed.steps++;
           const m = object(r.message);
-          if (typeof m?.model === "string") model = m.model;
+          if (typeof m?.model === "string") resumed.model = m.model;
         }
-      });
-      const terminal = bytes === size ? agentTerminal(last) : null;
-      return { model, steps, terminal, bytes };
+      }, resumed.bytes);
+      this.subScans.set(file, resumed);
+      if (this.subScans.size > 500) this.subScans.delete(this.subScans.keys().next().value!);
+      const terminal = resumed.bytes === size ? agentTerminal(resumed.last) : null;
+      const wrote = typeof resumed.last?.timestamp === "string" ? Date.parse(resumed.last.timestamp) : NaN;
+      return { model: resumed.model, steps: resumed.steps, terminal, bytes: resumed.bytes, lastAt: Number.isFinite(wrote) ? wrote : null };
     } finally { fs.closeSync(fd); }
   }
 
@@ -1003,9 +1260,10 @@ export class DesktopSessions {
       });
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       return log;
@@ -1085,6 +1343,29 @@ export class DesktopSessions {
     return true;
   }
 
+  /**
+   * Which file a transcript offset belongs to: the inode of the CLI session's transcript, undefined when
+   * it is not there (or is not a plain file). An offset taken from one file means nothing in another.
+   */
+  transcriptIno(id: string): number | undefined {
+    if (!UUID.test(id)) return undefined;
+    const known = this.sources.get(id)?.file;
+    const files: string[] = [];
+    if (known) files.push(known);
+    else {
+      try {
+        for (const project of fs.readdirSync(this.projects, { withFileTypes: true })) if (project.isDirectory()) files.push(path.join(this.projects, project.name, `${id}.jsonl`));
+      } catch (error) { if (!missing(error)) throw error; }
+    }
+    for (const file of files) {
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile()) return stat.ino;
+      } catch (error) { if (!missing(error)) throw error; }
+    }
+    return undefined;
+  }
+
   /** The current end of a known transcript, including writes newer than the discovery cache. */
   transcriptEnd(id: string): number | undefined {
     if (!UUID.test(id)) return undefined;
@@ -1107,10 +1388,12 @@ export class DesktopSessions {
     try { return fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
   }
 
-  /** Whether the transcript's newest turn ended ok, from the tail window; null when it holds no
-   * result record at all. A Mac session the host is not tailing offers no other word on how its
-   * turn ended, so this is what turns an alert's "finished" into "failed"; anything unreadable
-   * stays null and the caller says ok. */
+  /** Whether the transcript's newest turn ended ok, from the tail window; null when nothing in it
+   * says. A Mac session the host is not tailing offers no other word on how its turn ended, so this
+   * is what turns an alert's "finished" into "failed"; anything unreadable stays null and the caller
+   * says ok. A Claude app transcript has no result line: a turn the API failed ends on the CLI's own
+   * assistant line marked `isApiErrorMessage` (model `<synthetic>`, the error as its text; seen
+   * 2026-12-01), and only a later reply or a new prompt makes it not the newest turn's end. */
   turnOutcome(id: string): boolean | null {
     const source = this.sources.get(id);
     if (!source) return null;
@@ -1118,13 +1401,16 @@ export class DesktopSessions {
     try { fd = this.open(source.file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let outcome: boolean | null = null;
+      let apiError = false;
       for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
         const r = record(line);
         if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (r.type === "result") outcome = r.subtype === "success" && r.is_error !== true;
-        else if (r.type === "system" && r.subtype === "turn_duration") outcome = true;
+        if (r.type === "result") { outcome = r.subtype === "success" && r.is_error !== true; apiError = false; }
+        else if (r.type === "system" && r.subtype === "turn_duration") { outcome = true; apiError = false; }
+        else if (r.type === "assistant") apiError = r.isApiErrorMessage === true;
+        else if (prompt(r)) apiError = false;
       }
-      return outcome;
+      return apiError ? false : outcome;
     } finally { fs.closeSync(fd); }
   }
 
@@ -1148,7 +1434,8 @@ export class DesktopSessions {
           const block = object(value);
           if (block?.type !== "tool_use" || block.name !== WRAP_TOOL) continue;
           const input = object(block.input);
-          if (input) found = { ...wrapUpFields(input), key: str(block.id) || str(r.uuid) };
+          const at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+          if (input) found = { ...wrapUpFields(input), key: str(block.id) || str(r.uuid), ...(Number.isFinite(at) ? { at } : {}) };
         }
       }
       return found;
@@ -1208,47 +1495,174 @@ export class DesktopSessions {
 
   /** Convert directly into the durable host log, preserving timestamps and externalized blobs. */
   importInto(id: string, dir: string, now: () => number): EventLog {
+    return this.importWithCursor(id, dir, now, true).log;
+  }
+
+  /** One transcript line's events into `log`, a person's message under the id the phone sent it with. */
+  private appendConverted(id: string, log: EventLog, body: EventBody): void {
+    if (body.kind !== "user") { log.append(body); return; }
+    // Another session's message is never one the phone sent, nor a photo the mod passed on: it takes no phone id and
+    // reads no file, under its own transcript id.
+    if (body.delivery) { log.append(this.delivered(id, this.pendingOf(log), { ...body, clientMsgId: body.clientMsgId || `desktop-${log.lastSeq + 1}` })); return; }
+    const phoneId = body.clientMsgId ? this.opts.userId?.(id, body.clientMsgId, body.text) : undefined;
+    const sent = body.images?.length || body.files?.length ? undefined : this.opts.userPhotos?.(id, body.text);
+    const shown = sent ? { text: sent.text, images: sent.photos.map(photo => ({ type: "image" as const, blob: log.image(photo.data), mediaType: photo.mediaType })) } : {};
+    log.append({ ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) });
+  }
+
+  private pendingOf(log: EventLog): PendingDeliveries {
+    let pending = this.logDeliveries.get(log);
+    if (!pending) { pending = new Map(); this.logDeliveries.set(log, pending); }
+    return pending;
+  }
+  private tailPendingOf(id: string): PendingDeliveries {
+    let pending = this.tailDeliveries.get(id);
+    if (!pending) { pending = new Map(); this.tailDeliveries.set(id, pending); }
+    return pending;
+  }
+
+  /** A delivered message's relationship as session `id`'s app records say now (delivery-origin.ts). */
+  private settleDelivery(id: string, body: UserBody): { body: UserBody; settled: boolean } {
+    const delivery = body.delivery;
+    const records = this.opts.appRecords;
+    if (!delivery) return { body, settled: true };
+    const sender = delivery.senderAppId;
+    const { relationship, settled } = deliveryRelationship(sender, records?.appIdFor(id), sender ? records?.senderFor(sender) : undefined);
+    const publicId = sender ? records?.publicIdFor(sender) : undefined;
+    const { senderPublicId: _old, ...rest } = delivery;
+    // Without the app's records nothing can change later; a sender not listed yet may still be.
+    return { body: { ...body, delivery: { ...rest, ...(publicId ? { senderPublicId: publicId } : {}), relationship } }, settled: !records || settled && (!sender || !!publicId) };
+  }
+
+  /** The body to emit for a converted event: a delivered message settled as far as the records allow now, and kept
+   * to be looked at again when they did not say yet (bounded in count and time). */
+  private delivered(id: string, pending: PendingDeliveries, body: EventBody): EventBody {
+    if (body.kind !== "user" || !body.delivery) return body;
+    const settled = this.settleDelivery(id, body);
+    // A message without an id of its own has no row an update could name.
+    if (!settled.settled && body.clientMsgId) {
+      pending.set(body.clientMsgId, { body: settled.body, since: (this.opts.now ?? Date.now)() });
+      if (pending.size > DELIVERY_PENDING_MAX) pending.delete(pending.keys().next().value!);
+    }
+    return settled.body;
+  }
+
+  /**
+   * A delivered message whose relationship the app's records now tell differently (the sender's record was written
+   * after the message, as a child started a moment ago is): a `delivery_update` naming its clientMsgId, which patches
+   * that row where it is shown and is nothing else (never a user event: it must not replay as a new message where the
+   * row is not loaded). It carries no transcript line (`src`): the line was emitted.
+   */
+  private recheckDeliveries(id: string, pending: PendingDeliveries | undefined, emit: (body: EventBody) => void): void {
+    if (!pending?.size) return;
+    const now = (this.opts.now ?? Date.now)();
+    for (const [key, entry] of pending) {
+      if (now - entry.since > DELIVERY_RECHECK_MS) { pending.delete(key); continue; }
+      const next = this.settleDelivery(id, entry.body);
+      if (next.settled) pending.delete(key);
+      if (sameDelivery(next.body.delivery, entry.body.delivery)) continue;
+      entry.body = next.body;
+      emit({ kind: "delivery_update", clientMsgId: key, delivery: next.body.delivery! });
+    }
+  }
+
+  /** What an import needs to go on from where it stopped: the end of the last complete line it read, and
+   * the transcript it read it from (inode, and the bytes just before that end, which an in-place rewrite changes). */
+  private importWithCursor(id: string, dir: string, now: () => number, handsOverToTail: boolean): { log: EventLog; cursor: ImportCursor } {
     if (!this.has(id)) throw new Error("no such session");
     const source = this.sources.get(id)!;
     const fd = this.open(source.file);
-    let at = source.summary.createdAt;
-    let importing = true;
+    const clock = { at: source.summary.createdAt, importing: true };
     const state = new Map<string, SubagentState>();
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
-    const log = EventLog.open({ dir, now: () => importing ? at : now() });
+    const log = EventLog.open({ dir, now: () => clock.importing ? clock.at : now() });
     try {
-      source.size = scanLines(fd, fs.fstatSync(fd).size, line => {
+      const stat = fs.fstatSync(fd);
+      source.size = scanLines(fd, stat.size, line => {
         // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
         // old block into it: convert each uuid once, as the live tail does (#126).
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve }, (src, hash) => log.lineSeen(src, hash));
-        at = parsed.at ?? at;
-        for (const body of parsed.bodies) {
-          if (body.kind !== "user") { log.append(body); continue; }
-          const phoneId = body.clientMsgId ? this.opts.userId?.(id, body.clientMsgId, body.text) : undefined;
-          const sent = body.images?.length || body.files?.length ? undefined : this.opts.userPhotos?.(id, body.text);
-          const shown = sent ? { text: sent.text, images: sent.photos.map(photo => ({ type: "image" as const, blob: log.image(photo.data), mediaType: photo.mediaType })) } : {};
-          log.append({ ...body, ...shown, clientMsgId: phoneId ?? (body.clientMsgId || `desktop-${log.lastSeq + 1}`) });
-        }
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
+        clock.at = parsed.at ?? clock.at;
+        for (const body of parsed.bodies) this.appendConverted(id, log, body);
       });
+      const cursor: ImportCursor = { offset: source.size, ino: stat.ino, edge: edgeBytes(fd, source.size), state, clock };
       // A worker's own final answer or interruption closes it even when the parent never got
       // a notification; preserve stopped versus done rather than inventing a successful result.
       for (const [toolUseId, running] of state) {
         const info = resolve(toolUseId, running.input);
-        if (info.terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: info.terminal, steps: info.steps });
-          state.delete(toolUseId);
+        const terminal = settledTerminal(running, info);
+        if (terminal) {
+          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+          retireWorker(state, toolUseId);
         }
       }
       // An attached timeline starts tailing after this import, not from the worker's launch line.
-      this.tailSubs.set(id, state);
-      this.tailCopies.delete(id); // an import writes line identities to the log, which dedupes from here
-      importing = false;
+      // A snapshot keeps its own state: it is extended by its own cursor, and a tail of the same
+      // session (one that handed off to a record) must not close workers under it, or the reverse.
+      if (handsOverToTail) {
+        this.tailSubs.set(id, state);
+        this.tailCopies.delete(id); // an import writes line identities to the log, which dedupes from here
+        // Delivered messages still waiting on their sender's record are the tail's to look at again from here: the
+        // tail goes on in this log, and it asks only its own list.
+        const waiting = this.logDeliveries.get(log);
+        if (waiting?.size) {
+          const tail = this.tailPendingOf(id);
+          for (const [key, entry] of waiting) tail.set(key, entry);
+          while (tail.size > DELIVERY_PENDING_MAX) tail.delete(tail.keys().next().value!);
+          this.logDeliveries.delete(log);
+        }
+      }
+      clock.importing = false;
       for (const body of this.opts.held?.(id) ?? []) log.append(body);
       const figures = this.opts.figures?.(id);
       if (figures) log.append({ kind: "figures", figures });
-      return log;
+      return { log, cursor };
     } catch (error) { log.close(); throw error; }
     finally { fs.closeSync(fd); }
+  }
+
+  /**
+   * Bring a cached snapshot up to the transcript's end by reading only what was appended since its
+   * cursor, into the same log: its epoch and seqs stay, so a phone that holds them goes on with the
+   * next event instead of starting over. False when the transcript was replaced, shortened or edited
+   * before the cursor (or the read failed): the caller rebuilds then.
+   */
+  private extendSnapshot(id: string, cached: Imported, fd: number, stat: fs.Stats): boolean {
+    const cursor = cached.cursor;
+    const source = this.sources.get(id);
+    if (!cursor || !source || stat.ino !== cursor.ino || stat.size < cursor.offset || edgeBytes(fd, cursor.offset) !== cursor.edge) return false;
+    const { log, cursor: { state, clock } } = cached as Imported & { cursor: ImportCursor };
+    const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+    try {
+      clock.importing = true;
+      cursor.offset = scanLines(fd, stat.size, line => {
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
+        clock.at = parsed.at ?? clock.at;
+        for (const body of parsed.bodies) this.appendConverted(id, log, body);
+      }, cursor.offset);
+      clock.importing = false;
+      // Worker transcripts grow on their own, so a running card follows its worker, as the live tail does.
+      for (const [toolUseId, running] of state) {
+        const info = resolve(toolUseId, running.input);
+        const model = info.model ?? running.model;
+        const terminal = settledTerminal(running, info);
+        if (model === running.model && info.steps === running.steps && (info.bytes ?? 0) === running.bytes && !terminal) continue;
+        running.model = model;
+        running.steps = info.steps;
+        running.bytes = info.bytes ?? 0;
+        log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model, ...effortField(info), ...backgroundField(running), status: terminal ?? "running", steps: info.steps });
+        if (terminal) retireWorker(state, toolUseId);
+      }
+      this.recheckDeliveries(id, this.logDeliveries.get(log), body => log.append(body));
+      cursor.edge = edgeBytes(fd, cursor.offset);
+      cached.size = stat.size;
+      cached.mtime = stat.mtimeMs;
+      cached.children = new Map([...state].map(([toolUseId, child]) => [toolUseId, { ...child }]));
+      return true;
+    } catch {
+      clock.importing = false;
+      return false;
+    }
   }
 
   /** One ps snapshot and stats of the capped list; unchanged files are never reread. */
@@ -1276,9 +1690,34 @@ export class DesktopSessions {
     this.checkedAt = now;
   }
 
+  /** The CLI ids the Claude app names now: its sidebar's rows and its own live processes. */
+  private appNamed(): Set<string> {
+    const ids = new Set(this.opts.sidebarIds?.() ?? []);
+    for (const id of (this.opts.registry?.() ?? liveDesktopProcesses(path.join(path.dirname(this.projects), "sessions"))).keys()) ids.add(id);
+    return ids;
+  }
+
+  /**
+   * Whether the app names an id the last scan neither listed nor knew it could not: a conversation that has just
+   * begun, or the new id a /clear in the Code tab moved the row to. One the scan did not find yet is looked for again
+   * for a minute (the app may name it a moment before the transcript is written).
+   */
+  private newlyNamed(now: number): boolean {
+    if (!this.scannedOnce || now - this.namedCheckAt < NAMED_CHECK_MS) return false;
+    this.namedCheckAt = now;
+    const excluded = this.opts.excluded();
+    for (const id of this.appNamed()) {
+      if (this.sources.has(id) || excluded.has(id)) continue;
+      const since = this.unlisted.get(id);
+      if (since === undefined || now - since < NAMED_YOUNG_MS && now - this.scannedAt >= NAMED_RESCAN_MS) return true;
+    }
+    return false;
+  }
+
   private refresh(): void {
     const now = (this.opts.now ?? Date.now)();
-    if (now - this.scannedAt < 30_000) return; // Discovery is slower than the cheap live-state poll.
+    // Discovery is slower than the cheap live-state poll, but not for an id the app has just named.
+    if (now - this.scannedAt < 30_000 && !this.newlyNamed(now)) return;
     this.scannedAt = now;
     const candidates: { id: string; file: string; stat: fs.Stats }[] = [];
     const excluded = this.opts.excluded();
@@ -1288,6 +1727,7 @@ export class DesktopSessions {
     // duplicate rows the sidebar filter was added against (stale prior ids) do not come back.
     const outside = this.externalProcesses();
     for (const [id, at] of this.named) if (sidebar?.has(id) || now - at > NAMED_MS) this.named.delete(id);
+    const seenIds = new Set<string>();
     try {
       for (const project of fs.readdirSync(this.projects, { withFileTypes: true })) {
         if (!project.isDirectory()) continue; // Never follow project symlinks or recurse.
@@ -1295,12 +1735,21 @@ export class DesktopSessions {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const id = entry.name.slice(0, -6);
           if (!entry.isFile() || !entry.name.endsWith(".jsonl") || !UUID.test(id) || excluded.has(id)) continue;
+          seenIds.add(id);
+          const forced = this.named.has(id) || outside.has(id);
+          // An id the app's sidebar does not hold is never listed: rejected before a stat. Without a
+          // sidebar the age decides, and a transcript found old is not stat'ed again for a while.
+          if (!forced && sidebar?.size && !sidebar.has(id)) continue;
+          if (!forced && !sidebar?.size && now - (this.stale.get(id) ?? -Infinity) < STALE_RECHECK_MS) continue;
           const file = path.join(dir, entry.name);
           const stat = fs.lstatSync(file);
-          if (stat.isFile() && (this.named.has(id) || outside.has(id) || (sidebar?.size ? sidebar.has(id) : stat.mtimeMs >= now - RECENT_MS))) candidates.push({ id, file, stat });
+          if (!stat.isFile()) continue;
+          if (forced || sidebar?.size || stat.mtimeMs >= now - RECENT_MS) { this.stale.delete(id); candidates.push({ id, file, stat }); }
+          else this.stale.set(id, now);
         }
       }
     } catch (error) { if (!missing(error)) throw error; }
+    for (const id of this.stale.keys()) if (!seenIds.has(id)) this.stale.delete(id);
     candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
     const next = new Map<string, Source>();
     for (const { id, file, stat } of candidates) {
@@ -1316,9 +1765,15 @@ export class DesktopSessions {
       next.set(id, source);
     }
     this.sources = next;
+    const unlisted = new Map<string, number>();
+    for (const id of this.appNamed()) if (!next.has(id)) unlisted.set(id, this.unlisted.get(id) ?? (this.scannedOnce ? now : -Infinity));
+    this.unlisted = unlisted;
+    this.scannedOnce = true;
     for (const id of this.tasks.keys()) if (!next.has(id)) this.tasks.delete(id);
     for (const id of this.tailSubs.keys()) if (!next.has(id)) this.tailSubs.delete(id);
     for (const id of this.tailCopies.keys()) if (!next.has(id)) this.tailCopies.delete(id);
+    for (const id of this.tailKeys.keys()) if (!next.has(id)) this.tailKeys.delete(id);
+    for (const id of this.tailDeliveries.keys()) if (!next.has(id)) this.tailDeliveries.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
     for (const [id, cached] of this.imported) if (!next.has(id)) { this.dispose(cached); this.imported.delete(id); }
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
@@ -1371,7 +1826,7 @@ export class DesktopSessions {
   private childrenUnchanged(id: string, children?: Map<string, SubagentState>): boolean {
     return [...(children ?? [])].every(([toolUseId, child]) => {
       const info = this.subInfo(id, toolUseId, child.input);
-      return !info.terminal && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
+      return !settledTerminal(child, info) && info.model === child.model && info.steps === child.steps && (info.bytes ?? 0) === child.bytes;
     });
   }
 
@@ -1382,12 +1837,19 @@ export class DesktopSessions {
     try {
       const stat = fs.fstatSync(fd);
       const cached = this.imported.get(id);
-      if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) return cached.log;
+      if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) {
+        // A delivered message's sender record may have been written since: its row is updated in the same log.
+        this.recheckDeliveries(id, this.logDeliveries.get(cached.log), body => cached.log.append(body));
+        return cached.log;
+      }
+      // A transcript that only grew is read from where the last pass stopped (same log, same epoch);
+      // one that was replaced, shortened or rewritten is rebuilt, with a new epoch.
+      if (cached && this.extendSnapshot(id, cached, fd, stat)) return cached.log;
       if (cached) { this.dispose(cached); this.imported.delete(id); }
       this.temp ??= fs.mkdtempSync(path.join(os.tmpdir(), "ripple-desktop-"));
       const dir = fs.mkdtempSync(path.join(this.temp, "snapshot-"));
-      const log = this.importInto(id, dir, this.opts.now ?? Date.now);
-      this.imported.set(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, children: new Map([...(this.tailSubs.get(id) ?? [])].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
+      const { log, cursor } = this.importWithCursor(id, dir, this.opts.now ?? Date.now, false);
+      this.imported.set(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
       return log;
     } finally { fs.closeSync(fd); }
   }
@@ -1411,7 +1873,9 @@ export class DesktopSessions {
     this.subImports.clear();
     this.tailSubs.clear();
     this.tailCopies.clear();
+    this.tailKeys.clear();
     this.agentMaps.clear();
+    this.subScans.clear();
     if (this.temp) fs.rmSync(this.temp, { recursive: true, force: true });
     this.temp = null;
   }
@@ -1467,19 +1931,20 @@ const CHUNK = 1024 * 1024;
 async function scanLinesAsync(fd: number, size: number, visit: (line: string) => void | Promise<void>, wanted: (line: Buffer) => boolean): Promise<void> {
   const read = promisify(fs.read);
   const buffer = Buffer.alloc(CHUNK);
-  let carry = Buffer.alloc(0);
+  let parts: Buffer[] = [];
   for (let offset = 0; offset < size;) {
     const { bytesRead: n } = await read(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
     if (!n) break;
     offset += n;
-    const data = carry.length ? Buffer.concat([carry, buffer.subarray(0, n)]) : buffer.subarray(0, n);
+    const data = buffer.subarray(0, n);
     let start = 0;
     for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
-      const line = data.subarray(start, end);
+      const line = parts.length ? Buffer.concat([...parts, data.subarray(start, end)]) : data.subarray(start, end);
+      parts = [];
       if (wanted(line)) await visit(line.toString("utf8"));
       start = end + 1;
     }
-    carry = Buffer.from(data.subarray(start));
+    if (start < n) parts.push(Buffer.from(data.subarray(start)));
     await new Promise<void>(resolve => setImmediate(resolve));
   }
 }
@@ -1487,19 +1952,27 @@ async function scanLinesAsync(fd: number, size: number, visit: (line: string) =>
 // Streaming chunks, not readFileSync: no full-file buffer, even for a multi-GB transcript.
 function scanLines(fd: number, size: number, visit: (line: string) => void, from = 0): number {
   const buffer = Buffer.alloc(WINDOW);
-  let carry = Buffer.alloc(0);
+  // The unterminated end of a line is kept as slices and joined once, when its newline arrives: a
+  // line many windows long is copied once, not once per window.
+  let parts: Buffer[] = [];
+  let carried = 0;
   for (let offset = from; offset < size;) {
     const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
     if (!n) break;
     offset += n;
-    const data = Buffer.concat([carry, buffer.subarray(0, n)]);
+    const data = buffer.subarray(0, n);
     let start = 0;
     for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
-      visit(data.toString("utf8", start, end));
+      if (parts.length) {
+        parts.push(data.subarray(start, end));
+        visit(Buffer.concat(parts).toString("utf8"));
+        parts = [];
+        carried = 0;
+      } else visit(data.toString("utf8", start, end));
       start = end + 1;
     }
-    carry = Buffer.from(data.subarray(start));
+    if (start < n) { parts.push(Buffer.from(data.subarray(start))); carried += n - start; }
   }
   // An in-flight unterminated append is ignored until the next snapshot.
-  return size - carry.length;
+  return size - carried;
 }

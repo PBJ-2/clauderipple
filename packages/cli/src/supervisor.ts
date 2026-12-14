@@ -9,7 +9,7 @@ import * as launchd from "./launchd.ts";
 import * as schtasks from "./schtasks.ts";
 import * as systemd from "./systemd.ts";
 import type { AgentRemove, AgentRestart, AgentStart, AgentStop, Ownership } from "./ownership.ts";
-import { type RouterIdentity, adminUrl, awaitIdentity, probeRouter, routerIdentity } from "./router-state.ts";
+import { type AgyWaitOptions, type RestartLook, type RouterIdentity, adminUrl, awaitIdentity, probeListening, probeRouter, readRestartState, routerIdentity, waitForAgyTurns } from "./router-state.ts";
 import { runtime } from "./runtime.ts";
 import { windowsPowerShellEnv } from "./windows-powershell.ts";
 
@@ -404,6 +404,45 @@ export function restartAgent(opts: { waitMs?: number; onProgress?: (msg: string)
   // router started beside them would fight their next relaunch for the port.
   if (isWindows) return restartWindowsRouter(windowsOps(home), opts);
   return isLinux ? systemd.restartAgent(home, opts) : launchd.restartAgent(home, opts);
+}
+
+/**
+ * A restart's result; "replaced": another restart replaced the router while this one waited;
+ * "agy-unreadable": the router answers but its Antigravity agent turns could not be read, so it was
+ * not restarted (a restart could cut a live turn); "agy-unsupported": an older router that reports
+ * neither its turns nor its model calls in progress, not restarted for the same reason; "foreign-port":
+ * something that is not the ClaudeRipple router holds the admin port, so there is nothing to wait on
+ * and a restart would not get the router a port.
+ */
+export type RestartRouterResult = RestartResult | "replaced" | "agy-unreadable" | "agy-unsupported" | "foreign-port";
+
+/**
+ * `clauderipple restart`: first wait for the Antigravity agent turns in progress (up to 30 min,
+ * router-state.waitForAgyTurns), then the ordinary restart. The router drains at once on any
+ * shutdown request (installers stop it on a deadline of their own), so this command is where the
+ * wait lives, on every platform. It runs before restartAgent takes the service lock, so a second
+ * `restart --force`, or an install, is never refused while it waits. `force` skips the wait.
+ */
+export function restartRouter(
+  opts: { waitMs?: number; onProgress?: (msg: string) => void; home?: string; force?: boolean } = {},
+  deps: { readState?: () => RestartLook; restart?: () => RestartResult; agyWait?: AgyWaitOptions } = {},
+): RestartRouterResult {
+  const { force, ...restartOpts } = opts;
+  const home = opts.home ?? homeDir();
+  if (!force) {
+    const end = waitForAgyTurns(deps.readState ?? (() => readRestartState(home)), {
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+      // Down only when the connection is refused: a status that times out is a slow router, which may
+      // be serving a turn (probeRouter's "absent" counts a timeout as nobody).
+      answers: () => probeListening(`${adminUrl(home)}/api/status`, 3_000),
+      ...deps.agyWait,
+    });
+    if (end === "replaced") return "replaced";
+    if (end === "unreadable") return "agy-unreadable";
+    if (end === "unsupported") return "agy-unsupported";
+    if (end === "foreign") return "foreign-port";
+  }
+  return (deps.restart ?? (() => restartAgent(restartOpts)))();
 }
 
 /** Path to the supervisor's own definition, for status output. */

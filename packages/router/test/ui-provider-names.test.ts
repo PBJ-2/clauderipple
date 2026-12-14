@@ -128,6 +128,14 @@ test("two ChatGPT providers keyed work and personal are named with their keys in
   ]);
 });
 
+test("a removed provider named only by a failed record is still offered in the Logs provider menu", () => {
+  const h = harness();
+  h.ui.setState({ providers: { work: chatgpt() } }, { providers: { work: live("chatgpt") } });
+  // The caller passes the recent and the failed records together; the failure's provider is in neither the config nor the usage.
+  h.ui.renderProviderFilter({ providers: {}, models: [] }, [{ provider: "work" }, { provider: "retired-relay", ok: false }]);
+  assert.deepEqual(h.logsOptions().map(option => option.value), ["work", "retired-relay"]);
+});
+
 test("a provider that no other shares its name keeps the plain name, and a label that tells two apart replaces the key", () => {
   const h = harness();
   h.ui.setState({ providers: { work: chatgpt(), personal: chatgpt("Home GPT") } }, { providers: { work: live("chatgpt"), personal: live("chatgpt") } });

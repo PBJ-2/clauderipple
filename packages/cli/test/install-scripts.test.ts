@@ -18,7 +18,7 @@ const read = (name: string): string => fs.readFileSync(path.join(scripts, name),
 
 test("install writes a fresh starter config owner-only", { skip: process.platform === "win32" }, t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-starter-config-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   for (const name of ["ca.pem", "ca.key", "leaf.pem", "leaf.key"]) fs.writeFileSync(path.join(home, name), "test");
   const settings = path.join(home, "settings.json");
   // A foreign proxy stops install before it can register or start a real supervisor.

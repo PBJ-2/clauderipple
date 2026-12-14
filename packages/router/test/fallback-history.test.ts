@@ -118,7 +118,7 @@ async function fixture(stream: boolean, run: (f: {
     proxy.close(); nativeAgent.destroy();
     upstream.closeAllConnections(); nativeUpstream.closeAllConnections();
     await Promise.all([new Promise<void>(resolve => upstream.close(() => resolve())), new Promise<void>(resolve => nativeUpstream.close(() => resolve()))]);
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

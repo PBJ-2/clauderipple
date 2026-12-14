@@ -5,8 +5,12 @@
 // model (`<task-notification>` with the task's `<task-id>` and `<status>`, read 2026-10-24). A stop
 // the model asked for (TaskStop) ends it at once; a command bound to its agent's final response ends
 // with that agent; and a Stop that no longer lists one in flight settles it until a notice says how.
+//
+// An agent that ends its turn while its own commands still run is not finished: the Claude app lists
+// it as running, and it may wake by itself when one ends (read 2026-11-24, engine 2.1.330). The card
+// stays running, `waiting`, until its last command ends or a notification says it finished.
 
-import type { BgTask } from '../types'
+import type { AgentRec, BgTask } from '../types'
 
 /** Tasks kept: every running one, then the latest that ended. */
 export const TASKS_KEPT = 40
@@ -107,12 +111,13 @@ function settled(task: BgTask, now: number): BgTask {
 
 /**
  * Whether a Stop's `background_tasks` (the session's) leaves `task` running: listed itself, and, for
- * a worker's, its worker listed too. The Claude app drops a worker's commands from its list with the
- * worker; and a session kept four dead commands of a long-ended worker running for ten hours, no
- * notice of theirs ever arriving (2026-11-01).
+ * a worker's, its worker listed too, unless the worker is one waiting on its own commands (`waiting`:
+ * its ids), which the Claude app keeps running with them. The app drops a finished worker's commands
+ * from its list; and a session kept four dead commands of a long-ended worker running for ten hours,
+ * no notice of theirs ever arriving (2026-11-01).
  */
-export function stillRunning(task: BgTask, inFlight: readonly string[]): boolean {
-  return inFlight.includes(task.id) && (task.agentId === undefined || inFlight.includes(task.agentId))
+export function stillRunning(task: BgTask, inFlight: readonly string[], waiting: readonly string[] = []): boolean {
+  return inFlight.includes(task.id) && (task.agentId === undefined || inFlight.includes(task.agentId) || waiting.includes(task.agentId))
 }
 
 /**
@@ -120,13 +125,119 @@ export function stillRunning(task: BgTask, inFlight: readonly string[]): boolean
  * has not reached a hook. How it ended is not known yet, so it reads as done until a notice says
  * otherwise (endTasks).
  */
-export function settleTasks(list: readonly BgTask[], inFlight: readonly string[], now: number): BgTask[] {
-  return list.map(task => task.state === 'running' && !stillRunning(task, inFlight) ? settled(task, now) : task)
+export function settleTasks(list: readonly BgTask[], inFlight: readonly string[], now: number, waiting: readonly string[] = []): BgTask[] {
+  return list.map(task => task.state === 'running' && !stillRunning(task, inFlight, waiting) ? settled(task, now) : task)
 }
 
-/** The running tasks agent `agentId` leaves behind as it ends, settled: they leave the list with it. */
+/**
+ * The running tasks agent `agentId` leaves behind as it ends for good, settled: a notice that comes
+ * later says how each ended. An agent with commands of its own still running is not ended for good
+ * (ownRunning), so this is only for one with none that outlive its turn.
+ */
 export function settleWithAgent(list: readonly BgTask[], agentId: string, now: number): BgTask[] {
   return list.map(task => task.agentId === agentId && task.state === 'running' ? settled(task, now) : task)
+}
+
+/**
+ * The running commands of agent `agentId` that outlive its turn: the work it is still waiting on when
+ * it ends one. A command bound to its final response ends with that turn (endWithAgent), so it is not one.
+ */
+export function ownRunning(list: readonly BgTask[], agentId: string): BgTask[] {
+  return list.filter(task => task.agentId === agentId && task.state === 'running' && !task.endsWithAgent)
+}
+
+/**
+ * The engine's summary for an agent that ended its turn with its own background work still running
+ * ("<description> is waiting on its own background work"); a finished one reads "<description> finished".
+ * Only that suffix form counts, at the very end: a description that merely mentions the words
+ * ("Fix the agent waiting on its own background work") is the agent's own, and a finished agent whose
+ * description says so must not come back to life. Read only where the task list cannot say (agentsAfterNotice).
+ */
+export function isWaitingSummary(summary: string | undefined): boolean {
+  return /(^|\s)is waiting on its own background work$/i.test((summary ?? '').trim())
+}
+
+/** The card of an agent whose turn ended with work of its own still running: running, as the Claude app shows it, its clock kept. */
+export function waitOnOwn(agent: AgentRec): AgentRec {
+  const { endedAt: _ended, now: _now, toolSince: _since, ...rest } = agent
+  return { ...rest, state: 'running', waiting: true }
+}
+
+/** A waiting agent's card ended, its wait counted in its time. */
+export function endWaiting(agent: AgentRec, state: 'done' | 'failed', now: number): AgentRec {
+  const { waiting: _waiting, ...rest } = agent
+  return { ...rest, state, endedAt: now }
+}
+
+/**
+ * What a notification, and the change it made to the task list (`before` to `after`), leave of each
+ * agent that waits on work of its own. A waiting agent ends when its last command of its own ended,
+ * or when a notification says it finished (or failed). A notification that it is waiting returns
+ * an agent shown done to running: it comes a few milliseconds after the turn's end, and the list is
+ * the first word on it, this one only where the list knows no command of the agent's. A running
+ * agent that is not waiting has woken or is mid-turn, and the notice leaves it be.
+ */
+export function agentsAfterNotice(agents: readonly AgentRec[], ends: readonly TaskEnd[], before: readonly BgTask[], after: readonly BgTask[], now: number): AgentRec[] {
+  return agents.map(agent => {
+    const notice = ends.find(end => end.id === agent.id)
+    const how = notice ? endState(notice.status) : undefined
+    const waits = how === 'done' && isWaitingSummary(notice?.summary)
+    if (waits && !agent.waiting) {
+      if (agent.state !== 'done') return agent
+      const mine = after.filter(task => task.agentId === agent.id && !task.endsWithAgent)
+      // Every command it left has ended: it wakes on its own or is finished, either way not waiting.
+      if (mine.length && !mine.some(task => task.state === 'running')) return agent
+      return waitOnOwn(agent)
+    }
+    if (agent.waiting && how && !waits) return endWaiting(agent, how === 'done' ? 'done' : 'failed', now)
+    if (agent.waiting && ownRunning(before, agent.id).length && !ownRunning(after, agent.id).length) return endWaiting(agent, 'done', now)
+    return agent
+  })
+}
+
+/**
+ * The waiting agents a notification says finished (or failed): their own commands still running leave
+ * the list with them, as they did when a turn ended for good (settleWithAgent). The engine says
+ * "finished" only when the agent has no live background work of its own left.
+ */
+export function finishedByNotice(agents: readonly AgentRec[], ends: readonly TaskEnd[]): string[] {
+  return agents.filter(agent => {
+    if (!agent.waiting) return false
+    const notice = ends.find(end => end.id === agent.id)
+    return !!notice && !!endState(notice.status) && !isWaitingSummary(notice.summary)
+  }).map(agent => agent.id)
+}
+
+/** One entry of a Stop's `background_tasks`: its id, and its status where the engine says one. */
+export type StopEntry = { id: string; status?: string }
+
+/** An entry the engine lists as ended (the word read as endState reads a notice's): not in flight any more. */
+function listedEnded(entry: StopEntry): boolean {
+  return /^(completed|done|failed|error|killed|stopped|cancel+ed)$/i.test((entry.status ?? '').trim())
+}
+
+/**
+ * The waiting agents a Stop's `background_tasks` (`listed`) leaves nothing of: neither the agent nor
+ * any command of its own (in `tasks`) is listed, so nothing is left to wake it or to say it ended.
+ * One a hot reload left behind ends this way, done, the wait counted in its time.
+ *
+ * A wait the engine's notice alone opened (no command of its own tracked) also needs the list to
+ * hold no running entry we cannot place: engine 2.1.330 lists running work without owner ids, and
+ * an agent that gave the waiting notice is internally completed, so a command of its own whose start
+ * the mod missed is listed unattributed. An entry is placed when it is another known agent or a task
+ * the mod tracks (the main session's, or another agent's); an explicitly empty list ends the wait.
+ */
+export function agentsAfterStop(agents: readonly AgentRec[], listed: readonly StopEntry[], tasks: readonly BgTask[], now: number): AgentRec[] {
+  const inFlight = listed.map(entry => entry.id)
+  const known = new Set([...agents.map(a => a.id), ...tasks.map(task => task.id)])
+  const unplaced = listed.some(entry => !listedEnded(entry) && !known.has(entry.id))
+  return agents.map(agent => {
+    if (!agent.waiting || inFlight.includes(agent.id)) return agent
+    const own = tasks.filter(task => task.agentId === agent.id && !task.endsWithAgent)
+    if (own.some(task => inFlight.includes(task.id))) return agent
+    if (!own.length && unplaced) return agent
+    return endWaiting(agent, 'done', now)
+  })
 }
 
 /** The exit code a command's summary names ("… failed with exit code 1"), if any. */

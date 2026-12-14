@@ -45,8 +45,19 @@ const DEFAULT_RATE_LIMIT_MS = 60_000;
 const DEFAULT_STICKY_MS = 60 * 60_000;
 const TRANSIENT_MS = 10_000;
 const EXHAUSTED_MS = 30 * 60_000;
+/** Short default and ceiling for backend-capacity 429 cooldowns so failover triggers without parking. */
+const CAPACITY_DEFAULT_MS = TRANSIENT_MS;
+const CAPACITY_MAX_COOLDOWN_MS = DEFAULT_RATE_LIMIT_MS;
 /** A relay passing on its upstream's failure; whatever status it chose, the credential did nothing. */
 export const RELAY_UPSTREAM_FAILED = /upstream (request )?failed/i;
+/** The backend's own pool is short, not this credential over a limit. Codex answers a capacity
+ *  squeeze this way (measured 2026-11-30:
+ *  `{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}`,
+ *  and `Server is temporarily limiting requests (not your usage limit)`). Resting the account until
+ *  the weekly plan window reset held every GPT turn out of rotation while Codex kept answering;
+ *  instead `classify` gives it a short rate-limit cooldown (`min(Retry-After, 60s)`, 10 s default)
+ *  so another account or fallback takes over and this account recovers quickly. */
+export const UPSTREAM_AT_CAPACITY = /turn_rate_limit_exceeded|codex is at capacity|server is temporarily limiting requests|not your usage limit/i;
 /** Cloudflare refusing a request by its fingerprint before the vendor reads the key (#132). */
 export const CLOUDFLARE_FINGERPRINT_BLOCK = /\berror (?:code:\s*)?1010\b/i;
 /** A `Retry-After` beyond this is treated as "not within this session"; the credential is parked. */
@@ -97,6 +108,15 @@ export function classify(status: number, retryAfterMs?: number, body = ""): Verd
   // key answered 200 five seconds later. Charging it a cooldown moved every turn of that window to
   // another credential (or failed it), and the identical request works on the next attempt.
   if (status === 429 && RELAY_UPSTREAM_FAILED.test(body)) return { retryable: true, kind: "transient", cooldownMs: 0, quarantine: false };
+  // Codex saying it is at capacity is the backend's pool, not this account's quota window: step
+  // aside briefly (as `rate-limit`, so fetchWithRetry stops after one refusal instead of running
+  // the 10-attempt transient ladder) using `min(Retry-After, 60s)` with a short default, so
+  // another account or configured fallback takes over and this account recovers quickly.
+  if (status === 429 && UPSTREAM_AT_CAPACITY.test(body)) {
+    const rawMs = retryAfterMs !== undefined && Number.isFinite(retryAfterMs) ? retryAfterMs : CAPACITY_DEFAULT_MS;
+    const capacityMs = Math.max(1_000, Math.min(CAPACITY_MAX_COOLDOWN_MS, Math.round(rawMs)));
+    return { retryable: true, kind: "rate-limit", cooldownMs: capacityMs, quarantine: false };
+  }
   if (status === 429) return { retryable: true, kind: "rate-limit", cooldownMs: bounded(retryAfterMs ?? DEFAULT_RATE_LIMIT_MS), quarantine: false };
   // The same relay answers 402 for a model whose own endpoint is down ("server_error … Upstream
   // request failed: Endpoint is unavailable", OpenCode Go for minimax-m3.1-flash-free, 2026-10-22).
@@ -149,8 +169,15 @@ export function retryAfterMs(headers: Record<string, string | string[] | undefin
  */
 export type Credential = { id: string; headers: Record<string, string>; label?: string; ownerId?: string; healthKey?: string; preferred?: boolean; paused?: boolean };
 
-/** Cooldowns and failures belong to the durable account, so a token refresh never clears a rest. */
-type Health = { cooldownUntil: number; failures: number };
+/** An owner's hold on one durable account: until when, and what the dashboard should say about it. */
+export type AccountHold = { until: number; detail?: Record<string, unknown> };
+
+/**
+ * Cooldowns and failures belong to the durable account, so a token refresh never clears a rest.
+ * `capacityUntil` is the part of `cooldownUntil` a backend-capacity 429 asked for: a fresh quota
+ * reading says nothing about the backend's pool, so `clearQuotaRest` leaves it running.
+ */
+type Health = { cooldownUntil: number; failures: number; capacityUntil?: number };
 
 export type CredentialReport = {
   id: string;
@@ -158,6 +185,14 @@ export type CredentialReport = {
   state: "ready" | "cooling" | "quarantined";
   /** Seconds until this credential is usable again; absent when it is ready or quarantined. */
   cooldownSeconds?: number;
+  /**
+   * Seconds a genuine rest (a refusal the vendor answered) still has to run, when there is one. Under
+   * `state: "cooling"` it tells a rest the dashboard can end ("use now") from an account the owner
+   * is holding back, where ending it would only start the same hold again.
+   */
+  restSeconds?: number;
+  /** Seconds an owner's hold (a usage cap the account has reached) still has to run, when there is one. */
+  holdSeconds?: number;
   /**
    * Seconds each resting quota scope (a Claude model family's weekly window) still has to run. A scope
    * rests only its own models, so `state` stays `ready`. Filled by the caller that knows its scopes
@@ -190,6 +225,17 @@ export type CredentialReport = {
  */
 export class CredentialPool {
   private readonly health = new Map<string, Health>();
+  /**
+   * Accounts the owner asked to leave alone until a stated time (a usage cap the account has reached),
+   * keyed like `health`. Not a failure and not clamped to `MAX_COOLDOWN_MS`: a weekly window that
+   * resets in three days must not come back every six hours to spend one more real request. Kept apart
+   * from `health` so lifting it (cap changed, fresh reading under the cap) never erases a genuine 429 rest.
+   *
+   * Keyed by the durable account (owner id) alone, not by provider: two providers that share stored
+   * accounts share the account's usage, so a hold one of them set binds both. The pool outlives
+   * every adapter, so a provider edit that rebuilds an adapter leaves the hold where it was.
+   */
+  private readonly holds = new Map<string, AccountHold>();
   /** Runtime credential id → the durable account whose cooldowns and failures it shares. */
   private readonly accounts = new Map<string, { ownerId: string; healthKey: string }>();
   /** Runtime credential ids whose token generation a 401 parked; a new generation starts unparked. */
@@ -248,9 +294,18 @@ export class CredentialPool {
     return h;
   }
 
+  /** The durable login behind a runtime credential, which is what a hold is keyed by. */
+  private ownerOf(provider: string, id: string): string {
+    return this.accounts.get(this.key(provider, id))?.ownerId ?? id;
+  }
+
+  private heldUntil(provider: string, id: string): number {
+    return this.holds.get(this.ownerOf(provider, id))?.until ?? 0;
+  }
+
   private usable(provider: string, id: string, scope?: string): boolean {
     const h = this.healthOf(provider, id);
-    if (this.quarantined.has(this.key(provider, id)) || h.cooldownUntil > this.now()) return false;
+    if (this.quarantined.has(this.key(provider, id)) || h.cooldownUntil > this.now() || this.heldUntil(provider, id) > this.now()) return false;
     if (!scope) return true;
     return (this.health.get(this.scopedKey(provider, id, scope))?.cooldownUntil ?? 0) <= this.now();
   }
@@ -344,6 +399,10 @@ export class CredentialPool {
     h.failures++;
     if (verdict.quarantine) this.quarantined.add(this.key(provider, id));
     else h.cooldownUntil = Math.max(h.cooldownUntil, this.now() + verdict.cooldownMs);
+    // Only `classify`'s capacity branch yields a rate-limit for a 429 with this body (a relay's is transient).
+    if (verdict.kind === "rate-limit" && status === 429 && UPSTREAM_AT_CAPACITY.test(body)) {
+      h.capacityUntil = Math.max(h.capacityUntil ?? 0, this.now() + verdict.cooldownMs);
+    }
     return verdict;
   }
 
@@ -358,6 +417,26 @@ export class CredentialPool {
     this.remember(provider, [credential]);
     const h = this.scopedHealthOf(provider, credential.id, scope);
     h.cooldownUntil = Math.max(h.cooldownUntil, this.now() + Math.max(1_000, Math.min(MAX_COOLDOWN_MS, Math.round(ms))));
+  }
+
+  /**
+   * Keep one durable account (by owner id) out of `pick` and `hasUsable` for every provider until
+   * `untilMs` (epoch ms), with no failure charged and no six-hour clamp. `detail` is what the
+   * dashboard says about the hold. `releaseHold` lifts it; so does the time passing.
+   */
+  hold(ownerId: string, untilMs: number, detail?: Record<string, unknown>): void {
+    this.holds.set(ownerId, { until: untilMs, ...(detail ? { detail } : {}) });
+  }
+
+  /** Lift a hold early. Leaves cooldowns and quarantines alone; true when there was one. */
+  releaseHold(ownerId: string): boolean {
+    return this.holds.delete(ownerId);
+  }
+
+  /** The hold on an account that is still running, if any. */
+  heldAccount(ownerId: string): AccountHold | undefined {
+    const held = this.holds.get(ownerId);
+    return held && held.until > this.now() ? held : undefined;
   }
 
   /**
@@ -377,7 +456,11 @@ export class CredentialPool {
     if (scoped && scoped.cooldownUntil <= this.now()) this.health.delete(this.scopedKey(provider, id, scope!));
   }
 
-  /** Operator action from the dashboard: give a parked credential, and all its scopes, another chance now. */
+  /**
+   * Operator action from the dashboard: give a parked credential, and all its scopes, another chance now.
+   * An owner's hold is not a parked credential and stays: it ends when the owner changes the cap that
+   * set it, or when its time passes.
+   */
   clear(provider: string, id?: string): void {
     if (id) {
       const runtime = this.key(provider, id);
@@ -392,6 +475,21 @@ export class CredentialPool {
   }
 
   /**
+   * A fresh usage reading shows room: end the credential's quota rest as `clear` does, but keep a
+   * backend-capacity rest running to its own Retry-After. The reading is about the plan window, not
+   * the backend's pool; clearing that rest sent the next turn straight back into the overloaded
+   * backend instead of the fallback (a dashboard poll refreshing the reading, PR #195 review).
+   */
+  clearQuotaRest(provider: string, id: string): void {
+    const capacityUntil = this.healthOf(provider, id).capacityUntil ?? 0;
+    this.clear(provider, id);
+    if (capacityUntil > this.now()) {
+      const h = this.healthOf(provider, id);
+      h.cooldownUntil = h.capacityUntil = capacityUntil;
+    }
+  }
+
+  /**
    * Clear every token generation of one durable login, including a paused or expired one, and its
    * scopes. The login's own rest may live under a health key of its own (the app login's account
    * identity), which the runtime map is what connects back to `ownerId`.
@@ -401,6 +499,7 @@ export class CredentialPool {
     for (const key of [...this.health.keys()]) {
       if (key === account || key.startsWith(`${account}#`) || key.startsWith(`${account}:`)) this.health.delete(key);
     }
+    this.holds.delete(ownerId);
     for (const [runtime, record] of [...this.accounts]) {
       // Two providers can share one login ("current"): each clear forgets only its own mappings.
       if (record.ownerId !== ownerId || !runtime.startsWith(`${provider}/`)) continue;
@@ -433,12 +532,16 @@ export class CredentialPool {
     return credentials.map((c) => {
       const h = this.healthOf(provider, c.id);
       const quarantined = this.quarantined.has(this.key(provider, c.id));
-      const cooling = !quarantined && h.cooldownUntil > now;
+      const held = this.heldUntil(provider, c.id);
+      const until = Math.max(h.cooldownUntil, held);
+      const cooling = !quarantined && until > now;
       return {
         id: c.id,
         ...(c.label ? { label: c.label } : {}),
         state: quarantined ? "quarantined" : cooling ? "cooling" : "ready",
-        ...(cooling ? { cooldownSeconds: Math.ceil((h.cooldownUntil - now) / 1000) } : {}),
+        ...(cooling ? { cooldownSeconds: Math.ceil((until - now) / 1000) } : {}),
+        ...(cooling && h.cooldownUntil > now ? { restSeconds: Math.ceil((h.cooldownUntil - now) / 1000) } : {}),
+        ...(cooling && held > now ? { holdSeconds: Math.ceil((held - now) / 1000) } : {}),
         failures: h.failures,
         paused: c.paused === true,
         preferred: c.preferred === true,

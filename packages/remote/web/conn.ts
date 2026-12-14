@@ -134,6 +134,19 @@ export class Link {
   }
 
   /**
+   * The phone's own network changed (the platform's reachability, not a failed attempt). It came
+   * back: try now, instead of waiting out the retry (an open socket is probed, as `nudge` does). It
+   * went: an attempt that is only connecting or waiting says "offline" at once, so the person is told
+   * it is the phone and not the computer; an open socket is left to the ping, which finds out whether
+   * it still carries traffic. The app calls this on each change, not on every report.
+   */
+  network(online: boolean): void {
+    if (this.stopped || this.status.state === "denied") return;
+    if (online) { this.nudge(); return; }
+    if (this.status.state === "connecting" || this.status.state === "waiting") this.connect();
+  }
+
+  /**
    * The app came back to the front. The time it spent in the background was the phone's, not the
    * computer's silence: counting it put "no answer for 4 minutes" on screen the moment someone
    * returned from another app (Discord, 2026-10-22). The count starts again from now.
@@ -305,6 +318,9 @@ export class Link {
     if (this.stopped || this.status.state === "denied") return;
     this.set({ attempt: this.status.attempt + 1, downSince: this.status.downSince ?? this.deps.now() });
     if (this.epoch !== epoch) return;
+    // A socket that died with the phone's own network is the phone's outage, and says so at once
+    // rather than after the first retry finds the network still gone.
+    if (!immediate && !this.deps.isOnline()) { this.set({ state: "offline", nextAt: null }); if (this.epoch !== epoch) return; }
     if (immediate) this.connect(); else this.schedule();
   }
 

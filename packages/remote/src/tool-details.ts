@@ -1,5 +1,5 @@
 // Pure tool presentation data. Shared by host serialization, web and native; no platform imports.
-import type { Text, ToolCall } from "./protocol.ts";
+import type { Text, ToolActivityState, ToolCall } from "./protocol.ts";
 
 export function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -79,7 +79,8 @@ export function changeCount(name: string, input: Record<string, unknown> | null)
   }), { added: 0, removed: 0 });
 }
 
-export interface ActivityTool extends ToolCall { result?: { ok: boolean } }
+/** `live`: the call's live state (activityV1), which says how it ended before its result row arrives. */
+export interface ActivityTool extends ToolCall { result?: { ok: boolean }; live?: { state: ToolActivityState } }
 export type SummaryRow =
   | { type: "tool"; tool: ActivityTool }
   /** A worker. `call` is the Agent call it came from; `background` says it was started in the background (its call may not say so). */
@@ -225,7 +226,10 @@ interface Call { id: string; name: string; summary: string; input: Record<string
 function callOf(row: SummaryRow, index: number): Call {
   const tool = row.type === "tool" ? row.tool : row.call;
   const name = tool?.name ?? "Agent", input = toolInput(tool?.input);
-  const status: Status = row.type === "tool" ? (tool?.result ? tool.result.ok ? "succeeded" : "failed" : "pending")
+  // Before its result row arrives, a call's live end (activityV1) already says how it went: never "running" once it ended.
+  const live = tool?.live?.state;
+  const status: Status = row.type === "tool" ? (tool?.result ? tool.result.ok ? "succeeded" : "failed"
+      : live === "done" ? "succeeded" : live === "error" ? "failed" : live === "interrupted" ? "stopped" : "pending")
     : row.status === "running" ? "pending" : row.status === "done" ? "succeeded" : row.status;
   return {
     id: tool?.id ?? `#${index}`, name, summary: tool?.summary ?? "", input, status, worker: row.type === "subagent",
@@ -276,6 +280,30 @@ function captionMeta(call: Call): string {
     case "task": return stringField(input, "description") || stringField(input, "subagent_type") || call.description || call.summary;
     default: return call.name === "Skill" && stringField(input, "skill") ? `/${stringField(input, "skill")}` : "";
   }
+}
+
+/**
+ * What a call's live line says after its verb ("foo.ts", a pattern, a command's description), from the call's own
+ * input: the words the folded line uses for a running call, kept by the host with the live row (activityV1) so a
+ * phone words the line in its own language without the input.
+ */
+export function liveToolMeta(name: string, input: Record<string, unknown> | null, summary: string): string {
+  return captionMeta({ id: "", name, summary, input, status: "pending", background: false, worker: false, description: "" });
+}
+
+/** The live line's words where no desktop spinner supplied them: the Claude app's verbs, by phase. */
+const PHASE_WORDS: Record<"thinking" | "working", Pair> = { thinking: ["생각 중", "Thinking"], working: ["작업 중", "Working"] };
+/**
+ * The one line a session's live activity reads (SessionActivity, activityV1): the desktop spinner's own words while
+ * they belong to this turn (`exact`), else the line the Claude app's tool rows would say ("읽는 중 notes.md"), else
+ * "생각 중" / "작업 중". `exact` tells the two apart for anyone who must not call derived words the app's own.
+ */
+export function activityLine(activity: { phase: string; tool?: { name: string; meta: string }; caption?: { text: string } }, language: Language): { text: string; exact: boolean } {
+  if (activity.caption?.text) return { text: activity.caption.text, exact: true };
+  if ((activity.phase === "tool" || activity.phase === "building") && activity.tool) {
+    return { text: [toolVerb(activity.tool.name, "running", language), activity.tool.meta].filter(Boolean).join(" "), exact: false };
+  }
+  return { text: pick(activity.phase === "thinking" ? PHASE_WORDS.thinking : PHASE_WORDS.working, language), exact: false };
 }
 
 /**

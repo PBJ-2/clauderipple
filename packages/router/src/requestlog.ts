@@ -3,6 +3,7 @@ import fs from "node:fs";
 import zlib from "node:zlib";
 import path from "node:path";
 import type { ThinkingBlock } from "./thinking.ts";
+import { AppendWriter, flushPendingSync } from "./append-writer.ts";
 import { loadAaPricesFrom } from "./prices.ts";
 import { UsageHistory, addConversations, emptyConversations, finishConversations, modelRowOf, recordConversations, addTotals, emptyTotals, finishTotals, recordTotals, sortByVolume, type BucketTotals, type SummaryBucket, type UsageSummary } from "./usage-history.ts";
 
@@ -53,6 +54,20 @@ export type RequestRecord = {
   servedTier?: string;
   stopReason?: string;
   usage?: RequestUsage;
+  /**
+   * An Antigravity agent turn whose model calls were logged as rows of their own (one per call agy
+   * made, same session and conversation; ARCHITECTURE §4d-iii): how many, and the turn's totals, for
+   * display only. Those rows carry the tokens; this row's `usage` is only what they did not account
+   * for (usually absent), and a finished turn is not counted as a request of its own (`recordTotals`).
+   */
+  agentCalls?: { n: number; total: RequestUsage };
+  /**
+   * The conversation's context after this response, in tokens, where the provider keeps the
+   * conversation itself (an Antigravity agent turn: agy's own count, the figure the response's usage
+   * gave Claude Code, so its band shows it). The phone's gauge reads this instead of adding up the
+   * row's usage, which is what agy's calls spent (audit 2026-12-11).
+   */
+  context?: number;
   note?: string;
   stream: boolean;
   /**
@@ -79,7 +94,7 @@ export type RequestRecord = {
 };
 
 /** A kind or a set of kinds; a record matches any of them. */
-type RequestFilter = { provider?: string; kind?: RequestRecord["kind"] | RequestRecord["kind"][]; session?: string };
+type RequestFilter = { provider?: string; kind?: RequestRecord["kind"] | RequestRecord["kind"][]; session?: string; failedOnly?: boolean };
 
 export type RequestSummary = Omit<UsageSummary, "earliest">;
 export type { SummaryBucket };
@@ -107,14 +122,22 @@ function normalized(record: RequestRecord): RequestRecord {
 export class RequestLog {
   private readonly file: string;
   private readonly max: number;
-  private readonly maxBytes: number;
+  private readonly writer: AppendWriter;
   private records: RequestRecord[];
   private readonly history: UsageHistory;
 
   constructor(file: string, max = 2000, maxBytes = DEFAULT_MAX_BYTES) {
     this.file = file;
     this.max = max;
-    this.maxBytes = maxBytes;
+    this.writer = new AppendWriter({
+      file,
+      shouldRotate: (size, incoming) => size > 0 && size + incoming > maxBytes,
+      rotate: async (current) => {
+        const previous = `${current}.1`;
+        await fs.promises.rm(previous, { force: true });
+        await fs.promises.rename(current, previous);
+      },
+    });
     const persisted = this.readRecords(this.file);
     this.records = persisted.slice(-this.max);
     this.history = new UsageHistory(path.join(path.dirname(file), "usage-hourly.jsonl"));
@@ -136,20 +159,14 @@ export class RequestLog {
     this.history.add(record);
     this.records.push(record);
     if (this.records.length > this.max) this.records.splice(0, this.records.length - this.max);
-    const line = JSON.stringify(record) + "\n";
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const bytes = Buffer.byteLength(line);
-      const size = fs.existsSync(this.file) ? fs.statSync(this.file).size : 0;
-      if (size > 0 && size + bytes > this.maxBytes) {
-        const previous = `${this.file}.1`;
-        fs.rmSync(previous, { force: true });
-        fs.renameSync(this.file, previous);
-      }
-      fs.appendFileSync(this.file, line, "utf8");
-    } catch {
-      // Request logging must never alter the proxy response path.
-    }
+    // Queued and written off the loop, in order; the rotation rule is the one the synchronous write had:
+    // a line that would take a non-empty file past its limit starts a fresh file, the old one becoming `.1`.
+    this.writer.append(JSON.stringify(record) + "\n");
+  }
+
+  /** Resolves once every record added so far is in the file. */
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   list(n: number, filter: RequestFilter = {}): RequestRecord[] {
@@ -161,6 +178,7 @@ export class RequestLog {
       if (filter.provider && record.provider !== filter.provider) continue;
       if (kind && !kind.includes(record.kind)) continue;
       if (filter.session && record.session !== filter.session) continue;
+      if (filter.failedOnly && (record.ok || record.resent)) continue;
       out.push(normalized(record));
     }
     return out;
@@ -173,7 +191,8 @@ export class RequestLog {
     const providerConversations = new Map<string, ReturnType<typeof emptyConversations>>();
     const providers = new Map<string, BucketTotals>();
     const models = new Map<string, { totals: BucketTotals; provider: string; model: string; purpose?: "web-search" }>();
-    for (const record of this.records) {
+    // The last hour is read from the history's exact window; the 2,000-record ring dropped a busy hour's older requests.
+    for (const record of this.history.lastHour(sinceMs) ?? this.records) {
       const at = Date.parse(record.at);
       if (!Number.isFinite(at) || at < sinceMs) continue;
       const accounting = recordConversations(record);
@@ -203,6 +222,9 @@ export class RequestLog {
   }
 
   private readRecords(file: string): RequestRecord[] {
+    // A log opened on a file this process is still writing (a reload after a restart of its owner)
+    // reads what was added so far, not what the disk has caught up with.
+    flushPendingSync(file);
     try {
       return fs.readFileSync(file, "utf8")
         .split("\n")
@@ -317,9 +339,7 @@ export class ResponseUsageTap {
       this.encodedBytes += chunk.length;
       return;
     }
-    const text = this.decoder.decode(chunk, { stream: true });
-    if (this.isSse) this.feedSse(text);
-    else this.feedJson(text);
+    this.feedText(this.decoder.decode(chunk, { stream: true }));
   }
 
   finish(): ObservedResponse {
@@ -337,15 +357,10 @@ export class ResponseUsageTap {
         return {};
       }
       this.encodedChunks = [];
-      const text = plain.toString("utf8");
-      if (this.isSse) this.feedSse(text);
-      else this.feedJson(text);
+      this.feedText(plain.toString("utf8"));
     }
     const tail = this.decoder.decode();
-    if (tail) {
-      if (this.isSse) this.feedSse(tail);
-      else this.feedJson(tail);
-    }
+    if (tail) this.feedText(tail);
     if (this.isSse && this.carry) this.feedSse("\n");
     return {
       ...(this.usage ? { usage: this.usage } : {}),
@@ -353,6 +368,11 @@ export class ResponseUsageTap {
       ...(this.messageId !== undefined ? { messageId: this.messageId } : {}),
       ...(this.servedTier !== undefined ? { servedTier: this.servedTier } : {}),
     };
+  }
+
+  private feedText(text: string): void {
+    if (this.isSse) this.feedSse(text);
+    else this.feedJson(text);
   }
 
   // Complete lines are consumed before the cap applies, so an inflated body or one large chunk keeps

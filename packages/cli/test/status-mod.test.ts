@@ -44,7 +44,7 @@ function withSettings(initial: Record<string, unknown>, body: (file: string, roo
     body(file, root);
   } finally {
     delete process.env.CLAUDE_SETTINGS_PATH;
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

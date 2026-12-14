@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer } from "ws";
 import { tokenMatches } from "./config.ts";
-import { clientEvent, clientFeatures, settingsResponse } from "./client-compat.ts";
+import { clientEvent, clientEvents, clientFeatures, undrawn, clientSessions, settingsResponse } from "./client-compat.ts";
 import { chunkFrames } from "./chunks.ts";
 import type { Phone } from "./local-control.ts";
 import { browse, macConsent, makeFolder, recentFolders } from "./folders.ts";
@@ -17,13 +17,15 @@ import type { RecentSource } from "./folders.ts";
 import { diffScope, diffView } from "./diff.ts";
 import { gitInfo } from "./worktree.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_STALE_MS, STALE_MS } from "./protocol.ts";
-import type { BlobChunk, ClientMsg, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionEvent } from "./protocol.ts";
+import type { BlobChunk, ClientMsg, EngineCompatibility, HostInfo, HostMsg, ProviderGroup, ReqOp, RippleStatus, SessionActivity, SessionEvent, SessionSummary, ToolActivity } from "./protocol.ts";
 import { SEEN_MS, SLOW_VISIBLE_MS, VISIBLE_MS } from "./push.ts";
 import type { Notifier } from "./push.ts";
 import { OutcomeUnknownError } from "./receipts.ts";
+import { WithdrawnError } from "./queue.ts";
 import { rippleStatus } from "./router.ts";
 import type { RouterClient } from "./router.ts";
 import type { Sessions } from "./sessions.ts";
+import type { ActivityChange, ActivityStore } from "./activity-projection.ts";
 
 /** Stop writing to a client whose socket has this much queued; its pump resumes when it drains. */
 const HIGH_WATER = 1024 * 1024;
@@ -33,14 +35,18 @@ const CATCHUP_FRAMES = 4;
 const BATCH_MS = 80;
 /** Sent at once, with nothing held back: a permission request the phone must answer, and the decision that clears it. */
 const URGENT_EVENTS: ReadonlySet<SessionEvent["kind"]> = new Set(["permission", "permission_decided"]);
-/** A failure's machine code for the phone (`desktop_busy`, `desktop_approval_local`, ...), or undefined: other codes are internal. */
+/** A failure's machine code for the phone (`desktop_busy`, `desktop_approval_local`, `settings_blocked`, ...), or undefined: other codes are internal. */
 const machineCode = (e: unknown): string | undefined => {
   const code = (e as { code?: unknown }).code;
-  return typeof code === "string" && code.startsWith("desktop_") ? code : undefined;
+  return typeof code === "string" && (code.startsWith("desktop_") || code === "settings_blocked") ? code : undefined;
 };
 /** `/api/limits` makes the router read each provider's quota; once a minute is plenty for percentages. */
 const LIMITS_MS = 60_000;
 const BLOB_CHUNK_CHARS = 60_000;
+/** A session's status line goes to list watchers at most this often; the newest one always follows (activityV1). */
+const ACTIVITY_LIST_MS = 100;
+/** Held activity waits behind open event windows (BATCH_MS each) at most this long. */
+const ACTIVITY_HOLD_MS = 1_000;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".ts": "text/javascript; charset=utf-8",
@@ -79,6 +85,8 @@ export interface ServerOptions {
   pushDevices?: () => string[];
   clearPush?: () => void;
   now?: () => number;
+  /** Live activity (activityV1, activity-projection.ts): the status line each listed session carries, and what an attach starts from. */
+  activity?: Pick<ActivityStore, "activity" | "snapshot">;
 }
 
 /**
@@ -113,6 +121,21 @@ interface Client {
   /** The session list waiting for a backed-up connection to drain. */
   sessionsRetry: ReturnType<typeof setTimeout> | null;
   features: ReturnType<typeof clientFeatures>;
+  /** Live activity held back while the connection is backed up (or its transcript is still owed): per session, the
+   * newest state of each changed row, and whether the client's rows are to be replaced (`reset`). Sent once it drains. */
+  activityOut?: Map<string, { tools: Map<string, ToolActivity>; reset: boolean }>;
+  activityRetry?: ReturnType<typeof setTimeout> | null;
+  /** when the oldest activity still held was held */
+  activityHeldAt?: number;
+  /** per session, the status line the last activity frame sent to this client carried (lineKey) */
+  activityLines?: Map<string, string>;
+}
+
+/** A status line as a client holds it: everything but the time it was read at (`at`), which every read renews. */
+function lineKey(activity: SessionActivity | null): string {
+  if (!activity) return "null";
+  const { at: _at, ...line } = activity;
+  return JSON.stringify(line);
 }
 
 export class HostServer {
@@ -308,9 +331,14 @@ export class HostServer {
   onEvent(session: string, event?: SessionEvent): void {
     const snapshot = this.opts.sessions.summaryOf(session)?.origin === "desktop";
     const urgent = !event || URGENT_EVENTS.has(event.kind);
+    // A snapshot log keeps its epoch while the transcript only grows, so a phone already on that
+    // epoch is sent just the new events; only a rebuilt snapshot (new epoch) restarts from its tail.
+    let epoch: string | undefined;
+    if (snapshot) { try { epoch = this.opts.sessions.log(session).epoch; } catch { /* attach below says why */ } }
     for (const c of this.clients) {
       if (!c.authed || !c.attached.has(session)) continue;
-      if (snapshot) this.attach(c, session, undefined, undefined);
+      if (snapshot && c.attached.get(session)?.epoch !== epoch) this.attach(c, session, undefined, undefined);
+      else if (snapshot) { this.markSeen(c, session); if (urgent) this.pumpNow(c, session); else this.pumpLater(c, session); }
       else if (urgent) this.pumpNow(c, session);
       else this.pumpLater(c, session);
     }
@@ -319,7 +347,10 @@ export class HostServer {
   /** Schedules one send of the session's unsent events at the end of its window (at most one window per client and session). */
   private pumpLater(c: Client, session: string): void {
     if (c.batches.has(session)) return;
-    c.batches.set(session, setTimeout(() => this.pumpNow(c, session), BATCH_MS));
+    c.batches.set(session, setTimeout(() => {
+      try { this.pumpNow(c, session); }
+      catch (error) { this.opts.log?.(`pump ${session} dropped: ${error instanceof Error ? error.message : String(error)}`); this.detach(c, session); }
+    }, BATCH_MS));
   }
 
   /** Cancels the session's window, if one is open, and sends everything the client is owed, in order. */
@@ -328,10 +359,14 @@ export class HostServer {
     if (timer) clearTimeout(timer);
     c.batches.delete(session);
     this.pump(c, session);
+    // Live activity held behind this window goes right after it, never before it.
+    if (c.activityOut?.size) this.drainActivity(c);
   }
 
   /** Session list changed (state, pending count, a new one). Coalesced; lists are small but frequent. */
   onSessions(): void {
+    // Which sessions are published may have changed (a section hidden, a record superseded): read it again.
+    this.published = null;
     if (this.sessionsTimer) return;
     this.sessionsTimer = setTimeout(() => {
       this.sessionsTimer = null;
@@ -341,9 +376,164 @@ export class HostServer {
     }, 150);
   }
 
+  /**
+   * Live activity changed for a session (activity-projection.ts). Its status line goes to every `activityV1` client, so a
+   * list shows it with nobody attached (at most every ACTIVITY_LIST_MS per session, the newest always last); changed tool
+   * rows go only to the clients attached to that session. An older client gets neither: its list and timeline are as before.
+   */
+  onActivity(session: string, change: ActivityChange): void {
+    const source = this.opts.activity;
+    if (!source) return;
+    // A session the phone's list leaves out (a hidden sidebar section, a superseded record) tells nobody what it does;
+    // a phone still attached to it is sent the whole set once it is listed again (resyncShown).
+    if (!this.isPublished(session)) { this.missActivity(session); return; }
+    // `reset`: the rows held were another conversation's (or process's): attached clients replace theirs with the set now.
+    const rows = change.reset ? source.snapshot(session).tools : change.tools;
+    if (rows.length || change.reset) {
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, rows, !!change.reset);
+    }
+    if (!change.summary) return;
+    if (this.activityTimers.has(session)) return;
+    const wait = Math.max(0, (this.activitySentAt.get(session) ?? 0) + ACTIVITY_LIST_MS - this.now());
+    const flush = (): void => {
+      this.activityTimers.delete(session);
+      this.activitySentAt.set(session, this.now());
+      if (this.activitySentAt.size > 500) this.activitySentAt.delete(this.activitySentAt.keys().next().value!);
+      if (!this.isPublished(session)) return;
+      // A client whose last frame of the session already carried this line (the rows frame an attached one was just
+      // sent reads the line too) is not sent it again; one with a frame of it held gets the newest line when that goes.
+      const line = lineKey(source.activity(session) ?? null);
+      for (const c of this.clients) {
+        if (!c.authed || !c.features.has("activityV1") || c.activityOut?.has(session)) continue;
+        if (c.activityLines?.get(session) === line) continue;
+        this.sendActivity(c, session, [], false);
+      }
+    };
+    if (wait === 0) { this.activityTimers.set(session, null); flush(); return; }
+    this.activityTimers.set(session, setTimeout(flush, wait));
+  }
+  private activityTimers = new Map<string, ReturnType<typeof setTimeout> | null>();
+  private activitySentAt = new Map<string, number>();
+  /** The ids of the list the phones are sent, as of `at` (read again when older than a second). */
+  private published: { ids: ReadonlySet<string>; at: number } | null = null;
+
+  /** Sessions whose activity was left unsent while they were not listed: attached clients hold rows that are behind. */
+  private activityMissed = new Set<string>();
+
+  private isPublished(session: string): boolean {
+    if (!this.published || this.now() - this.published.at > 1_000) {
+      try { this.publish(this.opts.sessions.list().map(s => s.id)); }
+      catch { return false; }
+    }
+    return this.published!.ids.has(session);
+  }
+
+  private publish(ids: readonly string[]): void {
+    this.published = { ids: new Set(ids), at: this.now() };
+    if (!this.activityMissed.size) return;
+    const shown = [...this.activityMissed].filter(session => this.published!.ids.has(session));
+    if (!shown.length) return;
+    for (const session of shown) this.activityMissed.delete(session);
+    // After the list that shows them again has gone out (listed() is building it now).
+    queueMicrotask(() => this.resyncShown(shown));
+  }
+
+  private missActivity(session: string): void {
+    this.activityMissed.delete(session);
+    this.activityMissed.add(session);
+    if (this.activityMissed.size > 500) this.activityMissed.delete(this.activityMissed.keys().next().value!);
+  }
+
+  /**
+   * Sessions listed again after activity was left unsent for them: a client still attached replaces its rows with the
+   * host's whole set (a reset), never merging later changes into rows that missed some.
+   */
+  private resyncShown(sessions: readonly string[]): void {
+    const source = this.opts.activity;
+    if (!source) return;
+    for (const session of sessions) {
+      if (!this.isPublished(session)) { this.missActivity(session); continue; }
+      const tools = source.snapshot(session).tools;
+      for (const c of this.clients) if (c.authed && c.features.has("activityV1") && c.attached.has(session)) this.sendActivity(c, session, tools, true);
+    }
+  }
+
+  /**
+   * One activity frame for a client, its status line read now. Activity is the lowest priority on the wire: while the
+   * socket is above its high-water mark, or the client is still owed transcript (a pump or tail waiting to drain), the
+   * frame is held, coalesced to the newest state of each row per session, and sent only once that has drained, so it
+   * never delays the conversation or an approval. Once a session has frames held, later ones join them (in order).
+   */
+  private sendActivity(c: Client, session: string, tools: readonly ToolActivity[], reset: boolean): void {
+    if (c.ws.readyState !== c.ws.OPEN) return;
+    const held = c.activityOut?.get(session);
+    if (!held && !this.activityBlocked(c)) {
+      this.activityFrame(c, session, tools, reset);
+      return;
+    }
+    const out = c.activityOut ??= new Map();
+    if (!out.size) c.activityHeldAt = this.now();
+    const entry = reset || !held ? { tools: new Map<string, ToolActivity>(), reset: reset || false } : held;
+    for (const row of tools) { const key = `${row.scope}\u0000${row.id}`; entry.tools.delete(key); entry.tools.set(key, row); }
+    out.delete(session);
+    out.set(session, entry);
+    this.retryActivity(c);
+  }
+
+  /**
+   * Transcript the client is owed goes first: a full socket, a pump or tail waiting to retry, or an event window still
+   * open (its events are older than the activity). A window holds activity for at most ACTIVITY_HOLD_MS, so sessions
+   * that keep streaming in turn never starve it (each window that closes sends what is held right after it: pumpNow).
+   */
+  private activityBlocked(c: Client): boolean {
+    if (c.ws.bufferedAmount >= HIGH_WATER || c.retries.size > 0 || c.pendingTail.size > 0 || c.pumping.size > 0) return true;
+    return c.batches.size > 0 && (!c.activityOut?.size || this.now() - (c.activityHeldAt ?? 0) < ACTIVITY_HOLD_MS);
+  }
+
+  private retryActivity(c: Client): void {
+    if (c.activityRetry) return;
+    c.activityRetry = setTimeout(() => { c.activityRetry = null; this.drainActivity(c); }, 200);
+  }
+
+  /**
+   * Sends what is held, once nothing owed goes before it. Visibility and attachment are read again now, not as they
+   * were when the frame was held: a session hidden meanwhile sends nothing, and one the client detached from meanwhile
+   * sends only its status line (its rows are for attached clients).
+   */
+  private drainActivity(c: Client): void {
+    const out = c.activityOut;
+    if (!out?.size || c.ws.readyState !== c.ws.OPEN) return;
+    for (const [session, entry] of out) {
+      if (this.activityBlocked(c)) { this.retryActivity(c); return; }
+      out.delete(session);
+      if (!this.isPublished(session)) { if (c.attached.has(session)) this.missActivity(session); continue; }
+      const attached = c.attached.has(session);
+      this.activityFrame(c, session, attached ? [...entry.tools.values()] : [], attached && entry.reset);
+    }
+  }
+
+  /** Sends one activity frame with the status line read now, and notes the line the client now holds. */
+  private activityFrame(c: Client, session: string, tools: Iterable<ToolActivity>, reset: boolean): void {
+    const activity = this.opts.activity?.activity(session) ?? null;
+    this.send(c, { t: "activity", session, activity, tools: [...tools], ...(reset ? { reset: true as const } : {}), at: this.now() });
+    const lines = c.activityLines ??= new Map();
+    lines.delete(session);
+    lines.set(session, lineKey(activity));
+    if (lines.size > 500) lines.delete(lines.keys().next().value!);
+  }
+
+  /** The listed sessions, each with its live status line when one is observed (stripped for older clients by clientSessions). */
+  private listed(): SessionSummary[] {
+    const list = this.opts.sessions.list();
+    this.publish(list.map(s => s.id));
+    const source = this.opts.activity;
+    if (!source) return list;
+    return list.map(summary => { const activity = source.activity(summary.id); return activity ? { ...summary, activity } : summary; });
+  }
+
   private sessionList(): Extract<HostMsg, { t: "sessions" }> | null {
     try {
-      return { t: "sessions", sessions: this.opts.sessions.list(), groups: this.opts.sessions.groups() };
+      return { t: "sessions", sessions: this.listed(), groups: this.opts.sessions.groups() };
     } catch (error) {
       this.opts.log?.(`session list failed: ${error instanceof Error ? error.message : String(error)}`);
       return null;
@@ -361,10 +551,11 @@ export class HostServer {
         if (latest) this.sendSessions(c, latest);
       }, 200);
     } else this.send(c, msg);
-    // A rebase can replace the log without appending an event afterward.
+    // A rebase can replace the log without appending an event afterward, and a snapshot can grow under its
+    // own epoch (a background worker's end is appended to its parent) with no onEvent call to announce it.
     for (const [id, cursor] of c.attached) {
-      const epoch = msg.sessions.find(session => session.id === id)?.epoch;
-      if (epoch && epoch !== cursor.epoch) this.pump(c, id);
+      const summary = msg.sessions.find(session => session.id === id);
+      if (summary?.epoch && (summary.epoch !== cursor.epoch || summary.lastSeq > cursor.seq)) this.pump(c, id);
     }
   }
 
@@ -393,6 +584,26 @@ export class HostServer {
   }
 
   private attach(c: Client, session: string, epoch: string | undefined, afterSeq: number | undefined): void {
+    this.attachLog(c, session, epoch, afterSeq);
+    // After the log: the live rows a client holds are replaced by the host's whole set (a reconnect may have missed some).
+    const source = this.opts.activity;
+    if (source && c.features.has("activityV1") && c.attached.has(session)) {
+      if (this.isPublished(session)) this.sendActivity(c, session, source.snapshot(session).tools, true);
+      else this.missActivity(session);
+    }
+  }
+
+  private attachLog(c: Client, session: string, epoch: string | undefined, afterSeq: number | undefined): void {
+    // A record folded into another (one app session, one row) is never served under its old id, whatever is still on
+    // disk under it (the old conversation's transcript): the phone is sent the list, whose row for the record that
+    // stays names the old id in `supersedes`, so it follows there (its movedOn), and told the old id is gone.
+    const successor = this.opts.sessions.successor(session);
+    if (successor) {
+      const list = this.sessionList();
+      if (list) this.sendSessions(c, list);
+      this.send(c, { t: "error", code: "no_session", message: "no such session", session });
+      return;
+    }
     if (!this.opts.sessions.has(session)) { this.send(c, { t: "error", code: "no_session", message: "no such session", session }); return; }
     this.markSeen(c, session);
     // A Mac session may already have approvals waiting from before this attach (or before the
@@ -431,8 +642,37 @@ export class HostServer {
     if (c.retries.has(session)) return;
     c.retries.set(session, setTimeout(() => {
       c.retries.delete(session);
-      this.pump(c, session);
+      // Outside any socket handler: a session that cannot be read any more must not take the host down.
+      try { this.pump(c, session); }
+      catch (error) { this.opts.log?.(`pump ${session} dropped: ${error instanceof Error ? error.message : String(error)}`); this.detach(c, session); }
     }, 200));
+  }
+
+  /** The client is sent nothing more of this session: its cursor and any pump or window waiting for it go. */
+  private detach(c: Client, session: string): void {
+    c.attached.delete(session);
+    c.pendingTail.delete(session);
+    const retry = c.retries.get(session);
+    if (retry) clearTimeout(retry);
+    c.retries.delete(session);
+    const batch = c.batches.get(session);
+    if (batch) clearTimeout(batch);
+    c.batches.delete(session);
+  }
+
+  /**
+   * Record `from` was folded into another (Sessions.converge): phones attached to `from` are sent nothing more of it, and
+   * no pump retry or event window for it fires later. The next list names `from` in that record's `supersedes`, so a
+   * phone that had it open follows there and attaches to it.
+   */
+  retire(from: string): void {
+    let changed = false;
+    for (const c of this.clients) {
+      if (!c.attached.has(from) && !c.retries.has(from) && !c.batches.has(from) && !c.pendingTail.has(from)) continue;
+      this.detach(c, from);
+      changed = true;
+    }
+    if (changed) this.syncWatches();
   }
 
   private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>): void {
@@ -472,6 +712,9 @@ export class HostServer {
       c.pendingTail.clear();
       if (c.sessionsRetry) clearTimeout(c.sessionsRetry);
       c.sessionsRetry = null;
+      if (c.activityRetry) clearTimeout(c.activityRetry);
+      c.activityRetry = null;
+      c.activityOut?.clear();
       if (c.authed && c.clientId) this.lastSeen.set(c.clientId, c.lastRx);
       this.clients.delete(c);
       this.syncWatches();
@@ -486,7 +729,13 @@ export class HostServer {
 
   private send(c: Client, msg: HostMsg): void {
     if (c.ws.readyState !== c.ws.OPEN) return;
-    if (msg.t === "events" || msg.t === "history") msg = { ...msg, events: msg.events.map(event => clientEvent(event, c.features)) };
+    if (msg.t === "events" || msg.t === "history") {
+      const events = clientEvents(msg.events, c.features);
+      // A live batch of lines this client does not draw is nothing to send (the host's cursor for it moved already).
+      if (msg.t === "events" && msg.events.length && !events.length && !msg.tail) return;
+      msg = { ...msg, events };
+    }
+    if (msg.t === "ready" || msg.t === "sessions") msg = { ...msg, sessions: clientSessions(msg.sessions, c.features) };
     const text = JSON.stringify(msg);
     const bytes = Buffer.byteLength(text);
     if (bytes > FRAME_CAP) {
@@ -521,7 +770,7 @@ export class HostServer {
         c.authed = true;
         c.clientId = clientId;
         c.features = clientFeatures(msg.features);
-        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.opts.sessions.list(), groups: this.opts.sessions.groups() });
+        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.listed(), groups: this.opts.sessions.groups() });
       } else {
         this.send(c, { t: "denied", reason: "token" });
         c.ws.close(4003, "denied");
@@ -538,14 +787,7 @@ export class HostServer {
       case "hello": return;
       case "attach": this.attach(c, msg.session, msg.epoch, msg.afterSeq); return;
       case "detach": {
-        c.attached.delete(msg.session);
-        c.pendingTail.delete(msg.session);
-        const retry = c.retries.get(msg.session);
-        if (retry) clearTimeout(retry);
-        c.retries.delete(msg.session);
-        const batch = c.batches.get(msg.session);
-        if (batch) clearTimeout(batch);
-        c.batches.delete(msg.session);
+        this.detach(c, msg.session);
         this.syncWatches();
         return;
       }
@@ -564,14 +806,17 @@ export class HostServer {
         if (!s.has(msg.session)) return;
         const log = s.log(msg.session);
         const mismatch = msg.epoch !== undefined && msg.epoch !== log.epoch;
-        const page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
+        let page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
+        // A page of lines this client does not draw would read as "nothing older" to it: go on to the next one.
+        for (let more = 0; more < 16 && page.hasOlder && page.events.length && page.events.every(event => undrawn(event, c.features)); more++) page = log.before(page.events[0]!.seq);
         this.send(c, { t: "history", session: msg.session, reqId: msg.reqId, epoch: log.epoch, events: page.events, hasOlder: page.hasOlder });
-        // Reading can rebuild a desktop snapshot before its watcher notices. Notify every reader,
+        // Reading can rebuild a desktop snapshot before its watcher notices, or extend it under its own
+        // epoch (a finished background worker's `done`): notify every reader whose cursor is behind it,
         // even when the requester is an older client that did not send an epoch.
         const requesterCursor = c.attached.get(msg.session);
         for (const peer of this.clients) {
           const cursor = peer.attached.get(msg.session);
-          if (peer.authed && cursor && cursor.epoch !== log.epoch) this.pump(peer, msg.session);
+          if (peer.authed && cursor && (cursor.epoch !== log.epoch || log.lastSeq > cursor.seq)) this.pump(peer, msg.session);
         }
         if (mismatch && !requesterCursor) this.attach(c, msg.session, undefined, undefined);
         else if (mismatch && requesterCursor?.epoch === log.epoch) this.sendTail(c, msg.session, log);
@@ -593,9 +838,10 @@ export class HostServer {
         try {
           const desktop = s.list().some(session => session.id === msg.session && session.origin === "desktop");
           const id = await s.orderedSend(msg.session, msg.clientMsgId, msg.text, msg.attachments, msg.behavior);
-          // A message the person sends after a Stop is them carrying on: the queue goes on after it.
-          // `id` is the session the message went to (a session the app moved on from answers at its new id).
-          s.resumeQueue(id);
+          // A message the person sends after a Stop is them carrying on: the queue goes on after it, but not past
+          // a message whose delivery is unknown (resumeAfterSend). `id` is the session the message went to (a
+          // session the app moved on from answers at its new id).
+          s.resumeAfterSend(id);
           // The message's own echo may sit in a window; it goes before the ack, so the phone never drops the
           // optimistic bubble before the real one has arrived.
           if (c.batches.has(id)) this.pumpNow(c, id);
@@ -603,7 +849,11 @@ export class HostServer {
           this.send(c, { t: "ack", clientMsgId: msg.clientMsgId, session: id, ...(queued ? { queued: true as const } : {}) });
           if (desktop && id === msg.session) this.attach(c, id, undefined, undefined);
         } catch (e) {
-          if (e instanceof OutcomeUnknownError) {
+          if (e instanceof WithdrawnError) {
+            // Taken back out of the queue by another phone, then resent by one that lost the answer. An ack, because an
+            // app that does not know `withdrawn` stops its retry on any ack; an error would leave it a retry button.
+            this.send(c, { t: "ack", clientMsgId: msg.clientMsgId, session: msg.session, withdrawn: true });
+          } else if (e instanceof OutcomeUnknownError) {
             this.send(c, { t: "error", code: "outcome_unknown", message: e.message, clientMsgId: msg.clientMsgId, session: msg.session });
           } else {
             // A failure with a machine code of its own (`desktop_mod_offline`, `desktop_busy`) keeps it, as decide does.
@@ -629,7 +879,9 @@ export class HostServer {
           const data = await s.setMode(msg.sessionId, msg.mode, msg.reqId);
           this.send(c, settingsResponse(msg.reqId, data, c.features));
         } catch (e) {
-          this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message });
+          // A refusal with a code of its own (`settings_blocked`: Remote Control is off) keeps it; the phone shows the sentence.
+          const code = machineCode(e);
+          this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message, ...(code ? { code } : {}) });
         }
         return;
       case "interrupt":
@@ -645,7 +897,9 @@ export class HostServer {
             if (response.t === "res" && !response.ok) this.send(c, { t: "error", code: msg.t, session: msg.session, message: response.error });
           }
         } catch (e) {
-          if (msg.reqId) this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message });
+          // A model change refused for Remote Control being off says so with its own code (`settings_blocked`).
+          const code = msg.t === "set_model" ? machineCode(e) : undefined;
+          if (msg.reqId) this.send(c, { t: "res", reqId: msg.reqId, ok: false, error: (e as Error).message, ...(code ? { code } : {}) });
           else this.send(c, { t: "error", code: msg.t, session: msg.session, message: (e as Error).message });
         }
         return;
@@ -720,18 +974,23 @@ export class HostServer {
         if (typeof op.path !== "string" || !op.path || op.path.length > 512) throw new Error("Invalid folder path.");
         return macConsent(summary.cwd, () => readSessionFolderFile(summary.cwd, op.path), { wait: 2500 });
       }
-      case "enqueue": await s.enqueue(op.session, op.clientMsgId, op.text, op.attachments ?? []); return { queued: true };
+      case "enqueue":
+        // A taken-back id is answered, not failed: an app that does not know `withdrawn` reads the reply as "handed over"
+        // and stops (the same as for an id the queue already holds); an app that does drops its message without retrying.
+        try { await s.enqueue(op.session, op.clientMsgId, op.text, op.attachments ?? []); }
+        catch (e) { if (e instanceof WithdrawnError) return { queued: false, withdrawn: true }; throw e; }
+        return { queued: true };
       case "queue_remove": return s.removeQueued(op.session, op.id);
       case "queue_send": return { session: await s.sendQueued(op.session, op.id, { interrupt: op.interrupt === true }) };
       case "queue_resume": s.resumeQueue(op.session); return null;
       case "blob": {
         if (!s.has(op.session)) throw new Error("no such session");
-        const text = s.blob(op.session, op.id);
-        if (text === null) throw new Error("no such blob");
         const offset = op.offset ?? 0;
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new Error("Invalid blob offset.");
-        const end = Math.min(text.length, offset + BLOB_CHUNK_CHARS);
-        const chunk: BlobChunk = { text: text.slice(offset, end), offset, next: end < text.length ? end : null, bytes: Buffer.byteLength(text) };
+        if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid blob offset.");
+        let chunk: BlobChunk | null;
+        try { chunk = s.blobChunk(op.session, op.id, offset, BLOB_CHUNK_CHARS); }
+        catch (error) { if (error instanceof RangeError) throw new Error("Invalid blob offset."); throw error; }
+        if (chunk === null) throw new Error("no such blob");
         return chunk;
       }
       case "sub": {
@@ -804,6 +1063,16 @@ export class HostServer {
     if ((problem ?? undefined) === this.hostInfo.desktopProblem) return;
     const next: HostInfo = { ...this.hostInfo, ...(problem ? { desktopProblem: problem } : {}) };
     if (!problem) delete next.desktopProblem;
+    this.setHostInfo(next);
+  }
+
+  /** The engine-contract check finished (host start, or the engine rewrote its declarations). Advisory; the phone only shows it. */
+  setEngineCompatibility(info: EngineCompatibility | null): void {
+    // `checkedAt` moves on every check; only a change a phone could see is worth a message.
+    const shown = (value: EngineCompatibility | null | undefined): string => value ? JSON.stringify({ ...value, checkedAt: 0 }) : "";
+    if (shown(info) === shown(this.hostInfo.engineCompatibility)) return;
+    const next: HostInfo = { ...this.hostInfo, ...(info ? { engineCompatibility: info } : {}) };
+    if (!info) delete next.engineCompatibility;
     this.setHostInfo(next);
   }
 

@@ -24,7 +24,7 @@ function fixture(t: { after(fn: () => void): void }) {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const cfg: Config = { ...structuredClone(DEFAULTS), admin: { port: 0 },
     providers: { gpt: { type: "openai-compatible", url: "https://example.test", models: [{ id: "gpt-test", contextWindow: 475000 }] },

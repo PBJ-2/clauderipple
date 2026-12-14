@@ -28,17 +28,20 @@ import { Notifier, loadVapid, webPushSender } from "./push.ts";
 import { ExpoNotifier, expoSender } from "./expo-push.ts";
 import { RelayHost, loadHostKey } from "./relay.ts";
 import type { WsLike } from "./relay.ts";
-import { DesktopProblemAlert, RelayWatch } from "./watch.ts";
+import { DesktopProblemAlert, RelayWatch, macLastWake, macUserIdle } from "./watch.ts";
 import { OUTAGE_COPY, WATCH_TTL_S, recoveredBody } from "./protocol.ts";
 import { RouterClient } from "./router.ts";
 import { keepWorkerAccountsFresh } from "./worker-labels.ts";
 import { HostServer } from "./server.ts";
 import { LocalControl } from "./local-control.ts";
-import { findClaude, specFor, cliLoginWarning } from "./service.ts";
+import { findClaude, specFor, cliLoginWarning, resolveHostClaude } from "./service.ts";
 import { installService, uninstallService, serviceStatus, servicePaths, renderService, supervisorName, controlShutdown, refreshPlan, hostStatus, refreshRunningHost } from "./host-service.ts";
-import { Sessions } from "./sessions.ts";
+import { Sessions, summarize } from "./sessions.ts";
+import { ActivityStore } from "./activity-projection.ts";
+import { AppSessionDirectory } from "./app-session-directory.ts";
 import { REMOTE_USAGE } from "./usage.ts";
 import { desktopHandoff } from "./handoff.ts";
+import { installCrashHandlers, syncLineWriter } from "./crash-guard.ts";
 import { windowsSidebarRoot } from "./sidebar.ts";
 import type { QueryFn } from "./sessions.ts";
 import { claudeBinary, claudeCodeLogin } from "../../cli/src/claude-auth.ts";
@@ -47,6 +50,7 @@ import { VERSION } from "../../router/src/version.ts";
 import { requestHostUpdate, refreshHostUpdate } from "./host-update.ts";
 import { applyProcessPriority } from "../../router/src/process-priority.ts";
 import { processSnapshot } from "./processes.ts";
+import { engineMcpTypesPath, engineTypesPath, startEngineContractMonitor } from "./engine-contract.ts";
 
 /** How long the host waits for the first process list before it starts anyway with an empty one. */
 const PROCESS_PRIME_WAIT_MS = 10_000;
@@ -134,6 +138,11 @@ async function runHost(): Promise<void> {
   if (!process.stdout.isTTY) stampLines(process.stdout);
   if (!process.stderr.isTTY) stampLines(process.stderr);
   const log = (line: string): void => { process.stderr.write(`${line}\n`); };
+  // A rejection nobody awaited and an uncaught exception are both logged with their stack and exit
+  // non-zero, so the supervisor relaunches the host (launchd KeepAlive, the Windows launcher loop).
+  // The stack goes out synchronously: a queued stream write is lost when process.exit follows it.
+  const logSync = syncLineWriter(2);
+  installCrashHandlers(process, { log, logSync, exit: code => process.exit(code), context: () => ` [${VERSION}, up ${Math.round(process.uptime())}s]` });
   applyProcessPriority(new ConfigStore(routerConfigPath()).get().processPriority, { log });
   // The desktop registry needs the process list to tell a live Claude app session from a closed one
   // (issue #70). Read it in the background while the rest of the setup runs; it is awaited, bounded,
@@ -146,7 +155,11 @@ async function runHost(): Promise<void> {
   keepWorkerAccountsFresh(() => router.workerAccounts(), log);
   const permissions = PermissionQueue.deferred(path.join(dir, "permissions.json"));
   let server: HostServer | null = null;
-  const claudePath = findClaude(cfg.claudePath);
+  // An already-installed service still carries a PATH entry into Claude Desktop's old versioned CLI
+  // cache; findClaude reads PATH before that cache, so drop it first and put the launcher it finds
+  // at the front (#162). A configured CLI always wins, and if nothing is found without the stale
+  // entries the original PATH is searched again, as before; what happened is in the log.
+  const claudePath = resolveHostClaude(cfg.claudePath, process.env, { log });
   const power = new PowerHold();
   // A VAPID subject must be an https: or mailto: URL; the relay is this host's one real https origin.
   const vapid = loadVapid(dir, cfg.relay?.startsWith("https:") ? cfg.relay : "mailto:ripple-host@clauderipple.invalid");
@@ -193,8 +206,14 @@ async function runHost(): Promise<void> {
     targets: () => expoNotifier.targets(),
     host: hostKey,
     send: (msg) => relayHost?.control(msg) ?? false,
+    flushed: (ms) => relayHost?.flushed(ms) ?? Promise.resolve(false),
     recover: (minutes) => expoNotifier.system((lang) => recoveredBody(lang, minutes), WATCH_TTL_S),
     stateFile: path.join(dir, "watch.json"),
+    // Every sleep, a dark wake's few seconds included, must reset the settle time (watch.ts `clock`).
+    // macOS: the kernel's sleep record (its clocks count sleep, so the skew test there would only see
+    // wall-clock steps); a wake followed by keyboard or pointer input is a person opening the lid.
+    // Elsewhere: wall time against a clock that stops in sleep.
+    ...(process.platform === "darwin" ? { lastWake: macLastWake, userIdle: macUserIdle } : { monotonic: () => performance.now() }),
     log,
   });
   // Mac sessions the host is not tailing push only while the Mac is away (screen locked or idle).
@@ -205,6 +224,16 @@ async function runHost(): Promise<void> {
     try { sidebarRoot = windowsSidebarRoot(); }
     catch (error) { log(`[desktop sidebar] discovery failed; disabled: ${error instanceof Error ? error.message : String(error)}`); }
   }
+  // Live activity (activityV1): the Claude app sessions' mods push what their engines do; list watchers get the
+  // status line and attached phones the tool rows. Memory only: the transcript stays the durable history.
+  const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
+  const activitySweep = setInterval(() => activity.sweep(), 5_000);
+  activitySweep.unref();
+  // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): a fresh row gives its session's
+  // list state to an appStateV1 phone (never to an older one, a push or a send guard); without one the files' projection
+  // stands. The reporter reads every ~2 s while a phone is connected. Its last-known cache is never fresh after a restart;
+  // the host's file-based list is compared with it as it goes out (counts in /local/status `appState.shadow`).
+  const appDirectory = new AppSessionDirectory({ file: path.join(dir, "app-directory.json"), log, watching: () => (server?.phones() ?? []).some(phone => phone.connected) });
   sessions = new Sessions({
     dir, router, permissions,
     desktopProjects: path.join(os.homedir(), ".claude", "projects"),
@@ -225,6 +254,12 @@ async function runHost(): Promise<void> {
     onSessions: () => { server?.onSessions(); if (sessions) power.update(sessions.busy()); reportLoginProblem(); },
     onDesktopProblem: (problem) => { desktopProblem = problem; server?.setDesktopProblem(problem); reportLoginProblem(); },
     onLoginProblem: (problem) => { cliLoginProblem = problem; reportLoginProblem(); },
+    // A session moved on to another conversation under the same id: the live rows held are the old one's.
+    onConversation: (id, cli) => activity.restart(id, cli),
+    // A record folded into another (one app session, one row): phones on the old id are sent nothing more of it.
+    onRetired: from => server?.retire(from),
+    onListed: rows => appDirectory.observeList(rows),
+    appDirectory,
   });
   const live = sessions;
   const host: HostServer = new HostServer({
@@ -239,15 +274,22 @@ async function runHost(): Promise<void> {
       for (const id of notifier.devices()) notifier.unsubscribe(id);
       for (const id of expoNotifier.devices()) expoNotifier.unsubscribe(id);
     },
+    activity,
     local: new LocalControl({
       dir, config: cfg, version: VERSION, hostPublicKey: toB64u(loadHostKey(dir, nacl).publicKey),
       phones: () => server?.phones() ?? [],
       inbox: live.modInbox,
       settingsJobs: live.settingsJobs,
       mod: live,
+      launches: live,
+      // Exactly the conversation the push names (activityTarget follows no /clear move): rows tagged for one
+      // conversation never land under the next one's id.
+      activity: body => activity.push(live.activityTarget(body.session), body),
+      appState: appDirectory,
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),
       busy: () => live.busy(),
+      sleeping: () => watch.sleeping(),
       prepareRefresh: () => host.prepareRefresh(),
       refresh: () => stop(75),
     }),
@@ -259,7 +301,27 @@ async function runHost(): Promise<void> {
   // must fail to bind before it can append to the running host's session logs.
   try { permissions.open(); live.recover(); }
   catch (error) { await host.close(); throw error; }
+  // Once ever (the flag is kept with the directory's cache): the aliases the host's own records already hold. A read of
+  // the app's rows that failed or found none yet imports nothing; it is tried again each minute until one succeeds.
+  const importAliases = (): void => {
+    if (!appDirectory.aliasesPending) { clearInterval(aliasRetry); return; }
+    try { appDirectory.importAliases(live.appAliases()); }
+    catch (error) { log(`[app state] alias import put off: ${error instanceof Error ? error.name : "error"}`); }
+    if (!appDirectory.aliasesPending) clearInterval(aliasRetry);
+  };
+  const aliasRetry = setInterval(importAliases, 60_000);
+  aliasRetry.unref();
+  importAliases();
   power.update(live.busy());
+  // Advisory: says whether the engine's plugin API still matches what the mod was reviewed against.
+  // Whatever goes wrong in it, the host keeps serving.
+  let engineContract: { stop(): void } | null = null;
+  try {
+    engineContract = startEngineContractMonitor({
+      file: engineTypesPath(homeDir()), mcpFile: engineMcpTypesPath(homeDir()), dir: path.join(dir, "engine-compat"), log,
+      onReport: info => host.setEngineCompatibility(info),
+    });
+  } catch (error) { log(`[engine contract] not started: ${error instanceof Error ? error.message : String(error)}`); }
   if (cfg.relay) {
     relayHost = new RelayHost({
       relay: cfg.relay, serverId: cfg.serverId, secret: cfg.relaySecret, hostKey: loadHostKey(dir, nacl), nacl, log,
@@ -279,6 +341,10 @@ async function runHost(): Promise<void> {
   else out("Pairing QR: run `ripple-host pair` (npm run remote -- pair) in a terminal.\n");
 
   const stop = (code = 0): void => {
+    engineContract?.stop();
+    clearInterval(activitySweep);
+    clearInterval(aliasRetry);
+    appDirectory.flush();
     power.release();
     watch.stop();
     relayHost?.stop();

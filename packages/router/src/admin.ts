@@ -7,7 +7,7 @@
 //   POST /api/chatgpt-login  begin ChatGPT browser login (adds an account) without holding the request open
 //   GET  /api/chatgpt-login  ChatGPT browser login state and credential status
 //   GET  /api/chatgpt-accounts?provider=   signed-in ChatGPT accounts, rotation state, quota (no tokens)
-//   PATCH/DELETE /api/chatgpt-accounts/:id rename, pause/resume, clear a cooldown; remove
+//   PATCH/DELETE /api/chatgpt-accounts/:id rename, pause/resume, usage cap (1-99, null clears), clear a cooldown; remove
 //   POST /api/google-login   begin a Google (Antigravity) browser sign-in; GET polls the state
 //   POST /api/google-login/code  paste the code when no loopback callback could be used
 //   GET  /api/google-accounts?provider=   signed-in Google accounts, rotation state (no tokens)
@@ -22,12 +22,19 @@
 import crypto from "node:crypto";
 import { phoneRequest } from "./phone.ts";
 import { settingsId, validSettingsJobAction } from "../../remote/src/settings-jobs.ts";
+import { MOD_HOLDING, MOD_MODE, validInboxAction } from "../../remote/src/mod-inbox.ts";
+import { validLaunchClaim, validLaunchResult } from "../../remote/src/desktop-create.ts";
+import { ACTIVITY_BODY_CAP, APPSTATE_BODY_CAP, validActivityPush, validAppStatePush } from "../../remote/src/desktop-observation.ts";
 import type { PhoneDeps } from "./phone.ts";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./providers/command-code/index.ts";
+import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
+import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
+import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
 import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
@@ -36,8 +43,8 @@ import type { Config, Provider, ProviderCredential, ProviderModel } from "./conf
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
 import { adminPort, headerValueProblem, homeDir, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
-import { accountDisplayName, agentRenames, generatedAgents } from "./agents.ts";
-import { isJudgeOnlyModel } from "./model-policy.ts";
+import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
+import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { KEPT_WHEN_ABSENT, ModSettingsInputError, idleCompactionWanted, readModSettings, validateSettings, validateSettingsSchema, writeAutoCompactWindow, writeIdleCompaction, writeModSettings } from "./mod-settings.ts";
 import { billingOf, claudeChoices, fillLadder, ladderNeedsFill } from "../../mod/hooks/ladder.ts";
 import { latestClaudeIds, normalizeSettings, twoLevelRungs } from "../../mod/hooks/settings.ts";
@@ -49,11 +56,13 @@ import { CredentialPool } from "./pool.ts";
 import { ClaudeAccountAuthPool } from "./providers/anthropic-account-pool.ts";
 import type { ModelHealth, ProviderExhaustion } from "./health.ts";
 import type { Stats } from "./proxy.ts";
+import type { RestartReport } from "./restart-wait.ts";
 import type { RequestLog, RequestRecord } from "./requestlog.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
+import type { WorkerBridge, WorkerOutcomeStatus } from "./providers/antigravity-cli/workers.ts";
 import { answersWebSearch, effortLevels, targetWarnings } from "./targets.ts";
 export { effortLevels } from "./targets.ts";
-import { redactErrorText } from "./redact.ts";
+import { redactErrorText, redactTokenLike } from "./redact.ts";
 import { CHATGPT_FALLBACK_MODELS } from "./providers/chatgpt/catalog.ts";
 import { contextWindowSnapshot, syncContextWindows } from "./context-windows.ts";
 import { measureModel, ollamaApiBase, ollamaModelFacts, refusedByPlan, type Measured, type WireCandidate } from "./capabilities.ts";
@@ -65,7 +74,7 @@ import { ClaudeCodeAuthStore, nativeAnthropicHeaders, type ClaudeCodeCredentialR
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
 import { fetchClaudeModels, newClaudeReleases, type ClaudeModel } from "./providers/anthropic-models.ts";
 import { codexEnabled, codexHome } from "../../cli/src/codex.ts";
-import { openBrowser } from "../../cli/src/browser.ts";
+import { openBrowserAsync } from "../../cli/src/browser.ts";
 import { caTrustedAsync, currentAppProxy } from "../../cli/src/picker.ts";
 import { PickerTrust } from "./picker-trust.ts";
 import { certPaths } from "../../cli/src/certs.ts";
@@ -75,7 +84,7 @@ import { ClaudeOAuthSession, type ClaudeOAuthState } from "./providers/claude-oa
 import { readClaudeAuthFile } from "./providers/anthropic-token-file.ts";
 import { isCurrentClaudeAccountPaused, listClaudeAccounts, listClaudeAccountsWithSubject, removeClaudeAccount, updateClaudeAccount, setCurrentClaudeAccountPaused, setPreferredClaudeAccount } from "./providers/anthropic-accounts.ts";
 import { pinnableAccountsFor, storedAccountsFor } from "./pinned-accounts.ts";
-import { CODEX_LOGIN_ID, readChatGptAccounts, removeChatGptAccount, summarize as summarizeChatGptAccount, updateChatGptAccount } from "./providers/chatgpt/accounts.ts";
+import { CODEX_LOGIN_ID, readChatGptAccounts, removeChatGptAccount, summarize as summarizeChatGptAccount, updateChatGptAccount, validUsageCap } from "./providers/chatgpt/accounts.ts";
 import { exhaustedForMs, IMAGE_ASPECTS, IMAGE_BACKGROUNDS, IMAGE_FORMATS, type ChatGptAccountStatus, type ImageRequest, type ImageResult } from "./providers/chatgpt/index.ts";
 import type { GoogleAccountStatus } from "./providers/google/index.ts";
 import { googleWindowsFromGroups, type QuotaGroup } from "./providers/google/usage.ts";
@@ -83,12 +92,17 @@ import { isOpenCodeGo, type OpenCodeWindow } from "./providers/opencode-usage.ts
 import { isMiniMaxPlan, type MiniMaxWindow } from "./providers/minimax-usage.ts";
 import type { UsageWindow } from "./providers/usage-cache.ts";
 import type { GrokWindow } from "./providers/grok/usage.ts";
+import { peekAcp, probeAcp } from "./providers/google/acp-session.ts";
 import { ANTIGRAVITY_WARNING, staticAntigravityModels } from "./providers/google/antigravity.ts";
 import { readGoogleAccounts, removeGoogleAccount, summarize as summarizeGoogleAccount, updateGoogleAccount } from "./providers/google/accounts.ts";
 import { GoogleOAuthSession, type GoogleOAuthState } from "./providers/google/login.ts";
 import { GROK_AUTH_HINT, grokAuthPath, grokHome, readGrokToken, sharedGrokAuth } from "./providers/grok/auth.ts";
 import { GROK_DEFAULT_URL, GROK_FALLBACK_MODELS, grokModelsFromListing } from "./providers/grok/catalog.ts";
 import { GROK_WARNING, grokHeaders } from "./providers/grok/index.ts";
+import { findAgy } from "./providers/antigravity-cli/index.ts";
+import { probeAgyAgent } from "./providers/antigravity-cli/probe.ts";
+import { PERMISSION_MODES } from "./providers/antigravity-cli/cards.ts";
+import type { AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import type { TunnelStatus } from "./remote-tunnel.ts";
 import { parsePowerChange, persistPowerChange, type PowerApi } from "./power.ts";
 import { processPriorityState, type ProcessPriorityState } from "./process-priority.ts";
@@ -141,6 +155,10 @@ export type AdminDeps = {
   requests: RequestLog;
   /** Registers a main conversation's RAM-only, one-shot compaction model; null forgets it. */
   compactPick?: (session: string, model: string | null) => void;
+  /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
+  agentProgress?: (session: string) => { line: string; at: number; step?: { kind: string; target?: string; summary?: string } } | undefined;
+  /** Coordinates Antigravity main-session worker delegation with the ClaudeRipple mod (`/api/mod/worker-jobs`). */
+  workerBridge?: WorkerBridge;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */
   chatgpt?: () => {
     quota: Record<string, Record<string, unknown> | null>;
@@ -157,6 +175,8 @@ export type AdminDeps = {
     accounts?: () => Record<string, ChatGptAccountStatus[]>;
     /** Put one resting account back into rotation now. Absent in tests. */
     clearCooldown?: (accountId: string) => void;
+    /** An account's usage cap was set, changed or cleared: judge its last reading against it now. Absent in tests. */
+    usageCapChanged?: (accountId: string) => void;
   };
   /** Optional: google (Antigravity) providers' accounts and catalogue. Absent in tests. */
   google?: () => {
@@ -184,8 +204,12 @@ export type AdminDeps = {
   credentials?: () => Record<string, CredentialRow[]>;
   clearCredentialCooldown?: (provider: string, id: string) => void;
   claudeClearCooldown?: (id: string) => void;
-  /** Optional: picker-mode state and the last bootstrap injection. */
-  picker?: () => { enabled: boolean; hosts: string[]; last: unknown };
+  /**
+   * Optional: picker-mode state and the last bootstrap injection. `desktopPresent` says whether the
+   * Claude desktop app has been on this computer (a heuristic); a router on a headless server whose
+   * desktop is elsewhere reads false, and the dashboard says where picker mode has to be set up.
+   */
+  picker?: () => { enabled: boolean; hosts: string[]; last: unknown; desktopPresent?: boolean };
   /** Optional: observed CLI credentials held by the live proxy, never serialized directly. */
   observedClaudeCodeAuth?: ObservedClaudeCodeAuth;
   /** Test seam for Claude Code's keychain and credential-file readers. */
@@ -216,9 +240,20 @@ export type AdminDeps = {
   modelScoresFetch?: typeof fetch;
   /** Test seams for the Claude subscription sign-in: the token endpoint and the browser. */
   claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
-  openBrowser?: (url: string) => boolean;
+  openBrowser?: (url: string) => boolean | Promise<boolean>;
   /** Begin a graceful drain and exit. Supplied by the router; absent in tests. */
   shutdown?: () => void;
+  /**
+   * The Antigravity agent turns in progress, for `GET /api/restart`: `clauderipple restart` waits
+   * until there are none before it asks for the drain. `pid` names the process answering, so a
+   * restart that waits notices when another one replaced it; `turns` is one phrase for its progress.
+   * `exclude` (`?exclude=<id>`) is the turn a restart run from inside agy belongs to (restart-wait.ts).
+   */
+  restartState?: (exclude?: string) => RestartReport;
+  /** The mod's report of a Claude Code session's permission mode, before an Antigravity agent request (`POST /api/agy-permission-mode`). */
+  notePermissionMode?: (session: string, mode: string | undefined, turnId?: string) => void;
+  /** The mod's word that the person sent a message mid-turn, or stopped the turn (`POST /api/agy-steer`), and which turn: whether a turn heard it. */
+  noteAgySteer?: (session: string, stop: boolean, turnId?: string) => boolean;
   /** One image through the ChatGPT subscription (`POST /api/image`). */
   image?: (req: ImageRequest, signal: AbortSignal, meta?: { session?: string }) => Promise<ImageResult>;
   /**
@@ -249,6 +284,10 @@ export type AdminDeps = {
   opencodeUsage?: (name: string, credentialId?: string) => Promise<OpenCodeWindow[]>;
   /** A MiniMax plan provider's usage windows, for the status bar's limits row (`/api/limits`). Absent in tests. */
   minimaxUsage?: (name: string, credentialId?: string) => Promise<MiniMaxWindow[]>;
+  /** A Command Code provider's plan windows (five-hour, weekly, monthly). */
+  commandCodeUsage?: (name: string) => Promise<UsageWindow[]>;
+  /** An Antigravity agent provider's Gemini quota windows (`agy usage`), for the limits rows (`/api/limits`). Absent in tests. */
+  agyUsage?: (name: string) => Promise<AgyUsageReading>;
   /** A Grok provider's usage pool, for the status bar's limits row (`/api/limits`). Absent in tests. */
   grokUsage?: (name: string) => Promise<GrokWindow[]>;
   /**
@@ -589,9 +628,9 @@ function readingTime(items: readonly { read_at?: number }[]): number {
   return oldest ?? Date.now();
 }
 
-/** The windows as `/api/limits` sends them: a reader's internal `read_at` is stripped. */
-function withoutReadAt<T extends { read_at?: number }>(windows: readonly T[]): Omit<T, "read_at">[] {
-  return windows.map(({ read_at: _readAt, ...w }) => w);
+/** The windows as `/api/limits` sends them: internal `read_at` and routing `has_credits` are stripped. */
+function withoutReadAt<T extends { read_at?: number; has_credits?: boolean }>(windows: readonly T[]): Omit<T, "read_at" | "has_credits">[] {
+  return windows.map(({ read_at: _readAt, has_credits: _hasCredits, ...w }) => w);
 }
 
 /** Every Antigravity account's windows (Gemini, Argon and selected third-party ones), paused left out. */
@@ -624,6 +663,13 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
   const chatgpt = deps.chatgpt?.();
   const accounts = chatgpt?.accounts?.() ?? {};
   for (const [name, p] of Object.entries(deps.config().providers)) {
+    if (p.type === "antigravity-cli") {
+      // The agent's Gemini quota, read with `agy usage` (antigravity-cli/usage.ts); a failed read keeps the last one, marked stale.
+      // The agent provider has no `limits` opt-out: a read costs no tokens and only runs while a limits reader asks.
+      const reading = await deps.agyUsage?.(name);
+      if (reading?.windows.length) providers.push({ provider: name, type: "antigravity-cli", title: "Gemini", accounts: [{ account: 0, ...(reading.stale ? { stale: true as const } : {}), windows: withoutReadAt(reading.windows), at: readingTime(reading.windows) }] });
+      continue;
+    }
     if (p.limits === false) continue;
     if (p.type === "anthropic" && p.auth === "claude-code") {
       const rows = await anthropicLimitAccounts(deps, name);
@@ -648,6 +694,9 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
         return { account, ...(credential?.label !== undefined ? { label: credential.label } : {}), windows: withoutReadAt(windows), at: readingTime(windows) };
       }));
       if (rows.some((row) => row.windows.length)) providers.push({ provider: name, type: "minimax", title: "MiniMax", accounts: rows });
+    } else if (p.type === "command-code" && (p.transport === "api" || p.transport === "cli")) {
+      const windows = (await deps.commandCodeUsage?.(name)) ?? [];
+      if (windows.length) providers.push({ provider: name, type: "command-code", title: "Command", accounts: [{ account: 0, windows: withoutReadAt(windows), at: readingTime(windows) }] });
     } else if (p.type === "grok") {
       const windows = (await deps.grokUsage?.(name)) ?? [];
       if (windows.length) providers.push({ provider: name, type: "grok", title: "Grok", accounts: [{ account: 0, windows: withoutReadAt(windows), at: readingTime(windows) }] });
@@ -859,7 +908,12 @@ export type ModOptions = {
    * A pinned worker's `accountNumber` is its account's number in the provider's `accounts`, the
    * same `n` the limits show as "Claude n"/"GPT n" (`account` + 1 there).
    */
-  agents: (ReturnType<typeof generatedAgents>[number] & { efforts: Effort[]; billing: Billing; accountNumber?: number })[];
+  /**
+   * `retired` marks an Orchestrator model's worker, kept only because a saved ladder rung names it
+   * (agents.ts `savedWorkerAgents`): the dashboard shows it on the rung that already has it and offers
+   * it nowhere else, and the ladder fill never picks it.
+   */
+  agents: (ReturnType<typeof generatedAgents>[number] & { efforts: Effort[]; billing: Billing; accountNumber?: number; retired?: true })[];
   models: { model: string; provider: string; name: string; judgeOnly: boolean }[];
   /**
    * `accounts`, only on a provider with pinned workers: its accounts numbered as the limits number
@@ -983,7 +1037,7 @@ async function spentWindowsOut(
       return undefined;
     }
     if (!windows.length) return undefined;
-    const full = windows.filter((w) => w.used_percent >= 100);
+    const full = windows.filter((w) => w.used_percent >= 100 && !(w as { has_credits?: boolean }).has_credits);
     if (!full.length) return undefined;
     // Every window must have room again, so the latest full one is when this key returns. The
     // subscription's own reset is the honest answer; without one, the runtime default applies.
@@ -1000,10 +1054,11 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
   const credentials = deps.credentials?.() ?? {};
   const health = deps.providerHealth?.() ?? {};
   const catalog = effortLevels(cfg).providers;
-  const agents: ModOptions["agents"] = generatedAgents(cfg, deps.agentDir, undefined, deps.log, (provider) => pinnableAccountsFor(provider, homeDir())).map(a => ({
+  const agents: ModOptions["agents"] = generatedAgents(cfg, deps.agentDir, undefined, deps.log, (provider) => pinnableAccountsFor(provider, homeDir()), savedWorkerAgents(homeDir())).map(a => ({
     ...a,
     efforts: modEfforts(catalog[a.provider]?.models?.[a.model] ?? catalog[a.provider]?.default),
     billing: billingOf(cfg.providers[a.provider] as { type: string; auth?: string; preset?: string; url?: string }, a.model),
+    ...(isOrchestratorModel(a.model) ? { retired: true as const } : {}),
   }));
   const accountsOf = await numberPinnedAccounts(deps, cfg, agents, chatgpt.accounts, google);
   const now = Date.now();
@@ -1013,10 +1068,12 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
     let usageOut: { reason: "quota_exhausted"; until: number } | undefined;
     if (p.type === "chatgpt") {
       const accounts = chatgpt.accounts[name];
-      usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota))
+      usable = accounts ? accounts.some(a => a.state === "ready" && !exhaustedForMs(a.quota, now, true, a.usageCap))
         : chatgpt.signedIn[name] === true && !exhaustedForMs(chatgpt.quota[name]);
     } else if (p.type === "google") {
-      usable = p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
+      // The retired ACP route (§4d-iv) answers nothing: never a ladder's pick.
+      usable = p.auth === "antigravity-acp" ? false
+        : p.auth === "antigravity" ? (google[name] ?? []).some(a => a.state === "ready")
         : !!(p.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
     } else if (p.type === "anthropic") {
       // Stored accounts serve the turn when Claude Code's own login is not seen; the pool refreshes a
@@ -1024,11 +1081,25 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       usable = p.auth === "api-key" ? !!(p.apiKey || process.env.ANTHROPIC_API_KEY)
         : (claudeAuthStore(deps).describeSource() !== null && !isCurrentClaudeAccountPaused(homeDir())) || listClaudeAccounts(homeDir()).some(a => !a.paused && !a.needsReauth);
     } else if (p.type === "openai-compatible" && isOpenCodeGo(p)) {
-      usageOut = await spentWindowsOut(deps.opencodeUsage, name, p.credentials, now);
-      if (usageOut) usable = false;
+      if (p.limits !== false) {
+        usageOut = await spentWindowsOut(deps.opencodeUsage, name, p.credentials, now);
+        if (usageOut) usable = false;
+      }
     } else if (p.type === "anthropic-compatible" && isMiniMaxPlan(p)) {
-      usageOut = await spentWindowsOut(deps.minimaxUsage, name, p.credentials, now);
-      if (usageOut) usable = false;
+      if (p.limits !== false) {
+        usageOut = await spentWindowsOut(deps.minimaxUsage, name, p.credentials, now);
+        if (usageOut) usable = false;
+      }
+    } else if (p.type === "command-code") {
+      // The selected transport must be able to answer: a Studio key (Provider API), the CLI's saved
+      // key (CLI-key HTTP) or the executable (CLI). Quota alone says nothing about that.
+      usable = (await commandCodeReady(p)).ok;
+      // A spent five-hour, weekly or monthly window, so the picker skips it until the reset.
+      if (usable && p.limits !== false && (p.transport === "api" || p.transport === "cli")) {
+        const read = deps.commandCodeUsage;
+        usageOut = await spentWindowsOut(read ? (provider) => read(provider) : undefined, name, undefined, now);
+        if (usageOut) usable = false;
+      }
     }
     if (credentials[name]) usable = usable && credentials[name]!.some(c => c.state === "ready" && !c.paused);
     const exhausted = health[name];
@@ -1038,7 +1109,7 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
     if (exhausted) out = { reason: exhausted.reason, exhaustedAt: exhausted.at, exhaustedUntil: exhausted.until };
     if (usageOut && (!out || usageOut.until > out.exhaustedUntil)) out = { reason: usageOut.reason, exhaustedUntil: usageOut.until };
     const modelsOut: Record<string, ModelUnavailable> = Object.fromEntries(
-      Object.entries(deps.modelHealth?.()[name] ?? {}).map(([model, state]) => [model, { reason: state.reason, exhaustedAt: state.at }]),
+      Object.entries(deps.modelHealth?.()[name] ?? {}).map(([model, state]) => [model, { reason: state.reason, exhaustedAt: state.at, ...("until" in state ? { exhaustedUntil: state.until } : {}) }]),
     );
     if (p.type === "google" && p.auth === "antigravity") {
       const groups = antigravityGroupsOut(google[name] ?? [], now);
@@ -1055,7 +1126,8 @@ async function modOptions(deps: AdminDeps, scores: ModelScoreCatalog): Promise<M
       ...(accountsOf.has(name) ? { accounts: accountsOf.get(name)! } : {}),
     };
   }));
-  const models = Object.entries(cfg.providers).flatMap(([provider, p]) => (p.models ?? []).map(m => ({ model: declaredBy(m.id, cfg).length > 1 ? `${provider}:${m.id}` : m.id, provider, name: m.name ?? m.id, judgeOnly: isJudgeOnlyModel(m.id) })));
+  // The Antigravity agent's Orchestrator models are not offered, saved or not (model-policy.ts).
+  const models = Object.entries(cfg.providers).flatMap(([provider, p]) => (p.models ?? []).filter(m => !isOrchestratorModel(m.id)).map(m => ({ model: declaredBy(m.id, cfg).length > 1 ? `${provider}:${m.id}` : m.id, provider, name: m.name ?? m.id, judgeOnly: isJudgeOnlyModel(m.id) })));
   const zen = Object.values(cfg.providers).find(p => {
     if (!p.models?.some(m => isJudgeOnlyModel(m.id))) return false;
     if ("preset" in p && p.preset === "opencode-zen") return true;
@@ -1078,7 +1150,7 @@ function ladderChoices(options: ModOptions): LadderChoice[] {
   const usable = new Set(options.providers.filter(p => p.usable).map(p => p.name));
   const modelOut = (a: { provider: string; model: string }): boolean => !!options.providers.find(p => p.name === a.provider)?.models?.[a.model];
   return [
-    ...options.agents.filter(a => usable.has(a.provider) && !modelOut(a)).map(a => {
+    ...options.agents.filter(a => !a.retired && usable.has(a.provider) && !modelOut(a)).map(a => {
       const costs = (options.scores.models.find(m => m.model === a.model && m.provider === a.provider)?.variants ?? []).flatMap(v => typeof v.costPerTask === "number" ? [v.costPerTask] : []);
       return { target: { agent: a.name }, model: a.model, provider: a.provider, billing: a.billing, efforts: a.efforts, ...(costs.length ? { cost: Math.min(...costs) } : {}) };
     }),
@@ -1149,11 +1221,25 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   // them by whichever TCP check answered first, so the Health list reshuffled on every poll.
   const checked = await Promise.all(
     Object.entries(cfg.providers).map(async ([name, p]) => {
-      const url = p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.url;
+      const acp = p.type === "google" && p.auth === "antigravity-acp";
+      const ccMode = p.type === "command-code" ? (p.transport ?? "provider") : undefined;
+      const url = acp ? "agy acp" : p.type === "anthropic" ? "https://api.anthropic.com" : p.type === "chatgpt" ? (p.url ?? "https://chatgpt.com/backend-api") : p.type === "google" ? (p.url ?? "https://generativelanguage.googleapis.com") : p.type === "grok" ? (p.url ?? GROK_DEFAULT_URL) : p.type === "command-code" ? (ccMode === "cli" ? (p.cli ?? "commandcode") : (p.url ?? COMMAND_CODE_API)) : p.type === "antigravity-cli" ? (findAgy(p.cli) ?? "agy") : p.url;
       let reachable = false;
+      // The ACP probe runs in the background (peekAcp): a stalled agy must not hold every provider.
+      const probe = acp ? peekAcp(opts.refresh === true) : undefined;
       try {
-        const u = new URL(url);
-        reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        if (probe) reachable = probe.ok;
+        // A local CLI has no host to dial: it is reachable when its binary is there.
+        else if (p.type === "antigravity-cli") reachable = findAgy(p.cli) !== null;
+        else if (p.type === "command-code" && ccMode === "cli") reachable = (await commandCodeReady(p)).ok;
+        else if (p.type === "command-code") {
+          // Both HTTP transports need a valid key as well as the host.
+          const u = new URL(url);
+          reachable = (await commandCodeReady(p)).ok && await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        } else {
+          const u = new URL(url);
+          reachable = await tcpReachable(u.hostname, Number(u.port) || (u.protocol === "https:" ? 443 : 80));
+        }
       } catch {
         reachable = false;
       }
@@ -1161,7 +1247,9 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
         url,
         type: p.type,
         reachable,
-        usable: reachable && !health[name],
+        // The retired ACP route (§4d-iv) is reachable (agy is there) but answers nothing.
+        usable: reachable && !health[name] && !acp,
+        ...(probe?.checking ? { checking: true } : {}),
         ...(health[name] ? { exhaustion: health[name] } : {}),
         ...(deps.modelHealth ? { models: Object.fromEntries(Object.entries(deps.modelHealth()[name] ?? {}).map(([model, state]) => [model, { usable: false, ...state }])) } : {}),
         // Whether the router could run a `WebSearch` side request through this provider, so the
@@ -1200,7 +1288,7 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
   const chatgpt = await chatgptStatus(deps, opts);
   const env = readSettingsEnv();
   const wantProxy = `http://127.0.0.1:${cfg.listen.port}`;
-  const picker = deps.picker?.() ?? { enabled: false, hosts: [], last: null };
+  const picker = { desktopPresent: true, ...(deps.picker?.() ?? { enabled: false, hosts: [], last: null }) };
   // Readiness is not liveness: this process answering says nothing about whether a Claude request
   // can go through. In picker mode a missing certificate trust or app proxy entry looks, from the
   // app, exactly like a dead router. Each problem is a code the tray and the GUI can name.
@@ -1367,6 +1455,32 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(out);
 }
 
+/**
+ * Why a CLI run failed, for the dashboard and the router log: the last non-empty output line, which
+ * the CLI ends on (`error: <message>`). Redacted and bounded, because the output of a login command
+ * may echo what it was given, and a parse error may quote a malformed credential from Claude Code's
+ * settings.json: anything token-shaped is masked too, and only then is the line cut, so the cut
+ * cannot leave the start of a token showing.
+ */
+export function cliFailureReason(output: string): string {
+  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const last = lines[lines.length - 1];
+  return last ? redactTokenLike(redactErrorText(last, [], Infinity)).slice(0, 300) : "the command ended without any output";
+}
+
+/**
+ * The body of an admin route that ran the CLI. A failure carries `error` next to `ok`/`output`: the
+ * dashboard's `api()` shows only `errors`, `error` or `raw`, so without it the user saw "HTTP 500".
+ */
+function cliReply(result: { ok: boolean; output: string }): { ok: boolean; output: string; error?: string } {
+  return result.ok ? { ok: true, output: result.output } : { ok: false, output: result.output, error: cliFailureReason(result.output) };
+}
+
+/** The log line for such a route, with the reason when it failed. */
+function cliLogLine(what: string, result: { ok: boolean; output: string }): string {
+  return `admin: ${what} via GUI -> ${result.ok ? "ok" : `failed: ${cliFailureReason(result.output)}`}`;
+}
+
 /** Write the config file atomically. Callers hold its lock and read the file inside that lock. */
 function writeConfigFileLocked(configFile: string, config: Config): void {
   writeJsonAtomic(configFile, config);
@@ -1426,6 +1540,9 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
       ...(deps.claudeCodeCredentialReaders ? { credentialReaders: deps.claudeCodeCredentialReaders } : {}),
     });
     claudeAuthStores.set(deps, store);
+    // The first read of Claude Code's login starts now, so the synchronous readers below find it
+    // after the first poll instead of answering "not signed in" while it is still being read.
+    void store.ready();
   }
   return store;
 }
@@ -1453,7 +1570,11 @@ async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, in
 }
 
 async function probeClaudeCodeAuth(deps: AdminDeps): Promise<{ ok: boolean; auth: "ok" | "missing"; source: "observed" | "env" | "keychain" | "credentials-file" | "token-file" | null; signedIn: "oauth" | "setup-token" | null; accountCount: number; models: ModelEntry[] }> {
-  const source = claudeAuthStore(deps).describeSource();
+  const store = claudeAuthStore(deps);
+  // The Keychain or credential file may be the only source, and it is read off the loop: the first check
+  // waits for that read rather than reporting "not signed in" for a login that is only not read yet.
+  await store.ready();
+  const source = store.describeSource();
   // Our own accounts are reported separately: a Claude Desktop session can outrank them, and without
   // this the screen would answer a finished sign-in with the source it was already showing.
   const accounts = listClaudeAccounts(homeDir());
@@ -1553,6 +1674,15 @@ type GrokProbeResult = { ok: boolean; auth: ProbeAuth; models: ModelEntry[]; mod
  * through the CLI here too — and the listing is asked with the headers live traffic sends, since a
  * test that presents another auth set certifies a path nobody uses (§5).
  */
+/**
+ * `{type:"antigravity-cli"}` (the Antigravity agent): whether `agy` is installed on this host and
+ * signed in, and the models its agent offers, each with the context window and thought levels agy
+ * reports. A plain `agy acp` session in a throwaway folder; no prompt is sent.
+ */
+export function probeAntigravityCli(body: { cli?: unknown }, routerPort?: number): Promise<{ ok: boolean; auth: string; models: ProviderModel[]; error?: string }> {
+  return probeAgyAgent(body, routerPort);
+}
+
 async function probeGrok(
   body: { home?: unknown; cli?: unknown; url?: unknown; clientVersion?: unknown },
   log: Logger,
@@ -2173,7 +2303,7 @@ async function pickerModels(deps: AdminDeps): Promise<{ models: { id: string; na
       : deps.config().cli.extraModels.map((m) => m.model));
     const seen = new Set<string>();
     const models = entries.filter((e) => {
-      if (injected.has(e.id) || seen.has(e.id) || isJudgeOnlyModel(e.id)) return false;
+      if (injected.has(e.id) || seen.has(e.id) || isJudgeOnlyModel(e.id) || isOrchestratorModel(e.id)) return false;
       seen.add(e.id);
       return true;
     });
@@ -2357,6 +2487,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         let body: string | undefined;
         let session: string | undefined;
         let caps: string | undefined;
+        let mode: string | undefined;
+        let holding: string | undefined;
         if (isList) {
           const query = new URL(url, "http://127.0.0.1").searchParams;
           session = query.get("session") ?? undefined;
@@ -2365,21 +2497,122 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const announced = query.getAll("caps");
           if (announced.length > 1 || announced.length === 1 && !/^[a-z]{1,20}(,[a-z]{1,20}){0,7}$/.test(announced[0]!)) { sendJson(res, 400, { error: "invalid caps" }); return; }
           caps = announced[0];
+          // The session's permission mode as the mod read it from its engine: the host checks a mode change by it.
+          const modes = query.getAll("mode");
+          if (modes.length > 1 || modes.length === 1 && !MOD_MODE.test(modes[0]!)) { sendJson(res, 400, { error: "invalid mode" }); return; }
+          mode = modes[0];
+          // What the mod has claimed and not yet answered (empty when nothing; a mod that predates it sends none).
+          const held = query.getAll("holding");
+          if (held.length > 1 || held.length === 1 && !MOD_HOLDING.test(held[0]!)) { sendJson(res, 400, { error: "invalid holding" }); return; }
+          holding = held[0];
         } else {
           try { body = (await readBody(req, 4096, new Error("inbox body too large"))).toString("utf8"); }
           catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
           let raw: unknown;
           try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid inbox request" }); return; }
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
-          const value = raw as Record<string, unknown>;
-          const result = pathname.endsWith("/result");
-          if (typeof value.itemId !== "string" || !/^[\w-]{1,100}$/.test(value.itemId) || Object.keys(value).some(key => key !== "itemId" && (!result || key !== "outcome")) || result && value.outcome !== "submitted" && value.outcome !== "failed") {
-            sendJson(res, 400, { error: "invalid inbox request" }); return;
-          }
+          // A result may say why it failed (a reason class, never the engine's words).
+          if (!validInboxAction(raw, pathname.endsWith("/result"))) { sendJson(res, 400, { error: "invalid inbox request" }); return; }
         }
         const route = isList ? "inbox" : `inbox/${pathname.endsWith("/claim") ? "claim" : "result"}`;
-        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps);
+        const result = await phoneRequest(route, method, body, deps.phone, session, undefined, caps, mode, holding);
         sendJson(res, result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/phone-launch/claim" || pathname === "/api/phone-launch/result") {
+        // Desktop-first create: a mod claims (or declines) a launch offer it read with its inbox, then reports the
+        // Claude app session it started. Validated here as on the host; the host's status is relayed as is.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        try { body = (await readBody(req, 4096, new Error("launch body too large"))).toString("utf8"); }
+        catch { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        const result = pathname.endsWith("/result");
+        if (result ? !validLaunchResult(raw) : !validLaunchClaim(raw)) { sendJson(res, 400, { error: "invalid launch request" }); return; }
+        const answer = await phoneRequest(result ? "launch/result" : "launch/claim", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
+        return;
+      }
+      if (pathname === "/api/phone-activity") {
+        // Live activity (activityV1): a Claude app session's mod reports what its engine does, for the phone's status
+        // line and tool rows. Validated here as on the host; the host's status (409: a newer producer is in force) is relayed.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        // Too large is 413, apart from 400: the mod sends the same rows again in smaller pushes rather than dropping them.
+        const tooLarge = new Error("activity body too large");
+        try { body = (await readBody(req, ACTIVITY_BODY_CAP, tooLarge)).toString("utf8"); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "activity too large" : "invalid activity" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid activity" }); return; }
+        if (!validActivityPush(raw)) { sendJson(res, 400, { error: "invalid activity" }); return; }
+        const answer = await phoneRequest("activity", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
+        return;
+      }
+      if (pathname === "/api/agy-permission-mode") {
+        // The mod's word on a session's Claude Code permission mode, just before an Antigravity agent
+        // request (the request itself does not say): `{session, mode, turnId}`, a mode Claude Code names
+        // and the Claude Code turn the request belongs to (either may be absent, not both; an older mod
+        // sends no turnId).
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
+        let raw: unknown;
+        const tooLarge = new Error("permission mode body too large");
+        try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "permission mode too large" : "invalid permission mode" }); return; }
+        const { session, mode, turnId } = (raw ?? {}) as { session?: unknown; mode?: unknown; turnId?: unknown };
+        const modeOk = mode === undefined || (typeof mode === "string" && PERMISSION_MODES.has(mode));
+        const turnOk = turnId === undefined || (typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100);
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !modeOk || !turnOk || (mode === undefined && turnId === undefined)) {
+          sendJson(res, 400, { error: "invalid permission mode" }); return;
+        }
+        deps.notePermissionMode?.(session, mode as string | undefined, turnId as string | undefined);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/api/agy-steer") {
+        // The mod's word that the person sent a message while the session's Antigravity agent turn runs
+        // (`{session, turnId}`: the router opens a steer point for it), or stopped that turn (`{session,
+        // stop: true, turnId}`; an older mod names no turn). No words of the person's come this way:
+        // Claude Code hands them over itself.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
+        let raw: unknown;
+        const tooLarge = new Error("steer body too large");
+        try { raw = JSON.parse((await readBody(req, 1024, tooLarge)).toString("utf8")); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "steer too large" : "invalid steer" }); return; }
+        const { session, turnId, stop } = (raw ?? {}) as { session?: unknown; turnId?: unknown; stop?: unknown };
+        const turn = typeof turnId === "string" && turnId.length > 0 && turnId.length <= 100;
+        const signal = turn && stop === undefined;
+        if (typeof session !== "string" || !/^[\w-]{1,100}$/.test(session) || !(signal || (stop === true && (turnId === undefined || turn)))) {
+          sendJson(res, 400, { error: "invalid steer" }); return;
+        }
+        const heard = deps.noteAgySteer?.(session, stop === true, turn ? turnId as string : undefined) ?? false;
+        sendJson(res, 200, { ok: true, heard });
+        return;
+      }
+      if (pathname === "/api/phone-appstate") {
+        // The Claude app's own directory (appStateV1): every app session's mod says which conversation it is and asks for
+        // the reporter lease (`hello`); the lease holder reports the app's session list (`report`). Validated here as on
+        // the host (an allowlist: any other field is refused); the host's status is relayed (409: a superseded lease or a gap).
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin phone control required" }); return; }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown phone endpoint or method" }); return; }
+        let body: string;
+        const tooLarge = new Error("app state body too large");
+        try { body = (await readBody(req, APPSTATE_BODY_CAP, tooLarge)).toString("utf8"); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: error === tooLarge ? "app state too large" : "invalid app state" }); return; }
+        let raw: unknown;
+        try { raw = JSON.parse(body); } catch { sendJson(res, 400, { error: "invalid app state" }); return; }
+        if (!validAppStatePush(raw)) { sendJson(res, 400, { error: "invalid app state" }); return; }
+        const answer = await phoneRequest("appstate", method, body, deps.phone);
+        sendJson(res, answer.status, answer.body);
         return;
       }
       if (pathname === "/api/mod/approval" || pathname === "/api/mod/approval/done" || pathname === "/api/mod/moved") {
@@ -2425,6 +2658,117 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         sendJson(res, result.status, result.body);
         return;
       }
+      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end" || pathname === "/api/mod/worker-jobs/delivered") {
+        // Antigravity main-session worker delegation: the mod polls queued worker jobs for its
+        // session, claims each before spawning `$.agent.spawn`, and posts the consumed report back.
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") {
+          sendJson(res, 403, { error: "same-origin mod access required" }); return;
+        }
+        const bridge = deps.workerBridge;
+        if (!bridge) { sendJson(res, 404, { error: "worker bridge unavailable" }); return; }
+        const sessionOk = (v: unknown): v is string => typeof v === "string" && v.length >= 1 && v.length <= 200;
+        const jobIdOk = (v: unknown): v is string => typeof v === "string" && /^wk_[a-f0-9]{16}$/.test(v);
+        if (pathname === "/api/mod/worker-jobs/end") {
+          // The person's /clear or the session's end: its workers end with it, as Claude's background agents do.
+          if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          let session: unknown;
+          try { session = (JSON.parse((await readBody(req, 4096, new Error("worker job body too large"))).toString("utf8")) as { session?: unknown })?.session; }
+          catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          if (!sessionOk(session)) { sendJson(res, 400, { error: "invalid session" }); return; }
+          const ended = bridge.endSession(session);
+          if (ended) deps.log.info(`agy workers: session ${session.slice(0, 8)} ended; ${ended} worker(s) cancelled`);
+          // The documents the person attached in it stay: Resume switching ends a session the person comes back
+          // to (red-team round 2, 2026-12-11). They go a week after their last use (`sweepAttachments`).
+          sendJson(res, 200, { ended });
+          return;
+        }
+        if (pathname === "/api/mod/worker-jobs/delivered") {
+          // The engine accepted the mod's worker notification (`deliver`): it holds it, queued. Its reports are
+          // not offered again while it does; they count as read only once a request carries them (workers.ts
+          // `queued`, `submitted`).
+          if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          let raw: { session?: unknown; jobs?: unknown } | undefined;
+          try { raw = JSON.parse((await readBody(req, 8192, new Error("worker job body too large"))).toString("utf8")) as typeof raw; }
+          catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          const jobs = raw?.jobs;
+          if (!sessionOk(raw?.session) || !Array.isArray(jobs) || !jobs.length || jobs.length > 32 || !jobs.every(jobIdOk)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          sendJson(res, 200, { marked: bridge.queued(raw.session, jobs) });
+          return;
+        }
+        if (pathname === "/api/mod/worker-jobs") {
+          if (method !== "GET") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          const params = new URL(url, "http://127.0.0.1").searchParams;
+          const session = params.get("session") ?? undefined;
+          if (!sessionOk(session) || params.getAll("session").length !== 1) { sendJson(res, 400, { error: "invalid session" }); return; }
+          const activeRaw = params.getAll("active");
+          if (activeRaw.length > 1) { sendJson(res, 400, { error: "invalid active list" }); return; }
+          const activeIds = activeRaw[0] ? activeRaw[0].split(",").filter(Boolean) : [];
+          if (activeIds.length > 32 || activeIds.some((id) => !jobIdOk(id))) { sendJson(res, 400, { error: "invalid active list" }); return; }
+          // Each running worker's progress mark (`<jobId>:<tool-call count>`), a newer mod's: a worker
+          // is given up only after a long stretch with no progress (workers.ts `stallMs`).
+          const progressRaw = params.getAll("progress");
+          if (progressRaw.length > 1) { sendJson(res, 400, { error: "invalid progress list" }); return; }
+          const marks = new Map<string, string>();
+          for (const item of progressRaw[0] ? progressRaw[0].split(",").filter(Boolean) : []) {
+            const match = /^(wk_[a-f0-9]{16}):(\d{1,9})$/.exec(item);
+            if (!match || marks.size >= 32) { sendJson(res, 400, { error: "invalid progress list" }); return; }
+            marks.set(match[1]!, match[2]!);
+          }
+          // Which Claude Code agent runs each job (`<jobId>:<agent id>`), a newer mod's: a worker routed to
+          // the Antigravity agent shows its progress in the router, not in a tool-call count. Unreadable
+          // items are skipped, never a refused poll.
+          const agents = new Map<string, string>();
+          for (const item of (params.get("agents") ?? "").split(",").filter(Boolean)) {
+            const match = /^(wk_[a-f0-9]{16}):([A-Za-z0-9_-]{1,100})$/.exec(item);
+            if (match && agents.size < 32) agents.set(match[1]!, match[2]!);
+          }
+          // The jobs whose notification the engine holds for the mod now (`queued=<jobId>,…`), a newer mod's:
+          // one it no longer holds is offered again. Unreadable items are skipped, never a refused poll.
+          const heldRaw = params.get("queued");
+          const held = heldRaw === null ? undefined : heldRaw.split(",").filter((id) => jobIdOk(id)).slice(0, 64);
+          const polled = bridge.poll(session, activeIds, marks, agents, held);
+          // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
+          sendJson(res, 200, bridge.native.has(session) ? { ...polled, native: bridge.native.list(session) } : polled);
+          return;
+        }
+        if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+        const isResult = pathname.endsWith("/result");
+        let rawBody: string;
+        try { rawBody = (await readBody(req, isResult ? 2 * 1024 * 1024 : 4096, new Error("worker job body too large"))).toString("utf8"); }
+        catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        let parsed: unknown;
+        try { parsed = JSON.parse(rawBody); } catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        const v = parsed as Record<string, unknown>;
+        if (!jobIdOk(v.jobId) || !sessionOk(v.session)) { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+        if (!isResult) {
+          const agentId = typeof v.agentId === "string" && v.agentId.length <= 200 ? v.agentId : undefined;
+          const model = typeof v.model === "string" && v.model.length <= 200 ? v.model : undefined;
+          const status = bridge.claim(v.jobId, v.session, { ...(agentId ? { agentId } : {}), ...(model ? { model } : {}) });
+          sendJson(res, status === "claimed" ? 200 : 409, { status });
+          return;
+        }
+        const VALID_STATUSES = new Set<WorkerOutcomeStatus>(["completed", "failed", "stopped", "denied", "cancelled"]);
+        if (typeof v.ok !== "boolean" || typeof v.status !== "string" || !VALID_STATUSES.has(v.status as WorkerOutcomeStatus) || typeof v.text !== "string") {
+          sendJson(res, 400, { error: "invalid worker job result" }); return;
+        }
+        const agentId = typeof v.agentId === "string" && v.agentId.length <= 200 ? v.agentId : undefined;
+        const model = typeof v.model === "string" && v.model.length <= 200 ? v.model : undefined;
+        // A job already done takes a later report of the agent that ran it only as the mod's `followUp` (its
+        // sequence number, deduped), given to agy as a report of its own; `interim` is kept on the running job
+        // without settling it, the one with the highest `interimSeq` kept (workers.ts `complete`). Anything else for a done job stays 409.
+        const followUp = Number.isSafeInteger(v.followUp) && (v.followUp as number) > 0 ? v.followUp as number : undefined;
+        const accepted = bridge.complete(v.jobId, v.session, {
+          ok: v.ok,
+          status: v.status as WorkerOutcomeStatus,
+          text: v.text,
+          ...(agentId ? { agentId } : {}),
+          ...(model ? { model } : {}),
+        }, { ...(followUp !== undefined ? { followUp } : {}), ...(v.interim === true ? { interim: true } : {}), ...(Number.isSafeInteger(v.interimSeq) && (v.interimSeq as number) > 0 ? { interimSeq: v.interimSeq as number } : {}) });
+        sendJson(res, accepted ? 200 : 409, { ok: accepted });
+        return;
+      }
       if (pathname.startsWith("/api/phone/")) {
         res.setHeader("cache-control", "no-store");
         // Pairing is a credential read: guard cross-site GETs too. Host is checked above.
@@ -2458,8 +2802,15 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         }
         // Answer before draining: the caller needs to know the request was accepted, and the
         // drain can outlive the connection (it waits for in-flight model calls, up to 90s).
+        // It never waits for Antigravity agent turns: `clauderipple restart` does that before it
+        // asks, because installers stop the router on a deadline of their own (§4d-iii "Restarts").
         sendJson(res, 202, { draining: true });
         deps.shutdown();
+        return;
+      }
+      if (pathname === "/api/restart" && method === "GET") {
+        const exclude = new URL(url, "http://127.0.0.1").searchParams.get("exclude") || undefined;
+        sendJson(res, 200, deps.restartState?.(exclude) ?? { agyTurns: 0, pid: null, turns: "", ...(exclude ? { excluded: 0 } : {}) });
         return;
       }
       if (pathname === "/api/remote" && method === "GET") {
@@ -2655,7 +3006,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected provider probe object" });
           return;
         }
-        const probe = parsed as { type?: unknown; name?: unknown; auth?: unknown; apiKey?: unknown; url?: unknown; headers?: unknown; modelsUrl?: unknown; modelsAuthHeader?: unknown; probeModel?: unknown; sessionHeader?: unknown; preset?: unknown; wire?: unknown; home?: unknown; cli?: unknown; clientVersion?: unknown };
+        const probe = parsed as { type?: unknown; name?: unknown; auth?: unknown; apiKey?: unknown; url?: unknown; headers?: unknown; modelsUrl?: unknown; modelsAuthHeader?: unknown; probeModel?: unknown; sessionHeader?: unknown; preset?: unknown; wire?: unknown; home?: unknown; cli?: unknown; clientVersion?: unknown; transport?: unknown };
         if (probe.type === "anthropic") {
           if (probe.auth === "claude-code") {
             sendJson(res, 200, await probeClaudeCodeAuth(deps));
@@ -2691,11 +3042,65 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           });
           return;
         }
+        if (probe.type === "command-code") {
+          // Executable overrides only come from saved configuration. A probe never runs
+          // a path supplied by the caller.
+          const saved = typeof probe.name === "string" ? deps.config().providers[probe.name] : undefined;
+          const ccSaved = saved?.type === "command-code" ? saved : undefined;
+          const transport = probe.transport === "provider" || probe.transport === "api" || probe.transport === "cli"
+            ? probe.transport
+            : (ccSaved?.transport ?? "provider");
+          if (transport === "provider") {
+            const url = typeof probe.url === "string" && /^https?:\/\//.test(probe.url) ? probe.url : ccSaved?.url;
+            const apiKey = typeof probe.apiKey === "string" ? (probe.apiKey.trim() || undefined) : ccSaved?.apiKey;
+            const probeModel = typeof probe.probeModel === "string" && probe.probeModel ? probe.probeModel : ccSaved?.models?.[0]?.id;
+            const result = await probeCommandCodeProvider(
+              {
+                ...(url !== undefined ? { url } : {}),
+                ...(apiKey !== undefined ? { apiKey } : {}),
+                ...(probeModel !== undefined ? { probeModel } : {}),
+              },
+              { ...(deps.probeFetch ? { fetch: deps.probeFetch } : {}) },
+            );
+            sendJson(res, 200, result);
+            return;
+          }
+          try {
+            const models = await listCommandCodeModels(ccSaved?.cli);
+            // The CLI-key transport answers with the key `commandcode login` saved. The form
+            // sends the connection it shows, which may not be saved yet.
+            if (transport === "api") {
+              const key = await readCommandCodeKey();
+              if (!key) {
+                sendJson(res, 200, { ok: false, auth: "missing", errorCode: "not_signed_in", models, error: "Command Code is not signed in. Run commandcode login, then try again." });
+                return;
+              }
+              const problem = validateCommandCodeKey(key);
+              if (problem) {
+                sendJson(res, 200, { ok: false, auth: "bad-key", errorCode: "invalid_api_key", models, error: `Command Code API key cannot be sent as an HTTP header (${problem}).` });
+                return;
+              }
+            }
+            sendJson(res, 200, { ok: true, auth: "ok", models });
+          } catch (error) {
+            const code = error instanceof CommandCodeCliError ? error.code : "cli_exec_failed";
+            sendJson(res, 200, { ok: false, auth: "unknown", errorCode: code, models: [], error: (error as Error).message });
+          }
+          return;
+        }
         if (probe.type === "grok") {
           sendJson(res, 200, await probeGrok(probe, deps.log, deps.probeFetch));
           return;
         }
+        if (probe.type === "antigravity-cli") {
+          sendJson(res, 200, await probeAntigravityCli(probe, deps.config().listen.port));
+          return;
+        }
         if (probe.type === "google") {
+          if (probe.auth === "antigravity-acp") {
+            sendJson(res, 200, await probeAcp());
+            return;
+          }
           if (probe.auth === "antigravity") {
             sendJson(res, 200, await probeGoogleAntigravity(deps, probe));
             return;
@@ -2852,8 +3257,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           return;
         }
         const r = await (deps.runCli ?? runCli)(["codex", enabled ? "on" : "off"]);
-        deps.log.info(`admin: codex ${enabled ? "on" : "off"} via GUI -> ${r.ok ? "ok" : "failed"}`);
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        deps.log.info(cliLogLine(`codex ${enabled ? "on" : "off"}`, r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       if (pathname === "/api/chatgpt-login" && method === "GET") {
@@ -2923,32 +3328,36 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 200, { ok: true });
           return;
         }
-        let change: { label?: unknown; paused?: unknown; preferred?: unknown; clearCooldown?: unknown };
+        let change: { label?: unknown; paused?: unknown; preferred?: unknown; clearCooldown?: unknown; usageCap?: unknown };
         try {
           change = JSON.parse((await readBody(req)).toString("utf8")) as typeof change;
         } catch {
           sendJson(res, 400, { error: "invalid JSON" });
           return;
         }
-        if (!change || (change.label !== undefined && (typeof change.label !== "string" || !change.label.trim())) || (change.paused !== undefined && typeof change.paused !== "boolean") || (change.preferred !== undefined && typeof change.preferred !== "boolean") || (change.clearCooldown !== undefined && change.clearCooldown !== true)) {
-          sendJson(res, 400, { error: "expected {label?: non-empty string, paused?: boolean, preferred?: boolean, clearCooldown?: true}" });
+        if (!change || (change.label !== undefined && (typeof change.label !== "string" || !change.label.trim())) || (change.paused !== undefined && typeof change.paused !== "boolean") || (change.preferred !== undefined && typeof change.preferred !== "boolean") || (change.clearCooldown !== undefined && change.clearCooldown !== true) || (change.usageCap !== undefined && change.usageCap !== null && !validUsageCap(change.usageCap))) {
+          sendJson(res, 400, { error: "expected {label?: non-empty string, paused?: boolean, preferred?: boolean, clearCooldown?: true, usageCap?: whole percent 1-99, or null for no cap}" });
           return;
         }
         if (id !== "codex" && !readChatGptAccounts(homeDir()).some((account) => account.id === id)) {
           sendJson(res, 404, { error: "ChatGPT account not found" });
           return;
         }
-        if (change.label !== undefined || change.paused !== undefined || change.preferred !== undefined) {
+        if (change.label !== undefined || change.paused !== undefined || change.preferred !== undefined || change.usageCap !== undefined) {
           if (id === "codex") {
-            sendJson(res, 409, { error: "the Codex CLI's login cannot be renamed or paused here" });
+            sendJson(res, 409, { error: "the Codex CLI's login cannot be renamed, paused or given a usage cap here" });
             return;
           }
-          if (!updateChatGptAccount(homeDir(), id, { ...(typeof change.label === "string" ? { label: change.label } : {}), ...(typeof change.paused === "boolean" ? { paused: change.paused } : {}), ...(typeof change.preferred === "boolean" ? { preferred: change.preferred } : {}) })) {
+          if (!updateChatGptAccount(homeDir(), id, { ...(typeof change.label === "string" ? { label: change.label } : {}), ...(typeof change.paused === "boolean" ? { paused: change.paused } : {}), ...(typeof change.preferred === "boolean" ? { preferred: change.preferred } : {}), ...(change.usageCap !== undefined ? { usageCap: change.usageCap as number | null } : {}) })) {
             sendJson(res, 404, { error: "ChatGPT account not found" });
             return;
           }
         }
         if (change.clearCooldown === true) deps.chatgpt?.().clearCooldown?.(id);
+        if (change.usageCap !== undefined) {
+          deps.chatgpt?.().usageCapChanged?.(id);
+          deps.log.info(`admin: ChatGPT account ${id.slice(0, 8)} usage cap ${change.usageCap === null ? "cleared" : `${change.usageCap}%`}`);
+        }
         deps.log.info(`admin: updated ChatGPT account ${id.slice(0, 8)}`);
         deps.agentsChanged?.();
         sendJson(res, 200, { ok: true });
@@ -3143,7 +3552,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const session = new ClaudeOAuthSession({ home: homeDir(), manual, ...(replaceId ? { replaceId } : {}), ...(deps.claudeOAuthFetch ? { fetch: deps.claudeOAuthFetch } : {}) });
         claudeOAuth = session;
         const { url, manual: needsCode } = await session.start();
-        const opened = deps.openBrowser ? deps.openBrowser(url) : openBrowser(url);
+        // Awaited with its own deadline: a launcher that hangs must not stall the router's other requests.
+        const opened = await (deps.openBrowser ? deps.openBrowser(url) : openBrowserAsync(url));
         deps.log.info(`admin: claude sign-in via GUI -> started (${needsCode ? "paste the code" : "loopback callback"}, browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {
@@ -3182,15 +3592,15 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
       }
       if (pathname === "/api/claude-login" && method === "POST") {
         const r = await (deps.runCli ?? runCli)(["claude-login"], 200_000);
-        deps.log.info(`admin: claude-login via GUI -> ${r.ok ? "ok" : "failed"}`);
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        deps.log.info(cliLogLine("claude-login", r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       if (pathname === "/api/claude-logout" && method === "POST") {
         const r = await (deps.runCli ?? runCli)(["claude-logout"]);
-        deps.log.info(`admin: claude-logout via GUI -> ${r.ok ? "ok" : "failed"}`);
+        deps.log.info(cliLogLine("claude-logout", r));
         if (r.ok) deps.agentsChanged?.();
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       // Google (Antigravity) sign-in of our own (browser, PKCE, loopback callback). The GUI starts it
@@ -3214,7 +3624,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 500, { ...session.snapshot, error: (error as Error).message });
           return;
         }
-        const opened = deps.openBrowser ? deps.openBrowser(started.url) : openBrowser(started.url);
+        const opened = await (deps.openBrowser ? deps.openBrowser(started.url) : openBrowserAsync(started.url));
         deps.log.info(`admin: google sign-in via GUI -> started (browser ${opened ? "opened" : "not opened"})`);
         void session.result.then(
           () => {
@@ -3252,9 +3662,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
       }
       if (pathname === "/api/google-logout" && method === "POST") {
         const r = await (deps.runCli ?? runCli)(["google-logout"]);
-        deps.log.info(`admin: google-logout via GUI -> ${r.ok ? "ok" : "failed"}`);
+        deps.log.info(cliLogLine("google-logout", r));
         if (r.ok) deps.agentsChanged?.();
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       // Safe account metadata only: labels, emails, project ids and rotation state. Tokens stay in
@@ -3343,9 +3753,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected {enabled: boolean}" });
           return;
         }
-        const r = await runCli(["picker", enabled ? "on" : "off"]);
-        deps.log.info(`admin: picker ${enabled ? "on" : "off"} via GUI -> ${r.ok ? "ok" : "failed"}`);
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        const r = await (deps.runCli ?? runCli)(["picker", enabled ? "on" : "off"]);
+        deps.log.info(cliLogLine(`picker ${enabled ? "on" : "off"}`, r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       if (pathname === "/api/update" && (method === "GET" || method === "POST")) {
@@ -3435,9 +3845,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected {enabled: boolean}" });
           return;
         }
-        const r = await runCli(["agent-title", enabled ? "on" : "off"]);
-        deps.log.info(`admin: agent-title ${enabled ? "on" : "off"} via GUI -> ${r.ok ? "ok" : "failed"}`);
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        const r = await (deps.runCli ?? runCli)(["agent-title", enabled ? "on" : "off"]);
+        deps.log.info(cliLogLine(`agent-title ${enabled ? "on" : "off"}`, r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       if (pathname === "/api/status-mod" && method === "POST") {
@@ -3453,9 +3863,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected {enabled: boolean}" });
           return;
         }
-        const r = await runCli(["mod", enabled ? "on" : "off"]);
-        deps.log.info(`admin: status mod ${enabled ? "on" : "off"} via GUI -> ${r.ok ? "ok" : "failed"}`);
-        sendJson(res, r.ok ? 200 : 500, { ok: r.ok, output: r.output });
+        const r = await (deps.runCli ?? runCli)(["mod", enabled ? "on" : "off"]);
+        deps.log.info(cliLogLine(`status mod ${enabled ? "on" : "off"}`, r));
+        sendJson(res, r.ok ? 200 : 500, cliReply(r));
         return;
       }
       if (pathname === "/api/requests" && method === "GET") {
@@ -3468,12 +3878,21 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // A comma-separated list so one call can ask for several kinds; unknown entries are ignored
         // and a list with nothing valid left means no filter.
         const kinds = kindValue === null ? [] : kindValue.split(",").filter((k): k is "messages" | "count_tokens" | "other" | "image" => k === "messages" || k === "count_tokens" || k === "other" || k === "image");
-        const records = deps.requests.list(n, { ...(provider ? { provider } : {}), ...(kinds.length ? { kind: kinds } : {}), ...(session ? { session } : {}) });
+        const filter = { ...(provider ? { provider } : {}), ...(kinds.length ? { kind: kinds } : {}), ...(session ? { session } : {}) };
         const nameOf = requestAccountNames(deps);
-        sendJson(res, 200, { requests: records.map((record) => {
+        const labelAccount = (record: RequestRecord) => {
           const name = nameOf(record) ?? (record.account && record.account !== "current" ? record.account.slice(0, 8) : undefined);
           return name ? { ...record, accountLabel: name } : record;
-        }) });
+        };
+        // A session's own query also carries what its running Antigravity agent turn is doing now: the
+        // mod's band polls this already and shows it while the turn runs. Only that session's line,
+        // only to a query naming the session.
+        const live = session ? deps.agentProgress?.(session) : undefined;
+        sendJson(res, 200, {
+          requests: deps.requests.list(n, filter).map(labelAccount),
+          ...(query.get("includeFailed") === "1" ? { failedRequests: deps.requests.list(n, { ...filter, failedOnly: true }).map(labelAccount) } : {}),
+          ...(live ? { live } : {}),
+        });
         return;
       }
       if (pathname === "/api/requests/summary" && method === "GET") {

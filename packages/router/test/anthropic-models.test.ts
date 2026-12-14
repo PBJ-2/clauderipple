@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ClaudeModelCatalog, claudeModelsFromBody, newClaudeReleases } from "../src/providers/anthropic-models.ts";
+import { ClaudeModelCatalog, claudeModelsFromBody, newClaudeReleases, undatedClaudeId } from "../src/providers/anthropic-models.ts";
 
 // Trimmed from the live answer (2026-10-08): newest first, effort per level, a dated id for 4.5.
 const BODY = {
@@ -31,6 +31,40 @@ test("claudeModelsFromBody keeps active models, folds a dated id to its alias, a
   assert.deepEqual(models[1]!.effortLevels, ["low", "medium", "high", "max"]);
   assert.equal(models[2]!.effortLevels, undefined, "no effort block, no ladder stated");
   assert.deepEqual(models.at(-1)!.effortLevels, [], "Haiku 4.5 takes no effort");
+});
+
+test("claudeModelsFromBody reads max_tokens as maxOutputTokens: present, absent, invalid (issue #191)", () => {
+  const entry = (id: string, extra: Record<string, unknown>) => ({ type: "model", id, display_name: id, lifecycle: "active", ...extra });
+  const models = claudeModelsFromBody({ data: [
+    entry("claude-opus-5-5", { max_tokens: 128000 }),
+    entry("claude-sonnet-5", {}),
+    entry("claude-haiku-5", { max_tokens: null }),
+    entry("claude-fable-5", { max_tokens: "128000" }),
+    entry("claude-mythos-5", { max_tokens: 0 }),
+    entry("claude-opus-4-8", { max_tokens: -5 }),
+  ] });
+  assert.deepEqual(models.map((model) => model.maxOutputTokens), [128000, undefined, undefined, undefined, undefined, undefined]);
+});
+
+test("ClaudeModelCatalog.peek() is a pure read: it never starts a lookup, and returns the list once list() has loaded it", async () => {
+  let fetches = 0;
+  const catalog = new ClaudeModelCatalog(
+    { credentials: async () => [{ id: "current", headers: { authorization: "Bearer t" } } as never] },
+    { upstream: () => "api.anthropic.com", fetch: async () => { fetches++; return new Response(JSON.stringify({ data: [{ type: "model", id: "claude-opus-5-5", display_name: "Claude Opus 5.5", lifecycle: "active", max_tokens: 128000 }] }), { status: 200 }); } },
+  );
+  assert.equal(catalog.peek(), null);
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  assert.equal(fetches, 0, "peek started no refresh");
+  assert.equal(catalog.peek(), null);
+  await catalog.list();
+  assert.equal(fetches, 1);
+  assert.equal(catalog.peek()?.[0]?.maxOutputTokens, 128000);
+  assert.equal(fetches, 1, "peek after a load fetches nothing either");
+});
+
+test("undatedClaudeId strips a trailing eight-digit date only", () => {
+  assert.equal(undatedClaudeId("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
+  assert.equal(undatedClaudeId("claude-opus-5-5"), "claude-opus-5-5");
 });
 
 test("newClaudeReleases offers each family's newer models once, and never a family nobody declared", () => {

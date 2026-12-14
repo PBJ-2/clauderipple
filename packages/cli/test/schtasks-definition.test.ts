@@ -133,7 +133,7 @@ test("the host's launcher carries no watchdog, and a router launcher differs fro
 
 test("registration failure retains only a task whose sole mismatch is priority", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-task-priority-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const user = taskUser();
   const definition = (home: string, extra: Record<string, unknown> = {}) => ({
     ...valid,

@@ -6,18 +6,22 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay, setImmediate as nextTick } from "node:timers/promises";
 import { PermissionQueue } from "../src/permissions.ts";
+import { EventLog } from "../src/eventlog.ts";
 import { MessageReceipts } from "../src/receipts.ts";
+import { SendQueue, WithdrawnError } from "../src/queue.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { sessionGroup, sidebarState } from "../web/sidebar.ts";
 import { INLINE_CAP, WATCH_IDLE_MS } from "../src/protocol.ts";
 import type { Effort, SessionEvent } from "../src/protocol.ts";
 import { Sessions, modelArg, nextAttention, summarize, uuidFrom } from "../src/sessions.ts";
+import { ModInbox } from "../src/mod-inbox.ts";
 import { APPROVAL_FRESH_MS } from "../src/mod-approval.ts";
 import { shownPlan } from "../src/task-plan.ts";
-import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DesktopBlockedError } from "../src/bridge-client.ts";
+import { BridgeClient, CLI_NOT_LOGGED_IN, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DesktopBlockedError, SETTINGS_BLOCKED } from "../src/bridge-client.ts";
 import { transcriptEvents, type DesktopProcess, type SubagentState } from "../src/desktop.ts";
 import type { CanUseTool, PermissionAnswer, QueryFn, SdkUserMessage, SessionsOptions } from "../src/sessions.ts";
 import { posixModes, posixPaths } from "../../../test/capabilities.ts";
+import { APP_UNREAD_GRACE_MS } from "../src/sidebar.ts";
 import { claudeAppData } from "./app-data.ts";
 import { signatureOf } from "./narration-signature.ts";
 
@@ -120,7 +124,7 @@ function controlledQueries(readInputs = true, waitForExit = false) {
   return { queryFn, queries };
 }
 
-function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away">> = {}) {
+function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sessions-"));
   const cwd = path.join(dir, "project");
   fs.mkdirSync(cwd);
@@ -137,7 +141,7 @@ function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {
     for (const instance of instances) for (const session of instance.list()) instance.stop(session.id);
     await nextTick();
     for (const instance of instances) instance.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const create = (clientMsgId = "create-1", model = "claude-test", effort: Effort | null = "high") =>
     sessions.create({ clientMsgId, cwd, model, effort, text: "ping" });
@@ -216,9 +220,22 @@ test("a host-run turn refused for the CLI's login announces it once, and a later
   await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
 
+  // CLI 2.1.331's wording (2026-12-01) names no /login, and comes with a synthetic assistant line:
+  // the person reads the host's sentence once, in the result, not the CLI's English twice.
+  await f.sessions.send(id, "login-expired", "again");
+  await waitFor(() => query.users.length === 3);
+  const expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+  query.emit({ type: "assistant", error: "authentication_failed", message: { id: "synthetic-1", model: "<synthetic>", content: [{ type: "text", text: expired }] } });
+  query.emit({ type: "result", subtype: "success", is_error: true, result: expired });
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "error");
+  const events = f.sessions.log(id).tail().events;
+  assert.ok(!events.some(e => e.kind === "assistant" && JSON.stringify(e).includes("Failed to authenticate")), "no English assistant line");
+  assert.ok(events.some(e => e.kind === "result" && e.error === CLI_NOT_LOGGED_IN));
+  assert.deepEqual(problems, [CLI_NOT_LOGGED_IN]);
+
   // A turn that works means the login is back.
   await f.sessions.send(id, "login-ok", "hello");
-  await waitFor(() => query.users.length === 3);
+  await waitFor(() => query.users.length === 4);
   query.emit({ type: "result", subtype: "success", is_error: false, duration_ms: 1, num_turns: 1 });
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   assert.deepEqual(problems, [CLI_NOT_LOGGED_IN, null]);
@@ -474,7 +491,8 @@ test("thinking streams finalize at original block indices without exposing signa
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   const stored = f.sessions.log(id).readAfter(0).events;
   const thoughts = stored.filter(e => e.kind === "thinking");
-  assert.deepEqual(thoughts.map(e => [e.block, e.text, e.delta === true]), [[2, "thought 2", true], [2, "thought 2 complete", false], [4, "thought 4", true], [4, "thought 4 complete", false]]);
+  // A page leaves out the deltas of a block whose final is in the log, as it does for text.
+  assert.deepEqual(thoughts.map(e => [e.block, e.text, e.delta === true]), [[2, "thought 2 complete", false], [4, "thought 4 complete", false]]);
   assert.ok(!JSON.stringify(stored).includes("private signature"));
   assert.deepEqual(reduce(stored).items.filter(i => i.type === "thinking").map(i => i.text), ["thought 2 complete", "thought 4 complete"]);
 });
@@ -488,7 +506,7 @@ test("a narration block is stored as its own event and its streamed thinking tai
   assert.deepEqual(narrations.map(e => [e.block, e.text]), [[4, "thought 4 complete"]]);
   assert.ok(!JSON.stringify(stored).includes(signatureOf("narration")), "a signature never reaches the log");
   const view = reduce(stored);
-  assert.deepEqual(view.items.filter(i => i.type === "thinking").map(i => [i.key, i.streaming]), [["hm1:2", false], ["hm1:4", false]]);
+  assert.deepEqual(view.items.filter(i => i.type === "thinking").map(i => [i.key, i.streaming]), [["hm1:2", false]], "the narrated block's thinking row became its narration row");
   const rows = timelineItems(view);
   assert.ok(rows.every(row => row.type !== "thinking"), "the thinking that narrated is not a live line");
   assert.ok(rows.some(row => row.type === "assistant" && row.text === "thought 4 complete"));
@@ -931,7 +949,8 @@ for (const { model, effort, expected } of [
     assert.ok(!Object.hasOwn(env, "ANTHROPIC_BASE_URL"));
     assert.ok(!Object.hasOwn(options, "resume"));
     assert.deepEqual(eventLabels(f.events.filter(row => row.session === id).map(row => row.event)), [
-      "state starting", "user", "turn", "state running", "delta", "assistant", "result", "state idle",
+      // No handoff runner here, so the SDK's init also carries the one "continue in a terminal" notice.
+      "state starting", "user", "turn", "state running", "notice", "delta", "assistant", "result", "state idle",
     ]);
     const delta = f.events.find(row => row.event.kind === "delta")?.event;
     assert.ok(delta?.kind === "delta");
@@ -1142,7 +1161,7 @@ test("desktop handoff waits for idle, holds new input, persists once and names t
 
 for (const owner of ["new", "open", "bridge"] as const) test(`desktop handoff preserves active background work with ${owner} ownership`, async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-background-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -1282,6 +1301,21 @@ test("desktop handoff failures persist and retry only at a later idle, at most t
   assert.ok(recovered.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_failed"));
 });
 
+test("a handoff the CLI refuses for want of its own login says so once and is not retried", async t => {
+  let calls = 0;
+  const logs: string[] = [];
+  // CLI 2.1.331's words (2026-12-01), behind the PTY's escape codes.
+  const handoff = async () => { calls++; throw new Error("exit 1 \u001b[31m--desktop requires signing in with a Claude account. Run `claude auth login` to sign in.\u001b[0m"); };
+  const f = fixture(t, {}, { handoff, log: line => logs.push(line) });
+  const id = await f.create();
+  await waitFor(() => logs.length === 1);
+  const notices = () => f.sessions.log(id).tail().events.filter(e => e.kind === "notice" && /^desktop_handoff_(login|retry|failed)$/.test(e.code));
+  assert.deepEqual(notices().map(e => e.kind === "notice" ? [e.code, e.text] : []), [["desktop_handoff_login", "이 컴퓨터의 Claude Code에 로그인되어 있지 않아 Claude 앱에서 대화를 열지 못했습니다. 터미널에서 Claude Code를 한 번 실행하고 /login으로 로그인해 주세요. 휴대폰의 대화 기록은 유지됩니다."]]);
+  await f.sessions.send(id, "next-turn", "again");
+  await waitFor(() => f.fake.users.length === 2 && f.sessions.summaryOf(id)?.state === "idle");
+  assert.equal(calls, 1, "the same refusal would come back: no retry");
+});
+
 test("handoff closes an idle SDK writer and waits for real process exit before invoking the runner", async t => {
   const exited = Promise.withResolvers<void>();
   const boundary = controlledQueries();
@@ -1309,7 +1343,7 @@ test("handoff closes an idle SDK writer and waits for real process exit before i
 
 for (const reachable of [true, false]) test(`input accepted during handoff ${reachable ? "uses the new app bridge" : "resumes through the SDK once the app is idle"}, never a second concurrent writer`, async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-app-projects-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const posts: string[] = [];
@@ -1365,7 +1399,7 @@ for (const reachable of [true, false]) test(`input accepted during handoff ${rea
 
 test("a handed-off session waits while the app runs a turn, across a host restart, then resumes once", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-busy-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -1417,7 +1451,7 @@ test("a successful later handoff clears the durable failure and is not attempted
 
 test("handoff does not reopen a conversation already owned by Desktop with RC off", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-existing-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>();
   let calls = 0;
   const f = fixture(t, { permission: true }, { desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "",
@@ -1432,6 +1466,71 @@ test("handoff does not reopen a conversation already owned by Desktop with RC of
   assert.equal(f.fake.spies.close, 1, "the idle SDK stops rather than remaining a second writer");
   await f.sessions.send(id, "after-adoption", "the phone keeps going while the app is idle");
   await waitFor(() => f.fake.users.length === 2);
+});
+
+test("without a handoff runner the phone is told once that the session is not in the Claude app (#181)", async t => {
+  const f = fixture(t);
+  const id = await f.create();
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const notices = (sessions: Sessions) => sessions.log(id).tail().events.filter(e => e.kind === "notice" && e.code === "desktop_handoff_unavailable");
+  assert.equal(notices(f.sessions).length, 1);
+  const notice = notices(f.sessions)[0]!;
+  assert.equal(notice.kind === "notice" && notice.text, undefined, "no terminal command: a second writer would fork the conversation");
+  const records: { desktopHandoff: string; desktopHandoffUnavailableNoted?: boolean }[] = JSON.parse(fs.readFileSync(path.join(f.dir, "sessions.json"), "utf8"));
+  assert.equal(records[0]!.desktopHandoff, "pending", "excluded would hand the transcript to the app's own list");
+  assert.equal(records[0]!.desktopHandoffUnavailableNoted, true);
+  await f.sessions.send(id, "second", "again");
+  await waitFor(() => f.fake.users.length === 2);
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  assert.equal(notices(f.sessions).length, 1, "later turns do not repeat it");
+
+  // A host restart starts a new SDK query, which announces its init again.
+  f.sessions.shutdown();
+  const again = fixture(t);
+  const restarted = new Sessions({ dir: f.dir, router, permissions: again.permissions, queryFn: again.fake.queryFn, coalesceMs: 5, log() {}, onEvent() {}, onSessions() {} });
+  f.instances.push(restarted);
+  restarted.recover();
+  await restarted.send(id, "after-restart", "back again");
+  await waitFor(() => again.fake.users.length === 1);
+  await waitFor(() => restarted.summaryOf(id)?.state === "idle");
+  assert.equal(notices(restarted).length, 1, "a restart does not write it a second time");
+});
+
+test("the unavailable-notice flag is saved only after the notice is in the log (#181)", async t => {
+  const lines: string[] = [];
+  const f = fixture(t, {}, { log: line => lines.push(line) });
+  const real = EventLog.prototype.append;
+  let failures = 1;
+  t.mock.method(EventLog.prototype, "append", function (this: EventLog, body: Parameters<EventLog["append"]>[0], at?: number) {
+    if (body.kind === "notice" && body.code === "desktop_handoff_unavailable" && failures-- > 0) throw new Error("disk full");
+    return real.call(this, body, at);
+  });
+  const id = await f.create();
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const noticeCount = (sessions: Sessions) => sessions.log(id).tail().events.filter(e => e.kind === "notice" && e.code === "desktop_handoff_unavailable").length;
+  const flag = () => (JSON.parse(fs.readFileSync(path.join(f.dir, "sessions.json"), "utf8")) as { desktopHandoffUnavailableNoted?: boolean }[])[0]!.desktopHandoffUnavailableNoted;
+  assert.equal(noticeCount(f.sessions), 0, "the append failed");
+  assert.equal(flag(), undefined, "so the flag was not saved, and the notice is not lost for good");
+  assert.equal(f.sessions.summaryOf(id)?.state, "idle", "a notice that fails does not end the turn");
+  assert.ok(lines.some(line => /could not record the "not in the Claude app" notice: disk full/.test(line)), "nothing silent");
+
+  // The next query's init tries again, and this time the notice and then the flag land.
+  f.sessions.shutdown();
+  const again = fixture(t);
+  const restarted = new Sessions({ dir: f.dir, router, permissions: again.permissions, queryFn: again.fake.queryFn, coalesceMs: 5, log() {}, onEvent() {}, onSessions() {} });
+  f.instances.push(restarted);
+  restarted.recover();
+  await restarted.send(id, "after-restart", "back again");
+  await waitFor(() => restarted.summaryOf(id)?.state === "idle");
+  assert.equal(noticeCount(restarted), 1);
+  assert.equal(flag(), true);
+});
+
+test("with a handoff runner no unavailable notice is written", async t => {
+  const f = fixture(t, {}, { handoff: async () => "opened", log() {} });
+  const id = await f.create();
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  assert.equal(f.sessions.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_unavailable"), false);
 });
 
 for (const status of ["pending", "opening"]) test(`a ${status} Desktop handoff recovers and retries without a new phone turn`, async t => {
@@ -1550,6 +1649,34 @@ test("a session read on the phone loses the app's unread dot until newer activit
   f.sessions.markUnread(id);
   assert.equal(listed()?.unread, true);
   assert.equal(Object.hasOwn(listState().readAt, id), false);
+});
+
+test("a Claude app session read on the PC leaves review on the phone once the app's dot is the word, and the mark goes for good", async t => {
+  let now = 3_000_000;
+  const cliId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const app = claudeAppData(t, cliId);
+  app.unread([]);
+  const f = fixture(t, {}, { queryFn: scriptedQuery({}, cliId).queryFn, now: () => now, desktopSidebar: { root: app.root } });
+  const id = await f.create();
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const group = () => sessionGroup(f.sessions.list().find(s => s.id === id)!);
+  const held = () => (JSON.parse(fs.readFileSync(path.join(f.dir, "list-state.json"), "utf8")) as { attention: Record<string, unknown> }).attention[id];
+  // Just finished: the app may not have written its unread set yet.
+  assert.equal(group(), "review");
+  now += APP_UNREAD_GRACE_MS + 1;
+  assert.equal(group(), "done", "the app counts it read");
+  assert.equal(held(), undefined, "the host's mark is gone, not just hidden");
+  // The app marks it unread: review again, by the app's dot.
+  app.unread([`local_${cliId}`]); now += 3001;
+  assert.equal(group(), "review");
+  // The person marks it unread on the phone while the app counts it read: that stands.
+  app.unread([]); now += 3001;
+  assert.equal(group(), "done");
+  f.sessions.markUnread(id);
+  now += 60_000;
+  assert.equal(group(), "review");
+  f.sessions.markSeen(id);
+  assert.equal(group(), "done");
 });
 
 test("nextAttention maps a state change to the right reason", () => {
@@ -1718,6 +1845,28 @@ test("an idle session takes a queued message at once; Stop holds the queue until
   f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
 });
 
+test("Send Now sends only the chosen message; the Stop hold stays on the rest", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.enqueue(id, "now-a", "first");
+  f.sessions.enqueue(id, "now-b", "second");
+  await f.sessions.interrupt(id);
+  f.sessions.holdQueue(id);
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  const before = f.fake.users.length;
+  await f.sessions.sendQueued(id, "now-b");
+  await waitFor(() => f.fake.users.length === before + 1);
+  assert.equal(f.fake.users[before]!.message.content, "second");
+  const summary = f.sessions.summaryOf(id);
+  assert.equal(summary?.queueHeld, true, "the hold stays");
+  assert.deepEqual(summary?.queue?.map(item => item.id), ["now-a"]);
+  await delay(30);
+  assert.equal(f.fake.users.length, before + 1, "the held message did not follow on its own");
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "deny");
+});
+
 test("taking a queued message back restores upload-shaped attachments and retains bytes until the edited send", async t => {
   const f = fixture(t, { permission: true });
   const id = await f.create();
@@ -1819,7 +1968,7 @@ test("one message id keeps one content: a reused id with other words is refused,
 test("environment creation attaches once, sends once, and adopts the desktop CLI identity without duplicate rows", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>();
   const calls: string[] = [];
   let reads = 0, handoffs = 0;
@@ -1859,7 +2008,7 @@ test("environment creation attaches once, sends once, and adopts the desktop CLI
 for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} the first message`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let sends = 0;
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
     const target = String(url);
@@ -1882,10 +2031,108 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   else assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
 });
 
+test("a withheld first message is held to its mode on every retry, and a refused Send Now leaves the rest of the queue held", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  let sends = 0, applied = false;
+  const modes: string[] = [];
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    modes.push(`${request.mode}:${applied}`);
+    if (!applied) throw new Error("refused");
+  };
+  const f = fixture(t, {}, { environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 50, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const id = await f.sessions.create({ clientMsgId: "create-1", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", permissionMode: "plan" });
+  assert.equal(sends, 0);
+  await f.sessions.enqueue(id, "second", "later");
+  assert.equal(f.sessions.summaryOf(id)?.queueHeld, true, "the failure holds the queue");
+  // Send Now while the app still refuses the mode: nothing is sent, the first message stays withheld, the hold stays.
+  await assert.rejects(f.sessions.sendQueued(id, "create-1"));
+  assert.equal(sends, 0, "a retry cannot send the first prompt without its mode");
+  assert.ok(modes.at(-1)?.startsWith("plan:"), "the retry asked for Plan again");
+  const held = f.sessions.summaryOf(id);
+  assert.equal(held?.queueHeld, true, "a refused Send Now leaves the queue held");
+  assert.deepEqual(held?.queue?.map(item => item.id), ["create-1", "second"]);
+  assert.match(held?.queue?.[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(sends, 0, "the second message did not go on its own");
+  // Once the app confirms the mode, Send Now sends the first message.
+  applied = true;
+  await f.sessions.sendQueued(id, "create-1");
+  assert.ok(sends >= 1);
+  assert.ok(!(f.sessions.summaryOf(id)?.queue ?? []).some(item => item.id === "create-1"));
+});
+
+// A first message of photos follows a create with no text: when the mode did not take, it is held exactly as the
+// create's own text is above (same reason, queue held), never posted to the app's worker in the mode it started in.
+for (const applied of [false, true]) test(`environment plan mode ${applied ? "confirmed sends" : "unconfirmed holds"} a photo-first message`, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
+  const projects = path.join(root, "projects"); fs.mkdirSync(projects);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  let sends = 0;
+  const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    const target = String(url);
+    if (options?.method === "POST" && target.endsWith("/sessions")) return Response.json({ session: { id: "cse_abc" } });
+    if (options?.method === "POST") { sends++; return Response.json({}); }
+    if (target.endsWith("/cse_abc")) return Response.json({ worker_status: "idle" });
+    if (target.includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [] });
+  } });
+  client.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    // The app takes a moment to answer, so a resend can arrive while the start still waits on it.
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (!applied) throw new Error("refused");
+  };
+  let now = Date.now();
+  const f = fixture(t, {}, { now: () => now, environmentRoot: root, environmentWaitMs: 500, environmentPollMs: 1, environmentModeMs: 200, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", bridgeClient: client, handoff: async () => "opened", log() {} });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ lastKnownAccountUuid: "account" }));
+  fs.writeFileSync(path.join(root, "remote-control-state.json"), JSON.stringify({ identities: { "org:account": { serve: "on", folders: { [f.cwd]: { environmentId: "env_abc" } } } } }));
+  const req = { clientMsgId: "create-photo", cwd: f.cwd, model: "claude-test", effort: "high" as const, text: "", hint: "shot.png", permissionMode: "plan" as const };
+  const first = f.sessions.create(req);
+  // A phone that reconnects mid-start resends the create: it is answered when the start has finished,
+  // so the photo cannot arrive before a refused mode is known.
+  let early = false;
+  const resent = f.sessions.create(req).then(id => { early = true; return id; });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(early, false, "no ack while the mode check runs");
+  const id = await first;
+  assert.equal(await resent, id);
+  assert.equal(sends, 0, "a create with no text posts nothing");
+  const blob = f.sessions.log(id).image(Buffer.from("photo").toString("base64"));
+  const photo = async () => f.sessions.send(id, "first-photo", "", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  if (applied) { assert.equal(await photo(), id); await waitFor(() => sends === 1); assert.equal(f.sessions.summaryOf(id)?.queue, undefined); return; }
+  // Refused with the text-first wording, never queued: the socket resumes a session's queue after every send.
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다/);
+  f.sessions.resumeQueue(id);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sends, 0, "the photo is not posted under the mode the app started in");
+  assert.equal(f.sessions.summaryOf(id)?.queue, undefined);
+  // The refusal was lost with the connection: the phone replays the same message on reconnect.
+  now += 25_000;
+  await assert.rejects(photo(), /권한 모드를 Claude 앱에 적용하지 못해/, "a replay of the refused message is refused again");
+  assert.equal(sends, 0);
+  // The person's own retry, after the refusal showed, goes.
+  now += 60_000;
+  assert.equal(await photo(), id);
+  await waitFor(() => sends === 1);
+});
+
 for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "4xx", "5xx", "network", "timeout", "send-unknown"] as const) test(`environment ${outcome} follows the safe creation path`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "environment-app-"));
   const projects = path.join(root, "projects"); fs.mkdirSync(projects);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   let posts = 0, sends = 0, handoffs = 0;
   const client = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", ...(outcome === "account-mismatch" ? { accountUuid: "other" } : {}), expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
     const target = String(url);
@@ -1927,7 +2174,7 @@ for (const outcome of ["missing", "mismatch", "ambiguous", "account-mismatch", "
 
 async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, waitForExit = false, appRoot?: string, now?: () => number) {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "mod-inbox-projects-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "dddddddd-dddd-dddd-dddd-dddddddddddd";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries(true, waitForExit);
@@ -1947,11 +2194,11 @@ async function modFixture(t: TestContext, modOfferMs = 100, modResultMs = 100, w
 
 const transcriptLine = (value: unknown) => JSON.stringify(value) + "\n";
 
-function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs">> = {}) {
+function appNativeModFixture(t: TestContext, modOfferMs = 500, extra: Partial<Pick<SessionsOptions, "away" | "now" | "bridgeClient" | "modCommandResultMs" | "sendNowResultMs" | "modeReadbackMs" | "modResultMs" | "laneItemMs" | "onListed">> = {}) {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const app = claudeAppData(t, id);
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "app-native-mod-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const registry = new Map<string, DesktopProcess>([[id, { sessionId: id, pid: 42, status: "idle" }]]);
   const boundary = controlledQueries();
   const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => registry,
@@ -1968,6 +2215,28 @@ test("a desktop session's summary carries the Claude app's own session id", asyn
   const expected = `local_${f.id}`;
   assert.equal(f.sessions.summaryOf(f.id)?.appSessionId, expected);
   assert.equal(f.sessions.list().find(s => s.id === f.id)?.appSessionId, expected);
+});
+
+test("the app directory's shadow sees each list as it goes out and cannot change it; the alias import reads the app's rows", async t => {
+  const seen: (readonly import("../src/protocol.ts").SessionSummary[])[] = [];
+  const f = appNativeModFixture(t, 500, { onListed: rows => { seen.push(rows); } });
+  const list = f.sessions.list();
+  assert.equal(seen.at(-1), list, "the very list returned, not a copy it could have changed");
+  f.app.row(2_000_001, "ffffffff-ffff-4fff-8fff-ffffffffffff", [f.id]);
+  assert.deepEqual(f.sessions.appAliases(), [{ app: `local_${f.id}`, cli: [f.id, "ffffffff-ffff-4fff-8fff-ffffffffffff"], host: [] }]);
+  const broken = appNativeModFixture(t, 500, { onListed: () => { throw new Error("shadow failed") } });
+  assert.deepEqual(broken.sessions.list().map(s => s.id), [broken.id], "a failing observer leaves the list as it was");
+});
+
+test("the alias import reads nothing from a failed sidebar read or one that holds no app row: it waits, never takes the kept snapshot", async t => {
+  const f = appNativeModFixture(t);
+  assert.equal(f.sessions.appAliases()?.length, 1);
+  // The app's preferences are mid-write: the read fails. The snapshot read before must not stand in for it.
+  fs.writeFileSync(path.join(f.app.root, "claude_desktop_config.json"), "{ half");
+  assert.equal(f.sessions.appAliases(), null);
+  // No app session row at all yet (the app's session files not written): nothing to import from, not an empty import.
+  fs.writeFileSync(path.join(f.app.root, "claude_desktop_config.json"), JSON.stringify({ preferences: {} }));
+  assert.equal(f.sessions.appAliases(), null);
 });
 
 for (const order of ["report-first", "transcript-first"] as const) test(`an app-created session delivers through the mod exactly once with ${order}`, async t => {
@@ -1999,8 +2268,8 @@ for (const order of ["report-first", "transcript-first"] as const) test(`an app-
   assert.deepEqual(f.sessions.modInbox.pending(f.id), []);
   fs.appendFileSync(f.file, transcriptLine({ type: "assistant", uuid: "more", message: { model: "test", content: [{ type: "text", text: "More response" }] } }));
   await f.sessions.pollDesktop();
-  assert.notEqual(f.sessions.log(f.id).epoch, epoch);
-  assert.deepEqual(phoneIds(), ["native-send"], "a rebuild keeps the phone's id on the same line");
+  assert.equal(f.sessions.log(f.id).epoch, epoch, "transcript growth extends the snapshot in place");
+  assert.deepEqual(phoneIds(), ["native-send"], "growth keeps the phone's id on the same line");
   assert.equal(f.sessions.summaryOf(f.id)?.origin, "desktop", "delivery never creates a host-owned record");
   assert.equal(fs.existsSync(path.join(f.dir, "sessions.json")), false);
   assert.equal(f.boundary.queries.length, 0);
@@ -2029,6 +2298,17 @@ test("an app-created session queues while busy and offers once the registry beco
   assert.equal(f.boundary.queries.length, 0);
 });
 
+test("a message the mod is running stays listed as sending, so a second one behind it is listed after it", async t => {
+  const f = appNativeModFixture(t);
+  assert.equal(await f.sessions.send(f.id, "first-native", "First"), f.id);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true]], "offered to the mod: on its way, not waiting");
+  assert.equal(f.sessions.modInbox.claim("first-native"), true);
+  f.sessions.enqueue(f.id, "second-native", "Second");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first-native", true], ["second-native", undefined]],
+    "the claimed head keeps its place: the phone sees the second message waiting behind it");
+  assert.equal(f.sessions.modInbox.result("first-native", "submitted"), true);
+});
+
 test("an unclaimed app-created offer stays queued with Remote Control guidance, including send-now", async t => {
   const f = appNativeModFixture(t, 20);
   await f.sessions.send(f.id, "unclaimed-native", "Keep this message");
@@ -2055,7 +2335,7 @@ for (const kind of ["attachment", "slash", "clear", "interrupt"] as const) test(
 test("a session a CLI outside the app holds is listed read-only and a phone message never resumes it (#171)", async t => {
   const id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "outside-cli-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const outside = new Map<string, DesktopProcess>([[id, { sessionId: id, pid: 42, status: "idle", external: true }]]);
   const boundary = controlledQueries();
   const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => new Map(), desktopExternalRegistry: () => outside, desktopProcesses: () => "", modOfferMs: 5, log() {} });
@@ -2117,7 +2397,7 @@ test("handoff stops reporting the SDK's stored permission mode, including after 
 
 test("adopting an already open desktop session discards SDK-confirmed permission settings", async t => {
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), "permission-adoption-"));
-  t.after(() => fs.rmSync(projects, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const sdkId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const registry = new Map<string, DesktopProcess>();
   const boundary = controlledQueries();
@@ -2157,6 +2437,14 @@ test("desktop bridge adoption replaces SDK permission confirmation with desktop 
   assert.equal(active.summaryOf(f.id)?.permissionMode, "plan");
   await active.setMode(f.id, "default");
   assert.equal(active.summaryOf(f.id)?.permissionMode, "default", "a desktop-confirmed control can still override historical transcript settings");
+});
+
+test("a Claude app session with no host record that the app is running cannot be stopped from here, and says so", async t => {
+  const f = appNativeModFixture(t, 500);
+  f.registry.get(APP_ID)!.status = "busy";
+  await assert.rejects(f.sessions.interrupt(APP_ID), /Claude 앱에서 직접 중지해 주세요/);
+  f.registry.get(APP_ID)!.status = "idle";
+  await f.sessions.interrupt(APP_ID);
 });
 
 test("a handed-off session the app is running shows the app's state, and a stop says to use the app", async t => {
@@ -2311,10 +2599,11 @@ test("mod claim persists before success, refuses queue actions, and submitted is
 test("after a mod-delivered turn the next message is offered at once, and offered messages are not shown as queued", async t => {
   const f = await modFixture(t, 500, 500);
   await f.sessions.send(f.id, "first", "first words");
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "an offered message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "an offered message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.claim("first"), true);
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "a claimed message is not listed as queued");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["first", true]], "a claimed message is listed as sending, not as waiting");
   assert.equal(f.sessions.modInbox.result("first", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "once its turn has it, it leaves the list");
   await f.sessions.send(f.id, "second", "second words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "second"));
   assert.equal(f.boundary.queries.length, 1, "the host did not run either message");
@@ -2334,7 +2623,7 @@ test("an awaiting mark left by an app-run turn settles once the app is idle, and
   assert.equal(f.sessions.summaryOf(f.id)?.state, "idle");
   await f.sessions.send(f.id, "next", "next words");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "next"));
-  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["next", true]], "on its way into the app, not waiting");
 });
 
 test("a background shell the app's transcript never ended is not work once the app holds no process for it", async t => {
@@ -2380,7 +2669,87 @@ test("pressing send on a queued message offers it to the app's mod first", async
   const sending = f.sessions.sendQueued(f.id, "held");
   await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held"));
   assert.equal(f.sessions.modInbox.claim("held"), true);
+  assert.equal(f.sessions.modInbox.result("held", "submitted"), true);
   assert.equal(await sending, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
+test("send-now of a message the Stop hold keeps back is claimed by the mod and delivered", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "other", "another message");
+  f.sessions.enqueue(f.id, "held-now", "held words");
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-now");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "held-now"));
+  assert.equal(f.sessions.modInbox.claim("held-now"), true, "the hold does not make the mod refuse the one message the person sent now");
+  assert.equal(f.sessions.modInbox.result("held-now", "submitted"), true);
+  assert.equal(await sending, f.id);
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+  assert.equal(f.sessions.summaryOf(f.id)?.queueHeld, true, "the hold stays for the rest");
+});
+
+test("send-now whose offer is taken back by a Stop is refused, not reported as sent", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "stopped-now", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "stopped-now");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["stopped-now"], "the message is still queued, and the answer said so");
+});
+
+test("a Stop on a queue that was held already still takes back a send-now offer before the mod claims it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "held-twice", "words");
+  f.sessions.holdQueue(f.id);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const sending = f.sessions.sendQueued(f.id, "held-twice");
+  const refused = assert.rejects(sending, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  assert.equal(f.sessions.modInbox.claim("held-twice"), false, "the mod cannot take what the second Stop took back");
+  await refused;
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["held-twice"]);
+});
+
+test("a second send-now on the same message joins the first instead of withdrawing it", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "twice", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "twice");
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  const second = f.sessions.sendQueued(f.id, "twice");
+  assert.equal(f.sessions.modInbox.pending(f.sdkId).length, 1, "the offer was not withdrawn");
+  assert.equal(f.sessions.modInbox.claim("twice"), true);
+  assert.equal(f.sessions.modInbox.result("twice", "submitted"), true);
+  assert.equal(await first, f.id);
+  assert.equal(await second, f.id, "the second tap answers what the first did");
+  assert.equal(f.boundary.queries.length, 1, "the host did not run it");
+});
+
+test("a send-now tapped again after a Stop is a new choice, not a join to the attempt that Stop refused", async t => {
+  const f = await modFixture(t, 500, 500);
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "busy" });
+  f.sessions.enqueue(f.id, "again", "words");
+  f.registry.set(f.sdkId, { sessionId: f.sdkId, pid: 42, status: "idle" });
+  const first = f.sessions.sendQueued(f.id, "again");
+  const refused = assert.rejects(first, /대기열이 멈춰/);
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).length === 1);
+  f.sessions.holdQueue(f.id);
+  const second = f.sessions.sendQueued(f.id, "again");
+  await refused;
+  await waitFor(() => f.sessions.modInbox.pending(f.sdkId).some(offer => offer.itemId === "again"));
+  assert.equal(f.sessions.modInbox.claim("again"), true, "the tap after the Stop may be claimed");
+  assert.equal(f.sessions.modInbox.result("again", "submitted"), true);
+  assert.equal(await second, f.id);
   assert.equal(f.boundary.queries.length, 1, "the host did not run it");
 });
 
@@ -2402,12 +2771,13 @@ for (const answer of ["claimed", "expired", "deadline"] as const) test(`send-now
   await nextTick();
   assert.equal(f.sessions.summaryOf(f.id)?.model, "claude-test", "the later pick still waits");
   if (answer === "claimed") assert.equal(f.sessions.modInbox.claim("ordered-offer"), true);
-  else t.mock.timers.tick(1);
-  await outcome;
+  else { t.mock.timers.tick(1); await outcome; }
+  // The claim frees the lane: the pick goes on while Send Now still waits for the mod's own result.
   assert.deepEqual(await pick, { status: "applied", model: "next-model", effort: null });
   if (answer === "claimed") {
     assert.equal(f.boundary.queries.length, 1, "the host never dispatched a claimed message");
     assert.equal(f.sessions.modInbox.result("ordered-offer", "submitted"), true, "the later result remains tracked independently");
+    await outcome;
   }
   if (answer === "deadline") {
     t.mock.timers.tick(120_000);
@@ -2440,7 +2810,10 @@ for (const outcome of ["failed", "timeout", "restart"] as const) test(`a mod cla
   assert.match(active.summaryOf(f.id)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/);
   active.pollQueued(); await delay(40);
   assert.equal(f.boundary.queries.length, 1);
-  assert.equal(active.modInbox.result("uncertain", "submitted"), false);
+  // A result after the window ran out still settles the item (the mod was slow, not wrong); after another result or a restart there is none to take.
+  assert.equal(active.modInbox.result("uncertain", "submitted"), outcome === "timeout");
+  if (outcome === "timeout") assert.equal(active.summaryOf(f.id)?.queue, undefined);
+  assert.equal(f.boundary.queries.length, 1);
 });
 
 test("withdrawing an offer for editing or send-now never runs the original offer", async t => {
@@ -2471,6 +2844,49 @@ test("a new session keeps one idempotent create per content", async t => {
   const first = await f.create("create-content");
   assert.equal(await f.create("create-content"), first);
   await assert.rejects(f.create("create-content", "claude-other"), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
+});
+
+// A first message with photos: the create makes the session and waits (no empty prompt reaches Claude), the photos go up
+// to the new session, and the first send carries them. An older host ignores `hint`, so the same flow works there.
+test("a create without text waits for its first message; the photos sent next are that first prompt", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-photos", cwd: f.cwd, model: "claude-test", effort: "high", text: "", hint: "Fix the login screen" });
+  assert.equal(f.sessions.summaryOf(id)?.state, "idle", "the session waits for its first message");
+  assert.equal(f.sessions.summaryOf(id)?.title, "Fix the login screen", "the hint names it");
+  assert.equal(f.fake.users.length, 0, "nothing went to Claude");
+  assert.equal(f.fake.options.length, 0, "no query was even started");
+  const data = Buffer.from("first photo").toString("base64");
+  const blob = f.sessions.log(id).image(data);
+  await f.sessions.send(id, "first-message", "what is wrong here?", [{ blob, name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  assert.deepEqual(f.fake.users[0]!.message.content, [{ type: "text", text: "what is wrong here?" }, { type: "image", source: { type: "base64", media_type: "image/png", data } }]);
+});
+
+test("photos alone are a first prompt: the host adds a plain line, never an empty text block", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-only-photos", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "shot.png" });
+  assert.equal(f.fake.users.length, 0);
+  const data = Buffer.from("only photo").toString("base64");
+  await f.sessions.send(id, "first-only-photos", "", [{ blob: f.sessions.log(id).image(data), name: "shot.png", mediaType: "image/png" }]);
+  await waitFor(() => f.fake.users.length === 1);
+  const content = f.fake.users[0]!.message.content as { type: string; text?: string }[];
+  assert.ok(Array.isArray(content) && content.some(block => block.type === "image"));
+  assert.ok(content.every(block => block.type !== "text" || block.text!.trim() !== ""), "no empty text block");
+});
+
+test("a create with text still sends it as the first prompt, and a hint beside text changes nothing", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const id = await f.sessions.create({ clientMsgId: "create-text", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", hint: "ignored" });
+  await waitFor(() => f.fake.users.length === 1);
+  assert.equal(f.sessions.summaryOf(id)?.title, "ping");
+  assert.equal(f.fake.users[0]!.message.content, "ping");
+});
+
+test("the same create id with another hint is refused as other content; a create without a hint keeps its old fingerprint", { timeout: TEST_TIMEOUT }, async t => {
+  const f = fixture(t);
+  const first = await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" });
+  assert.equal(await f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "a" }), first);
+  await assert.rejects(f.sessions.create({ clientMsgId: "create-hint", cwd: f.cwd, model: "claude-test", effort: null, text: "", hint: "b" }), /같은 메시지 ID에 다른 내용이 이미 접수되었습니다/);
 });
 
 // ---- the mod in a Claude app session with no Remote Control: approvals, clear in place, send-now ----
@@ -2589,7 +3005,7 @@ test("a /clear from the phone runs in place when the mod answers: the session mo
   const projects = path.dirname(path.dirname(f.file));
   f.sessions.modInbox.listen(APP_ID, f.clock.now());
   assert.equal(await f.sessions.send(APP_ID, "clear-1", "/clear"), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "clear-1"), true, "the ack says queued");
+  assert.equal(f.sessions.takeQueued(APP_ID, "clear-1"), false, "an idle session takes it at once: the ack does not say queued");
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "clear-1"));
   assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "clear-1")?.kind, "clear");
   assert.equal(f.sessions.reportMoved("clear-1", APP_ID, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), false, "a move is only taken from the offer the mod claimed");
@@ -2641,6 +3057,30 @@ test("a /clear typed in the Code tab lists the new session naming the old id it 
   assert.deepEqual(f.sessions.list().find(s => s.id === next)?.supersedes, [APP_ID], "the new session names the id it took over");
 });
 
+test("a /clear typed in the Code tab takes a message the phone queued for the old id along to the new one, which sends it", async t => {
+  const f = appNativeModFixtureClocked(t, 500);
+  const projects = path.dirname(path.dirname(f.file));
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "queued-before-clear", "After the clear");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  // The person types /clear in the Code tab: the app writes a new transcript and re-keys its row, naming the old id.
+  const next = "acacacac-acac-acac-acac-acacacacacac";
+  fs.writeFileSync(path.join(projects, "project", `${next}.jsonl`), transcriptLine({ type: "user", uuid: "typed-clear-queued", cwd: f.cwd, message: { content: "fresh" } }));
+  f.app.row(2_000_000, next, [APP_ID]);
+  f.registry.delete(APP_ID);
+  f.registry.set(next, { sessionId: next, pid: 42, status: "idle" });
+  f.clock.advance(31_000);
+  await f.sessions.pollDesktop();
+  const listed = f.sessions.list();
+  assert.equal(listed.some(s => s.id === APP_ID), false, "the old transcript leaves the list");
+  assert.deepEqual(listed.find(s => s.id === next)?.supersedes, [APP_ID], "the new row is listed, naming the id it took over");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "nothing waits under the old id");
+  await waitFor(() => f.sessions.modInbox.pending(next).some(offer => offer.itemId === "queued-before-clear"));
+  assert.equal(f.sessions.modInbox.claim("queued-before-clear"), true);
+  assert.equal(f.sessions.modInbox.result("queued-before-clear", "submitted"), true);
+  assert.equal(f.boundary.queries.length, 0);
+});
+
 test("a claimed /clear that never reports its new session is a failure, not a clear", async t => {
   const f = appNativeModFixture(t, 500);
   f.sessions.modInbox.listen(APP_ID, Date.now());
@@ -2665,6 +3105,30 @@ test("a /clear with no mod answer waits as desktop_waiting and never forks a hos
 test("without a mod, a /clear to a Claude app session stays blocked as before", async t => {
   const f = appNativeModFixture(t);
   assert.throws(() => f.sessions.send(APP_ID, "clear-no-mod", "/clear"), DesktopBlockedError);
+});
+
+// Red team 2026-12-08, round 3: a terminal's transcript is listed like the app's, but no mod will ever run a /clear in it.
+test("a queued /clear of a stopped terminal session on a host without the Claude app starts a fresh session, as before, and never waits for a mod", async t => {
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-clear-"));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const term = "f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f0f0";
+  const boundary = controlledQueries();
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => new Map(), desktopProcesses: () => "", log() {} });
+  fs.mkdirSync(path.join(projects, "project"));
+  fs.writeFileSync(path.join(projects, "project", `${term}.jsonl`), transcriptLine({ type: "user", uuid: "first", cwd: f.cwd, message: { content: "From a terminal" } }));
+  assert.equal(f.sessions.summaryOf(term)?.origin, "desktop");
+  f.sessions.enqueue(term, "clear-term", "/clear");
+  f.sessions.pollQueued();
+  await waitFor(() => f.sessions.list().some(s => s.origin === "host"));
+  await waitFor(() => f.sessions.summaryOf(term)?.queue === undefined);
+  assert.equal(boundary.queries.length, 0, "the fresh session waits for its first message; nothing resumes the terminal's conversation");
+});
+
+test("a mode change for a Claude app session with Remote Control off is refused as settings_blocked, still a blocked app session", async t => {
+  const f = appNativeModFixture(t);
+  await assert.rejects(f.sessions.setMode(APP_ID, "default", "mode-off"), (error: unknown) =>
+    error instanceof DesktopBlockedError && (error as { code?: unknown }).code === "settings_blocked" && (error as Error).message === SETTINGS_BLOCKED);
+  assert.doesNotMatch(SETTINGS_BLOCKED, /전송하지/, "no word of a message that was not sent");
 });
 
 test("send-now on a busy Claude app session answers desktop_busy, and interrupts through the mod only when asked", async t => {
@@ -2692,7 +3156,7 @@ test("send-now on a busy Claude app session answers desktop_busy, and interrupts
 
 // Anthropic's server stopped marking our bridge posts as a person's (2026-11-18): the CLI ran none of them.
 // A Remote Control app session whose mod answers therefore takes plain text through the mod.
-function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number) {
+function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, commandResultMs?: number, modeReadbackMs?: number, extra: Partial<Pick<SessionsOptions, "modResultMs" | "laneItemMs">> = {}) {
   const posts: string[] = [];
   const history: unknown[] = [];
   const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
@@ -2701,7 +3165,7 @@ function appRcModFixture(t: TestContext, modOfferMs = 500, now?: () => number, c
     return Response.json({ data: history, worker_status: "idle" });
   } });
   bridgeClient.control = async () => {};
-  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}) });
+  const f = appNativeModFixture(t, modOfferMs, { bridgeClient, ...(now ? { now } : {}), ...(commandResultMs !== undefined ? { modCommandResultMs: commandResultMs } : {}), ...(modeReadbackMs !== undefined ? { modeReadbackMs } : {}), ...extra });
   f.registry.get(f.id)!.bridgeSessionId = "session_rc";
   return { ...f, posts, history };
 }
@@ -2710,7 +3174,7 @@ test("a Remote Control app session takes plain text through the mod and sends no
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
   assert.equal(await f.sessions.send(APP_ID, "rc-mod", "Phone message"), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "rc-mod"), true, "the ack says queued");
+  assert.equal(f.sessions.takeQueued(APP_ID, "rc-mod"), false, "an idle session takes it at once: the ack does not say queued");
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rc-mod" && offer.kind === undefined));
   assert.equal(f.sessions.modInbox.claim("rc-mod"), true);
   assert.equal(f.sessions.modInbox.result("rc-mod", "submitted"), true);
@@ -2853,6 +3317,81 @@ test("a session Ripple created in a Remote Control environment keeps its bridge 
   assert.equal(userEvents(f).filter(event => event.clientMsgId === "env-send").length, 1);
 });
 
+test("a queued item whose bridge post is in flight is listed as sending and is not the person's to edit, remove or send now", async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const posts: string[] = [];
+  const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fake", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    if (String(url).includes("/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    if (options?.method === "POST") { posts.push(String(options.body)); await gate; return Response.json({}); }
+    return Response.json({ data: [], worker_status: "idle" });
+  } });
+  bridgeClient.control = async () => {};
+  const f = appNativeModFixture(t, 500, { bridgeClient });
+  f.registry.get(f.id)!.bridgeSessionId = "session_rc";
+  f.sessions.log(f.id);
+  (f.sessions as unknown as { records: Map<string, { environmentBridgeId?: string }> }).records.get(f.id)!.environmentBridgeId = "session_rc";
+  f.sessions.enqueue(f.id, "in-flight", "Through the bridge");
+  await waitFor(() => posts.length === 1);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => [item.id, item.sending]), [["in-flight", true]], "on its way, like a claimed item");
+  assert.throws(() => f.sessions.removeQueued(f.id, "in-flight"), /처리하고 있습니다/, "neither Remove nor Edit takes it back");
+  await assert.rejects(f.sessions.sendQueued(f.id, "in-flight"), /처리하고 있습니다/, "nor Send Now");
+  assert.equal(f.sessions.summaryOf(f.id)?.queue?.length, 1, "it is still the one in flight, and no copy exists");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a refused removal withdraws nothing");
+  release();
+  await waitFor(() => f.sessions.summaryOf(f.id)?.queue === undefined);
+  assert.equal(posts.length, 1, "posted once");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined, "a delivered item is never reported as withdrawn");
+  assert.equal(f.sessions.removeQueued(f.id, "in-flight"), null);
+});
+
+test("an item removed or taken back for editing is listed as withdrawn; one that was delivered is not", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "gone-1", "Remove me");
+  await f.sessions.send(f.id, "gone-2", "Edit me");
+  await f.sessions.send(f.id, "stays", "Stay queued");
+  assert.equal(f.sessions.summaryOf(f.id)?.withdrawn, undefined);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-1")?.text, "Remove me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1"]);
+  assert.equal(f.sessions.removeQueued(f.id, "gone-2")?.text, "Edit me");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
+  assert.equal(f.sessions.removeQueued(f.id, "no-such"), null);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"], "an id the queue never had is not withdrawn");
+  // The same id resent (a phone that lost the answer) is refused: it stays withdrawn and is not queued again.
+  assert.throws(() => f.sessions.enqueue(f.id, "gone-1", "Remove me"), WithdrawnError);
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.withdrawn, ["gone-1", "gone-2"]);
+  assert.ok(f.sessions.list().find(s => s.id === f.id)?.withdrawn?.includes("gone-2"), "the list every phone gets carries it");
+});
+
+test("an id another phone took back out of the queue is refused when the first phone resends it, by enqueue and by send", async t => {
+  const f = appNativeModFixture(t, 20);
+  f.registry.get(f.id)!.status = "busy";
+  await f.sessions.send(f.id, "lost-ack", "Original");
+  await f.sessions.send(f.id, "edited", "Original two");
+  assert.equal(f.sessions.removeQueued(f.id, "lost-ack")?.text, "Original");
+  assert.equal(f.sessions.removeQueued(f.id, "edited")?.text, "Original two");
+  // Phone A reconnects and resends before it has read the withdrawal list.
+  assert.throws(() => f.sessions.enqueue(f.id, "lost-ack", "Original"), WithdrawnError);
+  await assert.rejects(async () => f.sessions.orderedSend(f.id, "edited", "Original two"), WithdrawnError);
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "neither came back");
+  assert.deepEqual(f.sessions.modInbox.pending(f.id), [], "nothing was offered to run");
+  // A new id (the edited text sent again from the field) is a different message.
+  await f.sessions.send(f.id, "edited-again", "Edited");
+  assert.deepEqual(f.sessions.summaryOf(f.id)?.queue?.map(item => item.id), ["edited-again"]);
+});
+
+test("a withdrawn id is still refused and listed after a host restart", async t => {
+  const f = fixture(t);
+  const id = await f.create();
+  await waitFor(() => f.sessions.list()[0]?.state === "idle");
+  (f.sessions as unknown as { sendQueue: SendQueue }).sendQueue.withdraw(id, "taken", Date.now());
+  const { recovered } = reopen(t, f);
+  assert.deepEqual(recovered.summaryOf(id)?.withdrawn, ["taken"], "a phone that was away still hears of it");
+  assert.throws(() => recovered.enqueue(id, "taken", "Again"), WithdrawnError);
+  assert.throws(() => recovered.send(id, "taken", "Again"), WithdrawnError);
+});
+
 test("a /clear to a Remote Control app session with no mod is not refused: it never posts to the bridge", async t => {
   const f = appRcModFixture(t);
   const fresh = await f.sessions.send(APP_ID, "rc-clear-nomod", "/clear");
@@ -2870,7 +3409,7 @@ test("a Remote Control app session's photo goes through the mod as a file the te
   const f = appRcModFixture(t);
   f.sessions.modInbox.listen(APP_ID, Date.now());
   assert.equal(await f.sessions.send(APP_ID, "rc-photo", "Look at this", [photo(f.sessions, APP_ID)]), APP_ID);
-  assert.equal(f.sessions.takeQueued(APP_ID, "rc-photo"), true);
+  assert.equal(f.sessions.takeQueued(APP_ID, "rc-photo"), false);
   await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rc-photo"));
   const offer = f.sessions.modInbox.pending(APP_ID).find(o => o.itemId === "rc-photo")!;
   assert.equal(offer.kind, undefined, "a photo is a prompt to an older mod too");
@@ -2968,7 +3507,7 @@ for (const rc of [true, false]) test(`a slash command goes to the mod as a comma
   const id = rc ? APP_ID : f.id;
   f.sessions.modInbox.listen(id, Date.now(), ["command"]);
   assert.equal(await f.sessions.send(id, "cmd-1", "/compact  keep the plan"), id);
-  assert.equal(f.sessions.takeQueued(id, "cmd-1"), true);
+  assert.equal(f.sessions.takeQueued(id, "cmd-1"), false);
   await waitFor(() => f.sessions.modInbox.pending(id).some(offer => offer.itemId === "cmd-1"));
   const offer = f.sessions.modInbox.pending(id)[0]!;
   assert.deepEqual([offer.kind, offer.command, offer.text], ["command", "compact", "keep the plan"]);
@@ -3034,7 +3573,7 @@ test("a claimed slash command is waited for past the prompt's two-minute window,
   assert.equal(f.sessions.modInbox.claim("cmd-slow"), true);
   await delay(700); // the fixture's prompt result window is 500 ms
   assert.equal(f.sessions.modInbox.claimed("cmd-slow"), true, "still running: not given up on");
-  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), undefined);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.some(item => item.error), false);
   assert.equal(f.sessions.modInbox.result("cmd-slow", "failed"), true, "a failure after a long run is reported as it is");
   assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /\/compact/);
 });
@@ -3496,7 +4035,9 @@ test("a held approval's card and its decision survive a rebuild of the app sessi
   fs.appendFileSync(f.file, transcriptLine({ type: "user", uuid: "rebuild-u", cwd: f.cwd, message: { content: "next prompt" } }));
   const events = f.sessions.log(APP_ID).readAfter(0).events;
   assert.ok(events.some(event => event.kind === "permission_decided" && event.id === card.id && event.decision === "allow"), "the rebuilt snapshot shows the decision");
-  assert.equal(events.some(event => event.kind === "permission" && event.id === card.id), false, "a decided card is not shown as open");
+  // The snapshot grew in place, so the open card stays in the log with its decision after it; the timeline shows it decided.
+  assert.equal(reduce(events).items.some(item => item.type === "permission" && item.id === card.id && item.decision === null), false, "a decided card is not shown as open");
+  assert.equal(reduce(events).items.filter(item => item.type === "permission" && item.id === card.id).length, 1, "the card is shown once");
   assert.deepEqual(await f.sessions.modApprovalPoll("rebuild-card", 20), { state: "answered", answer: { behavior: "allow" } });
 });
 
@@ -3603,7 +4144,7 @@ test("a mode-only always-allow names the mode it sets, so the phone offers it wi
   await f.sessions.modApprovalStart(askOf("mode-named", { tool: "Edit", input: { file_path: "a.txt" }, suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] }));
   const card = cardOf(f);
   assert.equal(card.canAlways, true);
-  assert.equal(card.alwaysAllow?.summary, "권한 모드: 수정 수락 (Accept edits)");
+  assert.equal(card.alwaysAllow?.summary, "권한 모드: 편집 자동 승인 (Accept edits)");
 });
 
 test("a message queued across a /clear in place follows the session to its new id, and a send to the old id lands there", async t => {
@@ -3623,10 +4164,10 @@ test("a message queued across a /clear in place follows the session to its new i
   f.clock.advance(31_000);
   await f.sessions.pollDesktop();
   assert.equal(f.sessions.list().some(s => s.id === APP_ID), false, "the old transcript leaves the list");
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear"], "the message moved with the session");
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear"], "the message moved with the session, behind the clear");
   // The phone still has the old id open: its next send lands on the new one, and the ack names it.
   assert.equal(await f.sessions.orderedSend(APP_ID, "stale-id", "Still on the old id"), next);
-  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["during-clear", "stale-id"]);
+  assert.deepEqual(f.sessions.summaryOf(next)?.queue?.map(item => item.id), ["clear-2", "during-clear", "stale-id"]);
   assert.equal(f.sessions.modInbox.result("clear-2", "submitted"), true);
   assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "clear-2"), false, "the queued /clear is done");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
@@ -3656,7 +4197,7 @@ test("a resend of a message the app already ran is acknowledged after a /clear m
   assert.equal(await f.sessions.orderedSend(APP_ID, "ran-1", "Ran once"), next, "the resend is acknowledged at the new id");
   await delay(20);
   assert.deepEqual(f.sessions.modInbox.pending(next), [], "the app is not offered the message a second time");
-  assert.equal(f.sessions.summaryOf(next)?.queue, undefined, "nothing is queued for the resend");
+  assert.equal(f.sessions.summaryOf(next)?.queue?.some(item => item.id === "ran-1") ?? false, false, "nothing is queued for the resend");
   assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${next}:ran-1`), "completed");
   assert.equal(f.boundary.queries.length, 0, "no new host session was started");
 });
@@ -3686,4 +4227,911 @@ test("a handed-off session whose /clear moved it to a shorter transcript tails t
   const events = f.sessions.log(f.id).readAfter(0).events;
   assert.ok(events.some(e => e.kind === "user" && e.text === "fresh"), "the new conversation's first prompt reaches the phone");
   assert.equal(events.filter(e => e.kind === "assistant" && e.text === "fresh answer after the clear").length, 1, "the new answer arrives once");
+});
+
+test("a host-run worker the lead resumes with SendMessage shows as running again until its next notification", async t => {
+  const boundary = controlledQueries();
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, handoff: async () => "opened", log() {} });
+  const id = await f.create();
+  await waitFor(() => boundary.queries.length === 1);
+  const query = boundary.queries[0]!;
+  query.emit({ type: "system", subtype: "init", session_id: "sdk-resume" });
+  query.emit({ type: "assistant", message: { id: "launch", content: [{ type: "tool_use", id: "agent", name: "Agent", input: { description: "Review", run_in_background: true } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "agent", content: '{"isAsync":true,"agentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  const notice = "<task-notification><task-id>worker</task-id><tool-use-id>agent</tool-use-id><status>completed</status><result>done</result></task-notification>";
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  const status = () => reduce(f.sessions.log(id).readAfter(0).events).items.find(item => item.type === "subagent")?.status;
+  assert.equal(status(), "done");
+  // A message to a worker that is not asleep changes nothing.
+  query.emit({ type: "assistant", message: { id: "early", content: [{ type: "tool_use", id: "early", name: "SendMessage", input: { to: "worker", message: "hi" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "early", content: '{"success":true,"message":"queued"}' }] } });
+  await nextTick();
+  assert.equal(f.sessions.summaryOf(id)?.tasks, 0);
+  assert.equal(status(), "done");
+  query.emit({ type: "assistant", message: { id: "wake", content: [{ type: "tool_use", id: "send", name: "SendMessage", input: { to: "worker", message: "go on" } }] } });
+  query.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "send", content: '{"success":true,"message":"Resuming agent worker","resumedAgentId":"worker"}' }] } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 1);
+  assert.equal(status(), "running");
+  query.emit({ type: "user", message: { content: notice } });
+  await waitFor(() => f.sessions.summaryOf(id)?.tasks === 0);
+  assert.equal(status(), "done");
+});
+
+// ---- The mod as the one control path for Claude app sessions (experiment 1, 2026-12-07) ----------
+
+/** The pending abort offer, claimed, with the mod's result. */
+async function answerAbort(f: { sessions: Sessions }, outcome: "submitted" | "failed", reason?: "no-turn" | "threw"): Promise<void> {
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.kind === "abort"));
+  const abort = f.sessions.modInbox.pending(APP_ID).find(offer => offer.kind === "abort")!;
+  assert.equal(f.sessions.modInbox.claim(abort.itemId), true);
+  assert.equal(f.sessions.modInbox.result(abort.itemId, outcome, reason), true);
+}
+
+test("the phone's Stop for a Remote Control app session whose mod answers stops the turn through the mod, never the bridge", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+  await nextTick();
+  assert.deepEqual(f.posts, [], "no bridge interrupt: it would leave a Stop standing that drops every later mod submit");
+});
+
+test("the phone's Stop for a Claude app session without Remote Control stops through the mod instead of asking to stop in the app", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+});
+
+test("a Stop the mod finds nothing to stop for answers without an error", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "failed", "no-turn");
+  await stop;
+  assert.deepEqual(f.posts, []);
+});
+
+for (const how of ["unclaimed", "failed"] as const) test(`a Stop the mod ${how === "unclaimed" ? "never takes" : "fails"} is refused, and the bridge is not tried after it`, async t => {
+  const f = appRcModFixture(t, 30);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  const stop = f.sessions.interrupt(APP_ID);
+  if (how === "failed") await answerAbort(f, "failed", "threw");
+  await assert.rejects(stop, /Claude 앱에서 직접 중지해 주세요/);
+  await delay(20);
+  assert.deepEqual(f.posts, [], "no second stop on another path");
+});
+
+test("a Remote Control app session with no mod is still stopped through the bridge", async t => {
+  const f = appRcModFixture(t);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.interrupt(APP_ID);
+  assert.ok(f.posts.some(post => post.includes('"subtype":"interrupt"')));
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+});
+
+test("Send Now answers only with the mod's own result: a claim alone is not a delivery", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-1", "Do this");
+  f.registry.get(APP_ID)!.status = "idle";
+  // A failure: the phone hears it, not the ok:true it heard four times in experiment 1.
+  const failing = f.sessions.sendQueued(APP_ID, "now-1");
+  let settled = false;
+  void failing.then(() => { settled = true; }, () => { settled = true; });
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "now-1"));
+  assert.equal(f.sessions.modInbox.claim("now-1"), true);
+  await delay(20);
+  assert.equal(settled, false, "the claim does not answer Send Now");
+  assert.equal(f.sessions.modInbox.result("now-1", "failed", "threw"), true);
+  await assert.rejects(failing, (error: unknown) => (error as { code?: unknown }).code === "mod_unknown" && /전송되었는지 확인할 수 없습니다/.test((error as Error).message));
+  // A delivery (the person sends the failed one again) answers with the session.
+  const sent = f.sessions.sendQueued(APP_ID, "now-1");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "now-1"));
+  assert.equal(f.sessions.modInbox.claim("now-1"), true);
+  assert.equal(f.sessions.modInbox.result("now-1", "submitted"), true);
+  assert.equal(await sent, APP_ID);
+  assert.deepEqual(f.posts, []);
+});
+
+for (const outcome of ["submitted", "failed"] as const) test(`Send Now whose mod result has not come before the phone would give up answers as handed over, and the ${outcome} result reaches the queue`, async t => {
+  // The phone waits 15 s for any answer; the host waits 12 s (here 50 ms) for the mod's result, then answers without it.
+  const f = appNativeModFixture(t, 500, { sendNowResultMs: 50 });
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "slow-1", "Slow hook");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "slow-1");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "slow-1"));
+  assert.equal(f.sessions.modInbox.claim("slow-1"), true);
+  // No failure for a message the mod may still submit: an answer, and the row stays as on its way.
+  assert.equal(await sending, APP_ID);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  assert.equal(f.sessions.modInbox.result("slow-1", outcome, outcome === "failed" ? "threw" : undefined), true);
+  await delay(10);
+  if (outcome === "submitted") assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  else assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/, "the failure shows on the row");
+  assert.equal(f.boundary.queries.length, 0);
+});
+
+/** Offers `itemId` once it is pending, claims it and reports `outcome`. */
+async function answerOffer(f: { sessions: Sessions }, itemId: string, outcome: "submitted" | "failed", reason?: "drop:stopped" | "drop:other" | "threw" | "late"): Promise<void> {
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === itemId));
+  assert.equal(f.sessions.modInbox.claim(itemId), true);
+  assert.equal(f.sessions.modInbox.result(itemId, outcome, reason), true);
+}
+
+test("a message the engine refuses for a standing Stop waits as stopped, is not failed, and goes once someone types in the app", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "after-stop", "Next step");
+  await answerOffer(f, "after-stop", "failed", "drop:stopped");
+  const row = () => f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row()?.wait, "stopped");
+  assert.equal(row()?.error, undefined, "nothing was sent: no failure, no unknown");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // Not offered again while the Stop stands.
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // The person types in the app: a turn runs, then ends (the registry dates each change). The message goes after it, once.
+  now += 1_000;
+  Object.assign(f.registry.get(APP_ID)!, { status: "busy", statusAt: now });
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  now += 5_000;
+  Object.assign(f.registry.get(APP_ID)!, { status: "idle", statusAt: now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "after-stop", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${APP_ID}:after-stop`), "completed");
+  assert.deepEqual(f.posts, [], "never redelivered over the bridge, whose posts the CLI drops (#177)");
+});
+
+test("a Stop's refusal is tried again later, less often each time, and a later delivery releases the queue", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "probe-1", "One");
+  await f.sessions.enqueue(APP_ID, "probe-2", "Two");
+  await answerOffer(f, "probe-1", "failed", "drop:stopped");
+  now += 29_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "not before the first retry is due");
+  now += 2_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "probe-1", "failed", "drop:stopped");
+  now += 31_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "the second retry waits twice as long");
+  now += 30_000; f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "probe-1", "submitted");
+  // Delivered: the Stop no longer holds, so the next goes at once.
+  await answerOffer(f, "probe-2", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+});
+
+test("a message whose claim the mod answered too late is not sent, not unknown: it is offered again, and later sends are not held", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "late-1", "First");
+  await answerOffer(f, "late-1", "failed", "late");
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.find(item => item.id === "late-1");
+  assert.equal(row?.error, undefined, "the mod never submitted it: no MOD_UNKNOWN");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // A later send carries on: nothing whose delivery is unknown holds it.
+  await f.sessions.send(APP_ID, "late-2", "Second");
+  f.sessions.resumeAfterSend(APP_ID);
+  // The queue offers the late one again, first, and then the next.
+  await answerOffer(f, "late-1", "submitted");
+  await answerOffer(f, "late-2", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(f.boundary.queries.length, 0);
+});
+
+test("Send Now of a message the mod answered too late says it waits, with no failure banner, and the queue offers it again", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-late", "Go");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "now-late");
+  await answerOffer(f, "now-late", "failed", "late");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_blocked");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  await answerOffer(f, "now-late", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("Send Now of a message a standing Stop refuses says so, and the message stays queued as stopped", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "now-stopped", "Go");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "now-stopped");
+  await answerOffer(f, "now-stopped", "failed", "drop:stopped");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_stopped");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "stopped");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+});
+
+test("a mod that fails three messages in a row is not trusted with the next: it waits as mod_unhealthy until a delivery", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now });
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "bad", "First");
+  await answerOffer(f, "bad", "failed", "threw");
+  for (const reason of ["late", "drop:other"] as const) {
+    const again = f.sessions.sendQueued(APP_ID, "bad").catch(() => {});
+    await answerOffer(f, "bad", "failed", reason);
+    await again;
+  }
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), true);
+  assert.equal(f.sessions.modInbox.connected(APP_ID, now), false, "a polling mod that fails every message is not a connection");
+  assert.equal(f.sessions.modInbox.listening(APP_ID, now), true);
+  f.sessions.removeQueued(APP_ID, "bad");
+  // The next message is held with a reason, not offered and failed in its turn.
+  await f.sessions.send(APP_ID, "held", "Second");
+  await f.sessions.send(APP_ID, "behind", "Third");
+  f.sessions.pollQueued(); await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "mod_unhealthy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The person's Send Now is a try: it delivers, the mod is healthy again, and the rest go on.
+  const sent = f.sessions.sendQueued(APP_ID, "held");
+  await answerOffer(f, "held", "submitted");
+  assert.equal(await sent, APP_ID);
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), false);
+  await answerOffer(f, "behind", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+});
+
+test("a Remote Control session's message waiting for an unhealthy mod keeps waiting while the mod is away, and goes when it comes back", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "bad", "First");
+  await answerOffer(f, "bad", "failed", "threw");
+  for (const reason of ["threw", "drop:other"] as const) {
+    const again = f.sessions.sendQueued(APP_ID, "bad").catch(() => {});
+    await answerOffer(f, "bad", "failed", reason);
+    await again;
+  }
+  assert.equal(f.sessions.modInbox.unhealthy(APP_ID), true);
+  f.sessions.removeQueued(APP_ID, "bad");
+  f.sessions.resumeQueue(APP_ID);
+  await f.sessions.send(APP_ID, "waits", "Second");
+  f.sessions.pollQueued(); await delay(20);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "mod_unhealthy");
+  // The mod stops polling for longer than MOD_CONNECTED_MS (its CLI restarts): the message is not posted to the
+  // bridge, not failed as offline, and the queue is not held.
+  now += 7_000;
+  f.sessions.pollQueued(); await delay(20);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.id, "waits");
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "mod_unhealthy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  assert.deepEqual(f.posts, []);
+  // The mod comes back: a clean record, and the queue goes on by itself.
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "waits", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a Stop's refusal does not count against the mod, and a mod back after a gap starts clean", () => {
+  const inbox = new ModInbox(() => true, () => {}, 1000, () => {}, 1000, () => {});
+  t_fail(inbox, "s1", 0, "threw"); t_fail(inbox, "s1", 1, "threw");
+  for (let i = 0; i < 5; i++) t_fail(inbox, "s1", 10 + i, "drop:stopped");
+  assert.equal(inbox.unhealthy("s1"), false);
+  t_fail(inbox, "s1", 20, "drop:other");
+  assert.equal(inbox.unhealthy("s1"), true);
+  inbox.listen("s1", 1_000);
+  inbox.listen("s1", 1_000 + 7_000);
+  assert.equal(inbox.unhealthy("s1"), false, "a poll after a gap longer than MOD_CONNECTED_MS is a mod that came back");
+  inbox.close();
+});
+test("a mod whose slow submits fail, each followed at once by a poll, is the same mod still failing: it turns unhealthy", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  for (let n = 0; n < 3; n++) {
+    void inbox.offer({ sessionId: "s1", itemId: `slow${n}`, text: "", offeredAt: now }, 1000);
+    assert.equal(inbox.claim(`slow${n}`), true);
+    // The submit runs longer than MOD_CONNECTED_MS with no poll meanwhile, then fails; the mod polls right after.
+    now += 8_000;
+    assert.equal(inbox.result(`slow${n}`, "failed", "threw"), true);
+    now += 100;
+    inbox.listen("s1", now);
+  }
+  assert.equal(inbox.unhealthy("s1"), true, "a poll right after the mod's own result is no reconnect");
+  // A gap in everything the mod does is a reconnect.
+  now += 7_000;
+  inbox.listen("s1", now);
+  assert.equal(inbox.unhealthy("s1"), false);
+  inbox.close();
+});
+
+test("the host's own timeout is no sign of the mod: a poll after the gap it ends is a reconnect", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  for (let n = 0; n < 3; n++) t_fail(inbox, "s1", 100 + n, "threw");
+  assert.equal(inbox.unhealthy("s1"), true);
+  void inbox.offer({ sessionId: "s1", itemId: "gone", text: "", offeredAt: now }, 1000);
+  inbox.claim("gone");
+  now += 10_000;
+  inbox.result("gone", "failed", "timeout");
+  inbox.listen("s1", now + 1);
+  assert.equal(inbox.unhealthy("s1"), false);
+  inbox.close();
+});
+function t_fail(inbox: ModInbox, session: string, n: number, reason: "threw" | "drop:stopped" | "drop:other"): void {
+  void inbox.offer({ sessionId: session, itemId: `i${n}`, text: "", offeredAt: 0 }, 1000);
+  inbox.claim(`i${n}`);
+  inbox.result(`i${n}`, "failed", reason);
+}
+
+test("a message sent while the app runs a turn steers it through the mod once, while a message queued on purpose waits", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "steer-in", "Also check the docs", [], "steer");
+  const sentAt = now;
+  now += 2_000;
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-in"));
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-in")?.steer, true);
+  // Dated when the person sent it: the mod steers only into a turn that already ran then, never one started since.
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-in")?.sentAt, sentAt);
+  assert.equal(f.sessions.modInbox.claim("steer-in"), true);
+  assert.equal(f.sessions.modInbox.result("steer-in", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined, "it went into the running turn, not after it");
+  assert.equal(MessageReceipts.open(path.join(f.dir, "receipts.json")).status(`send:${APP_ID}:steer-in`), "completed");
+  // A resend of the same id is answered from its receipt, never offered again.
+  await f.sessions.send(APP_ID, "steer-in", "Also check the docs", [], "steer");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // The queue button's message waits for the turn, as before.
+  await f.sessions.enqueue(APP_ID, "for-later", "After this");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  assert.deepEqual(f.posts, []);
+});
+
+test("a message sent during a turn to a mod that cannot steer waits for the turn, as before", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "no-steer", "Later then", [], "steer");
+  await delay(20);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+});
+
+test("a resend of a message whose delivery is unknown is acked but never offered again; another send does not release it either", async t => {
+  const f = appNativeModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "maybe", "Did this run?");
+  await answerOffer(f, "maybe", "failed", "threw");
+  assert.match(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error ?? "", /전송되었는지 확인할 수 없습니다/);
+  // The phone lost the ack and sends the same id again; the socket then resumes after the send.
+  assert.equal(await f.sessions.send(APP_ID, "maybe", "Did this run?"), APP_ID);
+  assert.equal(f.sessions.takeQueued(APP_ID, "maybe"), true, "acked, and said to be kept");
+  f.sessions.resumeAfterSend(APP_ID);
+  await f.sessions.send(APP_ID, "next", "Something else");
+  f.sessions.resumeAfterSend(APP_ID);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "the unknown one is not run a second time");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, true);
+  // The person's own choice still works.
+  f.sessions.resumeQueue(APP_ID);
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "maybe"));
+});
+
+test("the send ack says queued only for a message that waits", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "at-once", "Now");
+  assert.equal(f.sessions.takeQueued(APP_ID, "at-once"), false, "an idle session takes it at once");
+  await f.sessions.send(APP_ID, "behind", "After it");
+  assert.equal(f.sessions.takeQueued(APP_ID, "behind"), true, "behind the message on its way in");
+});
+
+// ---- Round 2 of the red team (2026-12-08) ------------------------------------------------------
+
+test("Send Now's wait for the mod's result counts from when the host received it, the offer and the claim included", async t => {
+  let now = 5_000_000;
+  const f = appNativeModFixture(t, 500, { now: () => now, sendNowResultMs: 5_000 });
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "budget", "Slow claim");
+  f.registry.get(APP_ID)!.status = "idle";
+  const sending = f.sessions.sendQueued(APP_ID, "budget");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "budget"));
+  // The claim comes after the whole budget went by: no second window of its own, the answer goes at once.
+  now += 6_000;
+  f.sessions.modInbox.listen(APP_ID, now);
+  assert.equal(f.sessions.modInbox.claim("budget"), true);
+  const answered = await Promise.race([sending, delay(1_000).then(() => "still waiting")]);
+  assert.equal(answered, APP_ID, "answered as handed over, before the phone gives up");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  assert.equal(f.sessions.modInbox.result("budget", "submitted"), true);
+});
+
+test("a steer is dated when the host received it, not when it got through the session's lane", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // Something else (a settings change) holds the session's lane while the person sends.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const lanes = f.sessions as unknown as { inSessionLane(id: string, work: () => Promise<void>, answerAtExpiry?: boolean): Promise<void> };
+  const holding = lanes.inSessionLane(APP_ID, () => gate, false);
+  const received = now;
+  const sending = f.sessions.orderedSend(APP_ID, "late-lane", "Also this", [], "steer");
+  now += 4_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  release();
+  await holding;
+  await sending;
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "late-lane"));
+  const offer = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "late-lane")!;
+  assert.equal(offer.steer, true);
+  assert.equal(offer.sentAt, received, "a turn started while the lane was held is newer than the message");
+  assert.equal(f.sessions.modInbox.claim("late-lane"), true);
+  assert.equal(f.sessions.modInbox.result("late-lane", "submitted"), true);
+});
+
+test("the phone's Stop is offered to the mod dated when the host received it", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.registry.get(APP_ID)!.status = "busy";
+  const pressed = now;
+  const stop = f.sessions.interrupt(APP_ID);
+  now += 3_000;
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.kind === "abort"));
+  assert.equal(f.sessions.modInbox.pending(APP_ID).find(offer => offer.kind === "abort")?.sentAt, pressed);
+  // The mod found the turn it ran then gone (a newer one started since): nothing stopped, no error.
+  await answerAbort(f, "failed", "no-turn");
+  await stop;
+  assert.deepEqual(f.posts, []);
+});
+
+test("a Remote Control message the mod gave back too late waits for the mod while it is away, and is never failed as offline", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now);
+  await f.sessions.send(APP_ID, "late-away", "Go");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "late-away"));
+  assert.equal(f.sessions.modInbox.claim("late-away"), true);
+  assert.equal(f.sessions.modInbox.result("late-away", "failed", "late"), true);
+  // The mod goes away (its CLI restarts) while the queue offers it again: the offer expires unclaimed.
+  now += 7_000;
+  await delay(150);
+  f.sessions.pollQueued(); await delay(100);
+  const row = () => f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row()?.id, "late-away");
+  assert.equal(row()?.error, undefined, "not failed as offline");
+  assert.equal(row()?.wait, "desktop_waiting");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined, "the queue is not held on a failure the mod's return never clears");
+  assert.deepEqual(f.posts, []);
+  // The mod comes back: the queue offers it by itself.
+  f.sessions.modInbox.listen(APP_ID, now);
+  f.sessions.pollQueued();
+  await answerOffer(f, "late-away", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("Send Now of a failed head the mod answers too late ends the failure hold, so the queue goes on", async t => {
+  const f = appRcModFixture(t);
+  f.sessions.modInbox.listen(APP_ID, Date.now());
+  await f.sessions.send(APP_ID, "head", "First");
+  await answerOffer(f, "head", "failed", "threw");
+  await f.sessions.enqueue(APP_ID, "next", "Second");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, true);
+  const sending = f.sessions.sendQueued(APP_ID, "head");
+  await answerOffer(f, "head", "failed", "late");
+  await assert.rejects(sending, (error: unknown) => (error as { code?: unknown }).code === "desktop_blocked");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined, "no failure is left to hold the queue for");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // Offered again by the queue itself, and the next after it.
+  await answerOffer(f, "head", "submitted");
+  await answerOffer(f, "next", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a mod's reads for a Stop alone keep the Stop's route but are no sign it takes a message now", () => {
+  let now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 60_000, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now, ["command", "steer"]);
+  now += 7_000;
+  inbox.listen("s1", now, ["command", "steer", "stops"]);
+  assert.equal(inbox.listening("s1", now), false);
+  assert.equal(inbox.present("s1", now), true);
+  assert.equal(inbox.busy("s1", now), true);
+  assert.equal(inbox.supports("s1", "steer", now), true, "a read for a Stop does not change what the mod announced");
+  // A message's result is the inbox run moving on: it takes messages again.
+  void inbox.offer({ sessionId: "s1", itemId: "m1", text: "", offeredAt: now }, 1000);
+  inbox.claim("m1");
+  now += 100;
+  inbox.result("m1", "submitted");
+  assert.equal(inbox.listening("s1", now), true);
+  // An abort's result comes from the read for a Stop: it does not.
+  now += 7_000;
+  inbox.listen("s1", now, ["stops"]);
+  void inbox.offer({ sessionId: "s1", itemId: "a1", text: "", offeredAt: now, kind: "abort" }, 1000);
+  inbox.claim("a1");
+  inbox.result("a1", "submitted");
+  assert.equal(inbox.listening("s1", now), false);
+  assert.equal(inbox.busy("s1", now), true);
+  inbox.close();
+});
+
+test("while the mod's inbox run is busy, a new message waits instead of failing offline, a Stop still goes through the mod, and the message goes once the run is free", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // A steer is claimed and waits for the running turn's next step; meanwhile only reads for a Stop come.
+  await f.sessions.send(APP_ID, "steer-long", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-long"));
+  assert.equal(f.sessions.modInbox.claim("steer-long"), true);
+  now += 7_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer", "stops"]);
+  // A message sent now is not refused as if no mod were there, and nothing goes to the bridge.
+  assert.equal(await f.sessions.send(APP_ID, "behind-steer", "And this", [], "steer"), APP_ID);
+  await delay(100);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.find(item => item.id === "behind-steer")?.error, undefined);
+  assert.deepEqual(f.posts, []);
+  // The phone's Stop still reaches the mod.
+  const stop = f.sessions.interrupt(APP_ID);
+  await answerAbort(f, "submitted");
+  await stop;
+  assert.deepEqual(f.posts, []);
+  // The steer enters; its result frees the run, and the message behind it is offered at once.
+  assert.equal(f.sessions.modInbox.result("steer-long", "submitted"), true);
+  await answerOffer(f, "behind-steer", "submitted");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a message for an idle session whose mod's inbox run is stuck waits as busy, never offered to expire into an offline failure", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  now += 7_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer", "stops"]);
+  assert.equal(await f.sessions.send(APP_ID, "stuck", "Hello"), APP_ID);
+  f.sessions.pollQueued(); await delay(100);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  // Send Now says it is busy, and fails nothing.
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "stuck"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The run is free again: the queue offers it.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.sessions.pollQueued();
+  await answerOffer(f, "stuck", "submitted");
+  assert.deepEqual(f.posts, []);
+});
+
+// ---- Experiment 1b (2026-12-08) -----------------------------------------------------------------
+
+test("Send Now without a stop, while the app runs a turn, puts the message into that turn through a mod that can steer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  // A message the person sent during the turn: the queue offers it as a steer.
+  await f.sessions.send(APP_ID, "steer-g", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-g"));
+  now += 1_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  const tapped = now;
+  const sending = f.sessions.sendQueued(APP_ID, "steer-g");
+  // Not held as busy: offered again, as a steer dated by the tap.
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "steer-g" && offer.sentAt === tapped));
+  const offer = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "steer-g")!;
+  assert.equal(offer.steer, true);
+  assert.notEqual(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  assert.equal(f.sessions.modInbox.claim("steer-g"), true);
+  assert.equal(f.sessions.modInbox.result("steer-g", "submitted"), true);
+  assert.equal(await sending, APP_ID);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  // A message queued on purpose is the person's to send now as well.
+  await f.sessions.enqueue(APP_ID, "later-h", "After this");
+  await delay(20);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.wait, "desktop_busy");
+  const second = f.sessions.sendQueued(APP_ID, "later-h");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "later-h" && offer.steer === true));
+  assert.equal(f.sessions.modInbox.claim("later-h"), true);
+  assert.equal(f.sessions.modInbox.result("later-h", "submitted"), true);
+  assert.equal(await second, APP_ID);
+  assert.deepEqual(f.posts, []);
+});
+
+test("Send Now while the app runs a turn still answers desktop_busy when the mod cannot steer, or does not take the offer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 50, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "no-steer-now", "Later");
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "no-steer-now"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  // A mod that can steer but lets the offer go by: the message waits for the turn, nothing failed.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "no-steer-now"), (error: unknown) => (error as { code?: unknown }).code === "desktop_busy");
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.wait, "desktop_busy");
+  assert.equal(row?.error, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a steer the engine holds until the turn ends is listed as waiting for it, cannot be taken back, and leaves the list with its result", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "held-b", "2라고만 답하세요", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "held-b"));
+  assert.equal(f.sessions.modInbox.claim("held-b"), true);
+  // At first it is on its way (a turn with tool calls takes it within a second): not drawn as waiting.
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true);
+  // Still held as the turn runs on (a text-only turn has no step to take it at): the phone is told it waits for the turn.
+  now += 2_500;
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.id, "held-b");
+  assert.equal(row?.wait, "desktop_busy");
+  assert.equal(row?.sending, undefined);
+  assert.equal(row?.modHeld, true, "an older app leaves it out of its list, as it does a running item");
+  assert.equal(row?.error, undefined);
+  // The engine already has it: Remove, Edit and Send Now say so rather than pretending to cancel or resend it.
+  assert.throws(() => f.sessions.removeQueued(APP_ID, "held-b"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "held-b"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), [], "never offered a second time");
+  // The turn ended and the engine took it: its result takes it off the list.
+  f.registry.get(APP_ID)!.status = "idle";
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.sending, true, "with no turn running it is not waiting for one");
+  assert.equal(f.sessions.modInbox.result("held-b", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a mode change through the bridge answers applied only once the mod reads the new mode back", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
+  const controls: unknown[] = [];
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async (_bridge, _id, request) => { controls.push(request); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  // The mod's next read, after the bridge answered, finds the mode in force.
+  const applied = f.sessions.setMode(APP_ID, "default", "mode-read");
+  await waitFor(() => controls.length === 1);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await applied, { status: "applied", permissionMode: "default" });
+  // The bridge answers, yet the app stays where it was (experiment 1b, s5): not applied, and the answer names the mode in force.
+  const stale = f.sessions.setMode(APP_ID, "plan", "mode-stale");
+  await waitFor(() => controls.length === 2);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await stale, { status: "unknown", permissionMode: "default" });
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "plan").length, 0, "no mode change is published");
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "default").length, 1);
+});
+
+test("a mode change through the bridge keeps the bridge's answer when no mod reports the mode", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+  // A mod that predates the report (it polls without a mode).
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-old-mod"), { status: "applied", permissionMode: "default" });
+  assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
+});
+
+// ---- Red team on experiment 1b (2026-12-08) -----------------------------------------------------
+
+test("a steer the engine holds past the result window is waited for while its turn runs, and its result after the window still settles it", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "long-a", "Hold me", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "long-a"));
+  assert.equal(f.sessions.modInbox.claim("long-a"), true);
+  // Several result windows go by while the turn runs and the mod is there: still the mod's, nothing to resend.
+  await delay(350);
+  assert.equal(f.sessions.modInbox.claimed("long-a"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // The turn ended and the mod went quiet: the window runs out and the person decides (nothing goes on its own).
+  f.registry.get(APP_ID)!.status = "idle";
+  now += 10_000;
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+  // The held steer went in as the turn ended: its late result takes it off the queue, and the hold it caused ends.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  assert.equal(f.sessions.modInbox.result("long-a", "submitted"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue, undefined);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queueHeld, undefined);
+  assert.equal(f.sessions.modInbox.result("long-a", "submitted"), false, "settled once");
+  assert.deepEqual(f.posts, []);
+});
+
+test("a late result that says the held steer never entered queues it again to wait, with no failure", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "long-b", "Hold me too", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "long-b"));
+  assert.equal(f.sessions.modInbox.claim("long-b"), true);
+  now += 10_000;
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.equal(f.sessions.modInbox.result("long-b", "failed", "drop:stopped"), true);
+  const row = f.sessions.summaryOf(APP_ID)?.queue?.[0];
+  assert.equal(row?.error, undefined);
+  assert.equal(row?.wait, "stopped");
+  assert.deepEqual(f.posts, []);
+});
+
+test("a claim made from the queue's own steer offer is refused once Send Now replaced it, so the mod takes the tap's offer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "rev-c", "Also this", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rev-c"));
+  const read = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "rev-c")!;
+  now += 1_000;
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  const tapped = now;
+  const sending = f.sessions.sendQueued(APP_ID, "rev-c");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "rev-c" && offer.sentAt === tapped));
+  // The mod read the earlier offer (its date) before the tap: that claim is refused, and it reads again.
+  assert.equal(f.sessions.modInbox.claim("rev-c", read.rev), false);
+  const fresh = f.sessions.modInbox.pending(APP_ID).find(offer => offer.itemId === "rev-c")!;
+  assert.notEqual(fresh.rev, read.rev);
+  assert.equal(f.sessions.modInbox.claim("rev-c", fresh.rev), true);
+  assert.equal(f.sessions.modInbox.result("rev-c", "submitted"), true);
+  assert.equal(await sending, APP_ID);
+});
+
+test("a second Send Now on a steer the mod already claimed is refused, not joined to the first one's answer", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now);
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"]);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.enqueue(APP_ID, "twice-d", "Only once");
+  const first = f.sessions.sendQueued(APP_ID, "twice-d");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "twice-d" && offer.steer === true));
+  assert.equal(f.sessions.modInbox.claim("twice-d"), true);
+  await assert.rejects(f.sessions.sendQueued(APP_ID, "twice-d"), /Claude 앱에서 메시지를 처리하고 있습니다/);
+  assert.equal(f.sessions.modInbox.result("twice-d", "submitted"), true);
+  assert.equal(await first, APP_ID);
+});
+
+test("a single read without a mode does not make the bridge's answer proof: the change is unknown, naming the mode last read", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => {};
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  // The engine served no mode this once (its read failed): the mod still reports modes, so the change waits for one.
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-gap"), { status: "unknown", permissionMode: "bypassPermissions" });
+  assert.equal(kindsOf(f, "mode").filter(event => event.kind === "mode" && event.mode === "default").length, 0, "no mode change is published");
+});
+
+test("a mode change answers by the bridge again once the mod has reported no mode for half a minute", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000);
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => {};
+  f.sessions.modInbox.listen(APP_ID, Date.now() - 31_000, ["command", "steer"], "bypassPermissions");
+  // An older mod took over: its reads carry no mode.
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"]);
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-gone"), { status: "applied", permissionMode: "default" });
+  assert.ok(performance.now() - started < 1_000, "no wait for a report that never comes");
+});
+
+test("a mode read-back never outlasts the lane, and silence in the time left is no proof: unknown, naming the mode last read", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 5_000, { laneItemMs: 1_500 });
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async () => { await delay(400); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "bypassPermissions");
+  const started = performance.now();
+  assert.deepEqual(await f.sessions.setMode(APP_ID, "default", "mode-late"), { status: "unknown", permissionMode: "bypassPermissions" });
+  assert.ok(performance.now() - started < 1_500, "answered before the lane's deadline");
+});
+
+test("a mode the mod reads back other than the one asked for is the one the session list shows", async t => {
+  const f = appRcModFixture(t, 500, undefined, undefined, 200);
+  const controls: unknown[] = [];
+  (f.sessions as unknown as { bridge: BridgeClient }).bridge.control = async (_bridge, _id, request) => { controls.push(request); };
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  const applied = f.sessions.setMode(APP_ID, "default", "mode-first");
+  await waitFor(() => controls.length === 1);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "default");
+  assert.deepEqual(await applied, { status: "applied", permissionMode: "default" });
+  assert.equal(f.sessions.summaryOf(APP_ID)?.permissionMode, "default");
+  // The app was switched to plan meanwhile, and refuses the next change: the list follows what the mod reads.
+  const stale = f.sessions.setMode(APP_ID, "acceptEdits", "mode-other");
+  await waitFor(() => controls.length === 2);
+  f.sessions.modInbox.listen(APP_ID, Date.now(), ["command", "steer"], "plan");
+  assert.deepEqual(await stale, { status: "unknown", permissionMode: "plan" });
+  assert.equal(f.sessions.summaryOf(APP_ID)?.permissionMode, "plan");
+});
+
+// ---- Red team round 2 (2026-12-08) -------------------------------------------------------------
+
+test("a held steer is waited for only while the mod says it holds it: once it does not, the person decides, and nothing goes again on its own", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "hold-e", "Held by the mod", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "hold-e"));
+  assert.equal(f.sessions.modInbox.claim("hold-e"), true);
+  // The engine took it and the turn ended, but the mod's result did not get through: it says it still holds the item
+  // (it sends the result again), so the claim is kept past several windows though no turn runs.
+  f.registry.get(APP_ID)!.status = "idle";
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, ["hold-e"]);
+  await delay(350);
+  assert.equal(f.sessions.modInbox.claimed("hold-e"), true);
+  assert.equal(f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error, undefined);
+  // Its reads stop naming it (it gave up sending), though they keep coming: the window runs out, and the item is the
+  // person's to decide, never offered again by itself.
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+  f.sessions.pollQueued(); await delay(30);
+  assert.deepEqual(f.sessions.modInbox.pending(APP_ID), []);
+  assert.deepEqual(f.posts, []);
+});
+
+test("a mod that names what it holds is not waited for on a steer it does not hold, even while the turn runs", async t => {
+  let now = 5_000_000;
+  const f = appRcModFixture(t, 500, () => now, undefined, undefined, { modResultMs: 100 });
+  f.sessions.modInbox.listen(APP_ID, now, ["command", "steer"], undefined, []);
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.send(APP_ID, "hold-f", "Lost by the mod", [], "steer");
+  await waitFor(() => f.sessions.modInbox.pending(APP_ID).some(offer => offer.itemId === "hold-f"));
+  assert.equal(f.sessions.modInbox.claim("hold-f"), true);
+  // The mod restarted after claiming: its reads hold nothing, so the turn running on is no reason to wait.
+  await waitFor(() => f.sessions.summaryOf(APP_ID)?.queue?.[0]?.error !== undefined);
+  assert.match(f.sessions.summaryOf(APP_ID)!.queue![0]!.error!, /확인할 수 없습니다/);
+});
+
+test("a prompt whose window ran out counts once toward the mod's health, its late failure included", async () => {
+  const now = 1_000;
+  const inbox = new ModInbox(() => true, () => {}, 20, () => {}, 60_000, () => {}, () => now);
+  inbox.listen("s1", now);
+  t_fail(inbox, "s1", 200, "threw");
+  void inbox.offer({ sessionId: "s1", itemId: "lapse", text: "", offeredAt: now }, 1000);
+  assert.equal(inbox.claim("lapse"), true);
+  await delay(60);
+  assert.equal(inbox.claimed("lapse"), false, "its window ran out");
+  // Its late result says it failed: the same delivery the timeout already counted, not a third failure.
+  assert.equal(inbox.result("lapse", "failed", "drop:other"), true);
+  assert.equal(inbox.unhealthy("s1"), false);
+  t_fail(inbox, "s1", 201, "threw");
+  assert.equal(inbox.unhealthy("s1"), true, "a third message that failed does count");
+  inbox.close();
 });

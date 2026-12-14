@@ -748,6 +748,24 @@ test("Chat interleaved parallel call fragments emit one complete block per index
   assert.deepEqual((mapper.message().content as { id: string; input: unknown }[]).map(({ id, input }) => ({ id, input })), expected);
 });
 
+test("Chat tool deltas with an empty name or id never replace the ones already seen (#187)", () => {
+  const sequences = [
+    // The real name and id first, then repeated as "" (OpenCode Go's DeepSeek).
+    [{ index: 0, id: "call_1", function: { name: "Read", arguments: '{"path":' } }, { index: 0, id: "", function: { name: "", arguments: '"a"}' } }],
+    // An empty name and id first, the real ones after.
+    [{ index: 0, id: "", function: { name: "", arguments: '{"path":' } }, { index: 0, id: "call_1", function: { name: "Read", arguments: '"a"}' } }],
+  ];
+  for (const calls of sequences) {
+    const mapper = new OpenAiStreamMapper("deepseek");
+    const events = calls.flatMap((call) => mapper.feed({ choices: [{ delta: { tool_calls: [call] } }] }, "chat"));
+    events.push(...mapper.feed({ choices: [{ finish_reason: "tool_calls" }] }, "chat"), ...mapper.finish());
+    const started = events.filter((e) => e.event === "content_block_start").map((e) => e.data.content_block as { type: string; id: string; name: string });
+    assert.deepEqual(started.map(({ type, id, name }) => ({ type, id, name })), [{ type: "tool_use", id: "call_1", name: "Read" }]);
+    const block = (mapper.message().content as { type: string; id: string; name: string; input: unknown }[])[0];
+    assert.deepEqual({ id: block?.id, name: block?.name, input: block?.input }, { id: "call_1", name: "Read", input: { path: "a" } });
+  }
+});
+
 test("token-limited tool calls finish as max_tokens on both OpenAI wires", () => {
   for (const wire of ["chat", "responses"] as const) {
     const mapper = new OpenAiStreamMapper("test");
@@ -793,4 +811,31 @@ test("a preset that keys its prompt cache on the conversation gets it on both wi
     assert.equal((toOpenAiRequest(request, { model: "m", wire, promptCacheKey: "abc" }) as ChatRequest | ResponsesRequest).prompt_cache_key, "abc", wire);
     assert.equal("prompt_cache_key" in toOpenAiRequest(request, { model: "m", wire }), false, `${wire}: a vendor that does not know the field may refuse it`);
   }
+});
+
+test("a Chat tool call cut by the output limit is not handed over as a tool_use, in the stream or the message", () => {
+  const cut = (arguments_: string) => [
+    { id: "c1", choices: [{ delta: { content: "Reading" }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "Read", arguments: arguments_ } }] }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: {}, finish_reason: "length" }] },
+  ];
+  const run = (events: object[]) => {
+    const mapper = new OpenAiStreamMapper("m");
+    const out = [...events.flatMap((event) => mapper.feed(event as Record<string, unknown>, "chat")), ...mapper.finish()];
+    return { mapper, out };
+  };
+  const partial = run(cut('{"path":"a.'));
+  assert.equal(partial.mapper.stopReason, "max_tokens", "the cut is kept as the stop reason");
+  assert.equal(partial.out.some((event) => event.event === "content_block_start" && (event.data.content_block as { type: string }).type === "tool_use"), false);
+  assert.deepEqual(partial.mapper.message().content, [{ type: "text", text: "Reading" }]);
+  // Arguments that parse as whole JSON are a finished call even when the turn then hit the limit.
+  const whole = run(cut('{"path":"a.ts"}'));
+  assert.deepEqual(whole.mapper.message().content, [{ type: "text", text: "Reading" }, { type: "tool_use", id: "call_1", name: "Read", input: { path: "a.ts" } }]);
+  // The Responses wire holds the cut call in the message the same way (its stream cannot take back an opened block).
+  const responses = new OpenAiStreamMapper("m");
+  responses.feed({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "Read", arguments: "" } }, "responses");
+  responses.feed({ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"path":' }, "responses");
+  responses.feed({ type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" } } }, "responses");
+  assert.equal(responses.stopReason, "max_tokens");
+  assert.deepEqual(responses.message().content, []);
 });

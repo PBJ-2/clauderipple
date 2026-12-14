@@ -42,7 +42,7 @@ test("worker settings reads cost one stat and never read compaction or ownership
     assert.equal(readModRoutingSettings(home).revision, 2);
   } finally {
     t.mock.restoreAll();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -74,6 +74,6 @@ test("unchanged mod settings are parsed once, with isolated returned snapshots",
     assert.throws(() => readModSettings(home), "unreadable storage must not use cached authority");
   } finally {
     t.mock.restoreAll();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

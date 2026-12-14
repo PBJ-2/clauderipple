@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -16,6 +17,7 @@ import type { Config } from "../src/config.ts";
 const noClaudeCodeCredentialReaders = { keychain: () => null, credentialsFile: () => null };
 const seen: { headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] = [];
 let upstreamStopReason = "end_turn";
+let upstreamTool: "function" | "custom" | null = null;
 let upstreamInterrupted = false;
 let onTerminalUpstreamClose: (() => void) | undefined;
 const upstream = http.createServer((req, res) => {
@@ -24,12 +26,23 @@ const upstream = http.createServer((req, res) => {
   req.on("end", () => {
     seen.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> });
     const body = seen.at(-1)!.body;
+    // A tool block instead of the text one: its arguments are whole, or (when the turn is cut) end mid-string.
+    const toolBlock = upstreamTool === null ? null : upstreamTool === "custom" ? { name: "apply_patch", whole: { input: "patch" }, partial: '{"input":"*** Begin' } : { name: "Read", whole: { path: "a.ts" }, partial: '{"path":' };
+    const cut = upstreamStopReason === "max_tokens" || upstreamStopReason === "model_context_window_exceeded";
     if (body.stream === true || upstreamInterrupted) {
       res.writeHead(200, { "content-type": "text/event-stream" });
+      const blockEvents = toolBlock
+        ? [
+          `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: toolBlock.name, input: {} } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: cut ? toolBlock.partial : JSON.stringify(toolBlock.whole) } })}\n\n`,
+        ]
+        : [
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+        ];
       const payload = [
         'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"output_tokens":0}}}\n\n',
-        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+        ...blockEvents,
         'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
         `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: upstreamStopReason }, usage: { input_tokens: 12, cache_read_input_tokens: 8, output_tokens: 2 } })}\n\n`,
         ...(upstreamInterrupted ? [] : ['event: message_stop\ndata: {"type":"message_stop"}\n\n']),
@@ -41,7 +54,7 @@ const upstream = http.createServer((req, res) => {
       } else res.end(payload);
       return;
     }
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: upstreamStopReason, usage: { input_tokens: 12, cache_read_input_tokens: 8, output_tokens: 2 } }));
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", content: [toolBlock ? { type: "tool_use", id: "toolu_1", name: toolBlock.name, input: toolBlock.whole } : { type: "text", text: "ok" }], stop_reason: upstreamStopReason, usage: { input_tokens: 12, cache_read_input_tokens: 8, output_tokens: 2 } }));
   });
 });
 
@@ -209,9 +222,9 @@ test("Chat Completions non-stream and stream traverse same provider", async () =
   assert.equal(requests.list(10)[0]?.note, "openai-ingress chat");
 });
 
-for (const chat of [false, true]) for (const stream of [false, true]) {
-  test(`max_tokens is incomplete without changing HTTP success (${chat ? "Chat" : "Responses"}, ${stream ? "stream" : "JSON"})`, async () => {
-    upstreamStopReason = "max_tokens";
+for (const reason of ["max_tokens", "model_context_window_exceeded"]) for (const chat of [false, true]) for (const stream of [false, true]) {
+  test(`${reason} is incomplete without changing HTTP success (${chat ? "Chat" : "Responses"}, ${stream ? "stream" : "JSON"})`, async () => {
+    upstreamStopReason = reason;
     try {
       const response = await call(chat ? "/v1/chat/completions" : "/v1/responses", chat
         ? { model: "claude-sonnet-5", messages: [{ role: "user", content: "go" }], stream }
@@ -234,11 +247,154 @@ for (const chat of [false, true]) for (const stream of [false, true]) {
         }
       }
       assert.equal(requests.list(1)[0]?.status, 200);
+      // Issue #191: the log names what Anthropic said, not an inference from the output.
+      assert.equal(requests.list(1)[0]?.stopReason, reason, "the log keeps the real reason");
     } finally {
       upstreamStopReason = "end_turn";
     }
   });
 }
+
+const toolDeclarations = [{ type: "function", name: "Read", parameters: { type: "object" } }, { type: "custom", name: "apply_patch" }];
+const sseEvents = (text: string): Record<string, any>[] => text.split("\n").filter((line) => line.startsWith("data: ") && line !== "data: [DONE]").map((line) => JSON.parse(line.slice(6)));
+
+for (const reason of ["max_tokens", "model_context_window_exceeded", "tool_use"]) for (const kind of ["function", "custom"] as const) for (const stream of [false, true]) {
+  test(`a tool call ${reason === "tool_use" ? "that finished stays a completed call" : `cut by ${reason} is never a completed call`} (Responses ${kind}, ${stream ? "stream" : "JSON"})`, async () => {
+    upstreamStopReason = reason;
+    upstreamTool = kind;
+    try {
+      const response = await call("/v1/responses", { ...input, tools: toolDeclarations, stream });
+      assert.equal(response.status, 200);
+      const cut = reason !== "tool_use";
+      const terminal = stream ? sseEvents(response.text).at(-1)!.response : JSON.parse(response.text);
+      assert.equal(terminal.status, cut ? "incomplete" : "completed");
+      assert.equal(terminal.output.length, 1);
+      assert.equal(terminal.output[0].type, kind === "custom" ? "custom_tool_call" : "function_call");
+      assert.equal(terminal.output[0].status, cut ? "incomplete" : "completed");
+      if (stream) {
+        const types = sseEvents(response.text).map((event) => event.type);
+        assert.equal(types.at(-1), cut ? "response.incomplete" : "response.completed");
+        for (const done of ["response.output_item.done", kind === "custom" ? "response.custom_tool_call_input.done" : "response.function_call_arguments.done"]) {
+          assert.equal(types.includes(done), !cut, `${done} is sent only for a finished call`);
+        }
+        if (!cut) assert.equal(sseEvents(response.text).find((event) => event.type === "response.output_item.done")!.item.status, "completed");
+      }
+      assert.equal(requests.list(1)[0]?.status, 200);
+    } finally {
+      upstreamStopReason = "end_turn";
+      upstreamTool = null;
+    }
+  });
+}
+
+for (const reason of ["max_tokens", "model_context_window_exceeded", "tool_use"]) for (const stream of [false, true]) {
+  test(`Chat: a tool call ${reason === "tool_use" ? "that finished is a tool_call" : `cut by ${reason} keeps finish_reason length`} (${stream ? "stream" : "JSON"})`, async () => {
+    upstreamStopReason = reason;
+    upstreamTool = "function";
+    try {
+      const cut = reason !== "tool_use";
+      const response = await call("/v1/chat/completions", { model: "claude-sonnet-5", messages: [{ role: "user", content: "go" }], tools: [{ type: "function", function: { name: "Read", parameters: { type: "object" } } }], stream });
+      assert.equal(response.status, 200);
+      if (stream) {
+        const chunks = sseEvents(response.text);
+        assert.equal(chunks.at(-1)!.choices[0].finish_reason, cut ? "length" : "tool_calls");
+        assert.equal(response.text.match(/data: \[DONE\]/g)?.length, 1);
+      } else {
+        const choice = JSON.parse(response.text).choices[0];
+        assert.equal(choice.finish_reason, cut ? "length" : "tool_calls");
+        if (cut) assert.equal(choice.message.tool_calls, undefined, "partial arguments are not offered as a call");
+        else assert.equal(choice.message.tool_calls.length, 1);
+      }
+    } finally {
+      upstreamStopReason = "end_turn";
+      upstreamTool = null;
+    }
+  });
+}
+
+for (const chat of [false, true]) for (const stream of [false, true]) {
+  test(`a finished answer is logged end_turn (${chat ? "Chat" : "Responses"}, ${stream ? "stream" : "JSON"})`, async () => {
+    const response = await call(chat ? "/v1/chat/completions" : "/v1/responses", chat
+      ? { model: "claude-sonnet-5", messages: [{ role: "user", content: "go" }], stream }
+      : { ...input, stream });
+    assert.equal(response.status, 200);
+    assert.equal(requests.list(1)[0]?.stopReason, "end_turn");
+  });
+}
+
+test("a stop reason the upstream names is logged as it is, tool_use included", async () => {
+  for (const reason of ["tool_use", "stop_sequence"]) {
+    upstreamStopReason = reason;
+    try {
+      for (const stream of [false, true]) {
+        const response = await call("/v1/responses", { ...input, stream });
+        assert.equal(response.status, 200);
+        assert.equal(requests.list(1)[0]?.stopReason, reason);
+      }
+    } finally {
+      upstreamStopReason = "end_turn";
+    }
+  }
+});
+
+test("a native Claude turn without a ceiling gets the model's own maximum, else 32000; a given ceiling is kept (issue #191)", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-ceiling-"));
+  const sent: Record<string, unknown>[] = [];
+  const native = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      sent.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_native", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const nativePort = await listen(native);
+  const observed = new ObservedClaudeCodeAuth();
+  observed.observe(["authorization", "Bearer ingress-login", "anthropic-version", "2023-06-01"]);
+  const nativeConfig: Config = {
+    ...config,
+    providers: { claude: { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-sonnet-5" }] } },
+    routes: { "claude-sonnet-5": { provider: "claude", model: "claude-sonnet-5" } },
+  };
+  let catalog: { id: string; maxOutputTokens?: number }[] | null = [{ id: "claude-sonnet-5", maxOutputTokens: 128000 }];
+  const nativeIngress = new OpenAiIngress({ config: () => nativeConfig, log, requests, home, observedClaudeCodeAuth: observed, claudeCodeCredentialReaders: noClaudeCodeCredentialReaders, nativeUpstream: `http://127.0.0.1:${nativePort}`, claudeModels: () => catalog });
+  const nativeIngressPort = await nativeIngress.listen();
+  try {
+    const omitted = { model: "claude-sonnet-5", instructions: "system", input: "say ok" };
+    await call("/v1/responses", omitted, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 128000, "catalog value");
+    await call("/v1/responses", { ...omitted, stream: true }, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 128000, "streaming alike");
+    await call("/v1/chat/completions", { model: "claude-sonnet-5", messages: [{ role: "user", content: "go" }] }, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 128000, "Chat Completions alike");
+    await call("/v1/responses", { ...omitted, max_output_tokens: 32768 }, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 32768, "a given ceiling is kept");
+    catalog = null;
+    await call("/v1/responses", omitted, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 32000, "catalog not loaded yet");
+    catalog = [{ id: "claude-sonnet-5" }];
+    await call("/v1/responses", omitted, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 32000, "field absent");
+    // The provider's own model entry (stored by its API-key probe) wins over the login's list.
+    nativeConfig.providers.claude = { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-sonnet-5", maxOutputTokens: 64000 }] };
+    catalog = [{ id: "claude-sonnet-5", maxOutputTokens: 128000 }];
+    await call("/v1/responses", omitted, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 64000, "the provider's own entry first");
+    // A dated id finds the entry stored undated, and the other way round.
+    await call("/v1/responses", { ...omitted, model: "claude-sonnet-5-20260101" }, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 64000, "dated request id, undated entry");
+    nativeConfig.providers.claude = { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-sonnet-5-20260101" }] };
+    nativeConfig.routes["claude-sonnet-5"] = { provider: "claude", model: "claude-sonnet-5-20260101" };
+    await call("/v1/responses", omitted, nativeIngressPort);
+    assert.equal(sent.at(-1)!.max_tokens, 128000, "dated route id finds the undated catalog entry");
+    await call("/v1/responses", omitted, ingressPort);
+    assert.equal(seen.at(-1)!.body.max_tokens, 16384, "a non-Claude target keeps 16384");
+  } finally {
+    await nativeIngress.drain(1);
+    await new Promise<void>((resolve) => native.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 for (const chat of [false, true]) {
   test(`closing after the incomplete terminal event is not an abort (${chat ? "Chat" : "Responses"})`, { timeout: 5000 }, async () => {
@@ -327,7 +483,7 @@ test("an ingress turn on the current Claude login snapshots that login's email",
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -364,7 +520,7 @@ test("an ingress turn looks up the email of the login it was answered with", asy
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -392,14 +548,14 @@ test("an ingress turn on the current Claude login is on disk when the ingress dr
     const response = await call("/v1/responses", input, nativeIngressPort);
     assert.equal(response.status, 200);
     await nativeIngress.drain(5_000);
-    const onDisk = fs.readFileSync(path.join(home, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { account?: string; accountEmail?: string; ok: boolean });
+    const onDisk = (await readLogged(path.join(home, "requests.jsonl"))).trim().split("\n").map((line) => JSON.parse(line) as { account?: string; accountEmail?: string; ok: boolean });
     const row = onDisk.find((record) => record.account === "current");
     assert.ok(row, "the row is written before the drain ends");
     assert.equal(row.ok, true);
     assert.equal(row.accountEmail, undefined, "an unanswered lookup names nobody");
   } finally {
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -434,12 +590,52 @@ test("native ingress uses one added Claude account without enabling failover", a
   } finally {
     await nativeIngress.drain(1);
     await new Promise<void>((resolve) => native.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// The Keychain read a turn waits for can take seconds. A client that leaves in it has already had its
+// close handled; the upstream request's own close listener would be installed after that, so without a
+// check the POST still went out after the turn was recorded as cancelled (499).
+test("an ingress turn whose client leaves during the Keychain read is not sent upstream", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-ingress-left-"));
+  const nativeSeen: http.IncomingHttpHeaders[] = [];
+  const native = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      nativeSeen.push(req.headers);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_native", type: "message", role: "assistant", content: [], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const nativePort = await listen(native);
+  const login = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-token", expiresAt: Date.now() + 3_600_000 } });
+  const readers = { keychain: () => null, credentialsFile: () => null, keychainAsync: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return login; } };
+  const nativeConfig: Config = {
+    ...config,
+    providers: { claude: { type: "anthropic", auth: "claude-code", accountPool: true, models: [{ id: "claude-sonnet-5" }] } },
+    routes: { "claude-sonnet-5": { provider: "claude", model: "claude-sonnet-5" } },
+  };
+  const nativeIngress = new OpenAiIngress({ config: () => nativeConfig, log, requests, home, claudeCodeCredentialReaders: readers, nativeUpstream: `http://127.0.0.1:${nativePort}` });
+  const nativeIngressPort = await nativeIngress.listen();
+  try {
+    const data = JSON.stringify(input);
+    const req = http.request({ host: "127.0.0.1", port: nativeIngressPort, path: "/v1/responses", method: "POST", headers: { authorization: "Bearer local", "content-type": "application/json", "content-length": Buffer.byteLength(data) } });
+    req.on("error", () => {});
+    req.end(data);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    req.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(nativeSeen.length, 0, "nothing reached the upstream for a turn nobody waits for");
+    assert.equal(requests.list(1)[0]!.status, 499);
+  } finally {
+    await nativeIngress.drain(1);
+    await new Promise<void>((resolve) => native.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
 test("cleanup", async () => {
   await ingress.drain(1);
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

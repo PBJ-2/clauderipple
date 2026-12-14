@@ -16,7 +16,7 @@ function withLog(fn: (log: RequestLog, file: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-conversation-tokens-"));
   const file = path.join(dir, "requests.jsonl");
   try { fn(new RequestLog(file), file); }
-  finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 }
 
 test("keys prefer agent headers, hash whole first messages and ignore moving cache breakpoints", () => {
@@ -162,5 +162,5 @@ test("50,000 requests compact to hour/model/conversation states and summarize wi
     assert.ok(summaryMs < 5000, `summary stalled for ${summaryMs}ms`);
     console.log(JSON.stringify({ requests: 50000, conversations: 5000, addedMs: Math.round(addedMs), summaryMs: Math.round(summaryMs), persistedBytes: bytes }));
     assert.equal(new UsageHistory(path.join(dir, "usage-hourly.jsonl")).summary(START, START + HOUR).total.conversationTokens, result.total.conversationTokens);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

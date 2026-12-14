@@ -11,6 +11,7 @@ import { resolveCompatibleCaps } from "./compat.ts";
 import { PRESETS } from "./presets.ts";
 import { CHATGPT_FALLBACK_MODELS } from "./providers/chatgpt/catalog.ts";
 import { GROK_EFFORT_LEVELS } from "./providers/grok/catalog.ts";
+import { AGY_EFFORT_LEVELS } from "./providers/antigravity-cli/models.ts";
 
 /** A provider can take routed requests unless it is an `anthropic` provider on a login without its
  * OAuth account pool (`accountPool: true` with `auth: "claude-code"`), which serves the OpenAI
@@ -165,6 +166,20 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
         .filter((model) => model.effortLevels !== undefined)
         .map((model) => [model.id, [...model.effortLevels!]]),
     );
+    if (provider.type === "command-code") {
+      // Each model's ladder is the catalog's `reasoningEfforts`, saved by the probe. A model
+      // without one is sent no effort unless it is a Claude model routed over Provider API.
+      const models = { ...modelLevels };
+      if ((provider.transport ?? "provider") === "provider") {
+        for (const model of provider.models ?? []) {
+          if (model.effortLevels === undefined && (model.wire === "anthropic" || /^claude-/i.test(model.id))) {
+            models[model.id] = [...ANTHROPIC_EFFORT_LEVELS];
+          }
+        }
+      }
+      providers[name] = { default: [], ...(Object.keys(models).length ? { models } : {}) };
+      continue;
+    }
     if (provider.type === "openai-compatible") {
       providers[name] = {
         default: provider.caps?.reasoning === "effort" ? (provider.caps.effortLevels ?? []) : [],
@@ -187,6 +202,11 @@ export function effortLevels(cfg: Config): { providers: Record<string, { default
       // The proxy's listing gives each model its ladder (the probe saves it); a model it has not
       // described gets the common one, which is also what the adapter sends it.
       providers[name] = { default: [...GROK_EFFORT_LEVELS], ...(Object.keys(modelLevels).length ? { models: modelLevels } : {}) };
+      continue;
+    }
+    if (provider.type === "antigravity-cli") {
+      // A model takes the thought levels the probe saved for it; one without takes agy's ladder.
+      providers[name] = { default: [...AGY_EFFORT_LEVELS], ...(Object.keys(modelLevels).length ? { models: modelLevels } : {}) };
       continue;
     }
     const preset = provider.preset ? PRESETS.find((entry) => entry.id === provider.preset) : undefined;

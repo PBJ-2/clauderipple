@@ -50,7 +50,7 @@ test("bundle is unchanged and not re-signed on identical writes or package versi
     assert.equal(signed.length, 2);
     assert.deepEqual(snapshot(bundlePath(opts.home)), updated);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -78,6 +78,6 @@ test("launcher runs the router by default and the sibling CLI in tray mode, safe
     fs.unlinkSync(plainRouter);
     assert.equal(targetsExist(launcher, []), false, "doctor still follows the router exec, not the tray branch");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

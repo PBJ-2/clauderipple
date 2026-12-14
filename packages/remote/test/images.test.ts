@@ -17,7 +17,7 @@ const data = png.toString("base64");
 const image = { type: "image", source: { type: "base64", media_type: "image/png", data } };
 function directory(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-files-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return fs.realpathSync(dir);
 }
 function fixture(t: TestContext) {
@@ -92,10 +92,10 @@ test("a pasted image and a scratchpad file in the session's own Claude temp fold
   const { cwd, sink } = fixture(t);
   const root = process.platform === "win32" ? path.join(os.tmpdir(), "claude")
     : path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
-  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true })); }
+  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })); }
   const id = "0f0e0d0c-1111-4222-8333-944455556666", other = "0f0e0d0c-1111-4222-8333-999999999999";
   const slug = path.join(root, cwd.replace(/[^A-Za-z0-9]/g, "-"));
-  t.after(() => fs.rmSync(slug, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(slug, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   for (const [session, folder] of [[id, "images"], [id, "scratchpad"], [other, "images"]] as const) {
     fs.mkdirSync(path.join(slug, session, folder), { recursive: true });
     fs.writeFileSync(path.join(slug, session, folder, "1.png"), png);
@@ -116,7 +116,7 @@ test("Windows session temp rejects writable ACLs and junctions without opening o
   const project = path.join(os.tmpdir(), "claude", cwd.replace(/[^A-Za-z0-9]/g, "-"));
   const session = path.join(project, id), file = path.join(session, "safe.png");
   fs.mkdirSync(session, { recursive: true }); fs.writeFileSync(file, png);
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   assert.equal(sessionFiles([file], { cwd, sessionId: id }, sink)[0]?.status, "ready");
   const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
   execFileSync(icacls, [session, "/grant", "*S-1-1-0:(OI)(CI)M"], { stdio: "ignore" });
@@ -137,7 +137,7 @@ test("Windows session temp also accepts the engine's spare-folder slug, and drop
   const spare = path.join(claude, `C--ripple-test-spare-${process.pid}`), foreign = path.join(claude, `C--ripple-test-foreign-${process.pid}`);
   const linked = path.join(claude, `C--ripple-test-linked-${process.pid}`), writable = path.join(claude, `C--ripple-test-writable-${process.pid}`);
   const exact = path.join(claude, cwd.replace(/[^A-Za-z0-9]/g, "-"));
-  t.after(() => { for (const dir of [spare, foreign, linked, writable, exact]) fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { for (const dir of [spare, foreign, linked, writable, exact]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const make = (project: string, session: string) => { fs.mkdirSync(path.join(project, session), { recursive: true }); fs.writeFileSync(path.join(project, session, "a.png"), png); return path.join(project, session, "a.png"); };
   const spareFile = make(spare, id), foreignFile = make(foreign, other), writableFile = make(writable, id), exactFile = make(exact, id);
   fs.mkdirSync(linked, { recursive: true }); fs.writeFileSync(path.join(outside, "a.png"), png); fs.symlinkSync(outside, path.join(linked, id), "junction");
@@ -404,10 +404,10 @@ test("summarize names a SendUserFile's files and caption without a caption, and 
 test("a SendUserFile from the engine's own temp folder under another project slug reaches the phone, and nothing else does", { skip: process.platform === "win32" }, t => {
   const { cwd, log, sink } = fixture(t);
   const root = path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
-  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true })); }
+  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })); }
   const id = "1a1b1c1d-1111-4222-8333-944455556666", other = "1a1b1c1d-1111-4222-8333-999999999999";
   const spare = path.join(root, `-ripple-test-spare-${process.pid}`);
-  t.after(() => fs.rmSync(spare, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(spare, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const files = [path.join(spare, id, "scratchpad", "out", "16-side.png"), path.join(spare, id, "scratchpad", "out", "1-side.png")];
   const foreign = path.join(spare, other, "scratchpad", "x.png");
   for (const file of [...files, foreign]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, png); }
@@ -424,6 +424,34 @@ test("a SendUserFile from the engine's own temp folder under another project slu
   const wrong = transcriptEvents(JSON.stringify({ type: "assistant", uuid: "a2", sessionId: other, message: { content: [{ type: "tool_use", id: "s2", name: "SendUserFile", input: { files: [files[0]] } }] } }), cwd, summarize, sink);
   assert.equal(wrong.bodies[0]?.kind === "assistant" && wrong.bodies[0].images?.length, 0);
   assert.deepEqual(wrong.bodies[0]?.kind === "assistant" && wrong.bodies[0].files?.map(file => file.status), ["blocked"]);
+});
+
+// The CLI's scratchpad (2.1.33x) is `<tmp>/claude-<uid>/s/<digits>/scratchpad`, named by nothing the
+// session id derives; the transcript's `environment` attachment records it (2026-12-11, agy's copied
+// deliverables in the scratchpad never reached the phone).
+test("a SendUserFile from the scratchpad the session's transcript recorded reaches the phone; a scratchpad named only by a tool call does not", { skip: process.platform === "win32" }, t => {
+  const { cwd, log, sink } = fixture(t);
+  const root = path.join(fs.existsSync("/private/tmp") ? "/private/tmp" : "/tmp", `claude-${process.getuid!()}`);
+  if (!fs.existsSync(root)) { fs.mkdirSync(root, { mode: 0o700 }); t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })); }
+  if (!fs.existsSync(path.join(root, "s"))) { fs.mkdirSync(path.join(root, "s"), { mode: 0o700 }); t.after(() => fs.rmSync(path.join(root, "s"), { recursive: true, force: true })); }
+  const id = "2a2b2c2d-2222-4333-8444-955566667777", other = "2a2b2c2d-2222-4333-8444-900000000000";
+  const pad = path.join(root, "s", `9${String(process.pid).padStart(11, "0")}`, "scratchpad");
+  const stranger = path.join(root, "s", `8${String(process.pid).padStart(11, "0")}`, "scratchpad");
+  t.after(() => { fs.rmSync(path.dirname(pad), { recursive: true, force: true }); fs.rmSync(path.dirname(stranger), { recursive: true, force: true }); });
+  for (const dir of [pad, stranger]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(pad, "report.png"), png);
+  fs.writeFileSync(path.join(stranger, "other.png"), png);
+  const send = (session: string, files: string[]) => transcriptEvents(JSON.stringify({ type: "assistant", uuid: `a-${session}-${files.length}`, sessionId: session, message: { content: [{ type: "tool_use", id: "send", name: "SendUserFile", input: { files } }] } }), cwd, summarize, sink);
+  const statuses = (parsed: ReturnType<typeof send>) => parsed.bodies[0]?.kind === "assistant" ? log.append(parsed.bodies[0]).kind === "assistant" && parsed.bodies[0].tools?.[0]?.files?.map(file => file.status) : undefined;
+  // Before the host read the session's environment record: refused.
+  assert.deepEqual(statuses(send(id, [path.join(pad, "report.png")])), ["blocked"]);
+  // The environment attachment, as the CLI writes it at the session's start.
+  transcriptEvents(JSON.stringify({ type: "attachment", uuid: "env", sessionId: id, attachment: { type: "environment", snapshot: { workingDirectory: cwd, scratchpadDirectory: pad } } }), cwd, summarize, sink);
+  assert.deepEqual(statuses(send(id, [path.join(pad, "report.png"), path.join(stranger, "other.png")])), ["ready", "blocked"]);
+  // Another session, and a scratchpad outside the CLI's shape, are not given it.
+  assert.deepEqual(statuses(send(other, [path.join(pad, "report.png")])), ["blocked"]);
+  transcriptEvents(JSON.stringify({ type: "attachment", uuid: "env2", sessionId: other, attachment: { type: "environment", snapshot: { scratchpadDirectory: path.dirname(pad) } } }), cwd, summarize, sink);
+  assert.deepEqual(statuses(send(other, [path.join(pad, "report.png")])), ["blocked"]);
 });
 
 test("a Read of a picture reaches the timeline as the tool result's image, for the row thumbnail", t => {

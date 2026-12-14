@@ -97,6 +97,13 @@ export const WATCH_RENEW_MS = 60_000;
 export const WATCH_IDLE_MS = 120_000;
 export const WATCH_ALARM_MS = 180_000;
 /**
+ * A Claude app turn that ended on a blocked question keeps the watch armed this long after it was
+ * asked, not until someone answers: two questions left unanswered since 2026-11-25 and 11-28 kept
+ * `workActive` true for days, so every closed lid and every night of dark wakes pushed
+ * "disconnected" while nothing ran (2026-12-03..07).
+ */
+export const WATCH_QUESTION_MS = 30 * 60_000;
+/**
  * Ping-judged watch (the hello's `watchPing`, the watch's `ping`): the room alerts once the host's
  * newest control socket has been silent this long, instead of 180 s after the last renewal. The
  * host's pings are answered by the runtime without waking the room, and a ping every 10 s says
@@ -121,6 +128,12 @@ export const WATCH_REARM_MIN_MS = 5_000;
  */
 export const WATCH_WAKE_GAP_MS = 90_000;
 export const WATCH_SETTLE_MS = 120_000;
+/**
+ * The long gap alone misses a closed lid's chain of ~45 s dark wakes with 5-15 s sleeps between
+ * them, so the host also reads the kernel's sleep record (macOS) and compares wall time with a clock
+ * that stops in sleep (Linux): wall time this far ahead of it is a sleep (src/watch.ts `clock`).
+ */
+export const WATCH_SLEEP_SKEW_MS = 5_000;
 /** The room keeps at most this many Expo tokens per host. */
 export const WATCH_TOKENS_MAX = 10;
 /** The relay's own pushes live about an hour: the outage is long past by the time they are stale. */
@@ -207,7 +220,10 @@ export type Isolation = "local" | "worktree";
  * a client that does not know it must read it as an attention it can clear, never fail on it.
  */
 export type AttentionReason = "permission" | "failed" | "finished" | "question";
-export interface Attention { reason: AttentionReason; at: number }
+export interface Attention { reason: AttentionReason; at: number;
+  /** The person's own "mark unread", not a turn ending: on a Claude app session it stands until they open the
+   * session, whatever the app's unread dot says. Absent on older hosts. */
+  marked?: true }
 
 /** A string moved out of an event (INLINE_CAP); the client fetches `/api/blob/<session>/<id>`. */
 export interface BlobRef { blob: string; bytes: number; preview: string }
@@ -240,7 +256,14 @@ export type EventBody = MessageImages & {
    * different message still emits, as it did before #126. */
   srcHash?: number;
 } & (
-  | { kind: "user"; text: string; clientMsgId: string }
+  /** `delivery`: the message was delivered from another Claude app session (see Delivery); absent for the person's own
+   * words and on older hosts. A delivered message is the sender's words as plain text: never images or files, and
+   * never matched to a message the phone sent. Sent only to a client that announces `deliveryV1` (client-compat.ts). */
+  | { kind: "user"; text: string; clientMsgId: string; delivery?: Delivery }
+  /** A delivered message's `delivery` as the app's records tell it now (the sender's record came after the message):
+   * it patches the user row with this clientMsgId when that row is present and is ignored otherwise. It is not a
+   * message: it starts no turn and ends no stream. Sent only to a client that announces `deliveryV1`. */
+  | { kind: "delivery_update"; clientMsgId: string; delivery: Delivery }
   | { kind: "turn"; model: string; effort: Effort | null }
   /** Streamed text, coalesced by the host (~80 ms). Superseded by the `assistant` event with the same `msg`. */
   | { kind: "delta"; msg: string; text: string }
@@ -260,9 +283,41 @@ export type EventBody = MessageImages & {
   | { kind: "result"; ok: boolean; error?: string; ms: number; turns: number }
   | { kind: "state"; state: SessionState; detail?: string }
   | { kind: "figures"; figures: Figures }
-  | { kind: "notice"; code: NoticeCode; text?: string });
+  | { kind: "notice"; code: NoticeCode; text?: string }
+  | GenericItemBody);
 
-export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_settings_failed" | "desktop_approval";
+/**
+ * A transcript record of a kind this host does not know (genericItemsV1), so an engine update shows something rather
+ * than nothing. Only allowlisted parts travel: the record's kind and id, and visible text cut to GENERIC_PREVIEW_CHARS
+ * (and GENERIC_DETAIL_CHARS), credentials masked. `visible`: the record says it is shown (its preview is its words);
+ * `unknown`: nothing says whether it is shown, so only its kind travels; `diagnostic`: a known kind whose shape could
+ * not be read (`detail` says why, never the record's content). A client without the feature gets a plain notice for a
+ * visible one (client-compat.ts); an older timeline ignores the kind.
+ */
+export interface GenericItemBody {
+  kind: "generic_item";
+  /** the record's own kind, e.g. `system:new_subtype` or `assistant.block:new_block` ([\w.:-], at most 64 characters) */
+  sourceKind: string;
+  /** the transcript line's uuid, when it has one: the item's identity, so a later copy replaces it */
+  sourceId?: string;
+  scope: "main" | "sidechain";
+  visibility: "visible" | "unknown" | "diagnostic";
+  preview?: string;
+  detail?: Text;
+}
+export const GENERIC_PREVIEW_CHARS = 280;
+export const GENERIC_DETAIL_CHARS = 4000;
+
+/**
+ * Where a user line came from when another Claude app session sent it (the engine's structured `origin` of kind `peer`,
+ * never the message's words). `nested`: the sender's app record names this session as the one that started it;
+ * `peer`: a sender is named but is not this session's child (or its record is not readable yet: a later update may
+ * say `nested` for the same message); `unknown`: no structured sender. `senderPublicId`: the sender's session as this
+ * host lists it, only when it does.
+ */
+export interface Delivery { kind: "peer"; senderAppId?: string; senderPublicId?: string; title?: string; relationship: "nested" | "peer" | "unknown" }
+
+export type NoticeCode = "host_restarted" | "interrupted" | "api_retry" | "router_down" | "model_changed" | "resumed" | "desktop_open" | "desktop_resumed" | "desktop_bridge" | "desktop_blocked" | "desktop_handoff" | "desktop_handoff_unavailable" | "desktop_handoff_requested" | "desktop_handoff_retry" | "desktop_handoff_failed" | "desktop_handoff_login" | "desktop_settings_failed" | "desktop_approval";
 
 export type SessionEvent = EventBody & { seq: number; at: number };
 
@@ -328,6 +383,13 @@ export interface RippleStatus {
   at: number;
 }
 
+/**
+ * A listed summary's `appStateV1` projection, kept beside it by the host (Sessions.list) and swapped in for a client that
+ * announces the feature (client-compat.ts clientSessions). A symbol key: JSON leaves it out, so it never goes on the wire
+ * by itself, and a client that does not announce the feature gets the summary as it always did.
+ */
+export const APP_VIEW: unique symbol = Symbol("appStateV1 view");
+
 export interface SessionSummary {
   id: string;
   origin?: "host" | "desktop";
@@ -381,6 +443,22 @@ export interface SessionSummary {
   queue?: QueuedMessage[];
   /** The phone's Stop paused the queue (or its head failed): nothing goes until a send or resume. */
   queueHeld?: boolean;
+  /** Client message ids that left this queue by removal or edit (never by delivery), newest last, for ten minutes:
+   * a phone that drew a bubble for one of them takes it back. Absent when none. */
+  withdrawn?: string[];
+  /** Client message ids of slash commands (a /clear in place included) the Claude app ran through the mod, newest
+   * last, for ten minutes. They leave no line in the conversation to match, so a phone drops its bubble for one
+   * (the Claude app shows nothing for them either). Absent when none and on older hosts. */
+  ran?: string[];
+  /** A session the phone created in the Claude app (desktop-first create): `starting` before the app started it,
+   * `started` once it did (its row not yet following the app's), `ready` once it does, `failed` when the app refused
+   * or the host restarted before it was offered, `unknown` when nobody can tell whether the app started one (look in
+   * the Claude app; it is never started again). `nested`: the app keeps it under the session that started it. Absent
+   * for every other session and on older hosts. A client keeps the composer's input off until `ready`. */
+  desktopCreate?: { phase: "starting" | "started" | "ready" | "failed" | "unknown"; nested?: true };
+  /** What the main turn is doing right now, as the session's own mod observed it (`activityV1`); absent when no
+   * turn is observed, on older hosts and for a client that did not announce `activityV1`. */
+  activity?: SessionActivity;
   /** The host's archive flag: an archived session leaves the default list but is never deleted
    * (transcripts and files stay). Absent on older hosts. */
   archived?: boolean;
@@ -391,16 +469,161 @@ export interface SessionSummary {
   /** The session wants the person's eye; the phone's `seen` clears all but a permission request.
    * Absent on older hosts; null means nothing is waiting. */
   attention?: Attention | null;
+  /** Claude app sessions, `appStateV1` clients only: where the title, list status (state, unread, attention), archive
+   * flag, pin and group came from. `app`: the Claude app's own row, reported fresh by an app session's mod. `files`: the
+   * app's files as the host read them, because no fresh row stands for this session (the app closed, no mod or an
+   * older one, a row beyond the app's capped list, a reporter gone quiet). Absent for every other session. */
+  stateSource?: "app" | "files";
+  /** When the Claude app last confirmed this session's state (host clock, ms, rounded down to the minute): for `app` the
+   * latest report its row stands in; for `files` the last time it had a fresh row (kept across host restarts), absent if
+   * it never had one. It moves only when the app reports, never by itself. A client shows the age of `files` state from
+   * it ("the Claude app last confirmed this N min ago"). */
+  stateObservedAt?: number;
+  /** Host-internal, never sent: what an `appStateV1` client gets in place of this summary (APP_VIEW). */
+  [APP_VIEW]?: SessionSummary;
   createdAt: number;
   updatedAt: number;
   lastSeq: number;
   epoch: string;
 }
 
+/**
+ * Live activity (`activityV1`): what a Claude app session's mod saw its engine do, pushed through the router
+ * (`/api/phone-activity` → `/local/activity`) and folded by the host (src/activity-projection.ts). Engine events
+ * establish the phase and the tool rows; the desktop's own spinner words enrich them only while that spinner is drawn
+ * for the same turn (`caption.source: "desktopRender"`). Without them a client words the line itself from `phase` and
+ * `tool` (`derived`), with the Claude app's tool verbs (tool-details.ts `activityLine`).
+ *
+ * Times are host epoch milliseconds; `at` is when the host built this value, so a client measures elapsed time
+ * against `at` and its own receipt of the frame, never against its own clock alone.
+ */
+export type ActivityPhase = "requesting" | "thinking" | "responding" | "building" | "tool" | "idle";
+export interface SessionActivity {
+  turnId: string;
+  phase: ActivityPhase;
+  /** when the main turn started, as the mod saw it */
+  startedAt: number;
+  /** when the mod last saw this phase begin */
+  phaseAt: number;
+  /** the tool the phase is about (`building`: the call being written; `tool`: the newest running call) */
+  tool?: { id: string; name: string; summary: string; meta: string; startedAt?: number };
+  /** the desktop spinner's own words for this turn (`message ?? word`, no ellipsis), only while it is drawn */
+  caption?: { text: string; source: "desktopRender" };
+  /** the mod has not been heard from for a while: the phase may be over, so no clock should run on it */
+  stale?: true;
+  revision: number;
+  at: number;
+}
+export type ToolActivityState = "running" | "done" | "error" | "interrupted";
+/**
+ * One tool call's live state. Keyed by `scope` + `id` (the call's tool_use_id): the transcript's own
+ * `assistant.tools[]` row and `tool_result` event carry the same id, and a client merges the two (web/timeline.ts
+ * `withToolActivity`), so the result text is never stored twice. `durationMs` is measured by the mod around the call.
+ */
+export interface ToolActivity {
+  id: string;
+  name: string;
+  /** "main", or the subagent's id */
+  scope: string;
+  turnId?: string;
+  state: ToolActivityState;
+  /** `denied`: refused (a permission dialog, a hook) rather than failed while running */
+  reason?: "denied";
+  summary: string;
+  /** what a running line says after the verb: a file name, a pattern, a command's description */
+  meta: string;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+}
+/** Host → attached `activityV1` clients: the session's live tool rows (`reset`: the whole set, replacing what the client holds). */
+export interface ActivityFrame { t: "activity"; session: string; activity: SessionActivity | null; tools: ToolActivity[]; reset?: true; at: number }
+
+/**
+ * The Claude app's own session directory, reported by the Claude app sessions' mods (phase 3, `appStateV1`): mod →
+ * router `/api/phone-appstate` → host `/local/appstate` (src/app-session-directory.ts). Two bodies, both `v: 1`:
+ *   - `hello`, from every app session's mod every few seconds: its own conversation (E: the app session id, the CLI id
+ *     `$.session.id()` answers now, the mod's conversation generation) and a request for the host's reporter lease.
+ *     The host grants one lease per scope, renewed by the holder's hellos, expired after three missed ones.
+ *   - `report`, from the lease holder only: the app's directory (D: list_sessions, get_session('self'),
+ *     list_sections), under the host's epoch and the lease, sequenced per lease. `full` is a whole baseline; `delta`
+ *     carries changed rows only (a row it leaves out is unchanged). A session missing from a full that is `capped` or
+ *     not `complete` is unknown, never gone.
+ * Only these fields travel: never the MCP text, a command, a credential, a transcript, a pid, a link or a mode.
+ * For a client that announces `appStateV1`, a fresh row is the authority for its session's title, list status, archive
+ * flag, pin and group (sessions.ts `appAuthority`); without one the host's file-based projection stands. Every other
+ * client, the pushes and the send guards keep the file-based projection. The host also compares the two (shadow).
+ */
+export type AppMark = "needs_input" | "failed" | "working" | "unread" | "idle" | "unknown";
+export interface AppDirectoryRow {
+  /** the app's session id (`local_…`) */
+  id: string;
+  title?: string;
+  cwd?: string;
+  archived: boolean;
+  activityAt?: number;
+  /** the sidebar row's mark; absent when the app could not say (and once archived) */
+  state?: AppMark;
+  /** absent: unknown (groups not reported yet); null: ungrouped */
+  group?: { id: string; name: string } | null;
+  pinned: boolean;
+  nestedUnder?: string;
+  sideChat?: true;
+  running?: boolean;
+  live?: boolean;
+}
+export interface AppSection { id: string; kind: "pinned" | "routines" | "sessions" | "manual" | "other"; name: string; order: number; collapsed?: boolean; shown?: boolean; count?: number }
+export interface AppStateHello {
+  v: 1;
+  kind: "hello";
+  /** one id per mod instance (a CLI process) */
+  producer: string;
+  /** this conversation's app session id (get_session('self').sessionId), and its CLI id and generation now; all three
+   * absent in a mod's first hello, which only asks whether the host takes these (it reads nothing of the app before) */
+  app?: string;
+  cli?: string;
+  generation?: number;
+  /** in place of `cli`: this app session has no current CLI (its conversation ended, a /clear, and the engine names no
+   * next one yet, or the CLI id moved and is not bound again yet) */
+  noCli?: true;
+  /** false: this mod cannot report the directory now (its list read is turned off or stuck); it takes no lease, and a
+   * lease it holds is let go at once for another mod to take */
+  eligible?: false;
+  /** the lease this producer holds, and the host epoch it was granted under */
+  lease?: string;
+  epoch?: string;
+}
+export interface AppStateReport {
+  v: 1;
+  kind: "report";
+  producer: string;
+  epoch: string;
+  lease: string;
+  /** counts up per lease from 1; a delta after a gap is refused until the next full */
+  seq: number;
+  mode: "full" | "delta";
+  /** the mod's clock when the list read began (this computer's clock: display only, the host dates by receipt) */
+  observedAt: number;
+  /** the list came back as long as asked: sessions beyond it may exist */
+  capped: boolean;
+  limit: number;
+  /** whether every row and the sections were read in this observation */
+  complete: { rows: boolean; sections: boolean };
+  rows: AppDirectoryRow[];
+  /** delta only: ids the stream carried before that this list no longer holds (beyond a capped list, or gone; not a
+   * deletion): no longer current observations */
+  absent?: string[];
+  /** the sidebar's sections, in order; absent: not read this time (unchanged) */
+  sections?: AppSection[];
+}
+export type AppStatePush = AppStateHello | AppStateReport;
+
 export interface BackgroundTask {
   id: string; kind: "agent" | "shell" | "monitor" | "schedule" | "subscription" | "other"; label: string; startedAt: number | null;
   sub?: string; state?: "running" | "done" | "failed" | "stopped" | "unknown";
   command?: string; schedule?: string; nextAt?: number; endedAt?: number; category?: string;
+  /** a schedule kept on disk, which outlives the process that made it (CronCreate's `durable`) */
+  durable?: true;
   /** a worker's model, as its card in the conversation names it */
   model?: string;
   /** what to show for `model` (a pinned worker's id as "Opus 5.5 · account"); absent on older hosts, then `workerModelLabel(model)` */
@@ -414,10 +637,20 @@ export interface PlanStep { id?: string; text: string; status: "pending" | "in_p
  * One queued message as the phone shows it; `id` is the phone's clientMsgId.
  * `error` is a real failure (queueHeld needs the person to resume). `wait` is a pre-send obstacle
  * that clears by itself, as a machine code: `desktop_busy` (the Claude app is running a turn here)
- * or `desktop_waiting` (the app's Remote Control must be on or the session closed). Phones word it
- * themselves; a host from before this field put the sentence in `error` instead.
+ * or `desktop_waiting` (the app's Remote Control must be on or the session closed), `stopped` (a Stop
+ * stands in the Claude app session: the engine takes nothing from the mod until someone types there, or a
+ * later delivery shows it lifted) or `mod_unhealthy` (the session's mod failed several messages in a row:
+ * nothing more is handed to it until it delivers one or reconnects). Phones word it themselves; an app that
+ * does not know a code shows the row with no reason. A host from before this field put the sentence in `error` instead.
+ * `sending`: the Claude app's mod has taken the message, or its dispatch to the app is in flight, and it is
+ * running now. It is no longer waiting (and can no longer be edited or taken back); it leaves the list once its
+ * turn has it. Only a client that announces the `queueSending` feature is sent such items; older apps draw every
+ * listed item with Edit, Remove and Send Now, so they get the list without them.
+ * `modHeld`: a steer the mod has taken that the engine holds until the running turn ends. It is listed as waiting
+ * (`wait: "desktop_busy"`, no `sending`) yet is as much the mod's as a `sending` item: Edit, Remove and Send Now on
+ * it are refused. Like `sending` items, only a `queueSending` client is sent it.
  */
-export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" }
+export interface QueuedMessage { id: string; text: string; attachments: number; at: number; error?: string; wait?: "desktop_busy" | "desktop_waiting" | "stopped" | "mod_unhealthy"; sending?: true; modHeld?: true }
 
 export interface ModelOption { model: string; name: string; provider: string; efforts: Effort[]; usable: boolean }
 export interface ProviderGroup { provider: string; label: string; usable: boolean; models: ModelOption[] }
@@ -428,6 +661,32 @@ export interface SessionFolderEntry { name: string; path: string; dir: boolean; 
 export interface FolderListing { path: string; parent: string | null; entries: SessionFolderEntry[]; truncated: boolean }
 /** One small file from a session folder, base64. Larger files are refused, never truncated. */
 export interface FolderFile { path: string; name: string; mediaType: string; bytes: number; data: string }
+
+/** How far the Claude app's plugin API (the declarations it writes for mods) moved from what the mod was reviewed against. */
+export type EngineCompatibilitySeverity = "cosmetic" | "additive" | "breaking";
+/**
+ * `engineCompatibility`: the host's own check of the installed engine declarations against the
+ * reviewed snapshot (src/engine-contract.ts). Read-only and advisory: nothing here changes what the
+ * host does by itself. Hashes are shortened and no path or file text travels; `symbols` names the
+ * consumed API that moved. `action` is a code for the phone to word: none | warn-once | review-soon |
+ * review | recheck.
+ */
+export interface EngineCompatibility {
+  status: "matches" | "changed" | "not-checked";
+  checkedAt: number;
+  severity?: EngineCompatibilitySeverity;
+  /** why status is not-checked: missing | unreadable | partial | unstable | compiler-unavailable | snapshot-unavailable */
+  reason?: string;
+  /** the Claude Code version that wrote the installed declarations, and the one the snapshot was reviewed on */
+  appVersion?: string;
+  reviewedAppVersion?: string;
+  /** the reviewed file's hash and the installed one's, first 12 hex digits */
+  oldHash?: string;
+  newHash?: string;
+  reviewedHash?: string;
+  symbols?: string[];
+  action: string;
+}
 
 /**
  * `desktopProblem`: why sends, approvals and live state for Claude app (Mac) sessions cannot work
@@ -448,12 +707,18 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
      * the SLOW_PING_MS cadence. Absent on an older host: clients keep PING_MS. */
     slowHeartbeat?: boolean };
   /** the mod's mode, effort range and provider limits; absent on older hosts or when the router is down */
-  ripple?: RippleStatus }
+  ripple?: RippleStatus;
+  /** the host's drift check of the engine's plugin API; absent on older hosts. Old apps ignore it. */
+  engineCompatibility?: EngineCompatibility }
 
 // ---- client → host --------------------------------------------------------------------
 
-/** Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat"] as const;
+/**
+ * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
+ * app's own directory as the mods report it): a client that announces it gets each Claude app session as the app's fresh
+ * row says it, with `stateSource` and `stateObservedAt`; one that does not gets the file-based summaries it always had.
+ */
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
@@ -464,7 +729,9 @@ export type ClientMsg =
   | { t: "detach"; session: string }
   /** The cursor belongs to epoch; omitted by older clients. */
   | { t: "history"; session: string; beforeSeq: number; reqId: string; epoch?: string }
-  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
+  /** `text` empty: the session is made and waits, nothing goes to Claude. `hint` then names it (its title, and the branch of a work-space copy) while the
+   * first message, photos and files, follows as an ordinary `send` once they are uploaded to the new session. An older host ignores `hint`. */
+  | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
   /** The phone is looking at this session now; clears its attention (a permission request stays). */
   | { t: "seen"; session: string }
   /** Archive/unarchive: a flag only, the session's transcripts and files stay. */
@@ -601,10 +868,11 @@ export type HostMsg =
   /** Epoch actually read; absent on older hosts. A mismatched request gets no page and a fresh tail. */
   | { t: "history"; session: string; reqId: string; epoch?: string; events: SessionEvent[]; hasOlder: boolean }
   | { t: "sessions"; sessions: SessionSummary[]; groups?: string[] | undefined }
+  | ActivityFrame
   | { t: "host"; host: HostInfo }
   /** `queued: true` when the host kept the message for later (the session was busy, or a Claude app
    * clear is under way) instead of delivering it now. Absent on older hosts and for delivered sends. */
-  | { t: "ack"; clientMsgId: string; session: string; queued?: true }
+  | { t: "ack"; clientMsgId: string; session: string; queued?: true; /** The id was taken back out of the queue (Remove or Edit, maybe on another phone): the host refused it and nothing ran. The phone drops the message and stops retrying. An older phone reads this as any ack. */ withdrawn?: true }
   | { t: "res"; reqId: string; ok: true; data: unknown }
   /** `code` is a machine code for failures a phone words itself (`desktop_busy`, `desktop_mod_offline`,
    * `desktop_approval_local`); `error` stays the readable text for every host and phone. */

@@ -7,7 +7,7 @@
 // and nothing was left to fix it from. A preload bridge lets the dashboard repair the router or
 // switch Claude to its default connection through the CLI (`doctor` / `repair` / `direct`).
 
-import { app, Menu, Tray, Notification, nativeImage, shell, dialog, clipboard, ipcMain } from "electron";
+import { app, Menu, Tray, Notification, nativeImage, shell, dialog, clipboard, ipcMain, powerMonitor } from "electron";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,6 +16,7 @@ import path from "node:path";
 import { claudeStartedAt, reopenClaude } from "./claude-desktop";
 import { failureAction, failureKinds, type FailureAction, type FailureKind } from "./failure-model";
 import { readUpdateSeen, readReplacementTries, rememberUpdate, releaseNotesUrl, replacementExhausted, nextReplacementTries, resolveTrayVersion, updateNotice, TrayReplacement, REPLACEMENT_LIMIT, type ReplacementTries, type RouterUpdate, type UpdateSeen, type UpdateNotice } from "./update-model";
+import { watchSleep } from "./host-sleep";
 import { handleScheme, ORIGIN, registerScheme } from "./protocol";
 import { parseJsonOutput, repairDetails, restartStillOwed, shouldNotifyDown, tailLines, trayState, type Action, type ActionResult, type AppState, type Busy, type DirectOutput, type Doctor, type RepairOutput } from "./status-model";
 import { mainWindow, openWindow, sendToWindow, windowVisible, type Bounds } from "./window";
@@ -63,8 +64,19 @@ const POLL_MS = 5000;
  * version on every poll and replaced itself about every two seconds (Discord report). The
  * package.json beside the tray's dist/ is the one build-npm writes the published version into; a
  * checkout keeps it in packages/app; a packaged build carries it in its bundle and needs no help.
+ *
+ * Read once, at start: the code in memory is the version this tray runs. An npm install over the
+ * same folder rewrites package.json under a running tray, and a fresh read then claimed the new
+ * version, so the old tray never relaunched (0.12.49 left a Dec 4 tray running without its
+ * suspend hook, 2026-12-08).
  */
+let startVersion: string | null = null;
 function trayVersion(): string {
+  startVersion ??= readTrayVersion();
+  return startVersion;
+}
+
+function readTrayVersion(): string {
   let beside: string | null = null;
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")) as { version?: unknown };
@@ -1233,7 +1245,9 @@ async function reconcileRouter(s: Status): Promise<void> {
   if (Notification.isSupported()) new Notification({ title: L.updatedTitle(trayVersion()), body: L.updatedRestarting(from), icon: notifyIcon() }).show();
   const outputs: string[] = [];
   if (installedElsewhere || runningElsewhere) outputs.push(await runCli(["install"]));
-  outputs.push(await runCli(["restart"]));
+  // `--force`: an update does not wait (up to 30 min, with nothing on screen) for Antigravity agent
+  // turns, as the installer's own restart does not; only the `clauderipple restart` command waits.
+  outputs.push(await runCli(["restart", "--force"]));
   const out = outputs.join("\n\n");
   if (failedOutput(out)) await showFailure(L.updatedFailed, out);
   void poll();
@@ -1812,7 +1826,8 @@ async function showOutput(output: string): Promise<void> {
 }
 
 async function restartAfterFailure(): Promise<void> {
-  const out = await runCli(["restart"]);
+  // A recovery step after a failed update or start: not held up by Antigravity agent turns (see reconcileRouter).
+  const out = await runCli(["restart", "--force"]);
   void poll();
   if (failedOutput(out)) await showFailure(L.updatedFailed, out);
   else await dialog.showMessageBox({ type: "info", title: DIALOG_TITLE, message: L.routerRestarted });
@@ -1925,7 +1940,9 @@ function render(): void {
       : [
           {
             label: s ? L.restartRouter : L.startRouter,
-            click: async () => void dialog.showMessageBox({ message: s ? await runCli(["restart"]) : await startRouter() }),
+            // `--force`: the answer appears only when the CLI ends, so a wait for Antigravity agent turns
+            // (up to 30 min) would leave the click without any reaction; the menu restarts now.
+            click: async () => void dialog.showMessageBox({ message: s ? await runCli(["restart", "--force"]) : await startRouter() }),
           } as Electron.MenuItemConstructorOptions,
         ]),
     // Only offered while a ChatGPT provider has no usable credentials (own login or a reused Codex CLI login).
@@ -1976,6 +1993,7 @@ app.on("activate", () => {
 });
 
 app.whenReady().then(async () => {
+  trayVersion(); // fix the version this process runs before any install can rewrite package.json
   L = STRINGS[uiLang()];
   handleScheme(uiRoot(), adminUrl);
   wireBridge();
@@ -1987,6 +2005,8 @@ app.whenReady().then(async () => {
   tray = new Tray(icon("down"));
   tray.on("click", () => tray?.popUpContextMenu());
   render();
+  // A closed lid is a sleep the person chose: the phone host drops its "PC disconnected" watch first.
+  watchSleep(powerMonitor);
   // First-run default and migration from bare Electron both use the npm tray's LaunchAgent. It runs
   // the CLI, so the icon is drawn first and the menu's checkbox follows when it answers.
   void initializeLoginItem().then(render, (error: unknown) => console.error(`ClaudeRipple login item initialization failed: ${error}`));

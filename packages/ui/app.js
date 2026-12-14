@@ -47,9 +47,23 @@ function toast(message, isError, raw) {
 
 // Baselines are indexed by the revision carried through JSON clones used by save handlers.
 const configSnapshots = new Map();
-async function api(path, opts) {
-  const res = await fetch(path, opts);
-  const text = await res.text();
+// `opts.timeoutMs` is a deadline over the whole read (headers and body): past it the read is aborted
+// and rejects like a failed one, so a response that never finishes cannot hold a caller's in-flight count.
+async function api(path, options) {
+  const { timeoutMs, ...opts } = options || {};
+  const abort = timeoutMs ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : 0;
+  let res;
+  let text;
+  try {
+    res = await fetch(path, abort ? { ...opts, signal: abort.signal } : opts);
+    text = await res.text();
+  } catch (error) {
+    if (abort && abort.signal.aborted) throw new Error(`No answer within ${Math.round(timeoutMs / 1000)} seconds`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   let body;
   try { body = text ? JSON.parse(text) : {}; } catch { body = { raw: text }; }
   if (!res.ok) {
@@ -145,7 +159,7 @@ function providerLabel(name, provider = currentConfig && currentConfig.providers
  * ("Claude", "ChatGPT", "Gemini"), else a placeholder key ("provider") gives way to its host. The key
  * itself is the last resort: it is a slug the user may never have chosen.
  */
-const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok" };
+const PROVIDER_TYPE_TITLES = { anthropic: "Claude", chatgpt: "ChatGPT", google: "Gemini", grok: "Grok", "command-code": "Command Code", "antigravity-cli": "Antigravity agent" };
 function providerTitle(name, provider) {
   const label = provider && typeof provider.label === "string" && provider.label.trim();
   if (label) return label;
@@ -162,7 +176,7 @@ function providerTitle(name, provider) {
  * providerColor): a known vendor keeps its own, any other a fixed pick from a palette with no status
  * red, green or amber in it, so a dot is never read as a result.
  */
-const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "xai-grok": "#a8a29e" };
+const PROVIDER_HUES = { anthropic: "#d97757", chatgpt: "#10a37f", google: "#4285f4", deepseek: "#4d6bfe", "opencode-go": "#9333ea", "opencode-zen": "#9333ea", minimax: "#e5484d", grok: "#a8a29e", "command-code": "#f97316", "xai-grok": "#a8a29e" };
 const PROVIDER_PALETTE = ["#0891b2", "#db2777", "#7c3aed", "#0d9488", "#c026d3", "#4f46e5", "#0284c7", "#be185d"];
 function providerHue(name, provider) {
   const known = PROVIDER_HUES[name] || (provider && (PROVIDER_HUES[provider.preset] || PROVIDER_HUES[provider.type]));
@@ -225,18 +239,32 @@ function isTargetProvider(provider) {
   if (provider.type !== "anthropic") return true;
   return provider.auth === "api-key" ? provider.accountPool !== true : provider.accountPool === true && provider.auth === "claude-code";
 }
+// The Antigravity agent's Orchestrator models (`agy-gemini-pro-orchestrator`, `-neon`, `-argon`) are
+// not offered, saved in the config or not (router model-policy.ts `isOrchestratorModel`, same rule).
+function isOrchestratorModel(id) {
+  const bare = String(id).slice(String(id).indexOf(":") + 1).replace(/@[a-z]+$/i, "").toLowerCase();
+  return bare.startsWith("agy-") && /(^|-)orchestrator(-|$)/.test(bare.slice(4));
+}
 function groupedModels(config) {
   const groups = [];
   for (const [name, provider] of Object.entries(config.providers || {})) {
     // A Claude API key serves its `<model>-<provider>` workers only: a bare Claude id picked here
     // would run on the app's own sign-in instead (targets.ts `bareOwners`).
     if (!isTargetProvider(provider) || (provider.type === "anthropic" && provider.auth === "api-key")) continue;
-    let models = modelsOf(provider);
+    let models = modelsOf(provider).filter((model) => !isOrchestratorModel(model.id));
     if (!models.length && provider.type === "chatgpt") models = CHATGPT_MODELS;
     if (models.length) groups.push({ name, provider, models });
   }
   return groups;
 }
+// The Antigravity agent answers the main session's and subagents' turns, but it is an agent, not a
+// completion model: the router declines Claude Code's side requests (titles, suggestions, search, the
+// classifier) for it. Its models are offered wherever a session or worker model is chosen, and
+// nowhere a side request's model is (the smallFast slot, the classifier, the web search backend).
+function isAgentProvider(provider) { return Boolean(provider) && provider.type === "antigravity-cli"; }
+function sessionModelGroups(config) { return groupedModels(config); }
+function sideModelGroups(config) { return groupedModels(config).filter((group) => !isAgentProvider(group.provider)); }
+function slotModelGroups(groups, slot) { return slot === "smallFast" ? groups.filter((group) => !isAgentProvider(group.provider)) : groups; }
 function presetById(id) { return presets.find((preset) => preset.id === id); }
 function modelEffortLevels(provider, model) {
   const entry = modelsOf(provider).find((item) => item.id === model);
@@ -253,6 +281,8 @@ function fallbackEffortLevels(provider, model) {
   if (provider.type === "chatgpt") return CHATGPT_ULTRA_MODELS.has(model) ? [...CHATGPT_EFFORT_LEVELS, "ultra"] : [...CHATGPT_EFFORT_LEVELS];
   // What the router's grok adapter sends a model the proxy's listing has not described.
   if (provider.type === "grok") return ["low", "medium", "high", "xhigh"];
+  // agy's thought levels, for a model the probe saved without its own.
+  if (provider.type === "antigravity-cli") return ["low", "medium", "high", "xhigh"];
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "openai-compatible") return provider.caps && provider.caps.reasoning === "effort" && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : [];
   return provider.caps && Array.isArray(provider.caps.effortLevels) ? provider.caps.effortLevels : (preset && preset.effortLevels) || [];
@@ -609,6 +639,16 @@ function limitsAccountNamed(entry, account) {
   return Boolean(label && !LIMITS_PLACEHOLDER.test(label));
 }
 
+function quotaCreditsText(credits) {
+  if (!credits) return "";
+  if (credits.unlimited === true) return t("quota.creditsUnlimited");
+  const raw = credits.balance;
+  if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) return "";
+  const balance = Number(raw);
+  if (!Number.isFinite(balance) || (balance === 0 && credits.has_credits !== true)) return "";
+  return t("quota.creditsBalance", { balance: balance.toLocaleString(CURRENT_LANG, { maximumFractionDigits: 2 }) });
+}
+
 /**
  * One account: its name with its state beside it, then a line per window. `credential` is the pool's entry
  * for the same account, so a cooldown or a rejected sign-in sits on the account's own row rather than in a
@@ -634,15 +674,17 @@ function limitsAccountRow(entry, account, now, credential) {
   const named = limitsAccountNamed(entry, account);
   const name = named ? limitsAccountName(entry, account) : "";
   const windows = (account.windows || []).map(limitsUsageWindow).filter(Boolean);
+  const credits = account.paused || account.state === "paused" || account.state === "needs-login" ? "" : quotaCreditsText(account.quota?.credits);
   // One gauge per window the router reported; a window it did not report has no gauge, and an account with none has none.
   // A nameless row's gauges are named by their provider, so a screen reader still hears whose they are.
   const gauges = windows.map((window, index) => limitsWindowRow(limitsWindowName(windows, index), window, now, name || entry.title || ""));
   // An account with no figures says why only when no state above already does ("paused" needs no "no usage yet" after it).
   const empty = !gauges.length && !stated ? el("span", { class: "limits-empty", text: fetched }) : null;
   return el("div", { class: named ? "limits-account" : "limits-account unnamed" }, [
-    named || badges.length ? el("div", { class: "limits-account-head" }, [
+    named || badges.length || credits ? el("div", { class: "limits-account-head" }, [
       named ? el("strong", { text: name, title: `${name} · ${fetched}` }) : null,
       badges.length ? el("div", { class: "limits-badges" }, badges) : null,
+      credits ? el("span", { class: "limits-credits", text: credits }) : null,
     ]) : null,
     gauges.length ? el("div", { class: "limits-windows", ...(named ? {} : { title: fetched }) }, gauges) : empty,
   ]);
@@ -1403,6 +1445,9 @@ function providerConnection(name) {
     if (state.auth === "bad-key") return { level: "bad", text: t("providerStatus.keyNeeded") };
     return { level: "bad", text: t("providerStatus.disconnected") };
   }
+  // The router's own check is still running (an ACP provider's first probe after a restart, or a
+  // result past its TTL): neither connected nor disconnected yet.
+  if (live && live.checking) return { level: "warn", text: t("providerStatus.checking") };
   if (live) return live.reachable ? { level: "ok", text: t("providerStatus.connected") } : { level: "bad", text: t("providerStatus.disconnected") };
   if (state) return { level: "bad", text: t("providerStatus.disconnected") };
   return { level: "warn", text: t("providerStatus.checking") };
@@ -1497,6 +1542,10 @@ function renderClients() {
   // only the rows after the switch are rebuilt.
   const pickerGroup = $("#client-picker-rows");
   while (pickerGroup.children.length > 1) pickerGroup.lastElementChild.remove();
+  // A router on a computer that has never had the desktop app (a headless server whose app runs on
+  // another machine): the switch stays usable, since the check is a guess, but the reason it will not
+  // work here is named where the person looks, and so is what to use instead (#183).
+  if (picker.desktopPresent === false) pickerGroup.append(el("div", { class: "cell-note", text: t("picker.noDesktop") }));
   if (picker.enabled) {
     pickerGroup.append(
       el("div", { class: "cell-note", text: t("picker.models", { count: names.length, names: names.join(", ") || "—" }) }),
@@ -1560,7 +1609,8 @@ function renderClientPickerModels(enabled) {
   if (!enabled) return;
   const box = $("#client-picker-models");
   const checked = new Set(((currentConfig.cli && currentConfig.cli.extraModels) || []).map((item) => item.model));
-  const groups = groupedModels(currentConfig);
+  // What this picker adds is chosen as the session's model.
+  const groups = sessionModelGroups(currentConfig);
   const key = JSON.stringify([
     [...checked].sort(),
     groups.map((group) => [group.name, providerDisplayName(group.name, group.provider), group.models.map((model) => [
@@ -1768,7 +1818,9 @@ function renderModelSlots() {
   const nodes = MODEL_SLOTS.map((slot) => {
     const select = el("select", {});
     select.appendChild(el("option", { value: "", text: t("slots.slotDefault") }));
-    for (const group of groups) for (const model of group.models) {
+    // `smallFast` answers Claude Code's side requests, which an agent's model could only decline.
+    const slotGroups = slotModelGroups(groups, slot);
+    for (const group of slotGroups) for (const model of group.models) {
       const option = el("option", { value: model.id, text: `${labelOf(model)} · ${providerDisplayName(group.name, group.provider)}` });
       if (chosen[slot] === model.id) option.selected = true;
       // `smallFast` is what a WebSearch runs on, so an inability to search is fatal there and
@@ -1779,8 +1831,10 @@ function renderModelSlots() {
       }
       select.appendChild(option);
     }
-    // A model the config names but no provider offers any more would otherwise vanish silently.
-    if (chosen[slot] && !allKnownModelIds(currentConfig).has(chosen[slot])) {
+    // A model the config names but no provider offers any more — or not in this slot — would
+    // otherwise vanish silently while it stays saved.
+    const offered = slotGroups.some((group) => group.models.some((model) => model.id === chosen[slot]));
+    if (chosen[slot] && !offered) {
       const orphan = el("option", { value: chosen[slot], text: `${chosen[slot]} (?)` });
       orphan.selected = true;
       select.appendChild(orphan);
@@ -1809,7 +1863,8 @@ function renderWebSearchSlot() {
     select.appendChild(native);
   }
   let found = false;
-  for (const group of groupedModels(currentConfig)) for (const model of group.models) {
+  // A search is one of Claude Code's side requests, which an agent's model declines.
+  for (const group of sideModelGroups(currentConfig)) for (const model of group.models) {
     if (providerCannotSearch(group.name, model.id)) continue;
     // A Claude account searches on its own when routed to, but `serveWebSearch` has no backend for
     // that provider kind: named here, the search would quietly fall back to `smallFast`.
@@ -1919,7 +1974,8 @@ const CLASSIFIER_REFUSES_STAGE2 = new Set(["claude-sonnet-5-5", "claude-opus-5-5
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
 function classifierGroups(config) {
-  const groups = groupedModels(config);
+  // The classifier is one of Claude Code's own side requests, which an agent's model declines.
+  const groups = sideModelGroups(config);
   for (const [name, provider] of Object.entries(config.providers || {})) {
     if (provider.type !== "anthropic" || !isTargetProvider(provider) || modelsOf(provider).length) continue;
     groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: labelOf(model) })) });
@@ -2802,7 +2858,8 @@ function claudeSelect(selected) {
 function targetSelect(route) {
   const select = el("select", {});
   select.appendChild(selectOption("", t("slots.passthrough")));
-  for (const group of groupedModels(currentConfig)) {
+  // A link answers every turn of its Claude model, the main session's included.
+  for (const group of sessionModelGroups(currentConfig)) {
     const optgroup = el("optgroup", { label: providerDisplayName(group.name, group.provider) });
     for (const model of group.models) optgroup.appendChild(selectOption(JSON.stringify([group.name, model.id]), labelOf(model)));
     select.appendChild(optgroup);
@@ -3087,6 +3144,12 @@ async function saveSlots() {
 
 // ---- Providers ----------------------------------------------------------------------
 
+function probeErrorText(result) {
+  if (result.errorCode === "agy_missing") return t("providers.googleAcpMissing");
+  if (result.errorCode === "agy_login") return t("providers.googleAcpLogin");
+  return result.error;
+}
+
 async function probeProvider(name, provider, onComplete) {
   probeStates.set(name, { pending: true });
   renderHealthProviders();
@@ -3097,8 +3160,12 @@ async function probeProvider(name, provider, onComplete) {
       : provider.type === "google"
       // The name says whose catalogue to read: an Antigravity provider learns its models from its own.
       ? { type: "google", auth: provider.auth, name, ...(provider.apiKey ? { apiKey: provider.apiKey } : {}), ...(provider.url ? { url: provider.url } : {}) }
+      : provider.type === "command-code"
+      ? { type: "command-code", name, ...(provider.transport ? { transport: provider.transport } : {}), ...(provider.url ? { url: provider.url } : {}) }
       : provider.type === "grok"
       ? { type: "grok", ...Object.fromEntries(["home", "cli", "url", "clientVersion"].filter((key) => provider[key]).map((key) => [key, provider[key]])) }
+      : provider.type === "antigravity-cli"
+      ? { type: "antigravity-cli", ...(provider.cli ? { cli: provider.cli } : {}) }
       : {
         type: provider.type,
         url: provider.url,
@@ -3120,6 +3187,7 @@ async function probeProvider(name, provider, onComplete) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+    if (result.errorCode) result.error = probeErrorText(result);
     probeStates.set(name, { ...result, at: Date.now() });
     onComplete && onComplete(result);
     return result;
@@ -3229,8 +3297,10 @@ let providerDetailGeneration = 0;
 function providerKind(name, provider) {
   const preset = provider.preset && presetById(provider.preset);
   if (provider.type === "chatgpt") return t("providers.chatgpt");
-  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
+  if (provider.type === "google") return `${t("providers.google")} · ${provider.auth === "antigravity-acp" ? t("providers.googleAcpRetired") : provider.auth === "antigravity" ? t("providers.googleAntigravity") : t("providers.apiKey")}`;
   if (provider.type === "grok") return t("providers.grok");
+  if (provider.type === "antigravity-cli") return t("providers.agyAgent");
+  if (provider.type === "command-code") return provider.transport === "cli" ? t("providers.commandCodeKindCli") : provider.transport === "api" ? t("providers.commandCodeKindApi") : t("providers.commandCodeKindProvider");
   if (provider.type === "anthropic") return provider.auth === "claude-code"
     ? `${t("providers.anthropic")} · ${provider.accountPool ? t("providers.rotationOn") : t("providers.rotationOff")}`
     : `${t("providers.anthropic")} · ${t("providers.apiKey")}`;
@@ -3404,7 +3474,11 @@ function providerOverview(name, provider) {
     // The kind is already under the page title; this line is only the verdict and what to do about it.
     providerFact(t("health.connection"), [
       providerState(name, provider),
-      state && !state.ok && state.error ? el("span", { class: "cell-sub bad-text", text: shortError(state.error), title: state.error }) : null,
+      state && !state.ok && (state.errorCode || state.error) ? el("span", {
+        class: "cell-sub bad-text",
+        text: provider.type === "command-code" && state.errorCode ? commandCodeErrorText(state) : shortError(state.error),
+        title: state.error || "",
+      }) : null,
       live && live.needsLogin && provider.type === "chatgpt" ? el("div", { class: "cell-actions" }, [chatgptLoginButton(renderProviderDetail)]) : null,
     ]),
     used ? providerFact(t("providers.usedBy"), [
@@ -3527,7 +3601,10 @@ function accountPoolActions(account, patch) {
   };
   if (!account.external) add(t(account.preferred ? "providers.preferClear" : "providers.preferAction"), { preferred: !account.preferred });
   add(t(account.paused ? "providers.chatgptResume" : "providers.chatgptPause"), { paused: !account.paused });
-  if (!account.external && (account.state === "cooling" || account.cooldownSeconds > 0)) add(t("providers.chatgptClearCooldown"), { clearCooldown: true });
+  // An account the owner's usage cap holds has nothing refused to end: "use now" would only be undone by
+  // the same cap, so its way out is changing or clearing the cap. A backend refusal beside a cap keeps the action.
+  const heldByCapOnly = Boolean(account.capRest) && !(account.restSeconds > 0);
+  if (!account.external && !heldByCapOnly && (account.state === "cooling" || account.cooldownSeconds > 0)) add(t("providers.chatgptClearCooldown"), { clearCooldown: true });
   return actions;
 }
 
@@ -3600,11 +3677,13 @@ function renderClaudeAccountRows(target, data, name, generation) {
   for (const account of stored) {
     const unavailable = account.needsReauth || account.expiresAt <= Date.now();
     const rename = el("button", { class: "btn secondary compact", type: "button", text: t("common.edit") });
-    rename.addEventListener("click", async () => {
-      const label = prompt(t("providers.anthropicRenamePrompt"), account.label);
-      if (!label || !label.trim() || label.trim() === account.label) return;
-      try { await api(`/api/claude-accounts/${encodeURIComponent(account.id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ label }) }); await refreshClaudeAccountPanel(name); }
-      catch (error) { toast(t("common.actionFailed"), true, error.message); }
+    rename.addEventListener("click", () => openAccountEdit(target, name, "label", account.id, account.label));
+    const renameEditor = accountRenameEditor(target, name, account, async (label, applied) => {
+      try { await api(`/api/claude-accounts/${encodeURIComponent(account.id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ label }) }); }
+      catch (error) { toast(t("common.actionFailed"), true, error.message); return false; }
+      applied();
+      await refreshClaudeAccountPanel(name);
+      return true;
     });
     const remove = el("button", { class: "btn danger compact", type: "button", text: t("common.remove") });
     remove.addEventListener("click", async () => {
@@ -3624,13 +3703,13 @@ function renderClaudeAccountRows(target, data, name, generation) {
     rows.push(el("article", { class: "cell account-card" }, [
       el("div", { class: "cell-text account-card-copy" }, [
         el("strong", { text: claudeAccountLabel(account) }), account.email && account.email !== account.label ? el("span", { class: "small", text: account.email }) : null, claudeQuotaNode(account),
-        el("div", { class: "account-card-actions" }, actions),
+        renameEditor || el("div", { class: "account-card-actions" }, actions),
       ]),
       el("div", { class: "account-card-badges" }, accountPoolBadges({ ...account, state: account.state || (unavailable ? "needs-login" : "ready"), preferred: account.preferred || (choosable && account.id === leader) })),
     ]));
     if (currentRow && rows.length === 1 && preferredIndex >= 0) rows.push(currentRow);
   }
-  target.replaceChildren(...(rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.anthropicNoAccounts") })]));
+  setAccountRows(target, rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.anthropicNoAccounts") })]);
   const preferNote = $("#claude-account-prefer");
   if (preferNote) preferNote.hidden = !choosable;
   const count = (data.current ? 1 : 0) + stored.length;
@@ -3644,13 +3723,190 @@ function renderClaudeAccountRows(target, data, name, generation) {
  * without reopening the tab; an unchanged answer is not redrawn, so a button under the pointer stays.
  */
 const accountRowsDrawn = new WeakMap();
+/** How each list was last drawn, so a row's editor opening or closing redraws at once from the same answer. */
+const accountRowsDraw = new WeakMap();
+/** Which row editors were open when a list was last drawn: an editor that has closed is drawn away even when the answer is the same. */
+const accountRowsEdits = new WeakMap();
 function drawAccountRows(target, data, draw) {
   const json = JSON.stringify(data);
-  if (accountRowsDrawn.get(target) === json) return;
+  if (accountRowsDrawn.get(target) === json && accountRowsEdits.get(target) === openAccountEditsKey()) return;
   accountRowsDrawn.set(target, json);
+  accountRowsDraw.set(target, draw);
+  paintAccountRows(target, draw);
+}
+function redrawAccountRows(target) {
+  const draw = accountRowsDraw.get(target);
+  if (draw) paintAccountRows(target, draw);
+}
+/** Draws a list. An open row editor is kept as it is (see `setAccountRows`); one just opened takes the cursor, selecting what is there. */
+function paintAccountRows(target, draw) {
+  const active = document.activeElement;
+  const typing = active && active.classList && active.classList.contains("account-inline-input") && target.contains(active) && active.parentNode ? active.parentNode.accountEdit : null;
+  accountRowsEdits.set(target, openAccountEditsKey());
   draw();
+  const opening = [...accountEdits.values()].find((edit) => edit.focus && edit.node && target.contains(edit.node));
+  const edit = opening || typing;
+  const input = edit && edit.node ? edit.node.querySelector(".account-inline-input") : null;
+  if (!input) return;
+  if (opening) { opening.focus = false; input.focus(); input.select(); return; }
+  // Only a row that had to be built again (its list changed order) loses the cursor; it goes back at the end.
+  if (document.activeElement === input) return;
+  input.focus();
+  try { const end = input.value.length; input.setSelectionRange(end, end); } catch { /* a number box has no selection to set */ }
+}
+
+/**
+ * Puts the rows just built into a list. A row whose editor is open keeps the editor element it already
+ * has, and so its cursor, an input method's unfinished text and a request still running: the list is drawn
+ * again every ten seconds and a cooldown counting down is a changed answer, and a new input element would
+ * move the cursor and cut a Korean syllable in the middle. The rest of that row (name, quota, badges) is
+ * updated around the editor. Every other row is replaced by its new one.
+ */
+function setAccountRows(target, rows) {
+  const desired = rows.map((row) => {
+    const fresh = row.querySelector ? row.querySelector(".account-inline-edit") : null;
+    const edit = fresh && fresh.accountEdit;
+    if (!edit) return row;
+    const live = edit.node;
+    if (!live || live === fresh || !target.contains(live)) { edit.node = fresh; return row; }
+    const copy = live.parentNode;
+    const liveRow = copy.parentNode;
+    for (const child of [...copy.childNodes]) if (child !== live) child.remove();
+    for (const child of [...fresh.parentNode.childNodes]) if (child !== fresh) copy.insertBefore(child, live);
+    const badges = liveRow.querySelector(".account-card-badges");
+    const freshBadges = row.querySelector(".account-card-badges");
+    if (badges && freshBadges) badges.replaceWith(freshBadges);
+    liveRow.className = row.className;
+    live.refreshAccountEditor(fresh.accountEditorOptions);
+    return liveRow;
+  });
+  const wanted = new Set(desired);
+  for (const child of [...target.children]) if (!wanted.has(child)) child.remove();
+  // The row that holds the focus is never taken out and put back (a browser drops the focus, the selection
+  // and an input method's unfinished text from a node that is moved): the other rows are placed around it.
+  const held = desired.findIndex((row) => row.parentNode === target && row.contains(document.activeElement));
+  if (held < 0) {
+    desired.forEach((row, index) => {
+      const current = target.children[index];
+      if (current !== row) target.insertBefore(row, current || null);
+    });
+    return;
+  }
+  // Each row goes directly before the one placed after it (backwards), or directly after the one before it (forwards).
+  for (let index = held - 1; index >= 0; index--) {
+    if (desired[index].nextSibling !== desired[index + 1]) target.insertBefore(desired[index], desired[index + 1]);
+  }
+  for (let index = held + 1; index < desired.length; index++) {
+    if (desired[index - 1].nextSibling !== desired[index]) target.insertBefore(desired[index], desired[index - 1].nextSibling);
+  }
+}
+
+/**
+ * The account rows being edited in place, one per field of one account: `{provider, kind, id, text, focus, node}`,
+ * where `kind` is "cap" (a ChatGPT account's usage cap) or "label" (its display name), `text` is what has been
+ * typed, `focus` asks for the cursor once and `node` is the editor element on the page. They live here, not in
+ * the row, because the open list is fetched again every ten seconds and a cooldown counting down is a changed
+ * answer; and they are separate so that saving or cancelling one account's never discards another's draft.
+ * The dashboard also runs inside the desktop app, which has no browser input dialog, so a row never asks for one.
+ */
+const accountEdits = new Map();
+const accountEditKey = (provider, kind, id) => `${provider}\u0000${kind}\u0000${id}`;
+const openAccountEditsKey = () => [...accountEdits.keys()].join("\u0001");
+function accountEditOf(provider, kind, id) {
+  return accountEdits.get(accountEditKey(provider, kind, id)) || null;
+}
+function openAccountEdit(target, provider, kind, id, text) {
+  accountEdits.set(accountEditKey(provider, kind, id), { provider, kind, id, text, focus: true, node: null });
+  redrawAccountRows(target);
+}
+/**
+ * Ends one edit, unless the same field has been opened again since (a request's answer must not close that one).
+ * A saved edit (its answer arrived) also stays open when text was typed after Save was pressed: that text was
+ * not what was saved, and closing would discard it. Cancel (`force`) always ends it.
+ */
+function endAccountEdit(edit, force = false) {
+  const key = accountEditKey(edit.provider, edit.kind, edit.id);
+  if (accountEdits.get(key) !== edit) return;
+  if (!force && edit.saved !== undefined && edit.text.trim() !== edit.saved) return;
+  accountEdits.delete(key);
+}
+function closeAccountEdit(target, edit) {
+  endAccountEdit(edit, true);
+  redrawAccountRows(target);
+}
+/**
+ * A row's rename box while it is open, else null. `rename(label, applied)` makes the request and returns
+ * true when it was taken, after calling `applied` and before the list is drawn again from the answer.
+ */
+function accountRenameEditor(target, provider, account, rename) {
+  const edit = accountEditOf(provider, "label", account.id);
+  if (!edit) return null;
+  return inlineAccountEditor({
+    edit,
+    label: t("providers.anthropicRenamePrompt"),
+    save: async (label) => {
+      if (label === account.label) { closeAccountEdit(target, edit); return; }
+      await rename(label, () => endAccountEdit(edit));
+    },
+    cancel: () => closeAccountEdit(target, edit),
+  });
+}
+
+/**
+ * What a row shows in place of its buttons while one of its fields is edited: the field, Save, Clear
+ * when there is something to clear, and Cancel. Enter saves and Escape cancels (not while an input
+ * method is still composing, which uses Enter to commit its text). The field starts from, and keeps
+ * writing to, `edit.text`. The element is kept across redraws (`setAccountRows`), which hand a newer
+ * `options` to `refreshAccountEditor` so that what it acts on is the row as it is now.
+ * @param {{edit: {text: string}, label: string, number?: boolean, check?: (text: string) => string,
+ *   save: (text: string) => Promise<unknown>, clear?: () => Promise<unknown>, clearText?: string, cancel: () => void}} options
+ */
+function inlineAccountEditor(options) {
+  const { edit } = options;
+  const input = el("input", { class: "account-inline-input", type: options.number ? "number" : "text", "aria-label": options.label, autocomplete: "off", ...(options.number ? { min: "1", max: "99", step: "1", inputmode: "numeric" } : { maxlength: "80" }) });
+  input.value = edit.text;
+  const message = el("span", { class: "small bad-text account-inline-message", role: "alert" });
+  const save = el("button", { class: "btn compact", type: "button", text: t("common.save") });
+  const clear = options.clear ? el("button", { class: "btn secondary compact", type: "button", text: options.clearText }) : null;
+  const cancel = el("button", { class: "btn secondary compact", type: "button", text: t("common.cancel") });
+  let busy = false;
+  const sync = () => {
+    save.disabled = busy || !input.value.trim();
+    if (clear) clear.disabled = busy;
+  };
+  sync();
+  // The element stays through the redraws a request's answer causes, so it holds still until the request ends.
+  const run = async (action) => {
+    if (busy) return;
+    busy = true; sync();
+    try { await action(); } finally { busy = false; sync(); }
+  };
+  const submit = () => {
+    const problem = options.check ? options.check(input.value) : "";
+    message.textContent = problem;
+    if (problem) { input.focus(); return; }
+    // What is being saved, so that text typed while the request is in flight is told apart from it (`endAccountEdit`).
+    edit.saved = input.value.trim();
+    void run(() => options.save(edit.saved));
+  };
+  input.addEventListener("input", () => { edit.text = input.value; message.textContent = ""; sync(); });
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter") { event.preventDefault(); if (!save.disabled) submit(); }
+    else if (event.key === "Escape") { event.preventDefault(); options.cancel(); }
+  });
+  save.addEventListener("click", submit);
+  if (clear) clear.addEventListener("click", () => { if (options.clear) { edit.saved = undefined; void run(options.clear); } });
+  cancel.addEventListener("click", () => options.cancel());
+  const group = el("div", { class: "account-inline-edit", role: "group", "aria-label": options.label }, [input, save, clear, cancel, message]);
+  group.accountEdit = edit;
+  group.accountEditorOptions = options;
+  group.refreshAccountEditor = (next) => { options = next; };
+  return group;
 }
 function accountRowsFailed(target, error) {
+  // A failed poll is no news about the rows: with an editor open they, the editor and its pending request stay as they are.
+  if ([...accountEdits.values()].some((edit) => edit.node && target.contains(edit.node))) return;
   accountRowsDrawn.delete(target);
   target.replaceChildren(el("div", { class: "bad-text small", text: error.message }));
 }
@@ -3775,15 +4031,20 @@ function chatgptStateBadge(account) {
   if (account.paused || account.state === "paused") return el("span", { class: "badge", text: t("providers.chatgptPaused") });
   if (account.state === "needs-login" || account.state === "quarantined") return el("span", { class: "badge bad", text: t("providers.anthropicReauth") });
   if (account.state === "needs-verification") return el("span", { class: "badge warn", text: t("providers.googleVerifyNeeded") });
+  // An account resting at its own usage cap says so, rather than looking refused by the backend.
+  if (account.state === "cooling" && account.capRest) return el("span", { class: "badge warn", text: t("providers.chatgptCapBadge", { duration: durationText(account.cooldownSeconds) }) });
   if (account.state === "cooling") return el("span", { class: "badge warn", text: t("pool.coolingFor", { duration: durationText(account.cooldownSeconds) }) });
   return el("span", { class: account.inUse ? "badge ok in-use" : "badge ok", text: account.inUse ? t("providers.chatgptInUse") : t("providers.chatgptStandby") });
 }
 
-async function patchChatgptAccount(name, id, change) {
+/** True once the router has taken the change; `applied` runs just before the list is drawn again from the router's answer. */
+async function patchChatgptAccount(name, id, change, applied) {
   try {
     await api(`/api/chatgpt-accounts/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(change) });
-    await refreshChatgptAccountPanel(name);
-  } catch (error) { toast(t("common.actionFailed"), true, error.message); }
+  } catch (error) { toast(t("common.actionFailed"), true, error.message); return false; }
+  if (applied) applied();
+  await refreshChatgptAccountPanel(name);
+  return true;
 }
 
 function renderChatgptAccountRows(target, data, name, generation) {
@@ -3805,35 +4066,59 @@ function renderChatgptAccountRows(target, data, name, generation) {
     if (own) {
       actions.push(...accountPoolActions(account, (change) => patchChatgptAccount(name, account.id, change)));
       const rename = el("button", { class: "btn secondary compact", type: "button", text: t("common.edit") });
-      rename.addEventListener("click", () => {
-        const label = prompt(t("providers.anthropicRenamePrompt"), account.label);
-        if (!label || !label.trim() || label.trim() === account.label) return;
-        void patchChatgptAccount(name, account.id, { label });
-      });
+      rename.addEventListener("click", () => openAccountEdit(target, name, "label", account.id, account.label));
       const remove = el("button", { class: "btn danger compact", type: "button", text: t("common.remove") });
       remove.addEventListener("click", async () => {
         if (!confirm(t("providers.chatgptRemoveConfirm", { name: account.label }))) return;
         try { await api(`/api/chatgpt-accounts/${encodeURIComponent(account.id)}`, { method: "DELETE" }); await refreshChatgptAccountPanel(name); }
         catch (error) { toast(t("common.actionFailed"), true, error.message); }
       });
-      actions.push(rename, remove);
+      // One whole percent for both windows, typed in the row; "remove cap" is back to 100%, as before.
+      const cap = el("button", { class: "btn secondary compact", type: "button", text: account.usageCap ? t("providers.chatgptCapEdit", { cap: account.usageCap }) : t("providers.chatgptCapSet") });
+      cap.addEventListener("click", () => openAccountEdit(target, name, "cap", account.id, account.usageCap ? String(account.usageCap) : ""));
+      actions.push(cap, rename, remove);
     }
+    const capEdit = own ? accountEditOf(name, "cap", account.id) : null;
+    // Ends this field's edit only: another account's draft, or this one opened again, is not what was saved.
+    const done = () => endAccountEdit(capEdit);
+    const renameEditor = own ? accountRenameEditor(target, name, account, (label, applied) => patchChatgptAccount(name, account.id, { label }, applied)) : null;
+    const capEditor = capEdit ? inlineAccountEditor({
+      edit: capEdit,
+      label: t("providers.chatgptCapInputLabel"),
+      number: true,
+      check: (text) => { const value = Number(text); return Number.isInteger(value) && value >= 1 && value <= 99 ? "" : t("providers.chatgptCapInvalid"); },
+      save: async (text) => {
+        if (Number(text) === account.usageCap) { closeAccountEdit(target, capEdit); return; }
+        await patchChatgptAccount(name, account.id, { usageCap: Number(text) }, done);
+      },
+      ...(account.usageCap ? { clear: () => patchChatgptAccount(name, account.id, { usageCap: null }, done), clearText: t("providers.chatgptCapClear") } : {}),
+      cancel: () => closeAccountEdit(target, capEdit),
+    }) : null;
     const quota = chatgptQuotaText(account.quota);
+    const credits = quotaCreditsText(account.quota?.credits);
     const detail = [account.email && account.email !== account.label ? account.email : null, account.planType || null].filter(Boolean).join(" · ");
     // How an account added here is kept is said once under the list (chatgptAccountsPanel); a row says only what is its own.
     const help = account.state === "needs-login" || account.state === "quarantined" ? t("providers.chatgptReauthHelp") : own ? "" : t("providers.chatgptCodexHelp");
+    // The cap in force, from the router's own record of the account; while it is the reason the account rests, that reading instead.
+    // The window is named by its length, as the meters name it: a weekly-only plan reports its weekly window first.
+    const capName = (rest) => rest.windowMinutes ? quotaWindowName({ window_minutes: rest.windowMinutes }) : t(rest.window === "weekly" ? "quota.windowWeek" : "quota.window5h");
+    const capText = account.usageCap
+      ? account.capRest ? t("providers.chatgptCapRest", { window: capName(account.capRest), used: Math.round(account.capRest.used), cap: account.usageCap }) : t("providers.chatgptCapLine", { cap: account.usageCap })
+      : "";
     return el("article", { class: `cell account-card${account.inUse ? " current" : ""}` }, [
       el("div", { class: "cell-text account-card-copy" }, [
         el("strong", { text: account.label }),
         detail ? el("span", { class: "small", text: detail }) : null,
         quota ? quotaMeters([account.quota.rate_limits.primary, account.quota.rate_limits.secondary], account.quota.at) : null,
+        credits ? el("span", { class: "small account-credits", text: credits }) : null,
+        capText ? hint(capText) : null,
         help ? hint(help) : null,
-        actions.length ? el("div", { class: "account-card-actions" }, actions) : null,
+        capEditor || renameEditor || (actions.length ? el("div", { class: "account-card-actions" }, actions) : null),
       ]),
       el("div", { class: "account-card-badges" }, accountPoolBadges(account)),
     ]);
   });
-  target.replaceChildren(...(rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.chatgptNoAccounts") })]));
+  setAccountRows(target, rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.chatgptNoAccounts") })]);
   const countNode = $("#chatgpt-account-count");
   if (countNode) countNode.textContent = t("providers.chatgptAccountCount", { count: accounts.length });
 }
@@ -3868,11 +4153,14 @@ async function startGoogleLogin(onChange) {
   }
 }
 
-async function patchGoogleAccount(name, id, change) {
+/** True once the router has taken the change; `applied` runs just before the list is drawn again from the router's answer. */
+async function patchGoogleAccount(name, id, change, applied) {
   try {
     await api(`/api/google-accounts/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(change) });
-    await refreshGoogleAccountPanel(name);
-  } catch (error) { toast(t("common.actionFailed"), true, error.message); }
+  } catch (error) { toast(t("common.actionFailed"), true, error.message); return false; }
+  if (applied) applied();
+  await refreshGoogleAccountPanel(name);
+  return true;
 }
 async function recheckGoogleVerification(name, id) {
   try {
@@ -3919,11 +4207,8 @@ function renderGoogleAccountRows(target, data, name, generation) {
       actions.push(clear);
     }
     const rename = el("button", { class: "btn secondary compact", type: "button", text: t("common.edit") });
-    rename.addEventListener("click", () => {
-      const label = prompt(t("providers.anthropicRenamePrompt"), account.label);
-      if (!label || !label.trim() || label.trim() === account.label) return;
-      void patchGoogleAccount(name, account.id, { label });
-    });
+    rename.addEventListener("click", () => openAccountEdit(target, name, "label", account.id, account.label));
+    const renameEditor = accountRenameEditor(target, name, account, (label, applied) => patchGoogleAccount(name, account.id, { label }, applied));
     const remove = el("button", { class: "btn danger compact", type: "button", text: t("common.remove") });
     remove.addEventListener("click", async () => {
       if (!confirm(t("providers.googleRemoveConfirm", { name: account.label }))) return;
@@ -3938,12 +4223,12 @@ function renderGoogleAccountRows(target, data, name, generation) {
         detail ? el("span", { class: "small", text: detail }) : null,
         // How an account is kept is said once under the list (googleAccountsPanel); a row says only what it needs.
         account.state === "needs-login" || account.state === "quarantined" ? hint(t("providers.chatgptReauthHelp")) : account.state === "needs-verification" ? hint(t("providers.googleVerifyHelp")) : null,
-        el("div", { class: "account-card-actions" }, actions),
+        renameEditor || el("div", { class: "account-card-actions" }, actions),
       ]),
       el("div", { class: "account-card-badges" }, accountPoolBadges(account)),
     ]);
   });
-  target.replaceChildren(...(rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.googleNoAccounts") })]));
+  setAccountRows(target, rows.length ? rows : [el("div", { class: "account-empty", text: t("providers.googleNoAccounts") })]);
   const countNode = $("#google-account-count");
   if (countNode) countNode.textContent = t("providers.chatgptAccountCount", { count: accounts.length });
 }
@@ -3997,6 +4282,7 @@ function chatgptAccountsPanel(name) {
       waiting,
       el("p", { class: "group-footer", text: t("providers.chatgptAccountsSubtitle") }),
       el("p", { class: "group-footer", text: t("providers.chatgptOwnHelp") }),
+      el("p", { class: "group-footer", text: t("providers.chatgptCapHelp") }),
     ]),
   ]);
   queueMicrotask(() => void refreshChatgptAccountPanel(name));
@@ -4547,7 +4833,9 @@ function openProviderChooser() {
     tile(t("providers.anthropic"), t("providers.anthropicHelp"), { kind: "anthropic" }),
     tile(t("providers.chatgpt"), t("providers.chatgptHelp"), { kind: "chatgpt" }),
     tile(t("providers.google"), t("providers.googleHelp"), { kind: "google" }),
+    tile(t("providers.agyAgent"), t("providers.agyAgentHelp"), { kind: "antigravity-cli" }),
     tile(t("providers.grok"), t("providers.grokHelp"), { kind: "grok" }),
+    tile("Command Code", t("providers.commandCodeTile"), { kind: "command-code" }),
   ], null, true);
   const native = presets.filter((preset) => (preset.kind || "anthropic-compatible") === "anthropic-compatible");
   // Claude's own API key is the native provider's API-key mode, offered here beside the other keys.
@@ -4569,6 +4857,7 @@ function modelOverrideFields(model) {
   return {
     ...(Array.isArray(model.effortLevels) ? { effortLevels: [...model.effortLevels] } : {}),
     ...(typeof model.contextWindow === "number" ? { contextWindow: model.contextWindow } : {}),
+    ...(typeof model.maxOutputTokens === "number" ? { maxOutputTokens: model.maxOutputTokens } : {}),
     ...(model.wire ? { wire: model.wire } : {}),
     ...(model.url ? { url: model.url } : {}),
     ...(model.authHeader ? { authHeader: model.authHeader } : {}),
@@ -4576,9 +4865,13 @@ function modelOverrideFields(model) {
 }
 // A provider form holds the per-model fields from when it opened, and has no control for them; a
 // measurement may have landed since. So a model the router already has keeps the router's values.
-function withSavedModelFields(models, saved) {
+function withSavedModelFields(models, saved, refreshedEfforts) {
   const known = new Map(modelsOf(saved).map((model) => [model.id, model]));
-  return models.map((model) => known.has(model.id) ? { ...model, ...modelOverrideFields(known.get(model.id)) } : model);
+  return models.map(model => ({
+    ...model,
+    ...modelOverrideFields(known.get(model.id) || {}),
+    ...(refreshedEfforts?.has(model.id) ? { effortLevels: refreshedEfforts.get(model.id) } : {}),
+  }));
 }
 function modelChecklist(models, checked, options = {}) {
   models = [...models];
@@ -4857,6 +5150,92 @@ function openGrokProviderForm(options) {
   void runProbe();
 }
 
+/**
+ * The Antigravity agent: the official Antigravity CLI's own agent, as a session model or a worker.
+ * Nothing to type: agy keeps its own sign-in. The form checks that agy is there and signed in, lists
+ * the models its agent offers and saves the ticked ones.
+ */
+function openAntigravityCliProviderForm(options) {
+  let formActive = true;
+  const existing = options.provider;
+  const nameInput = el("input", { value: options.name ? providerFormName(options.name, existing) : t("providers.agyAgent"), maxlength: "60" });
+  const result = el("div", { class: "probe-result" });
+  const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
+  // An Orchestrator model saved earlier is not listed (the probe no longer reads it), and a save
+  // keeps it in the file as it was: the config is not edited for it.
+  let foundModels = modelsOf(existing).filter((model) => !isOrchestratorModel(model.id));
+  const initialSelection = new Set(foundModels.map((model) => model.id));
+  let listed = false;
+  const modelArea = el("div", { class: "form-field" });
+  function renderModels(checked) {
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: false }));
+  }
+  renderModels(new Set(initialSelection));
+  async function runProbe() {
+    probeButton.disabled = true;
+    result.textContent = t("providers.checking");
+    try {
+      const response = await api("/api/providers/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "antigravity-cli", ...(existing && existing.cli ? { cli: existing.cli } : {}) }) });
+      if (!formActive) return;
+      const failed = response.auth === "missing" || response.auth === "missing-cli" ? t("providers.agySignInFirst") : t("providers.probeFailed");
+      result.replaceChildren(...[
+        el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
+        response.error ? el("div", { class: "small", text: response.error }) : null,
+      ].filter(Boolean));
+      if (Array.isArray(response.models) && response.models.length) {
+        const ticked = modelArea.querySelector(".model-picker").selected();
+        const tickedIds = ticked.map((model) => model.id);
+        const untouched = tickedIds.length === initialSelection.size && tickedIds.every((id) => initialSelection.has(id));
+        const keep = tickedAfterListing(!existing && !listed && untouched, tickedIds, response.models.map((model) => model.id));
+        listed = true;
+        foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
+        renderModels(keep);
+      }
+    } catch (error) { if (formActive) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
+    finally { if (formActive) probeButton.disabled = false; }
+  }
+  probeButton.addEventListener("click", () => void runProbe());
+  // A session model is chosen in the app's picker: without this box the form saved the models and
+  // none of them reached the picker (2026-12-09, Neon missing after an app restart).
+  const pickerInput = el("input", { type: "checkbox", checked: existing ? modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id)) : true });
+  // agy's own subagents (`invoke_subagent`): off unless ticked; the router refuses them while off (ARCHITECTURE §4d-iii).
+  const nativeInput = el("input", { type: "checkbox", checked: Boolean(existing && existing.nativeSubagents === true) });
+  // The person's Claude skills, offered to agy: on unless saved as false (ARCHITECTURE §4d-iii "Claude skills").
+  const skillsInput = el("input", { type: "checkbox", checked: !(existing && existing.claudeSkills === false) });
+  const form = el("div", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
+    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")),
+    el("div", { class: "form-field" }, [el("span", { text: t("providers.credentials") }), hint(t("providers.agyFormHelp"))]),
+    probeButton, result, modelArea,
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [nativeInput, el("span", { text: t("providers.agyNativeSubagents") })]), el("small", { text: t("providers.agyNativeSubagentsHelp") })]),
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [skillsInput, el("span", { text: t("providers.agyClaudeSkills") })]), el("small", { text: t("providers.agyClaudeSkillsHelp") })]),
+    el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
+    pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
+  ].filter(Boolean));
+  const saveButton = el("button", { class: "btn", type: "button", "data-default-action": "", text: existing ? t("common.save") : t("providers.add") });
+  saveButton.addEventListener("click", async () => {
+    const typedName = nameInput.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    await pickerSaving.catch(() => {});
+    const next = clone(await latestConfig());
+    const providerName = existing ? options.name : uniqueName(typedName, next.providers);
+    const saved = existing && (next.providers[options.name] || existing);
+    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
+    const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => key !== "type" && key !== "models" && key !== "nativeSubagents" && key !== "claudeSkills")) : {};
+    const unlisted = saved ? modelsOf(saved).filter((model) => isOrchestratorModel(model.id)) : [];
+    next.providers[providerName] = { ...kept, type: "antigravity-cli", models: [...checkedModels, ...unlisted], ...(nativeInput.checked ? { nativeSubagents: true } : {}), ...(skillsInput.checked ? {} : { claudeSkills: false }) };
+    applyProviderLabel(next.providers[providerName], providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
+    applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), true);
+    saveButton.disabled = true;
+    try { const out = await configRequest(next); currentConfig = next; selectedProviderName = providerName; providerDetailTab = "overview"; slotsLoaded = false; clientsLoaded = false; providersLoaded = false; closeModal(); await loadProviders(); configSaved(out, t("common.saved")); await offerPickerOn(pickerInput.checked && checkedModels.length > 0); }
+    catch (error) { toast(t("common.saveFailed"), true, error.message); }
+    finally { saveButton.disabled = false; }
+  });
+  form.appendChild(el("div", { class: "actions end" }, [el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }), saveButton]));
+  showModal(form, () => { formActive = false; });
+  void runProbe();
+}
+
 function openGoogleProviderForm(options) {
   let formActive = true;
   const existing = options.provider;
@@ -4865,7 +5244,12 @@ function openGoogleProviderForm(options) {
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
   showKey.addEventListener("click", () => { const show = keyInput.type === "password"; keyInput.type = show ? "text" : "password"; showKey.textContent = show ? t("common.hide") : t("common.show"); });
   const keyField = el("div", { class: "form-field key-field" }, [el("span", { text: t("providers.apiKey") }), el("div", { class: "key-control" }, [keyInput, showKey]), el("small", { text: t("providers.googleKeyHelp") })]);
-  const auth = el("select", {}, [selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity"))]);
+  // The ACP route is retired (the router declines every turn on it): it is listed only for a provider
+  // that still has it saved, so the form shows what it is and can be switched away from.
+  const auth = el("select", {}, [
+    selectOption("api-key", t("providers.googleAuthApiKey")), selectOption("antigravity", t("providers.googleAntigravity")),
+    ...(existing && existing.auth === "antigravity-acp" ? [selectOption("antigravity-acp", t("providers.googleAcpRetired"))] : []),
+  ]);
   auth.value = (existing && existing.auth) || "api-key";
   const authField = inputRow(t("providers.credentials"), auth, t("providers.googleAuthHelp"));
   const login = el("button", { class: "btn secondary", type: "button", text: t("providers.addGoogleAccount") });
@@ -4875,11 +5259,24 @@ function openGoogleProviderForm(options) {
     if (formActive) login.disabled = false;
   });
   const loginField = el("div", { class: "form-field" }, [el("span", { text: t("providers.googleLogin") }), login, el("small", { class: "warn-text", text: t("providers.googleWarningShort") })]);
+  const acpHelp = hint(t("providers.googleAcpHelp"));
   function syncAuth() {
+    acpHelp.hidden = auth.value !== "antigravity-acp";
+    authField.querySelector("small").hidden = auth.value === "antigravity-acp";
     keyField.hidden = auth.value !== "api-key";
     loginField.hidden = auth.value !== "antigravity";
   }
-  auth.addEventListener("change", syncAuth);
+  let probeGeneration = 0;
+  let refreshedEfforts = new Map();
+  auth.addEventListener("change", () => {
+    probeGeneration++;
+    refreshedEfforts.clear();
+    syncAuth();
+    result.replaceChildren();
+    probeButton.disabled = false;
+    foundModels = auth.value === existing?.auth ? modelsOf(existing) : [];
+    renderModels(new Set(foundModels.map(model => model.id)));
+  });
   syncAuth();
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
@@ -4893,15 +5290,21 @@ function openGoogleProviderForm(options) {
   async function runProbe() {
     probeButton.disabled = true;
     result.textContent = t("providers.checking");
+    const generation = ++probeGeneration;
     try {
       // The provider being edited and its pinned host, so the list is its own catalogue's and not another Antigravity provider's.
-      const body = auth.value === "antigravity" ? { type: "google", auth: "antigravity", ...(options.name ? { name: options.name } : {}), ...(existing && existing.url ? { url: existing.url } : {}) } : { type: "google", auth: "api-key", apiKey: keyInput.value.trim() || (existing && existing.apiKey) };
+      const body = { type: "google", auth: auth.value };
+      if (auth.value === "api-key") body.apiKey = keyInput.value.trim() || existing?.apiKey;
+      if (auth.value === "antigravity") {
+        body.name = options.name;
+        body.url = existing?.url;
+      }
       const response = await api("/api/providers/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      if (!formActive) return;
+      if (!formActive || generation !== probeGeneration) return;
       const failed = response.auth === "bad-key" ? t("providers.probeBadKey") : response.auth === "missing" && auth.value === "antigravity" ? t("providers.googleSignInFirst") : t("providers.probeFailed");
       result.replaceChildren(...[
         el("span", { class: response.ok ? "ok-text" : "bad-text", text: response.ok ? t("providers.probeOk") : failed }),
-        response.error ? el("div", { class: "small", text: response.error }) : null,
+        response.error ? el("div", { class: "small", text: probeErrorText(response) }) : null,
       ].filter(Boolean));
       if (Array.isArray(response.models) && response.models.length) {
         const ticked = modelArea.querySelector(".model-picker").selected();
@@ -4910,11 +5313,14 @@ function openGoogleProviderForm(options) {
         // now is the answer: merging the saved set back in re-ticked a model the user unchecked
         // while the listing was still in flight.
         const keep = new Set(ticked.map((model) => model.id));
+        if (auth.value === "antigravity-acp") {
+          refreshedEfforts = new Map(response.models.filter(m => Array.isArray(m.effortLevels)).map(m => [m.id, m.effortLevels]));
+        }
         foundModels = [...ticked.filter((model) => !response.models.some((m) => m.id === model.id)), ...response.models];
         renderModels(keep, t("providers.modelsFoundMany"));
       }
-    } catch (error) { if (formActive) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
-    finally { if (formActive) probeButton.disabled = false; }
+    } catch (error) { if (formActive && generation === probeGeneration) result.replaceChildren(el("span", { class: "bad-text", text: t("providers.probeFailed") }), el("div", { class: "small", text: error.message })); }
+    finally { if (formActive && generation === probeGeneration) probeButton.disabled = false; }
   }
   probeButton.addEventListener("click", () => void runProbe());
   const advanced = el("details", { class: "details" }, [el("summary", { text: t("common.advanced") })]);
@@ -4929,7 +5335,7 @@ function openGoogleProviderForm(options) {
   const pickerInput = el("input", { type: "checkbox", checked: Boolean(existing && modelsOf(existing).some((model) => ((currentConfig.cli && currentConfig.cli.extraModels) || []).some((extra) => extra.model === model.id))) });
   const form = el("div", { class: "provider-form" }, [
     el("h1", { id: "modal-title", text: existing ? t("providers.edit") : t("providers.addTitle") }),
-    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")), authField, keyField, loginField, probeButton, result, modelArea,
+    inputRow(t("providers.name"), nameInput, t("providers.nameHelp")), authField, keyField, loginField, acpHelp, probeButton, result, modelArea,
     el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
     pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
     advanced,
@@ -4944,16 +5350,18 @@ function openGoogleProviderForm(options) {
     const providerName = existing ? options.name : uniqueName(typedName, next.providers);
     const apiKey = auth.value === "api-key" ? keyInput.value.trim() || (existing && existing.apiKey) : undefined;
     const saved = existing && (next.providers[options.name] || existing);
-    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved);
+    const checkedModels = withSavedModelFields(form.querySelector(".model-picker").selected(), saved?.auth === auth.value ? saved : undefined, refreshedEfforts);
     // Fields this form has no control for (defaultEffort, a hand-written setting) survive the save.
     const formKeys = new Set(["type", "auth", "apiKey", "identity", "limits", "instructionsAppend", "models"]);
+    if (auth.value === "antigravity-acp") {
+      for (const key of ["url", "headers", "credentials", "sessionHeader", "preset"]) formKeys.add(key);
+    }
     const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => !formKeys.has(key))) : {};
     next.providers[providerName] = {
       ...kept,
       type: "google",
       auth: auth.value,
       ...(apiKey ? { apiKey } : {}),
-      ...(existing && existing.url ? { url: existing.url } : {}),
       identity: identity.checked,
       limits: limitsInput.checked,
       ...(append.value.trim() ? { instructionsAppend: append.value.trim() } : {}),
@@ -4972,9 +5380,266 @@ function openGoogleProviderForm(options) {
   showModal(form, () => { formActive = false; });
   // An existing provider can already reach its catalogue (a stored key or a signed-in account), so
   // the full list is shown straight away.
-  if (existing && (existing.apiKey || existing.auth === "antigravity")) void runProbe();
+  if (existing && (existing.apiKey || existing.auth !== "api-key")) void runProbe();
 }
+function commandCodeErrorText(response) {
+  switch (response && response.errorCode) {
+    case "missing_api_key": return t("providers.commandCodeErrMissingKey");
+    case "invalid_api_key": return t("providers.commandCodeErrInvalidKey");
+    case "provider_api_plan_required": return t("providers.commandCodeErrPlanRequired");
+    case "not_signed_in": return t("providers.commandCodeSignIn");
+    case "cli_not_found": return t("providers.commandCodeErrCliNotFound");
+    case "cli_exec_failed": return t("providers.commandCodeErrCliExec");
+    case "cli_no_models": return t("providers.commandCodeErrCliNoModels");
+    case "no_credits": return t("providers.probeNoCredits");
+    case "unreachable": return t("providers.commandCodeErrUnreachable");
+    default: return (response && response.error) || t("providers.probeFailed");
+  }
+}
+
+function openCommandCodeProviderForm({ name, provider }) {
+  let active = true;
+  const label = el("input", { value: provider?.label || "Command Code", maxlength: "60", required: "" });
+  const command = el("input", { value: provider?.cli || "", placeholder: "commandcode" });
+  const initialTransport = provider?.transport === "cli" ? "cli" : provider?.transport === "api" ? "api" : "provider";
+  const transport = el("select", {}, [
+    selectOption("provider", t("providers.commandCodeTransportProvider")),
+    selectOption("api", t("providers.commandCodeTransportApi")),
+    selectOption("cli", t("providers.commandCodeTransportCli")),
+  ]);
+  transport.value = initialTransport;
+  let lastTransport = initialTransport;
+  let acceptedApiWarning = initialTransport === "api";
+
+  const keyInput = el("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: provider?.apiKey ? t("providers.keySaved") : t("providers.keyPlaceholder"),
+  });
+  const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
+  showKey.addEventListener("click", () => {
+    const show = keyInput.type === "password";
+    keyInput.type = show ? "text" : "password";
+    showKey.textContent = show ? t("common.hide") : t("common.show");
+  });
+  const keyField = el("div", { class: "form-field key-field" }, [
+    el("span", { text: t("providers.apiKey") }),
+    el("div", { class: "key-control" }, [keyInput, showKey]),
+    el("small", { text: t("providers.commandCodeKeyHelp") }),
+  ]);
+  const apiWarnNote = el("p", { class: "hint warn-text", text: t("providers.commandCodeApiWarningShort") });
+  const transportHelp = el("small", { class: "small" });
+  const modeLimitsNote = el("p", { class: "hint" });
+  const cliField = inputRow(t("providers.commandCodeCli"), command, t("providers.commandCodeCliHelp"));
+  const signInNote = el("p", { class: "small", text: t("providers.commandCodeSignIn") });
+
+  const refresh = el("button", { class: "btn secondary", type: "button", text: t("providers.commandCodeRefresh") });
+  const status = el("div", { class: "probe-result", role: "status" });
+  const modelArea = el("div", { class: "form-field" });
+  let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
+  let modelsRefreshed = false;
+  // The checklist (probe result and checks) of each mode left behind, restored when it is switched back to.
+  const modeModels = new Map();
+  modelArea.append(el("span", { text: t("providers.models") }), checklist);
+  // Only the latest probe's answer is applied. A mode switch or a key edit makes any probe still in
+  // flight answer for a connection that is no longer the one on screen.
+  let probeSeq = 0;
+  function dropPendingProbe() {
+    probeSeq++;
+    refresh.disabled = false;
+  }
+  keyInput.addEventListener("input", () => {
+    dropPendingProbe();
+    status.textContent = "";
+  });
+
+  function syncTransportFields() {
+    const mode = transport.value;
+    keyField.hidden = mode !== "provider";
+    apiWarnNote.hidden = mode !== "api";
+    cliField.hidden = mode === "provider";
+    signInNote.hidden = mode === "provider";
+    const helpKey = mode === "cli"
+      ? "providers.commandCodeTransportHelpCli"
+      : mode === "api"
+        ? "providers.commandCodeTransportHelpApi"
+        : "providers.commandCodeTransportHelp";
+    transportHelp.textContent = t(helpKey);
+    const limitsKey = mode === "cli"
+      ? "providers.commandCodeLimitsCli"
+      : mode === "api"
+        ? "providers.commandCodeLimitsApi"
+        : "providers.commandCodeLimitsProvider";
+    modeLimitsNote.textContent = `${t("providers.commandCodeLimitsLabel")}: ${t(limitsKey)}`;
+    status.textContent = "";
+  }
+  transport.addEventListener("change", () => {
+    if (transport.value === "api" && !acceptedApiWarning) {
+      if (!confirm(t("providers.commandCodeApiWarning"))) {
+        transport.value = lastTransport;
+        return;
+      }
+      acceptedApiWarning = true;
+    }
+    const leaving = lastTransport;
+    lastTransport = transport.value;
+    dropPendingProbe();
+    // Models probed in another mode carry that mode's routing (`wire`), so each mode keeps its own list:
+    // the last applied probe and the user's checks. Coming back restores them; a mode not seen yet
+    // starts from the saved models until it is probed.
+    modeModels.set(leaving, { checklist, refreshed: modelsRefreshed });
+    const restored = modeModels.get(transport.value);
+    let next = restored && restored.checklist;
+    if (!next) {
+      const saved = modelsOf(provider);
+      next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+    }
+    checklist.replaceWith(next);
+    checklist = next;
+    modelsRefreshed = restored ? restored.refreshed : false;
+    syncTransportFields();
+  });
+  syncTransportFields();
+
+  async function loadModels() {
+    refresh.disabled = true;
+    status.textContent = t("providers.checking");
+    // A probe answers for the mode and key it was sent with; one that comes back after either changed
+    // must not fill the checklist or report its connection.
+    const mode = transport.value;
+    const seq = ++probeSeq;
+    try {
+      const candidateKey = keyInput.value.trim() || (provider && provider.apiKey);
+      const response = await api("/api/providers/probe", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: "command-code",
+          ...(name ? { name } : {}),
+          transport: mode,
+          ...(mode === "provider" && candidateKey ? { apiKey: candidateKey } : {}),
+          ...(provider?.url ? { url: provider.url } : {}),
+        }),
+      });
+      if (!active || seq !== probeSeq) return;
+      if (Array.isArray(response.models) && response.models.length) {
+        modelsRefreshed = true;
+        const selected = checklist.selected();
+        const catalog = new Map(response.models.map((model) => [model.id, model]));
+        // Saved models keep display names while freshly discovered wire/effortLevels/contextWindow win.
+        for (const model of modelsOf(provider)) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          }
+        }
+        // A temporarily unavailable model remains selected until the user removes it.
+        for (const model of selected) {
+          if (catalog.has(model.id)) {
+            const fresh = catalog.get(model.id);
+            catalog.set(model.id, { ...(model.name ? { name: model.name } : {}), ...fresh });
+          } else {
+            catalog.set(model.id, model);
+          }
+        }
+        const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
+        checklist.replaceWith(next);
+        checklist = next;
+      }
+      if (!response.ok) {
+        status.replaceChildren(el("span", { class: "bad-text", text: commandCodeErrorText(response) }));
+        return;
+      }
+      const noCredits = response.errorCode === "no_credits" || /^no-credits:/.test(response.error || "");
+      status.replaceChildren(...[
+        el("span", { class: noCredits ? "warn-text" : "ok-text", text: noCredits ? t("providers.probeNoCredits") : t("providers.probeOk") }),
+        noCredits && response.error ? el("div", { class: "small", text: response.error.replace(/^no-credits:\s*/, "") }) : null,
+      ].filter(Boolean));
+    } catch (error) {
+      if (active && seq === probeSeq) status.replaceChildren(el("span", { class: "bad-text", text: error.message || t("providers.probeFailed") }));
+    } finally {
+      if (active && seq === probeSeq) refresh.disabled = false;
+    }
+  }
+
+  const advanced = el("details", { class: "details" }, [el("summary", { text: t("common.advanced") })]);
+  const identity = el("input", { type: "checkbox", checked: !(provider && provider.identity === false) });
+  const limitsInput = el("input", { type: "checkbox", checked: !(provider && provider.limits === false) });
+  const append = el("textarea", { rows: "2", value: (provider && provider.instructionsAppend) || "" });
+  advanced.appendChild(el("div", { class: "advanced-content" }, [
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [identity, el("span", { text: t("providers.identity") })]), el("small", { text: t("providers.identityHelp") })]),
+    el("div", { class: "form-field" }, [el("label", { class: "check" }, [limitsInput, el("span", { text: t("providers.limits") })]), el("small", { text: t("providers.limitsHelp") })]),
+    inputRow(t("providers.append"), append, t("providers.appendHelp")),
+  ]));
+
+  const save = el("button", { class: "btn primary", type: "submit", text: t("common.save") });
+  const form = el("form", { class: "provider-form" }, [
+    el("h1", { id: "modal-title", text: "Command Code" }),
+    inputRow(t("providers.name"), label),
+    el("label", { class: "form-field" }, [el("span", { text: t("providers.commandCodeTransport") }), transport, transportHelp]),
+    modeLimitsNote,
+    apiWarnNote,
+    keyField,
+    cliField,
+    signInNote,
+    refresh, status, modelArea,
+    advanced,
+    el("div", { class: "actions end" }, [
+      el("button", { class: "btn secondary", type: "button", text: t("common.cancel"), onclick: closeModal }),
+      save,
+    ]),
+  ]);
+  refresh.addEventListener("click", () => void loadModels());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const typedName = label.value.trim();
+    if (!typedName) { toast(t("providers.nameRequired"), true); return; }
+    save.disabled = true;
+    try {
+      const next = clone(await latestConfig());
+      const key = name ?? uniqueName("command-code", next.providers);
+      const savedKey = next.providers[key]?.apiKey;
+      const enteredKey = keyInput.value.trim();
+      // Each mode's connection settings outlive a switch to another mode, so switching back works
+      // again. Only Provider API sends the Studio key; only CLI-backed modes use the executable.
+      const apiKey = transport.value === "provider" ? (enteredKey || savedKey) : savedKey;
+      const selectedModels = checklist.selected();
+      // Live refreshes update effortLevels / wire / contextWindow directly; do not overwrite them
+      // with stale saved fields via withSavedModelFields when the user explicitly refreshed.
+      const models = modelsRefreshed ? selectedModels : withSavedModelFields(selectedModels, next.providers[key]);
+      const addendum = append.value.trim();
+      next.providers[key] = {
+        type: "command-code", label: typedName,
+        ...(transport.value !== "provider" ? { transport: transport.value } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(next.providers[key]?.url ? { url: next.providers[key].url } : {}),
+        ...(identity.checked ? {} : { identity: false }),
+        ...(addendum ? { instructionsAppend: addendum } : {}),
+        ...(limitsInput.checked ? {} : { limits: false }),
+        ...(command.value.trim() ? { cli: command.value.trim() } : {}),
+        models,
+      };
+      const result = await configRequest(next);
+      currentConfig = next;
+      selectedProviderName = key;
+      providerDetailTab = "overview";
+      slotsLoaded = false;
+      clientsLoaded = false;
+      providersLoaded = false;
+      closeModal();
+      await loadProviders();
+      configSaved(result, t("common.saved"));
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  showModal(form, () => { active = false; });
+  void loadModels();
+}
+
 function openProviderForm(options) {
+  if (options.kind === "command-code" || options.provider?.type === "command-code") { openCommandCodeProviderForm(options); return; }
   const existing = options.provider;
   const preset = options.preset || (existing && existing.preset && presetById(existing.preset));
   const isChatgpt = options.kind === "chatgpt" || (existing && existing.type === "chatgpt");
@@ -4985,6 +5650,7 @@ function openProviderForm(options) {
   if (isAnthropic) { openAnthropicProviderForm(options); return; }
   if (options.kind === "google" || (existing && existing.type === "google")) { openGoogleProviderForm(options); return; }
   if (options.kind === "grok" || (existing && existing.type === "grok")) { openGrokProviderForm(options); return; }
+  if (options.kind === "antigravity-cli" || (existing && existing.type === "antigravity-cli")) { openAntigravityCliProviderForm(options); return; }
   const nameInput = el("input", { value: displayName, maxlength: "60" });
   const keyInput = el("input", { type: "password", autocomplete: "off", placeholder: t("providers.keyPlaceholder") });
   const showKey = el("button", { class: "eye-button", type: "button", text: t("common.show") });
@@ -5688,6 +6354,8 @@ function modChoices() {
       // A pinned worker runs on one stored account: its number (the limits' "Claude n") picks the
       // account tab it is listed under, so the label stays the bare model.
       value: agent.name, label: agent.model, model: agent.model, provider: agent.provider,
+      // Kept only for a saved rung that names it (an Orchestrator model's worker): never offered anew.
+      retired: agent.retired === true,
       pinned, accountNumber: pinned && typeof agent.accountNumber === "number" ? agent.accountNumber : null, accountName: agent.account || "",
       billing: /(?::|-)free$/i.test(agent.model) ? "free" : agent.billing || (info && info.billing) || null,
       // A spent quota group lists its models under `models` while the provider still answers others.
@@ -5818,12 +6486,21 @@ function modAccountTab(group, tabs) {
 /** An allow-list key: a worker's agent name, or `general-purpose:<model>` for Claude's own. */
 function modTickKey(choice) { return choice.claude ? choice.value.replace("+", ":") : choice.value; }
 /** The models that can be ticked: every worker and Claude's own; the session's model is always there. */
-function modTickable() { return modChoices().filter((choice) => choice.value !== "general-purpose"); }
+function modTickable() { return modChoices().filter((choice) => choice.value !== "general-purpose" && !choice.retired); }
 /** Whether a model is ticked: an empty list means every model, an old provider name ticks that provider's, and a model added after the list was last written (absent from `allowKnown`) ticks on. */
 function modTicked(choice) {
   const allow = modState.settings.allow || [];
   const known = modState.settings.allowKnown || [];
   return !allow.length || allow.includes(modTickKey(choice)) || allow.includes(choice.provider) || known.length > 0 && !known.includes(modTickKey(choice));
+}
+/**
+ * What a rung's menu offers, `picked` being the value the rung already names: the session's model, and
+ * the ticked models. An unlisted pinned worker (account 1's, see modListed) is offered only where it is
+ * the pick already. A retired worker (an Orchestrator model's, kept for a saved rung) is offered only on
+ * the rung that already names it, ticked or not.
+ */
+function modPickChoices(picked) {
+  return modChoices().filter((choice) => choice.value === "general-purpose" || (choice.retired ? choice.value === picked : modTicked(choice) && (modListed(choice) || choice.value === picked)));
 }
 /**
  * Ticks one model; every model on again is stored as [], and the last one on cannot go off. A model
@@ -5912,8 +6589,7 @@ function modTwoLevelRungs(rungs) {
 /** Two menus side by side: the ticked models (one line per model and account; the session's model too), and the effort levels that model takes. */
 function modPickSelect(key, step, shown, label, onPick) {
   const picked = step ? modTargetValue(step.target) : "";
-  // An unlisted pinned worker (account 1's, see modListed) is offered only where it is the pick already.
-  const choices = modChoices().filter((choice) => choice.value === "general-purpose" || modTicked(choice) && (modListed(choice) || choice.value === picked));
+  const choices = modPickChoices(picked);
   // One read of a provider's account names for the whole menu, however many options name one.
   const named = new Map();
   const accountName = (provider, number) => {
@@ -6013,7 +6689,7 @@ function modRungRow(mode, ruleKey, rowKey, name, hintKey, steps, save) {
     ]);
   });
   const add = el("button", { type: "button", class: "btn secondary compact", "data-key": `worker-add:${mode ? mode.id : "base"}:${ruleKey}:${rowKey}`, text: t("mod.modeAddModel"), onclick: () => {
-    const choice = modChoices().find((item) => item.value !== "general-purpose" && modTicked(item) && modListed(item)) || modChoices().at(-1);
+    const choice = modChoices().find((item) => item.value !== "general-purpose" && !item.retired && modTicked(item) && modListed(item)) || modChoices().at(-1);
     save([...steps, { target: modTargetOf(choice.value), effort: modNearest("medium", modLadderOf(choice)) }]);
   } });
   return cell(el("span", { class: "cell-label strong", text: name }), el("div", { class: "rung-list" }, [el("ol", {}, rows), add]), modCap(t(hintKey)), "wide rung-row");
@@ -6249,6 +6925,7 @@ function modCompactModelItems() {
   const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: `Claude ${modCap(name)}` }));
   const seen = new Set(claude.map((item) => item.value));
   const groups = new Map();
+  // The Antigravity agent's models are offered too: it answers a compaction in a throwaway session.
   for (const model of (modState.options && modState.options.models) || []) {
     if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model)) continue;
     seen.add(model.model);
@@ -6553,11 +7230,12 @@ function modLookCard() {
 // ---- Logs ---------------------------------------------------------------------------
 
 let logsPanel = "requests";
-let requestRows = [];
+const recentRequests = { id: "requests", records: [], open: false, expandedId: null };
+const failedRequests = { id: "failed-requests", records: [], open: false, expandedId: null };
+const requestLists = [recentRequests, failedRequests];
 let knownRequestProviders = new Set();
 let requestProvider = "";
 let showCountTokens = false;
-let expandedRequestId = null;
 // The usage period. "hour" is the exact rolling hour; every other period reads the hourly history.
 const USAGE_PERIODS = ["hour", "today", "7d", "30d", "month", "all", "custom"];
 const USAGE_STORE = "clauderipple_logs_usage";
@@ -6812,7 +7490,8 @@ function renderProviderFilter(summary, records) {
 }
 async function loadConfiguredProviders() {
   if (configuredProviders || currentConfig) return;
-  try { configuredProviders = (await api("/api/config")).providers || {}; } catch { /* the usage and requests still name their providers */ }
+  // Bounded like the reads that wait on it: a stalled answer here would otherwise hold both Logs reads in flight forever.
+  try { configuredProviders = (await api("/api/config", { timeoutMs: LOGS_READ_TIMEOUT_MS })).providers || {}; } catch { /* the usage and requests still name their providers */ }
 }
 function purposeTag(purpose) {
   const keys = {
@@ -6853,9 +7532,15 @@ function modelUsageRow(entry) {
     ]),
   ]);
 }
+const modelRowsFor = reusingRows();
 function renderModelUsage(summary) {
   const models = (summary && Array.isArray(summary.models) ? summary.models : []).filter((entry) => !requestProvider || entry.provider === requestProvider);
-  $("#models-table tbody").replaceChildren(...models.map(modelUsageRow));
+  setChildrenIfChanged($("#models-table tbody"), modelRowsFor(
+    models,
+    (entry) => `${entry.provider}\u0000${entry.purpose || ""}\u0000${entry.model}`,
+    (entry) => `${providerDisplayName(entry.provider)}\u0000${JSON.stringify(entry)}`,
+    (entry) => [modelUsageRow(entry)],
+  ));
   $("#models-table").closest(".logs-table-card").hidden = models.length === 0;
   $("#models-empty").hidden = models.length !== 0;
 }
@@ -6932,8 +7617,8 @@ function requestDetail(record) {
   if (record.note) cells.push(el("div", { class: "request-note" }, [el("span", { class: "detail-label", text: t("logs.detail.note") }), el("span", { class: "detail-value", text: record.note })]));
   return el("tr", { class: "request-detail" }, [el("td", { colspan: "7" }, [el("div", { class: "request-detail-grid" }, cells)])]);
 }
-function requestRow(record) {
-  const row = el("tr", { class: "request-row", title: record.note || "", onclick: () => { expandedRequestId = expandedRequestId === record.id ? null : record.id; renderRequests(requestRows); } });
+function requestRow(record, onClick) {
+  const row = el("tr", { class: "request-row", title: record.note || "", onclick: onClick });
   // The requested name's `@effort` is the agent file's default, not what was sent: a marker can
   // override it, and `gpt-6-sol@medium` beside an effort of high read as a contradiction
   // (2026-09-23). The effort column is the sent value, so the source is shown without it.
@@ -6980,13 +7665,74 @@ function requestRow(record) {
   );
   return row;
 }
-function renderRequests(records) {
-  const scroll = $("#requests-table").closest(".logs-table-card");
+/**
+ * Puts `nodes` under `parent` in order, touching the page only when they are not already there. A
+ * poll whose answer left every row as it was therefore changes nothing on screen.
+ */
+function setChildrenIfChanged(parent, nodes) {
+  const current = parent.children;
+  if (current.length === nodes.length && nodes.every((node, index) => current[index] === node)) return;
+  parent.replaceChildren(...nodes);
+}
+/**
+ * The rows a table drew last time, by key, with what they were drawn from: a row whose source is the
+ * same is reused as it is, and only the rows that changed (or are new) are built again.
+ */
+function reusingRows() {
+  let previous = new Map();
+  return (items, keyOf, sourceOf, build) => {
+    const next = new Map();
+    const nodes = [];
+    for (const item of items) {
+      const key = keyOf(item);
+      const source = `${CURRENT_LANG}\u0000${sourceOf(item)}`;
+      const held = previous.get(key);
+      const entry = held && held.source === source ? held : { source, nodes: build(item) };
+      next.set(key, entry);
+      nodes.push(...entry.nodes);
+    }
+    previous = next;
+    return nodes;
+  };
+}
+const requestRowsFor = new Map();
+function renderRequests(list) {
+  const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
   const left = scroll.scrollLeft;
-  const tbody = $("#requests-table tbody");
-  tbody.replaceChildren(...records.flatMap((record) => expandedRequestId === record.id ? [requestRow(record), requestDetail(record)] : [requestRow(record)]));
+  const tbody = $(`#${list.id}-table tbody`);
+  const collapsedLimit = 5;
+  const expandable = list.records.length > collapsedLimit;
+  const open = expandable && list.open;
+  // A collapsed list keeps the record whose details are open even when new requests push it past the
+  // fifth row, so a poll does not close the details while they are being read.
+  const records = open ? list.records : list.records.filter((record, index) => index < collapsedLimit || record.id === list.expandedId);
+  let rowsFor = requestRowsFor.get(list.id);
+  if (!rowsFor) {
+    rowsFor = reusingRows();
+    requestRowsFor.set(list.id, rowsFor);
+  }
+  setChildrenIfChanged(tbody, rowsFor(
+    records,
+    (record) => record.id,
+    // The provider's shown name is part of the row, and it can change when the configuration does.
+    (record) => `${list.expandedId === record.id ? 1 : 0}\u0000${providerDisplayName(record.provider)}\u0000${JSON.stringify(record)}`,
+    (record) => {
+      const row = requestRow(record, () => {
+        list.expandedId = list.expandedId === record.id ? null : record.id;
+        renderRequests(list);
+      });
+      return list.expandedId === record.id ? [row, requestDetail(record)] : [row];
+    },
+  ));
   scroll.hidden = records.length === 0;
-  $("#requests-empty").hidden = records.length !== 0;
+  $(`#${list.id}-empty`).hidden = records.length !== 0;
+  const note = $(`#${list.id}-note`);
+  note.hidden = !expandable;
+  note.textContent = expandable ? t("logs.recentNote", { count: records.length }) : "";
+  const toggle = $(`#${list.id}-toggle`);
+  toggle.hidden = !expandable;
+  toggle.textContent = t(open ? "logs.collapseRequests" : "logs.expandRequests");
+  toggle.setAttribute("aria-expanded", String(open));
   scroll.scrollLeft = left;
 }
 /** A region whose first read has not landed: a few bars in the shape of its rows (every page uses it). */
@@ -7058,21 +7804,21 @@ function paintRequests() {
   const state = readState(requestsDrawnKey, requestsFailedKey, provider);
   const failed = state === "failed";
   const figures = state === "current" || state === "dimmed";
-  const scroll = $("#requests-table").closest(".logs-table-card");
-  const tbody = $("#requests-table tbody");
-  $("#requests-error").hidden = !failed;
-  if (figures) {
-    renderRequests(requestRows);
-  } else if (failed) {
-    tbody.replaceChildren();
-    scroll.hidden = true;
-    $("#requests-empty").hidden = true;
-  } else {
-    tbody.replaceChildren(...skeletonRows(7, 5));
-    scroll.hidden = false;
-    $("#requests-empty").hidden = true;
+  for (const list of requestLists) {
+    const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
+    $(`#${list.id}-error`).hidden = !failed;
+    if (figures) {
+      renderRequests(list);
+    } else {
+      const tbody = $(`#${list.id}-table tbody`);
+      tbody.replaceChildren(...(failed ? [] : skeletonRows(7, 5)));
+      scroll.hidden = failed;
+      $(`#${list.id}-empty`).hidden = true;
+      $(`#${list.id}-note`).hidden = true;
+      $(`#${list.id}-toggle`).hidden = true;
+    }
+    scroll.classList.toggle("is-updating", state === "dimmed");
   }
-  scroll.classList.toggle("is-updating", state === "dimmed");
   paintLoadingLine();
 }
 /** The one line that says a read is in flight: shown while an area waits for its selection's figures, and not while a failure is what shows. */
@@ -7081,8 +7827,23 @@ function paintLoadingLine() {
   const busy = pending(readState(usageDrawnKey, usageFailedKey, usageKey())) || pending(readState(requestsDrawnKey, requestsFailedKey, requestProvider));
   $("#logs-updating").hidden = !busy;
 }
-async function refreshRequests() {
+// How many reads of each kind are in flight. The poll starts a kind only when none is: a slow read
+// (the 7-day aggregation) is not stacked under by another every 3 seconds. A read the person asks for
+// (a period or provider picked) always starts, and the newest one is the one drawn (the sequence numbers).
+let summaryReads = 0;
+let requestsReads = 0;
+// What was drawn last, to draw again only when an answer differs (the summary's `to` moves every poll).
+let lastSummarySignature = "";
+let lastRowsSignature = "";
+// A Logs read that has not answered by then is given up on, so the in-flight counts clear and the next poll reads again.
+const LOGS_READ_TIMEOUT_MS = 20000;
+/** Whether the page is one the person is looking at: the Logs view is open and the tab is not hidden. */
+function logsInView() {
+  return document.visibilityState === "visible" && $("#view-logs").classList.contains("active");
+}
+async function refreshRequests(poll = false) {
   if (logsPanel !== "requests") return;
+  if (poll && (!logsInView() || (summaryReads > 0 && requestsReads > 0))) return;
   // A period or provider picked while an older read is in flight is not painted over by it: each read
   // applies only if it is newer than the last applied one, and the selection it asked for is still the one shown.
   const provider = requestProvider;
@@ -7093,54 +7854,89 @@ async function refreshRequests() {
   $("#logs-range-caption").textContent = usageCaption(range, lastSummary && lastSummary.earliest);
   const summaryPath = range ? `/api/requests/summary?from=${range.from}&to=${range.to}` : "/api/requests/summary?since=3600";
   const suffix = provider ? `&provider=${encodeURIComponent(provider)}` : "";
-  const summarySeqNow = ++summarySeq;
-  const requestsSeqNow = ++requestsSeq;
-  paintUsage();
-  paintRequests();
+  // A poll repeats the selection already on screen, so it paints nothing until an answer differs.
+  if (!poll) {
+    paintUsage();
+    paintRequests();
+  }
   // The configured providers are read once; a row's provider name needs them, so no answer is drawn before they are in.
   const configured = loadConfiguredProviders();
   // Each half is drawn as its own read lands, so a fast request list does not wait for the slow usage.
-  const usageRead = api(summaryPath).then(async (summary) => {
-    await configured;
-    if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
-    summaryApplied = summarySeqNow;
-    lastSummary = summary;
-    usageDrawnKey = usage;
-    usageFailedKey = null;
-    $("#logs-range-caption").textContent = usageCaption(range, summary.earliest);
-    paintUsage();
-  }, () => {
-    if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
-    // Figures already drawn for this selection stay, as before; nothing drawn for it means the failure shows.
-    usageFailedKey = usage;
-    paintUsage();
-  });
-  const requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image`).then(async (body) => {
-    await configured;
-    if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
-    requestsApplied = requestsSeqNow;
-    requestRows = Array.isArray(body.requests) ? body.requests : [];
-    requestsDrawnKey = provider;
-    requestsFailedKey = null;
-    paintRequests();
-  }, () => {
-    if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
-    requestsFailedKey = provider;
-    paintRequests();
-  });
+  let usageRead = Promise.resolve();
+  if (!poll || summaryReads === 0) {
+    const summarySeqNow = ++summarySeq;
+    summaryReads++;
+    usageRead = api(summaryPath, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (summary) => {
+      await configured;
+      if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
+      summaryApplied = summarySeqNow;
+      const signature = JSON.stringify({ ...summary, to: undefined });
+      const same = usageDrawnKey === usage && usageFailedKey === null && signature === lastSummarySignature;
+      lastSummary = summary;
+      lastSummarySignature = signature;
+      usageDrawnKey = usage;
+      usageFailedKey = null;
+      $("#logs-range-caption").textContent = usageCaption(range, summary.earliest);
+      if (!same) paintUsage();
+    }, () => {
+      if (summarySeqNow < summaryApplied || usage !== usageKey()) return;
+      // Figures already drawn for this selection stay, as before; nothing drawn for it means the failure shows.
+      usageFailedKey = usage;
+      lastSummarySignature = "";
+      paintUsage();
+    }).finally(() => { summaryReads--; });
+  }
+  let requestsRead = Promise.resolve();
+  if (!poll || requestsReads === 0) {
+    const requestsSeqNow = ++requestsSeq;
+    requestsReads++;
+    requestsRead = api(`/api/requests?n=200${suffix}&kind=messages,image&includeFailed=1`, { timeoutMs: LOGS_READ_TIMEOUT_MS }).then(async (body) => {
+      await configured;
+      if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
+      requestsApplied = requestsSeqNow;
+      const rows = Array.isArray(body.requests) ? body.requests : [];
+      const failed = Array.isArray(body.failedRequests) ? body.failedRequests : rows.filter((record) => !record.ok && !record.resent);
+      const signature = JSON.stringify([rows, failed]);
+      const same = requestsDrawnKey === provider && requestsFailedKey === null && signature === lastRowsSignature;
+      recentRequests.records = rows;
+      failedRequests.records = failed;
+      lastRowsSignature = signature;
+      requestsDrawnKey = provider;
+      requestsFailedKey = null;
+      if (!same) paintRequests();
+    }, () => {
+      if (requestsSeqNow < requestsApplied || provider !== requestProvider) return;
+      requestsFailedKey = provider;
+      lastRowsSignature = "";
+      paintRequests();
+    }).finally(() => { requestsReads--; });
+  }
   await Promise.all([usageRead, requestsRead]);
-  renderProviderFilter(lastSummary, requestRows);
+  // The failed list reaches further back than the recent one, so its providers are offered too.
+  renderProviderFilter(lastSummary, [...recentRequests.records, ...failedRequests.records]);
 }
-async function refreshLogs() {
+let rawLogReading = false;
+async function refreshLogs(poll = false) {
   if (logsPanel !== "raw") return;
+  if (poll && (!logsInView() || rawLogReading)) return;
   const box = $("#logbox");
+  rawLogReading = true;
   try {
     const response = await fetch("/api/logs?n=200");
     const text = await response.text();
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
     box.replaceChildren(...text.split("\n").filter(Boolean).map(colorizeLogLine));
     if ($("#logs-autoscroll").checked || nearBottom) box.scrollTop = box.scrollHeight;
-  } catch { /* preserve the last contents */ }
+  } catch { /* preserve the last contents */ } finally { rawLogReading = false; }
+}
+for (const list of requestLists) {
+  $(`#${list.id}-toggle`).addEventListener("click", () => {
+    list.open = !list.open;
+    renderRequests(list);
+  });
 }
 void refreshRequests();
-setInterval(() => { void refreshRequests(); void refreshLogs(); }, 3000);
+// Only what is in front of the person is polled: not while another view is open or the tab is hidden
+// (showing the view, or the tab again, reads at once).
+setInterval(() => { void refreshRequests(true); void refreshLogs(true); }, 3000);
+document.addEventListener("visibilitychange", () => { if (logsInView()) { void refreshRequests(); void refreshLogs(); } });

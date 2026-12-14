@@ -5,6 +5,7 @@
 // environment, so every test drives a local mock. The wire facts these tests pin down come from the
 // reference implementation opencodex and are marked (assumption) in docs/ARCHITECTURE.md §4d.
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -640,7 +641,7 @@ test("a pinned Google worker runs on its stored account, falling back in the ord
     } }),
   }));
   const home = tempHome();
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const a = saveGoogleAccount(home, grant("a@example.test", "proj-a", "tok-a"));
   const b = saveGoogleAccount(home, grant("b@example.test", "proj-b", "tok-b"));
   const pinnedLog = new Logger(path.join(home, "router.log"), 1_000_000, 1, false);
@@ -651,13 +652,13 @@ test("a pinned Google worker runs on its stored account, falling back in the ord
     assert.equal(sent.status, 200);
     assert.equal(upstream.seen.at(-1)!.headers.authorization, "Bearer tok-b", "the pin wins over the configured order");
     assert.equal((upstream.seen.at(-1)!.body as { project?: string }).project, "proj-b");
-    assert.match(fs.readFileSync(path.join(home, "router.log"), "utf8"), new RegExp(`account-pin ${pinB}`), "the log names the pinned account");
+    assert.match(await readLogged(path.join(home, "router.log")), new RegExp(`account-pin ${pinB}`), "the log names the pinned account");
 
     updateGoogleAccount(home, b.id, { paused: true });
     const fallback = await callAdapter(adapter, request, pinB);
     assert.equal(fallback.status, 200);
     assert.equal(upstream.seen.at(-1)!.headers.authorization, "Bearer tok-a", "a paused pin falls back to the pool order");
-    assert.match(fs.readFileSync(path.join(home, "router.log"), "utf8"), new RegExp(`account-pin fallback ${pinB} → ${a.id.slice(0, 8)}`));
+    assert.match(await readLogged(path.join(home, "router.log")), new RegExp(`account-pin fallback ${pinB} → ${a.id.slice(0, 8)}`));
 
     // The pin first, then the ordinary order when it refuses: the retry is not the pin's fallback.
     updateGoogleAccount(home, b.id, { paused: false });

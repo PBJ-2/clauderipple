@@ -38,7 +38,7 @@ test("sync excludes judges and removes a previously generated jev file while pre
     assert.deepEqual(agentAliases(dir), { "chat-model": "chat-model" });
     assert.deepEqual(generatedAgents(config(), dir, manifest), [{ name: "chat-model", model: "chat-model", provider: "zen" }]);
     assert.equal(config().providers.zen?.models?.length, 2, "provider configuration keeps the judge");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("Desktop picker and Claude Code bootstrap do not offer judge-only models", () => {
@@ -65,5 +65,5 @@ test("OpenAI ingress and Codex catalog omit judge ids and routes pointing at jud
     assert.ok(file);
     const catalog = JSON.parse(fs.readFileSync(file, "utf8")) as { models: { slug: string }[] };
     assert.deepEqual(catalog.models.map(m => m.slug), ["gpt-5.5", "chat-model"]);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

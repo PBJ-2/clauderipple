@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { codexOff, codexOn, followCodexCache } from "../src/codex.ts";
+import { codexOff, codexOn, followCodexCache, writeCodexCatalog } from "../src/codex.ts";
+import { ingressModels } from "../../router/src/ingress/models.ts";
+import type { Config } from "../../router/src/config.ts";
 
 test("codex on/off owns only marked provider and profile blocks", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-codex-"));
@@ -50,6 +52,34 @@ test("codex on writes a model catalog from Codex's cache and points config at it
   codexOff(home);
   assert.equal(fs.readFileSync(config, "utf8"), 'model = "gpt-5.5"\n\n[plugins]\nenabled = true\n');
   assert.equal(fs.existsSync(path.join(home, "clauderipple-models.json")), false);
+});
+
+// Issue #192: the same model id on two providers is listed once per provider as `provider:model`.
+test("codex catalog keeps provider-qualified slugs next to the bare one, with their display names", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-codex-qualified-"));
+  fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "gpt-5.5", display_name: "GPT-5.5", model_messages: { instructions_template: "T" } },
+  ] }));
+  const cfg: Config = {
+    listen: { host: "127.0.0.1", port: 8791 }, upstream: "api.anthropic.com", routes: {}, direct: [], aliases: {}, effortClamp: {}, cli: { extraModels: [] },
+    health: { maxConsecutiveUpstreamFailures: 20 }, log: { maxBytes: 1e6, keep: 1 },
+    providers: {
+      personal: { type: "anthropic-compatible", url: "http://127.0.0.1:1", label: "개인 API", models: [{ id: "claude-opus-5-5", name: "Opus 5.5", effortLevels: ["low", "high"] }] },
+      team: { type: "anthropic-compatible", url: "http://127.0.0.1:2", label: "팀 API", models: [{ id: "claude-opus-5-5", name: "Opus 5.5", effortLevels: ["medium"] }] },
+    },
+  };
+  const file = writeCodexCatalog(ingressModels(cfg), home)!;
+  const read = (): { slug: string; display_name: string; supported_reasoning_levels: { effort: string }[] }[] => (JSON.parse(fs.readFileSync(file, "utf8")) as { models: never[] }).models;
+  assert.deepEqual(read().map((m) => [m.slug, m.display_name]), [
+    ["gpt-5.5", "GPT-5.5"],
+    ["claude-opus-5-5", "Opus 5.5"],
+    ["personal:claude-opus-5-5", "Opus 5.5 (개인 API)"],
+    ["team:claude-opus-5-5", "Opus 5.5 (팀 API)"],
+  ]);
+  assert.deepEqual(read()[3]!.supported_reasoning_levels.map((l) => l.effort), ["medium"]);
+  // A rewrite after Codex refreshes its cache (what followCodexCache does) builds the same list.
+  writeCodexCatalog(ingressModels(cfg), home);
+  assert.deepEqual(read().map((m) => m.slug), ["gpt-5.5", "claude-opus-5-5", "personal:claude-opus-5-5", "team:claude-opus-5-5"]);
 });
 
 // Codex saves a model picked from our catalog as its own default, outside our markers. Left behind,

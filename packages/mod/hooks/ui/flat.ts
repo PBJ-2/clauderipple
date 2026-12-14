@@ -4,7 +4,7 @@
 // pictures paint with the palette variables of theme.ts (svgDoc), which follow the theme through
 // `prefers-color-scheme` as the deep's well does, and the accent marks what is on, chosen or the one
 // thing to press: nothing else has a hue of its own, and amber, red and green keep their meanings.
-// No gradient, glow, water or weather; 리플이 keeps its life. Every size is art.ts's, so the presses
+// No gradient, glow, water or weather; the state glyph keeps its motion. Every size is art.ts's, so the presses
 // laid over the pictures line up (kit.tsx). Pure: SVG only, so node tests can load it.
 
 import { CELL_PX, CLOSE_PX, CONTROL_PX, countedWidth, FLAME, GLYPH, ICON, ICON_PX, METER_H, METER_W, SWITCH_H, SWITCH_W, TILE_PX, esc, labelPx, r } from './art.ts'
@@ -70,7 +70,7 @@ export function flatPictures(appearance: Appearance): Paint {
     // over the host's slot read as a dark block beside the prompt box.
     sea: (width, height) => doc(width, height, '<rect class="s" width="' + r(width) + '" height="' + r(height) + '" rx="9"/>', themed('.s', 'fill:#ffffff', 'fill:#30302e')),
 
-    // Flat has no water and so no current: work reads from 리플이's face and the band's own words.
+    // Flat has no water and so no current: work reads from the state glyph's spinner and the band's own words.
     current: () => '',
 
     // The capsule's own surface: it hides the words beneath a tip.

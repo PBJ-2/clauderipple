@@ -149,7 +149,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router,
     hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => diagnostics.push(line), ...extra,
@@ -164,7 +164,8 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
   };
   const auth = async () => {
     const peer = await connect();
-    peer.send({ t: "hello", token, clientId: "test-client" });
+    // Most tests compare the wire with the log, so this peer knows the one notice an older app cannot show.
+    peer.send({ t: "hello", token, clientId: "test-client", features: ["handoffUnavailableNotice"] });
     await peer.take("ready");
     return peer;
   };
@@ -300,11 +301,11 @@ function holdingQuery(users: string[]) {
 }
 
 /** No listener, real SDK, router, credentials or desktop sessions; only owned temporary storage. */
-async function memoryHost(t: TestContext, queryFn: QueryFn = scriptedQuery().queryFn, status = router.status) {
+async function memoryHost(t: TestContext, queryFn: QueryFn = scriptedQuery().queryFn, status = router.status, log?: (line: string) => void) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-memory-host-"));
   const sessions = new Sessions({ dir, router: { ...router, status }, permissions: PermissionQueue.open(path.join(dir, "permissions.json")), queryFn,
-    onEvent: () => {}, onSessions: () => {} });
+    ...(log ? { log } : {}), onEvent: () => {}, onSessions: () => {} });
   const server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router,
     hostName: "test", version: "test", recentCli: async () => [] });
   const peer = new MemoryPeer();
@@ -313,7 +314,7 @@ async function memoryHost(t: TestContext, queryFn: QueryFn = scriptedQuery().que
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const id = await sessions.create({ clientMsgId: "empty", cwd: dir, model: "test", effort: null, text: "" });
   server.connected(peer);
@@ -444,6 +445,66 @@ test("a send racing Stop receives a correlated error, then its retry is acknowle
   assert.deepEqual(users, ["first", "keep this"]);
 });
 
+for (const mode of ["rejects", "never answers"] as const) test(`Stop waits for the CLI itself and the phone stays connected when the CLI's interrupt ${mode} (#162)`, async t => {
+  const endTurn = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const users: string[] = [];
+  const closed: number[] = [];
+  const lines: string[] = [];
+  let interrupts = 0, queries = 0;
+  const f = await memoryHost(t, params => {
+    const generation = ++queries;
+    return {
+      async *[Symbol.asyncIterator]() {
+        for await (const user of params.prompt) {
+          users.push(String(user.message.content));
+          if (generation === 1) await endTurn.promise;
+          yield { type: "result", subtype: "success" };
+        }
+      },
+      interrupt: () => { interrupts++; return mode === "rejects" ? Promise.reject(new Error("CLI is gone")) : answer.promise; },
+      setModel: async () => {}, setPermissionMode: async () => {},
+      close: () => { closed.push(generation); endTurn.resolve(); },
+    };
+  }, undefined, line => lines.push(line));
+  await f.sessions.send(f.id, "first", "first");
+  await nextTick();
+  assert.equal(f.sessions.summaryOf(f.id)?.state, "running");
+  f.peer.receive({ t: "interrupt", session: f.id, reqId: "stop" });
+  await nextTick();
+  assert.ok(lines.some(line => /stop: asking the CLI to interrupt/.test(line)));
+  if (mode === "never answers") {
+    // A CLI that is slow to answer is waited for, however long: closing it early would let the next send
+    // start a second writer on the same transcript. The log says so after 10 s.
+    t.mock.timers.tick(10_000);
+    assert.ok(lines.some(line => /the CLI has not answered the interrupt after 10000 ms; still waiting for it/.test(line)));
+    t.mock.timers.tick(600_000);
+    await nextTick();
+    assert.equal(f.peer.frames.some(frame => frame.t === "res"), false, "Stop is still pending");
+    assert.deepEqual(closed, [], "the CLI was not dropped");
+    assert.equal(queries, 1, "and no second query was started");
+    assert.equal(f.sessions.summaryOf(f.id)?.state, "running");
+    answer.resolve();
+  }
+  const stopped = await f.peer.take("res");
+  assert.equal(stopped.reqId, "stop");
+  // A refusal still reaches the phone as the error it is; an answer is a stop.
+  assert.equal(stopped.ok, mode !== "rejects");
+  if (!stopped.ok) assert.equal(stopped.error, "CLI is gone");
+  assert.equal(interrupts, 1);
+  assert.ok(lines.some(line => mode === "rejects" ? /stop: the CLI refused the interrupt \(CLI is gone\); closing it/.test(line) : /stop: interrupted after \d+ ms/.test(line)));
+  assert.deepEqual(closed, [1], "the CLI is closed once its interrupt has been answered or refused");
+  assert.equal(f.sessions.summaryOf(f.id)?.state, "idle");
+  assert.equal(f.sessions.log(f.id).tail().events.some(e => e.kind === "notice" && e.code === "interrupted"), mode !== "rejects");
+  // The connection survived, and the session takes its next message on a fresh query.
+  f.peer.receive({ t: "ping", n: 7 });
+  assert.equal((await f.peer.take("pong")).n, 7);
+  await f.sessions.send(f.id, "second", "second");
+  for (let i = 0; i < 50 && users.length < 2; i++) await nextTick();
+  assert.deepEqual(users, ["first", "second"]);
+  assert.equal(queries, 2);
+});
+
 test("attachment upload is chunked, checks offsets, and sends image blocks", async t => {
   const f = await fixture(t);
   const id = await f.create();
@@ -511,7 +572,7 @@ test("Stop holds the queue before the result arrives and its late control reply 
 
 test("worker text and images use the existing session-scoped blob operation for host and desktop logs", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "worker-blob-wire-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   const desktopId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const workers = path.join(project, desktopId, "subagents");
@@ -632,10 +693,37 @@ test("scoped approvals are hidden and refused for legacy clients; sent is never 
   const denied = (await old.take("res", m => m.reqId === "unsafe-old")).msg;
   assert.ok(!denied.ok && /업데이트/.test(denied.error));
   const modern = await f.connect();
-  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["scopedAlways"] }));
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["scopedAlways", "handoffUnavailableNotice"] }));
   await modern.take("ready"); modern.send({ t: "attach", session: id });
   assert.deepEqual((await modern.take("events")).msg.events, log.tail().events);
   assert.equal(log.tail().events.find(e => e.kind === "permission")?.canAlways, true, "storage is never downgraded");
+});
+
+test("a running queue item is listed only to an app that announces queueSending; an older app gets the list without it", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const real = f.sessions.list.bind(f.sessions);
+  // A steer the engine holds for the turn's end is listed as waiting, yet is the mod's like a running one.
+  const queue = [{ id: "running", text: "Running now", attachments: 0, at: 1, sending: true as const }, { id: "held", text: "Held for the turn", attachments: 0, at: 1, wait: "desktop_busy" as const, modHeld: true as const }, { id: "waits", text: "Waits", attachments: 0, at: 2 }];
+  f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue, withdrawn: ["taken-back"] } : session);
+  const ids = (sessions: { id: string; queue?: { id: string }[] }[]) => sessions.find(session => session.id === id)?.queue?.map(item => item.id);
+  const old = await f.connect();
+  old.ws.send(JSON.stringify({ t: "hello", token, clientId: "old", features: ["handoffUnavailableNotice"] }));
+  const oldReady = (await old.take("ready")).msg;
+  assert.deepEqual(ids(oldReady.sessions), ["waits"], "build 31 would draw the running item with Edit, Remove and Send Now");
+  const modern = await f.connect();
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["queueSending"] }));
+  const modernReady = (await modern.take("ready")).msg;
+  assert.deepEqual(ids(modernReady.sessions), ["running", "held", "waits"]);
+  assert.deepEqual(modernReady.sessions.find(session => session.id === id)?.withdrawn, ["taken-back"]);
+  // The same on a later broadcast of the list.
+  f.server.onSessions();
+  assert.deepEqual(ids((await old.take("sessions")).msg.sessions), ["waits"]);
+  assert.deepEqual(ids((await modern.take("sessions")).msg.sessions), ["running", "held", "waits"]);
+  // A list whose only queued item is running leaves an older app with no queue at all.
+  f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue: [queue[0]!] } : session);
+  f.server.onSessions();
+  assert.equal((await old.take("sessions")).msg.sessions.find(session => session.id === id)?.queue, undefined);
 });
 
 test("missing image-only rows keep legacy placeholders in tail, history, replay and subagent pages", async t => {
@@ -667,6 +755,41 @@ test("missing image-only rows keep legacy placeholders in tail, history, replay 
   modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "files", features: ["sessionFiles", "unknown-future-feature"] }));
   await modern.take("ready"); modern.send({ t: "attach", session: id });
   assert.deepEqual((await modern.take("events")).msg.events.find(e => e.seq === event.seq), event);
+});
+
+test("an app without deliveryV1 is sent no delivered message or update: they take no slot, and an all-delivery page is not the end of history", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const log = f.sessions.log(id);
+  const delivery = { kind: "peer" as const, senderAppId: "local_22222222-2222-4222-8222-222222222222", relationship: "peer" as const };
+  const mine = log.append({ kind: "user", text: "Mine", clientMsgId: "m1" });
+  // A whole page and more of delivered messages (each large) between the person's message and the newest ones.
+  for (let n = 0; n < 40; n++) log.append({ kind: "user", text: `${"x".repeat(12_000)}${n}`, clientMsgId: `d${n}`, delivery });
+  log.append({ kind: "delivery_update", clientMsgId: "d3", delivery: { ...delivery, relationship: "nested" } });
+  const last = log.append({ kind: "assistant", msg: "a1", model: "test", text: "Answer", tools: [] });
+  const old = await f.auth();
+  old.send({ t: "attach", session: id });
+  const tail = (await old.take("events")).msg;
+  assert.ok(tail.events.every(e => e.kind !== "delivery_update" && !(e.kind === "user" && e.delivery)));
+  assert.ok(tail.events.some(e => e.seq === last.seq));
+  // The page before the tail holds nothing this app draws; it is asked past, so "Mine" still arrives.
+  old.send({ t: "history", session: id, beforeSeq: tail.events[0]!.seq, reqId: "older" });
+  const older = (await old.take("history")).msg;
+  const seen = [...tail.events, ...older.events];
+  assert.ok(seen.some(e => e.kind === "user" && e.clientMsgId === "m1"), "the person's own message is not hidden behind a page of deliveries");
+  // A live delivery is not sent either (the host's cursor still moves), and the next drawn line arrives.
+  log.append({ kind: "user", text: "Late report", clientMsgId: "d41", delivery });
+  f.server.onEvent(id);
+  const next = log.append({ kind: "assistant", msg: "a2", model: "test", text: "Next", tools: [] });
+  f.server.onEvent(id);
+  const live = (await old.take("events")).msg;
+  assert.deepEqual(live.events.map(e => e.seq), [next.seq]);
+  // An app that announces deliveryV1 gets them all.
+  const modern = await f.connect();
+  modern.ws.send(JSON.stringify({ t: "hello", token, clientId: "modern", features: ["deliveryV1"] }));
+  await modern.take("ready"); modern.send({ t: "attach", session: id });
+  const all = (await modern.take("events")).msg.events;
+  assert.ok(all.some(e => e.kind === "delivery_update") && all.some(e => e.kind === "user" && e.delivery));
 });
 
 test("legacy missing-image pages retain every row within the frame cap", async t => {
@@ -704,6 +827,23 @@ test("set_mode returns correlated success/error and broadcasts the mode event", 
   await peer.take('events', m => m.events.some(e => e.kind === 'mode' && e.mode === 'plan'));
   peer.send({ t: 'set_mode', reqId: 'mode-error', sessionId: 'missing', mode: 'auto' });
   assert.equal((await peer.take('res', m => m.reqId === 'mode-error')).msg.ok, false);
+});
+
+test("a mode change for a Claude app session with Remote Control off is refused with settings_blocked and its own sentence", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "settings-blocked-wire-"));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab";
+  fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "user", cwd: project, message: { content: "From the app" } }) + "\n");
+  // The app holds the session (its CLI is open) and Remote Control is off: no bridge, no way for the change in.
+  const f = await fixture(t, {}, root, () => `42 claude --resume=${id}`);
+  const peer = await f.auth();
+  peer.send({ t: "set_mode", reqId: "mode-blocked", sessionId: id, mode: "default" });
+  const refused = (await peer.take("res", m => m.reqId === "mode-blocked")).msg;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.ok === false && refused.code, "settings_blocked");
+  assert.equal(refused.ok === false && refused.error, "이 세션의 Remote Control이 꺼져 있어 휴대폰에서 권한 모드와 모델을 변경할 수 없습니다. Claude 앱에서 이 세션의 Remote Control을 켠 뒤 다시 시도해 주세요.");
 });
 
 test("a legal queue over one frame arrives chunked, exact, and edit and send read the original", async t => {
@@ -748,6 +888,23 @@ test("a legal queue over one frame arrives chunked, exact, and edit and send rea
   hold.resolve();
   for (let i = 0; i < 50 && !users.includes(ascii); i++) await nextTick();
   assert.ok(users.includes(ascii), "the queued message reached the SDK whole");
+});
+
+test("a resend of an id another phone took back is answered with an ack that says withdrawn, never an error or a retry", async t => {
+  const { queryFn, hold } = holdingQuery([]);
+  const f = await memoryHost(t, queryFn);
+  f.peer.receive({ t: "send", session: f.id, clientMsgId: "busy", text: "hold the turn" });
+  await f.peer.take("ack");
+  f.sessions.enqueue(f.id, "lost-ack", "Original");
+  assert.equal(f.sessions.removeQueued(f.id, "lost-ack")?.text, "Original");
+  f.peer.receive({ t: "send", session: f.id, clientMsgId: "lost-ack", text: "Original" });
+  const refused = await f.peer.take("ack");
+  // An app that does not know `withdrawn` reads this as any ack: it stops retrying and clears its record.
+  assert.deepEqual(refused, { t: "ack", clientMsgId: "lost-ack", session: f.id, withdrawn: true });
+  f.peer.receive({ t: "req", reqId: "again", op: { op: "enqueue", session: f.id, clientMsgId: "lost-ack", text: "Original" } });
+  assert.deepEqual(await f.peer.take("res"), { t: "res", reqId: "again", ok: true, data: { queued: false, withdrawn: true } });
+  assert.equal(f.sessions.summaryOf(f.id)?.queue, undefined, "it never went back in the queue");
+  hold.resolve();
 });
 
 test("an old client keeps the old wire while a requesting one gets the same list chunked", async t => {
@@ -859,7 +1016,7 @@ test("desktop polling runs on its own timer with no phone connected, so completi
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-live-wire-"));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const file = path.join(project, `${id}.jsonl`);
   let now = Date.now();
@@ -887,7 +1044,7 @@ test("desktop polling runs on its own timer with no phone connected, so completi
 
 test("desktop sessions use ready, history, blobs and continue through a same-session ACK", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-wire-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -1161,6 +1318,27 @@ test("WebSocket upgrade refuses an evil Origin", { timeout: TEST_TIMEOUT }, asyn
   });
 });
 
+test("a phone session on a host with no Claude app handoff reaches an older app as a plain text notice (#181)", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const stored = f.sessions.log(id).tail().events.find(e => e.kind === "notice" && e.code === "desktop_handoff_unavailable");
+  assert.ok(stored?.kind === "notice" && stored.text === undefined, "the log keeps the real code, and the notice carries no command");
+  const legacy = await f.connect();
+  legacy.send({ t: "hello", token, clientId: "legacy" });
+  await legacy.take("ready");
+  legacy.send({ t: "attach", session: id });
+  const seen = (await legacy.take("events")).msg.events.find(e => e.kind === "notice");
+  assert.ok(seen?.kind === "notice");
+  assert.equal(seen.code, "desktop_settings_failed");
+  // Two sentences: not in the desktop app, and the phone keeps working. No command to run.
+  assert.equal(seen.text, "이 세션은 Claude 데스크톱 앱에 표시되지 않습니다. 이 컴퓨터에서는 데스크톱 앱으로 세션을 옮길 수 없지만, 휴대폰에서는 계속 사용할 수 있습니다.");
+  const modern = await f.auth();
+  modern.send({ t: "attach", session: id });
+  const current = (await modern.take("events")).msg.events.find(e => e.kind === "notice");
+  assert.ok(current?.kind === "notice");
+  assert.equal(current.code, "desktop_handoff_unavailable");
+});
+
 test("attach tails without a cursor, replays exactly after epoch/seq, and tails for a wrong epoch", { timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   const id = await f.create();
@@ -1220,7 +1398,7 @@ for (const { textSize, count, poll } of [{ textSize: 20, count: 120, poll: false
     onEvent: session => server.onEvent(session), onSessions: () => server.onSessions() });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router, hostName: "test", version: "test", recentCli: async () => [] });
   const peers = [new MemoryPeer(), new MemoryPeer()];
-  t.after(async () => { await server.close(); sessions.shutdown(); await nextTick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await server.close(); sessions.shutdown(); await nextTick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const oldLog = sessions.log(id);
   for (let i = 0; i < 100; i++) oldLog.append({ kind: "user", text: `old-${i}`, clientMsgId: `old-${i}` });
   for (const peer of peers) {
@@ -1267,7 +1445,7 @@ for (const { textSize, count, poll } of [{ textSize: 20, count: 120, poll: false
 
 test("history rebuild reports its epoch and sends the replacement tail to every attached reader", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-epoch-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -1508,7 +1686,8 @@ for (const action of ["hold", "remove", "replace"] as const) test(`send-now rech
   else {
     f.sessions.removeQueued(f.id, "queued-now");
     if (action === "replace") {
-      f.sessions.enqueue(f.id, "queued-now", "original");
+      // The same id can no longer come back once taken out (it is refused as withdrawn); another message takes its place.
+      f.sessions.enqueue(f.id, "queued-next", "original");
       f.sessions.holdQueue(f.id);
     }
   }
@@ -1628,9 +1807,9 @@ test("session lists wait for a backed-up connection to drain and only the newest
   assert.equal(f.peer.frames.filter(frame => frame.t === "sessions").length, 1);
 });
 
-test("desktop snapshot updates wait for drain and send only the newest tail", async t => {
+test("desktop snapshot updates wait for drain and send what the phone has not seen, in one frame", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-tail-pressure-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   const id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -1653,12 +1832,55 @@ test("desktop snapshot updates wait for drain and send only the newest tail", as
   peer.bufferedAmount = 0;
   await waitFor(() => peer.frames.some(frame => frame.t === "events"));
   const tail = await peer.take("events");
-  assert.ok(tail.tail);
-  assert.ok(tail.events.some(event => event.kind === "user" && event.text === "update-10"));
+  // The snapshot only grew, so its epoch held: the phone gets the missed events after its cursor, not a new tail.
+  assert.equal(tail.tail, undefined);
+  assert.deepEqual(tail.events.map(event => event.kind === "user" ? event.text : event.kind), Array.from({ length: 10 }, (_, i) => `update-${i + 1}`));
   assert.equal(peer.frames.filter(frame => frame.t === "events").length, 0);
 });
 
-test("history pages a >=2 MiB log back to seq 1 with bounded frames and every visible seq exactly once", { timeout: TEST_TIMEOUT }, async t => {
+test("a session list that shows more events than an attached phone holds sends it the rest, under the same epoch", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id });
+  const first = await peer.take("events");
+  const log = f.sessions.log(id);
+  assert.equal(first.msg.epoch, log.epoch);
+  // An event appended with no onEvent call (a finished background worker's `done` is appended to its parent snapshot this way).
+  const appended = log.append({ kind: "user", text: "grew quietly", clientMsgId: "grew-quietly" });
+  f.server.onSessions();
+  const grown = await peer.take("events", msg => msg.events.some(event => event.seq === appended.seq));
+  assert.equal(grown.msg.epoch, log.epoch);
+  assert.equal(grown.msg.tail, undefined, "the same epoch continues after the phone's cursor, it is not a new tail");
+});
+
+test("a history read that finds an attached snapshot grown under the same epoch sends the attached phone the rest", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-history-growth-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "user", uuid: "g-0", cwd: root, message: { content: "first" } }) + "\n");
+  const f = await fixture(t, {}, root);
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id });
+  const first = await peer.take("events");
+  const log = f.sessions.log(id);
+  assert.equal(first.msg.epoch, log.epoch);
+  // An event appended to the snapshot with no onEvent or session-list call (a finished background worker's
+  // `done` is appended to its parent this way): nothing announces it but the next read.
+  const appended = log.append({ kind: "user", text: "grew quietly", clientMsgId: "grew-on-history" });
+  peer.send({ t: "history", session: id, beforeSeq: first.msg.events[0]!.seq, reqId: "reads" });
+  await peer.take("history", msg => msg.reqId === "reads");
+  await peer.barrier();
+  // The read itself wakes the phone (no waiting for the desktop poll to notice the growth).
+  assert.ok(peer.frames.some(frame => frame.msg.t === "events" && frame.msg.events.some(event => event.seq === appended.seq)), "the read sent the phone the new event");
+  const grown = await peer.take("events", msg => msg.events.some(event => event.seq === appended.seq));
+  assert.equal(grown.msg.epoch, log.epoch);
+  assert.equal(grown.msg.tail, undefined, "the same epoch continues after the phone's cursor, it is not a new tail");
+});
+
+test("history pages a >=2 MiB log back to seq 1 with bounded frames and every visible seq exactly once",{ timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   const id = await f.create();
   const expected = seedLargeLog(f.sessions, id);
@@ -1770,7 +1992,7 @@ test("a send orphaned by a host restart answers outcome_unknown over the socket 
     for (const session of sessions.list()) sessions.stop(session.id);
     await nextTick();
     sessions.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const id = await sessions.create({ clientMsgId: "restart-1", cwd, model: "claude-test", effort: "high", text: "ping" });
   await waitFor(() => sessions.list()[0]?.state === "idle");
@@ -2018,6 +2240,23 @@ test("a desktop login problem cleared while the router check waits stays cleared
   await check;
   assert.equal(server.hostInfo.ripple?.mode?.name, "Maxing", "the check did write the changed mode");
   assert.equal(server.hostInfo.desktopProblem, undefined, "and did not bring the cleared problem back");
+});
+
+test("the engine contract check reaches ready and connected phones, and a re-check that finds the same thing sends nothing", { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  const early = await f.auth();
+  const bare = early.received.find(frame => frame.msg.t === "ready")!.msg as Extract<HostMsg, { t: "ready" }>;
+  assert.equal("engineCompatibility" in bare.host, false, "no check yet, so nothing is claimed (an old host looks the same)");
+  const info = { status: "changed" as const, severity: "additive" as const, checkedAt: 1, oldHash: "aaaaaaaaaaaa", newHash: "bbbbbbbbbbbb", symbols: ["TurnStepChunk"], action: "review-soon" };
+  f.server.setEngineCompatibility(info);
+  const pushed = (await early.take("host")).msg;
+  assert.deepEqual(pushed.host.engineCompatibility, info);
+  f.server.setEngineCompatibility({ ...info, checkedAt: 2 });
+  await early.barrier();
+  assert.equal(early.frames.filter(frame => frame.msg.t === "host").length, 0, "only `checkedAt` moved");
+  const late = await f.auth();
+  const ready = late.received.find(frame => frame.msg.t === "ready")!.msg as Extract<HostMsg, { t: "ready" }>;
+  assert.equal(ready.host.engineCompatibility?.severity, "additive", "a phone that connects later gets it in ready");
 });
 
 test("the context window the SDK reports for a model is kept for Mac sessions on that model", { timeout: TEST_TIMEOUT }, async t => {

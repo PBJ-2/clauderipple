@@ -45,7 +45,7 @@ function fixture(t: import("node:test").TestContext) {
   t.after(async () => {
     for (const sessions of hosts.splice(0)) sessions.shutdown();
     await new Promise(resolve => setImmediate(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
     file, registry, posts,
@@ -68,7 +68,8 @@ test("a re-appended block after a bridge-session line emits no duplicate events"
     line({ type: "assistant", uuid: "a2", message: { id: "m2", model: "model", content: [{ type: "text", text: "new answer" }] } }));
   await sessions.pollDesktop();
   const events = f.events(sessions);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1", "a2"]);
+  // A text line's row is keyed by its message and its block's place there (desktop.ts MessageKeys).
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0", "m2:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1, "the copied prompt is not shown twice");
 });
 
@@ -83,7 +84,8 @@ test("the dedupe survives a host restart", async t => {
   const second = f.open();
   await second.pollDesktop();
   const events = f.events(second);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1", "a2"]);
+  // A text line's row is keyed by its message and its block's place there (desktop.ts MessageKeys).
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0", "m2:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1);
 });
 
@@ -93,7 +95,7 @@ test("an import of a transcript that already holds a re-appended block emits eac
   const sessions = f.open();
   sessions.log(id);
   const events = f.events(sessions);
-  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["a1"]);
+  assert.deepEqual(events.filter(e => e.kind === "assistant").map(e => e.kind === "assistant" && e.msg), ["m1:0"]);
   assert.equal(events.filter(e => e.kind === "user").length, 1);
 });
 
@@ -151,7 +153,7 @@ test("both versions of one line replayed after a reconnect are copies, and a new
   // A reconnect re-appends the same block: both versions were emitted once and neither is new.
   fs.appendFileSync(f.file, line({ type: "bridge-session" }) + line(partial) + line(completed));
   await sessions.pollDesktop();
-  const texts = () => f.events(sessions).filter(e => e.kind === "assistant" && e.msg === "a3").map(e => e.kind === "assistant" ? e.text : "");
+  const texts = () => f.events(sessions).filter(e => e.kind === "assistant" && e.msg === "m3:0").map(e => e.kind === "assistant" ? e.text : "");
   assert.deepEqual(texts(), ["half an answer", "half an answer, finished"]);
   // A third version under that uuid is a real rewrite and is emitted.
   fs.appendFileSync(f.file, line({ ...partial, message: { ...partial.message, content: [{ type: "text", text: "the whole answer" }] } }));
@@ -161,7 +163,7 @@ test("both versions of one line replayed after a reconnect are copies, and a new
 
 test("a line is marked seen only by its last event, so a crash between them re-emits it", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-partial-line-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const uuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   // One assistant line contributing two events: a thinking block and then the answer text.
   const converted = line({ type: "assistant", uuid, timestamp: "2026-11-05T01:00:01Z", message: { id: "m1", model: "model", content: [{ type: "thinking", thinking: "pondering" }, { type: "text", text: "answer" }] } });
@@ -186,7 +188,7 @@ test("a line is marked seen only by its last event, so a crash between them re-e
 
 test("a re-appended worker launch line does not disturb the running worker", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-seen-worker-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const log = EventLog.open({ dir });
   t.after(() => log.close());
   const resolve = () => ({ model: "worker-model", steps: 2, description: "worker", terminal: null });
@@ -267,7 +269,7 @@ test("a re-appended older prompt does not start a turn or clear the running plan
 
 test("the transcript line record is bounded and rebuilt from the log on open", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-lines-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const log = EventLog.open({ dir, lineCap: 3 });
   for (const src of ["a", "b", "c", "d"]) log.append({ kind: "result", ok: true, ms: 1, turns: 1, src, srcHash: 1 });
   assert.equal(log.lineSeen("a", 1), false, "the oldest line is evicted");

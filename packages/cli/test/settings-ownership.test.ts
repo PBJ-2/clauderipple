@@ -18,7 +18,7 @@ process.env.CLAUDERIPPLE_HOME = path.join(root, "unused-home");
 process.env.CLAUDE_APP_SUPPORT = path.join(root, "Claude-3p");
 process.env.CLAUDERIPPLE_LAUNCHER_DIR = path.join(root, "Applications");
 process.env.CODEX_HOME = path.join(root, "unused-codex");
-process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
+process.on("exit", () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 const { applyProxyEnv, removeProxyEnv, setAgentTitleHook, setStatusMod, settingsPath, syncModelSlots } = await import("../src/settings.ts");
 const { ownersPath, readOwners } = await import("../src/owners.ts");

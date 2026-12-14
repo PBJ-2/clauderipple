@@ -20,7 +20,7 @@ function fixture(t: import("node:test").TestContext): { root: string; outside: s
   fs.writeFileSync(path.join(root, "big.bin"), Buffer.alloc(FOLDER_READ_CAP + 1));
   fs.unlinkSync(path.join(outside, "private.txt")); // keep the escape target existing but empty
   fs.writeFileSync(path.join(outside, "private.txt"), "not for the phone\n");
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return { root, outside };
 }
 
@@ -36,6 +36,17 @@ test("the session folder lists folders first, without dotfiles, and marks an esc
   assert.equal(listing.entries.find(e => e.name === "big.bin")?.bytes, FOLDER_READ_CAP + 1);
   assert.equal(listing.entries.some(e => e.name === ".hidden"), false);
   assert.equal(listing.truncated, false);
+});
+
+test("a folder whose hidden entries fill the sample still says the listing is cut", async t => {
+  const { root } = fixture(t);
+  const crowded = path.join(root, "crowded");
+  fs.mkdirSync(crowded);
+  for (let i = 0; i < 801; i++) fs.writeFileSync(path.join(crowded, `.h${i}`), "");
+  fs.writeFileSync(path.join(crowded, "seen.txt"), "");
+  const listing = await listSessionFolder(root, "crowded");
+  assert.ok(listing.entries.length <= 200);
+  assert.equal(listing.truncated, true, "802 entries were there; only a sample was looked at");
 });
 
 test("walking down and back up stays inside the session folder", async t => {

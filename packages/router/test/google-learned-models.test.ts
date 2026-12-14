@@ -519,7 +519,7 @@ const answered = (result: { status: number; body: string }): void => {
 };
 function homeWithAccount(t: TestContext): string {
   const home = tempHome();
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   saveGoogleAccount(home, { accessToken: "tok", refreshToken: "rt", projectId: "proj", email: "a@example.test", expiresAt: Date.now() + 24 * 3_600_000 });
   return home;
 }

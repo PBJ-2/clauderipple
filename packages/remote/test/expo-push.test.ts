@@ -40,7 +40,7 @@ test('native payload contains only fixed lines and session id; persists per clie
     assert.equal(expoBody(failed, 'en'), 'Work failed');
     restored.unsubscribe('device');
     assert.deepEqual(new ExpoNotifier(options).devices(), []);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('DeviceNotRegistered removes a token but never its concurrent replacement; errors retain tokens', async () => {
@@ -60,7 +60,7 @@ test('DeviceNotRegistered removes a token but never its concurrent replacement; 
     const failing = new ExpoNotifier({ dir, seenRecently: () => false, log: () => { errors++; }, send: async () => { throw new Error('network'); } });
     failing.subscribe('device', token, 'ko'); await failing.onEvent('session', done);
     assert.deepEqual(failing.devices(), ['device']); assert.equal(errors, 1);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 function decrypt(e: string, key: string): unknown {
@@ -101,8 +101,8 @@ test('keyed iOS/Android encrypt localized private content, authenticate it, pers
     assert.notEqual(sent[0]!.data.e, sent[1]!.data.e, 'random nonce per device');
     sent.length = 0;
     await restored.onEvent('s', permission);
-    assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `승인 필요 · ${secret}: ${secret}`);
-    assert.equal((decrypt(sent[1]!.data.e!, key) as { body: string }).body, `Needs approval · ${secret}: ${secret}`);
+    assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `승인 요청 · Private prompt output path error: ${secret}`);
+    assert.equal((decrypt(sent[1]!.data.e!, key) as { body: string }).body, `Approval needed · Private prompt output path error: ${secret}`);
     sent.length = 0;
     await restored.onEvent('s', failed);
     assert.equal((decrypt(sent[0]!.data.e!, key) as { body: string }).body, `실패 · ${secret}`);
@@ -112,7 +112,7 @@ test('keyed iOS/Android encrypt localized private content, authenticate it, pers
     restored.unsubscribe('ios'); restored.unsubscribe('android');
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
     assert.ok(!fs.readFileSync(file, 'utf8').includes(key));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('private copy clips unicode, flattens markdown, uses folder and fixed-copy fallbacks', () => {
@@ -123,7 +123,7 @@ test('private copy clips unicode, flattens markdown, uses folder and fixed-copy 
   assert.equal(Array.from(clipped.body).length, 180);
   assert.ok(!clipped.title.includes('�'));
   assert.equal(pushContent(done, 'en', {}, 'Work finished').body, 'Work finished');
-  assert.equal(pushContent({ kind: 'permission' }, 'ko', { tool: 'Bash', summary: 'npm test' }, '승인을 기다립니다').body, '승인 필요 · Bash: npm test');
+  assert.equal(pushContent({ kind: 'permission' }, 'ko', { tool: 'Bash', summary: 'npm test' }, '승인을 기다립니다').body, '승인 요청 · 명령 실행: npm test');
   assert.equal(pushContent({ kind: 'result', ok: false }, 'en', { error: 'timeout' }, 'Work failed').body, 'Failed · timeout');
 });
 
@@ -146,7 +146,7 @@ test('resubscribe replaces key; context errors send generic notification, not si
     assert.equal(sent[1]!.body, 'Work finished'); assert.equal(sent[1]!.data.e, undefined);
     notifier.subscribe('d', token, 'en');
     assert.ok(!fs.readFileSync(path.join(dir, 'expo-push.json'), 'utf8').includes(key));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test('Expo HTTP boundary handles ticket and receipt invalidation and transient errors', async () => {
@@ -172,5 +172,5 @@ test('the payload names the host identity when one is configured', async () => {
     assert.deepEqual(sent[0]!.data, { session: 'session', host: 'host-key' });
     // The cleartext body stays fixed; the host is an identifier, not conversation content.
     assert.ok(!JSON.stringify(sent[0]).includes(secret));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });

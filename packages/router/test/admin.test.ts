@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readLogged } from "./logged.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -15,6 +16,7 @@ import type { QuotaGroup } from "../src/providers/google/usage.ts";
 import { OpenCodeUsage, type OpenCodeWindow } from "../src/providers/opencode-usage.ts";
 import { MiniMaxUsage } from "../src/providers/minimax-usage.ts";
 import { RequestLog } from "../src/requestlog.ts";
+import { AgentProgress } from "../src/providers/antigravity-cli/progress.ts";
 import { PRESETS } from "../src/presets.ts";
 import { saveClaudeAuthFile, saveClaudeOAuthFile } from "../src/providers/anthropic-token-file.ts";
 import { listClaudeAccounts, markClaudeAccountNeedsReauth, readClaudeAccountsFile, readClaudeOAuthAccounts, saveClaudeOAuthAccount, setCurrentClaudeAccountPaused, setPreferredClaudeAccount, subjectHash, updateClaudeAccount } from "../src/providers/anthropic-accounts.ts";
@@ -45,7 +47,9 @@ async function withAdmin(
     providerHealth?: NonNullable<AdminDeps["providerHealth"]>;
     modelHealth?: NonNullable<AdminDeps["modelHealth"]>;
     processPriority?: NonNullable<AdminDeps["processPriority"]>;
-    shutdown?: () => void;
+    shutdown?: NonNullable<AdminDeps["shutdown"]>;
+    restartState?: NonNullable<AdminDeps["restartState"]>;
+    notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
     runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
     startCliDetached?: (args: string[], log: string) => void;
@@ -61,6 +65,7 @@ async function withAdmin(
     chatgpt?: NonNullable<AdminDeps["chatgpt"]>;
     google?: NonNullable<AdminDeps["google"]>;
     opencodeUsage?: NonNullable<AdminDeps["opencodeUsage"]>;
+    agyUsage?: NonNullable<AdminDeps["agyUsage"]>;
     minimaxUsage?: NonNullable<AdminDeps["minimaxUsage"]>;
     claudeUsage?: NonNullable<AdminDeps["claudeUsage"]>;
     claudeIdentity?: NonNullable<AdminDeps["claudeIdentity"]>;
@@ -69,6 +74,8 @@ async function withAdmin(
     googleOAuthFetch?: (url: string, init?: RequestInit) => Promise<Response>;
     googleOAuthPort?: number;
     agentsChanged?: () => void;
+    picker?: NonNullable<AdminDeps["picker"]>;
+    noteAgySteer?: NonNullable<AdminDeps["noteAgySteer"]>;
   } = {},
 ): Promise<void> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-admin-"));
@@ -104,7 +111,7 @@ async function withAdmin(
     else process.env.CLAUDERIPPLE_HOME = prevHome;
     if (prevSettings === undefined) delete process.env.CLAUDE_SETTINGS_PATH;
     else process.env.CLAUDE_SETTINGS_PATH = prevSettings;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -184,6 +191,93 @@ for (const kind of ["chatgpt", "claude", "google"]) {
   });
 }
 
+test("chatgpt account PATCH: usageCap is a whole percent 1-99, null clears it, and the borrowed Codex login refuses it", async () => {
+  const changed: string[] = [];
+  await withAdmin(makeCfg(), async ({ port, home }) => {
+    const chatgpt = await import("../src/providers/chatgpt/accounts.ts");
+    const id = chatgpt.saveChatGptAccount(home, { accessToken: "test-a", refreshToken: "test-refresh-a", expiresAt: Date.now() + 3_600_000, accountId: "a" }).id;
+    const endpoint = `${base()}:${port}/api/chatgpt-accounts`;
+    const patch = (target: string, body: unknown) => fetch(`${endpoint}/${target}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const stored = () => chatgpt.readChatGptAccounts(home)[0]!.usageCap;
+    for (const bad of [0, 100, 101, -1, 1.5, "70", true]) {
+      const res = await patch(id, { usageCap: bad });
+      assert.equal(res.status, 400, `${JSON.stringify(bad)} is refused`);
+      assert.match(((await res.json()) as { error: string }).error, /usageCap/);
+    }
+    assert.equal(stored(), undefined);
+    assert.deepEqual(changed, [], "a refused change tells nobody");
+    assert.equal((await patch(id, { usageCap: 70 })).status, 200);
+    assert.equal(stored(), 70);
+    assert.deepEqual(changed, [id], "the running adapters judge their last reading against it now");
+    const rows = (await (await fetch(endpoint)).json() as { accounts: { id: string; usageCap?: number }[] }).accounts;
+    assert.equal(rows.find((row) => row.id === id)?.usageCap, 70, "the account list shows the cap");
+    assert.equal((await patch(id, { usageCap: 99 })).status, 200);
+    assert.equal(stored(), 99);
+    assert.equal((await patch(id, { paused: true })).status, 200);
+    assert.equal(stored(), 99, "another change leaves the cap");
+    assert.equal((await patch(id, { usageCap: null })).status, 200);
+    assert.equal(stored(), undefined);
+    assert.deepEqual(changed, [id, id, id]);
+    const codex = await patch("codex", { usageCap: 70 });
+    assert.equal(codex.status, 409, "the Codex CLI's login is read-only here");
+    assert.match(((await codex.json()) as { error: string }).error, /usage cap/);
+    assert.equal((await patch("00000000-0000-4000-8000-000000000000", { usageCap: 70 })).status, 404);
+    assert.equal(changed.length, 3);
+  }, { chatgpt: () => ({ quota: {}, auth: {}, usageCapChanged: (id) => { changed.push(id); } }) });
+});
+
+test("mod-options: a ChatGPT account over its usage cap is out only while the reading's reset is still ahead", async () => {
+  const day = 86_400_000;
+  let readAt = Date.now();
+  const account = () => ({
+    id: "a", label: "A", expiresAt: Date.now() + 10_000, needsReauth: false, paused: false, preferred: false, inUse: false, source: "own" as const, state: "ready" as const, usageCap: 70, active: false,
+    quota: { at: readAt, rate_limits: { primary: { used_percent: 10, window_minutes: 300, reset_after_seconds: 600 }, secondary: { used_percent: 72, window_minutes: 10_080, reset_after_seconds: 3 * 86_400 } } },
+  });
+  const cfg = makeCfg({ providers: { codex: { type: "chatgpt", models: [{ id: "gpt-6.1-sol" }] } }, routes: {}, direct: [], aliases: {} });
+  await withAdmin(cfg, async ({ port }) => {
+    const usable = async () => {
+      const res = await fetch(`${base()}:${port}/api/mod-options`);
+      assert.equal(res.status, 200);
+      return ((await res.json()) as ModOptions).providers.find((p) => p.name === "codex")?.usable;
+    };
+    assert.equal(await usable(), false, "read just now at 72% of a 70% cap, three days to the reset");
+    readAt = Date.now() - 4 * day;
+    assert.equal(await usable(), true, "the same reading taken four days ago: its window has reset since, so it is no evidence of anything");
+    readAt = Date.now() - 1 * day;
+    assert.equal(await usable(), false, "a day old, two days still to run");
+  }, { chatgpt: () => ({ quota: {}, auth: {}, accounts: () => ({ codex: [account()] }) }), modelScoresFetch: async () => new Response("{}") });
+});
+
+test("the retired ACP provider is never eligible, its probe still reads as checking while it runs", { skip: process.platform === "win32" && "POSIX shell fake agy" }, async (t) => {
+  // A fake agy that says nothing while the marker exists: the first probe after a start is pending.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cr-admin-agy-"));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const marker = path.join(bin, "hold");
+  fs.writeFileSync(marker, "");
+  fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\nwhile [ -e '${marker}' ]; do sleep 0.05; done\n`, { mode: 0o700 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  const cfg = makeCfg({ providers: { gem: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] } }, routes: {}, direct: [], aliases: {} });
+  await withAdmin(cfg, async ({ port }) => {
+    const options = await (await fetch(`${base()}:${port}/api/mod-options`)).json() as ModOptions;
+    assert.equal(options.providers.find((p) => p.name === "gem")?.usable, false, "the worker picker never takes the retired route (§4d-iv)");
+    const status = await (await fetch(`${base()}:${port}/api/status`)).json() as { providers: Record<string, { checking?: boolean; reachable: boolean; usable?: boolean }> };
+    assert.equal(status.providers.gem?.checking, true);
+    assert.equal(status.providers.gem?.reachable, false);
+    assert.equal(status.providers.gem?.usable, false);
+    // The probe ends (here as a failure): its result replaces "checking"; the route stays unusable.
+    fs.rmSync(marker);
+    let checking: boolean | undefined = true;
+    for (let i = 0; i < 80 && checking; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      checking = ((await (await fetch(`${base()}:${port}/api/status`)).json()) as typeof status).providers.gem?.checking;
+    }
+    assert.equal(checking, undefined);
+    assert.equal(((await (await fetch(`${base()}:${port}/api/mod-options`)).json()) as ModOptions).providers.find((p) => p.name === "gem")?.usable, false);
+  }, { modelScoresFetch: async () => new Response("{}") });
+});
+
 // Pinned worker files are named and pinned from the stored accounts, so the admin endpoints that
 // change an account re-derive them instead of waiting for a restart or a config save. The
 // regeneration is a `PinnedAgentSync`, whose notify is what resyncs remote hosts over the tunnels
@@ -242,7 +336,7 @@ test("mod-options lists a pinned Claude worker with the account it runs on", asy
       assert.equal(options.providers.find((provider) => provider.name === "anthropic")?.usable, true, "a stored account keeps the Claude provider usable");
     }, { agentDir });
   } finally {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -286,7 +380,7 @@ test("mod-options numbers a pinned worker's account as the limits do", async () 
       assert.deepEqual([noCurrent.accounts?.[0]?.name, noCurrent.accounts?.[0]?.current], ["second", undefined], "a stored account in first place is not the app login");
     }, { agentDir, claudeIdentity: async () => ({ email: "current@example.test", subjectHash: subjectHash("current")! }) });
   } finally {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -909,7 +1003,7 @@ test("admin mod-settings renames a rung and an allow-list entry saved under the 
       assert.deepEqual(settings.allowKnown, [now, "gpt-6-1-sol"]);
     }, { agentDir: agents });
   } finally {
-    fs.rmSync(agents, { recursive: true, force: true });
+    fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -943,7 +1037,7 @@ test("admin mod-settings leaves a hand-written worker at a 0.12.18 name, and eve
       assert.equal(fs.readFileSync(path.join(agents, `${legacy}.md`), "utf8"), hand, "the hand file is untouched");
     }, { agentDir: agents });
   } finally {
-    fs.rmSync(agents, { recursive: true, force: true });
+    fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1013,7 +1107,7 @@ test("admin mod-options offers owned workers, every provider model, judge candid
       ] }) }),
       modelScoresFetch: async () => Response.json({ source: "https://artificialanalysis.ai", attribution: "Data: Artificial Analysis (artificialanalysis.ai)", generatedAt: "2026-10-10T00:00:00Z", models: [{ slug: "gpt-6-1-sol-high", base: "gpt-6-1-sol", effort: "high", intelligence: 50.24, costPerTask: 0.3191 }] }),
     });
-  } finally { fs.rmSync(agents, { recursive: true, force: true }); }
+  } finally { fs.rmSync(agents, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("admin config saves isolate client settings and restore the caller environment on failure", async () => {
@@ -1047,7 +1141,7 @@ test("admin config saves isolate client settings and restore the caller environm
   } finally {
     if (prevSettings === undefined) delete process.env.CLAUDE_SETTINGS_PATH;
     else process.env.CLAUDE_SETTINGS_PATH = prevSettings;
-    fs.rmSync(outer, { recursive: true, force: true });
+    fs.rmSync(outer, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1490,7 +1584,7 @@ test("GET /api/claude-models uses named entries from code and ccd picker surface
     assert.deepEqual(await res.json(), { source: "picker", models: [{ id: "claude-opus-5", name: "Opus 5" }] });
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1521,7 +1615,7 @@ test("GET /api/ping answers from memory, and /api/status in picker mode does not
   } finally {
     admin.close();
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME; else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1564,7 +1658,7 @@ test("POST /api/image answers with the image bytes, and refuses a bad request be
     assert.equal(asked.length, 1, "nothing generated for a refused request");
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1768,6 +1862,25 @@ test("POST /api/providers/probe accepts native Claude Code auth and reports only
   });
 });
 
+// The Keychain is read off the loop, so the dashboard's first check used to find nothing read yet and
+// report "not signed in" for a login that was only not read yet.
+test("the first Claude sign-in check waits for the Keychain read instead of reporting not signed in", async () => {
+  const login = JSON.stringify({ claudeAiOauth: { accessToken: "fake-keychain", expiresAt: Date.now() + 3_600_000 } });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "anthropic", auth: "claude-code" }) });
+    const body = await res.json() as { ok: boolean; auth: string; source: string | null };
+    assert.equal(body.source, "keychain");
+    assert.equal(body.ok, true);
+    assert.equal(body.auth, "ok");
+  }, {
+    claudeCodeCredentialReaders: {
+      keychain: () => null,
+      credentialsFile: () => null,
+      keychainAsync: async () => { await new Promise((resolve) => setTimeout(resolve, 80)); return login; },
+    },
+  });
+});
+
 test("the probe names our own stored sign-in even while a Claude Desktop session outranks it", async () => {
   const observed = new ObservedClaudeCodeAuth();
   observed.observe(["authorization", "Bearer desktop-token", "anthropic-beta", "oauth-2025-04-20", "user-agent", "claude-cli/2.1.272"]);
@@ -1804,7 +1917,28 @@ test("POST /api/providers/probe sends Anthropic API-key headers and treats a mod
     assert.equal(seen.headers?.get("x-api-key"), "secret-key");
     assert.equal(seen.headers?.get("anthropic-version"), "2023-06-01");
     assert.equal(JSON.parse(seen.body ?? "{}")?.max_tokens, 1);
-  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+});
+
+test("POST /api/providers/probe keeps the key's own max_tokens as the model's maxOutputTokens (issue #191)", async () => {
+  const cfg = makeCfg();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-admin-native-probe-max-"));
+  const configFile = path.join(home, "config.json");
+  fs.writeFileSync(configFile, JSON.stringify(cfg));
+  const admin = await startAdmin({
+    config: () => cfg, configFile, log: new Logger(null, 1_000_000, 1, false),
+    stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test",
+    requests: new RequestLog(path.join(home, "logs", "requests.jsonl")),
+    probeFetch: async (url) => new URL(url).pathname === "/v1/models"
+      ? new Response(JSON.stringify({ data: [{ type: "model", id: "claude-haiku-4-5-20251001", display_name: "Claude Haiku 4.5", lifecycle: "active", max_tokens: 64000 }] }), { status: 200 })
+      : new Response("{}", { status: 200 }),
+  });
+  try {
+    const res = await fetch(`${base()}:${admin.port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "anthropic", auth: "api-key", apiKey: "secret-key" }) });
+    const body = await res.json() as { models: { id: string; maxOutputTokens?: number }[] };
+    assert.equal(body.models[0]?.id, "claude-haiku-4-5");
+    assert.equal(body.models[0]?.maxOutputTokens, 64000);
+  } finally { admin.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
 test("POST /api/providers/probe rejects an incomplete native Anthropic request", async () => {
@@ -2203,8 +2337,110 @@ test("Codex and Claude subscription endpoints invoke the matching CLI command", 
     assert.deepEqual(calls, [{ args: ["codex", "on"] }, { args: ["claude-login"], timeout: 200_000 }, { args: ["claude-logout"] }]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("CLI-backed routes answer a failure with its reason in `error`, and log it (#183)", async (t) => {
+  const lines: string[] = [];
+  t.mock.method(Logger.prototype, "info", (msg: string) => { lines.push(msg); });
+  const calls: string[][] = [];
+  // What a headless Linux box without libnss3-tools produces: progress lines, then the CLI's own
+  // `error:` line, then blank lines (which are not the reason). A key-shaped value must not be logged.
+  // The dashboard's api() reads `error`, so this is what reaches its toast instead of "HTTP 500".
+  const output = "Step 1/3: trusting the ClaudeRipple CA in your NSS database\nerror: certutil not found. Install it (Ubuntu/Debian: `sudo apt install libnss3-tools`), then run `clauderipple picker on` again, token=abc123secret\n\n";
+  const reason = "error: certutil not found. Install it (Ubuntu/Debian: `sudo apt install libnss3-tools`), then run `clauderipple picker on` again, token=[REDACTED]";
+  const runCli = async (args: string[]) => { calls.push(args); return { ok: false, output }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const routes: [string, unknown, string[]][] = [
+      ["/api/picker", { enabled: true }, ["picker", "on"]],
+      ["/api/codex", { enabled: false }, ["codex", "off"]],
+      ["/api/agent-title", { enabled: true }, ["agent-title", "on"]],
+      ["/api/status-mod", { enabled: true }, ["mod", "on"]],
+      ["/api/claude-login", {}, ["claude-login"]],
+      ["/api/claude-logout", {}, ["claude-logout"]],
+      ["/api/google-logout", {}, ["google-logout"]],
+    ];
+    for (const [route, body, args] of routes) {
+      const res = await fetch(`${base()}:${port}${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(res.status, 500, route);
+      const answer = await res.json() as { ok: boolean; output: string; error?: string };
+      assert.equal(answer.ok, false, route);
+      assert.equal(answer.output, output, `${route} keeps the whole output`);
+      assert.equal(answer.error, reason, `${route} names the last line, redacted`);
+      assert.deepEqual(calls.at(-1), args, route);
+      assert.ok(lines.some((line) => line.startsWith("admin: ") && line.endsWith(`failed: ${reason}`)), `${route} logs the reason`);
+    }
+    assert.equal(lines.some((line) => line.includes("abc123secret")), false, "no secret reaches the log");
+  }, { runCli });
+  // Success is unchanged: no `error` key.
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/picker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, output: "fine" });
+  }, { runCli: async () => ({ ok: true, output: "fine" }) });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/picker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    const answer = await res.json() as { error?: string };
+    assert.equal(answer.error, "the command ended without any output");
+  }, { runCli: async () => ({ ok: false, output: "" }) });
+});
+
+test("a token-shaped string in the CLI's last line reaches neither `error` nor the log (#183)", async (t) => {
+  const lines: string[] = [];
+  t.mock.method(Logger.prototype, "info", (msg: string) => { lines.push(msg); });
+  const key = "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r";
+  const opaque = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+  // A JSON parse diagnostic quoting a malformed credential from settings.json, and the ways another
+  // layer may print one; each sits where the 300-character cut could otherwise leave its front showing.
+  const cases: [string, string][] = [
+    [`error: Unexpected token 'x', ..."AUTH_TOKEN": "${key}" x"... is not valid JSON`, key],
+    // Node 24 quotes a short excerpt, with or without the leading `...`; the fragment can be too
+    // short for the 24-character run rule, so the excerpt must be dropped whole.
+    [`error: Unexpected token 'a', ..."ANTHROPIC_AUTH_TOKEN": abcd1234ef"... is not valid JSON`, "abcd1234ef"],
+    [`error: Unexpected token ''', ..."ANTHROPIC_AUTH_TOKEN": 'sk-ant-x1"... is not valid JSON`, "sk-ant-x1"],
+    [`error: Unexpected token 'a', "{"env": {"A"... is not valid JSON`, `"{"env"`],
+    [`error: bad value ${jwt} in settings`, jwt],
+    [`error: header was Authorization: Bearer ${opaque}`, opaque],
+    [`error: ${"w ".repeat(140)}${opaque}${opaque}`, opaque.slice(0, 12)],
+    [`error: ANTHROPIC_AUTH_TOKEN ${opaque}-tail`, opaque],
+  ];
+  for (const [last, secret] of cases) {
+    const runCli = async () => ({ ok: false, output: `step 1\n${last}\n` });
+    await withAdmin(makeCfg(), async ({ port }) => {
+      const res = await fetch(`${base()}:${port}/api/picker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+      const answer = await res.json() as { error: string };
+      assert.equal(answer.error.includes(secret), false, `error: ${answer.error}`);
+      assert.match(answer.error, /^error: /, "the reason is still the CLI's own line");
+      assert.ok(answer.error.length <= 300);
+    }, { runCli });
+    assert.equal(lines.some((line) => line.includes(secret)), false, `log: ${lines.at(-1)}`);
+  }
+  // Ordinary reasons pass through untouched: paths and sentences have breaks well inside 24 characters.
+  const plain = "error: certutil failed: certutil: function failed: SEC_ERROR_READ_ONLY: attempt to write a read-only database (/home/u/.pki/nssdb)";
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/picker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    assert.equal((await res.json() as { error: string }).error, plain);
+  }, { runCli: async () => ({ ok: false, output: plain }) });
+  // An all-capitals constant, even one long enough for the run rule, is an error code and survives.
+  const code = "error: certutil: SEC_ERROR_PKCS11_DEVICE_ERROR: the token reader is not usable";
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const res = await fetch(`${base()}:${port}/api/picker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    assert.equal((await res.json() as { error: string }).error, code);
+  }, { runCli: async () => ({ ok: false, output: code }) });
+});
+
+test("status says whether the Claude desktop app has been on this computer (#183)", async () => {
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const status = await (await fetch(`${base()}:${port}/api/status`)).json() as { picker: { enabled: boolean; desktopPresent: boolean } };
+    assert.equal(status.picker.desktopPresent, true, "unknown is not reported as absent");
+  });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const status = await (await fetch(`${base()}:${port}/api/status`)).json() as { picker: { enabled: boolean; hosts: string[]; desktopPresent: boolean } };
+    assert.equal(status.picker.desktopPresent, false);
+    assert.equal(status.picker.enabled, false);
+  }, { picker: () => ({ enabled: false, hosts: [], last: null, desktopPresent: false }) });
 });
 
 test("ChatGPT login starts without waiting and reports its eventual result", async () => {
@@ -2284,7 +2520,7 @@ test("GET /api/requests resolves account names at read time without changing the
     for (const [provider, account] of [["claude", claude.id], ["claude", "current"], ["gpt", gpt.id], ["google", gemini.id], ["gpt", removed.id]] as const) {
       requests.add({ ...old, id: account, provider, account });
     }
-    const persisted = fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8");
+    const persisted = await readLogged(path.join(home, "logs", "requests.jsonl"));
     const cfg = makeCfg({ providers: {
       claude: { type: "anthropic", auth: "claude-code", accountPool: true },
       gpt: { type: "chatgpt", auth: "own" },
@@ -2324,7 +2560,7 @@ test("GET /api/requests resolves account names at read time without changing the
       assert.equal(label(gpt.id), "Renamed ChatGPT");
       assert.equal(label("snapshot"), "was@example.test", "a later login does not move the row");
       assert.equal(requests.list(10).some((record) => "accountLabel" in record), false, "the in-memory records are not enriched in place");
-      assert.equal(fs.readFileSync(path.join(home, "logs", "requests.jsonl"), "utf8"), persisted);
+      assert.equal(await readLogged(path.join(home, "logs", "requests.jsonl")), persisted);
       assert.doesNotMatch(persisted, /claude@example\.test|google@example\.test|codex@example\.test|today@example\.test|test-claude-token|test-gpt-token|test-workspace|test-google-token|test-project/);
     } finally { extra.close(); }
   });
@@ -2365,6 +2601,38 @@ test("GET /api/requests takes a comma-separated kind list", async () => {
       assert.deepEqual(await ids("kind=messages,nonsense"), ["turn"]);
       assert.deepEqual(await ids("kind=nonsense"), ["image", "count", "turn"]);
       assert.deepEqual(await ids("kind="), ["image", "count", "turn"]);
+
+      const failed = { at: new Date().toISOString(), ms: 5, status: 429, ok: false, kind: "messages" as const, source: "claude", target: "gpt", provider: "chatgpt", stream: false };
+      reloaded.add({ ...failed, id: "failure" });
+      reloaded.add({ ...failed, id: "resent", resent: true });
+      reloaded.add({ ...failed, id: "other-kind", kind: "count_tokens" });
+      reloaded.add({ ...failed, id: "other-provider", provider: "other" });
+      reloaded.add({ ...failed, id: "success", status: 200, ok: true });
+      const result = await (await fetch(`${base()}:${extra.port}/api/requests?n=1&kind=messages,image&provider=chatgpt&includeFailed=1`)).json() as { requests: { id: string }[]; failedRequests: { id: string }[] };
+      assert.deepEqual(result.requests.map((r) => r.id), ["success"]);
+      assert.deepEqual(result.failedRequests.map((r) => r.id), ["failure"]);
+    } finally {
+      extra.close();
+    }
+  });
+});
+
+test("GET /api/requests?session= carries that session's live Antigravity agent step, and no other query does", async () => {
+  await withAdmin(makeCfg(), async ({ home }) => {
+    const requests = new RequestLog(path.join(home, "logs", "requests.jsonl"));
+    const cfg = makeCfg({ admin: { port: 0 } });
+    const progress = new AgentProgress();
+    progress.set("s-a", "▶ npm test", {}, { kind: "execute", target: "npm test" });
+    const extra = await startAdmin({ config: () => cfg, configFile: path.join(home, "extra-config.json"), log: new Logger(null, 1_000_000, 1, false), stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test", requests,
+      agentProgress: (session) => progress.get(session) });
+    try {
+      const live = async (query: string): Promise<unknown> => ((await (await fetch(`${base()}:${extra.port}/api/requests?kind=messages&${query}`)).json()) as { live?: unknown }).live;
+      const own = await live("session=s-a") as { line: string; at: number; step: unknown };
+      assert.equal(own.line, "▶ npm test");
+      assert.deepEqual(own.step, { kind: "execute", target: "npm test" });
+      assert.equal(typeof own.at, "number");
+      assert.equal(await live("session=s-b"), undefined, "another session's band never sees it");
+      assert.equal(await live("n=60"), undefined, "nor does the log of every session");
     } finally {
       extra.close();
     }
@@ -2492,6 +2760,87 @@ test("POST /api/shutdown accepts, then drains", async () => {
       assert.equal(called, 1);
     },
     { shutdown: () => void called++ },
+  );
+});
+
+test("GET /api/restart reports the agy turns `clauderipple restart` waits for; the shutdown itself never waits", async () => {
+  let drains = 0;
+  const state = { agyTurns: 2, pid: 4321, turns: "main a1b2c3d4 3m12s, worker a1b2c3d4 40s" };
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), state);
+      // Agy turns running or not, a shutdown request drains at once: an installer stops the router
+      // on its own deadline and would kill a router still waiting for them.
+      assert.equal((await fetch(`${base()}:${port}/api/shutdown`, { method: "POST" })).status, 202);
+      assert.equal(drains, 1);
+    },
+    { shutdown: () => void drains++, restartState: () => state },
+  );
+  await withAdmin(makeCfg(), async ({ port }) => {
+    assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart`)).json(), { agyTurns: 0, pid: null, turns: "" }, "a router without the hook reports nothing to wait for");
+  });
+});
+
+test("GET /api/restart?exclude= hands the restart's own agy turn to the report, which leaves it out", async () => {
+  const asked: (string | undefined)[] = [];
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      assert.deepEqual(await (await fetch(`${base()}:${port}/api/restart?exclude=turn-1`)).json(), { agyTurns: 1, pid: 9, turns: "worker 5s", excluded: 1 });
+      await fetch(`${base()}:${port}/api/restart`);
+      await fetch(`${base()}:${port}/api/restart?exclude=`);
+      assert.deepEqual(asked, ["turn-1", undefined, undefined]);
+    },
+    { restartState: (exclude) => { asked.push(exclude); return { agyTurns: 1, pid: 9, turns: "worker 5s", ...(exclude ? { excluded: 1 } : {}) }; } },
+  );
+});
+
+test("POST /api/agy-permission-mode passes a session's Claude Code permission mode on, and refuses anything else", async () => {
+  const noted: [string, string | undefined, string | undefined][] = [];
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      const post = (body: string, headers: Record<string, string> = {}) =>
+        fetch(`${base()}:${port}/api/agy-permission-mode`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "default" }))).status, 200);
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", mode: "acceptEdits", turnId: "turn-1" }))).status, 200);
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", turnId: "turn-2" }))).status, 200, "the turn alone, when the engine serves no mode");
+      for (const bad of [{ session: "s", mode: "yolo" }, { session: "../x", mode: "default" }, { session: "s".repeat(101), mode: "default" }, { mode: "default" }, { session: "s" }, { session: "s", turnId: "" }, { session: "s", mode: "default", turnId: "t".repeat(101) }, null]) {
+        assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await post("not json")).status, 400);
+      assert.equal((await post(JSON.stringify({ session: "s", mode: "default", pad: "x".repeat(2000) }))).status, 413);
+      assert.equal((await post(JSON.stringify({ session: "s", mode: "default" }), { origin: "https://evil.example" })).status, 403);
+      assert.equal((await fetch(`${base()}:${port}/api/agy-permission-mode`)).status, 404);
+      assert.deepEqual(noted, [["3f2a-session_1", "default", undefined], ["3f2a-session_1", "acceptEdits", "turn-1"], ["3f2a-session_1", undefined, "turn-2"]]);
+    },
+    { notePermissionMode: (session, mode, turnId) => void noted.push([session, mode, turnId]) },
+  );
+});
+
+test("POST /api/agy-steer passes the mod's mid-turn signal or stop on, carrying no words, and refuses anything else", async () => {
+  const noted: [string, boolean, string | undefined][] = [];
+  await withAdmin(
+    makeCfg(),
+    async ({ port }) => {
+      const post = (body: string, headers: Record<string, string> = {}) =>
+        fetch(`${base()}:${port}/api/agy-steer`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+      const signal = await post(JSON.stringify({ session: "3f2a-session_1", turnId: "turn-1" }));
+      assert.equal(signal.status, 200);
+      assert.deepEqual(await signal.json(), { ok: true, heard: true });
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", stop: true }))).status, 200, "an older mod's stop names no turn");
+      assert.equal((await post(JSON.stringify({ session: "3f2a-session_1", stop: true, turnId: "turn-1" }))).status, 200, "the stop of a named turn");
+      for (const bad of [{ session: "s" }, { session: "s", turnId: "" }, { session: "s", turnId: "t".repeat(101) }, { session: "../x", turnId: "t" }, { session: "s", turnId: "", stop: true }, { session: "s", turnId: 3, stop: true }, { session: "s", stop: false }, { turnId: "t" }, null]) {
+        assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await post("not json")).status, 400);
+      assert.equal((await post(JSON.stringify({ session: "s", turnId: "t", pad: "x".repeat(2000) }))).status, 413);
+      assert.equal((await post(JSON.stringify({ session: "s", turnId: "t" }), { origin: "https://evil.example" })).status, 403);
+      assert.equal((await fetch(`${base()}:${port}/api/agy-steer`)).status, 404);
+      assert.deepEqual(noted, [["3f2a-session_1", false, "turn-1"], ["3f2a-session_1", true, undefined], ["3f2a-session_1", true, "turn-1"]]);
+    },
+    { noteAgySteer: (session, stop, turnId) => { noted.push([session, stop, turnId]); return true; } },
   );
 });
 
@@ -2661,7 +3010,7 @@ test("GET /api/claude-models de-duplicates surfaces and drops our own injected i
     assert.deepEqual(body.models.map((m) => m.id), ["claude-opus-5", "claude-sonnet-5"]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2696,7 +3045,7 @@ test("GET /api/claude-models keeps a Claude model ticked for the picker: only wh
     assert.deepEqual(body.models.map((m) => m.id), ["claude-opus-5", "claude-sonnet-5"]);
   } finally {
     admin.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3364,7 +3713,7 @@ test("backfillContextWindows fills only models without a window, leaving a set o
     assert.ok(lines.some((line) => line === "admin: opencode-go/muse-spark-1.3-contributor context window 1048576 (catalogue)"), `expected the catalogue log line, got ${JSON.stringify(lines)}`);
     assert.deepEqual(await backfillContextWindows(deps), [], "a second pass finds nothing left to fill");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3404,7 +3753,7 @@ test("backfillContextWindows fills a provider with no catalogue block from the s
     assert.equal("contextWindow" in (models.find((m) => m.id === "jev-1.13") ?? {}), false, "a model the catalogue does not list stays blank");
     assert.ok(lines.some((line) => line === "admin: hive/deepseek-ai/deepseek-v4.1-flash-1017 context window 256000 (catalogue)"), `expected the catalogue log line, got ${JSON.stringify(lines)}`);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3449,7 +3798,7 @@ test("adoptNewClaudeModels writes no window, so a route to the native pool keeps
   } finally {
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3475,10 +3824,10 @@ test("adoptNewClaudeModels takes the config lock before changing the file", asyn
     await assert.rejects(adoptNewClaudeModels(deps), (error: NodeJS.ErrnoException) => error.code === "ELOCKED");
     assert.deepEqual(fs.readFileSync(configFile), before);
   } finally {
-    fs.rmSync(`${configFile}.lock`, { recursive: true, force: true });
+    fs.rmSync(`${configFile}.lock`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     if (prevHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3773,7 +4122,7 @@ test("measureUnsettledModels: discovers effort for a ladderless provider's unset
     assert.deepEqual(onDisk?.providers.groq?.models?.[0]?.effortLevels, [], "a field the endpoint ignores is no effort");
     assert.deepEqual([...asked].sort(), ["kimi-k3", "llama-4"], "not the settled model, DeepSeek or the pass-through relay");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3861,7 +4210,7 @@ test("measureUnsettledModels re-measures Ollama's empty ladders, and leaves an e
     assert.ok(!asked.includes("settled"), `a settled model is not measured: ${JSON.stringify(asked)}`);
     assert.ok(!asked.includes("llama-4"), `a non-Ollama empty ladder is not measured: ${JSON.stringify(asked)}`);
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -4072,6 +4421,33 @@ test("GET /api/limits assembles every readable provider and honours limits:false
       { kind: "seven_day", used_percent: 52, window_minutes: 10080, reset_at: future },
       { kind: "window", used_percent: 92, window_minutes: 43200, reset_at: future },
     ] : [],
+  });
+});
+
+test("GET /api/limits lists the Antigravity agent's Gemini quota and marks a kept reading stale", async () => {
+  const future = Math.floor((Date.now() + 3_600_000) / 1000);
+  const cfg = makeCfg({ providers: {
+    agent: { type: "antigravity-cli" },
+    unread: { type: "antigravity-cli" },
+  } });
+  let stale = false;
+  await withAdmin(cfg, async ({ port }) => {
+    const read = async () => (await (await fetch(`${base()}:${port}/api/limits`)).json() as { providers: LimitsProvider[] }).providers;
+    const first = await read();
+    assert.deepEqual(first.map((p) => p.provider), ["agent"], "a provider with no reading has no row");
+    assert.equal(first[0]!.type, "antigravity-cli");
+    assert.equal(first[0]!.title, "Gemini");
+    const account = first[0]!.accounts[0]!;
+    assert.equal(account.stale, undefined);
+    assert.deepEqual(account.windows.map((w) => [w.kind, w.used_percent, w.window_minutes, w.reset_at]), [["five_hour", 12.4, 300, future], ["seven_day", 40.2, 10080, future]]);
+    assert.ok(!("read_at" in account.windows[0]!), "the internal read time is stripped");
+    stale = true;
+    assert.equal((await read())[0]!.accounts[0]!.stale, true);
+  }, {
+    agyUsage: async (name: string) => name === "agent" ? { stale, windows: [
+      { kind: "five_hour", used_percent: 12.4, window_minutes: 300, reset_at: future, read_at: Date.now() },
+      { kind: "seven_day", used_percent: 40.2, window_minutes: 10080, reset_at: future, read_at: Date.now() },
+    ] } : { windows: [], stale: false },
   });
 });
 

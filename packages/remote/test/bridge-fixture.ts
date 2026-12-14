@@ -14,6 +14,8 @@ export interface BridgeFixture {
   root: string; file: string; registry: Map<string, DesktopProcess>;
   sessions: Sessions; posts: Record<string, unknown>[]; permissions: PermissionQueue;
   emit: (payload: unknown, source?: string) => void;
+  /** A live-only frame (`ephemeral_event`, no sequence number), as Remote Control streams a turn's words. */
+  emitEphemeral: (payload: unknown, source?: string) => void;
   closeStream: () => void;
   history: unknown[];
   stateReads: () => number;
@@ -54,10 +56,11 @@ export function bridgeFixture(t: import("node:test").TestContext, opts: { stream
   const sessions = new Sessions({ now: () => now, log() {}, dir: path.join(root, "host"), desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient: client, permissions,
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
     queryFn: opts.query ?? (() => { throw new Error("must not spawn SDK"); }), ...(opts.watchTranscript ? { watchTranscript: opts.watchTranscript } : {}), onEvent: opts.onEvent ?? (() => {}), onSessions: () => { sessionsCalls++; } });
-  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   let sequence = 0;
   return { root, file, registry, sessions, posts, permissions, history,
     emit: (payload, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: client_event\ndata: ${JSON.stringify({ source, event_id: `e${++sequence}`, sequence_num: sequence, payload })}\n\n`)),
+    emitEphemeral: (payload, source = "worker") => controller!.enqueue(new TextEncoder().encode(`event: ephemeral_event\ndata: ${JSON.stringify({ source, payload })}\n\n`)),
     closeStream: () => controller!.close(),
     stateReads: () => stateReads, onSessions: () => sessionsCalls,
     advance: () => { now += 4000; }, setNow: (value: number) => { now = value; }, now: () => now,

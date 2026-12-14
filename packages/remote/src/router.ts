@@ -21,7 +21,8 @@ interface ModOptions {
  */
 const CLAUDE_ALIASES = [{ model: "opus", name: "Opus" }, { model: "sonnet", name: "Sonnet" }, { model: "haiku", name: "Haiku" }];
 interface EffortLevels { providers: Record<string, { default: string[]; models?: Record<string, string[]> }> }
-interface RequestRecord { source?: string; target?: string; provider?: string; effort?: string; ok?: boolean; status?: number; at?: string; usage?: { input?: number; cached?: number; cacheWrite?: number; output?: number } }
+/** `context`: the conversation's context after the response where the provider keeps it (the Antigravity agent), as the desktop band shows it. */
+interface RequestRecord { source?: string; target?: string; provider?: string; effort?: string; ok?: boolean; status?: number; at?: string; usage?: { input?: number; cached?: number; cacheWrite?: number; output?: number }; context?: number }
 interface Window { used_percent?: number; window_minutes?: number; reset_at?: number }
 
 export interface RouterStatus { ok: boolean; problem?: string; proxyEnv: Record<string, string> }
@@ -199,6 +200,11 @@ export function computeFigures(records: RequestRecord[], mainModel: string, wind
   let route: Figures["route"] = null;
   let source = mainModel;
   const workers = new Map<string, { model: string; provider: string; requests: number }>();
+  // A provider that keeps the conversation itself (the Antigravity agent) reports its context on the
+  // turn's row (`context`): the figure the desktop band shows. Its other rows (one per model call agy
+  // made) carry what those calls spent, never the context, so they do not set the gauge (audit
+  // 2026-12-11: the phone showed agy's spend, millions of tokens, as its context).
+  const keepsContext = new Set(records.filter((r) => typeof r.context === "number" && r.provider).map((r) => r.provider!));
   for (const r of records) {
     const target = r.target ?? r.source ?? "";
     if (base(target) === main || base(r.source ?? "") === main) {
@@ -206,7 +212,7 @@ export function computeFigures(records: RequestRecord[], mainModel: string, wind
       read += u.cached ?? 0;
       all += (u.input ?? 0) + (u.cached ?? 0) + (u.cacheWrite ?? 0);
       const at = r.at ? Date.parse(r.at) : 0;
-      const input = (u.input ?? 0) + (u.cached ?? 0) + (u.cacheWrite ?? 0);
+      const input = typeof r.context === "number" ? r.context : keepsContext.has(r.provider ?? "") ? 0 : (u.input ?? 0) + (u.cached ?? 0) + (u.cacheWrite ?? 0);
       // A request still streaming has no usage yet; it would read as an empty context (measured: 0% mid-turn).
       if (at > latest && input > 0) {
         latest = at; effort = toEffort(r.effort) ?? effort; lastInput = input;

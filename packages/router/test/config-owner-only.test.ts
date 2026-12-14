@@ -17,7 +17,7 @@ test("the router tightens an existing 0644 config.json to owner-only when it loa
   t.after(() => {
     if (previousHome === undefined) delete process.env.CLAUDERIPPLE_HOME;
     else process.env.CLAUDERIPPLE_HOME = previousHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const file = path.join(home, "config.json");
   fs.writeFileSync(file, JSON.stringify({ listen: { port: 4321 } }));
@@ -32,7 +32,7 @@ test("the router tightens an existing 0644 config.json to owner-only when it loa
 
 test("a config.json made group- or world-readable while the router runs is tightened on the next read", { skip: process.platform === "win32" }, t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-config-mode-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(home, "config.json");
   fs.writeFileSync(file, JSON.stringify({ listen: { port: 4321 } }));
   fs.chmodSync(file, 0o600);

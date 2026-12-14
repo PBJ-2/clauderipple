@@ -145,7 +145,7 @@ test("the summary displays conversation tokens, not the sum of every prompt, inc
 // tokens/cache pair ba1ba32 put in their place is gone.
 test("the recent requests table has the input and output columns", () => {
   const html = sourceOf("index.html");
-  const row = /<table id="requests-table"><thead><tr>([\s\S]*?)<\/tr>/.exec(html)?.[1];
+  const row = /<table id="requests-table"[^>]*><thead><tr>([\s\S]*?)<\/tr>/.exec(html)?.[1];
   assert.ok(row, "index.html no longer has the requests table's head");
   const input = row.indexOf('data-i18n="logs.th.input"');
   const output = row.indexOf('data-i18n="logs.th.output"');

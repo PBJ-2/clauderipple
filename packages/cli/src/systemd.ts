@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { homeDir } from "../../router/src/config.ts";
 import { type AgentRemove, type AgentRestart, type AgentStart, type AgentStop, type Ownership, ownerOf, unitEnvironment } from "./ownership.ts";
-import { type IdentityWait, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
+import { type RestartOptions, type RouterIdentity, awaitIdentity, routerIdentity } from "./router-state.ts";
 import { withServiceFile } from "./service-definition.ts";
 
 /** Whose router answers this installation's admin port. Injected in tests that must not probe. */
@@ -216,7 +216,7 @@ export function stopAgent(home: string = homeDir(), opts: Record<string, never> 
  * systemd sends the SIGTERM, waits for the process to exit (up to TimeoutStopSec) and then starts
  * a new one, so the drain is never cut the way `launchctl kickstart -k` cut it.
  */
-export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; onProgress?: (msg: string) => void; identityWait?: IdentityWait } = {}, run: Systemctl = realSystemctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
+export function restartAgent(home: string = homeDir(), opts: RestartOptions = {}, run: Systemctl = realSystemctl, identity: IdentityCheck = (expectedPid) => routerIdentity(home, { expectedPid })): AgentRestart {
   return withServiceFile(unitPath(), run, guard => {
     run = guard.run;
     const owner = unitOwnership(home);
@@ -229,6 +229,8 @@ export function restartAgent(home: string = homeDir(), opts: { waitMs?: number; 
       if (who === "other") return "other-installation";
       if (who !== "ours") return "identity-unknown";
     }
+    // Antigravity agent turns are waited for before this is called (supervisor.restartRouter),
+    // outside the service lock held here.
     opts.onProgress?.("waiting for in-flight model calls to finish (up to 120s)…");
     if (!run(["restart", unitName()]).ok) return "failed";
     // The restart command returned; the successor still has to appear. A unit that cannot start

@@ -4,6 +4,10 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentSpawnInput, ModelCompleteRequest, ModelUsage, On, SessionMessage, ToolCallInput, TurnStepInput } from 'claude-code'
 import { MOD_SETTINGS_SCHEMA_VERSION, DEFAULTS, normalizeModes, normalizeSettings } from '../hooks/settings'
 import { QUICK_PROMPT } from '../hooks/handoff'
+import { steersTurn, stopsTurn } from '../hooks/inbox'
+import { childIdOf, imagesMayRide } from '../hooks/desktop-create'
+import { CACHE_MEMORY_PREFIX } from '../hooks/cache'
+import { ActivityRecorder, utf8Bytes } from '../hooks/desktop-activity'
 import { t } from '../hooks/i18n'
 import type { Lang } from '../hooks/i18n'
 import type { AgentRec, BgTask, ModSettingsSnapshot, Settings } from '../types'
@@ -38,7 +42,7 @@ const MESSAGES: SessionMessage[] = [{ role: 'user', text: 'Implement the specifi
 // The user naming the workers a test spawns by name (worker.ts userNamed).
 const NAMED: SessionMessage[] = [{ role: 'user', text: 'Use Sol, Astra or DeepSeek for this.', toolUses: [] }]
 
-function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' } = {}) {
+function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: unknown; paths?: string[]; key?: string; envFile?: string | (() => string); language?: unknown; env?: Record<string, string>; platform?: string; browserFailure?: 'exit' | 'throw'; appleLocale?: string; appleFail?: boolean; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; agentMessages?: (agentId: string) => SessionMessage[]; messages?: SessionMessage[]; window?: number; tokens?: number; compactAt?: number | null; engineWindow?: number; context?: { model: string; window: number; tokens: number; raw?: number }; deferUsage?: (kind: 'full' | 'summary' | 'none') => Promise<void> | undefined; phoneSubmit?: (text: string) => 'submitted' | 'drop' | 'throw' | { drop: string } | Promise<void>; cwd?: string; apiMessages?: unknown[]; sessionId?: () => string } = {}) {
   const clock = mock.clock(on, { now: NOW })
   const saved = new Map<string, unknown>()
   const storeWrites: string[] = []
@@ -84,7 +88,7 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
     if ('value' in result && result.value?.isSet) resolvedLanguage = e.value
     return result
   })
-  on('session.cwd', () => ({ value: '/work' }))
+  on('session.cwd', () => ({ value: options.cwd ?? '/work' }))
   on('process.run', ($, e) => {
     processes.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs })
     if (['open', 'xdg-open', 'cmd'].includes(e.argv[0] ?? '') && options.browserFailure) {
@@ -119,10 +123,14 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   const registered: { name: string; prompt: string; disallowedTools?: readonly string[]; description: string }[] = []
   on('agent.register', ($, e) => { registered.push(e); return { value: { agent: 'ripple:' + e.name } } })
+  // The tools the mod registers (the Antigravity agent's steer point).
+  const tools: { name: string; isDeferred?: unknown; isReadOnly?: true }[] = []
+  on('tool.register', ($, e) => { tools.push(e); return { value: { tool: 'mcp__ripple__' + e.name } } })
   on('command.list', () => ({ value: [{ name: 'clear', description: 'Clear', source: 'builtin' }, { name: 'compact', description: 'Compact', source: 'builtin' }, { name: 'model', description: 'Model', source: 'builtin' }] }))
-  on('session.id', () => ({ value: 'session-test' }))
+  // `sessionId`: the id bound now, as the engine answers it (a /clear moves it); one that throws is a failed read.
+  on('session.id', () => ({ value: options.sessionId?.() ?? 'session-test' }))
   on('session.model', () => ({ value: model }))
-  on('session.messages', ($, e) => ({ value: e.agentId && options.agentMessages ? options.agentMessages(e.agentId) : options.messages ?? MESSAGES }))
+  on('session.messages', ($, e) => ({ value: (e.as === 'api' ? options.apiMessages ?? [] : e.agentId && options.agentMessages ? options.agentMessages(e.agentId) : options.messages ?? MESSAGES) as never }))
   // `engineWindow`: the window the session's own breakdown measures against, as /context gives it.
   // `context`: the same, movable by a test, so a model or window switch leaves the tokens alone.
   const breakdown = (tokens: number, raw: number, modelId = model) => ({ categories: [], totalTokens: tokens, maxTokens: raw, rawMaxTokens: raw, autocompactSource: 'clientdata' as const, percentage: Math.round(tokens / raw * 100), gridRows: [], model: modelId, memoryFiles: [], mcpTools: [], agents: [], isAutoCompactEnabled: true, apiUsage: null })
@@ -148,14 +156,17 @@ function boundaries(on: On, patch: Partial<Settings> = {}, options: { config?: u
   on('prompt.submit', ($, e) => {
     submitted.push(e.text); contexts.push(e.context ?? [])
     const action = options.phoneSubmit?.(e.text)
+    // A submit that enters later (a steer waits for the running turn's next step).
+    if (action instanceof Promise) return action.then(() => ({ text: e.text }))
     if (action === 'throw') throw new Error('private prompt text must not be logged')
+    if (typeof action === 'object') return action
     return action === 'drop' ? { drop: 'not accepted' } : { text: e.text }
   })
   on('turn.complete', () => ({ text: '' }))
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
   on('prompt.fill', ($, e) => { filled.push(e.text); return { isFilled: true } })
-  return { files, failWorkerLog: (value: 'read' | 'write' | null) => { logFailure = value }, registered, clock, saved, storeWrites, storeReads, settingsRequests, router: () => router, remote: (value: ModSettingsSnapshot) => { router = value }, offline: (value: boolean) => { offline = value }, conflict: (value: Settings) => { conflict = value }, alwaysConflict: (value: boolean) => { alwaysConflict = value }, toasts, logs, panes, submitted, contexts, filled, processes, language: () => resolvedLanguage, setLanguage: (value: unknown) => { hostLanguage = value }, setModel: (id: string) => { model = id }, setPercent: (value: number) => { percent = value } }
+  return { files, failWorkerLog: (value: 'read' | 'write' | null) => { logFailure = value }, registered, tools, clock, saved, storeWrites, storeReads, settingsRequests, router: () => router, remote: (value: ModSettingsSnapshot) => { router = value }, offline: (value: boolean) => { offline = value }, conflict: (value: Settings) => { conflict = value }, alwaysConflict: (value: boolean) => { alwaysConflict = value }, toasts, logs, panes, submitted, contexts, filled, processes, language: () => resolvedLanguage, setLanguage: (value: unknown) => { hostLanguage = value }, setModel: (id: string) => { model = id }, setPercent: (value: number) => { percent = value } }
 }
 function http(on: On, exhausted = false, config: unknown = CONFIG, zen?: (input: { url: string; init?: { body?: string; headers?: Readonly<Record<string, string>> } }) => void) {
   const urls: string[] = []
@@ -826,6 +837,301 @@ test('a resumed run that ends or calls a tool before its spawn answers is settle
   expect(seen.counts()?.live).toBe(0)
 })
 
+// 2026-11-24: an agent that ends its turn while its own background command runs is "waiting on its
+// own background work" to the engine, and RUNNING in the Claude app (its clock counting from the
+// spawn); it may wake by itself when the command ends. The mod ended its card at the turn's end.
+const NOTICE = (id: string, status: string, summary: string) => `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n<summary>${summary}</summary>\n</task-notification>`
+/** A worker that has started `b-child`, a command left running in the background, at the clock's NOW + 1000. */
+async function workerWithChild($: Engine, on: On, background = true, seed: AgentRec[] = []) {
+  const b = boundaries(on)
+  http(on)
+  judgeStub(on)
+  // Records the session already holds when it starts (`seed`), until the first one it writes.
+  let seeded = seed.length > 0
+  if (seeded) on('state.get', { plugin: 'ripple', key: 'agents' }, ($, e, next) => seeded ? { value: { value: seed, version: 0 } } : next(e))
+  // A resume the test refuses (`refuse`) after running `during` (something that happens while it is pending).
+  const gate: { refuse: boolean; during?: () => Promise<void>; beforeWrite?: (agents: AgentRec[]) => Promise<void>; afterWrite?: (agents: AgentRec[]) => Promise<void> } = { refuse: false }
+  on('state.set', { plugin: 'ripple', key: 'agents' }, async ($, e, next) => {
+    seeded = false
+    await gate.beforeWrite?.(e.value as AgentRec[])
+    const result = await next(e)
+    await gate.afterWrite?.(e.value as AgentRec[])
+    return result
+  })
+  on('agent.spawn', async ($, e) => {
+    if (e.resume && gate.refuse) { await gate.during?.(); return { deny: 'parked' } }
+    return { model: e.model ?? 'sonnet', agentId: 'worker-1' }
+  })
+  const seen = agentWrites(on)
+  let tasks: BgTask[] = []
+  on('state.set', { plugin: 'ripple', key: 'bgTasks' }, async ($, e, next) => {
+    const result = await next(e)
+    tasks = e.value as BgTask[]
+    return result
+  })
+  // A `tail` is bound to its agent's final response (no notification follows it); any other command is its own.
+  on('tool.call', ($, e) => e.tool === 'Bash' ? { result: { stdout: '', stderr: '', interrupted: false, ...(e.run_in_background ? e.command.includes('tail') ? { backgroundTaskId: 'b-bound', backgroundEndsWithFinalResponse: true } : { backgroundTaskId: 'b-child' } : {}) } } : { result: {} })
+  on('classic.Stop', () => ({}))
+  await start($)
+  await $.agent.spawn({ ...SPAWN, prompt: '[[ripple: standard]]\nWatch a build.' })
+  await b.clock.advance(1000)
+  if (background) await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build', run_in_background: true, agentId: 'worker-1' })
+  const card = () => seen.records().find(a => a.id === 'worker-1')!
+  const child = () => tasks.find(task => task.id === 'b-child')
+  const bound = () => tasks.find(task => task.id === 'b-bound')
+  const answered = (turnId = 'turn-1') => $.turn.complete({ turnId, answer: 'Started it.', reason: 'answer', durationMs: 1000, isAborted: false, agentId: 'worker-1' })
+  const notice = (text: string) => $.session.append({ message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u-' + text.length, agentId: 'worker-1' })
+  return { b, seen, card, child, bound, answered, notice, gate, tasks: () => tasks }
+}
+const FINISHED = (id: string, summary: string) => ({ text: NOTICE(id, 'completed', summary), origin: { kind: 'task-notification' }, wait: false }) as const
+
+test('an agent that ends its turn with its own command running stays running with that command, and ends when the command does', async ($, on) => {
+  const { b, seen, card, child, answered, notice } = await workerWithChild($, on)
+  await b.clock.advance(3000)
+  await answered()
+  // The Claude app lists it as running: its clock goes on from the spawn, the command stays listed.
+  expect(card()).toMatchObject({ state: 'running', waiting: true, startedAt: NOW })
+  expect(card().endedAt).toBeUndefined()
+  expect(child()).toMatchObject({ state: 'running', agentId: 'worker-1' })
+  expect(child()?.settled).toBeUndefined()
+  expect(seen.counts()?.live).toBe(1)
+  // The engine's own word, which comes a moment after the turn's end, changes nothing.
+  await $.prompt.submit({ text: NOTICE('worker-1', 'completed', 'Rename variable is waiting on its own background work'), origin: { kind: 'task-notification' }, wait: false })
+  expect(card()).toMatchObject({ state: 'running', waiting: true, startedAt: NOW })
+  // A Stop that lists the command but not its worker is no end of either.
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [{ id: 'b-child' }] } as never)
+  expect(child()?.state).toBe('running')
+  expect(card().state).toBe('running')
+  await b.clock.advance(20000)
+  await notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)'))
+  expect(child()).toMatchObject({ state: 'done', endedAt: NOW + 24000 })
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 24000, startedAt: NOW })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test('a waiting agent whose command a Stop no longer holds, or a stop ended, has nothing left to wait on', async ($, on) => {
+  const { b, seen, card, child, answered } = await workerWithChild($, on)
+  await answered()
+  await b.clock.advance(5000)
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [] })
+  expect(child()).toMatchObject({ state: 'done', settled: true })
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 6000 })
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test('a waiting agent whose command never reports stays running', async ($, on) => {
+  const { b, card, child, answered } = await workerWithChild($, on)
+  await answered()
+  await b.clock.advance(3_600_000)
+  await $.prompt.submit({ text: NOTICE('some-other-task', 'completed', 'Background command "x" completed (exit code 0)'), origin: { kind: 'task-notification' }, wait: false })
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  expect(child()?.state).toBe('running')
+})
+
+test('a notification that an agent shown done is waiting returns it to running with its clock, and one that it finished ends it', async ($, on) => {
+  // No command of its own is known (one the mod never saw): the notification's words are all there is.
+  const { b, seen, card, answered } = await workerWithChild($, on, false)
+  await b.clock.advance(2000)
+  await answered()
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 3000 })
+  await b.clock.advance(30)
+  await $.prompt.submit({ text: NOTICE('worker-1', 'completed', 'Rename variable is waiting on its own background work'), origin: { kind: 'task-notification' }, wait: false })
+  expect(card()).toMatchObject({ state: 'running', waiting: true, startedAt: NOW })
+  expect(card().endedAt).toBeUndefined()
+  expect(seen.counts()?.live).toBe(1)
+  await b.clock.advance(60000)
+  await $.prompt.submit({ text: NOTICE('worker-1', 'completed', 'Rename variable finished'), origin: { kind: 'task-notification' }, wait: false })
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 63030, startedAt: NOW })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(0)
+  // A "finished" word for an agent already done changes nothing.
+  await $.prompt.submit({ text: NOTICE('worker-1', 'completed', 'Rename variable finished'), origin: { kind: 'task-notification' }, wait: false })
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 63030 })
+})
+
+test("a waiting agent's own call is a new run: its clock restarts and the time before it, the wait too, is kept", async ($, on) => {
+  const { b, seen, card, child, answered, notice } = await workerWithChild($, on)
+  await b.clock.advance(3000)
+  await answered()
+  await b.clock.advance(40000)
+  // The command ended and the engine woke the agent: a tool call, no message sent.
+  await $.tool.call({ tool: 'Read', file_path: '/x', agentId: 'worker-1' } as ToolCallInput)
+  const woke = NOW + 44000
+  expect(card()).toMatchObject({ state: 'running', startedAt: woke, ranMs: 44000, tools: 2 })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(1)
+  // Its command's end reaches the woken agent: it runs, so nothing ends.
+  await notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)'))
+  expect(child()?.state).toBe('done')
+  expect(card()).toMatchObject({ state: 'running', startedAt: woke, ranMs: 44000 })
+  await b.clock.advance(5000)
+  await answered('turn-2')
+  expect(card()).toMatchObject({ state: 'done', startedAt: woke, endedAt: woke + 5000, ranMs: 44000 })
+  expect(card().waiting).toBeUndefined()
+})
+
+test('an agent that ended and calls a tool, or starts a turn, by itself runs again from that moment, its earlier time kept', async ($, on) => {
+  const { b, card, answered } = await workerWithChild($, on, false)
+  await b.clock.advance(4000)
+  await answered()
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 5000 })
+  await b.clock.advance(10000)
+  await $.turn.start({ turnId: 'turn-2', text: 'Background command completed', agentId: 'worker-1' } as never)
+  expect(card()).toMatchObject({ state: 'running', startedAt: NOW + 15000, ranMs: 5000 })
+  expect(card().endedAt).toBeUndefined()
+  await b.clock.advance(1000)
+  await $.tool.call({ tool: 'Read', file_path: '/x', agentId: 'worker-1' } as ToolCallInput)
+  expect(card()).toMatchObject({ state: 'running', startedAt: NOW + 15000, ranMs: 5000 })
+  await b.clock.advance(1000)
+  await answered('turn-2')
+  expect(card()).toMatchObject({ state: 'done', startedAt: NOW + 15000, endedAt: NOW + 17000, ranMs: 5000 })
+})
+
+test('an agent with no command of its own running ends with its turn, and what it left bound to its answer ends with it', async ($, on) => {
+  const { b, seen, card, bound, answered } = await workerWithChild($, on, false)
+  await $.tool.call({ tool: 'Bash', command: 'tail -f x', run_in_background: true, agentId: 'worker-1' })
+  expect(bound()).toMatchObject({ state: 'running', endsWithAgent: true })
+  await b.clock.advance(2000)
+  await answered()
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 3000 })
+  expect(card().waiting).toBeUndefined()
+  expect(bound()).toMatchObject({ state: 'stopped', endedAt: NOW + 3000 })
+  expect(seen.counts()?.live).toBe(0)
+})
+
+// Review of 2026-11-24: the engine says "finished" only when the agent has no live background work.
+test("the engine's word that a waiting agent finished ends it with its own commands, which no longer tick in the list", async ($, on) => {
+  const { b, seen, card, child, answered } = await workerWithChild($, on)
+  await answered()
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  expect(child()?.state).toBe('running')
+  await b.clock.advance(7000)
+  await $.prompt.submit(FINISHED('worker-1', 'Rename variable finished'))
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 8000 })
+  expect(card().waiting).toBeUndefined()
+  // Its command left with it, as at a turn's end for good: a notice that comes later says how it ended.
+  expect(child()).toMatchObject({ state: 'done', endedAt: NOW + 8000, settled: true })
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test('a wait only the notice opened ends at a Stop that lists nothing in flight; one that lists the agent, or running work the mod cannot place, keeps it', async ($, on) => {
+  const { b, seen, card, answered } = await workerWithChild($, on, false)
+  await answered()
+  await $.prompt.submit(FINISHED('worker-1', 'Rename variable is waiting on its own background work'))
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  // The engine still lists the agent: it runs.
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [{ id: 'worker-1' }] } as never)
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  await b.clock.advance(9000)
+  // A running command is listed with no owner, which the mod never saw start: it may be the agent's.
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [{ id: 'unseen', type: 'shell', status: 'running', description: 'Build' }] })
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  expect(seen.counts()?.live).toBe(1)
+  // Nothing in flight at all: its command's end can never come, so the wait is over.
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [] })
+  expect(card()).toMatchObject({ state: 'done', endedAt: NOW + 10000 })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test("a command that ends between a turn's read of the list and its write of the waiting card leaves the agent done", async ($, on) => {
+  const { b, seen, card, child, answered, notice, gate } = await workerWithChild($, on)
+  let fired = false
+  // The notice lands after turn.complete read the running command and before its card is written.
+  gate.beforeWrite = async agents => {
+    if (!fired && agents.some(a => a.id === 'worker-1' && a.waiting)) {
+      fired = true
+      await notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)'))
+    }
+  }
+  await b.clock.advance(2000)
+  await answered()
+  expect(fired).toBe(true)
+  expect(child()?.state).toBe('done')
+  expect(card()).toMatchObject({ state: 'done' })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test("a refused resume leaves a waiting agent waiting only while a command of its own still runs", async ($, on) => {
+  const first = await workerWithChild($, on)
+  await first.answered()
+  expect(first.card()).toMatchObject({ state: 'running', waiting: true })
+  // Refused while the command still runs: the card is as it was.
+  first.gate.refuse = true
+  await $.agent.spawn({ ...SPAWN, prompt: 'Refused.', resume: { agentId: 'worker-1' } } as AgentSpawnInput)
+  await first.b.clock.settle()
+  expect(first.card()).toMatchObject({ state: 'running', waiting: true, startedAt: NOW })
+  expect(first.child()?.state).toBe('running')
+  // The command ends while the next resume is pending, and the engine then refuses it.
+  first.gate.during = async () => { await first.notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)')) }
+  await first.b.clock.advance(5000)
+  await $.agent.spawn({ ...SPAWN, prompt: 'Refused too.', resume: { agentId: 'worker-1' } } as AgentSpawnInput)
+  await first.b.clock.settle()
+  expect(first.child()?.state).toBe('done')
+  expect(first.card()).toMatchObject({ state: 'done' })
+  expect(first.card().waiting).toBeUndefined()
+  expect(first.seen.counts()?.live).toBe(0)
+})
+
+test("a refused resume reconciles a wait whose last command ended right after the wake was written", async ($, on) => {
+  const { b, card, child, answered, notice, gate, seen } = await workerWithChild($, on)
+  await answered()
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  let fired = false
+  // The command's notice lands once the optimistic wake is written, before the resume is refused.
+  gate.afterWrite = async agents => {
+    const woken = agents.find(a => a.id === 'worker-1')
+    if (!fired && woken && !woken.waiting && woken.startedAt !== NOW) {
+      fired = true
+      await notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)'))
+    }
+  }
+  gate.refuse = true
+  await b.clock.advance(5000)
+  await $.agent.spawn({ ...SPAWN, prompt: 'Refused.', resume: { agentId: 'worker-1' } } as AgentSpawnInput)
+  await b.clock.settle()
+  expect(fired).toBe(true)
+  expect(child()?.state).toBe('done')
+  expect(card()).toMatchObject({ state: 'done' })
+  expect(card().waiting).toBeUndefined()
+  expect(seen.counts()?.live).toBe(0)
+})
+
+test('a waiting card ended by a refused resume counts toward the finished-card limit', async ($, on) => {
+  const old: AgentRec[] = Array.from({ length: 40 }, (_, i) => ({ id: 'old-' + i, state: 'done', startedAt: NOW - 500_000 + i, endedAt: NOW - 400_000 + i, cost: 0 }))
+  const { b, card, child, answered, notice, gate, seen } = await workerWithChild($, on, true, old)
+  await answered()
+  expect(seen.records()).toHaveLength(41)
+  gate.during = async () => { await notice(NOTICE('b-child', 'completed', 'Background command "Build" completed (exit code 0)')) }
+  gate.refuse = true
+  await b.clock.advance(5000)
+  await $.agent.spawn({ ...SPAWN, prompt: 'Refused.', resume: { agentId: 'worker-1' } } as AgentSpawnInput)
+  await b.clock.settle()
+  expect(child()?.state).toBe('done')
+  expect(card()).toMatchObject({ state: 'done' })
+  // Forty finished cards are kept: the oldest of the forty-one is the one dropped.
+  expect(seen.records()).toHaveLength(40)
+  expect(seen.records().some(a => a.id === 'old-0')).toBe(false)
+  expect(seen.records().some(a => a.id === 'old-1')).toBe(true)
+})
+
+test('a description that mentions the waiting words does not bring a finished agent back, or keep a waiting one', async ($, on) => {
+  const { card, answered } = await workerWithChild($, on, false)
+  await answered()
+  expect(card()).toMatchObject({ state: 'done' })
+  await $.prompt.submit(FINISHED('worker-1', 'Fix an agent is waiting on its own background work finished'))
+  expect(card()).toMatchObject({ state: 'done' })
+  expect(card().waiting).toBeUndefined()
+  await $.prompt.submit(FINISHED('worker-1', 'Rename variable is waiting on its own background work'))
+  expect(card()).toMatchObject({ state: 'running', waiting: true })
+  // The same mention in a description whose agent finished ends the wait.
+  await $.prompt.submit(FINISHED('worker-1', 'Fix an agent is waiting on its own background work finished'))
+  expect(card()).toMatchObject({ state: 'done' })
+  expect(card().waiting).toBeUndefined()
+})
+
 // 2026-10-25: a flat slice(-40) over every record dropped the oldest running worker the moment 41
 // ran at once: its card, the band's live count and every later step's tokens and effort vanished.
 test('workers all stay listed past forty, counted, and still take their steps during long tools', async ($, on) => {
@@ -1097,6 +1403,49 @@ test('the limits row opens the limits pane, which says when each window resets',
   await ui.press({ key: 'limits-open' })
   expect(b.panes.has('ripple-limits')).toBe(false)
   await ui.unmount()
+})
+
+// 2026-12-11: beside a file tab the app seats a mod pane behind it as a background tab and refuses
+// focus, so the first open of the limits, agents and log panes says where it went, once per session.
+test('the first open of a side pane on the desktop app says where it went, once, and a close says nothing', async ($, on) => {
+  const b = boundaries(on, { language: 'en', extras: ['limits'] })
+  const limits = { providers: [{ provider: 'claude', type: 'anthropic', title: 'Claude', accounts: [{ account: 0, at: NOW, windows: [
+    { kind: 'five_hour', used_percent: 28, window_minutes: 300, reset_at: (NOW + 2 * 3_600_000) / 1000 },
+  ] }] }] }
+  on('http.fetch', ($, e, next) => {
+    if (e.url.endsWith('/api/mod-settings')) return next(e)
+    return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify(e.url.endsWith('/api/limits') ? limits : { requests: [] }) } }
+  })
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  await start($)
+  await b.clock.advance(15000)
+  const seat = (name: string) => b.toasts.filter(text => text.includes(`the ${name} pane as a side panel tab`))
+  const ui = await band($, 'desktop')
+  await ui.press({ key: 'limits-open' })
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  expect(seat('ClaudeRipple Limits')[0]).toBe("Opened the ClaudeRipple Limits pane as a side panel tab. If you don't see it, pick it from the tab list (⌄).")
+  await ui.press({ key: 'limits-open' }) // closes
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  await ui.press({ key: 'limits-open' }) // opens again, same session
+  expect(seat('ClaudeRipple Limits')).toHaveLength(1)
+  await command($, 'agents')
+  expect(seat('ClaudeRipple Agents')).toHaveLength(1)
+  await command($, 'agents') // closes
+  await command($, 'agents') // reopens
+  expect(seat('ClaudeRipple Agents')).toHaveLength(1)
+  await $.command.run({ command: 'ripple-log', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: '' })
+  expect(seat('Log')).toHaveLength(1) // the band's name for it; the pane's own title is the product name
+  await ui.unmount()
+})
+
+test('a terminal-only session has no side panel tabs, so a pane open says nothing about one', async ($, on) => {
+  const b = boundaries(on, { language: 'en' })
+  http(on)
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  await start($)
+  await command($, 'agents')
+  expect(b.panes.has('ripple-agents')).toBe(true)
+  expect(b.toasts.some(text => text.includes('side panel tab'))).toBe(false)
 })
 
 // 2026-11-09: the pane's cost tile reads the router's request summary for today (from the local
@@ -1871,6 +2220,44 @@ test('Fable pauses without paying a judge or rewriting effort', async ($, on) =>
   expect(debug.text).toContain('"paused": true')
 })
 
+// 2026-12-10: a new session's band was drawn washed out until its first message. The app's /clear SessionStart names the
+// model the chat is given, which is not always the one its requests run on; the band took that name for a model Auto
+// pauses on and dimmed every quiet word. Only what a prompt or turn read from the session's model may pause it.
+test('a new session whose SessionStart names a model Auto pauses on is not drawn paused before its first message', async ($, on) => {
+  boundaries(on)
+  http(on)
+  await start($)
+  await $.classic.SessionStart({ source: 'clear', model: 'gpt-6.2-sol' })
+  const debug = await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })
+  expect(debug.text).toContain('"paused": false')
+  const ui = await band($, 'desktop')
+  const word = await ui.find({ type: 'Text', text: /^(High|Medium|Low|—)$/ })
+  expect(word?.props.color).toBe('#f2f0eb')
+  await ui.unmount()
+})
+
+test('a /clear takes the pause from the session model as a prompt would, and a resume reads its own', async ($, on) => {
+  const b = boundaries(on)
+  b.setModel('gpt-6.2-sol')
+  http(on)
+  await start($)
+  await submit($)
+  const paused = async () => (await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })).text
+  expect(await paused()).toContain('"paused": true')
+  // Still on the paused model: a /clear that names Opus does not un-dim the band.
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": true')
+  // Native Opus picked, then /clear in place before any prompt: the new chat is not drawn paused.
+  b.setModel('claude-opus-5-5')
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": false')
+  b.setModel('gpt-6.2-sol')
+  await $.classic.SessionStart({ source: 'clear', model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": true')
+  await $.classic.SessionStart({ source: 'resume', session_id: 'other-chat', seconds_since_last_response: 120, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' })
+  expect(await paused()).toContain('"paused": false')
+})
+
 test('a later person app-effort change turns Auto off and wins', async ($, on) => {
   const b = boundaries(on)
   http(on)
@@ -2173,7 +2560,100 @@ for (const [name, patch, options, flame] of [
   })
 }
 
-test('the flame turns keep-warm on for one chat while Settings keep it off: its idle precompute is skipped', async ($, on) => {
+// An Antigravity agent session keeps its own context; Claude Code's idle compaction only costs the router a rebuild.
+for (const [name, patch] of [['keep-warm on', { keepWarm: true }], ['keep-warm off', { keepWarm: false }]] as const) {
+  test(`an Antigravity agent session's idle precompute and idle auto are skipped with ${name}; a manual one and one in a turn are not`, async ($, on) => {
+    const b = boundaries(on, patch, { tokens: 220000 })
+    http(on)
+    judgeStub(on)
+    stepStub(on)
+    let core = 0
+    on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: USAGE } }))
+    on('session.compact', () => { core++; return { messages: MESSAGES } })
+    await start($)
+    b.setModel('agy-gemini-4-neon@high')
+    await step($, 'agy-gemini-4-neon@high')
+    await complete($)
+    for (let i = 0; i < 54; i++) await b.clock.advance(60000)
+    const out = await precompute($)
+    expect('skip' in out && typeof out.skip === 'string' && out.skip.length > 0).toBe(true)
+    expect('skip' in await $.session.compact({ trigger: 'auto', messages: MESSAGES })).toBe(true)
+    expect(core).toBe(0)
+    expect(b.logs.some(log => log.includes('idle compaction skipped'))).toBe(true)
+    expect('skip' in await $.session.compact({ trigger: 'manual', messages: MESSAGES })).toBe(false)
+    expect('skip' in await precompute($, { agentId: 'worker' })).toBe(false)
+    expect(core).toBe(2)
+    await submit($)
+    expect('skip' in await precompute($)).toBe(false)
+    expect('skip' in await $.session.compact({ trigger: 'auto', messages: MESSAGES })).toBe(false)
+    expect(core).toBe(4)
+  })
+}
+
+// The session's current model decides, not the one the last turn cached: native Claude picked after an agy turn compacts as usual.
+test('idle compaction proceeds once native Claude is picked after an agy turn, with keep-warm off', async ($, on) => {
+  const b = boundaries(on, { keepWarm: false }, { tokens: 220000 })
+  http(on)
+  judgeStub(on)
+  stepStub(on)
+  let core = 0
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: USAGE } }))
+  on('session.compact', () => { core++; return { messages: MESSAGES } })
+  await start($)
+  b.setModel('agy-gemini-4-neon@high')
+  await step($, 'agy-gemini-4-neon@high')
+  await complete($)
+  b.setModel('claude-opus-5-5')
+  for (let i = 0; i < 54; i++) await b.clock.advance(60000)
+  expect('skip' in await precompute($)).toBe(false)
+  expect(core).toBe(1)
+  b.setModel('agy-gemini-4-neon@high@work')
+  expect('skip' in await precompute($)).toBe(true)
+  expect(core).toBe(1)
+})
+
+test('keep-warm does not ping an Antigravity agent session', async ($, on) => {
+  const b = boundaries(on, { keepWarm: true }, { tokens: 220000 })
+  http(on)
+  judgeStub(on)
+  stepStub(on)
+  let forks = 0
+  on('model.fork', () => { forks++; return { value: { isAnswered: true, text: 'ok', usage: USAGE } } })
+  await start($)
+  b.setModel('agy-gemini-4-neon')
+  await step($, 'agy-gemini-4-neon')
+  await complete($)
+  for (let i = 0; i < 3375; i++) await b.clock.advance(1000)
+  expect(forks).toBe(0)
+})
+
+// Gemini's implicit cache is best effort with no lifetime (2026-12-10 probe: hit at 20-45 min, missed at 60+; real chats
+// missed at 27), so the band counts nothing down and offers no keep-warm for an agy chat, and no cold card comes after an hour.
+for (const [model, agy] of [['claude-opus-5-5', false], ['agy-gemini-4-neon@high', true]] as const) for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${agy ? 'an Antigravity agent' : 'a Claude'} chat ${agy ? 'shows no' : 'keeps its'} cache timer, keep-warm control and cold card on the ${surface}`, async ($, on) => {
+    const b = boundaries(on, { keepWarm: true }, { tokens: 220000 })
+    http(on)
+    judgeStub(on)
+    stepStub(on)
+    await start($)
+    b.setModel(model)
+    await step($, model)
+    await complete($)
+    const before = await band($, surface)
+    expect((await before.find({ key: 'warm' })) !== undefined, 'keep-warm control').toBe(!agy)
+    expect(await before.find({ key: 'auto' }), 'the band itself').toBeDefined()
+    expect((await before.find({ key: 'fact-cache' })) !== undefined, 'cache timer').toBe(!agy)
+    await before.unmount()
+    for (let i = 0; i < 13; i++) await b.clock.advance(5 * 60000)
+    const after = await band($, surface)
+    expect(JSON.stringify(await after.drawn()).includes('The cache went cold'), 'cold card').toBe(!agy)
+    await after.unmount()
+    // The person's keep-warm choice stays stored; only its display and effect are off on agy.
+    expect(b.router().settings).toMatchObject({ keepWarm: true })
+  })
+}
+
+test('the flame turns keep-warm on for one chat while Settings keep it off: its idle precompute is skipped',async ($, on) => {
   const b = boundaries(on, { keepWarm: false }, { tokens: 220000 })
   http(on)
   judgeStub(on)
@@ -2189,6 +2669,62 @@ test('the flame turns keep-warm on for one chat while Settings keep it off: its 
   expect('skip' in await precompute($)).toBe(true)
   expect(core).toBe(0)
   expect(b.router().settings.keepWarm).toBe(false)
+})
+
+// The band is not drawn everywhere (an SSH remote session shows none), so `/ripple warm` is the only
+// place that answers what the toggle did: for this chat, and for the chats that start next (#182).
+test('/ripple warm answers which way it turned and what new chats do, with Settings off', async ($, on) => {
+  const b = boundaries(on, { keepWarm: false }, { language: 'en' })
+  http(on)
+  await start($)
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is on for this chat only. Settings keep it off, so new chats start with it off. Run /ripple warm again to turn it off.')
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is off for this chat. Settings have it off, so new chats start with it off. Run /ripple warm to turn it on for this chat only.')
+  expect(b.router().settings.keepWarm).toBe(false)
+})
+
+test('/ripple warm answers which way it turned and what new chats do, with Settings on', async ($, on) => {
+  const b = boundaries(on, { keepWarm: true }, { language: 'en' })
+  http(on)
+  judgeStub(on)
+  stepStub(on)
+  await start($)
+  await step($)
+  await complete($)
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is off for this chat only. Settings keep it on, so new chats start with it on. Run /ripple warm to turn it back on.')
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is on for this chat. Settings have it on too, so new chats start with it on. Run /ripple warm to turn it off for this chat only.')
+  expect(b.router().settings.keepWarm).toBe(true)
+})
+
+test('/ripple warm reads the saved Settings fresh, so a change made in the dashboard since this chat started is what it answers with', async ($, on) => {
+  const b = boundaries(on, { keepWarm: false }, { language: 'en' })
+  http(on)
+  await start($)
+  // Keep warm is turned on in the dashboard while this chat is open: its own copy still says off.
+  b.remote({ settings: normalizeSettings({ setupDone: true, keepWarm: true }), revision: 2, stored: true })
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is off for this chat only. Settings keep it on, so new chats start with it on. Run /ripple warm to turn it back on.')
+  // The per-chat override was judged against the fresh value too: toggling back follows Settings again.
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is on for this chat. Settings have it on too, so new chats start with it on. Run /ripple warm to turn it off for this chat only.')
+  expect(b.router().settings.keepWarm).toBe(true)
+})
+
+test('/ripple warm says nothing about new chats when Settings cannot be read', async ($, on) => {
+  const b = boundaries(on, { keepWarm: false }, { language: 'en' })
+  http(on)
+  await start($)
+  b.offline(true)
+  const on1 = (await command($, 'warm')).text
+  expect(on1).toBe('ClaudeRipple: Keep warm is on for this chat. Settings could not be read, so what new chats do is not shown. Run /ripple warm to turn it off.')
+  expect((await command($, 'warm')).text).toBe('ClaudeRipple: Keep warm is off for this chat. Settings could not be read, so what new chats do is not shown. Run /ripple warm to turn it on.')
+})
+
+test('/ripple warm answers in the chat\'s language; the other subcommands keep their own reply', async ($, on) => {
+  boundaries(on, { keepWarm: false }, { language: 'ko' })
+  http(on)
+  await start($)
+  const first = (await command($, 'warm')).text
+  expect(first).toBe('리플: 이 대화의 캐시 유지를 켰습니다. 설정에서는 꺼져 있어 새 대화는 꺼진 상태로 시작합니다. 다시 끄려면 /ripple warm을 입력해 주세요.')
+  expect((await command($, 'warm')).text).toBe('리플: 이 대화의 캐시 유지를 껐습니다. 설정에서도 꺼져 있어 새 대화는 꺼진 상태로 시작합니다. 이 대화만 켜려면 /ripple warm을 입력해 주세요.')
+  expect((await command($, 'auto')).text).toBe('리플: auto 완료.')
 })
 
 test('an idle precompute runs once keep-warm has stopped itself', async ($, on) => {
@@ -2965,6 +3501,12 @@ test('log queries by session and reopening follows engine panes, not stale atoms
   b.panes.clear() // Host reload closed the pane without ui.close.
   await $.command.run({ command: 'ripple-log', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: '' })
   expect(b.panes.has('ripple-log')).toBe(true)
+  b.panes.add('ripple-limits')
+  const log = await $.ui.mount({ plugin: 'ripple', component: 'Pane', requestId: 'ripple-log', surface: 'desktop', props: { title: 'ClaudeRipple', isFocused: true, bodyColumns: 50, placement: 'inline', scroll: { offset: 0, bodyRows: 30 }, view: {} } })
+  await log.press({ key: 'log-close' })
+  expect(b.panes.has('ripple-log')).toBe(false)
+  expect(b.panes.has('ripple-limits')).toBe(true)
+  await log.unmount()
 })
 
 test('clear reloads router settings and resume restores cache age', async ($, on) => {
@@ -3516,7 +4058,7 @@ test('a poll that finds nothing new writes no state, and the band draws the same
   await ui.unmount()
 })
 
-// 2026-10-24: with workers running, 리플이 and the water stopped short and started over — the band
+// 2026-10-24: with workers running, the band's picture and the water stopped short and started over — the band
 // read the agent list, written on every agent step and tool call, and took each worker request as
 // its route. Each redraw is a new picture, so every one restarts the motion.
 test('workers do not redraw the band: it reads agent counts, not the list, and its route is the chat\'s own', async ($, on) => {
@@ -3975,23 +4517,405 @@ for (const outcome of ['submitted', 'drop', 'throw', 'refused'] as const) test(`
       offered = false
       return { value: { ok: outcome !== 'refused', status: outcome === 'refused' ? 409 : 200, headers: {}, text: '{}' } }
     }
-    events.push(`result:${body.itemId}:${body.outcome}`)
+    events.push(`result:${body.itemId}:${body.outcome}${body.reason ? `:${body.reason}` : ''}`)
     return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
   })
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${outcome === 'submitted' ? 'submitted' : 'failed'}`])
+  // After taking it the inbox is read again at once (it is empty now). A failure says why, as a class.
+  const result = outcome === 'submitted' ? 'submitted' : outcome === 'drop' ? 'failed:drop:other' : 'failed:threw'
+  expect(events).toEqual(outcome === 'refused' ? ['poll:session-test', 'claim:item-1'] : ['poll:session-test', 'claim:item-1', 'submit:private message', `result:item-1:${result}`, 'poll:session-test'])
   expect(b.logs.join('\n')).not.toContain('private message')
+})
+
+// Claude Code refuses every plugin submit while a Stop stands and nobody has typed since. That refusal is the
+// one failure the host may retry (nothing entered), so it is told apart from the rest, by the engine's fixed words.
+test('a submit the engine drops because the session was stopped is reported as drop:stopped, never with the engine text', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => ({ drop: 'the session was stopped and nobody has sent input since' }) })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-1', text: 'private message', offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:stopped"}'])
+  expect(b.logs.join('\n')).not.toContain('nobody has sent input')
+})
+// A phone message sent while a turn runs: the host marks it `steer` (only for a mod that announced it), and it enters that turn once.
+for (const running of [true, false]) test(`a steer offer ${running ? 'enters the running turn' : 'with no turn running is an ordinary submit'}`, async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      events.push(`poll:caps=${url.searchParams.get('caps')}`)
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, sentAt: NOW + 500, offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  if (running) await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  events.length = 0
+  await b.clock.advance(1500)
+  expect(events.filter(e => !e.startsWith('poll'))).toEqual([
+    'claim:{"itemId":"steer-1"}',
+    // The test engine shows every plugin submit to its hook as `wait: false`, so this checks one delivery, not where it
+    // entered; which submit a steer offer gets is steersTurn's, tested below.
+    'submit:also check the docs',
+    'result:{"itemId":"steer-1","outcome":"submitted"}',
+  ])
+  expect(events[0]).toBe('poll:caps=command,steer,applaunch')
+  // The mod's turn record lives as long as its process: leave none running for the next test.
+  if (running) await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
+})
+// A steer enters only the turn that ran when the person sent it. When that turn ended and someone started another at the
+// computer before the mod read the offer, the message goes after that one as an ordinary submit (red team 2026-12-08).
+test('a steer offer enters only a turn that was already running when the person sent it', () => {
+  const sent = { steer: true, sentAt: NOW }
+  expect(steersTurn(sent, NOW - 60_000)).toBe(true)
+  expect(steersTurn(sent, NOW)).toBe(true)
+  expect(steersTurn(sent, NOW + 1)).toBe(false)
+  expect(steersTurn(sent, null)).toBe(false)
+  // An undated offer (a host that predates `sentAt`) and an unmarked one never steer.
+  expect(steersTurn({ steer: true }, NOW - 60_000)).toBe(false)
+  expect(steersTurn({ sentAt: NOW }, NOW - 60_000)).toBe(false)
+  expect(steersTurn({ steer: true, sentAt: 'soon' }, NOW - 60_000)).toBe(false)
+})
+// A steer resolves only as it enters the running turn, at its next step: minutes of tool calls. The phone's Stop
+// meanwhile must still be read and run, not expire unread while the turn goes on (red team 2026-12-08).
+test('a phone Stop is read and run while a steer waits to enter the running turn', async ($, on) => {
+  const events: string[] = []
+  let enter: (() => void) | undefined
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return new Promise<void>(resolve => { enter = resolve }) } })
+  on('turn.abort', ($, e) => { events.push(`abort:${e.turnId}`); return { value: undefined } })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also check the docs', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push('poll'); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  await b.clock.advance(1500)
+  expect(events.filter(e => e !== 'poll')).toEqual(['claim:{"itemId":"steer-1"}', 'submit:also check the docs'])
+  // The steer waits; the host offers the phone's Stop.
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW }]
+  await b.clock.advance(1500)
+  expect(events.filter(e => e !== 'poll').slice(2)).toEqual(['claim:{"itemId":"abort-1"}', 'abort:turn-running', 'result:{"itemId":"abort-1","outcome":"submitted"}'])
+  // The steer settles later and reports its own result.
+  enter!()
+  await b.clock.settle()
+  expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}', 'result:{"itemId":"steer-1","outcome":"submitted"}'])
+  await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'aborted', durationMs: 1, isAborted: true })
+})
+// The Stop's offer is dated when the host received it. When the turn it was meant for ended and another started
+// before the mod claimed it, that newer turn is not stopped: the mod reports no turn (red team 2026-12-08, round 2).
+test('a phone Stop stops only a turn that already ran when the host received it', () => {
+  expect(stopsTurn({ sentAt: NOW }, NOW - 60_000)).toBe(true)
+  expect(stopsTurn({ sentAt: NOW }, NOW)).toBe(true)
+  expect(stopsTurn({ sentAt: NOW }, NOW + 1)).toBe(false)
+  expect(stopsTurn({ sentAt: NOW }, null)).toBe(false)
+  // A host that predates the date: what runs is stopped, as before. A malformed date stops nothing.
+  expect(stopsTurn({}, NOW + 60_000)).toBe(true)
+  expect(stopsTurn({ sentAt: 'soon' }, NOW - 60_000)).toBe(false)
+})
+for (const pressed of ['before', 'after'] as const) test(`a phone Stop pressed ${pressed} the running turn started ${pressed === 'after' ? 'stops it' : 'leaves it running and reports no turn'}`, async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV })
+  on('turn.abort', ($, e) => { events.push(`abort:${e.turnId}`); return { value: undefined } })
+  let listed: unknown[] = []
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  // The turn the mod sees running started at NOW (the test clock); the Stop was received a second before or after.
+  await $.turn.start({ text: 'the next task', turnId: 'turn-newer' })
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW, sentAt: pressed === 'after' ? NOW + 1_000 : NOW - 1_000 }]
+  await b.clock.advance(1500)
+  expect(events).toEqual(pressed === 'after'
+    ? ['claim:{"itemId":"abort-1"}', 'abort:turn-newer', 'result:{"itemId":"abort-1","outcome":"submitted"}']
+    : ['claim:{"itemId":"abort-1"}', 'result:{"itemId":"abort-1","outcome":"failed","reason":"no-turn"}'])
+  await $.turn.complete({ turnId: 'turn-newer', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
+})
+// A read beside a busy inbox run takes only a Stop: it says so, so the host does not take it for a mod that would claim a message.
+test('the read for a Stop beside a busy inbox run tells the host it is for a Stop alone', async ($, on) => {
+  const polls: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(() => {}) })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { polls.push(url.searchParams.get('caps') ?? ''); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  await b.clock.advance(1500)
+  expect(polls).toEqual(['command,steer,applaunch', 'command,steer,applaunch,stops'])
+})
+// The host checks a mode change it made through the bridge by the mode the engine holds: every read reports it.
+test('each inbox read reports the session permission mode the engine holds, and none when it serves none', async ($, on) => {
+  const modes: (string | null)[] = []
+  let mode: unknown = 'bypassPermissions'
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(() => {}) })
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { modes.push(url.searchParams.get('mode')); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  mode = 'default'
+  // The inbox run is busy with the steer now: the read for a Stop alone reports it too.
+  await b.clock.advance(1500)
+  mode = undefined
+  await b.clock.advance(1500)
+  expect(modes).toEqual(['bypassPermissions', 'default', null])
+})
+test('a host that predates failure reasons gets the result again without one', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'drop' })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'item-1', text: 'x', offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    // An older router refuses a result with any key beyond itemId and outcome.
+    const old = url.pathname.endsWith('/result') && String(e.init?.body).includes('"reason"')
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-1"}', 'result:{"itemId":"item-1","outcome":"failed","reason":"drop:other"}', 'result:{"itemId":"item-1","outcome":"failed"}'])
+})
+// A Send Now offers a message again under its id, dated anew: the claim names the offer it was read with.
+test('a claim names the offer revision it read, and goes again without it to a host that predates revisions', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let claimed = false
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = claimed ? [] : [{ sessionId: 'session-test', itemId: 'item-r', text: 'x', offeredAt: NOW, rev: 7 }]
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    // An older host or router refuses a claim with any key beyond itemId.
+    const old = url.pathname.endsWith('/claim') && String(e.init?.body).includes('"rev"')
+    if (url.pathname.endsWith('/claim') && !old) claimed = true
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-r","rev":7}', 'claim:{"itemId":"item-r"}', 'result:{"itemId":"item-r","outcome":"submitted"}'])
+})
+// Without the revision the claim names no offer: the mod makes it only for the offer as the inbox holds it now.
+test('to a router that predates revisions, an offer replaced since it was read is not claimed with the old payload: the new one is', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let reads = 0
+  let claimed = false
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      // The first read finds the queue's offer; Send Now replaced it (dated anew) before the claim.
+      const offer = ++reads === 1 ? { sessionId: 'session-test', itemId: 'item-s', text: 'queued', sentAt: NOW, offeredAt: NOW, rev: 7 } : { sessionId: 'session-test', itemId: 'item-s', text: 'edited', sentAt: NOW + 1, offeredAt: NOW + 1, rev: 8 }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: claimed ? [] : [offer] }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    const old = url.pathname.endsWith('/claim') && String(e.init?.body).includes('"rev"')
+    if (url.pathname.endsWith('/claim') && !old) claimed = true
+    return { value: { ok: !old, status: old ? 400 : 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-s","rev":7}', 'claim:{"itemId":"item-s","rev":8}', 'claim:{"itemId":"item-s"}', 'submit:edited', 'result:{"itemId":"item-s","outcome":"submitted"}'])
+})
+// A steer the engine took whose result did not get through would end, once the host's window ran out, as unknown though
+// it went in. The mod sends it again, and its reads say it still holds the item until the host has the result.
+test('a result the host did not take is sent again on later ticks, and every read names the item as held until it is taken', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let offered = true
+  let results = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      events.push(`read:holding=${url.searchParams.get('holding')}`)
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'steer-u', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    events.push(url.pathname.split('/').pop()!)
+    if (url.pathname.endsWith('/result') && ++results <= 2) throw new Error('router restarting')
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  for (let tick = 0; tick < 10; tick++) await b.clock.advance(1500)
+  expect(events).toEqual([
+    'read:holding=', 'claim', 'result',
+    // Not taken: the reads go on naming it, and the result goes again once 5 s have passed, until the host takes it.
+    'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u',
+    'result', 'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u', 'read:holding=steer-u',
+    'result', 'read:holding=', 'read:holding=', 'read:holding=',
+  ])
+})
+test('a result carries the number the host gave its claim, and one unsent for an earlier claim is not sent after the item is claimed anew', async ($, on) => {
+  const events: string[] = []
+  let submit: unknown = { drop: 'a hook refused it' }
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => submit as 'submitted' })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'item-c', text: 'again', offeredAt: NOW, rev: 1 }]
+  let claims = 0
+  let results = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; events.push(`read:holding=${url.searchParams.get('holding')}`); return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    if (url.pathname.endsWith('/claim')) return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ ok: true, claim: ++claims }) } }
+    // The host takes the first result, but its answer is lost on the way back.
+    if (++results === 1) throw new Error('reply lost')
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['read:holding=', 'claim:{"itemId":"item-c","rev":1}', 'result:{"itemId":"item-c","outcome":"failed","reason":"drop:other","claim":1}'])
+  // The person pressed Send Now: the item is offered again, and this time it goes in.
+  submit = 'submitted'
+  listed = [{ sessionId: 'session-test', itemId: 'item-c', text: 'again', offeredAt: NOW + 1, rev: 2 }]
+  events.length = 0
+  await b.clock.advance(1500)
+  expect(events).toEqual(['read:holding=item-c', 'claim:{"itemId":"item-c","rev":2}', 'result:{"itemId":"item-c","outcome":"submitted","claim":2}', 'read:holding='])
+  // Nothing of the first claim is sent again after the second one settled.
+  events.length = 0
+  for (let tick = 0; tick < 8; tick++) await b.clock.advance(1500)
+  expect(events.filter(e => e.startsWith('result:') || e.startsWith('claim:'))).toEqual([])
+})
+test('a result sent without a claim number by a host that gives none carries none', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'item-n', text: 'hi', offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['claim:{"itemId":"item-n"}', 'result:{"itemId":"item-n","outcome":"submitted"}'])
+})
+// While a steer holds the inbox run, only a stop-only tick runs: it also sends again a result the host did not take, or a
+// Stop whose result was lost would end as unknown on the host though it ran.
+test('a Stop result the host did not take is sent again by the stop-only tick while the inbox run is blocked', async ($, on) => {
+  const events: string[] = []
+  let enter: (() => void) | undefined
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => new Promise<void>(resolve => { enter = resolve }) })
+  on('turn.abort', () => ({ value: undefined }))
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'steer-1', text: 'also', steer: true, sentAt: NOW + 10_000, offeredAt: NOW }]
+  let stopResults = 0
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push(`read:${url.searchParams.get('caps')}:holding=${url.searchParams.get('holding')}`); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    if (url.pathname.endsWith('/result') && String(e.init?.body).includes('abort-1') && ++stopResults === 1) throw new Error('router restarting')
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ text: 'a long task', turnId: 'turn-running' })
+  await b.clock.advance(1500)
+  listed = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '', offeredAt: NOW }]
+  await b.clock.advance(1500)
+  // The Stop ran, and its result did not get through; the inbox run is still blocked behind the steer.
+  expect(stopResults).toBe(1)
+  expect(events.filter(e => e.startsWith('result:'))).toEqual([])
+  events.length = 0
+  for (let tick = 0; tick < 5; tick++) await b.clock.advance(1500)
+  expect(events.filter(e => e.startsWith('result:'))).toEqual(['result:{"itemId":"abort-1","outcome":"submitted"}'])
+  expect(stopResults).toBe(2)
+  // Every read from a stop-only tick names the Stop as held until the host has it.
+  expect(events.filter(e => e.startsWith('read:')).map(e => e.includes('abort-1'))).toEqual([true, true, true, false, false].slice(0, events.filter(e => e.startsWith('read:')).length))
+  enter!()
+  await b.clock.settle()
+  await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'aborted', durationMs: 1, isAborted: true })
+})
+test('a result the host never takes is sent again for ten minutes, then let go: the host decides it as unknown', async ($, on) => {
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: () => 'submitted' })
+  let offered = true
+  let results = 0
+  let holding: string | null = null
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      holding = url.searchParams.get('holding')
+      const offers = offered ? [{ sessionId: 'session-test', itemId: 'gone-u', text: 'lost' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
+    if (!url.pathname.endsWith('/result')) return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+    results++
+    return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  for (let tick = 0; tick < 450; tick++) await b.clock.advance(1500)
+  expect(holding).toBe('')
+  const sent = results
+  // Ten minutes at most, once every five seconds: bounded.
+  expect(sent).toBeLessThanOrEqual(10 * 60 / 5 + 2)
+  for (let tick = 0; tick < 10; tick++) await b.clock.advance(1500)
+  expect(results).toBe(sent)
 })
 
 test('phone inbox handles offers in order and refuses a different session', async ($, on) => {
   const events: string[] = []
   const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
   let wrong = false
+  // The host lists an offer until it is claimed, then no more.
+  let fresh = true
   on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
     const url = new URL(e.url)
-    if (url.pathname === '/api/phone-inbox') return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: wrong ? [{ sessionId: 'other', itemId: 'three', text: 'wrong' }] : [{ sessionId: 'session-test', itemId: 'one', text: 'first' }, { sessionId: 'session-test', itemId: 'two', text: 'second' }] }) } }
+    if (url.pathname === '/api/phone-inbox') {
+      const offers = wrong ? [{ sessionId: 'other', itemId: 'three', text: 'wrong' }] : fresh ? [{ sessionId: 'session-test', itemId: 'one', text: 'first' }, { sessionId: 'session-test', itemId: 'two', text: 'second' }] : []
+      fresh = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } }
+    }
     const body = JSON.parse(e.init?.body ?? '{}')
     events.push(url.pathname.endsWith('/claim') ? `claim:${body.itemId}` : `result:${body.itemId}:${body.outcome}`)
     return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
@@ -4003,6 +4927,27 @@ test('phone inbox handles offers in order and refuses a different session', asyn
   wrong = true
   await b.clock.advance(1500)
   expect(events).toHaveLength(6)
+})
+
+// Send now with a stop: the host offers the message only once the stop is reported. It is taken in the same tick,
+// not on the next one (2026-12-01: the phone sat between the stopped turn and the next for a whole poll).
+test('phone inbox reads again at once after taking a stop, so the message behind it goes in the same tick', async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return 'submitted' } })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'abort-1', kind: 'abort', text: '' }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { events.push('poll'); const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    const body = JSON.parse(e.init?.body ?? '{}')
+    events.push(url.pathname.endsWith('/claim') ? `claim:${body.itemId}` : `result:${body.itemId}`)
+    // The host offers the message once the stop's result is in.
+    if (url.pathname.endsWith('/result') && body.itemId === 'abort-1') listed = [{ sessionId: 'session-test', itemId: 'msg-1', text: 'now' }]
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events).toEqual(['poll', 'claim:abort-1', 'result:abort-1', 'poll', 'claim:msg-1', 'submit:now', 'result:msg-1', 'poll'])
 })
 
 // A slash command from the phone: the host offers it as kind "command" (name, arguments in text) only to a mod that announced `caps=command`.
@@ -4030,7 +4975,7 @@ test('a phone slash command runs as that command with its arguments, and is neve
   await b.clock.advance(1500)
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,applaunch', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
   expect(b.submitted).toEqual([])
 })
 test('a phone slash command the engine refuses is reported failed after its claim', async ($, on) => {
@@ -4041,7 +4986,7 @@ test('a phone slash command the engine refuses is reported failed after its clai
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'result:cmd-1:failed'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'result:cmd-1:failed'])
   expect(b.submitted).toEqual([])
 })
 test('a slow phone slash command does not stop the inbox poll, holds the next offer, and reports its real result when it settles', async ($, on) => {
@@ -4055,7 +5000,7 @@ test('a slow phone slash command does not stop the inbox poll, holds the next of
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command', 'claim:cmd-1', 'run:compact'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:compact'])
   // Two minutes of a running command: the mod keeps polling (the host's heartbeat) and takes nothing else, no result is sent early.
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(60_000)
@@ -4110,7 +5055,7 @@ test('a phone slash command with no usable name is left unclaimed', async ($, on
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch'])
   expect(b.submitted).toEqual([])
 })
 
@@ -4134,24 +5079,25 @@ test('a claim response delayed past the safe window never submits the message', 
 test('phone inbox skips overlapping polls and backs off after a failed request', async ($, on) => {
   const b = boundaries(on, {}, { env: APP_ENV })
   let calls = 0
-  let release: (() => void) | undefined
+  const release: (() => void)[] = []
   on('http.fetch', { url: /\/api\/phone-inbox/ }, async () => {
-    calls++
-    if (calls === 1) await new Promise<void>(resolve => { release = resolve })
-    if (calls === 1) return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
+    const call = ++calls
+    // The inbox run hangs, and so does the stop-only read the next tick makes beside it.
+    if (call <= 2) await new Promise<void>(resolve => { release.push(resolve) })
+    if (call === 1) return { value: { ok: false, status: 503, headers: {}, text: '{}' } }
     return { value: { ok: true, status: 200, headers: {}, text: '{"offers":[]}' } }
   })
   http(on)
   await start($)
   await b.clock.advance(1500)
   await b.clock.advance(4500)
-  expect(calls).toBe(1)
-  release!()
+  expect(calls).toBe(2)
+  for (const done of release) done()
   await b.clock.settle()
   await b.clock.advance(13_500)
-  expect(calls).toBe(1)
-  await b.clock.advance(1500)
   expect(calls).toBe(2)
+  await b.clock.advance(1500)
+  expect(calls).toBe(3)
 })
 
 // Settings jobs use another app process, and only after the host grants its claim.
@@ -4333,4 +5279,1238 @@ for (const surface of ['terminal', 'desktop'] as const) test(`the phone queue st
   await b.clock.advance(3000)
   expect(JSON.stringify(await ui.drawn())).not.toContain('Phone queue')
   await ui.unmount()
+})
+
+// Desktop-first create (hooks/desktop-create.ts): the host offers this session's mod a launch with its inbox read.
+// The mod checks with nothing called, claims, makes the one start_session call, reports at once, then moves the child
+// to top level and reports again with the child's settings. Counts are of real calls at the engine and HTTP boundaries.
+const STARTED_TEXT = 'Started session "Fix the tests" (session_id: local_child-1, name: fix-the-tests). It runs on its own; you get a note here when its turn ends. Don\'t repeat the introduction.'
+const LAUNCH = { launchId: 'launch-1', rev: 3, sessionId: 'session-test', cwd: '/work', title: 'Fix the tests', prompt: 'fix the failing tests',
+  background: 'x'.repeat(80), expect: { model: 'claude-opus-5-5', mode: 'auto' } }
+function launchBoundaries(on: On, options: { mode?: string; modeAfterClaim?: string; cwd?: string; root?: string; claimStatus?: number; tool?: (input: Record<string, unknown>) => unknown; detach?: () => unknown; resultStatus?: (body: string) => number; onClaim?: () => void | Promise<void>; offers?: () => unknown[]; apiMessages?: unknown[] } = {}) {
+  const b = boundaries(on, {}, { env: APP_ENV, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.apiMessages ? { apiMessages: options.apiMessages } : {}) })
+  const events: string[] = []
+  const starts: Record<string, unknown>[] = []
+  const detaches: Record<string, unknown>[] = []
+  let mode = options.mode ?? 'auto'
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  on('session.root', () => ({ value: options.root ?? '/work' }))
+  on('tool.list', () => ({ value: [{ name: 'Read', description: 'Reads', mcp: false }, { name: 'mcp__ccd_session__start_session', description: 'Start', mcp: true }] }))
+  on('tool.call', { tool: 'mcp__ccd_session__start_session' }, ($, e) => {
+    starts.push(e as unknown as Record<string, unknown>)
+    return (options.tool ?? (() => ({ result: [{ type: 'text', text: STARTED_TEXT }], text: STARTED_TEXT })))(e as unknown as Record<string, unknown>) as never
+  })
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__detach_session' }, async ($, e) => {
+    detaches.push(e as unknown as Record<string, unknown>)
+    return await (options.detach ?? (() => ({ result: 'Detached', text: 'Detached' })))() as never
+  })
+  on('mcp.call', ($, e) => {
+    const id = (e.args as { session_id?: string }).session_id
+    if (id === 'self') return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ sessionId: 'local_parent', permissionMode: 'auto' }) }] } }
+    events.push(`get_session:${id}`)
+    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ sessionId: id, model: 'claude-opus-5-5', effort: 'high', permissionMode: 'auto' }) }] } }
+  })
+  let offered = true
+  on('http.fetch', { url: /\/api\/phone-(inbox|launch)/ }, async ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') {
+      const launches = options.offers ? options.offers() : offered ? [LAUNCH] : []
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: [], ...(launches.length ? { launches } : {}) }) } }
+    }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    if (url.pathname.endsWith('/claim')) {
+      offered = false
+      if (options.modeAfterClaim) mode = options.modeAfterClaim
+      await options.onClaim?.()
+      const status = JSON.parse(String(e.init?.body ?? '{}')).decline ? 200 : options.claimStatus ?? 200
+      return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+    }
+    const status = options.resultStatus?.(String(e.init?.body ?? '')) ?? 200
+    if (status === 0) throw new Error('router restarting')
+    return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+  })
+  http(on)
+  return { b, events, starts, detaches }
+}
+test('a launch offer is claimed, started once with the model and mode named, detached before the host hears, then reported with the child settings', async ($, on) => {
+  const f = launchBoundaries(on)
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+  expect(f.starts[0]).toMatchObject({ tool: 'mcp__ccd_session__start_session', initiation: 'user_asked', context: 'fresh', title: 'Fix the tests', prompt: 'fix the failing tests', cwd: '/work', target: 'local', use_worktree: false })
+  // Named, never inherited: the app would take the mode as it is at the call, and may take the cheaper subagent model.
+  expect(f.starts[0]).toMatchObject({ model: 'claude-opus-5-5', permission_mode: 'auto' })
+  expect(f.starts[0]?.effort).toBe(undefined)
+  expect(f.detaches.map(call => call.session_id)).toEqual(['local_child-1'])
+  // The first result the host takes already says the child is at top level: it went there before the host heard.
+  expect(f.events).toEqual([
+    'claim:{"launchId":"launch-1","rev":3}',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true}',
+    'get_session:local_child-1',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}',
+  ])
+  // Taken: nothing is kept to send again, and the next ticks start nothing more.
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(1)
+  expect(f.events.filter(e => e.startsWith('result:'))).toHaveLength(2)
+})
+for (const [label, options, decline] of [['the engine holds another mode', { mode: 'default' }, 'mode'], ['the offer names another session', { offers: () => [{ ...LAUNCH, sessionId: 'other' }] }, 'invalid']] as const) {
+  test(`a launch is declined with nothing called when ${label}`, async ($, on) => {
+    let served = false
+    const f = launchBoundaries(on, 'offers' in options ? { offers: () => { if (served) return []; served = true; return options.offers() } } : options)
+    await start($)
+    await f.b.clock.advance(1500)
+    await f.b.clock.settle()
+    expect(f.starts).toHaveLength(0)
+    expect(f.events).toEqual([`claim:{"launchId":"launch-1"${decline === 'mode' ? ',"rev":3' : ''},"decline":"${decline}"}`])
+  })
+}
+test('a launch whose model differs from the session model is declined before any claim', async ($, on) => {
+  const f = launchBoundaries(on, { offers: () => [{ ...LAUNCH, expect: { model: 'claude-sonnet-5-5', mode: 'auto' } }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events[0]).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"model"}')
+})
+test('a claim the host does not grant calls nothing', async ($, on) => {
+  const f = launchBoundaries(on, { claimStatus: 409 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+})
+for (const [label, tool, result] of [
+  ['refused by the app', () => ({ deny: 'held until a person types' }), '{"launchId":"launch-1","outcome":"refused","reason":"deny"}'],
+  ['a tool error', () => ({ result: 'no', text: 'cannot start here', isError: true }), '{"launchId":"launch-1","outcome":"refused","reason":"tool-error"}'],
+  ['an answer without a session id', () => ({ result: 'ok', text: 'Started.' }), '{"launchId":"launch-1","outcome":"unknown","reason":"malformed"}'],
+  ['a call that throws', () => { throw new Error('aborted') }, '{"launchId":"launch-1","outcome":"unknown","reason":"threw"}'],
+] as const) test(`a launch that ends in ${label} is reported once, never retried, never detached`, async ($, on) => {
+  const f = launchBoundaries(on, { tool })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(1)
+  expect(f.detaches).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', `result:${result}`])
+})
+test('a launch result the host did not take is kept in the store and sent again on later ticks, and the session is never started twice', async ($, on) => {
+  let results = 0
+  const f = launchBoundaries(on, { resultStatus: () => ++results <= 2 ? 0 : 200 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+  await f.b.clock.advance(6000)
+  await f.b.clock.settle()
+  const sent = f.events.filter(e => e.startsWith('result:'))
+  expect(sent.length).toBeGreaterThanOrEqual(3)
+  expect(sent.at(-1)).toContain('"detached":true')
+  expect(f.starts).toHaveLength(1)
+  // Kept in the store while unsent (a restarted mod sends it), and gone once the host took it.
+  expect(f.b.storeWrites).toContain('phone-launch-result:launch-1')
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(false)
+})
+test('a child the app will not move to top level stays nested and is reported so', async ($, on) => {
+  const f = launchBoundaries(on, { detach: () => ({ deny: 'Unavailable in unattended sessions' }) })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toContain('"detached":false')
+  expect(f.starts).toHaveLength(1)
+})
+test('a mode changed between the claim and the call calls nothing and is reported refused, never retried', async ($, on) => {
+  const f = launchBoundaries(on, { modeAfterClaim: 'default' })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}'])
+})
+test('a router that predates the changed reason (400) is sent the refusal without a reason, once taken', async ($, on) => {
+  const f = launchBoundaries(on, { modeAfterClaim: 'default', resultStatus: body => body.includes('"changed"') ? 400 : 200 })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  await f.b.clock.advance(6000)
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}', 'result:{"launchId":"launch-1","outcome":"refused"}'])
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(false)
+})
+test('an image the person sends while the launch is claimed calls nothing: refused as changed', async ($, on) => {
+  const f = launchBoundaries(on, { onClaim: async () => { await $.prompt.submit({ text: 'and this', origin: { kind: 'sdk' }, attachments: [{ type: 'image', mediaType: 'image/png', id: 'img-2' }], wait: false } as never) } })
+  await start($)
+  await $.prompt.submit({ text: 'plain first', origin: { kind: 'sdk' }, wait: false } as never)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}', 'result:{"launchId":"launch-1","outcome":"refused","reason":"changed"}'])
+  // The module keeps the latest input per session: leave a plain one for the tests after this.
+  await $.prompt.submit({ text: 'plain again', origin: { kind: 'sdk' }, wait: false } as never)
+})
+test('the detach is called before the result is kept, and while it runs no tick sends the result without its placement', async ($, on) => {
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let keptAtDetach: boolean | undefined
+  const f = launchBoundaries(on, { detach: async () => { keptAtDetach = f.b.storeWrites.includes('phone-launch-result:launch-1'); await gate; return { result: 'Detached', text: 'Detached' } } })
+  await start($)
+  await f.b.clock.advance(1500)
+  for (let tick = 0; tick < 6; tick++) await f.b.clock.advance(1500)
+  expect(keptAtDetach).toBe(false)
+  // Kept for a restarted mod, but not sent by this one's poll while the child may still be nested.
+  expect(f.b.saved.has('phone-launch-result:launch-1')).toBe(true)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+  release()
+  await f.b.clock.settle()
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  const sent = f.events.filter(e => e.startsWith('result:'))
+  expect(sent[0]).toBe('result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true}')
+  expect(sent.every(e => e.includes('"detached":true'))).toBe(true)
+  expect(f.starts).toHaveLength(1)
+})
+test('a detach still unanswered after 10 s reports the child as nested, and its late answer reports it moved', async ($, on) => {
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const f = launchBoundaries(on, { detach: async () => { await gate; return { result: 'Detached', text: 'Detached' } } })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3}'])
+  // Well inside the host's 30 s wait: the child exists, so the host hears of it, placed as it is now (nested).
+  await f.b.clock.advance(10_000)
+  await f.b.clock.settle()
+  expect(f.events).toEqual([
+    'claim:{"launchId":"launch-1","rev":3}',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":false}',
+    'get_session:local_child-1',
+    'result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":false,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}',
+  ])
+  release()
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toBe('result:{"launchId":"launch-1","outcome":"started","childId":"local_child-1","detached":true,"model":"claude-opus-5-5","effort":"high","permissionMode":"auto"}')
+  expect(f.starts).toHaveLength(1)
+  expect(f.detaches).toHaveLength(1)
+})
+test('a session in a mode start_session does not take (dontAsk) declines with nothing called', async ($, on) => {
+  const f = launchBoundaries(on, { mode: 'dontAsk', offers: () => [{ ...LAUNCH, expect: { model: 'claude-opus-5-5', mode: 'dontAsk' } }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events[0]).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"mode"}')
+})
+// The app runs a child that names this session's own folder in the folder this session holds (its worktree, when it
+// has one): only a session that runs, and started, in the very folder asked for may start it.
+for (const [label, options] of [['the session runs in another folder', { cwd: '/work/.claude/worktrees/x' }], ['the session moved from the folder it started in', { root: '/elsewhere' }]] as const) {
+  test(`a launch is declined as cwd with nothing called when ${label}`, async ($, on) => {
+    let served = false
+    const f = launchBoundaries(on, { ...options, offers: () => { if (served) return []; served = true; return [LAUNCH] } })
+    await start($)
+    await f.b.clock.advance(1500)
+    await f.b.clock.settle()
+    expect(f.starts).toHaveLength(0)
+    expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"cwd"}'])
+  })
+}
+test('while the person\'s latest input carried an image the launch is declined (the app hands it to the child); a plain input after it clears that', async ($, on) => {
+  let serve = 1
+  const f = launchBoundaries(on, { offers: () => serve-- > 0 ? [LAUNCH] : [] })
+  await start($)
+  await $.prompt.submit({ text: 'look at this', origin: { kind: 'sdk' }, attachments: [{ type: 'image', mediaType: 'image/png', id: 'img-1' }], wait: false } as never)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"images"}'])
+  // A notification with no image changes nothing; the person's own plain message does.
+  await $.prompt.submit({ text: 'done', origin: { kind: 'task-notification' }, wait: false } as never)
+  serve = 1
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.events.at(-1)).toBe('claim:{"launchId":"launch-1","rev":3,"decline":"images"}')
+  await $.prompt.submit({ text: 'thanks, carry on', origin: { kind: 'sdk' }, wait: false } as never)
+  serve = 1
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(1)
+})
+test('with no input seen since the mod started, an image in the recent conversation declines the launch', () => {
+  expect(imagesMayRide(undefined, [{ role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image', source: {} }] }, { role: 'assistant', content: [] }])).toBe(true)
+  expect(imagesMayRide(undefined, [{ role: 'user', content: 'plain' }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }])).toBe(false)
+  expect(imagesMayRide(undefined, { deny: 'no' })).toBe(true)
+  expect(imagesMayRide(false, [{ role: 'user', content: [{ type: 'image' }] }])).toBe(false)
+})
+test('the child id is read from the app\'s exact success sentence, never from an id the title quotes', () => {
+  const sentence = (title: string, id = 'local_real-1') => ({ text: `Started session "${title}" (session_id: ${id}, name: x). It runs on its own; you get a note here when its turn ends.` })
+  expect(childIdOf(sentence('Fix the tests'))).toBe('local_real-1')
+  expect(childIdOf(sentence('see (session_id: local_fake-1'))).toBe('local_real-1')
+  expect(childIdOf(sentence('a (session_id: local_fake-1, name: '))).toBe('local_real-1')
+  expect(childIdOf({ text: 'Started session "t" (session_id: local_a). It runs on its own; you get a note here when its turn ends. Started session "u" (session_id: local_b). It runs on its own; you get a note here when its turn ends.' })).toBe(null)
+  expect(childIdOf({ text: 'Moved session_id: local_a somewhere' })).toBe(null)
+  expect(childIdOf({ result: { session_id: 'local_struct' }, text: 'Started session "x (session_id: local_fake). It runs on its own; you get a note here when its turn ends.' })).toBe('local_struct')
+})
+test('a mod that has seen no input yet reads the conversation: an image a recent user row carries declines the launch', async ($, on) => {
+  const f = launchBoundaries(on, { apiMessages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }, { type: 'text', text: 'see' }] }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }] })
+  await start($)
+  await f.b.clock.advance(1500)
+  await f.b.clock.settle()
+  expect(f.starts).toHaveLength(0)
+  expect(f.events).toEqual(['claim:{"launchId":"launch-1","rev":3,"decline":"images"}'])
+})
+
+// ---- live activity for the phone (desktop-activity.ts, activityV1) -------------------------------------------------
+type ActivityBody = { session: string; producer: string; generation: number; seq: number; status?: { turnId: string; phase: string; tool?: { id: string; name: string; input?: Record<string, unknown> }; caption?: string | null } | null; tools?: { id: string; name: string; scope: string; state: string; reason?: string; untimed?: boolean; startedAt?: number; endedAt?: number; input?: Record<string, unknown> }[] }
+/** The pushes the mod sends to /api/phone-activity, as the router would receive them; `status` is what it answers. */
+function activityPushes(on: On, status: (body: string) => number | { status: number; text: string } = () => 200) {
+  const pushes: ActivityBody[] = []
+  on('http.fetch', { url: /\/api\/phone-activity$/ }, ($, e) => {
+    const body = e.init?.body as string
+    const answer = status(body)
+    const { status: code, text } = typeof answer === 'number' ? { status: answer, text: answer === 200 ? '{"ok":true}' : '{"error":"no"}' } : answer
+    pushes.push(JSON.parse(body))
+    return { value: { ok: code === 200, status: code, headers: {}, text } }
+  })
+  return pushes
+}
+const DESKTOP = { env: { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } }
+/** Every row the pushes carried for a call, newest last. */
+const rowsOf = (pushes: ActivityBody[], id: string) => pushes.flatMap(p => p.tools ?? []).filter(row => row.id === id)
+const lastStatus = (pushes: ActivityBody[]) => pushes.filter(p => p.status !== undefined).at(-1)?.status
+
+test('live activity: the step stream passes through once, in order, with its result and accounting; transitions leave as one push', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  const usage = { ...USAGE, model: 'claude-opus-5-5' }
+  const CHUNKS = [
+    { kind: 'thinking', index: 0, text: 'Let me ' }, { kind: 'thinking', index: 0, text: 'look.' },
+    { kind: 'text', index: 1, text: 'Reading ' }, { kind: 'text', index: 1, text: 'the notes.' },
+    { kind: 'tool', index: 2, id: 'toolu_read1', name: 'Read' },
+    { kind: 'input', index: 2, json: '{"file_path":"/work/no' }, { kind: 'input', index: 2, json: 'tes.md"}' },
+    { kind: 'stop', stopReason: 'tool_use', usage },
+  ]
+  const RESULT = { turnId: 'turn-1', index: 0, answer: 'Reading the notes.', toolUses: [{ name: 'Read', input: { file_path: '/work/notes.md' } }], stopReason: 'tool_use', usage }
+  let opened = 0
+  on('turn.step', async function* () { opened++; for (const chunk of CHUNKS) yield chunk as never; return RESULT as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read notes.md' })
+  const before = b.storeWrites.filter(key => key.startsWith(CACHE_MEMORY_PREFIX)).length
+  const stream = $.turn.step({ turnId: 'turn-1', index: 0, messageCount: 2, model: 'claude-opus-5-5', effort: 'medium' })
+  const seen: unknown[] = []
+  let next = await stream.next()
+  while (next.done !== true) { const { ref: _ref, ...chunk } = next.value as { ref?: number }; seen.push(chunk); next = await stream.next() }
+  expect(seen).toEqual(CHUNKS)
+  expect(next.value).toEqual(RESULT)
+  expect(opened).toBe(1)
+  // The step's usage is still recorded (keep-warm's memo is written from it).
+  expect(b.storeWrites.filter(key => key.startsWith(CACHE_MEMORY_PREFIX)).length).toBeGreaterThan(before)
+  expect(pushes).toHaveLength(0)
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  expect(pushes[0]!).toMatchObject({ session: 'session-test', generation: 0, seq: 1, status: { turnId: 'turn-1', phase: 'building', tool: { id: 'toolu_read1', name: 'Read' }, caption: null } })
+  expect(pushes[0]!.tools).toBeUndefined()
+})
+
+test('live activity: parallel calls keep a row each with its own duration, and the line names the newest open call', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async ($, e) => { await b.clock.sleep(e.tool === 'Read' ? 1000 : 3000); return { result: e.tool === 'Bash' ? { stdout: '', stderr: '', interrupted: false } : 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Check both.' })
+  const read = $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput)
+  await b.clock.advance(10)
+  const bash = $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Run the tests' } as ToolCallInput)
+  await b.clock.advance(100)
+  const running = pushes.flatMap(p => p.tools ?? [])
+  expect(running.map(row => [row.name, row.state])).toEqual([['Read', 'running'], ['Bash', 'running']])
+  expect(running.find(row => row.name === 'Bash')!.input).toEqual({ command: 'npm test', description: 'Run the tests' })
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { name: 'Bash' } })
+  await b.clock.advance(1000)
+  await read
+  await b.clock.advance(100)
+  const readId = running.find(row => row.name === 'Read')!.id, bashId = running.find(row => row.name === 'Bash')!.id
+  const readDone = rowsOf(pushes, readId).at(-1)!
+  expect(readDone.state).toBe('done')
+  expect(readDone.endedAt! - readDone.startedAt!).toBe(1000)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { id: bashId } })
+  await b.clock.advance(2000)
+  await bash
+  await b.clock.advance(100)
+  const bashDone = rowsOf(pushes, bashId).at(-1)!
+  expect(bashDone.state).toBe('done')
+  expect(bashDone.endedAt! - bashDone.startedAt!).toBe(3000)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'requesting' })
+  expect(lastStatus(pushes)!.tool).toBeUndefined()
+  // One row per call: a later push repeats a call only when its state moved.
+  expect(rowsOf(pushes, readId).map(row => row.state)).toEqual(['running', 'done'])
+})
+
+test('live activity: a refusal, a tool error, an abort and a call refused before it ran end differently; an unknown MCP tool keeps no file bytes', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async ($, e) => {
+    if (e.tool === 'Write') return { deny: 'blocked by policy' }
+    if ((e.tool as string) === 'Grep') return { result: 'no such path', isError: true } as never
+    if (e.tool === 'Bash') { await b.clock.sleep(60_000); throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) }
+    return { result: 'ok' } as never
+  })
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'tool', index: 0, id: 'toolu_refused', name: 'Edit' } as never
+    yield { kind: 'input', index: 0, json: '{"file_path":"/work/a.ts","old_string":"x","new_string":"y"}' } as never
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: 'Edit', input: {} }], stopReason: 'tool_use', usage: null } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Try everything.' })
+  await $.tool.call({ tool: 'Write', file_path: '/work/b.ts', content: 'SECRET FILE BYTES' } as ToolCallInput).catch(() => undefined)
+  await $.tool.call({ tool: 'Grep', pattern: 'needle' } as never).catch(() => undefined)
+  await $.tool.call({ tool: 'mcp__notes__search', query: 'weekly plan', content: 'SECRET FILE BYTES', limit: 3 } as never).catch(() => undefined)
+  const step = $.turn.step({ turnId: 'turn-1', index: 1, messageCount: 4, model: 'claude-opus-5-5', effort: 'medium' })
+  for (let r = await step.next(); r.done !== true; r = await step.next()) { /* drain */ }
+  await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_refused', is_error: true, content: 'The user doesn\'t want to proceed' }] }, door: 'tool-result', origin: { kind: 'tool', tool: 'Edit' }, uuid: 'u-refused' } as never)
+  const bash = $.tool.call({ tool: 'Bash', command: 'sleep 100' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(100)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'aborted', durationMs: 500, isAborted: true })
+  await b.clock.advance(60_000)
+  await bash
+  await b.clock.advance(100)
+  const last = (name: string) => pushes.flatMap(p => p.tools ?? []).filter(row => row.name === name).at(-1)!
+  expect(last('Write')).toMatchObject({ state: 'error', reason: 'denied' })
+  expect(last('Grep').state).toBe('error')
+  expect(last('Grep').reason).toBeUndefined()
+  expect(last('Bash').state).toBe('interrupted')
+  expect(last('Edit')).toMatchObject({ id: 'toolu_refused', state: 'error', reason: 'denied', input: { file_path: '/work/a.ts' } })
+  expect(last('mcp__notes__search')).toMatchObject({ state: 'done', input: { query: 'weekly plan', limit: 3 } })
+  expect(JSON.stringify(pushes)).not.toContain('SECRET FILE BYTES')
+  // The turn's end retires the line: the host is told which turn ended.
+  expect(lastStatus(pushes)).toMatchObject({ turnId: 'turn-1', phase: 'idle' })
+})
+
+test('live activity: the desktop spinner words the line only for the phase it was drawn in, and the drawing is passed on unchanged', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(5000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput)
+  await b.clock.advance(10)
+  const ui = await $.ui.mount({ plugin: 'engine', component: 'Spinner', requestId: 'main', surface: 'desktop', props: { word: 'Reading notes.md', message: null, suffix: '…', mode: 'tool-use' } } as never)
+  expect(await ui.find({ type: 'Text', text: 'host drawing' })).toBeDefined()
+  await b.clock.advance(100)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', caption: 'Reading notes.md' })
+  // The call ends: the words drawn for it lapse with it, until a new drawing says otherwise.
+  await b.clock.advance(5000)
+  await call
+  await b.clock.advance(100)
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'requesting', caption: null })
+})
+
+test('live activity: a running turn is renewed every 5 s; a host without the route is asked again a minute later', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let answer = 200
+  const pushes = activityPushes(on, () => answer)
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long work.' })
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  // The renewal comes 5 s after the push (and its 60 ms window).
+  await b.clock.advance(5_100)
+  expect(pushes).toHaveLength(2)
+  expect(pushes[1]!.seq).toBe(2)
+  answer = 404
+  await b.clock.advance(5_000)
+  expect(pushes).toHaveLength(3)
+  await b.clock.advance(30_000)
+  expect(pushes).toHaveLength(3)
+  await b.clock.advance(31_000)
+  expect(pushes).toHaveLength(4)
+})
+
+test('live activity: a terminal session of the same CLI reports nothing', async ($, on) => {
+  const b = boundaries(on)
+  const pushes = activityPushes(on)
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Work.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/notes.md' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(10_000)
+  expect(pushes).toHaveLength(0)
+})
+
+test('live activity: work queued before a /clear is sent under the old conversation\'s session and generation, the new one\'s under its own', async ($, on) => {
+  let bound = 'session-test'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  // The clear lands inside the 60 ms push window: nothing of turn-1 has left yet.
+  expect(pushes).toHaveLength(0)
+  bound = 'session-new'
+  await $.classic.SessionStart({ source: 'clear', session_id: 'session-new' } as never)
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  expect(where('/work/a.md')).toEqual(['session-test@0'])
+  expect(where('/work/b.md')).toEqual(['session-new@1'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}@${p.generation}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses).toContain('session-test@0:turn-1:idle')
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('session-new@1:'))).toBe(true)
+  expect(statuses.some(s => s.startsWith('session-new@1:turn-1'))).toBe(false)
+})
+
+test('live activity: after a /clear whose SessionStart names the conversation left behind, the new work goes under the id the session answers now', async ($, on) => {
+  // As seen live (2026-12-07): the process went on as cli-new, but SessionStart named cli-old, and every row of the
+  // current conversation was filed under the superseded one, so its own row showed nothing.
+  let bound = 'cli-old'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(1_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  const first = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  await b.clock.advance(1_000)
+  await first
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(100)
+  bound = 'cli-new'
+  await $.classic.SessionStart({ source: 'clear', session_id: 'cli-old' } as never)
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  const second = $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  // While it runs, the current conversation's own id carries the running row and the line.
+  const runningB = pushes.flatMap(p => (p.tools ?? []).map(row => ({ ...row, at: `${p.session}@${p.generation}` }))).filter(row => row.input?.file_path === '/work/b.md')
+  expect(runningB.map(row => `${row.at}:${row.state}`)).toEqual(['cli-new@1:running'])
+  expect(pushes.at(-1)).toMatchObject({ session: 'cli-new', generation: 1, status: { turnId: 'turn-2', phase: 'tool', tool: { name: 'Read' } } })
+  await b.clock.advance(1_000)
+  await second
+  await $.turn.complete({ turnId: 'turn-2', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  // The earlier generation's rows stay under the old id; nothing of the new one is relabelled to it.
+  expect(where('/work/a.md')).toEqual(['cli-old@0'])
+  expect(where('/work/b.md')).toEqual(['cli-new@1'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}@${p.generation}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses.filter(s => s.includes('turn-1')).every(s => s.startsWith('cli-old@0:'))).toBe(true)
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('cli-new@1:'))).toBe(true)
+  expect(statuses).toContain('cli-new@1:turn-2:idle')
+  expect(pushes.some(p => p.session === 'cli-old' && p.generation === 1)).toBe(false)
+})
+
+test('live activity: a hook whose session read fails falls back to the id SessionStart named for its conversation', async ($, on) => {
+  let bound: string | null = 'cli-old'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => { if (bound === null) throw new Error('not bound'); return bound } })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  bound = null
+  await $.classic.SessionStart({ source: 'resume', session_id: 'cli-named', seconds_since_last_response: 120, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' } as never)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const sessions = [...new Set(pushes.map(p => `${p.session}@${p.generation}`))]
+  expect(sessions).toEqual(['cli-named@1'])
+  expect(rowsOf(pushes, pushes.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!.state).toBe('done')
+})
+
+test('live activity: an id that moves without a SessionStart files the later work under the new id, the earlier under the old', async ($, on) => {
+  let bound = 'cli-a'
+  const b = boundaries(on, {}, { ...DESKTOP, sessionId: () => bound })
+  const pushes = activityPushes(on)
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read a.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  bound = 'cli-b'
+  await $.turn.start({ turnId: 'turn-2', text: 'Read b.' })
+  await $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const where = (file: string) => [...new Set(pushes.filter(p => p.tools?.some(row => row.input?.file_path === file)).map(p => `${p.session}@${p.generation}`))]
+  expect(where('/work/a.md')).toEqual(['cli-a@0'])
+  expect(where('/work/b.md')).toEqual(['cli-b@0'])
+  const statuses = pushes.filter(p => p.status).map(p => `${p.session}:${p.status!.turnId}:${p.status!.phase}`)
+  expect(statuses).toContain('cli-a:turn-1:idle')
+  expect(statuses.filter(s => s.includes('turn-2')).every(s => s.startsWith('cli-b:'))).toBe(true)
+})
+
+test('live activity: a call\'s time starts again when its permission ask is answered, so the wait is not its time; a refused call has no time', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  const engine = $
+  let allow = true
+  // The dialog: the person takes 2 s to answer.
+  on('classic.PermissionRequest', async () => { await b.clock.sleep(2_000); return {} })
+  // The call: the engine raises its ask, then the tool runs for 1 s (or is refused).
+  on('tool.call', async ($, e) => {
+    await engine.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: (e as { file_path: string }).file_path }, permission_suggestions: [] } as never)
+    if (!allow) return { deny: 'The user declined' }
+    await b.clock.sleep(1_000)
+    return { result: 'ok' } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  // Waiting on the person: running, with no clock.
+  const waiting = rowsOf(pushes, pushes.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!
+  expect(waiting).toMatchObject({ state: 'running', untimed: true })
+  expect(waiting.startedAt).toBeUndefined()
+  await b.clock.advance(2_100)
+  await call
+  await b.clock.advance(100)
+  const done = pushes.flatMap(p => p.tools ?? []).filter(row => row.input?.file_path === '/work/a.md').at(-1)!
+  expect(done.state).toBe('done')
+  expect(done.endedAt! - done.startedAt!).toBe(1_000)
+  allow = false
+  const refused = $.tool.call({ tool: 'Read', file_path: '/work/b.md' } as ToolCallInput).catch(() => undefined)
+  await b.clock.advance(2_100)
+  await refused
+  await b.clock.advance(100)
+  const denied = pushes.flatMap(p => p.tools ?? []).filter(row => row.input?.file_path === '/work/b.md').at(-1)!
+  expect(denied).toMatchObject({ state: 'error', reason: 'denied', untimed: true })
+  expect(denied.startedAt).toBeUndefined()
+})
+
+test('live activity: pushes stay under the body cap by size; a 413 sends the same rows again in halves, a 400 drops them with a debug line', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let answer: (body: string) => number = () => 200
+  const pushes = activityPushes(on, body => answer(body))
+  http(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Search.' })
+  // 15 fields of 400 two-byte characters: about 12 KB a row.
+  const wide = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`k${i}`, 'é'.repeat(400)]))
+  const call = (n: number) => $.tool.call({ tool: 'Read', file_path: `/work/${n}.md`, ...wide } as never)
+  for (let n = 0; n < 12; n++) await call(n)
+  await b.clock.advance(1_000)
+  expect(pushes.length).toBeGreaterThanOrEqual(3)
+  for (const push of pushes) expect(utf8Bytes(JSON.stringify(push))).toBeLessThanOrEqual(64 * 1024)
+  const sent = new Set(pushes.flatMap(p => p.tools ?? []).map(row => row.input?.file_path))
+  expect(sent.size).toBe(12)
+  // A host that takes no more than 30 KB: the mod halves until it fits, dropping nothing.
+  const LIMIT = 30 * 1024
+  answer = body => utf8Bytes(body) > LIMIT ? 413 : 200
+  const from = pushes.length
+  for (let n = 12; n < 20; n++) await call(n)
+  await b.clock.advance(1_000)
+  const taken = pushes.slice(from).filter(p => utf8Bytes(JSON.stringify(p)) <= LIMIT)
+  expect(new Set(taken.flatMap(p => p.tools ?? []).map(row => row.input?.file_path)).size).toBe(8)
+  expect(b.logs.some(line => line.includes('host refused a push'))).toBe(false)
+  // A body the host will never take is dropped, and the debug log says so.
+  answer = () => 400
+  const before = pushes.length
+  await call(20)
+  await b.clock.advance(1_000)
+  expect(pushes.length).toBe(before + 1)
+  expect(b.logs.some(line => line.includes('host refused a push (400)'))).toBe(true)
+  await b.clock.advance(10_000)
+  expect(pushes.slice(before + 1).some(p => p.tools?.length)).toBe(false)
+})
+
+test('live activity: a host that lost this producer\'s state (a restart) is sent the live rows again', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let restarted = false
+  const pushes = activityPushes(on, () => { if (!restarted) return 200; restarted = false; return { status: 200, text: '{"ok":true,"reset":true}' } })
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(60_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long read.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  const id = pushes.flatMap(p => p.tools ?? [])[0]!.id
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running'])
+  // The host restarts; the next renewal is answered `reset`, and the running row goes again.
+  restarted = true
+  await b.clock.advance(5_200)
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running', 'running'])
+  expect(lastStatus(pushes)).toMatchObject({ phase: 'tool', tool: { id } })
+  await b.clock.advance(60_000)
+  await call
+})
+
+test('live activity: a turn\'s end queued while a push is in flight is not settled by that push\'s answer', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes: ActivityBody[] = []
+  // A slow router: each push is answered half a second after it left.
+  on('http.fetch', { url: /\/api\/phone-activity$/ }, async (_$, e) => {
+    pushes.push(JSON.parse(e.init?.body as string))
+    await b.clock.sleep(500)
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Quick.' })
+  await b.clock.advance(100)
+  expect(pushes).toHaveLength(1)
+  expect(pushes[0]!.status).toMatchObject({ turnId: 'turn-1', phase: 'requesting' })
+  // The turn ends while that push (its running status) is still on the way.
+  await $.turn.complete({ turnId: 'turn-1', answer: '', reason: 'answer', durationMs: 5, isAborted: false })
+  await b.clock.advance(2_000)
+  expect(lastStatus(pushes)).toMatchObject({ turnId: 'turn-1', phase: 'idle' })
+})
+
+test('live activity: a router or host that refuses `untimed` (400) is sent the same rows without it, none dropped', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on, body => body.includes('"untimed"') ? 400 : 200)
+  http(on)
+  const engine = $
+  on('classic.PermissionRequest', async () => { await b.clock.sleep(2_000); return {} })
+  on('tool.call', async ($, e) => {
+    await engine.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: (e as { file_path: string }).file_path }, permission_suggestions: [] } as never)
+    await b.clock.sleep(1_000)
+    return { result: 'ok' } as never
+  })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Read it.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(1_000)
+  const refused = pushes.findIndex(p => JSON.stringify(p).includes('"untimed"'))
+  expect(refused).toBeGreaterThanOrEqual(0)
+  // The same row went again, without the field the host does not know; later pushes leave it out too.
+  const after = pushes.slice(refused + 1)
+  expect(after.some(p => p.tools?.some(row => row.input?.file_path === '/work/a.md' && row.state === 'running'))).toBe(true)
+  await b.clock.advance(2_200)
+  await call
+  await b.clock.advance(200)
+  expect(pushes.slice(refused + 1).some(p => JSON.stringify(p).includes('"untimed"'))).toBe(false)
+  expect(rowsOf(pushes, after.flatMap(p => p.tools ?? [])[0]!.id).at(-1)!.state).toBe('done')
+  expect(b.logs.some(line => line.includes('host refused a push'))).toBe(false)
+})
+
+test('live activity: a host that answers holding fewer running calls than it took is sent them again, once per mismatch', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  let held = 1
+  const pushes = activityPushes(on, () => ({ status: 200, text: JSON.stringify({ ok: true, running: held }) }))
+  http(on)
+  on('tool.call', async () => { await b.clock.sleep(60_000); return { result: 'ok' } as never })
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Long read.' })
+  const call = $.tool.call({ tool: 'Read', file_path: '/work/a.md' } as ToolCallInput)
+  await b.clock.advance(100)
+  const id = pushes.flatMap(p => p.tools ?? [])[0]!.id
+  expect(rowsOf(pushes, id)).toHaveLength(1)
+  // An answer was lost on the way and the host holds the call no more: the next renewal's answer says so.
+  held = 0
+  await b.clock.advance(5_300)
+  expect(rowsOf(pushes, id).map(row => row.state)).toEqual(['running', 'running'])
+  // A host that keeps holding fewer is not sent the same rows again and again.
+  await b.clock.advance(20_000)
+  expect(rowsOf(pushes, id)).toHaveLength(2)
+  held = 1
+  await b.clock.advance(60_000)
+  await call
+})
+
+test('live activity: an answer that lands after its rows were evicted does not keep their keys', async () => {
+  // The recorder alone, at its transport: the push's answer is held until the rows it carried have been evicted.
+  const timers: (() => Promise<void> | void)[] = []
+  let answer: (value: { status: number; running: number }) => void = () => {}
+  const bodies: string[] = []
+  const recorder = new ActivityRecorder({
+    now: async () => NOW, after: (_ms, fn) => { timers.push(fn) }, session: async () => ({ id: 'cli-1', cwd: '/work' }),
+    post: body => { bodies.push(body); return new Promise(resolve => { answer = resolve }) }, generation: () => 0,
+  }, 'p-test')
+  const run = async () => { await recorder.idle(); for (const fn of timers.splice(0)) await fn() }
+  recorder.toolStart('toolu_early', 'Read', { file_path: '/work/a.md' })
+  await recorder.idle()
+  const flushing = run()
+  for (let i = 0; i < 50 && !bodies.length; i++) await Promise.resolve()
+  expect(bodies).toHaveLength(1)
+  // Past the rows kept while the push is in flight: the early row is evicted before its answer lands.
+  for (let i = 0; i < 120; i++) recorder.toolStart(`toolu_${i}`, 'Read', { file_path: `/work/${i}.md` })
+  await recorder.idle()
+  answer({ status: 200, running: 1 })
+  await flushing
+  const internals = recorder as unknown as { rows: Map<string, unknown>; sent: Map<string, number>; sentRunning: Set<string> }
+  expect(internals.rows.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sentRunning.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sent.has('main\u0000toolu_early')).toBe(false)
+  expect(internals.sentRunning.size).toBeLessThanOrEqual(internals.rows.size)
+})
+
+test('live activity: a worker\'s calls are scoped by the Agent call that started it, the id the phone\'s worker view knows', async ($, on) => {
+  const b = boundaries(on, {}, DESKTOP)
+  const pushes = activityPushes(on)
+  http(on)
+  judgeStub(on)
+  spawnStub(on)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Delegate.' })
+  await $.agent.spawn(SPAWN)
+  await $.tool.call({ tool: 'Read', file_path: '/work/a.md', agentId: 'worker-1' } as never)
+  await b.clock.advance(100)
+  const row = pushes.flatMap(p => p.tools ?? []).find(r => r.input?.file_path === '/work/a.md')!
+  expect(row.scope).toBe(SPAWN.tool_use_id)
+})
+
+test('worker bridge: polls queued job, spawns via ripple:auto, consumes agent.report, and posts result back', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  const sent: AgentSpawnInput[] = []
+  on('agent.spawn', (_$, e) => { sent.push(e); return { result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' } as never })
+  const jobId = 'wk_0123456789abcdef'
+  let offered = true
+  const claimed: unknown[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Check auth flow', task: 'Inspect auth.ts and summarize findings.', tier: 'hard', domain: 'review' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') {
+      claimed.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  const stepInputs = stepStub(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-1', text: 'Delegate auth check.' })
+  await b.clock.advance(10)
+  expect(claimed).toHaveLength(1)
+  expect(sent).toHaveLength(1)
+  // `$.agent.spawn` only accepts Agent-tool enum aliases (`sonnet`/`opus`/`haiku`/`fable`) or omitted.
+  expect([undefined, 'sonnet', 'opus', 'haiku', 'fable']).toContain(sent[0]!.model)
+  // Routed through requestPick (tier marker stripped and worker ladder applied).
+  expect(sent[0]!.prompt).toContain('Inspect auth.ts and summarize findings.')
+  expect(sent[0]!.prompt).not.toContain('[[ripple: hard')
+
+  // `turn.step` rewrites the bridged worker's exact model (and effort for Claude workers).
+  await step($, sent[0]!.model ?? 'sonnet', undefined, 'worker-1')
+  expect(stepInputs).toHaveLength(1)
+  expect(stepInputs[0]!.model).toBeTruthy()
+  expect(stepInputs[0]!.model).not.toBe('sonnet')
+
+  // Bridged worker report is consumed (no main-chat task-notification) and forwarded to router.
+  const bridgedReply = await $.agent.report({
+    agentId: 'worker-1',
+    subagentType: sent[0]!.subagentType,
+    provider: { plugin: 'ripple', tier: 'user' },
+    status: 'completed',
+    text: 'Auth checks out cleanly.',
+  } as never)
+  expect(bridgedReply).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', ok: true, status: 'completed', text: 'Auth checks out cleanly.', agentId: 'worker-1' })
+
+  // Ordinary non-bridged subagent report passes through untouched.
+  const ordinary = await $.agent.report({
+    agentId: 'other-worker',
+    subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' },
+    status: 'completed',
+    text: 'Normal report.',
+  } as never)
+  expect(ordinary).toEqual({ text: 'Normal report.' })
+})
+
+test('worker bridge: a report while the worker\'s own background command runs is interim (nothing posted, its wait is progress), the next is the result, and a later one goes to the router, never the chat (saju-app, 2026-12-11)', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  on('tool.call', (_$, e) => e.tool === 'Bash' ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b-build' } } : { result: {} } as never)
+  const jobId = 'wk_0123456789abcdef'
+  let offered = true
+  const polls: URLSearchParams[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls.push(url.searchParams)
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Build APK', task: 'Build the APK and AAB.', tier: 'standard' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  // The engine beneath: it would deliver the report to the main chat; every report must come back consumed.
+  let engineSaw = 0
+  on('agent.report', (_$, e) => { engineSaw++; return { text: e.text } })
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-late', text: 'Build it in a worker.' })
+  await b.clock.advance(10)
+  // The worker starts its build in the background and ends its turn waiting on it.
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting on that background check.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  const report = (text: string) => $.agent.report({ agentId: 'worker-1', subagentType: 'ripple:auto', provider: { plugin: 'ripple', tier: 'user' }, status: 'completed', text } as never)
+  expect(await report('Waiting on that background check.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  // Posted as interim: the router keeps it on the running job, settling nothing (red-team 2026-12-11).
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', text: 'Waiting on that background check.', agentId: 'worker-1', interim: true })
+  results.length = 0
+  expect(engineSaw).toBe(0)
+  // Its wait is progress to the router: the mark moves each minute while the build runs, with no tool call.
+  const mark = () => polls.at(-1)?.get('progress') ?? ''
+  await b.clock.advance(1100)
+  const first = mark()
+  expect(first).toMatch(new RegExp(`^${jobId}:\\d+$`))
+  await b.clock.advance(61_000)
+  const second = mark()
+  expect(second).not.toBe(first)
+  expect(polls.at(-1)?.get('active')).toBe(jobId)
+  // The build ends (the engine tells the worker), the worker wakes and reports: that is the result.
+  await $.session.append({ message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text: NOTICE('b-build', 'completed', 'Build finished') }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u-build', agentId: 'worker-1' } as never)
+  // Nothing of its own runs now: no more wait progress (the router's stall rule holds again).
+  await b.clock.advance(1100)
+  const stalledMark = mark()
+  await b.clock.advance(61_000)
+  expect(mark()).toBe(stalledMark)
+  expect(await report('APK and AAB built: out/app.apk, out/app.aab')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId, session: 'session-test', ok: true, status: 'completed', text: 'APK and AAB built: out/app.apk, out/app.aab', agentId: 'worker-1' })
+  expect(results[0]!.followUp).toBeUndefined()
+  expect(results[0]!.interim).toBeUndefined()
+  // It reports once more later (resumed, or woken again): the router hears it as a later report of the job,
+  // numbered so a retried POST is told once.
+  expect(await report('Also signed the AAB.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(2)
+  expect(results[1]).toMatchObject({ jobId, session: 'session-test', text: 'Also signed the AAB.', agentId: 'worker-1', followUp: 1 })
+  expect(await report('And uploaded it.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results[2]).toMatchObject({ jobId, text: 'And uploaded it.', followUp: 2 })
+  // Another agent's report is the engine's as ever.
+  expect(await $.agent.report({ agentId: 'other', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Normal.' } as never)).toEqual({ text: 'Normal.' })
+})
+
+/** A bridged worker (worker-1, job `jobId`) whose router answers `/result` with `resultStatus(body)`. */
+function bridgedWorkerRig($: Engine, on: On, jobId: string, resultStatus: (body: Record<string, unknown>) => number = () => 200) {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  on('tool.call', (_$, e) => e.tool === 'Bash' ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b-build' } } : { result: {} } as never)
+  let offered = true
+  const polls: URLSearchParams[] = []
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls.push(url.searchParams)
+      const jobs = offered ? [{ jobId, session: 'session-test', description: 'Build APK', task: 'Build the APK.', tier: 'standard' }] : []
+      offered = false
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs, cancelled: [] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      const body = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
+      results.push(body)
+      const status = resultStatus(body)
+      return { value: { ok: status === 200, status, headers: {}, text: '{}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  const report = (text: string) => $.agent.report({ agentId: 'worker-1', subagentType: 'ripple:auto', provider: { plugin: 'ripple', tier: 'user' }, status: 'completed', text } as never)
+  return { b, polls, results, report }
+}
+
+test('worker bridge: a later report the router refuses (409: it no longer knows the job) is not consumed, so it reaches the chat (red-team 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_1111111111111111'
+  const { b, results, report } = bridgedWorkerRig($, on, jobId, body => body.followUp !== undefined ? 409 : 200)
+  await start($)
+  await $.turn.start({ turnId: 'turn-409', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  expect(await report('APK built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results).toHaveLength(1)
+  expect(await report('Also signed.')).toEqual({ text: 'Also signed.' })
+  expect(results[1]).toMatchObject({ followUp: 1 })
+  // Forgotten now: the next one is the engine's at once.
+  expect(await report('And uploaded.')).toEqual({ text: 'And uploaded.' })
+  expect(results).toHaveLength(2)
+})
+
+test('worker bridge: a wait on the worker\'s own background command counts as progress for at most 2 hours (red-team 2026-12-11)', { timeoutMs: 60_000 }, async ($, on) => {
+  const jobId = 'wk_2222222222222222'
+  const { b, polls, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-cap', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  const mark = () => Number((polls.at(-1)?.get('progress') ?? '').split(':')[1])
+  // The build "runs" for ever (its end notification missed): the mark grows each minute up to 120 waits.
+  for (let i = 0; i < 125; i++) await b.clock.advance(61_000)
+  const capped = mark()
+  expect(capped).toBeGreaterThanOrEqual(120)
+  expect(capped).toBeLessThanOrEqual(121)
+  await b.clock.advance(61_000)
+  await b.clock.advance(61_000)
+  expect(mark()).toBe(capped)
+  // Its own report still ends it as the job's result.
+  await $.session.append({ message: { type: 'user', role: 'user', isMeta: true, content: [{ type: 'text', text: NOTICE('b-build', 'completed', 'Build finished') }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u-build-cap', agentId: 'worker-1' } as never)
+  expect(await report('Built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+})
+
+test('worker bridge: a later report waits while the job\'s own report or an earlier later report is still queued, and the router hears them in order (red-team round 2, 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_3333333333333333'
+  let down = true
+  let blockTwo = true
+  const { b, results, report } = bridgedWorkerRig($, on, jobId, body => (down || (body.followUp === 2 && blockTwo)) ? 503 : 200)
+  await start($)
+  await $.turn.start({ turnId: 'turn-order', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  const order = () => results.map(body => body.followUp === undefined ? 'own' : String(body.followUp))
+  // The router is unreachable: the job's own report is queued, and a later report does not go before it.
+  expect(await report('APK built.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('Also signed.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(order()).toEqual(['own'])
+  down = false
+  await b.clock.advance(5_000)
+  expect(order()).toEqual(['own', 'own', '1'])
+  // A later report the router did not take yet holds back the next one.
+  expect(await report('Also uploaded.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('And announced.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(order()).toEqual(['own', 'own', '1', '2'])
+  blockTwo = false
+  await b.clock.advance(5_000)
+  expect(order()).toEqual(['own', 'own', '1', '2', '2', '3'])
+})
+
+test('worker bridge: each interim report is numbered, rising per job, so the router keeps the newest (red-team round 2, 2026-12-11)', async ($, on) => {
+  const jobId = 'wk_4444444444444444'
+  const { b, results, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-seq', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting on the build.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(await report('Still waiting on the build.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  expect(results.map(body => [body.interim, body.interimSeq, body.text])).toEqual([
+    [true, 1, 'Waiting on the build.'],
+    [true, 2, 'Still waiting on the build.'],
+  ])
+})
+
+test('worker bridge: a wait tick counts only when the worker made no tool call since the previous tick, so work with a command running beside does not use up the 2-hour allowance (red-team round 2, 2026-12-11)', { timeoutMs: 120_000 }, async ($, on) => {
+  const jobId = 'wk_5555555555555555'
+  const { b, polls, report } = bridgedWorkerRig($, on, jobId)
+  await start($)
+  await $.turn.start({ turnId: 'turn-active', text: 'Build it in a worker.' })
+  await b.clock.advance(1100)
+  await $.tool.call({ tool: 'Bash', command: './gradlew bundleRelease', description: 'Build', run_in_background: true, agentId: 'worker-1' } as never)
+  await $.turn.complete({ turnId: 'w-1', answer: 'Waiting.', reason: 'answer', durationMs: 26000, isAborted: false, agentId: 'worker-1' })
+  expect(await report('Waiting.')).toEqual({ consumed: 'ripple-worker-bridge' })
+  const mark = () => Number((polls.at(-1)?.get('progress') ?? '').split(':')[1])
+  // It works a long while (a tool call every minute) with its build still running: its calls are the progress.
+  for (let i = 0; i < 130; i++) {
+    await $.tool.call({ tool: 'Read', file_path: `/work/${i}.txt`, agentId: 'worker-1' } as never)
+    await b.clock.advance(61_000)
+  }
+  const worked = mark()
+  // Then it only waits: each quiet minute counts, up to 2 hours, none of it spent above.
+  for (let i = 0; i < 110; i++) await b.clock.advance(61_000)
+  expect(mark() - worked).toBeGreaterThanOrEqual(100)
+})
+
+test('worker bridge: denied spawn posts denied outcome and cancelled job stops worker and consumes report silently', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  on('agent.spawn', (_$, e) => ({ result: { agentId: 'worker-1' }, model: e.model ?? 'sonnet', agentId: 'worker-1' }) as never)
+  const stopped: string[] = []
+  on('tool.call', { tool: 'TaskStop' }, (_$, e) => {
+    const id = (e as { task_id?: unknown }).task_id
+    if (typeof id === 'string') stopped.push(id)
+    return { result: { task_id: String(id ?? ''), message: 'stopped', task_type: 'agent' } }
+  })
+  const denyJob = 'wk_aaaaaaaaaaaaaaaa'
+  const cancelJob = 'wk_bbbbbbbbbbbbbbbb'
+  let pollCount = 0
+  const results: Record<string, unknown>[] = []
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      pollCount++
+      if (pollCount === 1) {
+        return {
+          value: {
+            ok: true, status: 200, headers: {},
+            text: JSON.stringify({
+              jobs: [
+                // Explicit model without Model reason -> denied by requestPick!
+                { jobId: denyJob, session: 'session-test', description: 'Unreasoned model', task: 'Do work', model: 'gpt-6-1-sol' },
+                { jobId: cancelJob, session: 'session-test', description: 'Will cancel', task: 'Run long check', tier: 'light' },
+              ],
+              cancelled: [],
+            }),
+          },
+        }
+      }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs: [], cancelled: [cancelJob] }) } }
+    }
+    if (url.pathname === '/api/mod/worker-jobs/claim') return { value: { ok: true, status: 200, headers: {}, text: '{"status":"claimed"}' } }
+    if (url.pathname === '/api/mod/worker-jobs/result') {
+      results.push(JSON.parse(String(e.init?.body ?? '{}')))
+      return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  await start($)
+  await $.turn.start({ turnId: 'turn-bridge-2', text: 'Delegate two tasks.' })
+  await b.clock.advance(10)
+  expect(results).toHaveLength(1)
+  expect(results[0]).toMatchObject({ jobId: denyJob, ok: false, status: 'denied' })
+
+  // Next poll marks cancelJob cancelled and stops the running subagent via TaskStop.
+  await b.clock.advance(1100)
+  expect(stopped).toEqual(['worker-1'])
+  const afterCancel = await $.agent.report({
+    agentId: 'worker-1',
+    subagentType: 'ripple:auto',
+    provider: { plugin: 'ripple', tier: 'user' },
+    status: 'completed',
+    text: 'Late result after cancel.',
+  } as never)
+  expect(afterCancel).toEqual({ consumed: 'ripple-worker-bridge' })
+  // Cancelled job does not post a late result back to the router.
+  expect(results).toHaveLength(1)
+})
+
+test('worker bridge: transient poll failure retries within 2s and resets immediately on turn.start', async ($, on) => {
+  const b = boundaries(on, { agentAuto: 'auto' })
+  let polls = 0
+  on('http.fetch', { url: /\/api\/mod\/worker-jobs/ }, (_$, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/mod/worker-jobs') {
+      polls++
+      if (polls === 1) return { value: { ok: false, status: 502, headers: {}, text: 'restarting' } }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ jobs: [], cancelled: [] }) } }
+    }
+    return { value: { ok: false, status: 404, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-retry-1', text: 'First turn during restart.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(1)
+  // After 1s still backing off; by the next tick past 2s retries cleanly (well inside router's noModGraceMs).
+  await b.clock.advance(1100)
+  expect(polls).toBe(1)
+  await b.clock.advance(2000)
+  expect(polls).toBe(2)
+
+  // A new turn clears any pending backoff immediately.
+  polls = 0
+  await $.turn.complete({ turnId: 'turn-retry-1', answer: 'ok', reason: 'answer', durationMs: 100, isAborted: false })
+  await $.turn.start({ turnId: 'turn-retry-2', text: 'Fails once.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(1)
+  await $.turn.complete({ turnId: 'turn-retry-2', answer: 'ok', reason: 'answer', durationMs: 100, isAborted: false })
+  await $.turn.start({ turnId: 'turn-retry-3', text: 'Immediate retry.' })
+  await b.clock.advance(10)
+  expect(polls).toBe(2)
+})
+// A message typed while an Antigravity agent turn runs: the router is told to open a steer point (ARCHITECTURE §4d-iii "Steering").
+test('a message typed mid-turn on an Antigravity agent signals the router without its words; a stop says so; the steer tool does nothing', async ($, on) => {
+  const b = boundaries(on)
+  on('session.stop', ($, e) => ({ isTurnRunning: e.isTurnRunning }))
+  const signals: unknown[] = []
+  on('http.fetch', { url: /\/api\/agy-steer$/ }, ($, e) => {
+    signals.push(JSON.parse(String(e.init?.body)))
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true,"heard":true}' } }
+  })
+  http(on)
+  await start($)
+  expect(b.tools).toEqual([expect.objectContaining({ name: 'agy_steer_point', isDeferred: true, isReadOnly: true })])
+  b.setModel('agy-gemini-4-hydrogen')
+  await submit($, 'also check b', 'turn-7')
+  await b.clock.advance(10)
+  expect(signals).toEqual([{ session: 'session-test', turnId: 'turn-7' }])
+  // Not a prompt that starts its own turn, one asked to wait its turn, a command, or another model's turn.
+  await submit($, 'a new turn')
+  await $.prompt.submit({ text: 'later', origin: { kind: 'composer' }, wait: true, turnId: 'turn-7' })
+  await submit($, '/compact', 'turn-7')
+  b.setModel('claude-opus-5-5')
+  await submit($, 'also check c', 'turn-7')
+  await b.clock.advance(10)
+  expect(signals).toHaveLength(1)
+  expect(b.submitted).toContain('also check b')
+  // Esc on an Antigravity agent turn: the router lets a turn held for "send now" go.
+  b.setModel('agy-gemini-4-hydrogen')
+  await $.session.stop({ isTurnRunning: true })
+  await b.clock.advance(10)
+  expect(signals.at(-1)).toEqual({ session: 'session-test', stop: true })
+  const result = await $.tool.call({ tool: 'mcp__ripple__agy_steer_point', tool_use_id: 'toolu_agys_1' } as unknown as ToolCallInput)
+  expect(result).toMatchObject({ result: 'ok' })
+})
+// The steer tool is offered to an Antigravity agent's main loop alone; another model never sees it, and its call is refused.
+test('the steer tool is listed and callable only on an Antigravity agent model, never for a worker or another model', async ($, on) => {
+  const b = boundaries(on)
+  await start($)
+  const offer = (input: Record<string, unknown>) => $.tool.offer({ tool: 'mcp__ripple__agy_steer_point', provider: { kind: 'plugin', name: 'ripple' }, ...input } as never)
+  b.setModel('claude-opus-5-5')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: false, breakPromptCache: true })
+  expect(await offer({ for: 'call' })).toMatchObject({ isOffered: false })
+  expect(await $.tool.call({ tool: 'mcp__ripple__agy_steer_point', tool_use_id: 'toolu_x' } as unknown as ToolCallInput)).toMatchObject({ deny: expect.stringContaining('internal') })
+  b.setModel('gpt-6.1-sol')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: false })
+  b.setModel('agy-gemini-4-hydrogen')
+  expect(await offer({ for: 'list' })).toMatchObject({ isOffered: true })
+  expect(await offer({ for: 'call' })).toMatchObject({ isOffered: true })
+  expect(await offer({ for: 'list', agentId: 'worker-1', subagentType: 'Explore' })).toMatchObject({ isOffered: false })
+})
+// The router asks the person on Claude Code's cards for an Antigravity agent turn only where their mode asks first.
+test('an Antigravity agent step reports the session permission mode to the router first; other steps and workers do not', async ($, on) => {
+  boundaries(on)
+  let mode: unknown = 'default'
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: mode, version: 1 } }))
+  const reported: unknown[] = []
+  let down = false
+  on('http.fetch', { url: /\/api\/agy-permission-mode$/ }, ($, e) => {
+    reported.push({ method: e.init?.method, body: JSON.parse(String(e.init?.body)) })
+    if (down) return { deny: 'connection refused' }
+    return { value: { ok: true, status: 200, headers: {}, text: '{"ok":true}' } }
+  })
+  http(on)
+  const steps = stepStub(on)
+  await start($)
+  await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toEqual([{ method: 'POST', body: { session: 'session-test', mode: 'default' } }])
+  mode = 'acceptEdits'
+  await step($, 'agy-gemini-4-hydrogen')
+  await step($, 'claude-opus-5-5')
+  await step($, 'agy-gemini-4-hydrogen', 'medium', 'worker-1')
+  expect(reported).toHaveLength(2)
+  expect(reported[1]).toEqual({ method: 'POST', body: { session: 'session-test', mode: 'acceptEdits' } })
+  // No mode served, or a router that does not answer: the step goes on as before.
+  mode = undefined
+  await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toHaveLength(2)
+  mode = 'default'
+  down = true
+  const result = await step($, 'agy-gemini-4-hydrogen')
+  expect(reported).toHaveLength(3)
+  expect(result).toMatchObject({ answer: 'ok' })
+  expect(steps.map(s => s.model)).toEqual(['agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen', 'claude-opus-5-5', 'agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen', 'agy-gemini-4-hydrogen'])
 })

@@ -119,7 +119,7 @@ async function hostWith(t: TestContext, router: ReturnType<typeof fakeRouter>) {
   const sessions = { list: () => [], groups: () => undefined, watchAttached: () => {}, pollDesktop: async () => {}, pollQueued: () => {}, tailUnwatched: () => {}, prepareRefresh: () => true } as unknown as ServerOptions["sessions"];
   const server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router, hostName: "test", version: "1", recentCli: async () => [] });
   await server.listen();
-  t.after(async () => { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await server.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const phone = new Peer();
   server.connected(phone);
   phone.receive({ t: "hello", token, clientId: "phone-one" });

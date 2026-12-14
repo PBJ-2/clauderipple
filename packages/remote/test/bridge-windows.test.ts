@@ -30,7 +30,7 @@ async function windowsSnapshot(processes: { pid: number; started?: string }[]): 
 /** A Claude desktop registry directory, as the Windows app writes it. */
 function windowsRegistry(t: import("node:test").TestContext, entry: Record<string, unknown> = {}): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "win-registry-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   fs.writeFileSync(path.join(dir, "42.json"), JSON.stringify({
     sessionId: bridgeId, pid: 42, entrypoint: "claude-desktop", status: "idle", bridgeSessionId: "bridge",
     procStart: PROC_START, pidDomain: "win32:ebd7", kind: "session", ...entry,
@@ -200,7 +200,7 @@ test("a failed background read keeps the snapshot and is reported once", async (
 /** A home directory with the files the bridge reads. */
 function home(t: import("node:test").TestContext, files: Record<string, unknown>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "win-home-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   for (const [name, value] of Object.entries(files)) {
     const file = path.join(dir, ...name.split("/"));
     fs.mkdirSync(path.dirname(file), { recursive: true });

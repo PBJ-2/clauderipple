@@ -1,20 +1,20 @@
 // Screens as strings of markup. The app and the screenshot fixtures both call these, so the
 // mockups in docs/media/remote are the shipped UI, not a drawing of it.
-import type { BrowseResult, DiffFile, DiffScope, DiffView, Effort, FolderEntry, HostInfo, ProviderGroup, SessionEvent, SessionSummary, Text, ImagePart } from "../src/protocol.ts";
+import type { BrowseResult, Delivery, DiffFile, DiffScope, DiffView, Effort, FolderEntry, HostInfo, ProviderGroup, SessionEvent, SessionSummary, Text, ImagePart } from "../src/protocol.ts";
 import type { LinkStatus } from "./conn.ts";
 import type { OutboxEntry, PreservedItem } from "./outbox.ts";
 import type { PushAvail } from "./pushstate.ts";
 import { clock, duration, esc, folderName, icon, relTime, shortPath, toolIcon } from "./dom.ts";
 import { t, lang, reasonLine } from "./i18n.ts";
-import { activitySummary } from "../src/tool-details.ts";
+import { activityLine, activitySummary } from "../src/tool-details.ts";
 import { workerModelLabel } from "./worker-label.ts";
 import { activityOverview, activityStateKey } from "./activity.ts";
 import { emptyQuestionDraft, questionAnswers, questionsComplete, type QuestionDraft } from "./question-answers.ts";
 import type { Key } from "./i18n.ts";
 import { markdown } from "./md.ts";
-import { ripple, stateRing } from "./mascot.ts";
+import { glyph, stateRing } from "./glyph.ts";
 import { sidebarSections, sidebarState, sessionTitle, isPinned, searchSessions, PINNED_GROUP } from "./sidebar.ts";
-import type { TimelineItem, SessionView, ToolView, WorkerItem } from "./timeline.ts";
+import { liveElapsedMs, type LiveActivity, type TimelineItem, type SessionView, type ToolView, type WorkerItem } from "./timeline.ts";
 
 export interface WorkerSheet {
   kind: "worker";
@@ -103,6 +103,8 @@ export interface UI {
   pushLater?: boolean;
   /** messages kept from earlier connections (a pairing change, or a replaced host key) */
   recovery?: RecoverySummary | null;
+  /** live activity per session (activityV1): the status line and tool rows the host's mod reports */
+  live?: Map<string, LiveActivity>;
 }
 
 /** The archive's folding key; a stored key list uses it like any section name. */
@@ -157,19 +159,19 @@ export function banner(ui: UI): string {
   const kind = linkKind(ui.link, ui.now);
   const seen = ui.link.lastRx ? t("conn.lastSeen", { time: clock(ui.link.lastRx) }) : "";
   if (kind === "open") {
-    if (ui.host && !ui.host.routerOk) return `<div class="banner warn">${ripple("uneasy", 34)}<div class="txt">${esc(t("conn.router", { host: hostName(ui) }))}</div></div>`;
-    if (ui.host?.desktopProblem) return `<div class="banner warn">${ripple("uneasy", 34)}<div class="txt">${esc(t("conn.desktop", { problem: ui.host.desktopProblem }))}</div></div>`;
+    if (ui.host && !ui.host.routerOk) return `<div class="banner warn">${glyph("warn", 34)}<div class="txt">${esc(t("conn.router", { host: hostName(ui) }))}</div></div>`;
+    if (ui.host?.desktopProblem) return `<div class="banner warn">${glyph("warn", 34)}<div class="txt">${esc(t("conn.desktop", { problem: ui.host.desktopProblem }))}</div></div>`;
     return "";
   }
   if (kind === "denied") {
-    return `<div class="banner bad">${ripple("sorry", 40)}<div class="txt"><b>${esc(t("conn.denied.title"))}</b>${esc(t("conn.denied.body", { host: hostName(ui) }))}</div></div>`;
+    return `<div class="banner bad">${glyph("bad", 40)}<div class="txt"><b>${esc(t("conn.denied.title"))}</b>${esc(t("conn.denied.body", { host: hostName(ui) }))}</div></div>`;
   }
   if (kind === "offline") {
-    return `<div class="banner bad">${ripple("sleepy", 40)}<div class="txt"><b>${esc(t("conn.offline.title"))}</b>${esc(t("conn.offline.body"))}${seen ? `<small>${esc(seen)}</small>` : ""}</div></div>`;
+    return `<div class="banner bad">${glyph("off", 40)}<div class="txt"><b>${esc(t("conn.offline.title"))}</b>${esc(t("conn.offline.body"))}${seen ? `<small>${esc(seen)}</small>` : ""}</div></div>`;
   }
   if (kind === "lost") {
     const ago = duration(ui.now - (ui.link.downSince ?? ui.now));
-    return `<div class="banner warn">${ripple("sleepy", 40)}<div class="txt"><b>${esc(t("conn.lost.title", { host: hostName(ui) }))}</b>${esc(t("conn.lost.body", { ago, host: hostName(ui) }))}${seen ? `<small>${esc(seen)}</small>` : ""}<div class="act"><button class="btn primary" data-act="retry">${esc(t("conn.retryNow"))}</button></div></div></div>`;
+    return `<div class="banner warn">${glyph("off", 40)}<div class="txt"><b>${esc(t("conn.lost.title", { host: hostName(ui) }))}</b>${esc(t("conn.lost.body", { ago, host: hostName(ui) }))}${seen ? `<small>${esc(seen)}</small>` : ""}<div class="act"><button class="btn primary" data-act="retry">${esc(t("conn.retryNow"))}</button></div></div></div>`;
   }
   if (ui.link.attempt === 0) return "";
   return `<div class="banner slim">${icon.clock(16)}<span>${esc(ui.link.lastRx ? t("conn.stale", { time: clock(ui.link.lastRx) }) : t("conn.connecting"))}</span></div>`;
@@ -178,14 +180,32 @@ export function banner(ui: UI): string {
 // ---- home --------------------------------------------------------------------------------------
 
 /**
+ * The session's live line (activityV1) with its clock, or "" when none is observed, the host's view is stale, or the
+ * link to the host is down (a ticking clock would claim knowledge this device does not have).
+ */
+function liveLine(s: SessionSummary | undefined, ui: UI): string {
+  const live = s ? ui.live?.get(s.id) : undefined;
+  const activity = live?.activity;
+  if (ui.link.state !== "open") return "";
+  if (!s || !live || !activity || activity.stale || !(s.state === "running" || s.state === "starting" || s.state === "waiting")) return "";
+  // A running call is timed by its own start; one with none is held by a permission ask (or not yet seen by the host),
+  // and no clock runs on it. Every other phase runs from when it began.
+  const since = activity.phase === "tool" && activity.tool ? activity.tool.startedAt : activity.phaseAt;
+  const seconds = since === undefined ? 0 : Math.floor(liveElapsedMs(since, live, ui.now) / 1000);
+  return `${activityLine(activity, lang()).text}${seconds >= 1 ? ` · ${duration(seconds * 1000)}` : ""}`;
+}
+
+/**
  * One session row. It is a wrapper because a row has two actions that must not be nested buttons:
  * opening the session (the whole row) and its own menu (the small button at the end).
  */
 function sessionRow(s: SessionSummary, ui: UI): string {
+  const line = liveLine(s, ui);
+  if (line && !s.pending) return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span class="live">${esc(line)}</span></div></div><span class="tag run">${esc(t("state.running"))}</span></button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
   const tag = s.pending > 0
     ? `<span class="tag">${esc(t("state.waiting"))}${s.pending > 1 ? ` ${s.pending}` : ""}</span>`
     : s.state === "running" || s.state === "starting" ? `<span class="tag run">${esc(t("state.running"))}</span>` : "";
-  return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${s.state === "error" && !s.pending ? ripple("sorry", 24) : stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span>${esc(folderName(s.cwd, ui.home))}</span><span class="sep">·</span><span class="m">${esc(modelName(ui.models, s.model))}</span><span class="sep">·</span><span>${esc(relTime(s.updatedAt, ui.now))}</span></div></div>${tag}</button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
+  return `<div class="rowwrap"><button class="row" data-act="open" data-id="${esc(s.id)}">${s.state === "error" && !s.pending ? stateRing("error", 24) : stateRing(sidebarState(s), 24)}<div class="body"><div class="t1">${esc(s.title)}</div><div class="t2"><span>${esc(folderName(s.cwd, ui.home))}</span><span class="sep">·</span><span class="m">${esc(modelName(ui.models, s.model))}</span><span class="sep">·</span><span>${esc(relTime(s.updatedAt, ui.now))}</span></div></div>${tag}</button><button class="row-more" data-act="row-menu" data-id="${esc(s.id)}" aria-label="${esc(t("a11y.sessionMenu"))}" aria-haspopup="dialog">${icon.more(18)}</button></div>`;
 }
 
 /** A section's name. Pressing it folds the rows away and leaves the count, like the archive's row. */
@@ -225,7 +245,7 @@ export function homeList(ui: UI): string {
   for (const section of live) draw(section.key, section.name, section.sessions, section.folded);
   if (!live.length && archived.length) out.push(`<div class="homenote">${esc(t("home.allArchived"))}</div>`);
   if (archived.length) draw(ARCHIVE_KEY, t("home.showArchived"), archived, ui.folded.includes(ARCHIVE_KEY), true);
-  if (!ui.sessions.length) out.push(`<div class="empty">${ripple("calm", 84)}<b>${esc(t("home.empty.title"))}</b><p>${esc(t("home.empty.body", { host: hostName(ui) }))}</p><div class="hint">${icon.down(22)}</div></div>`);
+  if (!ui.sessions.length) out.push(`<div class="empty"><b>${esc(t("home.empty.title"))}</b><p>${esc(t("home.empty.body", { host: hostName(ui) }))}</p><div class="hint">${icon.down(22)}</div></div>`);
   if (hidden > 0) out.push(pager(hidden));
   return out.join("");
 }
@@ -329,10 +349,27 @@ function images(parts?: ImagePart[]): string {
     : `<div class="image-unavailable">${esc(t('image.unavailable'))}</div>`).join('');
 }
 
+/**
+ * The small line above a message another Claude app session sent, as the Claude app labels it. It opens the sender
+ * only when this computer lists that session (no dead link); otherwise it is words.
+ */
+function deliveryLabel(delivery: Delivery, ui: UI): string {
+  const words = esc(t(delivery.relationship === "nested" ? "delivery.nested" : "delivery.peer"));
+  const sender = delivery.senderPublicId && ui.sessions.some(s => s.id === delivery.senderPublicId) ? delivery.senderPublicId : "";
+  return sender
+    ? `<button class="delivery" data-act="open" data-id="${esc(sender)}"${delivery.title ? ` title="${esc(delivery.title)}"` : ""}>${words}</button>`
+    : `<div class="delivery"${delivery.title ? ` title="${esc(delivery.title)}"` : ""}>${words}</div>`;
+}
+
 function toolRow(tool: ToolView, ui: UI): string {
   const open = ui.expanded.has(tool.id);
-  const st = !tool.result ? `<span class="st run">${icon.clock(15)}</span>` : tool.result.ok ? `<span class="st">${icon.check(15)}</span>` : `<span class="st bad">${icon.x(15)}</span>`;
-  const row = `<button class="tool" data-act="tool" data-id="${esc(tool.id)}" aria-expanded="${open}">${toolIcon(tool.name)}<span class="nm">${esc(tool.name)}</span><span class="sm">${esc(tool.summary)}</span>${st}</button>`;
+  // A live state (activityV1) says how the call ended before its result row arrives, and how long it ran.
+  const live = tool.live;
+  const failed = tool.result ? !tool.result.ok : live?.state === "error" || live?.state === "interrupted";
+  const ended = !!tool.result || !!live && live.state !== "running";
+  const st = !ended ? `<span class="st run">${icon.clock(15)}</span>` : failed ? `<span class="st bad">${icon.x(15)}</span>` : `<span class="st">${icon.check(15)}</span>`;
+  const took = live?.durationMs !== undefined ? `<span class="sm">${esc(duration(live.durationMs))}</span>` : "";
+  const row = `<button class="tool" data-act="tool" data-id="${esc(tool.id)}" aria-expanded="${open}">${toolIcon(tool.name)}<span class="nm">${esc(tool.name)}</span><span class="sm">${esc(tool.summary)}</span>${took}${st}</button>`;
   if (!open) return row;
   const fetched = ui.expanded.get(tool.id);
   const body = fetched ?? [tool.input ? textOf(tool.input) : "", tool.result ? textOf(tool.result.text) : ""].filter(Boolean).join("\n\n────\n\n");
@@ -360,7 +397,15 @@ export function item(it: TimelineItem, ui: UI): string {
         return `<div class="msg-user failed">${esc(it.text)}${images(it.images)}<div class="q bad">${icon.x(13)}<span>${esc(it.error)}</span></div><div class="q act"><button class="btn ghost" data-act="retry-send" data-id="${esc(id)}">${esc(t("conn.retryNow"))}</button><button class="icon-btn" data-act="edit-send" data-id="${esc(id)}" aria-label="${esc(t("a11y.editMessage"))}">${icon.pencil(16)}</button></div></div>`;
       }
       const q = it.queued ? `<div class="q">${icon.clock(13)}${esc(it.queued === "pending" ? t("queue.pending") : it.queued === "waiting" ? t("queue.waiting") : t("queue.sending"))}</div>` : "";
-      return `<div class="msg-user${it.queued ? " queued" : ""}">${esc(it.text)}${images(it.images)}${q}</div>`;
+      const bubble = `<div class="msg-user${it.queued ? " queued" : ""}">${esc(it.text)}${images(it.images)}${q}</div>`;
+      return it.delivery ? `<div class="delivered">${deliveryLabel(it.delivery, ui)}${bubble}</div>` : bubble;
+    }
+    case "generic": {
+      // A record of a kind this host does not know: its words as plain text, the rest behind a fold; one whose words
+      // cannot be shown is named by its kind only.
+      if (it.visibility !== "visible" || !it.preview) return `<div class="generic quiet"><code>${esc(it.sourceKind)}</code></div>`;
+      if (it.detail === undefined) return `<div class="generic">${esc(it.preview)}</div>`;
+      return `<details class="generic" data-k="x:${esc(it.key)}"${ui.expanded.has(`x:${it.key}`) ? " open" : ""}><summary>${esc(it.preview)}</summary><div class="tool-out">${esc(textOf(it.detail))}</div></details>`;
     }
     case "thinking":
       // Its own open state lives beside the group's, so a row redrawn while the text streams (or a
@@ -442,7 +487,8 @@ export function workingLine(view: SessionView, ui: UI, s?: SessionSummary): stri
   // Disconnected, a ticking "working for" would claim knowledge we do not have: say when it was last seen working.
   if (ui.link.state !== "open") return `<div class="working stale">${icon.clock(16)}<span>${esc(t("running.lastSeen", { time: clock(ui.link.lastRx ?? ui.now) }))}</span></div>`;
   const since = s?.turnStartedAt ?? view.turnStartedAt ?? ui.now;
-  return `<div class="working">${stateRing("running", 16)}<span>${esc(t("running.for", { t: duration(ui.now - since) }))}</span></div>`;
+  const line = liveLine(s, ui);
+  return `<div class="working">${stateRing("running", 16)}<span>${esc(line || t("running.for", { t: duration(ui.now - since) }))}</span></div>`;
 }
 
 /** The same confirmed task snapshot used by mobile, including completed tasks after the turn. */
@@ -651,5 +697,5 @@ export function sheet(ui: UI): string {
 // ---- pairing -----------------------------------------------------------------------------------
 
 export function pairScreen(): string {
-  return `<div class="pair">${ripple("calm", 96)}<h1>${esc(t("pair.title"))}</h1><ol><li><div>${esc(t("pair.step1"))}<code>${esc(t("pair.where"))}</code></div></li><li><div>${esc(t("pair.step2"))}</div></li><li><div>${esc(t("pair.step3"))}</div></li></ol><div class="paste"><label for="pair-link">${esc(t("pair.paste"))}</label><div class="row"><input id="pair-link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…#pair=…"><button class="btn primary" data-act="pair-link">${esc(t("pair.connect"))}</button></div></div><div class="note">${esc(t("pair.note"))}</div></div>`;
+  return `<div class="pair"><img class="appicon" src="icon.svg" width="88" height="88" alt=""><h1>${esc(t("pair.title"))}</h1><ol><li><div>${esc(t("pair.step1"))}<code>${esc(t("pair.where"))}</code></div></li><li><div>${esc(t("pair.step2"))}</div></li><li><div>${esc(t("pair.step3"))}</div></li></ol><div class="paste"><label for="pair-link">${esc(t("pair.paste"))}</label><div class="row"><input id="pair-link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…#pair=…"><button class="btn primary" data-act="pair-link">${esc(t("pair.connect"))}</button></div></div><div class="note">${esc(t("pair.note"))}</div></div>`;
 }

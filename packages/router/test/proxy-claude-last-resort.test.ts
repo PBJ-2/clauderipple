@@ -54,7 +54,10 @@ type Options = {
   /** A Claude subscription account is stored, so the native pool can answer. */
   claude?: boolean;
   webSearch?: boolean;
-  smallFast?: boolean;
+  smallFast?: boolean | string;
+  /** More providers beside ChatGPT and the Claude pool. */
+  providers?: Config["providers"];
+  routes?: Config["routes"];
 };
 
 async function rig(options: Options) {
@@ -104,12 +107,13 @@ async function rig(options: Options) {
     providers: {
       chatgpt: { type: "chatgpt", auth: "own", url: `http://127.0.0.1:${(chatgpt.address() as net.AddressInfo).port}`, models: [{ id: "gpt-6-luna" }] },
       anthropic: { type: "anthropic", auth: "claude-code", accountPool: true },
+      ...options.providers,
     },
-    routes: {},
+    routes: options.routes ?? {},
     direct: [],
     aliases: {},
     ...(options.webSearch ? { webSearch: { provider: "chatgpt", model: "gpt-6-luna" } } : {}),
-    cli: { ...DEFAULTS.cli, ...(options.smallFast ? { models: { smallFast: "gpt-6-luna" } } : {}) },
+    cli: { ...DEFAULTS.cli, ...(options.smallFast ? { models: { smallFast: typeof options.smallFast === "string" ? options.smallFast : "gpt-6-luna" } } : {}) },
   };
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const agent = new https.Agent({ ca: ca.certPem, lookup: (_host, _options, callback) => callback(null, [{ address: "127.0.0.1", family: 4 }]) });
@@ -127,7 +131,7 @@ async function rig(options: Options) {
   });
   await proxy.listen();
 
-  async function send(body: Record<string, unknown>, headers: Record<string, string> = {}): Promise<{ status: number; text: string; record: RequestRecord | undefined }> {
+  async function send(body: Record<string, unknown>, headers: Record<string, string> = {}, requestPath = "/v1/messages"): Promise<{ status: number; text: string; record: RequestRecord | undefined }> {
     const socket = net.connect(port, "127.0.0.1");
     await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -144,13 +148,13 @@ async function rig(options: Options) {
       secure.setTimeout(15_000, () => { secure.destroy(); reject(new Error("local proxy response timed out")); });
     });
     const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nauthorization: Bearer app-login\r\ncontent-type: application/json\r\n${extra}content-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
+    secure.write(`POST ${requestPath} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nauthorization: Bearer app-login\r\ncontent-type: application/json\r\n${extra}content-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
     const text = await result;
     secure.destroy();
     const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0);
     // The record is written when the request finishes, which can trail the last byte by a tick.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    return { status, text, record: requests.list(10).find((entry) => entry.kind === "messages") };
+    return { status, text, record: requests.list(10).find((entry) => entry.kind === (requestPath === "/v1/messages/count_tokens" ? "count_tokens" : "messages")) };
   }
 
   return {
@@ -159,7 +163,7 @@ async function rig(options: Options) {
       proxy.close();
       agent.destroy();
       await Promise.all([chatgpt, claude].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }
@@ -253,5 +257,72 @@ test("a page read whose configured provider is unusable goes to Claude instead o
     assert.equal((r.claudeSeen[0]!.body.output_config as { effort?: string } | undefined)?.effort, undefined);
     assert.equal(record?.purpose, "web-fetch");
     assert.match(record?.note ?? "", /fallback to Claude \(chatgpt unusable\)/);
+  } finally { await r.stop(); }
+});
+
+test("a smallFast request on the retired Google ACP route is answered by Claude, never sent to agy", async () => {
+  const r = await rig({ claude: true, smallFast: "gemini-acp", providers: { acp: { type: "google", auth: "antigravity-acp", models: [{ id: "gemini-acp" }] } } });
+  try {
+    const title = await r.send({ ...TITLE_BODY, model: "gemini-acp" }, { "x-claude-code-request-class": "auxiliary" });
+    assert.equal(title.status, 200, title.text);
+    assert.match(title.text, /Claude answered/);
+    assert.equal(r.claudeSeen.length, 1);
+    assert.equal(r.claudeSeen[0]!.body.model, CLAUDE_SMALL_MODEL);
+    assert.equal(title.record?.provider, "anthropic");
+    assert.match(title.record?.note ?? "", /fallback to Claude \(acp unusable\)/);
+  } finally { await r.stop(); }
+});
+
+test("count_tokens on the retired Google ACP route is still estimated locally, never sent on to its Claude fallback", async () => {
+  const acp = { type: "google" as const, auth: "antigravity-acp" as const, models: [{ id: "gemini-acp" }] };
+  const link = { "claude-sonnet-5-5": { provider: "acp", model: "gemini-acp", fallbacks: [{ provider: "anthropic", model: "claude-sonnet-5-5" }] } };
+  const r = await rig({ claude: true, providers: { acp }, routes: link });
+  try {
+    const counted = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, {}, "/v1/messages/count_tokens");
+    assert.equal(counted.status, 200, counted.text);
+    assert.match(counted.text, /"input_tokens":\d+/);
+    assert.equal(r.claudeSeen.length, 0, "the body did not go upstream");
+    // A turn on the same route still skips the retired primary for its fallback.
+    const turn = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "main" });
+    assert.equal(turn.status, 200, turn.text);
+    assert.equal(r.claudeSeen.length, 1);
+  } finally { await r.stop(); }
+});
+
+test("a Claude model linked to the Antigravity agent sends its side requests to Claude, not to a 400", async () => {
+  const agy = { type: "antigravity-cli" as const, cli: path.join(os.tmpdir(), "no-such-agy-for-this-test"), models: [{ id: "agy-gemini-4-neon" }] };
+  const link = { "claude-sonnet-5-5": { provider: "agy", model: "agy-gemini-4-neon" } };
+  for (const claude of [true, false]) {
+    const r = await rig({ claude, providers: { agy }, routes: link });
+    try {
+      const title = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "auxiliary" });
+      assert.equal(title.status, 200, title.text);
+      assert.match(title.text, /Claude answered/);
+      assert.equal(r.claudeSeen.length, 1);
+      assert.equal(r.claudeSeen[0]!.body.model, "claude-sonnet-5-5", "the Claude model itself, not the small one");
+      // The pool's stored account when there is one; the app's own login when the pool has none.
+      assert.equal(r.claudeSeen[0]!.authorization, claude ? "Bearer stored-token" : "Bearer app-login");
+      assert.equal(title.record?.provider, "anthropic");
+      assert.match(title.record?.note ?? "", /answered as Claude without its link/);
+      // The link still holds for the model's own turns: a main-session turn is not a side request.
+      const turn = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5", tools: [{ name: "Read", input_schema: { type: "object" } }] }, { "x-claude-code-request-class": "main" });
+      assert.notEqual(turn.status, 200, "agy (missing here) was asked, not Claude");
+      assert.equal(r.claudeSeen.length, 1);
+    } finally { await r.stop(); }
+  }
+});
+
+test("a Claude model linked elsewhere, reaching the Antigravity agent only as a fallback, keeps the agent's refusal", async () => {
+  const agy = { type: "antigravity-cli" as const, cli: path.join(os.tmpdir(), "no-such-agy-for-this-test"), models: [{ id: "agy-gemini-4-neon" }] };
+  const acp = { type: "google" as const, auth: "antigravity-acp" as const, models: [{ id: "gemini-acp" }] };
+  // Sonnet is linked to a Gemini route (unusable here: the retired ACP) whose fallback is the agent.
+  const link = { "claude-sonnet-5-5": { provider: "acp", model: "gemini-acp", fallbacks: [{ provider: "agy", model: "agy-gemini-4-neon" }] } };
+  const r = await rig({ claude: true, providers: { agy, acp }, routes: link });
+  try {
+    const title = await r.send({ ...TITLE_BODY, model: "claude-sonnet-5-5" }, { "x-claude-code-request-class": "auxiliary" });
+    assert.equal(title.status, 400, title.text);
+    assert.match(title.text, /Antigravity agent\) is an agent, not a completion model/);
+    assert.equal(r.claudeSeen.length, 0, "not sent to Claude past the user's own link");
+    assert.doesNotMatch(title.record?.note ?? "", /without its link/);
   } finally { await r.stop(); }
 });

@@ -10,7 +10,7 @@ const installer = path.resolve(import.meta.dirname, "../../../scripts/install.sh
 
 function fixture(t: { after(fn: () => void): void }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-sh-runtime-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const prefix = path.join(root, "prefix");
   const bin = path.join(root, "tools");
   const payload = path.join(root, "payload", "node-test");

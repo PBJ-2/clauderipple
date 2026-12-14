@@ -24,7 +24,7 @@ test("the real catalogue lookup and probe give bootstrap, picker and admin the e
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   fs.writeFileSync(path.join(home, "chatgpt-auth.json"), JSON.stringify({ accessToken: "test-only", accountId: "fixture", expiresAt: Date.now() + 3_600_000, source: "own" }));
   const provider: ChatGptProvider = { type: "chatgpt", auth: "own", url: "https://codex.example.test", models: [

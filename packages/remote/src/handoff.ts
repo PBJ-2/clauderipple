@@ -55,3 +55,17 @@ export function desktopHandoff(claudePath: string, timeoutMs = 30_000, platform 
     });
   });
 }
+
+/**
+ * `desktop_handoff_unavailable` as plain text, for a client that does not know the code (web/i18n.ts
+ * carries the same two sentences under "notice.desktop_handoff_unavailable"): this session is not in
+ * the Claude desktop app, because this computer cannot hand sessions to it (Linux, or Claude Code on
+ * a server over SSH), and the phone keeps working. No terminal command: a `claude --resume` beside
+ * the host's own query would be a second writer on the transcript.
+ * The host does not know an older app's language (hello carries no language), so Korean is the default.
+ */
+export function handoffUnavailableText(lang: "ko" | "en" = "ko"): string {
+  return lang === "en"
+    ? "This session does not appear in the Claude desktop app. This computer cannot move sessions to the desktop app, but you can keep using it from your phone."
+    : "이 세션은 Claude 데스크톱 앱에 표시되지 않습니다. 이 컴퓨터에서는 데스크톱 앱으로 세션을 옮길 수 없지만, 휴대폰에서는 계속 사용할 수 있습니다.";
+}

@@ -67,7 +67,7 @@ async function rig(t: TestContext, reply: (seen: { token: string | undefined; mo
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const call = async (model: string) => {
     const r = await fetch(`http://127.0.0.1:${(front.address() as { port: number }).port}/v1/messages`, {
@@ -237,7 +237,7 @@ test("a group spent on one host still answers on the other: each Cloud Code Assi
     globalThis.fetch = original;
     front.closeAllConnections();
     await new Promise<void>(resolve => front.close(() => resolve()));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const call = async (model: string) => {
     const r = await original(`http://127.0.0.1:${(front.address() as { port: number }).port}/v1/messages`, {

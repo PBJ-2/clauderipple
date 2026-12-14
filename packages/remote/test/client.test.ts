@@ -428,6 +428,46 @@ test("offline waits without opening sockets, and nudge reconnects at once when b
   assert.equal(link.status.state, "connecting");
 });
 
+test("the phone's network coming back reconnects once at once, without waiting out the backoff", () => {
+  const online = { value: true };
+  const { clock, sockets, link } = setup(online);
+  link.start();
+  sockets[0]!.open();
+  sockets[0]!.recv(ready);
+  // The phone loses its network while the socket is open, then the socket dies with it.
+  online.value = false;
+  link.network(false);
+  assert.equal(link.status.state, "open", "an open socket is left to the ping");
+  sockets[0]!.close();
+  assert.equal(link.status.state, "offline", "a socket that died with the phone's network says it is the phone's outage, not a wait on the computer");
+  assert.equal(link.status.attempt, 1);
+  link.network(false);
+  assert.equal(link.status.state, "offline", "a repeated report changes nothing");
+  clock.advance(10_000);
+  assert.equal(sockets.length, 1, "no socket is opened while the phone is offline");
+  online.value = true;
+  link.network(true);
+  assert.equal(sockets.length, 2, "one attempt starts as soon as the network is back");
+  assert.equal(link.status.state, "connecting");
+  assert.equal(link.status.attempt, 1, "the same outage, not a new one");
+});
+
+test("a network report does nothing to a link that was stopped or refused", () => {
+  const { sockets, link } = setup();
+  link.start();
+  link.stop();
+  link.network(true);
+  link.network(false);
+  assert.equal(sockets.length, 1);
+  const refused = setup();
+  refused.link.start();
+  refused.sockets[0]!.open();
+  refused.sockets[0]!.recv({ t: "denied" });
+  refused.link.network(true);
+  assert.equal(refused.sockets.length, 1, "a refused token is not retried by the network coming back");
+  assert.equal(refused.link.status.state, "denied");
+});
+
 // 2026-10-25 audit: each retry while offline started another countdown tick without stopping the
 // previous one. 60 s offline left 62 timers, stop() cleared only the newest pair and 61 kept
 // running; a foreground return could then open a socket per stale chain.

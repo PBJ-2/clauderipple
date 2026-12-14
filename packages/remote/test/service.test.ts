@@ -9,13 +9,15 @@ import { PowerHold } from "../src/power.ts";
 import type { Held } from "../src/power.ts";
 import { Notifier, loadVapid, pushFor } from "../src/push.ts";
 import type { Sender } from "../src/push.ts";
-import { LABEL, agentPath, cliLoginWarning, install, parseLaunchctlPrint, plist, specFor, uninstall } from "../src/service.ts";
+import { LABEL, agentPath, cliLoginWarning, dropStaleClaudePath, findClaude, install, parseLaunchctlPrint, plist, putClaudeOnPath, resolveHostClaude, specFor, uninstall } from "../src/service.ts";
+import { desktopClaudeCacheRoots, insideDesktopClaudeCache, withoutDesktopClaudeCache, type CacheRootOptions } from "../../cli/src/claude-auth.ts";
+import { windowsDesktopRoots } from "../src/desktop-paths.ts";
 import type { EventBody, PushSubscriptionJSON, SessionSummary } from "../src/protocol.ts";
 import { posixModes, posixPaths } from "../../../test/capabilities.ts";
 
 const tmp = (t: { after(fn: () => void): void }): string => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-host-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 };
 
@@ -50,6 +52,188 @@ test("the plist runs this checkout's main.ts with an absolute node, KeepAlive, a
 // The launchd agent's PATH: other platforms pass the inherited PATH through.
 test("agentPath has no duplicates and works without a claude", { skip: process.platform !== "darwin" && "launchd only" }, () => {
   assert.equal(agentPath(undefined, "/usr/local/bin/node"), "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+});
+
+// #162: the Windows launcher kept `...\claude-code\2.1.304\<hash>` on PATH after the app moved on,
+// and findClaude reads PATH before the cache.
+const WIN_CACHE = ["C:\\Users\\me\\AppData\\Local\\Claude\\claude-code", "C:\\Users\\me\\AppData\\Local\\Claude-Data\\Claude_x\\claude-code"];
+const STALE_WIN = "C:\\Users\\me\\AppData\\Local\\Claude\\claude-code\\2.1.304\\0123456789ab";
+
+// What `main` baked before the #162 work (the code of agentPath on main, kept here as the oracle).
+function mainAgentPath(claudePath: string | undefined, nodePath: string): string {
+  if (process.platform !== "darwin") return [...new Set([...(claudePath ? [path.dirname(claudePath)] : []), path.dirname(nodePath), ...((process.env.PATH ?? process.env.Path ?? "").split(path.delimiter))])].join(path.delimiter);
+  const dirs = [...(claudePath ? [path.dirname(claudePath)] : []), path.dirname(nodePath), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  return Array.from(new Set(dirs)).join(":");
+}
+
+test("agentPath bakes exactly what main bakes, Claude Desktop's CLI cache directories included (#162)", t => {
+  // A fresh Windows install with two Desktop profiles: the cache directory is the only launcher there is,
+  // so install must keep it (stripping it here left the host with nothing to start at all).
+  const before = process.env.PATH;
+  t.after(() => { if (before === undefined) delete process.env.PATH; else process.env.PATH = before; });
+  const cache = process.platform === "win32" ? "C:\\Users\\me\\AppData\\Local\\Claude\\claude-code" : "/Users/me/Library/Application Support/Claude/claude-code";
+  const staleDir = path.join(cache, "2.1.304", "0123456789ab");
+  const other = path.join(cache, "2.1.310", "ffff");
+  const tool = process.platform === "win32" ? "C:\\Tools" : "/home/me/bin";
+  for (const pathValue of [undefined, "", [staleDir, tool, other, tool].join(path.delimiter)]) {
+    if (pathValue === undefined) delete process.env.PATH; else process.env.PATH = pathValue;
+    for (const [claudePath, nodePath] of [[path.join(staleDir, "claude"), path.join(tool, "node")], [undefined, path.join(tool, "node")], [path.join(tool, "claude"), path.join(tool, "node")]] as const) {
+      assert.equal(agentPath(claudePath, nodePath), mainAgentPath(claudePath, nodePath), `${claudePath} ${pathValue}`);
+    }
+  }
+  assert.ok(agentPath(path.join(staleDir, "claude"), path.join(tool, "node")).split(path.delimiter).includes(staleDir), "the cache directory is baked");
+  // The explicit platform spellings give the same list without touching process.platform.
+  assert.equal(agentPath(`${STALE_WIN}\\claude.exe`, "C:\\Program Files\\nodejs\\node.exe", { platform: "win32", pathValue: `${STALE_WIN};C:\\Tools;"C:\\Program Files\\Git\\cmd";C:\\Tools` }), `${STALE_WIN};C:\\Program Files\\nodejs;C:\\Tools;"C:\\Program Files\\Git\\cmd"`);
+  assert.equal(agentPath("/usr/local/bin/claude", "/usr/bin/node", { platform: "linux", pathValue: "/home/me/.config/Claude/claude-code/2.1.304:/home/me/bin:/usr/bin" }), "/usr/local/bin:/usr/bin:/home/me/.config/Claude/claude-code/2.1.304:/home/me/bin");
+  const mac = "/Users/me/Library/Application Support/Claude/claude-code";
+  assert.equal(agentPath(`${mac}/2.1.304/claude.app/Contents/MacOS/claude`, "/opt/node/bin/node", { platform: "darwin" }), `${mac}/2.1.304/claude.app/Contents/MacOS:/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`);
+});
+
+test("only directories inside the cache are stale: lookalike names, other drives and relative entries stay", () => {
+  const root = WIN_CACHE[0]!;
+  assert.equal(insideDesktopClaudeCache(root, WIN_CACHE, "win32"), true);
+  assert.equal(insideDesktopClaudeCache(`${root}\\`, WIN_CACHE, "win32"), true);
+  assert.equal(insideDesktopClaudeCache(`"${STALE_WIN}"`, WIN_CACHE, "win32"), true);
+  assert.equal(insideDesktopClaudeCache(STALE_WIN.toUpperCase(), WIN_CACHE, "win32"), true, "Windows paths compare without case");
+  assert.equal(insideDesktopClaudeCache(`${root}-old\\2.1.304`, WIN_CACHE, "win32"), false);
+  assert.equal(insideDesktopClaudeCache("D:\\Claude\\claude-code\\2.1.304", WIN_CACHE, "win32"), false);
+  assert.equal(insideDesktopClaudeCache("claude-code\\2.1.304", WIN_CACHE, "win32"), false);
+  assert.equal(insideDesktopClaudeCache("", WIN_CACHE, "win32"), false);
+  assert.equal(insideDesktopClaudeCache("/home/me/.config/claude/claude-code/2.1.304", ["/home/me/.config/Claude/claude-code"], "linux"), false, "POSIX paths are case-sensitive");
+  assert.equal(insideDesktopClaudeCache("/home/me/.config/Claude/claude-code-2/2.1.304", ["/home/me/.config/Claude/claude-code"], "linux"), false);
+  assert.equal(withoutDesktopClaudeCache(`${STALE_WIN};;C:\\Tools`, WIN_CACHE, "win32"), ";C:\\Tools", "an empty entry keeps its place");
+});
+
+test("a host that starts with a stale PATH entry drops it and puts the launcher it found first", () => {
+  const env: Record<string, string | undefined> = { Path: `${STALE_WIN};C:\\Tools;C:\\Windows\\System32` };
+  dropStaleClaudePath(env, { platform: "win32", cacheRoots: WIN_CACHE });
+  assert.deepEqual(env, { Path: "C:\\Tools;C:\\Windows\\System32" }, "the Windows spelling of the variable is kept");
+  putClaudeOnPath(env, "C:\\Users\\me\\AppData\\Local\\Claude\\claude-code\\2.1.310\\aaaa1111bbbb\\claude.exe", "win32");
+  assert.equal(env.Path, "C:\\Users\\me\\AppData\\Local\\Claude\\claude-code\\2.1.310\\aaaa1111bbbb;C:\\Tools;C:\\Windows\\System32");
+  putClaudeOnPath(env, "c:\\tools\\claude.exe", "win32");
+  assert.equal(env.Path, "c:\\tools;C:\\Users\\me\\AppData\\Local\\Claude\\claude-code\\2.1.310\\aaaa1111bbbb;C:\\Windows\\System32", "the directory moves to the front, never twice");
+  const posix: Record<string, string | undefined> = { PATH: "/a:/usr/bin" };
+  putClaudeOnPath(posix, "/usr/bin/claude", "linux");
+  putClaudeOnPath(posix, undefined, "linux");
+  assert.equal(posix.PATH, "/usr/bin:/a");
+  const none: Record<string, string | undefined> = {};
+  dropStaleClaudePath(none, { platform: "linux", cacheRoots: ["/x"] });
+  assert.deepEqual(none, {}, "no PATH stays no PATH");
+});
+
+// A Windows machine whose Claude-Data directory cannot be read, built from a real error: a regular file
+// where the directory should be makes readdir fail with ENOTDIR, not the ENOENT the scan accepts.
+function unreadableProfiles(t: { after(fn: () => void): void }): { rootOptions: CacheRootOptions; localAppData: string } {
+  const dir = tmp(t);
+  const localAppData = path.join(dir, "Local");
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.writeFileSync(path.join(localAppData, "Claude-Data"), "not a directory");
+  assert.throws(() => windowsDesktopRoots(localAppData), (error: NodeJS.ErrnoException) => error.code === "ENOTDIR");
+  return { localAppData, rootOptions: { platform: "win32", home: dir, env: { LOCALAPPDATA: localAppData, APPDATA: path.join(dir, "Roaming") }, windowsRoots: windowsDesktopRoots } };
+}
+
+test("an unreadable Claude Desktop profile directory never stops the start-up PATH cleanup (#162)", t => {
+  const { rootOptions, localAppData } = unreadableProfiles(t);
+  const lines: string[] = [];
+  const roots = desktopClaudeCacheRoots({ ...rootOptions, onError: error => lines.push(`scan: ${(error as Error).message}`) });
+  assert.equal(lines.length, 1, "the failed scan is reported, not swallowed");
+  assert.equal(roots.length, 2, "the two fixed legacy roots are still listed");
+  assert.ok(roots.every(root => root.endsWith("claude-code")));
+  assert.ok(localAppData.length > 0);
+
+  // The cleanup: no throw, and the log says why nothing was stripped for the profiles.
+  const log: string[] = [];
+  const env: Record<string, string | undefined> = { Path: "C:\\Tools;C:\\Windows" };
+  assert.deepEqual(dropStaleClaudePath(env, { platform: "win32", rootOptions, log: line => log.push(line) }).removed, []);
+  assert.equal(env.Path, "C:\\Tools;C:\\Windows");
+  assert.equal(log.length, 1);
+  assert.match(log[0]!, /could not list Claude Desktop's CLI cache directories \(.*ENOTDIR.*\)/);
+});
+
+test("the host still starts with the configured CLI, or finds one on PATH, when the profile directory is unreadable (#162)", t => {
+  const { rootOptions } = unreadableProfiles(t);
+  const present = new Set(["C:\\Tools\\claude.exe"]);
+  const find = (pathValue: string) => findClaude(undefined, p => present.has(p), { platform: "win32", home: "C:\\Users\\me", pathValue });
+  const stale = "C:\\Users\\me\\AppData\\Local\\Claude\\claude-code\\2.1.304\\0123456789ab";
+  const log: string[] = [];
+  // An explicitly configured CLI wins, without PATH discovery.
+  const configured: Record<string, string | undefined> = { Path: `${stale};C:\\Tools` };
+  assert.equal(resolveHostClaude("D:\\mine\\claude.exe", configured, { platform: "win32", rootOptions, find: () => { throw new Error("discovery must not run"); }, log: line => log.push(line) }), "D:\\mine\\claude.exe");
+  assert.equal(configured.Path, `${stale};C:\\Tools`, "nothing was stripped (the cache roots could not be listed), so PATH is as it was");
+  // Without one, PATH discovery still finds the launcher, and PATH keeps main's order.
+  const discovered: Record<string, string | undefined> = { Path: "C:\\Windows;C:\\Tools" };
+  assert.equal(resolveHostClaude(undefined, discovered, { platform: "win32", rootOptions, find, log: line => log.push(line) }), "C:\\Tools\\claude.exe");
+  assert.equal(discovered.Path, "C:\\Windows;C:\\Tools");
+  assert.ok(log.some(line => /could not list Claude Desktop's CLI cache directories/.test(line)), "nothing silent");
+  // A PATH cleanup that itself fails leaves PATH exactly as it was and the host going.
+  const hostile: Record<string, string | undefined> = { Path: `${stale};C:\\Tools` };
+  const failing = resolveHostClaude(undefined, hostile, { platform: "win32", cacheRoots: new Proxy([], { get(target, key) { if (key === "some") throw new Error("boom"); return Reflect.get(target, key); } }), find, log: line => log.push(line) });
+  assert.equal(failing, "C:\\Tools\\claude.exe");
+  assert.ok(log.some(line => /could not clean Claude Desktop's stale CLI directories off PATH \(boom\)/.test(line)));
+  assert.equal(hostile.Path, `${stale};C:\\Tools`);
+});
+
+test("the launcher found at start-up goes first on PATH only after stale entries were dropped (#162)", () => {
+  const roots = ["/home/me/.config/Claude/claude-code"];
+  const stale = "/home/me/.config/Claude/claude-code/2.1.304";
+  const fresh = "/home/me/.config/Claude/claude-code/2.1.310";
+  // Nothing stale: PATH is exactly what the service was given, even though a launcher is found. An older node
+  // in that directory must not start winning over the ones earlier on PATH.
+  const clean: Record<string, string | undefined> = { PATH: "/opt/node/bin:/usr/bin:/home/me/bin" };
+  const log: string[] = [];
+  assert.equal(resolveHostClaude(undefined, clean, { platform: "linux", cacheRoots: roots, find: () => `${fresh}/claude`, log: line => log.push(line) }), `${fresh}/claude`);
+  assert.equal(clean.PATH, "/opt/node/bin:/usr/bin:/home/me/bin");
+  assert.equal(log.length, 0);
+  // A stale entry dropped and a launcher then found: its directory leads.
+  const stripped: Record<string, string | undefined> = { PATH: `${stale}:/opt/node/bin:/usr/bin` };
+  assert.equal(resolveHostClaude(undefined, stripped, { platform: "linux", cacheRoots: roots, find: () => `${fresh}/claude`, log: line => log.push(line) }), `${fresh}/claude`);
+  assert.equal(stripped.PATH, `${fresh}:/opt/node/bin:/usr/bin`);
+  assert.equal(log.length, 1);
+  // A stale entry dropped but nothing found: the original PATH comes back untouched, with no prepend.
+  const nothing: Record<string, string | undefined> = { PATH: `${stale}:/opt/node/bin` };
+  assert.equal(resolveHostClaude(undefined, nothing, { platform: "linux", cacheRoots: roots, find: () => undefined, log: () => {} }), undefined);
+  assert.equal(nothing.PATH, `${stale}:/opt/node/bin`);
+  // A configured CLI: the strip happens, the configured directory is not pushed to the front.
+  const configured: Record<string, string | undefined> = { PATH: `${stale}:/opt/node/bin` };
+  assert.equal(resolveHostClaude("/opt/mine/claude", configured, { platform: "linux", cacheRoots: roots, find: () => { throw new Error("no discovery"); }, log: () => {} }), "/opt/mine/claude");
+  assert.equal(configured.PATH, "/opt/node/bin");
+});
+
+test("ambiguous Windows profiles: when nothing is found without the cache entries, the original PATH is searched again (#162)", () => {
+  // Two complete Desktop profiles: discovery lists no cache directory (it will not pick one), the strip lists both.
+  const cacheA = "C:\\Users\\me\\AppData\\Local\\Claude-Data\\Claude_a\\claude-code";
+  const cacheB = "C:\\Users\\me\\AppData\\Local\\Claude-Data\\Claude_b\\claude-code";
+  const rootOptions: CacheRootOptions = { platform: "win32", home: "C:\\Users\\me", env: { LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local", APPDATA: "C:\\Users\\me\\AppData\\Roaming" },
+    windowsRoots: () => ["C:\\Users\\me\\AppData\\Local\\Claude-Data\\Claude_a", "C:\\Users\\me\\AppData\\Local\\Claude-Data\\Claude_b"] };
+  assert.deepEqual(desktopClaudeCacheRoots(rootOptions).slice(0, 2), [cacheA, cacheB]);
+  const onlyLauncher = `${cacheA}\\2.1.304\\0123456789ab`;
+  const present = new Set([`${onlyLauncher}\\claude.exe`]);
+  const find = (pathValue: string) => findClaude(undefined, p => present.has(p), { platform: "win32", home: "C:\\Users\\me", pathValue });
+  const env: Record<string, string | undefined> = { Path: `${onlyLauncher};C:\\Windows` };
+  const log: string[] = [];
+  const found = resolveHostClaude(undefined, env, { platform: "win32", rootOptions, find, log: line => log.push(line) });
+  assert.equal(found, `${onlyLauncher}\\claude.exe`, "what main found before this cleanup");
+  assert.equal(env.Path, `${onlyLauncher};C:\\Windows`, "the original PATH is back");
+  assert.equal(log.length, 2);
+  assert.match(log[0]!, /no claude found once 1 Claude Desktop CLI directories were dropped from PATH .*PATH restored as it was, looking again/);
+  assert.match(log[1]!, /using .*claude\.exe \(found on the original PATH\)/);
+
+  // With a launcher elsewhere, the stale entry is dropped for good and the log says which one won.
+  present.add("C:\\Tools\\claude.exe");
+  const second: Record<string, string | undefined> = { Path: `${onlyLauncher};C:\\Tools` };
+  const lines: string[] = [];
+  assert.equal(resolveHostClaude(undefined, second, { platform: "win32", rootOptions, find, log: line => lines.push(line) }), "C:\\Tools\\claude.exe");
+  assert.equal(second.Path, "C:\\Tools");
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /dropped 1 stale Claude Desktop CLI directories from PATH .*; using C:\\Tools\\claude\.exe$/);
+
+  // Nothing anywhere: the original PATH is restored and the host goes on without a launcher, as before.
+  const empty: Record<string, string | undefined> = { Path: `${onlyLauncher};C:\\Windows` };
+  present.clear();
+  const none: string[] = [];
+  assert.equal(resolveHostClaude(undefined, empty, { platform: "win32", rootOptions, find, log: line => none.push(line) }), undefined);
+  assert.equal(empty.Path, `${onlyLauncher};C:\\Windows`);
+  assert.match(none.at(-1)!, /no claude found on the original PATH either/);
 });
 
 test("install replaces a loaded agent and bootstraps; uninstall boots out and removes", (t) => {

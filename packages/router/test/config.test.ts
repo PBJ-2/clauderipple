@@ -10,7 +10,7 @@ import { buildModelScores } from "../src/model-scores.ts";
 
 function readConfigFixture(t: { after: (fn: () => void) => void }, input: unknown): { cfg: Config; errors: string[]; file: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-config-validation-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = path.join(dir, "config.json");
   fs.writeFileSync(file, JSON.stringify(input));
   let errors: string[] = ["not called"];
@@ -509,11 +509,12 @@ test("one OpenCode Go provider on its own is not a split, and is left alone", ()
   assert.equal(only.models?.[0]?.wire, undefined, "no override is invented where the provider still describes its models");
 });
 
-test("Logger rotates by size and keeps N files", () => {
+test("Logger rotates by size and keeps N files", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-log-"));
   const file = path.join(dir, "router.log");
   const log = new Logger(file, 2000, 2, false);
   for (let i = 0; i < 400; i++) log.info("x".repeat(40));
+  await log.flush();
   const files = fs.readdirSync(dir).sort();
   assert.deepEqual(files, ["router.log", "router.log.1", "router.log.2"]);
   assert.ok(fs.statSync(file).size < 5000);
@@ -553,6 +554,12 @@ test("validate refuses a credential pool with duplicate ids or non-string header
   assert.ok(cfg([{ headers: {} }])[0]?.includes("non-empty id"));
   assert.ok(cfg([{ id: "a", headers: { key: 5 } }])[0]?.includes("string record"));
   assert.ok(cfg([{ id: "a", headers: {}, label: 7 }])[0]?.includes("label must be a string"));
+});
+
+test("validate keeps a model's maxOutputTokens and refuses one that is not a positive number", () => {
+  const withModel = (model: Record<string, unknown>) => validate({ ...DEFAULTS, providers: { claude: { type: "anthropic", auth: "api-key", apiKey: "k", models: [{ id: "claude-opus-5-5", ...model }] } } } as never);
+  assert.deepEqual(withModel({ maxOutputTokens: 128000 }), []);
+  for (const bad of [0, -1, "128000", null, Infinity]) assert.ok(withModel({ maxOutputTokens: bad }).some((e) => e.includes("models must be entries")), String(bad));
 });
 
 test("validate accepts a grok provider and refuses a model that would leave its session headers behind", () => {

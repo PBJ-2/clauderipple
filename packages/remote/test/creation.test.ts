@@ -15,7 +15,7 @@ function git(cwd: string, ...args: string[]): string {
 function tmp(t: TestContext, name: string): string {
   // Git reports the native long form on Windows even when TEMP uses an 8.3 alias.
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ripple-creation-")));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const target = path.join(dir, name);
   fs.mkdirSync(target);
   return target;

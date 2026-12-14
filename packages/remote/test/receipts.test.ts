@@ -8,7 +8,7 @@ import { posixModes } from "../../../test/capabilities.ts";
 
 function file(t: import("node:test").TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-receipts-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return path.join(dir, "receipts.json");
 }
 

@@ -15,7 +15,7 @@ import { pushAvailability } from "./pushstate.ts";
 import { RelaySocket, browserNacl, relayClientUrl } from "./secure.ts";
 import type { RawSocket, RelayPairing } from "./secure.ts";
 import { defaultEffort } from "../src/protocol.ts";
-import { mergeEvents, reduce, timelineItems, workerFor, workerPrompt, workerConversationItems } from "./timeline.ts";
+import { applyActivityFrame, mergeEvents, reduce, timelineItems, withToolActivity, workerFor, workerPrompt, workerConversationItems, workerScope } from "./timeline.ts";
 import type { TimelineItem, SessionView } from "./timeline.ts";
 import * as V from "./views.ts";
 import type { UI } from "./views.ts";
@@ -132,12 +132,21 @@ export class App {
   private workerPath: V.WorkerSheet[] = [];
   private timelineSize: ResizeObserver | null = null;
   private imageUrls = new Map<string, Promise<string>>();
+  /** Pictures whose fetch failed and was reported: told once, not on every redraw (a live frame redraws often). */
+  private imageFailed = new Set<string>();
   /** Where a diff file was last left, by session and path, so it opens where it was read. */
   private diffOffsets = new Map<string, number>();
 
   private clearImages(): void {
     for (const url of this.imageUrls.values()) void url.then(value => URL.revokeObjectURL(value), () => undefined);
     this.imageUrls.clear();
+    this.imageFailed.clear();
+  }
+
+  /** A picture that failed is fetched again when the person opens what shows it, never on a redraw by itself. */
+  private retryFailedImages(): void {
+    for (const id of this.imageFailed) this.imageUrls.delete(id);
+    this.imageFailed.clear();
   }
 
   private hydrateImages(root: HTMLElement, session: string): void {
@@ -168,6 +177,8 @@ export class App {
         image.src = url; image.hidden = false;
       }, error => {
         if (el.isConnected) el.querySelector('span')!.textContent = t('image.unavailable');
+        if (this.imageFailed.has(id) || this.imageUrls.get(id) !== loading) return;
+        this.imageFailed.add(id);
         this.toast(t('error.generic', { text: (error as Error).message }));
       });
     }
@@ -181,7 +192,7 @@ export class App {
       // Pins and folds belong to this device, so they live beside the draft and the typed drafts.
       pins: storedKeys("rr.pins", []), folded: storedKeys("rr.folded", [V.ARCHIVE_KEY]),
       query: "", homeLimit: V.HOME_PAGE,
-      push: null, pushLater: store.get<boolean>("rr.pushLater", false),
+      push: null, pushLater: store.get<boolean>("rr.pushLater", false), live: new Map(),
     };
   }
 
@@ -216,8 +227,8 @@ export class App {
     const link = new Link({
       url: viaRelay ? relayClientUrl(viaRelay) : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`,
       token, clientId,
-      // Only the transport chunks are asked for; the rest of this client's answers stay as they are.
-      features: ["chunkedFrames"],
+      // The transport chunks and the one notice this page has words for; the rest of its answers stay as they are.
+      features: ["chunkedFrames", "handoffUnavailableNotice", "activityV1", "genericItemsV1", "deliveryV1"],
       makeSocket: viaRelay
         ? (url) => new RelaySocket(new WebSocket(url) as unknown as RawSocket, viaRelay, browserNacl())
         : (url) => new WebSocket(url) as unknown as import("./conn.ts").SocketLike,
@@ -326,11 +337,19 @@ export class App {
   onHost(m: HostMsg): void {
     switch (m.t) {
       case "ready":
-        this.ui.host = m.host; this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.render(); break;
+        this.ui.host = m.host; this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.seedLive(m.sessions); this.render(); break;
       case "host":
         this.ui.host = m.host; this.renderChrome(); break;
       case "sessions":
-        this.ui.sessions = m.sessions; this.ui.groups = m.groups; if (this.screen.name === "home") this.render(); else this.renderChrome(); break;
+        this.ui.sessions = m.sessions; this.ui.groups = m.groups; this.seedLive(m.sessions); if (this.screen.name === "home") this.render(); else this.renderChrome(); break;
+      case "activity": {
+        // Live activity (activityV1): the status line for the list, the tool rows for an attached session.
+        const live = this.ui.live ??= new Map();
+        live.set(m.session, applyActivityFrame(live.get(m.session), m, Date.now()));
+        if (this.isCurrent(m.session)) { this.renderSession(); this.refreshWorkerLive(m.session); }
+        else if (this.screen.name === "home") this.render();
+        break;
+      }
       case "events": {
         const c = this.cache(m.session);
         const first = m.events[0]?.seq, last = m.events.at(-1)?.seq;
@@ -696,10 +715,34 @@ export class App {
   view(id: string): SessionView {
     const c = this.cache(id);
     const out = this.outbox.filter((o) => o.session === id || (id.startsWith("local:") && o.clientMsgId === id.slice(6)) || (o.create && this.created.get(o.clientMsgId) === id));
-    const view = reduce(c.events, out, c.events.length > 0 && !c.hasOlder);
+    const view = withToolActivity(reduce(c.events, out, c.events.length > 0 && !c.hasOlder), this.ui.live?.get(id));
     const summary = this.summary(id);
     if (summary?.desktopBridge) view.state = summary.state;
     return view;
+  }
+
+  /** A list frame carries each session's status line as the host has it now: it replaces the one held, rows stay. */
+  private seedLive(sessions: SessionSummary[]): void {
+    const live = this.ui.live ??= new Map();
+    const now = Date.now();
+    for (const s of sessions) {
+      const held = live.get(s.id);
+      if (!held && !s.activity) continue;
+      live.set(s.id, { activity: s.activity ?? null, tools: held?.tools ?? new Map(), at: s.activity?.at ?? now, receivedAt: now });
+    }
+    // A session the list no longer carries keeps no live state here (the one open now keeps its rows until it closes).
+    const listed = new Set(sessions.map(s => s.id));
+    for (const id of [...live.keys()]) if (!listed.has(id) && !this.isCurrent(id)) live.delete(id);
+  }
+
+  /** An open worker sheet of this session redraws its rows with their live state (activityV1). */
+  private refreshWorkerLive(session: string): void {
+    const frame = this.ui.sheet?.kind === "worker" ? this.ui.sheet : null;
+    if (!frame?.events || frame.prompt === undefined || !this.workerPath.includes(frame)) return;
+    frame.items = workerConversationItems(frame.events, frame.prompt, this.ui.live?.get(session), workerScope(frame.worker));
+    this.renderSheet();
+    // The redraw made the sheet's pictures anew: each gets its loaded image back (cached), not a placeholder.
+    this.hydrateImages($("#sheet"), session);
   }
 
   summary(id: string): SessionSummary | undefined {
@@ -1591,6 +1634,7 @@ export class App {
 
   private async openSub(sub: string): Promise<void> {
     if (this.screen.name !== "session") return;
+    this.retryFailedImages();
     const parent = this.ui.sheet?.kind === "worker" ? this.ui.sheet : null;
     if (!parent) this.workerPath = [];
     // Cyclic or repeated links return to their existing frame rather than stacking forever.
@@ -1641,11 +1685,15 @@ export class App {
       // the steps that are new, and each page is drawn as it lands.
       let afterSeq = frame.afterSeq ?? 0;
       for (;;) {
-        const page = await this.req<SubPage>({ op: "sub", session, sub: frame.worker.sub, afterSeq });
+        // A worker whose log the host cannot find yet (no file, or not mapped to its call) has written nothing the
+        // host can read: an empty page, so the sheet still draws its live calls (activityV1) and follows it later.
+        const page = await this.req<SubPage>({ op: "sub", session, sub: frame.worker.sub, afterSeq })
+          .catch((error: unknown): SubPage => { if (error instanceof Error && error.message === "no such subagent") return { events: [], more: false }; throw error; });
         if (!current()) return;
-        if (page.events.length) {
+        // An empty first page is still a page: a worker that has written nothing yet shows its live calls (activityV1).
+        if (page.events.length || !frame.events) {
           frame.events = mergeEvents(frame.events ?? [], page.events);
-          frame.items = workerConversationItems(frame.events, prompt);
+          frame.items = workerConversationItems(frame.events, prompt, this.ui.live?.get(session), workerScope(frame.worker));
           frame.afterSeq = frame.events.at(-1)?.seq ?? afterSeq;
           draw();
         }

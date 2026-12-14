@@ -7,7 +7,7 @@ import path from "node:path";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-settings-"));
 process.env.CLAUDE_SETTINGS_PATH = path.join(dir, "settings.json");
 const { applyProxyEnv, checkProxyEnv, removeProxyEnv, currentProxyEnv, syncModelSlots } = await import("../src/settings.ts");
-process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 test("uninstall removes only model values recorded as ours, preserving user changes", () => {
   const file = process.env.CLAUDE_SETTINGS_PATH!;

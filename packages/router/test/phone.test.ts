@@ -22,7 +22,7 @@ async function admin(t: import("node:test").TestContext, phone: PhoneDeps) {
     stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }),
     requests: new RequestLog(path.join(home, "requests.jsonl")), phone: { home, ...phone },
   });
-  t.after(() => { server.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => { server.close(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { base: `http://127.0.0.1:${server.port}`, home };
 }
 
@@ -82,12 +82,28 @@ test("inbox routes validate, forward only their own requests and preserve host r
     { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"submitted"}' },
   ]);
   for (const query of ["", "?session=", "?session=a&session=b", `?session=${"x".repeat(201)}`]) assert.equal((await fetch(`${f.base}/api/phone-inbox${query}`)).status, 400);
-  for (const [route, body] of [["claim", "{}"], ["claim", '{"itemId":"a/b"}'], ["claim", '{"itemId":"a","extra":1}'], ["result", '{"itemId":"a"}'], ["result", '{"itemId":"a","outcome":"other"}'], ["claim", "x".repeat(4097)]] as const) {
+  for (const [route, body] of [["claim", "{}"], ["claim", '{"itemId":"a/b"}'], ["claim", '{"itemId":"a","extra":1}'], ["result", '{"itemId":"a"}'], ["result", '{"itemId":"a","outcome":"other"}'], ["claim", "x".repeat(4097)],
+    ["claim", '{"itemId":"a","reason":"threw"}'], ["result", '{"itemId":"a","outcome":"failed","reason":"the session was stopped"}'], ["result", '{"itemId":"a","outcome":"failed","reason":"timeout"}']] as const) {
     assert.equal((await fetch(`${f.base}/api/phone-inbox/${route}`, { method: "POST", body })).status, 400);
   }
   assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`)).status, 404);
   assert.equal((await fetch(`${f.base}/api/phone-inbox?session=a`, { headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal(calls.length, 3);
+  // A failed result carries its reason class to the host as sent.
+  const reasoned = await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
+  assert.equal(reasoned.status, 200);
+  assert.deepEqual(calls[3], { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"failed","reason":"drop:stopped"}' });
+  // A claim may name the offer's revision (a positive whole number), and goes to the host as sent.
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body: '{"itemId":"one","rev":3}' })).status, 409);
+  assert.deepEqual(calls[4], { url: "http://127.0.0.1:18797/local/inbox/claim", method: "POST", body: '{"itemId":"one","rev":3}' });
+  for (const body of ['{"itemId":"a","rev":0}', '{"itemId":"a","rev":1.5}', '{"itemId":"a","rev":"3"}']) assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body })).status, 400);
+  assert.equal(calls.length, 5);
+  // A result may name the claim it answers (a positive whole number), and goes to the host as sent.
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body: '{"itemId":"one","outcome":"failed","claim":4}' })).status, 200);
+  assert.deepEqual(calls[5], { url: "http://127.0.0.1:18797/local/inbox/result", method: "POST", body: '{"itemId":"one","outcome":"failed","claim":4}' });
+  for (const body of ['{"itemId":"a","outcome":"failed","claim":0}', '{"itemId":"a","outcome":"failed","claim":1.5}', '{"itemId":"a","outcome":"failed","claim":"4"}', '{"itemId":"a","claim":4}']) assert.equal((await fetch(`${f.base}/api/phone-inbox/result`, { method: "POST", body })).status, 400);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox/claim`, { method: "POST", body: '{"itemId":"a","claim":4}' })).status, 400);
+  assert.equal(calls.length, 6);
 });
 
 test("the inbox poll forwards what the mod announced, and nothing else", async t => {
@@ -99,6 +115,29 @@ test("the inbox poll forwards what the mod announced, and nothing else", async t
   for (const caps of ["", "Command", "a&b=1", "command&caps=x", "a,b,c,d,e,f,g,h,i"]) assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=${encodeURIComponent(caps)}`)).status, 400);
   assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=a&caps=b`)).status, 400);
   assert.equal((await phoneRequest("inbox/claim", "POST", "{}", {}, undefined, undefined, "command")).status, 404);
+  assert.equal(calls.length, 2);
+});
+
+test("the inbox poll forwards the session's mode the mod read, and refuses anything but a mode's letters", async t => {
+  const calls: string[] = [];
+  const f = await admin(t, { fetch: async url => { calls.push(String(url)); return Response.json({ offers: [] }); } });
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=command,steer&mode=bypassPermissions`)).status, 200);
+  assert.deepEqual(calls, ["http://127.0.0.1:18797/local/inbox?session=s&caps=command,steer&mode=bypassPermissions"]);
+  for (const mode of ["", "plan&x=1", "a b", "x".repeat(31)]) assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&mode=${encodeURIComponent(mode)}`)).status, 400);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&mode=plan&mode=default`)).status, 400);
+  assert.equal((await phoneRequest("inbox/claim", "POST", "{}", {}, undefined, undefined, undefined, "plan")).status, 404);
+  assert.equal(calls.length, 1);
+});
+
+test("the inbox poll forwards the items the mod still holds, an empty list included, and refuses anything but item ids", async t => {
+  const calls: string[] = [];
+  const f = await admin(t, { fetch: async url => { calls.push(String(url)); return Response.json({ offers: [] }); } });
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=steer&holding=item-1,item_2`)).status, 200);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&caps=steer&holding=`)).status, 200);
+  assert.deepEqual(calls, ["http://127.0.0.1:18797/local/inbox?session=s&caps=steer&holding=item-1,item_2", "http://127.0.0.1:18797/local/inbox?session=s&caps=steer&holding="]);
+  for (const held of ["a b", "a,,b", "a&x=1", Array.from({ length: 21 }, (_, n) => `i${n}`).join(",")]) assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&holding=${encodeURIComponent(held)}`)).status, 400);
+  assert.equal((await fetch(`${f.base}/api/phone-inbox?session=s&holding=a&holding=b`)).status, 400);
+  assert.equal((await phoneRequest("inbox/claim", "POST", "{}", {}, undefined, undefined, undefined, undefined, "a")).status, 404);
   assert.equal(calls.length, 2);
 });
 
@@ -365,4 +404,94 @@ test("an older host without the mod routes answers with its own status, so the m
   assert.equal((await fetch(`${f.base}/api/mod/approval?askId=a`)).status, 404);
   assert.equal((await fetch(`${f.base}/api/mod/approval`, { method: "POST", body: '{"askId":"a"}' })).status, 404);
   assert.equal((await fetch(`${f.base}/api/mod/moved`, { method: "POST", body: '{"itemId":"a","from":"s","to":""}' })).status, 404);
+});
+
+test("launch routes validate claims and results on their own, forward only those, and relay the host's status", async t => {
+  const calls: { url: string; method: string; body?: string }[] = [];
+  const f = await admin(t, { fetch: async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return String(url).endsWith("/claim") ? Response.json({ error: "launch unavailable" }, { status: 409 }) : Response.json({ ok: true });
+  } });
+  const claim = await fetch(`${f.base}/api/phone-launch/claim`, { method: "POST", body: '{"launchId":"l-1","rev":2}' });
+  assert.equal(claim.status, 409, "the host's refusal reaches the mod as is: it then calls nothing");
+  const result = await fetch(`${f.base}/api/phone-launch/result`, { method: "POST", body: '{"launchId":"l-1","outcome":"started","childId":"local_abc","detached":false}' });
+  assert.equal(result.status, 200);
+  assert.deepEqual(calls, [
+    { url: "http://127.0.0.1:18797/local/launch/claim", method: "POST", body: '{"launchId":"l-1","rev":2}' },
+    { url: "http://127.0.0.1:18797/local/launch/result", method: "POST", body: '{"launchId":"l-1","outcome":"started","childId":"local_abc","detached":false}' },
+  ]);
+  for (const [route, body] of [["claim", '{"itemId":"l-1"}'], ["claim", '{"launchId":"l-1","decline":"because"}'], ["result", '{"launchId":"l-1","outcome":"started"}'],
+    ["result", '{"launchId":"l-1","outcome":"refused","text":"private"}'], ["result", "x".repeat(4097)]] as const) {
+    assert.equal((await fetch(`${f.base}/api/phone-launch/${route}`, { method: "POST", body })).status, 400);
+  }
+  assert.equal((await fetch(`${f.base}/api/phone-launch/claim`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-launch/claim`, { method: "POST", body: '{"launchId":"l-1"}', headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 2);
+});
+
+test("the live-activity route validates the mod's push, forwards it to the host once and relays the host's status", async t => {
+  const calls: { url: string; method: string; body?: string; timeout: boolean }[] = [];
+  let answer = 200;
+  const f = await admin(t, { fetch: async (url, init) => {
+    assert.equal(new Headers(init?.headers).get("x-ripple-local"), "s".repeat(43));
+    calls.push({ url: String(url), method: init?.method ?? "GET", timeout: !!init?.signal, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return answer === 200 ? Response.json({ ok: true }) : Response.json({ error: "stale activity" }, { status: answer });
+  } });
+  const body = JSON.stringify({ v: 1, session: "cli-1", producer: "p-one", generation: 0, seq: 1, sentAt: 1, status: { turnId: "turn-1", phase: "thinking", startedAt: 1, phaseAt: 1 }, tools: [{ id: "toolu_1", name: "Read", scope: "main", state: "running", startedAt: 1, input: { file_path: "/a" } }] });
+  const ok = await fetch(`${f.base}/api/phone-activity`, { method: "POST", body });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  assert.deepEqual(calls, [{ url: "http://127.0.0.1:18797/local/activity", method: "POST", body, timeout: true }]);
+  answer = 409;
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body })).status, 409);
+  // Malformed, oversized, a GET, or another origin: refused here, the host never asked. Oversized is 413, apart from
+  // the rest, so the mod sends the same rows again in smaller pushes.
+  for (const bad of ["{", JSON.stringify({ v: 1 }), JSON.stringify({ ...JSON.parse(body), extra: 1 })]) {
+    assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body: bad })).status, 400);
+  }
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body: JSON.stringify({ ...JSON.parse(body), cwd: "x".repeat(70_000) }) })).status, 413);
+  assert.equal((await fetch(`${f.base}/api/phone-activity`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-activity`, { method: "POST", body, headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 2);
+});
+
+test("the app-state route takes only allowlisted hellos and reports, forwards them once and relays the host's status", async t => {
+  const calls: { url: string; method: string; body?: string; timeout: boolean }[] = [];
+  let answer: { status: number; body: unknown } = { status: 200, body: { ok: true, epoch: "e1", reporter: true, lease: "l1", watching: false, beatMs: 5000 } };
+  const f = await admin(t, { fetch: async (url, init) => {
+    assert.equal(new Headers(init?.headers).get("x-ripple-local"), "s".repeat(43));
+    calls.push({ url: String(url), method: init?.method ?? "GET", timeout: !!init?.signal, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    return Response.json(answer.body, { status: answer.status });
+  } });
+  const hello = JSON.stringify({ v: 1, kind: "hello", producer: "p-one", app: "local_a", cli: "cli-1", generation: 0 });
+  const probe = JSON.stringify({ v: 1, kind: "hello", producer: "p-one" });
+  const row = { id: "local_a", title: "A", archived: false, pinned: false, state: "unread", group: null };
+  const report = JSON.stringify({ v: 1, kind: "report", producer: "p-one", epoch: "e1", lease: "l1", seq: 1, mode: "full", observedAt: 1, capped: false, limit: 200,
+    complete: { rows: true, sections: false }, rows: [row] });
+  for (const body of [probe, hello, report]) {
+    const ok = await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("cache-control"), "no-store");
+  }
+  assert.deepEqual(calls.map(call => [call.url, call.method, call.body, call.timeout]), [probe, hello, report].map(body => ["http://127.0.0.1:18797/local/appstate", "POST", body, true]));
+  answer = { status: 409, body: { error: "superseded" } };
+  const refused = await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: report });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: "superseded" });
+  // Any field beyond the allowlist (a pid, a link, a mode, the MCP text), a half-named conversation, or a malformed body
+  // is refused here: the host is never asked.
+  const parsed = JSON.parse(report) as Record<string, unknown>;
+  for (const bad of [
+    "{", JSON.stringify({ v: 1, kind: "other" }), JSON.stringify({ v: 1, kind: "hello", producer: "p-one", app: "local_a" }),
+    JSON.stringify({ ...JSON.parse(hello), extra: 1 }), JSON.stringify({ ...parsed, rows: [{ ...row, pid: 4242 }] }), JSON.stringify({ ...parsed, rows: [{ ...row, permissionMode: "bypassPermissions" }] }),
+    JSON.stringify({ ...parsed, text: "[{\"sessionId\":\"local_a\"}]" }), JSON.stringify({ ...parsed, rows: [row, row] }), JSON.stringify({ ...parsed, seq: 0 }),
+    JSON.stringify({ ...parsed, rows: [{ ...row, state: "snoozed" }] }), JSON.stringify({ ...parsed, rows: [{ ...row, group: { id: "g", name: "n", members: [] } }] }),
+  ]) assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: bad })).status, 400, bad.slice(0, 120));
+  const large = JSON.stringify({ ...parsed, rows: Array.from({ length: 200 }, (_, i) => ({ ...row, id: `local_${i}`, cwd: "/".repeat(1024), title: "t".repeat(200) })), sections: [] });
+  assert.ok(large.length < 512 * 1024, "200 rows at their longest fit");
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: large })).status, 409, "and are relayed");
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: JSON.stringify({ ...JSON.parse(hello), cli: "x".repeat(600 * 1024) }) })).status, 413);
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`)).status, 404);
+  assert.equal((await fetch(`${f.base}/api/phone-appstate`, { method: "POST", body: hello, headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal(calls.length, 5);
 });

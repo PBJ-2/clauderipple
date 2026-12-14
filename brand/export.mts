@@ -12,7 +12,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-brand-"));
 const read = (name: string) => fs.readFileSync(path.join(here, name), "utf8");
 const dataUrl = (svg: string) => `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
 
-const ACCENT = "#6a56d6";
+/** The app icon's coral (remote-app-icon.svg): the wordmark's "Ripple". */
+const CORAL = "#E2725B";
 const FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
 
 function shoot(html: string, width: number, height: number, out: string): void {
@@ -26,34 +27,27 @@ function shoot(html: string, width: number, height: number, out: string): void {
 
 const img = (svg: string, size: number) => `<img src="${dataUrl(svg)}" width="${size}" height="${size}" style="display:block">`;
 
-// Favicons: 16px follows the spec's 16px rules (favicon.svg: ring, crest, eyes); 22px and up may carry the ears (mark-mono).
-const mono = read("mark-mono.svg").replaceAll("currentColor", ACCENT);
-shoot(img(read("favicon.svg"), 16), 16, 16, path.join(here, "png/favicon-16.png"));
-shoot(img(mono, 32), 32, 32, path.join(here, "png/favicon-32.png"));
-shoot(img(mono, 48), 48, 48, path.join(here, "png/favicon-48.png"));
-
-// Tiles: apple-touch is full-bleed (iOS rounds the corners itself); the 512 keeps the spec's rx 22.4 squircle.
+// Favicons: the small tile (favicon.svg) up to 32px, where the icon's dots and thin strokes would
+// blur; the icon as drawn (app-icon.svg) from 48px.
+const small = read("favicon.svg");
 const tile = read("app-icon.svg");
-shoot(img(tile.replaceAll('rx="22.4"', 'rx="0"'), 180), 180, 180, path.join(here, "png/apple-touch-icon.png"));
+shoot(img(small, 16), 16, 16, path.join(here, "png/favicon-16.png"));
+shoot(img(small, 32), 32, 32, path.join(here, "png/favicon-32.png"));
+shoot(img(tile, 48), 48, 48, path.join(here, "png/favicon-48.png"));
+
+// Tiles: apple-touch is full-bleed (iOS rounds the corners itself); the 512 keeps the rounded tile.
+shoot(img(read("remote-app-icon.svg"), 180), 180, 180, path.join(here, "png/apple-touch-icon.png"));
 shoot(img(tile, 512), 512, 512, path.join(here, "png/app-icon-512.png"));
 
 // GitHub social preview, 1280×640 with 40px safe margins.
 const social = `
-<div style="width:1280px;height:640px;box-sizing:border-box;padding:40px;position:relative;overflow:hidden;background:#1d1b26;font-family:${FONT};display:flex;align-items:center;justify-content:center;gap:56px">
-  <div style="position:relative">
-    <!-- ripples centred on the ring (28, 31 of 56 → 150, 166 of 300) -->
-    <svg style="position:absolute;left:-850px;top:-834px" width="2000" height="2000" viewBox="-1000 -1000 2000 2000" fill="none" stroke="#a594f5" stroke-width="3">
-      <circle r="190" stroke-opacity="0.12"/>
-      <circle r="280" stroke-opacity="0.08"/>
-      <circle r="370" stroke-opacity="0.05"/>
-    </svg>
-    ${img(read("mark-dark.svg"), 300)}
-  </div>
+<div style="width:1280px;height:640px;box-sizing:border-box;padding:40px;position:relative;overflow:hidden;background:#1c1916;font-family:${FONT};display:flex;align-items:center;justify-content:center;gap:56px">
+  ${img(tile, 260)}
   <div style="position:relative;display:flex;flex-direction:column;gap:18px">
-    <div style="font-size:104px;line-height:1;letter-spacing:-0.02em;color:#ecebf2;white-space:nowrap"><span style="font-weight:500">Claude</span><span style="font-weight:800;color:#a594f5">Ripple</span></div>
-    <div style="font-size:34px;line-height:1.25;color:#c9c6d2;font-weight:500">Chat stays Claude. Only Code becomes GPT.</div>
+    <div style="font-size:104px;line-height:1;letter-spacing:-0.02em;color:#f2f0eb;white-space:nowrap"><span style="font-weight:500">Claude</span><span style="font-weight:800;color:${CORAL}">Ripple</span></div>
+    <div style="font-size:34px;line-height:1.25;color:#cbc8bf;font-weight:500">Chat stays Claude. Only Code becomes GPT.</div>
   </div>
-  <div style="position:absolute;right:40px;bottom:40px;font-size:18px;color:#a19fae">Not affiliated with Anthropic</div>
+  <div style="position:absolute;right:40px;bottom:40px;font-size:18px;color:#9c988e">Not affiliated with Anthropic</div>
 </div>`;
 shoot(social, 1280, 640, path.join(here, "social-preview.png"));
 

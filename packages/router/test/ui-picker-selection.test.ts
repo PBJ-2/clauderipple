@@ -63,6 +63,18 @@ test("live provider exhaustion beats a green connection probe and disappears aft
   assert.equal(connection('p').level, 'ok');
 });
 
+test("a provider whose router check is still running reads as checking, not disconnected", () => {
+  const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui/app.js"), "utf8");
+  const start = source.indexOf("function providerConnection(");
+  const end = source.indexOf("function providerState(");
+  const status = { providers: { p: { reachable: false, checking: true } as { reachable: boolean; checking?: boolean } } };
+  const make = new Function('status', 'stateFor', 'probeIsStale', 't', `${source.slice(start, end)}; return providerConnection;`) as (status: unknown, state: () => unknown, stale: () => boolean, t: (s: string) => string) => (name: string) => { level: string; text: string };
+  const connection = make(status, () => undefined, () => true, key => key);
+  assert.deepEqual(connection('p'), { level: 'warn', text: 'providerStatus.checking' });
+  delete status.providers.p.checking;
+  assert.deepEqual(connection('p'), { level: 'bad', text: 'providerStatus.disconnected' });
+});
+
 test("mode reset needs a known future timestamp; Claude uses its binding window", () => {
   const source = fs.readFileSync(new URL('../../ui/app.js', import.meta.url), 'utf8');
   const code = source.slice(source.indexOf('function modQuotaKnown('), source.indexOf('async function modLoadResets('));

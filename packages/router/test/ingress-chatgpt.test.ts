@@ -193,7 +193,7 @@ test("a Codex row keeps the name of the borrowed login that answered, after the 
     assert.equal(requests.list(100).find((record) => record.id === firstRow.id)?.borrowedLabel, "first@example.test");
   } finally {
     await borrowingIngress.drain(1_000);
-    fs.rmSync(borrowedHome, { recursive: true, force: true });
+    fs.rmSync(borrowedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

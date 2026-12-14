@@ -23,7 +23,7 @@ import type { RenderNode } from 'claude-code'
 
 import { filled } from './parts'
 import type { Els } from './parts'
-import type { Face } from './ripple'
+import type { Signal } from './signal'
 import type { Frame } from './view'
 import { CELL_PX, CLOSE_PX, CONTROL_PX, CURRENT_PX, ROW_PX, SVG_MAX_PX, SWITCH_H, SWITCH_W, WELL_PX, labelPx } from './art'
 import type { Glyph, PillLook, Sea, Tone } from './art'
@@ -74,8 +74,8 @@ export function press(el: Els, key: string, px: number, onPress: () => void): Re
 /**
  * An empty absolute Box: the first child of a Box that must paint above an absolute picture laid
  * before it. The app does not take a Box's own `position: "relative"`; it positions a Box only
- * when one of its children is absolute (seen 2026-10-13: every capsule's words, tiles and 리플이
- * lay under the water, and only controls with a press laid over them showed).
+ * when one of its children is absolute (seen 2026-10-13: every capsule's words, tiles and the then
+ * mascot lay under the water, and only controls with a press laid over them showed).
  */
 export function lift(el: Els): RenderNode {
   const { Box } = el
@@ -122,13 +122,13 @@ export function pic(el: Els, key: string, source: string, alt: string, width: nu
 }
 
 /**
- * 리플이 on a capsule: its face drawn in the skin's palette (the deep's dark one, the theme's for
- * flat), a plain image in a Box of its own that never shrinks. `percent`
- * fills a gauge face's ring.
+ * The state glyph on a capsule (signal.ts), drawn in the skin's palette (the deep's dark one, the
+ * theme's for flat), a plain image in a Box of its own that never shrinks. `percent` fills a gauge
+ * state's ring.
  */
-export function ripple(el: Els, frame: Frame, key: string, face: Face, alt: string, size: number, percent?: number, dim = false): RenderNode {
+export function signal(el: Els, frame: Frame, key: string, state: Signal, alt: string, size: number, percent?: number, dim = false): RenderNode {
   if (!('Svg' in el)) return ''
-  return filled(el, 'ripple-' + key, lookOf(frame).art.mascot(face, size, percent, dim), alt, size)
+  return filled(el, 'signal-' + key, lookOf(frame).art.signal(state, size, percent, dim), alt, size)
 }
 
 /**

@@ -48,6 +48,8 @@ export type RouteView = {
   ok: boolean
   resent: boolean
   status: string
+  /** The person cancelled the request (the router logs it "aborted", not ok): not a failure to show. */
+  aborted?: true
   effort?: string
   /** Prompt tokens read from cache, in percent. */
   cachePct?: number
@@ -75,6 +77,13 @@ export type DashboardView = {
   cache: { expiresAt: number; ttlMs: number } | null
   /** `here`: this chat differs from Settings, set by the band's flame. */
   warm: { on: boolean; pings: number; cost: number; stopped?: string; here?: boolean }
+  /**
+   * The chat runs on an Antigravity agent (Gemini): its implicit cache is best effort with no
+   * lifetime to count down or keep warm (a probe hit at 20-45 min and missed at 60+, real chats
+   * missed at 27, 2026-12-10), so the band shows no cache timer and no keep-warm control. Set only
+   * while true; the stored keep-warm choice is untouched.
+   */
+  agy?: boolean
   /** The hottest plan window, shown when present. */
   limit: { kind: string; percent: number; resetsAt?: string; save: boolean } | null
   /** Every plan window for the second row, Claude's own first. Absent until read. */
@@ -90,6 +99,8 @@ export type DashboardView = {
   route: RouteView | null
   /** A line from the router side ("router not answering"), shown in place of the route. */
   notice: string | null
+  /** Which state the notice is: the router not answering (`down`) or restarted (`restart`); the glyph reads this, not the words. */
+  noticeKind?: 'down' | 'restart' | null
   auto: boolean
   agents: { live: number; total: number }
   /** Times this chat was compacted (manual, automatic or by the band), shown on the Compact icon. */
@@ -267,6 +278,7 @@ export type LogView = {
 
 export type LogActions = {
   toggleScope: () => void
+  close: () => void
 }
 
 /** The limits pane: every plan window the router answered, grouped by provider account. */
@@ -384,7 +396,10 @@ export function modelOf(record: StatusRequest): string {
   return displayText(source.startsWith(record.target) || record.target.startsWith(source) ? bare(record.target) : bare(record.target) + ' (' + bare(source) + ')', DISPLAY.name)
 }
 
-export function routeOf(record: StatusRequest): RouteView {
+export function routeOf(request: StatusRequest): RouteView {
+  // An Antigravity agent turn's tokens are on its model calls' rows; the band shows the turn's own
+  // cache share and output rate from its totals, as it did when the turn row carried them.
+  const record = request.agentCalls ? { ...request, usage: request.agentCalls.total } : request
   const route: RouteView = {
     model: modelOf(record),
     provider: record.provider,
@@ -394,12 +409,47 @@ export function routeOf(record: StatusRequest): RouteView {
     seconds: record.ms / 1000,
   }
   const cache = cachePercent(record.usage)
+  if (String(record.status) === 'aborted') route.aborted = true
   if (record.effort) route.effort = record.effort
   if (cache !== undefined) route.cachePct = cache
   const rate = outputRate(record)
   if (rate !== undefined) route.rate = rate
   if (record.note) route.note = record.note
   return route
+}
+
+/** The most of a live step the band keeps; it is cut to the band's room when drawn. */
+const LIVE_STEP_MAX = 200
+
+const oneLine = (value: unknown): string => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+// By character, not code unit: a step may carry an emoji, which must never be cut in half.
+const cutStep = (text: string): string => [...text].slice(0, LIVE_STEP_MAX).join('')
+
+/**
+ * The live step in the router's answer to this chat's request poll (`/api/requests?session=`, its
+ * `live`): the Antigravity agent's current step in the chat's running turn, on one line. The router's
+ * structured `step` is worded in the app's language; a router that sends only `line` (an older one) has
+ * that line shown as it is. Null when there is no step.
+ */
+export function liveStep(body: unknown, lang: Lang = 'en'): string | null {
+  const live = body && typeof body === 'object' ? (body as { live?: unknown }).live : undefined
+  if (!live || typeof live !== 'object') return null
+  const { step, line } = live as { step?: unknown; line?: unknown }
+  if (step && typeof step === 'object') {
+    const { kind, target, summary } = step as { kind?: unknown; target?: unknown; summary?: unknown }
+    const object = oneLine(target)
+    // The plan's entry, agy's own thought between tools and its summary of a command are agy's words,
+    // shown as given. An older mod has no `thought` kind and shows its generic "working" line instead.
+    if ((kind === 'plan' || kind === 'thought') && object) return cutStep(object)
+    if (kind === 'execute') return cutStep(oneLine(summary) || t(lang, 'step.execute'))
+    if (kind === 'read' && object) return cutStep(t(lang, 'step.read', { file: object }))
+    if (kind === 'edit' && object) return cutStep(t(lang, 'step.edit', { file: object }))
+    if (kind === 'search') return t(lang, 'step.search')
+    if (kind === 'fetch') return t(lang, 'step.fetch')
+    return t(lang, 'step.other')
+  }
+  const text = oneLine(line)
+  return text ? cutStep(text) : null
 }
 
 /** 1234 → "1.2k", 1_200_000 → "1.2M". */

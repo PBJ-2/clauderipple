@@ -62,7 +62,7 @@ function fixture(t: TestContext, kind = "script") {
     },
   };
   const updater = new AutoUpdater(deps);
-  t.after(() => { updater.stop(); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => { updater.stop(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { ...f, f, deps, updater };
 }
 

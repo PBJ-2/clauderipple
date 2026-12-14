@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { DEFAULTS } from '../../packages/mod/hooks/settings.ts'
 import { EFFORT_JUDGE_SYSTEM, isShortFollowUp, looksLikeQuestion, looksLikeRetry, shouldJudge, judgeContext,
   parseEffortVerdict, verdictObject, jevEffortRequest, parseJevEffort,
-  jevUsage, jevFailure, parseJevKey, tipped, bounded, capped, finalEffort, isCacheSafeModel,
-  explicitEffortRequest, mightAskEffort, choosePick } from '../../packages/mod/hooks/judge.ts'
+  jevUsage, jevFailure, parseJevKey, tipped, bounded, capped, finalEffort, isCacheSafeModel, isAgyModel,
+  explicitEffortRequest, mightAskEffort, choosePick, modeReportDue } from '../../packages/mod/hooks/judge.ts'
 import type { JudgeInput, Pick } from '../../packages/mod/types/index.d.ts'
 
 const pick: Pick = { effort: 'high', why: 'build', by: 'haiku', at: 0 }
@@ -172,6 +172,11 @@ test('only the measured models (5.5 Claude families, Fable 5.2) are cache-safe',
   for (const id of ['claude-fable-5-1', 'claude-fable-5-20', 'claude-mythos-5-1', 'claude-opus-4-6', 'gpt-6-1-sol', 'claude-sonnet-5-50', 'sonnet']) assert.equal(isCacheSafeModel(id), false)
 })
 
+test('an Antigravity agent model is the agy- prefix, with or without an effort', () => {
+  for (const id of ['agy-gemini-4-neon', 'agy-gemini-4-neon@high', 'AGY-x[1m]']) assert.equal(isAgyModel(id), true)
+  for (const id of ['claude-opus-5-5', 'gpt-6-1-sol', 'gemini-agy-x', '', null, undefined]) assert.equal(isAgyModel(id), false)
+})
+
 // An effort the user asks for in chat (2026-11-17): "추론강도가 왜 중간으로갔지 … 매우높음으로" was read as
 // ordinary text and the ceiling clamped it. The judge reads the request; the owner's bounds do not apply to it.
 const bounds = { ...DEFAULTS, floor: 'medium' as const, ceiling: 'high' as const }
@@ -288,6 +293,21 @@ test('an asked level applies to its own prompt only: the next prompt is judged a
   assert.equal(judgePick({ effort: 'high', why: 'x' }, 'Add a unit test', manual)?.asked, undefined)
   // Another chat has its own pick: an unrelated chat without one is judged as always.
   assert.deepEqual(judgePick({ effort: 'max', why: 'x' }, 'Plan the architecture', null)?.effort, 'high')
+})
+
+test('the permission mode is reported for any model a link may route to the Antigravity agent, once per mode and turn', () => {
+  const at = 1_000_000
+  const first = { session: 's', mode: 'default', turnId: 't1', at }
+  // A Claude id (maybe linked to agy) reports on its turn's first request, not on each step after.
+  assert.equal(modeReportDue('claude-opus-5-5', first, undefined), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, at: at + 1000 }, first), false)
+  // A new turn, a mode change, another session, or five minutes on: again.
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, turnId: 't2' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, mode: 'dontAsk' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, session: 'r' }, first), true)
+  assert.equal(modeReportDue('claude-opus-5-5', { ...first, at: at + 5 * 60_000 }, first), true)
+  // An agy- id reports before every request, as before.
+  assert.equal(modeReportDue('agy-gemini-4-neon', { ...first, at: at + 1000 }, first), true)
 })
 
 test('an unrelated "높음" is judged like any prompt and is not taken as a request', () => {

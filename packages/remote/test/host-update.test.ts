@@ -7,7 +7,7 @@ import { requestHostUpdate, readHostUpdate, refreshHostUpdate } from "../src/hos
 
 function fixture(t: import("node:test").TestContext) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "host-update-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return home;
 }
 

@@ -47,6 +47,8 @@ export interface WsLike {
   on(event: "unexpected-response", fn: (req: unknown, res: { statusCode?: number }) => void): unknown;
 }
 const OPEN = 1;
+/** How often `flushed` looks at the control socket's send buffer. */
+const FLUSH_POLL_MS = 20;
 
 export interface RelayDeps {
   /** the relay's origin, https:// (or http://localhost for `wrangler dev`) */
@@ -199,6 +201,27 @@ export class RelayHost {
     const sock = this.sock;
     if (!sock || this.state !== "open" || sock.readyState !== OPEN) return false;
     try { sock.send(JSON.stringify(msg)); return true; } catch { return false; }
+  }
+
+  /**
+   * Whether everything sent on the current control socket has left this process (its send buffer
+   * is empty) within `timeoutMs`. `control` only queues a frame; a computer about to sleep needs to
+   * know its `unwatch` was handed to the network before the network stops. False when the socket
+   * closes, is replaced, or still holds bytes at the deadline.
+   */
+  flushed(timeoutMs: number): Promise<boolean> {
+    const sock = this.sock;
+    const deadline = this.now() + timeoutMs;
+    return new Promise(resolve => {
+      const check = (): void => {
+        if (this.sock !== sock || !sock || this.state !== "open" || sock.readyState !== OPEN) { resolve(false); return; }
+        if (sock.bufferedAmount === 0) { resolve(true); return; }
+        const left = deadline - this.now();
+        if (left <= 0) { resolve(false); return; }
+        this.setTimer(check, Math.min(FLUSH_POLL_MS, left));
+      };
+      check();
+    });
   }
 
   stop(): void {

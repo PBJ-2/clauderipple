@@ -22,7 +22,7 @@ test("a Mac rename reaches the session list and the next push", async t => {
 
   const sent: { payload: string }[] = [];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rename-push-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const notifier = new Notifier({
     dir,
     send: async (_sub, payload) => { sent.push({ payload }); },

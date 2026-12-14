@@ -7,8 +7,25 @@
 import crypto from "node:crypto";
 import { ToolTranslation } from "./tools.ts";
 
-// Anthropic requires max_tokens; OpenAI clients (Codex included) usually omit it. 16k is safe for every current Claude model.
+// Anthropic requires max_tokens; OpenAI clients (Codex included) usually omit it, and for them omission
+// means "the model's own limit" (issue #191: Codex answers stopped at exactly 16,384 tokens).
+// A caller's ceiling is always kept. Otherwise the ingress passes `defaultMaxTokens`: the target Claude
+// model's `max_tokens` from `GET /v1/models` (https://platform.claude.com/docs/en/api/models/list, read
+// 2026-11-28), or CLAUDE_FALLBACK_MAX_TOKENS while that list is not there. DEFAULT_MAX_TOKENS stays for
+// targets that are not Claude: their providers translate max_tokens on their own.
 export const DEFAULT_MAX_TOKENS = 16384;
+// The smallest max output among the active Claude models is 64K (Haiku 4.5, Sonnet 4.5, Opus 4.5); the
+// rest are 128K (https://platform.claude.com/docs/en/models/overview, 2026-11-28). 32000 is under all of
+// them. Non-streaming requests get the same ceiling: the "over about 10 minutes, stream instead" error
+// that the docs describe is raised by the Anthropic SDKs, not by the API (Python SDK page, 2026-11-28),
+// and the ingress calls the API directly.
+export const CLAUDE_FALLBACK_MAX_TOKENS = 32000;
+
+/** The ceiling the caller asked for, or undefined when it left it out. */
+export function requestedMaxTokens(body: Json, chat: boolean): number | undefined {
+  const value = chat ? body.max_completion_tokens ?? body.max_tokens : body.max_output_tokens;
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : undefined;
+}
 
 export type Json = Record<string, unknown>;
 
@@ -164,6 +181,17 @@ function customInputFromArguments(value: string): string {
   const input = object(decoded)?.input;
   if (typeof input !== "string") throw new Error("Custom tool response must contain a string input");
   return input;
+}
+
+/** Tool arguments that parse as JSON are whole: a cut can only leave them unparseable (or empty). */
+function wholeJson(value: string): boolean {
+  if (!value.trim()) return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseArguments(value: unknown): unknown {
@@ -325,14 +353,14 @@ function placeInstructions(prefix: string | undefined, instructions: string[], m
   return text ? [{ type: "text", text, cache_control: EPHEMERAL }] : undefined;
 }
 
-export function responsesToAnthropic(body: Json, targetModel: string, systemPrefix?: string, onIgnoredCompaction: () => void = () => {}, translation = new ToolTranslation(body, !!systemPrefix), nativeImages = false): AnthropicIngressRequest {
+export function responsesToAnthropic(body: Json, targetModel: string, systemPrefix?: string, onIgnoredCompaction: () => void = () => {}, translation = new ToolTranslation(body, !!systemPrefix), nativeImages = false, defaultMaxTokens?: number): AnthropicIngressRequest {
   const instructions: string[] = typeof body.instructions === "string" ? [body.instructions] : [];
   const messages = responseItems(body.input, instructions, onIgnoredCompaction, translation, nativeImages);
   endWithUserTurn(messages);
   const system = placeInstructions(systemPrefix, instructions, messages);
   applyMessageCache(messages);
   const tools = translation.tools;
-  const maxTokens = typeof body.max_output_tokens === "number" && Number.isFinite(body.max_output_tokens) ? Math.max(1, Math.floor(body.max_output_tokens)) : undefined;
+  const maxTokens = requestedMaxTokens(body, false);
   const temperature = typeof body.temperature === "number" && Number.isFinite(body.temperature) ? body.temperature : undefined;
   const effort = effortFromRequest(body.reasoning);
   const toolChoice = translation.choice;
@@ -342,7 +370,7 @@ export function responsesToAnthropic(body: Json, targetModel: string, systemPref
     messages,
     ...(tools.length ? { tools } : {}),
     ...(toolChoice ? { tool_choice: toolChoice } : {}),
-    max_tokens: maxTokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: maxTokens ?? defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
     ...(temperature !== undefined ? { temperature } : {}),
     ...(effort && claudeSupportsEffort(targetModel) ? { output_config: { effort } } : {}),
     stream: body.stream === true,
@@ -375,7 +403,7 @@ function chatMessageToAnthropic(raw: unknown, translation: ToolTranslation): Ant
 }
 
 /** Convert OpenAI Chat Completions request to an Anthropic Messages request. */
-export function chatToAnthropic(body: Json, targetModel: string, systemPrefix?: string, translation = new ToolTranslation(body, !!systemPrefix)): AnthropicIngressRequest {
+export function chatToAnthropic(body: Json, targetModel: string, systemPrefix?: string, translation = new ToolTranslation(body, !!systemPrefix), defaultMaxTokens?: number): AnthropicIngressRequest {
   const rawMessages = Array.isArray(body.messages) ? body.messages : [];
   const systems: string[] = [];
   const messages: AnthropicMessage[] = [];
@@ -393,8 +421,7 @@ export function chatToAnthropic(body: Json, targetModel: string, systemPrefix?: 
   const system = placeInstructions(systemPrefix, systems, messages);
   applyMessageCache(messages);
   const tools = translation.tools;
-  const maxTokensValue = body.max_completion_tokens ?? body.max_tokens;
-  const maxTokens = typeof maxTokensValue === "number" && Number.isFinite(maxTokensValue) ? Math.max(1, Math.floor(maxTokensValue)) : undefined;
+  const maxTokens = requestedMaxTokens(body, true);
   const temperature = typeof body.temperature === "number" && Number.isFinite(body.temperature) ? body.temperature : undefined;
   const toolChoice = translation.choice;
   return {
@@ -403,7 +430,7 @@ export function chatToAnthropic(body: Json, targetModel: string, systemPrefix?: 
     messages,
     ...(tools.length ? { tools } : {}),
     ...(toolChoice ? { tool_choice: toolChoice } : {}),
-    max_tokens: maxTokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: maxTokens ?? defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
     ...(temperature !== undefined ? { temperature } : {}),
     stream: body.stream === true,
   };
@@ -430,7 +457,19 @@ export class ResponsesEventMapper {
   readonly output: OutputItem[] = [];
   usage: OpenAiUsage = { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0, total_tokens: 0 };
   stopReason: string | null = null;
+  /** Set when the upstream reported an error (an `error` event, or an error envelope on a 200): the turn failed, whatever else arrived. */
+  failure: { message: string; type: string } | null = null;
+  /**
+   * The answer was cut short, so the client must not read it as finished: the output ceiling was hit
+   * (`max_tokens`) or the context window ran out (`model_context_window_exceeded`, which a larger
+   * ceiling makes reachable; https://platform.claude.com/docs/en/build-with-claude/context-windows).
+   * One place, so the Responses and Chat paths cannot drift.
+   */
+  get truncated(): boolean {
+    return this.stopReason === "max_tokens" || this.stopReason === "model_context_window_exceeded";
+  }
   private blocks = new Map<number, { kind: "text" | "tool"; item: OutputItem; arguments: string }>();
+  private pendingTool: { kind: "text" | "tool"; item: OutputItem; arguments: string } | null = null;
   private emittedCreated = false;
   private completed = false;
   private outputIndex = 0;
@@ -438,15 +477,18 @@ export class ResponsesEventMapper {
 
   private summary = "";
   private readonly compaction: boolean;
+  /** Applied to an upstream error message before it is recorded or emitted: an upstream may echo the credential it was given. */
+  private readonly redact: (text: string) => string;
 
-  constructor(model: string, translation?: ToolTranslation, compaction = false) {
+  constructor(model: string, translation?: ToolTranslation, compaction = false, redact: (text: string) => string = (text) => text) {
+    this.redact = redact;
     this.model = model;
     this.translation = translation;
     this.compaction = compaction;
   }
 
   response(status: "in_progress" | "completed" = "in_progress"): Json {
-    const incomplete = status === "completed" && this.stopReason === "max_tokens";
+    const incomplete = status === "completed" && this.truncated;
     return { id: this.responseId, object: "response", created_at: this.created, status: incomplete ? "incomplete" : status, model: this.model, output: this.output, usage: this.usage, ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}) };
   }
 
@@ -503,6 +545,7 @@ export class ResponsesEventMapper {
       const index = typeof event.index === "number" ? event.index : -1;
       const block = object(event.content_block);
       if (index < 0 || !block) return out;
+      out.push(...this.settleTool());
       const blockType = string(block.type);
       if (blockType === "text") {
         const item: OutputItem = { id: id("msg"), type: "message", role: "assistant", status: "in_progress", content: [] };
@@ -551,28 +594,65 @@ export class ResponsesEventMapper {
       const index = typeof event.index === "number" ? event.index : -1;
       const state = this.blocks.get(index);
       if (!state) return out;
-      if (state.kind === "tool" && state.item.type === "custom_tool_call") {
-        const input = customInputFromArguments(state.arguments);
-        state.item.input = input;
-        out.push({ type: "response.custom_tool_call_input.delta", item_id: state.item.id, output_index: this.output.indexOf(state.item), delta: input });
-        out.push({ type: "response.custom_tool_call_input.done", item_id: state.item.id, output_index: this.output.indexOf(state.item), input });
-      } else if (state.kind === "tool") out.push({ type: "response.function_call_arguments.done", item_id: state.item.id, output_index: this.output.indexOf(state.item), arguments: state.arguments });
+      if (state.kind === "tool") {
+        // Anthropic closes the block before message_delta says why the turn ended, so a tool call
+        // cut off by the output ceiling looks closed here. Arguments that parse as whole JSON are a
+        // finished call whatever ends the turn, and close now as before (the block is dropped only
+        // after, so a custom input that fails to decode still counts as unfinished). Others are
+        // held until the stop reason is known (the next block, message_delta, message_stop or an error).
+        out.push(...this.settleTool());
+        this.pendingTool = state;
+        if (wholeJson(state.arguments)) out.push(...this.settleTool(true));
+        this.blocks.delete(index);
+        return out;
+      }
+      this.blocks.delete(index);
       state.item.status = "completed";
       out.push({ type: "response.output_item.done", output_index: this.output.indexOf(state.item), item: state.item });
-      this.blocks.delete(index);
       return out;
     }
     if (type === "message_delta") {
       const stopReason = string(object(event.delta)?.stop_reason);
       if (stopReason) this.stopReason = stopReason;
       this.updateUsage(event.usage);
+      if (stopReason) out.push(...this.settleTool());
       return out;
     }
     if (type === "message_stop") return [...out, ...this.finish(true)];
     if (type === "error") {
       const error = object(event.error);
-      return [...out, { type: "error", error: { message: string(error?.message) ?? "Anthropic upstream error", type: string(error?.type) ?? "api_error", code: null } }];
+      const failure = { message: this.redact(string(error?.message) ?? "Anthropic upstream error"), type: string(error?.type) ?? "api_error" };
+      this.failure = failure;
+      return [...out, ...this.settleTool(), { type: "error", error: { ...failure, code: null } }];
     }
+    return out;
+  }
+
+  /**
+   * Close the tool call held back at its content_block_stop. Cut short (`truncated`), its
+   * arguments are partial: the item is marked `incomplete` and neither `*.done` event is sent, so
+   * Codex, which runs a function_call on `response.output_item.done`, never gets a runnable call
+   * (the item still reaches the client inside `response.incomplete`). Otherwise the events are the
+   * same as when the block closed.
+   */
+  private settleTool(whole = false): Json[] {
+    const state = this.pendingTool;
+    if (!state) return [];
+    this.pendingTool = null;
+    const outputIndex = this.output.indexOf(state.item);
+    if (!whole && this.truncated) {
+      state.item.status = "incomplete";
+      return [];
+    }
+    const out: Json[] = [];
+    if (state.item.type === "custom_tool_call") {
+      const input = customInputFromArguments(state.arguments);
+      state.item.input = input;
+      out.push({ type: "response.custom_tool_call_input.delta", item_id: state.item.id, output_index: outputIndex, delta: input });
+      out.push({ type: "response.custom_tool_call_input.done", item_id: state.item.id, output_index: outputIndex, input });
+    } else out.push({ type: "response.function_call_arguments.done", item_id: state.item.id, output_index: outputIndex, arguments: state.arguments });
+    state.item.status = "completed";
+    out.push({ type: "response.output_item.done", output_index: outputIndex, item: state.item });
     return out;
   }
 
@@ -599,11 +679,12 @@ export class ResponsesEventMapper {
     if ([...this.blocks.values()].some((state) => state.item.type === "custom_tool_call")) throw new Error("Custom tool response ended before its input was complete");
     if (!upstreamCompleted) throw new Error("Anthropic upstream ended before message_stop");
     this.completed = true;
+    const settled = this.settleTool();
     for (const state of this.blocks.values()) {
-      state.item.status = this.stopReason === "max_tokens" ? "incomplete" : "completed";
+      state.item.status = this.truncated ? "incomplete" : "completed";
     }
     this.blocks.clear();
-    return [{ type: this.stopReason === "max_tokens" ? "response.incomplete" : "response.completed", response: this.response("completed") }];
+    return [...settled, { type: this.truncated ? "response.incomplete" : "response.completed", response: this.response("completed") }];
   }
 }
 
@@ -618,7 +699,8 @@ function firstText(item: OutputItem): string | null {
 
 export function responsesToChatCompletion(mapper: ResponsesEventMapper): Json {
   const toolCalls = mapper.output
-    .filter((item) => item.type === "function_call")
+    // A call cut off mid-arguments is not a call: only the finish_reason "length" says so.
+    .filter((item) => item.type === "function_call" && item.status !== "incomplete")
     .map((item, index) => ({ id: string(item.call_id) ?? item.id, type: "function", function: { name: string(item.name) ?? "tool", arguments: string(item.arguments) ?? "" }, index }));
   const text = mapper.output.filter((item) => item.type === "message").map(firstText).filter((x): x is string => x !== null).join("");
   return {
@@ -626,9 +708,22 @@ export function responsesToChatCompletion(mapper: ResponsesEventMapper): Json {
     object: "chat.completion",
     created: mapper.created,
     model: mapper.model,
-    choices: [{ index: 0, message: { role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls.map(({ index: _index, ...call }) => call) } : {}) }, finish_reason: mapper.stopReason === "max_tokens" ? "length" : toolCalls.length ? "tool_calls" : "stop" }],
+    choices: [{ index: 0, message: { role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls.map(({ index: _index, ...call }) => call) } : {}) }, finish_reason: mapper.truncated ? "length" : toolCalls.length ? "tool_calls" : "stop" }],
     usage: { prompt_tokens: mapper.usage.input_tokens, prompt_tokens_details: mapper.usage.input_tokens_details, completion_tokens: mapper.usage.output_tokens, total_tokens: mapper.usage.total_tokens },
   };
+}
+
+const toolIndexCache = new WeakMap<ResponsesEventMapper, { scanned: number; indexes: Map<string, number> }>();
+
+/** The Chat index of each function_call item, extended as the mapper's output grows rather than rebuilt per call. */
+function chatToolIndexes(mapper: ResponsesEventMapper): Map<string, number> {
+  let entry = toolIndexCache.get(mapper);
+  if (!entry) toolIndexCache.set(mapper, entry = { scanned: 0, indexes: new Map() });
+  for (; entry.scanned < mapper.output.length; entry.scanned++) {
+    const item = mapper.output[entry.scanned]!;
+    if (item.type === "function_call") entry.indexes.set(item.id, entry.indexes.size);
+  }
+  return entry.indexes;
 }
 
 /** Convert Responses mapper events to OpenAI Chat Completions streaming chunks. */
@@ -636,7 +731,7 @@ export function responsesEventsToChatChunks(events: Json[], mapper: ResponsesEve
   const chunks: Json[] = [];
   const chatId = `chatcmpl_${mapper.responseId.slice(5)}`;
   // Chat indexes count tool calls only, not Responses output items or Anthropic content blocks.
-  const toolIndexes = new Map(mapper.output.filter((item) => item.type === "function_call").map((item, index) => [item.id, index]));
+  const toolIndexes = chatToolIndexes(mapper);
   for (const event of events) {
     const type = string(event.type);
     const base = { id: chatId, object: "chat.completion.chunk", created: mapper.created, model: mapper.model };
@@ -649,9 +744,13 @@ export function responsesEventsToChatChunks(events: Json[], mapper: ResponsesEve
     } else if (type === "response.function_call_arguments.delta") {
       const index = toolIndexes.get(string(event.item_id) ?? "");
       if (index !== undefined) chunks.push({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index, function: { arguments: string(event.delta) ?? "" } }] }, finish_reason: null }] });
+    } else if (type === "error") {
+      // OpenAI's own streams report a failure as a data chunk holding `error`; without it the client
+      // only sees the stream stop.
+      chunks.push({ error: { ...(object(event.error) ?? {}), param: null } });
     } else if (type === "response.completed" || type === "response.incomplete") {
       const hasTools = mapper.output.some((item) => item.type === "function_call");
-      chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: mapper.stopReason === "max_tokens" ? "length" : hasTools ? "tool_calls" : "stop" }], usage: { prompt_tokens: mapper.usage.input_tokens, prompt_tokens_details: mapper.usage.input_tokens_details, completion_tokens: mapper.usage.output_tokens, total_tokens: mapper.usage.total_tokens } });
+      chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: mapper.truncated ? "length" : hasTools ? "tool_calls" : "stop" }], usage: { prompt_tokens: mapper.usage.input_tokens, prompt_tokens_details: mapper.usage.input_tokens_details, completion_tokens: mapper.usage.output_tokens, total_tokens: mapper.usage.total_tokens } });
     }
   }
   return chunks;
