@@ -4191,7 +4191,7 @@ export const register: Register = on => {
       const body = 'text' in reviewed && typeof reviewed.text === 'string' ? reviewed.text : e.text
       const warning = 'warning' in reviewed && typeof reviewed.warning === 'string' && reviewed.warning ? `${reviewed.warning}\n\n` : ''
       done.later++
-      let sent: 'sent' | 'refused' | 'queued' = 'queued'
+      let sent: 'sent' | 'refused' | 'queued' | 'stopped' = 'queued'
       try {
         // `followUp`: this report's sequence number, so the router tells a retried POST once.
         sent = await sendWorkerResult($, await adminUrl($), done.jobId, {
