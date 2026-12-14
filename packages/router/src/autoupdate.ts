@@ -89,6 +89,7 @@ function compareVersions(a: string, b: string): number | null {
   return 0;
 }
 
+const CHECK_FAILED = "update check failed";
 export class AutoUpdater {
   private readonly deps: AutoUpdateDeps;
   private readonly clock: UpdateClock;
@@ -173,6 +174,8 @@ export class AutoUpdater {
     this.saved.kind = check.kind;
     if (check.newer && check.latest) this.saved.available = check.latest;
     else delete this.saved.available;
+    // A check that got an answer retires a failed *check*; installer and state errors are not about it.
+    if (this.saved.lastError?.includes(CHECK_FAILED)) delete this.saved.lastError;
     if (!this.blocked) this.persist();
   }
   running(): boolean { return this.pendingRunning(); }
@@ -296,7 +299,7 @@ export class AutoUpdater {
         const result = await this.deps.runCli(["update", "--check", "--json"], 30_000);
         if (!this.active) return;
         const check = result.ok ? parseUpdateCheck(result.output) : null;
-        if (!check) throw new Error(`update check failed: ${result.output.slice(-1000)}`);
+        if (!check) throw new Error(`${CHECK_FAILED}: ${result.output.slice(-1000)}`);
         this.observe(check);
         if (!check.newer || !check.latest) { this.info("no newer version"); this.nextCycle(); return; }
         this.waiting = { check, until: this.clock.now() + UPDATE_TIMING.backoff };
