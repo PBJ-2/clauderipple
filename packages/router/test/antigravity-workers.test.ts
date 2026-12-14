@@ -5,7 +5,6 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AgyPool,
   AntigravityAgentAdapter,
@@ -27,15 +26,12 @@ import { startAdmin } from "../src/admin.ts";
 import { DEFAULTS, type ProviderModel } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
 import { RequestLog } from "../src/requestlog.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-wk-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let counter = 0;
 let state = "";

@@ -10,6 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
+// A file:// URL as agy writes it: `file:///C:/Users/me/a.md` on Windows (never `file://C:\Users\me\a.md`), `file:///tmp/a.md` elsewhere.
+const fileUrl = (file) => `file://${/^[A-Za-z]:/.test(file) ? "/" : ""}${file.replace(/\\/g, "/")}`;
+
 if (!process.argv.includes("--agent")) {
   await plainAgent();
   process.exit(0);
@@ -315,11 +318,14 @@ async function plainAgent() {
   const sizes = withOrchestrators === "first" ? { ...orchestrators, ...plain } : withOrchestrators ? { ...plain, ...orchestrators } : plain;
   const levels = (model) => (model.includes("orchestrator") ? [] : model.startsWith("claude") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
   const file = (id) => path.join(state, "sessions", `${id}.json`);
-  log({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() });
+  // The CLI's arguments. Started as `agy.exe` (a copy of node.exe preloading this file, fake-agy.ts),
+  // node has resolved the first one ("acp") against the cwd into argv[1].
+  const argv = process.env.RIPPLE_TEST_AGY_NODE_EXE ? [path.basename(process.argv[1] ?? ""), ...process.argv.slice(2)] : process.argv.slice(2);
+  log({ event: "start", argv, cwd: process.cwd() });
   // `acp`, and only the router's own folders with `--add-dir`: its guard folder (guard.ts, `guard` for a
   // process with the worker tools, `guard-solo` for one without) holding its hook file, then the folder
   // of the person's Claude skills (skills.ts) holding `.agents/skills`.
-  const args = process.argv.slice(2);
+  const args = argv;
   const addDirs = [];
   let flagsOk = args[0] === "acp";
   for (let i = 1; i < args.length; i += 2) {
@@ -646,9 +652,9 @@ async function plainAgent() {
             // its thought mentions one too (never rewritten); a progress line cuts a third link short.
             const at = current.cwd;
             thought(`Check [the plan](${at}/docs/plan.md) first.`);
-            chunk(`Open [the doc](file://${at}/do`);
+            chunk(`Open [the doc](${fileUrl(at)}/do`);
             chunk("cs/my%20x.html) or [the code](");
-            chunk(`${at}/src/a.ts:7) and file://${at}/b`);
+            chunk(`${at}/src/a.ts:7) and ${fileUrl(at)}/b`);
             chunk(".md.\nOutside: [hosts](/etc/hosts), [web](https://example.com/a), ");
             chunk(`\`${at}/code.md\`, [cut](${at}/c`);
             update({ sessionUpdate: "tool_call", toolCallId: "t30", title: "Read c.md", kind: "read", status: "completed" });
@@ -1132,7 +1138,7 @@ async function plainAgent() {
             fs.mkdirSync(path.dirname(target), { recursive: true });
             fs.writeFileSync(target, `${plan}\n`);
             update({ sessionUpdate: "tool_call_update", toolCallId: "pw1", title: `File ${target}`, name: "write_file", kind: "edit", status: "completed", rawInput, locations: [{ path: target }] });
-            chunk(`I've written the plan: [implementation_plan.md](file://${target}). Please review it.`);
+            chunk(`I've written the plan: [implementation_plan.md](${fileUrl(target)}). Please review it.`);
             done({ inputTokens: 50, outputTokens: 12 });
             break;
           }
@@ -1162,7 +1168,7 @@ async function plainAgent() {
               outcomes.project = await ask({ toolCallId: "p4", title: "Edit a.ts", kind: "edit", locations: [{ path: path.join(current.cwd, "a.ts") }] });
               outcomes.command = await ask({ toolCallId: "p5", title: "rm -rf build", kind: "execute", rawInput: { CommandLine: "rm -rf build" } });
               log({ planOutcomes: outcomes });
-              chunk(`Plan ready: file://${target}`);
+              chunk(`Plan ready: ${fileUrl(target)}`);
               done();
             })();
             break;
@@ -1417,7 +1423,7 @@ async function plainAgent() {
             const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(path.join(dir, "end.png"), "PNG-END");
-            chunk(`Done:\n\nfile://${path.join(dir, "end.png")}`);
+            chunk(`Done:\n\n${fileUrl(path.join(dir, "end.png"))}`);
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
@@ -1455,7 +1461,7 @@ async function plainAgent() {
             const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(path.join(dir, "preview.png"), "PNG-PREVIEW");
-            chunk(`⚠ Preview: file://${path.join(dir, "preview.png")}`);
+            chunk(`⚠ Preview: ${fileUrl(path.join(dir, "preview.png"))}`);
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
@@ -1495,7 +1501,7 @@ async function plainAgent() {
             const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
             fs.mkdirSync(dir, { recursive: true });
             for (const [name, body] of [["shot_a.png", "PNG-A"], ["shot_b.jpg", "JPG-B"], ["shot_c.png", "PNG-C"], ["shot_d.png", "PNG-D"]]) if (!fs.existsSync(path.join(dir, name))) fs.writeFileSync(path.join(dir, name), body);
-            chunk(`Shots:\n\n![a](${path.join(dir, "shot_a.png")})\n\n- \`${path.join(dir, "shot_b.jpg")}\`\n\nSee [the third](${path.join(dir, "shot_c.png")}) for details,\nand more on it.\n\nLast:\n\nfile://${path.join(dir, "shot_d.png")}\n`);
+            chunk(`Shots:\n\n![a](${path.join(dir, "shot_a.png")})\n\n- \`${path.join(dir, "shot_b.jpg")}\`\n\nSee [the third](${path.join(dir, "shot_c.png")}) for details,\nand more on it.\n\nLast:\n\n${fileUrl(path.join(dir, "shot_d.png"))}\n`);
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
@@ -1642,7 +1648,7 @@ async function plainAgent() {
                   const dir = path.join(process.env.RIPPLE_TEST_AGY_BRAIN, current.id);
                   fs.mkdirSync(dir, { recursive: true });
                   fs.writeFileSync(path.join(dir, "report_v8.md"), "REPORT-V8");
-                  chunk(`\nThe report: [report_v8.md](file://${path.join(dir, "report_v8.md")}#L1-L2) and also [again](${path.join(dir, "report_v8.md")}).`);
+                  chunk(`\nThe report: [report_v8.md](${fileUrl(path.join(dir, "report_v8.md"))}#L1-L2) and also [again](${path.join(dir, "report_v8.md")}).`);
                 }
                 done({ inputTokens: 20, outputTokens: 10 });
               } catch (err) {

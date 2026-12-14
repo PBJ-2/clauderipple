@@ -12,7 +12,6 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
 
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, type Config } from "../src/config.ts";
@@ -22,16 +21,13 @@ import { saveClaudeOAuthAccount, updateClaudeAccount } from "../src/providers/an
 import { Proxy } from "../src/proxy.ts";
 import { RequestLog, type RequestRecord } from "../src/requestlog.ts";
 import { createCa } from "../src/x509.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-proxy-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 // The scripted ACP agent (plain mode), as an executable `agy`.
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 let state = "";
 let counter = 0;
 beforeEach(() => {
@@ -118,6 +114,11 @@ async function rig(providers: Config["providers"], routes: Config["routes"] = {}
   return { send, records: () => requests.list(20), requests, work, home, proxy, stop: () => proxy.close() };
 }
 
+// Every upstream a test opens: a test whose assertion fails before its own `close()` must not leave one
+// listening, or the file never ends (the test runner waits on it) and a red run looks like a hang.
+const upstreams = new Set<http.Server>();
+after(() => { for (const server of upstreams) { server.close(); server.closeAllConnections(); } });
+
 async function fallbackServer(): Promise<{ port: number; calls: () => number; close: () => void }> {
   let calls = 0;
   const upstream = http.createServer((req, res) => {
@@ -125,6 +126,7 @@ async function fallbackServer(): Promise<{ port: number; calls: () => number; cl
     req.resume();
     req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "from fallback" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })));
   });
+  upstreams.add(upstream);
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   return { port: (upstream.address() as net.AddressInfo).port, calls: () => calls, close: () => upstream.close() };
 }
@@ -199,7 +201,7 @@ test("the permission mode the mod reported for a session makes agy ask before a 
     const uses = message.content.filter((block) => block.type === "tool_use");
     assert.deepEqual(uses.map((block) => block.name), ["AskUserQuestion"]);
     // The folder agy's tool call named is part of what is allowed.
-    assert.match(uses[0]!.input!.questions[0]!.question, /^Allow Antigravity to run in \/.+: ls -la\?$/);
+    assert.match(uses[0]!.input!.questions[0]!.question, /^Allow Antigravity to run in (?:\/|[A-Za-z]:[\\/]).+: ls -la\?$/);
     // Another session's mode is its own: one in bypassPermissions is allowed, no card.
     r.proxy.notePermissionMode("s-other", "bypassPermissions");
     const other = await r.send("agy-gemini-4-neon", { messages: [{ role: "user", content: "run ls" }], extraTools: [ask], session: "s-other" });
@@ -447,6 +449,7 @@ test("a worker notification whose request no model took is not read: a failed up
       else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_x", type: "message", role: "assistant", model: "m2", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
     });
   });
+  upstreams.add(upstream);
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   const port = (upstream.address() as net.AddressInfo).port;
   const r = await rig({ compat: { type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, models: [{ id: "m2" }] }, agy: agy() }, { claude: { provider: "compat", model: "m2" } });

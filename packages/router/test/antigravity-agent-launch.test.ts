@@ -9,7 +9,6 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { isRouterToolId, PLAN_TOOL } from "../src/providers/antigravity-cli/cards.ts";
@@ -17,16 +16,13 @@ import { instructionFiles, notificationsBeside, notificationTurn, personText, pl
 import { agentTypes, isLaunchToolId, launchedAgentId, launchFailure, launchPrompt, launchSubagentType } from "../src/providers/antigravity-cli/workers.ts";
 import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let state = "";
 let home = "";
@@ -271,9 +267,12 @@ test("agy's answers link its brain-folder files as copies in the session's scrat
     assert.match(rest.outcome.note ?? "", /after agy's workers started/);
     const said = answer(rest.text);
     const copy = path.join(scratch, "agy-deliverables", "report_v8.md");
-    assert.ok(!said.includes(`](file://${brain}`) && !said.includes(`](${brain}`), `no link into agy's brain folder is left: ${said}`);
-    assert.ok(said.includes(`[report_v8.md](${copy}#L1-L2`), `the file:// link points at the copy: ${said}`);
-    assert.ok(said.includes(`[again](${copy} `), `the plain path link too: ${said}`);
+    // Markdown links never carry backslashes: a Windows path is written with forward slashes.
+    const linked = copy.replace(/\\/g, "/");
+    const brainLinked = brain.replace(/\\/g, "/");
+    assert.ok(!said.includes(`](file://${brainLinked.startsWith("/") ? "" : "/"}${brainLinked}`) && !said.includes(`](${brain}`) && !said.includes(`](${brainLinked}`), `no link into agy's brain folder is left: ${said}`);
+    assert.ok(said.includes(`[report_v8.md](${linked}#L1-L2`), `the file:// link points at the copy: ${said}`);
+    assert.ok(said.includes(`[again](${linked} `), `the plain path link too: ${said}`);
     assert.equal(fs.readFileSync(copy, "utf8"), "REPORT-V8");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;

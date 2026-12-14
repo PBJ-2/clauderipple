@@ -20,16 +20,13 @@ import { buildModelScores } from "../src/model-scores.ts";
 import { chatPickerModels, injectPickerModels } from "../src/picker.ts";
 import { probeAgyAgent, agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { RequestLog } from "../src/requestlog.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-orchestrators-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 beforeEach(() => {
   const state = path.join(root, `state-${++counter}`);
