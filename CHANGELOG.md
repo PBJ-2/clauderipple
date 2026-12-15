@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.86 — 2026-12-15
+
+### Fixed
+
+- **The mod loads again on Claude Code 2.1.345.** That version refuses to load a hooks module
+  that reads an environment variable by a name held in a variable, and the mod's language
+  fallback did. Every session started on 2.1.345 ran without the mod: no worker routing, no phone
+  link, and no permission-mode report, so Gemini asked before every command even in a session
+  opened with permissions bypassed. Each locale variable is now read by its own name. Sessions
+  already open keep running; a session started after updating loads the mod.
+
 ## 0.12.85 — 2026-12-15
 
 ### Added
