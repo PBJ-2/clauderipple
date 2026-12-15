@@ -2998,6 +2998,7 @@ test("a plan or question the phone could only show cut short stays the Mac's: no
     { label: "가", description: "설명입니다. ".repeat(4_000) }, { label: "나", description: "짧은 설명" }] }] };
   assert.deepEqual(await f.sessions.modApprovalStart(askOf("question-long", { tool: "AskUserQuestion", input: wordy })), { state: "local" });
   assert.equal(cards(), 0);
+  assert.equal(f.events.filter(row => row.event.kind === "notice").length, 0, "no ask is opened, so the session's waiting alerts the phone as before");
   assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-fits", { tool: "ExitPlanMode", input: { plan: "계획의 단계입니다. ".repeat(1_500) } })), { state: "hold", answers: true });
   assert.equal(cards(), 1);
 });

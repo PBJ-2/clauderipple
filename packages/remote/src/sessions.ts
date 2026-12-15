@@ -3694,17 +3694,15 @@ export class Sessions {
     if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
     const phoneId = this.recordForCli(req.session)?.id ?? req.session;
     if (!this.appModSession(phoneId, req.session)) return { state: "local" };
+    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
+    // A question or plan the phone could only show cut short is the Mac's to answer: approving it would approve or
+    // answer more than the card showed (red-team 2026-12-15). Refused before an ask is opened, as before these were
+    // held at all: with no ask, the session's waiting still alerts the phone, and no notice is left to go stale.
+    if (!wholeOnPhone(req.tool, req.input, cwd)) return { state: "local" };
     // Opened before the await: a second start for the same ask finds it and never opens a second hold.
     this.approvals.open({ askId: req.askId, phoneId, desktopId: req.session, tool: req.tool });
     const away = this.opts.away ? await this.opts.away() : false;
     if (!away) {
-      this.approvalAtMac(req.askId, phoneId);
-      return { state: "local" };
-    }
-    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
-    // A question or plan the phone could only show cut short is the Mac's to answer: approving it would approve or
-    // answer more than the card showed (red-team 2026-12-15).
-    if (!wholeOnPhone(req.tool, req.input, cwd)) {
       this.approvalAtMac(req.askId, phoneId);
       return { state: "local" };
     }
