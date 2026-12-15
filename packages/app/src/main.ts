@@ -18,7 +18,7 @@ import { failureAction, failureKinds, type FailureAction, type FailureKind } fro
 import { readUpdateSeen, readReplacementTries, rememberUpdate, releaseNotesUrl, replacementExhausted, nextReplacementTries, resolveTrayVersion, updateNotice, TrayReplacement, REPLACEMENT_LIMIT, type ReplacementTries, type RouterUpdate, type UpdateSeen, type UpdateNotice } from "./update-model";
 import { watchSleep } from "./host-sleep";
 import { handleScheme, ORIGIN, registerScheme } from "./protocol";
-import { parseJsonOutput, repairDetails, restartStillOwed, shouldNotifyDown, tailLines, trayState, type Action, type ActionResult, type AppState, type Busy, type DirectOutput, type Doctor, type RepairOutput } from "./status-model";
+import { directMovedNothing, parseJsonOutput, repairDetails, restartStillOwed, shouldNotifyDown, tailLines, trayState, type Action, type ActionResult, type AppState, type Busy, type DirectOutput, type Doctor, type RepairOutput } from "./status-model";
 import { mainWindow, openWindow, sendToWindow, windowVisible, type Bounds } from "./window";
 
 type QuotaWindow = { used_percent?: number; window_minutes?: number };
@@ -1476,8 +1476,9 @@ async function runAction(action: "repair" | "direct-on" | "direct-off", args: st
     action === "repair"
       ? repairDetails(out, r.output)
       : [out?.detail ?? "", ...(ok ? [] : tailLines(out ? "" : r.output, 8))].filter(Boolean);
-  rec.result = { action, ok, timedOut: r.timedOut, details, at: Date.now() };
-  if (ok && out?.restartClaude) {
+  const unchanged = action !== "repair" && directMovedNothing(out);
+  rec.result = { action, ok, timedOut: r.timedOut, ...(unchanged ? { unchanged: true as const } : {}), details, at: Date.now() };
+  if (ok && out?.restartClaude && !unchanged) {
     // A Claude that is not running picks the change up when it next starts: nothing to ask for.
     restartOwedSince = Date.now();
     rec.restartClaude = restartStillOwed(restartOwedSince - 1, await claudeStartedAt());

@@ -1167,6 +1167,8 @@ function connButton(id, cls) {
 }
 function connResultText(r) {
   if (r.timedOut) return t("conn.res.timeout");
+  // It ran but moved nothing (no snapshot to restore): the CLI's own sentence, not "switched".
+  if (r.unchanged && r.details && r.details[0]) return r.details[0];
   const keys = {
     "repair": r.ok ? "conn.res.repairOk" : "conn.res.repairFail",
     "direct-on": r.ok ? "conn.res.directOnOk" : "conn.res.fail",
@@ -1280,8 +1282,8 @@ function renderConnection() {
 }
 
 if (APP) {
-  APP.onState((next) => { shellState = next; renderConnection(); applyOffline(); });
-  void APP.state().then((next) => { shellState = next; renderConnection(); applyOffline(); });
+  APP.onState((next) => { shellState = next; renderConnection(); renderDirect(); applyOffline(); });
+  void APP.state().then((next) => { shellState = next; renderConnection(); renderDirect(); applyOffline(); });
 }
 
 const QUOTA_VIEW_STORE = "clauderipple_quota_remaining";
@@ -2334,8 +2336,11 @@ function renderDirect() {
   });
   $("#client-direct-actions").replaceChildren(...(mode === "direct" ? [button(false, true)] : mode === "mixed" ? [button(false, true), button(true, false)] : [button(true, false)]));
   const footer = $("#client-direct-footer");
-  footer.hidden = !directSwitched;
-  footer.textContent = directSwitched ? `${t("conn.restartTitle")} ${t("conn.restartBody")} ${t("conn.restartYours")}` : "";
+  // In the app the tray owns "Claude must be reopened" (it clears when Claude restarts), so the
+  // card and the connection panel show one state; in a browser only this page knows.
+  const owed = APP ? Boolean(shellState && shellState.restartClaude) : directSwitched;
+  footer.hidden = !owed;
+  footer.textContent = owed ? `${t("conn.restartTitle")} ${t("conn.restartBody")} ${t("conn.restartYours")}` : "";
 }
 async function switchDirect(direct) {
   if (directBusy) return;
@@ -2344,6 +2349,18 @@ async function switchDirect(direct) {
   directBusy = true;
   renderDirect();
   try {
+    if (APP) {
+      // Through the app, like the connection panel: it records that Claude is owed a reopening and
+      // still works with the router down. The result also shows as a toast, since the panel lives on another page.
+      const askedAt = Date.now();
+      await connRun(direct ? APP.directOn : APP.directOff);
+      // Only this click's result: a busy app ignores the click and a failed call leaves the last
+      // result in place, and either must not pop an old toast.
+      const r = shellState && shellState.result;
+      const action = direct ? "direct-on" : "direct-off";
+      if (r && r.action === action && typeof r.at === "number" && r.at >= askedAt) toast(connResultText(r), !r.ok || Boolean(r.timedOut));
+      return;
+    }
     const reply = await api("/api/direct", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
     if (reply && reply.changed === false) {
       // It ran, but Claude was not touched (nothing to switch): say that, not that it switched.
