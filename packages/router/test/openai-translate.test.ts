@@ -839,3 +839,33 @@ test("a Chat tool call cut by the output limit is not handed over as a tool_use,
   assert.equal(responses.stopReason, "max_tokens");
   assert.deepEqual(responses.message().content, []);
 });
+
+// Reported against Mistral's `deepseek-v4-1-flash-1017` with `reasoning_effort` set: `delta.content`
+// arrives as a list of parts, and the chunk where thinking ends can also carry the first words of the
+// answer. The mapper read only string content, so those words ("Oui,") were dropped.
+test("chat SSE mapper reads text parts of a list-form delta.content", () => {
+  const mapper = new OpenAiStreamMapper("deepseek-v4-1-flash-1017");
+  const records = [
+    { id: "c1", choices: [{ delta: { content: [{ type: "thinking", thinking: [{ type: "text", text: "We need" }], closed: true }] }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: { content: [{ type: "thinking", thinking: [{ type: "text", text: "." }], closed: true }, { type: "text", text: "Oui," }] }, finish_reason: null }] },
+    { id: "c1", choices: [{ delta: { content: " je suis là." }, finish_reason: "stop" }] },
+  ];
+  const events = records.flatMap((record) => mapper.feed(record, "chat"));
+  const text = events.filter((e) => (e.data.delta as { type?: string })?.type === "text_delta").map((e) => (e.data.delta as { text: string }).text);
+  assert.deepEqual(text, ["Oui,", " je suis là."]);
+  // Thinking parts are not the answer and are not relayed as thinking either (replay is unchanged).
+  assert.deepEqual(mapper.message().content, [{ type: "text", text: "Oui, je suis là." }]);
+});
+
+test("chat SSE mapper joins several text parts and skips parts that carry no text", () => {
+  const mapper = new OpenAiStreamMapper("m");
+  const delta = { content: [{ type: "text", text: "a" }, { type: "image_url", image_url: "x" }, null, { type: "text" }, { type: "text", text: 7 }, { type: "text", text: "b" }] };
+  mapper.feed({ id: "c1", choices: [{ delta, finish_reason: "stop" }] }, "chat");
+  assert.deepEqual(mapper.message().content, [{ type: "text", text: "ab" }]);
+});
+
+test("a list-form delta.content with no text part opens no block", () => {
+  const mapper = new OpenAiStreamMapper("m");
+  const events = mapper.feed({ id: "c1", choices: [{ delta: { content: [{ type: "thinking", thinking: [] }] }, finish_reason: null }] }, "chat");
+  assert.equal(events.filter((e) => e.event === "content_block_start").length, 0);
+});

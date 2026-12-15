@@ -2658,7 +2658,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         sendJson(res, result.status, result.body);
         return;
       }
-      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end" || pathname === "/api/mod/worker-jobs/delivered") {
+      if (pathname === "/api/mod/worker-jobs" || pathname === "/api/mod/worker-jobs/claim" || pathname === "/api/mod/worker-jobs/result" || pathname === "/api/mod/worker-jobs/end" || pathname === "/api/mod/worker-jobs/delivered" || pathname === "/api/mod/worker-jobs/stopped") {
         // Antigravity main-session worker delegation: the mod polls queued worker jobs for its
         // session, claims each before spawning `$.agent.spawn`, and posts the consumed report back.
         res.setHeader("cache-control", "no-store");
@@ -2696,6 +2696,21 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 200, { marked: bridge.queued(raw.session, jobs) });
           return;
         }
+        if (pathname === "/api/mod/worker-jobs/stopped") {
+          // The mod's word of whether its `TaskStop` ended the Claude Code agent of a launched worker agy asked to stop
+          // (a poll's `stopAgents`). Only an agent it ended is stopped, and only then are its reports not told to agy
+          // (workers.ts `stopOutcome`); one it could not end stays running and agy may ask again.
+          if (method !== "POST") { sendJson(res, 405, { error: "method not allowed" }); return; }
+          let raw: { session?: unknown; agentId?: unknown; ended?: unknown } | undefined;
+          try { raw = JSON.parse((await readBody(req, 4096, new Error("worker job body too large"))).toString("utf8")) as typeof raw; }
+          catch { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          if (!sessionOk(raw?.session) || typeof raw.agentId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(raw.agentId) || typeof raw.ended !== "boolean") { sendJson(res, 400, { error: "invalid worker job request" }); return; }
+          const outcome = bridge.stopOutcome(raw.session, raw.agentId, raw.ended);
+          if (outcome === "failed") deps.log.info(`agy workers: session ${raw.session.slice(0, 8)} could not end the agent of a worker agy asked to stop; it is not stopped`);
+          else if (outcome === "stopped") deps.log.info(`agy workers: session ${raw.session.slice(0, 8)} ended the agent of a worker agy stopped`);
+          sendJson(res, 200, { outcome });
+          return;
+        }
         if (pathname === "/api/mod/worker-jobs") {
           if (method !== "GET") { sendJson(res, 405, { error: "method not allowed" }); return; }
           const params = new URL(url, "http://127.0.0.1").searchParams;
@@ -2727,7 +2742,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           // one it no longer holds is offered again. Unreadable items are skipped, never a refused poll.
           const heldRaw = params.get("queued");
           const held = heldRaw === null ? undefined : heldRaw.split(",").filter((id) => jobIdOk(id)).slice(0, 64);
-          const polled = bridge.poll(session, activeIds, marks, agents, held);
+          // What the mod says it can do (`caps=<name>,…`): a mod that predates a capability says nothing of it.
+          const caps = (params.get("caps") ?? "").split(",").filter((cap) => /^[a-z][a-z-]{0,31}$/.test(cap)).slice(0, 8);
+          const polled = bridge.poll(session, activeIds, marks, agents, held, caps);
           // agy's own subagents of this session, where the provider allows them (native-subagents.ts).
           sendJson(res, 200, bridge.native.has(session) ? { ...polled, native: bridge.native.list(session) } : polled);
           return;
@@ -2766,7 +2783,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           ...(agentId ? { agentId } : {}),
           ...(model ? { model } : {}),
         }, { ...(followUp !== undefined ? { followUp } : {}), ...(v.interim === true ? { interim: true } : {}), ...(Number.isSafeInteger(v.interimSeq) && (v.interimSeq as number) > 0 ? { interimSeq: v.interimSeq as number } : {}) });
-        sendJson(res, accepted ? 200 : 409, { ok: accepted });
+        // A refusal for a job agy stopped says so (`stopped`): the worker reported before the mod's poll told it to
+        // stop, and the mod then swallows that worker's later reports too (workers.ts `wasStopped`).
+        sendJson(res, accepted ? 200 : 409, accepted ? { ok: true } : { ok: false, ...(bridge.wasStopped(v.jobId, v.session) ? { stopped: true } : {}) });
         return;
       }
       if (pathname.startsWith("/api/phone/")) {
@@ -2929,7 +2948,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         try { parsed = JSON.parse(bytes.toString("utf8")); }
         catch { throw new ModSettingsInputError("invalid JSON"); }
         validateSettingsSchema(parsed);
-        const body = parsed as { settings?: unknown; compactAt?: unknown };
+        const body = parsed as { settings?: unknown; compactAt?: unknown; resetLanguage?: unknown };
         // The compaction point lives in Claude Code's own settings.json, not the mod's store: a
         // dashboard save writes the same key `/autocompact` does, or removes it for the default.
         if (body && typeof body === "object" && body.compactAt !== undefined) {
@@ -2940,8 +2959,9 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         if (body && typeof body === "object" && body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
           // Checked before normalizing, which would drop a credential field the check is there to refuse.
           validateSettings(body.settings);
-          // Normalizing fills a missing `idleCompact` or `bandLimits` with the default; an older mod's
-          // save leaves it out, and writeModSettings keeps the stored value only while the key stays absent.
+          // Keep omitted fields omitted so the store can preserve them for older writers.
+          // Do not turn an invalid or omitted language into a deliberate reset by normalizing it.
+          if (body.settings.language !== "auto") delete body.resetLanguage;
           const absent = KEPT_WHEN_ABSENT.filter(key => !Object.hasOwn(body.settings as object, key));
           const normalized: Partial<Settings> = await withFilledLadder(deps, scores, normalizeSettings(body.settings));
           for (const key of absent) delete normalized[key];

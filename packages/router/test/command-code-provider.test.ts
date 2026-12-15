@@ -195,13 +195,16 @@ send({ type: "result", subtype: "success", stopReason: "end_turn", finalText: "o
 
 test("Command Code CLI: mid-stream drop emits overloaded_error (529), supports cacheWriteTokens and stop_sequences", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "clauderipple-command-code-stream-"));
-  const cli = join(dir, "commandcode");
+  // Windows runs npm's `.cmd` launcher, which cannot pass fd 3: the payload is a file named in the environment.
+  const script = join(dir, process.platform === "win32" ? "commandcode.cjs" : "commandcode");
+  const cli = process.platform === "win32" ? join(dir, "commandcode.cmd") : script;
   const modeFile = join(dir, "mode");
   t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(cli, `#!${process.execPath}
+  if (process.platform === "win32") await writeFile(cli, `@"${process.execPath}" "${script}" %*\r\n`);
+  await writeFile(script, `#!${process.execPath}
 const { readFileSync } = require("node:fs");
-JSON.parse(readFileSync(3, "utf8"));
-const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+JSON.parse(readFileSync(process.env.CLAUDERIPPLE_COMMAND_CODE_INPUT || 3, "utf8"));
+const mode =readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
 const model = process.argv[process.argv.indexOf("--model") + 1];
 const send = (d) => process.stdout.write(JSON.stringify(d) + "\\n");
 const ev = (type, data) => send({ type: "event", event: { type, ...data } });

@@ -22,8 +22,11 @@ export const APPROVAL_FRESH_MS = 8_000;
 const SETTLED_KEEP_MS = 120_000;
 
 export type ApprovalState = "pending" | "answered" | "local" | "expired";
-/** What the hook returns to the engine: the phone's decision, with the always-allow updates it may add. */
-export type ApprovalAnswer = { behavior: "allow"; updates?: unknown[] } | { behavior: "deny"; message: string };
+/**
+ * What the hook returns to the engine: the phone's decision, with the always-allow updates it may add, and for a
+ * question the person's `answers` (each question's text to the option picked or the words typed).
+ */
+export type ApprovalAnswer = { behavior: "allow"; updates?: unknown[]; answers?: Record<string, string> } | { behavior: "deny"; message: string };
 
 export interface Approval {
   askId: string;

@@ -18,7 +18,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { APP_VIEW, LEGACY_LAST_SEQ, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { APP_VIEW, LEGACY_LAST_SEQ, ATTACHMENT_CAP, ATTACHMENT_COUNT, INLINE_CAP, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -329,6 +329,22 @@ function bridgeRequest(tool: string, input: Record<string, unknown>): { requestK
   if (tool === "ExitPlanMode") return { requestKind: "plan" };
   if (tool !== "AskUserQuestion") return { requestKind: "tool" };
   try { return { requestKind: "question", questions: questionInputs(input) }; } catch { return { requestKind: "tool" }; }
+}
+
+/** Room for a card's text in one event line (64 KiB), less what the event's other fields take. */
+const CARD_BYTES = 60 * 1024;
+
+/**
+ * Whether a question's or a plan's card reaches the phone whole. The event log keeps a string over INLINE_CAP
+ * characters as a blob (the web client shows only its preview) and cuts any field that still makes the line too
+ * long in bytes, which Korean text reaches at about a third of INLINE_CAP. Other tools are not asked here.
+ */
+function wholeOnPhone(tool: string, input: Record<string, unknown>, cwd: string): boolean {
+  if (tool !== "AskUserQuestion" && tool !== "ExitPlanMode") return true;
+  const detail = permissionDetail(tool, input, cwd);
+  if (detail.length > INLINE_CAP) return false;
+  const { questions } = bridgeRequest(tool, input);
+  return Buffer.byteLength(JSON.stringify({ input: detail, questions, summary: summarize(tool, input, cwd) })) <= CARD_BYTES;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -3668,12 +3684,20 @@ export class Sessions {
    * (bridged, host-run, unknown): `local`, and the Claude app's own dialog answers. Never a hold the
    * host cannot end.
    */
-  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local" }> {
+  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local"; answers?: true }> {
     this.sweepApprovals();
+    // A held question or plan says this host takes its answer: a mod that holds those for the phone waits for that word
+    // (an older host holds them as a plain tool card it cannot answer, and the mod leaves them to the Mac's dialog).
+    const holding = (tool: string): { state: "hold"; answers?: true } => ({ state: "hold", ...(tool === "AskUserQuestion" || tool === "ExitPlanMode" ? { answers: true as const } : {}) });
     const known = this.approvals.get(req.askId);
-    if (known) return { state: known.recordId && known.state === "pending" ? "hold" : "local" };
+    if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
     const phoneId = this.recordForCli(req.session)?.id ?? req.session;
     if (!this.appModSession(phoneId, req.session)) return { state: "local" };
+    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
+    // A question or plan the phone could only show cut short is the Mac's to answer: approving it would approve or
+    // answer more than the card showed (red-team 2026-12-15). Refused before an ask is opened, as before these were
+    // held at all: with no ask, the session's waiting still alerts the phone, and no notice is left to go stale.
+    if (!wholeOnPhone(req.tool, req.input, cwd)) return { state: "local" };
     // Opened before the await: a second start for the same ask finds it and never opens a second hold.
     this.approvals.open({ askId: req.askId, phoneId, desktopId: req.session, tool: req.tool });
     const away = this.opts.away ? await this.opts.away() : false;
@@ -3681,7 +3705,6 @@ export class Sessions {
       this.approvalAtMac(req.askId, phoneId);
       return { state: "local" };
     }
-    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
     const updates = alwaysUpdates(req.tool, req.suggestions);
     const summary = summarize(req.tool, req.input, cwd);
     let held: ReturnType<PermissionQueue["request"]>;
@@ -3696,12 +3719,16 @@ export class Sessions {
     this.approvals.attach(req.askId, record.id);
     // An always the phone can offer must say what it adds: a mode update is named, so nothing is offered blank.
     const always = alwaysSummary(updates);
+    // The card the phone can answer, as the bridge and host paths make it: a question with its options, a plan to
+    // approve, or a plain tool approval (a question input the phone cannot draw stays one: the phone can decline it, and
+    // the Mac's dialog is still there to answer it).
+    const card = bridgeRequest(req.tool, req.input);
     this.approvalEvent(req.askId, phoneId, { kind: "permission", id: record.id, tool: req.tool, title: req.title, summary, input: permissionDetail(req.tool, req.input, cwd), canAlways: always !== "",
       ...(always ? { alwaysAllow: { scope: "session" as const, summary: always } } : {}),
-      requestKind: req.tool === "ExitPlanMode" ? "plan" : "tool" });
+      requestKind: card.requestKind, ...(card.questions ? { questions: card.questions } : {}) });
     this.opts.onSessions();
     void decision.then(answer => this.approvalDecided(req.askId, record.id, updates, answer));
-    return { state: "hold" };
+    return holding(req.tool);
   }
 
   /** The Mac owns the answer: the phone shows the session waiting, with a notice, and no card. */
@@ -3712,7 +3739,7 @@ export class Sessions {
   }
 
   /** The phone's decision (or the record's end) reaches the hook's next poll: one winner, the first to settle. */
-  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string }): void {
+  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string; answers?: Record<string, string> }): void {
     this.permissionRules.delete(recordId);
     const ask = this.approvals.get(askId);
     if (!ask || ask.state !== "pending") return;
@@ -3723,7 +3750,7 @@ export class Sessions {
       return;
     }
     const result: ApprovalAnswer = answer.decision === "deny" ? { behavior: "deny", message: answer.reason ?? APPROVAL_DENIED }
-      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow" };
+      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow", ...(answer.answers ? { answers: answer.answers } : {}) };
     this.approvals.settle(askId, "answered", { answer: result });
     this.approvalEvent(askId, ask.phoneId, { kind: "permission_decided", id: recordId, decision: answer.decision, ...(answer.decision === "allow_always" ? { ruleStatus: "sent" as const } : {}), ...(answer.reason ? { reason: answer.reason } : {}) });
     this.opts.onSessions();
@@ -5174,9 +5201,11 @@ export class Sessions {
     if (!p || p.session !== id || p.state !== "pending") return false;
     // A hold whose hook stopped polling for the freshness window is the Mac's: the hook may already have
     // opened the dialog, so the phone's answer is refused and its card closes as the Mac's.
-    const fenced = this.approvals.active(p.session).find(ask => ask.recordId === permId && this.approvals.fenced(ask.askId));
-    if (fenced) { this.settleAtMac(fenced.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
-    if (p.tool === "ExitPlanMode" && decision !== "deny") return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
+    const held = this.approvals.active(p.session).find(ask => ask.recordId === permId);
+    if (held && this.approvals.fenced(held.askId)) { this.settleAtMac(held.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
+    // A plan the Claude app asked the mod to hold is the app's to carry out: the engine leaves plan mode when the hook
+    // allows it. This host runs no writer for that session, so there is no mode of its own to change.
+    if (p.tool === "ExitPlanMode" && decision !== "deny" && !held) return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
     if (p.tool === "AskUserQuestion" && decision !== "deny") {
       const questions = questionInputs(object(p.input) ?? {});
       if (!answers || !questions.length || questions.some(q => typeof answers[q.question] !== "string" || !answers[q.question]!.trim())) throw new Error("Answer every question before submitting.");

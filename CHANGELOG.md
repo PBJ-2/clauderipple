@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.12.86 — 2026-12-15
+
+### Fixed
+
+- **The mod loads again on Claude Code 2.1.345.** That version refuses to load a hooks module
+  that reads an environment variable by a name held in a variable, and the mod's language
+  fallback did. Every session started on 2.1.345 ran without the mod: no worker routing, no phone
+  link, and no permission-mode report, so Gemini asked before every command even in a session
+  opened with permissions bypassed. Each locale variable is now read by its own name. Sessions
+  already open keep running; a session started after updating loads the mod.
+
+## 0.12.85 — 2026-12-15
+
+### Added
+
+- **French.** The dashboard, the tray and the status band speak French (#185, thanks
+  @RedBoardDev).
+- **Gemini can stop the workers it started.** The Antigravity agent gets a `stop_workers` tool.
+  A worker is stopped at once when the bridge runs it; a Claude Code background agent is ended by
+  the mod, and its report is dropped only once the mod confirms it ended. A Claude session still
+  running an older mod is told plainly that it cannot stop it until the session restarts, and the
+  report still comes.
+
+### Fixed
+
+- **Questions and plans can be answered from the phone in a Claude app session without Remote
+  Control.** The phone showed such a question as a running tool with its raw input and no way to
+  answer, so it had to be answered on the computer (iOS and Android). When you are away from the
+  computer, the question now arrives as a card with its options, and a plan as a plan to approve;
+  the answer goes back to Claude. A question or plan too long for the phone to show whole stays on
+  the computer. The installed phone app needs no update.
+- **Mistral's list-form streamed text is relayed** (#206, thanks @kolinabir).
+- **agy's links on Windows.** A folder opened by its short Windows name (`RUNNER~1`) is
+  recognised by its long name too, so Gemini's own files link relative to the session again.
+
+### Changed
+
+- **The dashboard warns when Auto mode checks follow a routed Claude model.** With the classifier
+  left on Claude Code's default, its checks request Sonnet 5 and follow that model's routing, so a
+  mapping or a provider's model list that sends Sonnet 5 elsewhere sends every check there too,
+  with the full session context. The Models tab, the model mapping page and the classifier setting
+  now say so (#190).
+
 ## 0.12.84 — 2026-12-11
 
 ### Fixed

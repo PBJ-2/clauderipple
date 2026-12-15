@@ -5,7 +5,6 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AgyPool,
   AntigravityAgentAdapter,
@@ -27,15 +26,12 @@ import { startAdmin } from "../src/admin.ts";
 import { DEFAULTS, type ProviderModel } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
 import { RequestLog } from "../src/requestlog.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-wk-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let counter = 0;
 let state = "";
@@ -325,7 +321,7 @@ test("AntigravityAgentAdapter delegates single + parallel workers across warm tu
     const t1 = await serve(adapter, makeRequest(dir, "delegate worker"), { who: { session: "s-main" } });
     assert.equal(t1.outcome.status, 200);
     // `wait_workers` is no longer offered (2026-12-11): agy ends its turn and hears reports as messages.
-    assert.match(t1.text, /tools=delegate_worker,delegate_workers /);
+    assert.match(t1.text, /tools=delegate_worker,delegate_workers,stop_workers /);
     assert.match(t1.text, /REPORT\(Review patch\|standard\|review\)/);
 
     // Turn 2: warm session reuse -> delegate_workers runs 2 jobs concurrently in one poll batch
@@ -949,7 +945,7 @@ test("openWorkerMcp returns running job_ids at waitMs; a legacy wait_workers ans
 
     // `wait_workers` is no longer listed (agy held its turn open on it: router.log 12-11 09:37:32/09:38:03).
     const listed = await rpc("tools/list");
-    assert.deepEqual((listed.result as unknown as { tools: { name: string }[] }).tools.map((t) => t.name), ["delegate_worker", "delegate_workers"]);
+    assert.deepEqual((listed.result as unknown as { tools: { name: string }[] }).tools.map((t) => t.name), ["delegate_worker", "delegate_workers", "stop_workers"]);
     // 2. A session that still calls it gets the state at once, told to end its turn: nothing waits.
     const t0 = Date.now();
     const early = await rpc("tools/call", { name: "wait_workers", arguments: { job_ids: [jobId] } });
@@ -1332,6 +1328,352 @@ test("an interim report keeps the text with the highest sequence: an older one a
     void promise;
     life.abort();
   } finally {
+    bridge.close();
+  }
+});
+
+test("stop_workers (2026-12-14): stops a queued or running worker of this session at once, tells agy no report, and the mod's next poll lists it cancelled", async () => {
+  const bridge = new WorkerBridge();
+  const mcp = await openWorkerMcp({ bridge, session: "s-stop", cwd: "/work" });
+  const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return r.json() as Promise<{ result?: { content?: { text: string }[]; isError?: boolean }; error?: { code: number; message: string } }>;
+  };
+  const stop = (job_ids: unknown) => rpc("tools/call", { name: "stop_workers", arguments: { job_ids } });
+  try {
+    const listed = (await rpc("tools/list")).result as unknown as { tools: { name: string; description: string }[] };
+    const tool = listed.tools.find((t) => t.name === "stop_workers");
+    assert.ok(tool);
+    assert.match(tool.description, /report does not come/);
+    assert.match(String((await rpc("initialize")).result && JSON.stringify((await rpc("initialize")).result)), /stop_workers/);
+
+    const life = bridge.sessionSignal("s-stop");
+    const { jobId: running } = bridge.start("s-stop", { description: "Run", task: "x" }, life);
+    const { jobId: queued } = bridge.start("s-stop", { description: "Queue", task: "y" }, life);
+    const { jobId: finished } = bridge.start("s-stop", { description: "Fin", task: "z" }, life);
+    const { jobId: other } = bridge.start("s-other", { description: "Other", task: "o" }, bridge.sessionSignal("s-other"));
+    assert.equal(bridge.claim(running, "s-stop", { agentId: "a-run" }), "claimed");
+    assert.equal(bridge.claim(finished, "s-stop"), "claimed");
+    bridge.complete(finished, "s-stop", { ok: true, status: "completed", text: "ok" });
+    bridge.delivered("s-stop", [finished]);
+
+    const t0 = Date.now();
+    const answer = await stop([running, queued, finished, other, "wk_0000000000000000", running]);
+    assert.ok(Date.now() - t0 < 100, "answers at once");
+    assert.equal(answer.result?.isError, false);
+    const lines = (answer.result?.content?.[0]?.text ?? "").split("\n");
+    assert.equal(lines.length, 5, "a repeated id is told once");
+    assert.match(lines[0]!, new RegExp(`${running}: stopped`));
+    assert.match(lines[1]!, new RegExp(`${queued}: stopped`));
+    assert.match(lines[2]!, new RegExp(`${finished}: already finished \\(completed\\)`));
+    assert.match(lines[3]!, new RegExp(`${other}: not found`));
+    assert.match(lines[4]!, /wk_0000000000000000: not found/);
+
+    // The other session's job is untouched; the stopped ones are told to the mod and settled cancelled.
+    assert.equal(bridge.hasInflight("s-other"), true);
+    assert.equal(bridge.hasInflight("s-stop"), false);
+    const polled = bridge.poll("s-stop", [running, queued]);
+    assert.deepEqual([...polled.cancelled].sort(), [running, queued].sort());
+    // No report or notice of a stop agy asked for ever comes to agy.
+    assert.equal(polled.deliver, undefined);
+    assert.equal(polled.waiting, undefined);
+    // The worker's late report is refused, and stays unheard.
+    assert.equal(bridge.complete(running, "s-stop", { ok: true, status: "completed", text: "late", agentId: "a-run" }), false);
+    assert.equal(bridge.poll("s-stop").deliver, undefined);
+    const again = await stop([running]);
+    assert.match(again.result?.content?.[0]?.text ?? "", /already finished \(cancelled\)/);
+
+    // Bad input.
+    for (const bad of [undefined, [], "wk_x", [""], [1], Array.from({ length: 9 }, (_, i) => `wk_${i}`)]) {
+      const r = await stop(bad);
+      assert.equal(r.error?.code, -32602, JSON.stringify(bad));
+    }
+  } finally {
+    await mcp.close();
+    bridge.close();
+  }
+});
+
+// ---- stop_workers, red-team 2026-12-14 (rounds 1 and 2): launched workers, stops kept over a restart, stops confirmed before reports are dropped ----
+
+const CAN_STOP = ["stop-agents"];
+/** The mod's poll as a mod that can end launched agents makes it (`caps=stop-agents`). */
+const pollAs = (bridge: WorkerBridge, session: string, caps: readonly string[] = CAN_STOP) => bridge.poll(session, [], new Map(), new Map(), undefined, caps);
+/** A notification of a launched worker, as the transcript names it to the bridge (`NotifiedWorker`). */
+const noteOf = (noteId: string, ids: { taskId?: string; toolUseId?: string }) => ({ noteId, ...ids });
+
+test("stop_workers on a worker started as a Claude Code agent: answered 'stop requested', never 'stopped'; its agent is named to the mod; its reports are told until the mod says its TaskStop ended it, and only the ones after that are dropped (round 2)", async () => {
+  const bridge = new WorkerBridge({ cancelRetentionMs: 150 });
+  const mcp = await openWorkerMcp({ bridge, session: "s-launch", cwd: "/work" });
+  const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return r.json() as Promise<{ result?: { content?: { text: string }[]; isError?: boolean } }>;
+  };
+  const stop = async (job_ids: string[]) => ((await rpc("tools/call", { name: "stop_workers", arguments: { job_ids } })).result?.content?.[0]?.text ?? "").split("\n");
+  try {
+    bridge.noteLaunch("s-launch", "toolu_agyw_aaaa", "wk_aaaaaaaaaaaaaaaa", "Known");
+    bridge.noteLaunchAgent("toolu_agyw_aaaa", "aKnown0000000001");
+    bridge.noteLaunch("s-other", "toolu_agyw_bbbb", "wk_bbbbbbbbbbbbbbbb", "Other");
+    bridge.noteLaunchAgent("toolu_agyw_bbbb", "aOther0000000001");
+    assert.equal(pollAs(bridge, "s-launch").stopAgents, undefined, "nothing to stop before a stop");
+    pollAs(bridge, "s-other");
+
+    // A report agy has seen before the stop (the worker paused with background work of its own).
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("aKnown0000000001:early", { taskId: "aKnown0000000001", toolUseId: "toolu_agyw_aaaa" }))?.stopped, undefined);
+
+    const lines = await stop(["wk_aaaaaaaaaaaaaaaa", "wk_bbbbbbbbbbbbbbbb"]);
+    assert.equal(lines[0], "wk_aaaaaaaaaaaaaaaa: stop requested; the app is ending this worker. Once it has, its report will not come. If the worker had already finished, its report still comes.");
+    assert.doesNotMatch(lines[0]!, /: stopped/);
+    assert.match(lines[1]!, /^wk_bbbbbbbbbbbbbbbb: not found/);
+    assert.deepEqual(pollAs(bridge, "s-launch").stopAgents, ["aKnown0000000001"]);
+    assert.equal(pollAs(bridge, "s-other").stopAgents, undefined, "another session's agent is never named");
+
+    // Asked, not confirmed: nothing is dropped (the mod may not end it), whether by the call or by the agent id.
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("n-unconfirmed", { toolUseId: "toolu_agyw_aaaa" }))?.stopped, undefined);
+    assert.equal(bridge.stopOutcome("s-other", "aKnown0000000001", true), "unknown", "another session's word never counts");
+    assert.equal((await stop(["wk_aaaaaaaaaaaaaaaa"]))[0], lines[0], "asked again: still a request");
+
+    // The mod says its TaskStop ended the agent: stopped, no longer listed, and what comes after is dropped.
+    assert.equal(bridge.stopOutcome("s-launch", "aKnown0000000001", true), "stopped");
+    assert.equal(pollAs(bridge, "s-launch").stopAgents, undefined);
+    assert.equal((await stop(["wk_aaaaaaaaaaaaaaaa"]))[0], "wk_aaaaaaaaaaaaaaaa: stopped. Its report will not come.");
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("n-after", { toolUseId: "toolu_agyw_aaaa" }))?.stopped, true);
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("n-after2", { taskId: "aKnown0000000001" }))?.stopped, true);
+    assert.equal(bridge.launchedWorker("s-other", noteOf("n-after", { toolUseId: "toolu_agyw_bbbb" }))?.stopped, undefined);
+    // What agy could already have (read before the stop was confirmed) stays its own, in a replay or a compaction.
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("aKnown0000000001:early", { taskId: "aKnown0000000001" }))?.stopped, undefined);
+    assert.equal(bridge.launchedWorker("s-launch", noteOf("n-unconfirmed", { toolUseId: "toolu_agyw_aaaa" }))?.stopped, undefined);
+  } finally {
+    await mcp.close();
+    bridge.close();
+  }
+});
+
+test("a stop the mod never answers lapses with its listing window, and asking again renews it (round 2)", async () => {
+  const bridge = new WorkerBridge({ cancelRetentionMs: 60 });
+  try {
+    bridge.noteLaunch("s-lapse", "toolu_agyw_cccc", "wk_cccccccccccccccc", "Lapse");
+    bridge.noteLaunchAgent("toolu_agyw_cccc", "aLapse0000000001");
+    pollAs(bridge, "s-lapse");
+    assert.deepEqual(bridge.stop("s-lapse", "wk_cccccccccccccccc"), { kind: "requested", named: true });
+    assert.deepEqual(pollAs(bridge, "s-lapse").stopAgents, ["aLapse0000000001"]);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(pollAs(bridge, "s-lapse").stopAgents, undefined, "listed for the window, then dropped");
+    assert.equal(bridge.launchedWorker("s-lapse", noteOf("n1", { taskId: "aLapse0000000001" }))?.stopped, undefined, "never confirmed, never dropped");
+    assert.deepEqual(bridge.stop("s-lapse", "wk_cccccccccccccccc"), { kind: "requested", named: true });
+    assert.deepEqual(pollAs(bridge, "s-lapse").stopAgents, ["aLapse0000000001"], "asked again: listed again");
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a session whose mod does not announce stop-agents (an older one, kept by a running Claude session) cannot stop a launched worker: agy is told so, nothing changes, the reports still come (round 2)", async () => {
+  const bridge = new WorkerBridge();
+  const mcp = await openWorkerMcp({ bridge, session: "s-old", cwd: "/work" });
+  const rpc = async (params: Record<string, unknown>) => {
+    const r = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }) });
+    return ((await r.json()) as { result?: { content?: { text: string }[] } }).result?.content?.[0]?.text ?? "";
+  };
+  try {
+    bridge.noteLaunch("s-old", "toolu_agyw_dddd", "wk_dddddddddddddddd", "Old");
+    bridge.noteLaunchAgent("toolu_agyw_dddd", "aOld000000000001");
+    // The older mod polls with no `caps`.
+    bridge.poll("s-old");
+    const said = await rpc({ name: "stop_workers", arguments: { job_ids: ["wk_dddddddddddddddd"] } });
+    assert.equal(said, "wk_dddddddddddddddd: not stopped. This Claude session's ClaudeRipple mod cannot stop it until the Claude session is restarted. The worker keeps running and its report will still come to you.");
+    assert.equal(bridge.poll("s-old").stopAgents, undefined, "no agent named: the old mod would ignore it");
+    assert.equal(bridge.launchedWorker("s-old", noteOf("n1", { toolUseId: "toolu_agyw_dddd" }))?.stopped, undefined, "its reports are not dropped");
+    // The mod's word of an outcome it never asked for changes nothing either.
+    assert.equal(bridge.launchedWorker("s-old", noteOf("n2", { taskId: "aOld000000000001" }))?.stopped, undefined);
+    // A session whose mod never polled the router: nothing to say it can.
+    bridge.noteLaunch("s-quiet", "toolu_agyw_eeee", "wk_eeeeeeeeeeeeeeee", "Quiet");
+    assert.deepEqual(bridge.stop("s-quiet", "wk_eeeeeeeeeeeeeeee"), { kind: "unsupported" });
+    // A mod that can: the same worker is stopped on request.
+    pollAs(bridge, "s-old");
+    assert.deepEqual(bridge.stop("s-old", "wk_dddddddddddddddd"), { kind: "requested", named: true });
+    // A bridged job is another path (a mod that stops the cancelled ids has always been able to): never "unsupported".
+    const { jobId } = bridge.start("s-old", { description: "Bridged", task: "x" }, bridge.sessionSignal("s-old"));
+    bridge.poll("s-old");
+    assert.deepEqual(bridge.stop("s-old", jobId), { kind: "stopped" });
+  } finally {
+    await mcp.close();
+    bridge.close();
+  }
+});
+
+test("TaskStop that did not end the agent (denied, failed, or the agent had finished): the stop is unmarked, the worker's reports are told, and agy may ask again (round 2)", () => {
+  const bridge = new WorkerBridge();
+  try {
+    bridge.noteLaunch("s-fail", "toolu_agyw_ffff", "wk_ffffffffffffffff", "Fails");
+    bridge.noteLaunchAgent("toolu_agyw_ffff", "aFail00000000001");
+    pollAs(bridge, "s-fail");
+    assert.deepEqual(bridge.stop("s-fail", "wk_ffffffffffffffff"), { kind: "requested", named: true });
+    assert.deepEqual(pollAs(bridge, "s-fail").stopAgents, ["aFail00000000001"]);
+    assert.equal(bridge.stopOutcome("s-fail", "aFail00000000001", false), "failed");
+    assert.equal(pollAs(bridge, "s-fail").stopAgents, undefined, "no longer asked of the mod");
+    assert.equal(bridge.launchedWorker("s-fail", noteOf("n1", { toolUseId: "toolu_agyw_ffff" }))?.stopped, undefined, "its report is told");
+    assert.equal(bridge.launchedWorker("s-fail", noteOf("n2", { taskId: "aFail00000000001" }))?.stopped, undefined);
+    // Never claimed stopped meanwhile: asked again, it is a request again, and the mod may end it this time.
+    assert.deepEqual(bridge.stop("s-fail", "wk_ffffffffffffffff"), { kind: "requested", named: true });
+    assert.deepEqual(pollAs(bridge, "s-fail").stopAgents, ["aFail00000000001"]);
+    assert.equal(bridge.stopOutcome("s-fail", "aFail00000000001", true), "stopped");
+    assert.equal(bridge.stopOutcome("s-fail", "aNobody", false), "unknown");
+    assert.equal(bridge.launchedWorker("s-fail", noteOf("n3", { taskId: "aFail00000000001" }))?.stopped, true);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a worker stopped before Claude Code said which agent it started: the request is armed once the agent id is known, from its launch result or from a notification naming both the call and the agent (compaction before the launch result, round 2)", () => {
+  const bridge = new WorkerBridge();
+  try {
+    pollAs(bridge, "s-late");
+    bridge.noteLaunch("s-late", "toolu_agyw_cccc", "wk_cccccccccccccccc", "Late");
+    assert.deepEqual(bridge.stop("s-late", "wk_cccccccccccccccc"), { kind: "requested", named: false });
+    assert.equal(pollAs(bridge, "s-late").stopAgents, undefined, "no agent to name yet");
+    bridge.noteLaunchAgent("toolu_agyw_cccc", "aLate00000000001");
+    assert.deepEqual(pollAs(bridge, "s-late").stopAgents, ["aLate00000000001"]);
+
+    // The launch result never reached the router (the app compacted first); a notification names the call and the agent.
+    bridge.noteLaunch("s-late", "toolu_agyw_dddd", "wk_dddddddddddddddd", "Compacted");
+    assert.deepEqual(bridge.stop("s-late", "wk_dddddddddddddddd"), { kind: "requested", named: false });
+    assert.deepEqual(pollAs(bridge, "s-late").stopAgents, ["aLate00000000001"], "only the first so far");
+    // The notification itself is told (nothing is confirmed): it is not discarded, and it teaches the agent id.
+    assert.equal(bridge.launchedWorker("s-late", noteOf("n1", { toolUseId: "toolu_agyw_dddd", taskId: "aLate00000000002" }))?.stopped, undefined);
+    assert.deepEqual(pollAs(bridge, "s-late").stopAgents?.sort(), ["aLate00000000001", "aLate00000000002"]);
+    // An id that is no agent id is never learned.
+    bridge.noteLaunch("s-late", "toolu_agyw_eeee", "wk_eeeeeeeeeeeeeeee", "Odd");
+    assert.deepEqual(bridge.stop("s-late", "wk_eeeeeeeeeeeeeeee"), { kind: "requested", named: false });
+    bridge.launchedWorker("s-late", noteOf("n2", { toolUseId: "toolu_agyw_eeee", taskId: "a b/../c" }));
+    assert.equal(pollAs(bridge, "s-late").stopAgents?.length, 2);
+    // A launch Claude Code refused has nothing to stop.
+    bridge.noteLaunch("s-late", "toolu_agyw_ffff", "wk_ffffffffffffffff", "Refused");
+    bridge.forgetLaunch("toolu_agyw_ffff");
+    assert.deepEqual(bridge.stop("s-late", "wk_ffffffffffffffff"), { kind: "missing" });
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a stop accepted before a router restart is still the mod's to take after it: a bridged job's cancelled id, a launched worker's agent, what the mod confirmed and what was read before, within their windows only (round 2)", () => {
+  const file = path.join(root, `restart-${++counter}`, "workers.json");
+  const first = new WorkerBridge({ file });
+  let second: WorkerBridge | undefined;
+  let third: WorkerBridge | undefined;
+  try {
+    const life = first.sessionSignal("s-restart");
+    const { jobId: running } = first.start("s-restart", { description: "Run", task: "x" }, life);
+    const { jobId: queued } = first.start("s-restart", { description: "Queue", task: "y" }, life);
+    assert.equal(first.claim(running, "s-restart", { agentId: "a-run" }), "claimed");
+    first.noteLaunch("s-restart", "toolu_agyw_eeee", "wk_eeeeeeeeeeeeeeee", "Launched");
+    first.noteLaunchAgent("toolu_agyw_eeee", "aLaunch000000001");
+    first.noteLaunch("s-restart", "toolu_agyw_ffff", "wk_ffffffffffffffff", "Done");
+    first.noteLaunchAgent("toolu_agyw_ffff", "aDone000000000001");
+    pollAs(first, "s-restart");
+    first.launchedWorker("s-restart", noteOf("n-before", { taskId: "aDone000000000001" }));
+    assert.deepEqual(first.stop("s-restart", running), { kind: "stopped" });
+    assert.deepEqual(first.stop("s-restart", queued), { kind: "stopped" });
+    assert.deepEqual(first.stop("s-restart", "wk_eeeeeeeeeeeeeeee"), { kind: "requested", named: true });
+    assert.deepEqual(first.stop("s-restart", "wk_ffffffffffffffff"), { kind: "requested", named: true });
+    assert.equal(first.stopOutcome("s-restart", "aDone000000000001", true), "stopped");
+
+    // The router goes down and a new one comes up (the first is closed after the second read the file).
+    second = new WorkerBridge({ file });
+    const polled = second.poll("s-restart", [running, queued]);
+    assert.deepEqual([...polled.cancelled].sort(), [running, queued].sort(), "the mod still hears of the stopped jobs");
+    assert.deepEqual(polled.stopAgents, ["aLaunch000000001"], "the confirmed one is not asked again");
+    assert.equal(polled.deliver, undefined);
+    assert.equal(second.hasInflight("s-restart"), false, "the stopped jobs are not live again");
+    // A new router does not know the mod's capability until the mod's next poll announces it: it asks nothing of an unknown mod.
+    second.noteLaunch("s-restart", "toolu_agyw_gggg", "wk_gggggggggggggggg", "New");
+    assert.deepEqual(second.stop("s-restart", "wk_gggggggggggggggg"), { kind: "unsupported" });
+    pollAs(second, "s-restart");
+    assert.deepEqual(second.stop("s-restart", "wk_gggggggggggggggg"), { kind: "requested", named: false });
+    assert.equal(second.launchedWorker("s-restart", noteOf("n-unconfirmed", { taskId: "aLaunch000000001" }))?.stopped, undefined, "asked, not confirmed: told");
+    assert.equal(second.launchedWorker("s-restart", noteOf("n-after", { taskId: "aDone000000000001" }))?.stopped, true, "confirmed before the restart: dropped");
+    assert.equal(second.launchedWorker("s-restart", noteOf("n-before", { taskId: "aDone000000000001" }))?.stopped, undefined, "read before the stop: stays");
+    assert.equal(second.wasStopped(running, "s-restart"), true, "a bridged job agy stopped is still known as one");
+    assert.equal(second.wasStopped(running, "s-other"), false);
+
+    // A clean shutdown keeps them too.
+    first.close();
+    third = new WorkerBridge({ file });
+    assert.deepEqual([...third.poll("s-restart").cancelled].sort(), [running, queued].sort());
+    assert.equal(third.wasStopped(queued, "s-restart"), true);
+    third.close();
+    third = undefined;
+
+    // Past the retention window the listing is not restored (the mod has had its time); what was stopped stays so.
+    const saved = JSON.parse(fs.readFileSync(file, "utf8")) as { cancelled: { at: number }[]; launched: { stopAt?: number }[] };
+    assert.equal(saved.cancelled.length, 2);
+    for (const item of saved.cancelled) item.at -= 10 * 60_000;
+    for (const item of saved.launched) if (item.stopAt) item.stopAt -= 10 * 60_000;
+    fs.writeFileSync(file, JSON.stringify(saved));
+    const old = new WorkerBridge({ file });
+    const none = old.poll("s-restart");
+    assert.deepEqual(none.cancelled, []);
+    assert.equal(none.stopAgents, undefined);
+    assert.equal(old.launchedWorker("s-restart", noteOf("n-late", { taskId: "aDone000000000001" }))?.stopped, true, "its reports are dropped as long as the worker is known");
+    assert.equal(old.wasStopped(running, "s-restart"), true);
+    old.close();
+  } finally {
+    third?.close();
+    second?.close();
+    first.close();
+  }
+});
+
+test("admin: a report of a bridged job agy stopped is refused with `stopped` (its first, before the mod's poll said so, and its later ones); any other refusal says nothing of it; the poll's caps and the mod's word on a launched agent reach the bridge (round 2)", async () => {
+  const bridge = new WorkerBridge();
+  const admin = await startAdmin({
+    config: () => ({ ...DEFAULTS, admin: { ...DEFAULTS.admin, port: 0 } }),
+    configErrors: () => [],
+    configFile: path.join(home, "config.json"),
+    log,
+    stats: () => ({ inFlight: 0, messagesInFlight: 0, started: Date.now(), completed: 0, failed: 0 }),
+    health: () => 0,
+    version: "0.0.0-test",
+    requests: new RequestLog(path.join(home, "logs", "requests.jsonl")),
+    workerBridge: bridge,
+  });
+  const base = `http://127.0.0.1:${admin.port}/api/mod/worker-jobs`;
+  const post = (route: string, body: unknown) => fetch(`${base}/${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const body = async (r: Response) => ({ status: r.status, json: await r.json() as Record<string, unknown> });
+  try {
+    const { jobId } = bridge.start("s-adm", { description: "Run", task: "x" }, bridge.sessionSignal("s-adm"));
+    bridge.poll("s-adm");
+    assert.equal(bridge.claim(jobId, "s-adm", { agentId: "a-run" }), "claimed");
+    assert.deepEqual(bridge.stop("s-adm", jobId), { kind: "stopped" });
+    // The worker reported before the mod polled: refused as a stopped worker's, so the mod marks its bridge stopped.
+    const report = { jobId, session: "s-adm", ok: true, status: "completed", text: "done", agentId: "a-run" };
+    assert.deepEqual(await body(await post("result", report)), { status: 409, json: { ok: false, stopped: true } });
+    assert.deepEqual(await body(await post("result", { ...report, followUp: 1 })), { status: 409, json: { ok: false, stopped: true } });
+    assert.deepEqual(await body(await post("result", { ...report, session: "s-other" })), { status: 409, json: { ok: false } }, "not another session's");
+    assert.deepEqual(await body(await post("result", { ...report, jobId: "wk_0000000000000000" })), { status: 409, json: { ok: false } }, "an unknown job says nothing of a stop");
+
+    // The poll's caps decide whether a launched worker can be stopped.
+    bridge.noteLaunch("s-adm", "toolu_agyw_aaaa", "wk_aaaaaaaaaaaaaaaa", "Launched");
+    bridge.noteLaunchAgent("toolu_agyw_aaaa", "aAdm000000000001");
+    assert.equal((await fetch(`${base}?session=s-adm`)).status, 200);
+    assert.deepEqual(bridge.stop("s-adm", "wk_aaaaaaaaaaaaaaaa"), { kind: "unsupported" });
+    assert.equal((await fetch(`${base}?session=s-adm&caps=${encodeURIComponent("stop-agents,Bad Cap")}`)).status, 200);
+    assert.deepEqual(bridge.stop("s-adm", "wk_aaaaaaaaaaaaaaaa"), { kind: "requested", named: true });
+    const listed = await (await fetch(`${base}?session=s-adm&caps=stop-agents`)).json() as { stopAgents?: string[] };
+    assert.deepEqual(listed.stopAgents, ["aAdm000000000001"]);
+
+    // The mod's word on its TaskStop.
+    for (const bad of [{}, { session: "s-adm", agentId: "a b", ended: true }, { session: "s-adm", agentId: "aAdm000000000001" }, { session: "s-adm", agentId: "aAdm000000000001", ended: "yes" }]) {
+      assert.equal((await post("stopped", bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.deepEqual(await body(await post("stopped", { session: "s-adm", agentId: "aAdm000000000001", ended: false })), { status: 200, json: { outcome: "failed" } });
+    assert.equal(bridge.poll("s-adm", [], new Map(), new Map(), undefined, CAN_STOP).stopAgents, undefined);
+    assert.deepEqual(bridge.stop("s-adm", "wk_aaaaaaaaaaaaaaaa"), { kind: "requested", named: true });
+    assert.deepEqual(await body(await post("stopped", { session: "s-adm", agentId: "aAdm000000000001", ended: true })), { status: 200, json: { outcome: "stopped" } });
+    assert.deepEqual(bridge.stop("s-adm", "wk_aaaaaaaaaaaaaaaa"), { kind: "stopped" });
+    assert.deepEqual(await body(await post("stopped", { session: "s-adm", agentId: "aNobody", ended: true })), { status: 200, json: { outcome: "unknown" } });
+    assert.equal((await fetch(`${base}/stopped`)).status, 405);
+  } finally {
+    admin.close();
     bridge.close();
   }
 });

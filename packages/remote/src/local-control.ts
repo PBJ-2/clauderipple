@@ -43,7 +43,7 @@ export interface LocalControlOptions {
 
 /** What the mod reports about its own permission asks and /clear runs (see Sessions). */
 export interface ModHost {
-  modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local" }>;
+  modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local"; answers?: true }>;
   /** `sentAt` is when the hook sent the poll (its clock, this host's): the poll is dated by it, never by a later arrival. */
   modApprovalPoll(askId: string, waitMs?: number, sentAt?: number): Promise<unknown>;
   /** The hook is done with its ask. An ask the phone answered first comes back with its answer (the hook applies it). */

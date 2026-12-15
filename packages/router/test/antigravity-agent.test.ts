@@ -7,7 +7,6 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import {
   AgentProgress,
@@ -51,17 +50,17 @@ import { probeAntigravityCli } from "../src/admin.ts";
 import { decide, resolve } from "../src/routing.ts";
 import { syncAgentFiles } from "../src/agents.ts";
 import { ensureGuard, guardDir, guardHooks, NATIVE_SUBAGENT_REFUSAL, NATIVE_SUBAGENT_REFUSAL_SOLO, NATIVE_SUBAGENT_TOOL, soloGuardDir } from "../src/providers/antigravity-cli/guard.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
+import { posixModes } from "../../../test/capabilities.ts";
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-"));
+// The long form of the path, as the router's own real-path calls give it: a Windows runner's temp folder
+// is `C:\Users\RUNNER~1\…` as `os.tmpdir()` says it, and `C:\Users\runneradmin\…` as the folder is.
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-")));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
 // The scripted agent, as an executable `agy`.
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let state = "";
 let home = "";
@@ -112,7 +111,7 @@ type Outcome = Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
 type Served = { status: number; headers: Record<string, string>; text: string; outcome: Outcome };
 
 /** One request through the adapter, over a real HTTP response. */
-async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { effort?: string; who?: AgentRequest; abortAfterMs?: number; model?: string; onResponse?: (res: http.ServerResponse) => void } = {}): Promise<Served> {
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { effort?: string; who?: AgentRequest; abortAfterMs?: number; abortWhen?: () => boolean; abortDelayMs?: number; model?: string; onResponse?: (res: http.ServerResponse) => void } = {}): Promise<Served> {
   let outcome!: Outcome;
   let done!: () => void;
   const handled = new Promise<void>((r) => { done = r; });
@@ -131,6 +130,9 @@ async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unkn
   try {
     const controller = new AbortController();
     if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    // The client leaves once `abortWhen` holds (agy has the prompt), not after a fixed time: starting the
+    // scripted agy takes far longer than a Mac's 100 ms on a Windows runner.
+    if (opts.abortWhen) void until(opts.abortWhen, 15_000).then(() => setTimeout(() => controller.abort(), opts.abortDelayMs ?? 0));
     let status = 0;
     let headers: Record<string, string> = {};
     let text = "";
@@ -1045,7 +1047,7 @@ test("a compaction the bound session holds is written in that session, agy compa
 test("the first message after a compaction that kept nothing keeps its attached files, whoever compacted (red-team 2026-12-11)", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
-  const reference = { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: {"file_path":"${cwd}/notes.md"}\n</system-reminder>` };
+  const reference = { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: ${JSON.stringify({ file_path: `${cwd}/notes.md` })}\n</system-reminder>` };
   try {
     // agy's own compaction of all of it, then the summary joined with the person's message and an @ file.
     const first = await serve(adapter, request(cwd, [user("hello")]));
@@ -1544,7 +1546,8 @@ test("what agy runs carries its turn's id, which the turn reports, so a restart 
   process.env[AGY_TURN_ENV] = "from-the-router-env";
   try {
     const running = serve(adapter, request(cwd, [user("turn env")]));
-    await new Promise((r) => setTimeout(r, 150));
+    // The turn has its id once agy's session is up: a Windows runner takes longer than 150 ms to start the scripted agy.
+    assert.ok(await until(() => adapter.activeTurns().some((one) => one.id !== undefined), 10_000), "the turn is running");
     const [turn] = adapter.activeTurns();
     assert.equal(typeof turn?.id, "string");
     const first = await running;
@@ -1620,10 +1623,9 @@ test("a second request for the same conversation waits; a client that leaves can
   const { adapter, store, pool } = rig({ settleMs: 400 });
   const cwd = workdir();
   try {
-    const slow = serve(adapter, request(cwd, [user("slow")], { stream: true }), { abortAfterMs: 300 });
-    await new Promise((r) => setTimeout(r, 100));
+    const slow = serve(adapter, request(cwd, [user("slow")], { stream: true }), { abortWhen: () => agyLog().some((e) => e.prompt?.includes("slow")), abortDelayMs: 200 });
     // The claim is on disk while the turn runs.
-    assert.equal(binding(store, "main\0s-1")?.historyDigest, null);
+    assert.ok(await until(() => binding(store, "main\0s-1")?.historyDigest === null, 15_000), "the claim is saved");
     const retry = await serve(adapter, request(cwd, [user("again")]));
     const gone = await slow;
     assert.equal(gone.outcome.status, 0);
@@ -1999,7 +2001,8 @@ test("a deliverable agy linked in its brain folder is linked as its copy in the 
     const served = await serve(adapter, json);
     assert.equal(served.status, 200, served.text);
     const copy = path.join(scratch, "agy-deliverables", "vip_real_01_phone_wide.png");
-    assert.match(answer(served.text), new RegExp(`^Done: !\\[phone\\]\\(${copy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} "[^"]*vip_real_01_phone_wide\\.png"\\)$`));
+    // A Windows copy is linked with forward slashes, and the title (the file's own path) has its backslashes escaped.
+    assert.match(answer(served.text), new RegExp(`^Done: !\\[phone\\]\\(${copy.replaceAll("\\", "/").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} "[^"]*vip_real_01_phone_wide\\.png"\\)$`));
     assert.equal(fs.readFileSync(copy, "utf8"), "PNG");
     // Told again later (a record that cannot place the conversation tells all of it), agy hears the file's
     // name, never the scratchpad.
@@ -2008,8 +2011,9 @@ test("a deliverable agy linked in its brain folder is linked as its copy in the 
     pool.store.update(binding, pool.store.get(binding)!.agySessionId, { historyDigest: "lost", chain: undefined });
     await serve(adapter, replay);
     const told = JSON.stringify(agyLog());
-    assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png "[^"]*\/vip_real_01_phone_wide\.png"\)/);
-    assert.ok(!told.includes(scratch), "the scratchpad never reaches agy");
+    assert.match(prompts().at(-1)!.prompt!, /!\[phone\]\(vip_real_01_phone_wide\.png "[^"]*[\\/]vip_real_01_phone_wide\.png"\)/);
+    // `told` is JSON: a Windows path's backslashes are doubled in it.
+    assert.ok(!told.includes(JSON.stringify(scratch).slice(1, -1)), "the scratchpad never reaches agy");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
     await pool.close();
@@ -3594,7 +3598,7 @@ test("an @ file and an attached PDF reach agy as paths on the host, in the route
   const pdf = Buffer.from("%PDF-1.4 test");
   try {
     const message = { role: "user", content: [
-      { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: {"file_path":"${cwd}/notes.md"}\n</system-reminder>` },
+      { type: "text", text: `<system-reminder>\nCalled the Read tool with the following input: ${JSON.stringify({ file_path: `${cwd}/notes.md` })}\n</system-reminder>` },
       { type: "document", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") }, title: "report" },
       { type: "text", text: "summarise these" },
     ] };
@@ -3604,7 +3608,7 @@ test("an @ file and an attached PDF reach agy as paths on the host, in the route
     const saved = path.join(attachmentsDirOf("s-att-pdf"), `${crypto.createHash("sha256").update(pdf).digest("hex").slice(0, 24)}.pdf`);
     assert.equal(told, `summarise these\n\nThe person attached these files. Read them from disk:\n- ${cwd}/notes.md\n- ${saved}`);
     assert.deepEqual(fs.readFileSync(saved), pdf);
-    assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+    if (posixModes) assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
     assert.ok(dropAttachments("s-att-pdf"));
     assert.doesNotMatch(told, /Read tool/, "Claude Code's note never reaches agy");
     const before = agyLog().length;
@@ -3633,10 +3637,14 @@ test("attached documents are staged only for a request that runs, in an owner-on
     assert.equal(fs.existsSync(dir), false, "a refused request staged nothing");
     // Run: staged in the session's own folder, 0700, the file 0600.
     assert.equal((await serve(adapter, request(cwd, [message]), { who: { session } })).status, 200);
-    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
-    assert.equal(fs.statSync(ATTACHMENTS_DIR).mode & 0o777, 0o700);
     const [file] = fs.readdirSync(dir);
-    assert.equal(fs.statSync(path.join(dir, file!)).mode & 0o777, 0o600);
+    assert.ok(file, "the document is staged in the session's folder");
+    // Windows has no permission bits to read back: its folders are the user's own by their ACLs.
+    if (posixModes) {
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(ATTACHMENTS_DIR).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600);
+    }
     // Removed only on purpose (a session's end keeps it: Resume brings sessions back).
     assert.equal(dropAttachments(session), true);
     assert.equal(fs.existsSync(dir), false);
@@ -3662,7 +3670,7 @@ test("a later turn whose history still carries a document whose staged file is g
     const next = await serve(adapter, request(cwd, [message, assistant(answer(first.text)), user("what did page 2 say?")]), { who: { session } });
     assert.equal(next.status, 200, next.text);
     assert.deepEqual(fs.readFileSync(saved), pdf, "staged again where agy was told it is");
-    assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+    if (posixModes) assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
     assert.doesNotMatch(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /attached/, "not told again as a new attachment");
   } finally {
     dropAttachments(session);
@@ -5761,7 +5769,7 @@ test("a long command's card shows it whole right above the card, and a change ag
     assert.match(answer(allowed.text), /ran: allow$/);
     const edit = await serve(adapter, asking(cwd, [user("edit with diff")]), { who: asPerson("s-2", "default") });
     assert.match(answer(edit.text), /```diff\n-const a = 1;\n-const b = 2;\n\+const a = 1;\n\+const b = 3;\n\+\/\/ rm -rf ~ later\n```/);
-    assert.match(toolUses(edit.text)[0]!.input.questions[0]!.question, /^Allow Antigravity to edit \/.*\/a\.ts as shown in full above\? On the phone, tap "Show all" if it is cut off\.$/);
+    assert.match(toolUses(edit.text)[0]!.input.questions[0]!.question, /^Allow Antigravity to edit (?:\/|[A-Za-z]:\\).*[\\/]a\.ts as shown in full above\? On the phone, tap "Show all" if it is cut off\.$/);
     assertNoClaudeCodeWords();
   } finally {
     await pool.close();

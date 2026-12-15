@@ -93,7 +93,8 @@ test("Insomnia cleanup leaves another app named Insomnia running and in place", 
   assert.ok(!steps.some((s) => s.kind === "trash" && s.path.endsWith("Insomnia.app")));
 });
 
-test("Insomnia is quit by the verified bundle's own path, never by process name", () => {
+// Insomnia is a macOS app: the pattern is matched against a macOS process list, never joined on Windows.
+test("Insomnia is quit by the verified bundle's own path, never by process name", { skip: needsPosixPaths }, () => {
   const steps = insomniaCleanupSteps({ uid: 501, home: "/Users/p.b+j", exists: () => true, insomniaApp: true });
   const quit = steps.find((s) => s.kind === "run" && s.label === "quit Insomnia");
   assert.ok(quit && quit.kind === "run");

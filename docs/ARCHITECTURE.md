@@ -451,6 +451,9 @@ increments the revision under the account stores' `withFileLock` and `writeJsonA
 helpers (0600), and returns `{settings, revision, stored:true}`. A stale supplied
 revision returns 409 with the same full current snapshot, including `stored`.
 Existing stored settings are normalized on reads as well; unknown fields are dropped.
+Pre-French clients send `language: "auto"` when they read `fr`. Such a snapshot
+keeps a stored `fr` unless the current client sends top-level `resetLanguage: true`
+with an explicit `settings.language: "auto"` choice. Other language choices still apply.
 Before normalization, the router refuses nonobjects, settings over 64 KiB of UTF-8
 JSON (413), and credential field names at any depth, including inside arrays (400).
 The final word of a field name decides (`apiKey`, `access_token`, `clientSecret`,
@@ -3253,6 +3256,80 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     was never tried again); a retry kept for a key the router no longer offers (its reports went by a steer
     or a wait, or are offered under a new key) is dropped at the next poll (`offered`; red-team round 2,
     2026-12-11: one such retry kept the idle poll running every second for ever).
+    **`stop_workers` (2026-12-14).** agy had no way to stop a worker it started: an agy session handed
+    off saying it could not stop `wk_539bee018de68b79` and the person had to do it in the ClaudeRipple
+    screen, though the cancel path (`markCancelled` + `settle(…, "cancelled")`, the mod's poll `cancelled`
+    ids → `stopBridgedWorker`/`TaskStop`) already existed end to end. The tool takes `job_ids` (1 to 8),
+    answers at once with one line per id and never waits: `WorkerBridge.stop` cancels a queued or running
+    job of *this* session ("Stopped by the main session."), says "already finished (<status>)" for a
+    finished one, and "not found" for an unknown id or another session's. The mod stops a running worker
+    (claimed, agent id known) as it stops a queued one: `rec.agentId` → `TaskStop`, and its late report
+    is dropped (`cancelled`). A job settled `cancelled` never becomes an undelivered report (`settle` adds
+    only `done` ones), so no notice or steer comes to agy for a stop it asked for, and the worker's late
+    report is refused (`complete` on a job no longer live, 409). It never stops a worker of another
+    session, never touches agy's own subagents, never waits, and a session's end keeps cancelling as before.
+    *Workers started as Claude Code's own agents* (the common case: the request offers `Agent`, *Workers as Claude's agents*, above)
+    have no job in the bridge, only a `launched` entry by the `Agent` call's id, so
+    `stop` also finds one of this session by job id. The mod must end the Claude Code agent itself, and the
+    router never says "stopped", nor stops telling agy the worker's reports, until a mod that can do it said it
+    did (confirmed 2026-12-14, round 2 of the red team: a running Claude session keeps the mod it started with,
+    so after a router upgrade an older mod ignores `stopAgents`, and `TaskStop` can be denied or fail; the
+    first version answered "stopped" and dropped the reports all the same). *Capability.* Every poll carries
+    `caps=stop-agents` (`BRIDGE_CAPS`; the router's `MOD_CAP_STOP_AGENTS`); the router keeps the latest poll's
+    answer per session (`modCaps`). For a launched worker of a session whose mod has not announced it (an
+    older mod, or none has polled since a router restart), `stop` changes nothing and `stop_workers` says
+    "not stopped. This Claude session's ClaudeRipple mod cannot stop it until the Claude session is restarted.
+    The worker keeps running and its report will still come to you." *Request.* From a mod that can, `stop`
+    sets `Launched.asked` and answers a *request*, never "stopped": "stop requested; the app is ending this
+    worker. Once it has, its report will not come. If the worker had already finished, its report still comes."
+    (the agent id not yet known: "stop requested; the app has not yet said which agent runs this worker, so it is
+    ended as soon as it does. Until then its report may still come."). The poll reply carries
+    `stopAgents: [<agent id>, …]` (omitted when empty; `parseBridgePoll` reads it, an older router sends none),
+    held for `cancelRetentionMs` (5 min) from the request (`Launched.stopAt`) as `cancelled` ids are held;
+    asked again while it can still be answered, the first request's window stands, and one the mod never
+    answered lapses with its window, so asking again renews it. The mod ends each agent once (`StopLedger`, so
+    the router listing it on every poll for the window ends nothing twice): `stopBridgedWorker` is `TaskStop` by
+    `task_id`, and `taskStopEnded` reads its answer (a denial, an error, a throw, a task already over are *not
+    ended*). *Confirmation.* The mod tells the router at once what came of it, `POST
+    /api/mod/worker-jobs/stopped {session, agentId, ended}` (sent again by later polls until the router has it,
+    `StopLedger.unreported`, 10 min at most). `stopOutcome` ended → `Launched.stopped`: from then `stop_workers`
+    answers "stopped. Its report will not come." and the agent's later notifications are dropped; not ended →
+    `asked` and `stopAt` are cleared (logged), nothing is dropped, and agy asking again is a new request.
+    A stop asked before Claude Code's launch result named the agent has no id to list: the id arms the request
+    (`stopAt`) when it arrives, from the launch result (`noteLaunchAgent`) or, when that result never reached
+    the router (a compaction took it), from a notification naming both the call (`<tool-use-id>`) and the agent
+    (`<task-id>`), which `launchedWorker` learns (`learnAgent`; an id that is no agent id is never learned) —
+    that notification is itself told, since nothing is confirmed. *What is dropped.* The stopped worker's
+    reports come back as Claude Code task notifications, matched through `launchedWorker` (by `<tool-use-id>`
+    or `<task-id>`), which says `stopped` only for a notification first read *after* the confirmation: the
+    launch keeps the keys of the notifications read before it (`Launched.seen`, the latest 16, on disk), which
+    agy has or may have, so every replay, compaction and continuation still tells them (`NotifiedWorker` is given
+    the notification's key, `noteId`). A dropped one is never told to agy, wherever it is read (a notification
+    turn, beside a card's result, a replay, a continuation: `NoteItem.dropped`, empty text, key kept). A request
+    holding nothing else is a turn agy "already has" (`notesTold` counts dropped ones), ends 200 without running
+    agy, never "no task text"; one beside others tells only the others. The drop is logged (`N notification(s) of
+    workers agy stopped; not told to agy`) and lasts as long as the launch is known (24 h, 500), whatever the
+    window. The mod keeps polling after a main turn ends (`StopTail`): 5 s, and past that while no poll that
+    began after the turn's end was answered, up to 60 s, so a stop agy asked in the turn's last second reaches
+    it even through a router restart; a started agent holds no bridged job to keep polling open. A worker that
+    had finished before the stop is no longer answered "stopped": its `TaskStop` ends nothing, so its report is
+    told as any worker's.
+    *Across a restart.* The pending cancellations (`cancelled`: `{session, jobId, at}`, from `stop`, a
+    session's end or a stall) are written with the rest of `workers.json` and restored within the same
+    window, so a router restart between the stop and the mod's next poll still hands the mod the cancelled
+    id (→ `TaskStop`) or the launched agent; the launched entry keeps `asked`, `stopAt`, `stopped` and `seen`
+    on disk too, and the jobs agy stopped (`stoppedJobs`). The mod's capability is not kept: a new router asks
+    nothing of a mod until its next poll (a second or so into any turn) announces it.
+    *Reports of a stopped bridged worker.* The mod consumed a cancelled worker's first report with its
+    bridge entry, so a second one (a worker with a background command of its own reports more than once,
+    above) fell through to the chat and agy. The cancelled branch of `agent.report` registers the agent in
+    `finishedBridges` as `stopped`; a later report of it is swallowed (`consumed`), neither posted (the router
+    dropped the job) nor passed on, for as long as a finished bridge's later reports are recognised (24 h, 500).
+    A report that came *before* the mod's poll said so (the worker was quicker) is posted as an ordinary
+    one, and the router refuses it: `stoppedJobs` (every bridged job `stop` cancelled) makes the 409 say
+    `{"ok": false, "stopped": true}` (`wasStopped`; only for the session's own job), which the mod reads
+    (`refusalStopped`, in `sendWorkerResult` and the retry of queued reports) and marks the job's finished
+    bridge `stopped` (`markFinishedStopped`), so its later reports, `followUp`s included, are swallowed too.
     **Accepted is not read (red-team round 2, 2026-12-11).** The engine accepting the submit means it holds
     it — queued behind a running turn, or starting one — and an Esc before it runs drops it from the queue.
     When acceptance counted as delivery, such a notification was marked `submitted` and never offered or
@@ -6087,6 +6164,20 @@ meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: n
   returns (the dialog or the phone answered) the call's clock starts again, so its duration is its run. A refusal ends
   `untimed` (no duration). `tool.run`, which says when a call starts, is not used: Claude Code 2.1.304 (the terminal
   CLI on PATH, 2026-12-08) does not know it, and naming an unknown event refuses the whole mod.
+- *Questions and plans in a session with no Remote Control (2026-12-15).* `AskUserQuestion` and `ExitPlanMode` are held for
+  the phone like any permission (away from the computer; the Mac's dialog otherwise): the host's card is a `question`
+  card with the options, or a `plan` card, the same events the Remote Control and host paths send, so an installed app
+  draws them with no change. The phone's answer comes back through the hook's poll with `answers`, and the mod returns
+  `allow` with `updatedInput` = the tool's input (+ `answers` for a question). **The input must be handed back**:
+  measured against the engine as an SDK host (2.1.339, `--permission-prompt-tool stdio`, a `PermissionRequest` hook)
+  a bare `allow` for these two tools is ignored and the host's dialog stays, while an `allow` with `updatedInput`
+  settles the call at once, the engine sends `control_cancel_request` to the host and the model sees the answers
+  ("Your questions have been answered…" / "plan approved"). The first version (2026-11-11) had taken the bare allow's
+  silence for "a hook cannot dismiss them" and left both to the Mac, so the phone showed a running tool and "waiting
+  for approval" with nothing to answer (reported 2026-12-15, iOS and Android). The host tells the mod it takes the answer
+  (`answers: true` in the start reply); a mod holds these two tools only on that word, so a mod newer than its host leaves
+  them to the dialog. A plan approved this way changes no mode of the host's: the engine leaves plan mode itself and
+  restores the mode before it; the host path's `acceptEdits` shortcut belongs to the sessions this host runs.
 - *Workers.* A subagent's rows are scoped by the Agent call that started it (`agent.spawn`'s `tool_use_id`), the id the
   phone's worker sheet knows (`sub-<id>` matches too); the sheet folds them in as the main view does.
 - *Visibility and priority.* Nothing of a session the phone's list leaves out (a hidden sidebar section) is sent. The

@@ -79,10 +79,14 @@ export class LinkRewriter {
     this.place = place;
     this.win = /^[A-Za-z]:[\\/]/.test(cwd);
     const roots = [cwd];
-    try {
-      const real = fs.realpathSync(cwd);
-      if (real !== cwd) roots.push(real);
-    } catch { /* the folder is only compared by name */ }
+    // Also the folder as the file system names it: on Windows `realpathSync.native` gives the long form
+    // of an 8.3 name (`RUNNER~1`), which is the form a copy's path (deliverables.ts) is made in.
+    for (const resolve of [fs.realpathSync, fs.realpathSync.native]) {
+      try {
+        const real = resolve(cwd);
+        if (!roots.includes(real)) roots.push(real);
+      } catch { /* the folder is only compared by name */ }
+    }
     this.roots = roots;
   }
 

@@ -9,7 +9,6 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { isRouterToolId, PLAN_TOOL } from "../src/providers/antigravity-cli/cards.ts";
@@ -17,16 +16,14 @@ import { instructionFiles, notificationsBeside, notificationTurn, personText, pl
 import { agentTypes, isLaunchToolId, launchedAgentId, launchFailure, launchPrompt, launchSubagentType } from "../src/providers/antigravity-cli/workers.ts";
 import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
+import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-"));
+// The long form of the path, as the router's own real-path calls give it (`C:\Users\RUNNER~1` is `runneradmin`).
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-")));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
-const bin = path.join(root, "bin");
-fs.mkdirSync(bin);
-const cli = path.join(bin, "agy");
-fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
-fs.chmodSync(cli, 0o700);
+const cli = installFakeAgy(path.join(root, "bin"));
 
 let state = "";
 let home = "";
@@ -211,7 +208,7 @@ test("delegate in a main session: the response ends on Claude Code's own Agent c
     const rest = await serve(r.adapter, request(cwd, history));
     assert.equal(rest.status, 200);
     const said = answer(rest.text);
-    assert.match(said, /^tools=delegate_worker,delegate_workers isError=false :: \[UI check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)\nStarted in the background\. Its report will come to you as a new message when it finishes\.\n\n---\n\n\[API check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)/);
+    assert.match(said, /^tools=delegate_worker,delegate_workers,stop_workers isError=false :: \[UI check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)\nStarted in the background\. Its report will come to you as a new message when it finishes\.\n\n---\n\n\[API check\] \(status: running \| job_id: (wk_[0-9a-f]{16})\)/);
     assert.match(said, /end your turn now/);
     assert.equal(stopReason(rest.text), "end_turn");
     assert.equal(prompts().length, 1, "one agy prompt for the whole turn");
@@ -271,9 +268,12 @@ test("agy's answers link its brain-folder files as copies in the session's scrat
     assert.match(rest.outcome.note ?? "", /after agy's workers started/);
     const said = answer(rest.text);
     const copy = path.join(scratch, "agy-deliverables", "report_v8.md");
-    assert.ok(!said.includes(`](file://${brain}`) && !said.includes(`](${brain}`), `no link into agy's brain folder is left: ${said}`);
-    assert.ok(said.includes(`[report_v8.md](${copy}#L1-L2`), `the file:// link points at the copy: ${said}`);
-    assert.ok(said.includes(`[again](${copy} `), `the plain path link too: ${said}`);
+    // Markdown links never carry backslashes: a Windows path is written with forward slashes.
+    const linked = copy.replace(/\\/g, "/");
+    const brainLinked = brain.replace(/\\/g, "/");
+    assert.ok(!said.includes(`](file://${brainLinked.startsWith("/") ? "" : "/"}${brainLinked}`) && !said.includes(`](${brain}`) && !said.includes(`](${brainLinked}`), `no link into agy's brain folder is left: ${said}`);
+    assert.ok(said.includes(`[report_v8.md](${linked}#L1-L2`), `the file:// link points at the copy: ${said}`);
+    assert.ok(said.includes(`[again](${linked} `), `the plain path link too: ${said}`);
     assert.equal(fs.readFileSync(copy, "utf8"), "REPORT-V8");
   } finally {
     delete process.env.RIPPLE_TEST_AGY_BRAIN;
@@ -316,7 +316,7 @@ test("an Agent call Claude Code refused is told to agy as not started, in the ro
     const card = await serve(r.adapter, request(cwd, first));
     const [use] = toolUses(card.text);
     const rest = await serve(r.adapter, request(cwd, [...first, cardMessage(card.text), results([{ id: use!.id, text: "<tool_use_error>Agent type 'ripple:auto' not found. Available agents: general-purpose</tool_use_error>", isError: true }])]));
-    assert.equal(answer(rest.text), "tools=delegate_worker,delegate_workers isError=true :: [Review patch] (status: failed)\nThe app could not start this worker: the kind of worker it needs is not available in the app right now.");    assert.equal(stopReason(rest.text), "end_turn");
+    assert.equal(answer(rest.text), "tools=delegate_worker,delegate_workers,stop_workers isError=true :: [Review patch] (status: failed)\nThe app could not start this worker: the kind of worker it needs is not available in the app right now.");    assert.equal(stopReason(rest.text), "end_turn");
     // A refused call is no worker of agy's: a notification naming it is not told as one.
     assert.equal(r.bridge.launchedWorker("s-launch", { toolUseId: use!.id }), undefined);
   } finally {
@@ -405,8 +405,22 @@ const SUMMARY = "This session is being continued from a previous conversation th
 const LINT = { taskId: "aLint00000000001", summary: "Agent \"Lint\" finished", result: "LINT_REPORT" };
 const LINT_TOLD = "A background agent (Agent \"Lint\" finished) ended: completed. Its report: LINT_REPORT";
 const MAIN = conversationKey("agy", "main\0s-launch");
-/** Every prompt or steer agy got that mentions `marker`. */
-const toldOf = (marker: string): string[] => agyLog().map((e) => e.steered ?? e.prompt ?? "").filter((text) => text.includes(marker));
+// What agy was told, one entry per telling. The scripted agy logs every `session/prompt` as a prompt, and one that
+// lands in a prompt still running (a steer) once more as `steered`, right after: that pair is one telling. Which
+// of the two forms a notification beside the Agent calls' result takes depends on whether agy's turn has ended
+// when it arrives (a few ms either way; CI's load decides), so a count must not depend on it. Another prompt
+// with the same words stays a second telling. Every prompt or steer agy got that mentions `marker`.
+const toldOf = (marker: string): string[] => {
+  const told: string[] = [];
+  for (const e of agyLog()) {
+    if (e.steered !== undefined) {
+      const carried = told.lastIndexOf(e.steered);
+      if (carried >= 0) told.splice(carried, 1);
+      told.push(e.steered);
+    } else if (e.prompt !== undefined) told.push(e.prompt);
+  }
+  return told.filter((text) => text.includes(marker));
+};
 const until = async (check: () => boolean, ms = 4_000): Promise<void> => {
   const end = Date.now() + ms;
   while (!check()) {
@@ -699,8 +713,11 @@ test("a report quoting Claude Code's notes, reminders and closing tags is still 
   assert.equal(notificationsBeside(typed)?.text, REVIEW_TOLD);
 });
 
-test("beside the Agent calls' result, a report quoting reminders goes into agy's turn whole and the card is not withdrawn as if the person wrote", async () => {
+// Told after agy's turn ended (as a prompt of its own) or into the turn still running (a steer, held open for it):
+// the same words, once.
+for (const steer of [false, true]) test(`beside the Agent calls' result, a report quoting reminders goes into agy's turn whole and the card is not withdrawn as if the person wrote (${steer ? "into agy's running turn" : "after agy's turn"})`, async () => {
   const cwd = workdir();
+  if (steer) process.env.RIPPLE_TEST_AGY_HOLD_MS = "300";
   const r = rig();
   try {
     const first = [user("delegate worker"), TYPES];
@@ -717,8 +734,10 @@ test("beside the Agent calls' result, a report quoting reminders goes into agy's
     const told = toldOf("REVIEW_END");
     assert.equal(told.length, 1, "told once");
     assert.ok(told[0]!.includes(REVIEW_TOLD), told[0]);
+    if (steer) assert.ok(agyLog().some((e) => e.steered?.includes("REVIEW_END")), "agy took it into its running turn");
     assert.equal(toldOf("REAL_WORDS").length + toldOf("QUOTED_WORDS").filter((text) => !text.includes(REVIEW_TOLD)).length, 0, "the quoted note is never told as the person's");
   } finally {
+    delete process.env.RIPPLE_TEST_AGY_HOLD_MS;
     await r.close();
   }
 });
@@ -788,6 +807,106 @@ test("a steer of queued words kept after a cut is not told again when a late Age
     assert.equal(served.status, 200, served.text);
     const last = prompts().at(-1)!;
     assert.equal(last.split("please also check the docs").length - 1, 1, `told once: ${last}`);
+  } finally {
+    await r.close();
+  }
+});
+
+// ---- stop_workers for workers started as Claude Code's own agents (2026-12-14 red-team, rounds 1 and 2) ----------------------
+
+test("agy stops a worker it started as a Claude Code agent: the mod is told its agent (kept over a restart), and only what the agent reports after the mod confirmed the stop is dropped; what agy had before stays in a replay", async () => {
+  const cwd = workdir();
+  const file = path.join(home, "antigravity-agent", "workers.json");
+  let r = rig(file);
+  const lines: string[] = [];
+  const info = log.info.bind(log);
+  log.info = (msg: string): void => { lines.push(msg); info(msg); };
+  const poll = () => r.bridge.poll("s-launch", [], new Map(), new Map(), undefined, ["stop-agents"]);
+  try {
+    const first = [user("delegate workers"), TYPES];
+    const card = await serve(r.adapter, request(cwd, first));
+    const uses = toolUses(card.text);
+    assert.equal(uses.length, 2);
+    const history = [...first, cardMessage(card.text), results([{ id: uses[0]!.id, text: launched("aUI0000000000001") }, { id: uses[1]!.id, text: launched("aAPI000000000002") }])];
+    const rest = await serve(r.adapter, request(cwd, history));
+    const said = answer(rest.text);
+    const [, uiJob, apiJob] = /job_id: (wk_[0-9a-f]{16})[\s\S]*job_id: (wk_[0-9a-f]{16})/.exec(said)!;
+
+    // The UI worker pauses first (background work of its own): agy is told, as for any worker.
+    const pause = notification({ taskId: "aUI0000000000001", toolUseId: uses[0]!.id, summary: "Agent \"UI check\" is waiting on its own background work", result: "UI EARLY REPORT" });
+    const early = [...history, assistant(said), woke(pause)];
+    const earlyTurn = await serve(r.adapter, request(cwd, early));
+    assert.equal(earlyTurn.status, 200, earlyTurn.text);
+    assert.equal(toldOf("UI EARLY REPORT").length, 1, "told before any stop");
+
+    // agy's stop_workers call: a request, never "stopped", while the mod has not said its TaskStop ended the agent.
+    poll();
+    assert.deepEqual(r.bridge.stop("s-launch", uiJob!), { kind: "requested", named: true });
+    assert.deepEqual(r.bridge.stop("s-other", apiJob!), { kind: "missing" }, "another session's worker is never stopped");
+    assert.deepEqual(poll().stopAgents, ["aUI0000000000001"], "the next poll names the agent to end");
+    assert.equal(r.bridge.poll("s-other").stopAgents, undefined);
+
+    // A router restart before the mod's next poll keeps the request.
+    await r.close();
+    r = rig(file);
+    assert.deepEqual(poll().stopAgents, ["aUI0000000000001"]);
+
+    // A notification before the mod's word is told (the stop may not have happened).
+    const unconfirmed = notification({ taskId: "aUI0000000000001", toolUseId: uses[0]!.id, status: "killed", summary: "Agent \"UI check\" was stopped", result: "UI KILLED REPORT" });
+    const afterRestart = [...early, assistant(answer(earlyTurn.text)), woke(unconfirmed)];
+    const toldBefore = await serve(r.adapter, request(cwd, afterRestart));
+    assert.equal(toldBefore.status, 200, toldBefore.text);
+    assert.equal(toldOf("UI KILLED REPORT").length, 1, "an unconfirmed stop drops nothing");
+
+    // The mod says its TaskStop ended the agent.
+    assert.equal(r.bridge.stopOutcome("s-launch", "aUI0000000000001", true), "stopped");
+    assert.equal(poll().stopAgents, undefined);
+    const gone = notification({ taskId: "aUI0000000000001", toolUseId: uses[0]!.id, status: "killed", summary: "Agent \"UI check\" stopped again", result: "UI GONE REPORT" });
+    const count = prompts().length;
+    const quiet = await serve(r.adapter, request(cwd, [...afterRestart, assistant(answer(toldBefore.text)), woke(gone)]));
+    assert.equal(quiet.status, 200, quiet.text);
+    assert.match(quiet.outcome.note ?? "", /agy not run/);
+    assert.equal(prompts().length, count);
+    assert.ok(lines.some((line) => /1 notification of workers agy stopped; not told to agy/.test(line)), `logged: ${lines.join(" | ")}`);
+
+    // Beside another worker's report only that one is told, and a stopped agent's later report (it woke again) likewise.
+    const more = [...afterRestart, assistant(answer(toldBefore.text)), woke(gone, notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
+    const told = await serve(r.adapter, request(cwd, more));
+    assert.equal(told.status, 200, told.text);
+    assert.equal(prompts().at(-1), `Worker 'API check' (job ${apiJob}) finished (completed): API fine`);
+    assert.ok(!toldOf("UI GONE REPORT").length && !toldOf("UI LATE REPORT").length, "nothing the stopped worker said after the stop reached agy");
+    // A replay keeps what agy had before the stop was confirmed, and leaves out what came after.
+    const worker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined; noteId?: string | undefined }) => r.bridge.launchedWorker("s-launch", ids);
+    const replay = shownHistory([...more, assistant(answer(told.text)), user("next")], worker).map((turn) => turn.text).join("\n");
+    assert.ok(replay.includes("UI EARLY REPORT") && replay.includes("UI KILLED REPORT"), "what agy had stays in a replay");
+    assert.ok(!replay.includes("UI GONE REPORT") && !replay.includes("UI LATE REPORT"), "what came after the stop does not");
+    assertNothingOfClaudeCode();
+  } finally {
+    log.info = info;
+    await r.close();
+  }
+});
+
+test("a worker agy stopped before the app said which agent it started (a compaction took the launch result): the notification that names the call and the agent is told, and arms the stop", async () => {
+  const cwd = workdir();
+  const r = rig();
+  try {
+    const card = await serve(r.adapter, request(cwd, [user("delegate worker"), TYPES]));
+    const use = toolUses(card.text)[0]!;
+    // Claude Code compacted, keeping nothing: the next request is its summary, and agy's call is told the app did not say.
+    const go = await serve(r.adapter, request(cwd, [TYPES, { role: "user", content: [{ type: "text", text: SUMMARY }] }]));
+    assert.equal(go.status, 200, go.text);
+    const [, job] = /job_id: (wk_[0-9a-f]{16})/.exec(answer(go.text))!;
+    r.bridge.poll("s-launch", [], new Map(), new Map(), undefined, ["stop-agents"]);
+    assert.deepEqual(r.bridge.stop("s-launch", job!), { kind: "requested", named: false });
+    assert.equal(r.bridge.poll("s-launch", [], new Map(), new Map(), undefined, ["stop-agents"]).stopAgents, undefined, "no agent known yet");
+    // Its notification names both the call and the agent.
+    const note = notification({ taskId: "aCompacted00000001", toolUseId: use.id, status: "completed", summary: "Agent \"Review patch\" finished", result: "REVIEW_DONE" });
+    const served = await serve(r.adapter, request(cwd, [TYPES, { role: "user", content: [{ type: "text", text: SUMMARY }] }, assistant(answer(go.text)), woke(note)]));
+    assert.equal(served.status, 200, served.text);
+    assert.equal(toldOf("REVIEW_DONE").length, 1, "the notification is told: nothing is confirmed");
+    assert.deepEqual(r.bridge.poll("s-launch", [], new Map(), new Map(), undefined, ["stop-agents"]).stopAgents, ["aCompacted00000001"], "and it taught the router the agent");
+    assertNothingOfClaudeCode();
   } finally {
     await r.close();
   }
