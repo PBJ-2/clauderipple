@@ -161,6 +161,9 @@ function assertNoClaudeText(): void {
   assert.ok(!agyLog().some((e) => e.violation));
 }
 
+/** The client of a cold turn leaves a moment after agy has the prompt (starting the scripted agy takes longer on Windows than any fixed wait). */
+const afterPrompt = { abortWhen: () => agyLog().some((e) => e.prompt !== undefined), abortDelayMs: 200 };
+
 const waitFor = async (check: () => boolean, ms = 3_000): Promise<void> => {
   const until = Date.now() + ms;
   while (!check()) {
@@ -643,7 +646,7 @@ test("a \"send now\" hold is not receipt: updated instruction files agy never to
     // The person edits the file; the next turn's agy says nothing before the client leaves with a message queued.
     const edited = files("RULE: papaya");
     setTimeout(() => queuedEarlier(pool), 150);
-    const left = await serve(adapter, request(cwd, [edited, assistant("hi"), user("silent")]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [edited, assistant("hi"), user("silent")]), afterPrompt);
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     assert.deepEqual(store.get(MAIN)?.instructions, heard, "held, not taken in: the record still holds what agy heard");
   } finally {
@@ -655,7 +658,7 @@ test("\"send now\" while agy works: the resend's added words steer the same runn
   const { adapter, pool, store } = rig();
   const cwd = workdir();
   try {
-    const left = await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    const left = await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     assert.equal(left.outcome.status, 0);
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }] };
@@ -809,7 +812,7 @@ test("Esc with a message queued: the mod's stop lets the held turn go at once, a
   const cwd = workdir();
   try {
     const started = Date.now();
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     assert.equal(pool.questions.get(MAIN)?.held, true);
     await pool.steerStop(MAIN);
     await waitFor(() => pool.turns.size === 0);
@@ -825,7 +828,7 @@ test("a new message other than the resend lets the held turn go, and runs as bef
   const { adapter, pool } = rig();
   const cwd = workdir();
   try {
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     const other = await serve(adapter, request(cwd, [user("slow"), user("something else")]));
     assert.equal(other.status, 200);
     assert.ok(agyLog().some((e) => e.method === "session/cancel"));
@@ -840,7 +843,7 @@ test("\"send now\" after the turn was cut: the same session continues with only 
   const cwd = workdir();
   try {
     // No queued message known to the router (an older mod): the turn is cancelled as before.
-    const left = await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [user("slow")]), afterPrompt);
     assert.equal(left.outcome.status, 0);
     await waitFor(() => pool.turns.size === 0);
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }, IMAGE] };
@@ -981,7 +984,7 @@ test("a replay hands agy the screenshot an unwrapped \"send now\" delivered", as
   const { adapter, pool, store } = rig();
   const cwd = workdir();
   try {
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }, IMAGE] };
     const resent = await serve(adapter, request(cwd, [merged]));
     assert.equal(stopReason(resent.text), "end_turn", resent.text);

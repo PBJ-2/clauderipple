@@ -240,7 +240,7 @@ test("an OS sleep is passed on to the phone host's local control, so it drops it
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/none", read, fetch: async () => assert.fail("no secret, no call") }), false);
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => new Response("{}", { status: 403 }) }), false);
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => { throw new Error("ECONNREFUSED"); } }), false);
-  assert.equal(hostSleep.remoteHome({}, "/Users/me"), "/Users/me/.clauderipple/remote");
+  assert.equal(hostSleep.remoteHome({}, "/Users/me"), path.join("/Users/me", ".clauderipple", "remote"));
   assert.equal(hostSleep.remoteHome({ RIPPLE_REMOTE_HOME: "/custom" }, "/Users/me"), "/custom");
 });
 
