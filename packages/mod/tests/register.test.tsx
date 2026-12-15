@@ -4255,6 +4255,62 @@ test('a held Desktop permission waits for the phone and answers the hook with it
   expect(answer.decision).toEqual({ behavior: 'allow' })
   expect(calls).toEqual(['POST /api/mod/approval', 'GET /api/mod/approval', 'GET /api/mod/approval', 'POST /api/mod/approval/done'])
 })
+// Reported 2026-12-15: a question asked in a session with no Remote Control was never offered to the phone, so the
+// phone showed a running tool and "waiting for approval" and the answer had to be given in the Claude app.
+const QUESTION = { questions: [{ question: 'Which runner?', header: 'Runner', multiSelect: false, options: [{ label: 'node:test', description: 'built in' }, { label: 'vitest', description: 'other' }] }] }
+test('a question is held for the phone, and its answers go back to the engine as the input with `answers`', async ($, on) => {
+  const calls: string[] = []
+  const bodies: Record<string, unknown>[] = []
+  let polls = 0
+  boundaries(on, {}, { env: APP_ENV })
+  on('classic.PermissionRequest', () => { calls.push('dialog'); return {} })
+  on('http.fetch', { url: /\/api\/mod\/approval/ }, ($, e) => {
+    const method = e.init?.method ?? 'GET'
+    calls.push(`${method} ${new URL(e.url).pathname}`)
+    if (method === 'POST' && e.url.endsWith('/approval/done')) return jsonReply('{"ok":true}')
+    if (method === 'POST') { bodies.push(JSON.parse(String(e.init?.body))); return jsonReply('{"state":"hold","answers":true}') }
+    polls += 1
+    return jsonReply(polls < 2 ? '{"state":"pending"}' : '{"state":"answered","answer":{"behavior":"allow","answers":{"Which runner?":"vitest"}}}')
+  })
+  http(on)
+  await start($)
+  const answer = await $.classic.PermissionRequest({ tool_name: 'AskUserQuestion', tool_input: QUESTION, permission_suggestions: [] } as never)
+  expect(bodies[0]).toMatchObject({ tool: 'AskUserQuestion', input: QUESTION })
+  expect(answer.decision).toEqual({ behavior: 'allow', updatedInput: { ...QUESTION, answers: { 'Which runner?': 'vitest' } } })
+  expect(calls).not.toContain('dialog')
+})
+test('a plan is held for the phone, and its approval hands the plan back to the engine', async ($, on) => {
+  const calls: string[] = []
+  const plan = { plan: '1. do it', planFilePath: '/p.md' }
+  boundaries(on, {}, { env: APP_ENV })
+  on('classic.PermissionRequest', () => { calls.push('dialog'); return {} })
+  on('http.fetch', { url: /\/api\/mod\/approval/ }, ($, e) => {
+    const method = e.init?.method ?? 'GET'
+    if (method === 'POST' && e.url.endsWith('/approval/done')) return jsonReply('{"ok":true}')
+    if (method === 'POST') return jsonReply('{"state":"hold","answers":true}')
+    return jsonReply('{"state":"answered","answer":{"behavior":"allow"}}')
+  })
+  http(on)
+  await start($)
+  const answer = await $.classic.PermissionRequest({ tool_name: 'ExitPlanMode', tool_input: plan, permission_suggestions: [] } as never)
+  expect(answer.decision).toEqual({ behavior: 'allow', updatedInput: plan })
+  expect(calls).not.toContain('dialog')
+})
+test('a host that does not say it takes answers leaves a question to the Mac\'s dialog, and the ask is closed after it', async ($, on) => {
+  const calls: string[] = []
+  boundaries(on, {}, { env: APP_ENV })
+  on('classic.PermissionRequest', () => { calls.push('dialog'); return {} })
+  on('http.fetch', { url: /\/api\/mod\/approval/ }, ($, e) => {
+    const method = e.init?.method ?? 'GET'
+    calls.push(`${method} ${new URL(e.url).pathname}`)
+    return jsonReply(e.url.endsWith('/approval/done') ? '{"ok":true}' : '{"state":"hold"}')
+  })
+  http(on)
+  await start($)
+  const answer = await $.classic.PermissionRequest({ tool_name: 'AskUserQuestion', tool_input: QUESTION, permission_suggestions: [] } as never)
+  expect(answer.decision).toBeUndefined()
+  expect(calls).toEqual(['POST /api/mod/approval', 'dialog', 'POST /api/mod/approval/done'])
+})
 test('an approval the Mac answers first goes to the dialog, and the ask is forgotten after it', async ($, on) => {
   const calls: string[] = []
   boundaries(on, {}, { env: APP_ENV })

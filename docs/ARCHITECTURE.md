@@ -6095,6 +6095,20 @@ meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: n
   returns (the dialog or the phone answered) the call's clock starts again, so its duration is its run. A refusal ends
   `untimed` (no duration). `tool.run`, which says when a call starts, is not used: Claude Code 2.1.304 (the terminal
   CLI on PATH, 2026-12-08) does not know it, and naming an unknown event refuses the whole mod.
+- *Questions and plans in a session with no Remote Control (2026-12-15).* `AskUserQuestion` and `ExitPlanMode` are held for
+  the phone like any permission (away from the computer; the Mac's dialog otherwise): the host's card is a `question`
+  card with the options, or a `plan` card, the same events the Remote Control and host paths send, so an installed app
+  draws them with no change. The phone's answer comes back through the hook's poll with `answers`, and the mod returns
+  `allow` with `updatedInput` = the tool's input (+ `answers` for a question). **The input must be handed back**:
+  measured against the engine as an SDK host (2.1.339, `--permission-prompt-tool stdio`, a `PermissionRequest` hook)
+  a bare `allow` for these two tools is ignored and the host's dialog stays, while an `allow` with `updatedInput`
+  settles the call at once, the engine sends `control_cancel_request` to the host and the model sees the answers
+  ("Your questions have been answered…" / "plan approved"). The first version (2026-11-11) had taken the bare allow's
+  silence for "a hook cannot dismiss them" and left both to the Mac, so the phone showed a running tool and "waiting
+  for approval" with nothing to answer (reported 2026-12-15, iOS and Android). The host tells the mod it takes the answer
+  (`answers: true` in the start reply); a mod holds these two tools only on that word, so a mod newer than its host leaves
+  them to the dialog. A plan approved this way changes no mode of the host's: the engine leaves plan mode itself and
+  restores the mode before it; the host path's `acceptEdits` shortcut belongs to the sessions this host runs.
 - *Workers.* A subagent's rows are scoped by the Agent call that started it (`agent.spawn`'s `tool_use_id`), the id the
   phone's worker sheet knows (`sub-<id>` matches too); the sheet folds them in as the main view does.
 - *Visibility and priority.* Nothing of a session the phone's list leaves out (a hidden sidebar section) is sent. The

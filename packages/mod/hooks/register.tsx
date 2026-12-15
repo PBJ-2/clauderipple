@@ -18,7 +18,7 @@ import { afterPing, cacheMemoryKey, CACHE_MEMORY_PREFIX, laterMemo, liveContextT
 import { CLAUDE_PROVIDERS_MAX, HEAVY_PERCENT, bandPriority, claudeLimitsFrom, claudeProvidersFrom, claudeScopedFrom, coldAlert, contextWindow, countsPrecisely, modelCompactWindow, hotAlert, hottest, hotWindowMoved, keptAlert, costFromSummary, localMidnight, routerLimitItems, saveUntil as limitSaveUntil, swampAlert, swamped } from './session'
 import type { ScopedLimit } from './session'
 import { QUICK_PROMPT, wrapForNewChat } from './handoff'
-import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, holdable } from './approval'
+import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, needsInput, usableAnswer } from './approval'
 import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
 import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
@@ -3746,7 +3746,7 @@ export const register: Register = on => {
     let asked: string | undefined
     try { asked = activityOf($).permissionAsked(e.tool_name, e.tool_input, e.agent_id) } catch (error) { await report($, 'permission activity', error) }
     const answered = (): void => { try { activityOf($).permissionAnswered(asked) } catch { /* the row keeps no time */ } }
-    if (!holdable(e.tool_name) || await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') { const result = await next(e); answered(); return result }
+    if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') !== 'claude-desktop') { const result = await next(e); answered(); return result }
     let ask: string | null = null
     let admin = ''
     let answer: HostAnswer | null = null
@@ -3759,7 +3759,10 @@ export const register: Register = on => {
         const start = await $.http.fetch(`${admin}/api/mod/approval`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
         if (start.status === 200) {
           ask = id
-          if (object(JSON.parse(start.text)).state === 'hold') {
+          const reply = object(JSON.parse(start.text))
+          // A question or a plan is held only by a host that says it takes the answer (`answers`): an older one would
+          // card it as a plain tool approval, whose allow carries no answers, so the Mac's dialog keeps those.
+          if (reply.state === 'hold' && (!needsInput(e.tool_name) || reply.answers === true)) {
             $.ui.status(t(language, 'approval.phone'))
             answer = await waitForPhone($, admin, id)
             $.ui.status(undefined)
@@ -3769,9 +3772,9 @@ export const register: Register = on => {
     } catch { await report($, 'permission hold', 'request failed') }
     // The call's clock starts again once the ask is cleaned up (the host told it is over), just before the hook hands
     // the decision back and the call runs: the cleanup's round trip is not the call's run either.
-    if (answer) {
+    if (answer && usableAnswer(answer, e.tool_name)) {
       try { await forgetAsk($, admin, ask) } finally { answered() }
-      return { decision: decisionOf(answer) as PermissionRequestDecision }
+      return { decision: decisionOf(answer, e.tool_name, e.tool_input) as PermissionRequestDecision }
     }
     // The Mac's own dialog answers: the phone waits on it until the dialog is done, then the ask is over.
     const result = await next(e)

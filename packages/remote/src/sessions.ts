@@ -3669,10 +3669,13 @@ export class Sessions {
    * (bridged, host-run, unknown): `local`, and the Claude app's own dialog answers. Never a hold the
    * host cannot end.
    */
-  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local" }> {
+  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local"; answers?: true }> {
     this.sweepApprovals();
+    // A held question or plan says this host takes its answer: a mod that holds those for the phone waits for that word
+    // (an older host holds them as a plain tool card it cannot answer, and the mod leaves them to the Mac's dialog).
+    const holding = (tool: string): { state: "hold"; answers?: true } => ({ state: "hold", ...(tool === "AskUserQuestion" || tool === "ExitPlanMode" ? { answers: true as const } : {}) });
     const known = this.approvals.get(req.askId);
-    if (known) return { state: known.recordId && known.state === "pending" ? "hold" : "local" };
+    if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
     const phoneId = this.recordForCli(req.session)?.id ?? req.session;
     if (!this.appModSession(phoneId, req.session)) return { state: "local" };
     // Opened before the await: a second start for the same ask finds it and never opens a second hold.
@@ -3697,12 +3700,16 @@ export class Sessions {
     this.approvals.attach(req.askId, record.id);
     // An always the phone can offer must say what it adds: a mode update is named, so nothing is offered blank.
     const always = alwaysSummary(updates);
+    // The card the phone can answer, as the bridge and host paths make it: a question with its options, a plan to
+    // approve, or a plain tool approval (a question input the phone cannot draw stays one: the phone can decline it, and
+    // the Mac's dialog is still there to answer it).
+    const card = bridgeRequest(req.tool, req.input);
     this.approvalEvent(req.askId, phoneId, { kind: "permission", id: record.id, tool: req.tool, title: req.title, summary, input: permissionDetail(req.tool, req.input, cwd), canAlways: always !== "",
       ...(always ? { alwaysAllow: { scope: "session" as const, summary: always } } : {}),
-      requestKind: req.tool === "ExitPlanMode" ? "plan" : "tool" });
+      requestKind: card.requestKind, ...(card.questions ? { questions: card.questions } : {}) });
     this.opts.onSessions();
     void decision.then(answer => this.approvalDecided(req.askId, record.id, updates, answer));
-    return { state: "hold" };
+    return holding(req.tool);
   }
 
   /** The Mac owns the answer: the phone shows the session waiting, with a notice, and no card. */
@@ -3713,7 +3720,7 @@ export class Sessions {
   }
 
   /** The phone's decision (or the record's end) reaches the hook's next poll: one winner, the first to settle. */
-  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string }): void {
+  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string; answers?: Record<string, string> }): void {
     this.permissionRules.delete(recordId);
     const ask = this.approvals.get(askId);
     if (!ask || ask.state !== "pending") return;
@@ -3724,7 +3731,7 @@ export class Sessions {
       return;
     }
     const result: ApprovalAnswer = answer.decision === "deny" ? { behavior: "deny", message: answer.reason ?? APPROVAL_DENIED }
-      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow" };
+      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow", ...(answer.answers ? { answers: answer.answers } : {}) };
     this.approvals.settle(askId, "answered", { answer: result });
     this.approvalEvent(askId, ask.phoneId, { kind: "permission_decided", id: recordId, decision: answer.decision, ...(answer.decision === "allow_always" ? { ruleStatus: "sent" as const } : {}), ...(answer.reason ? { reason: answer.reason } : {}) });
     this.opts.onSessions();
@@ -5174,9 +5181,11 @@ export class Sessions {
     if (!p || p.session !== id || p.state !== "pending") return false;
     // A hold whose hook stopped polling for the freshness window is the Mac's: the hook may already have
     // opened the dialog, so the phone's answer is refused and its card closes as the Mac's.
-    const fenced = this.approvals.active(p.session).find(ask => ask.recordId === permId && this.approvals.fenced(ask.askId));
-    if (fenced) { this.settleAtMac(fenced.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
-    if (p.tool === "ExitPlanMode" && decision !== "deny") return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
+    const held = this.approvals.active(p.session).find(ask => ask.recordId === permId);
+    if (held && this.approvals.fenced(held.askId)) { this.settleAtMac(held.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
+    // A plan the Claude app asked the mod to hold is the app's to carry out: the engine leaves plan mode when the hook
+    // allows it. This host runs no writer for that session, so there is no mode of its own to change.
+    if (p.tool === "ExitPlanMode" && decision !== "deny" && !held) return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
     if (p.tool === "AskUserQuestion" && decision !== "deny") {
       const questions = questionInputs(object(p.input) ?? {});
       if (!answers || !questions.length || questions.some(q => typeof answers[q.question] !== "string" || !answers[q.question]!.trim())) throw new Error("Answer every question before submitting.");
