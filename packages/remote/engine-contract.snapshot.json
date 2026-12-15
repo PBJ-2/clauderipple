@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "engineVersion": "2.1.341",
- "fullHash": "a0b7b2846db78177960120683c2051fe5249692e134e9efef1a68f2d1bcda56c",
+ "engineVersion": "2.1.345",
+ "fullHash": "081d9b501f8b3b0e811e2c832045c8eeedd41d94d1cc87f17992c573adac6ef6",
  "consumes": {
   "calls": [
    "agent.list",
@@ -66,6 +66,7 @@
    "session.append",
    "session.compact",
    "session.end",
+   "session.load",
    "session.receive",
    "session.start",
    "session.stop",
@@ -616,8 +617,10 @@
    "members": {
     "agent_id": "?: string",
     "agent_type": "?: string",
+    "context_window": "?: { context_window_size: number }",
     "cwd": ": string",
     "effort": "?: { level: string }",
+    "model": "?: string",
     "permission_mode": "?: string",
     "prompt_id": "?: string",
     "session_id": ": string",
@@ -1755,6 +1758,20 @@
     "sessionId": ": string"
    }
   },
+  "SessionLoadInput": {
+   "role": "in",
+   "members": {
+    "id": "?: string",
+    "messages": "?: SessionMessage[]"
+   }
+  },
+  "SessionLoadResult": {
+   "role": "out",
+   "members": {
+    "|#beafbaf8c2": "{ id?: undefined; skip: string }",
+    "|#eac8060289": "{ id: string; skip?: undefined }"
+   }
+  },
   "SessionMessage": {
    "role": "both",
    "members": {
@@ -2612,6 +2629,13 @@
    "members": {
     "input": "SessionEndInput",
     "result": "SessionEndResult"
+   }
+  },
+  "on:session.load": {
+   "role": "both",
+   "members": {
+    "input": "SessionLoadInput",
+    "result": "SessionLoadResult"
    }
   },
   "on:session.receive": {

@@ -19,7 +19,7 @@ fs.writeFileSync(path.join(home, "chatgpt-auth.json"), JSON.stringify({ accessTo
 
 type Seen = { headers: http.IncomingHttpHeaders; body: Record<string, unknown>; path: string };
 const seen: Seen[] = [];
-let mode: "stream" | "search" | "image" | "image-refused" | "error429" | "capacity429" | "sse-error" | "cut-off" | "context-error" | "slow-first-item" | "sealed" | "refuse-reasoning" = "stream";
+let mode: "stream" | "search" | "image" | "image-refused" | "error429" | "capacity429" | "sse-error" | "cut-off" | "done-text" | "done-tool" | "done-complete" | "cancel-stream" | "context-error" | "slow-first-item" | "sealed" | "refuse-reasoning" = "stream";
 // Active quota lookup (GET /wham/usage): its own mode so it can be exercised independently.
 let usageMode: "ok" | "unauthorized" | "no-window" = "ok";
 let usageHits = 0;
@@ -149,6 +149,15 @@ const backend = http.createServer((req, res) => {
       setTimeout(() => res.end(sse(happy.slice(2))), 400);
       return;
     }
+    if (mode === "cancel-stream") {
+      res.write(sse(happy.slice(0, 4)));
+      return;
+    }
+    if (mode === "done-text" || mode === "done-tool" || mode === "done-complete") {
+      const events = mode === "done-text" ? happy.slice(0, 4) : mode === "done-tool" ? happy.slice(0, 6) : happy;
+      res.end(sse(events) + "data: [DONE]\n\n");
+      return;
+    }
     if (mode === "cut-off") {
       res.end(sse([{ type: "response.created", response: {} }, { type: "response.output_text.delta", delta: "Hal" }]));
       return;
@@ -179,13 +188,14 @@ const backend = http.createServer((req, res) => {
 
 const log = new Logger(null, 1e9, 0, false);
 let adapter: ChatGptAdapter;
+let handled: ReturnType<ChatGptAdapter["handle"]>;
 const front = http.createServer((req, res) => {
   const chunks: Buffer[] = [];
   req.on("data", (c: Buffer) => chunks.push(c));
   req.on("end", () => {
     const json = JSON.parse(Buffer.concat(chunks).toString()) as AnthropicRequest;
     const requestPath = (req.url ?? "/v1/messages").split("?")[0] ?? "/v1/messages";
-    void adapter.handle(req, res, req.url ?? "/v1/messages", json, "gpt-5.6-terra", "high", { kind: requestKind(json, requestPath) });
+    handled = adapter.handle(req, res, req.url ?? "/v1/messages", json, "gpt-5.6-terra", "high", { kind: requestKind(json, requestPath) });
   });
 });
 
@@ -435,6 +445,45 @@ test("a stream cut off before response.completed → retryable overloaded_error,
   const whole = await call({ ...request, stream: false });
   assert.equal(whole.status, 529);
   assert.equal(JSON.parse(whole.text).error.type, "overloaded_error");
+});
+
+for (const fragment of ["done-text", "done-tool"] as const) {
+  test(fragment + ": [DONE] cannot complete a partial Responses turn", async () => {
+    mode = fragment;
+    const before = seen.length;
+    const streamed = await call(request);
+    const whole = await call({ ...request, stream: false });
+    assert.equal(seen.length - before, 2, "the adapter never replays a partial turn");
+    assert.deepEqual([streamed.text.includes('"type":"overloaded_error"'), streamed.text.includes("message_stop"), whole.status], [true, false, 529]);
+    assert.equal(JSON.parse(whole.text).error.type, "overloaded_error");
+  });
+}
+
+test("a completed Responses turn followed by [DONE] finishes exactly once", async () => {
+  mode = "done-complete";
+  const streamed = await call(request);
+  assert.equal(streamed.text.match(/event: message_stop/g)?.length, 1);
+  assert.match(streamed.text, /"stop_reason":"tool_use"/);
+  assert.match(streamed.text, /"cache_read_input_tokens":450/);
+  assert.doesNotMatch(streamed.text, /event: error/);
+});
+
+test("a client cancelling mid-answer does not log a successful turn", { timeout: 4000 }, async () => {
+  mode = "cancel-stream";
+  const controller = new AbortController();
+  const response = await fetch(`http://127.0.0.1:${frontPort}/v1/messages`, { method: "POST", body: JSON.stringify(request), signal: controller.signal });
+  const reader = response.body!.getReader();
+  try {
+    let text = "";
+    while (!text.includes("text_delta")) {
+      const part = await reader.read();
+      assert.equal(part.done, false);
+      text += new TextDecoder().decode(part.value);
+    }
+  } finally { controller.abort(); }
+  const outcome = await handled;
+  assert.equal(outcome.status, 0);
+  assert.equal(outcome.note, "client closed");
 });
 
 test("SSE error event → streamed Anthropic error event", async () => {

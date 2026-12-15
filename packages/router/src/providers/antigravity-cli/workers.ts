@@ -1186,25 +1186,35 @@ export type LaunchRequest = {
    * delegate call goes through the mod instead.
    */
   decline(): void;
-  /** Whether the request being answered now can carry the calls (checked again as they go out). */
-  readonly eligible: () => boolean;
+  /** Choose a listed type and book each call only when the response can actually carry it. */
+  prepare(): boolean;
   readonly done: Promise<LaunchOutcome[] | undefined>;
 };
 
-/** A launch for `specs` in `session`: its calls, booked with the bridge (`noteLaunch`) so their notifications are known as the jobs'. */
-export function launchRequest(bridge: WorkerBridge, session: string, specs: readonly WorkerSpec[], types: ReadonlySet<string>, eligible: () => boolean = () => true): LaunchRequest {
-  const calls = specs.map((spec) => launchCall(spec, types));
-  for (const call of calls) bridge.noteLaunch(session, call.id, call.jobId, call.spec.description);
+/** The first request may lack the type listing until Claude Code answers an earlier task card. */
+export function launchRequest(bridge: WorkerBridge, session: string, specs: readonly WorkerSpec[], types: ReadonlySet<string> | undefined, currentTypes: () => ReadonlySet<string> | undefined): LaunchRequest {
+  const calls = specs.map((spec) => launchCall(spec, types ?? new Set<string>()));
+  let booked = false;
   const { promise, resolve } = Promise.withResolvers<LaunchOutcome[] | undefined>();
   let settled = false;
   return {
     calls,
     done: promise,
-    eligible,
+    prepare: () => {
+      if (settled || booked) return false;
+      const now = currentTypes();
+      if (!now?.size) return false;
+      // Never downgrade a previously selected type when it disappears while the call waits.
+      if (!types) for (const call of calls) call.input.subagent_type = launchSubagentType(call.spec, now);
+      if (calls.some((call) => call.input.subagent_type !== "general-purpose" && !now.has(String(call.input.subagent_type)))) return false;
+      for (const call of calls) bridge.noteLaunch(session, call.id, call.jobId, call.spec.description);
+      booked = true;
+      return true;
+    },
     decline: () => {
       if (settled) return;
       settled = true;
-      for (const call of calls) bridge.forgetLaunch(call.id);
+      if (booked) for (const call of calls) bridge.forgetLaunch(call.id);
       resolve(undefined);
     },
     result: (replies) => {
@@ -1267,7 +1277,12 @@ const WORKER_MCP_INSTRUCTIONS_REST = [
   "Workers run in the background. A delegate call waits briefly; a worker still going after that is returned with `status: running` and a `job_id`, and keeps running after your turn ends.",
   "When a worker finishes, its report comes to you as a new message. Do not wait for it: tell the person what is under way and end your turn, or go on with other work that does not need the report.",
   "Provide a self-contained brief with exact file paths, goal, and verification criteria.",
-  "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model.",
+  "Prefer `tier` (`light`, `standard`, `hard`, `max`) and optional `domain` (`general`, `ui`, `backend`, `review`) rather than naming a model. Default is `standard` — move up or down only when a condition below fits:",
+  "- `light`: no judgment needed (lookups, log checks, applying finalized copy/translations, re-running tests/builds after fixes, mechanical bulk edits even across many files).",
+  "- `standard` (default): defined implementation (even across many files), fixing bugs with known cause/location (including red-team fix rounds), refactors, multi-file research/summaries, fresh 2nd-round review verification. File count or brief warnings alone do not make a task `hard`.",
+  "- `hard`: open-ended difficulty (debugging unknown root causes, loosely specified multi-module features, tricky state/concurrency/performance work, full 1st-round adversarial review).",
+  "- `max`: highest difficulty, high stakes, or core design (security/auth/payment/data-migration changes, retrying a hard bug a prior worker failed to solve, cross-system root-cause puzzles, architecture/protocol design).",
+  "Domain rules: use `ui` ONLY for visual design weighed by eye (`standard` = follow existing concept or simple visual tweak; `hard` = design from scratch or key screen/art; do not use `max` with `ui`, and do NOT use `ui` for UI bug/flicker fixes, safe-area/platform plumbing, wiring finished art, template filling, red-team fixes, or build/run/capture/QA). Use `backend` for server/API/DB work (still pick tier by difficulty, not `hard` by default). Use `review` for read-only adversarial review (`hard` for 1st round, `standard` for small changes or fresh 2nd-round verification).",
   "Only set `model` when the user explicitly asked for that model or a written project rule requires it, and always supply `model_reason` (`user \"<exact quote>\"` or `rule <path> — <summary>`).",
 ].join("\n");
 
@@ -1281,8 +1296,8 @@ const SINGLE_WORKER_SCHEMA = {
   properties: {
     description: { type: "string", description: "Short task title (3-8 words)." },
     task: { type: "string", description: "Self-contained task brief with file paths, goals, and verification steps." },
-    tier: { type: "string", enum: [...WORKER_TIERS], description: "Task difficulty tier (default: standard)." },
-    domain: { type: "string", enum: [...WORKER_DOMAINS], description: "Optional work domain for routing." },
+    tier: { type: "string", enum: [...WORKER_TIERS], description: "Task difficulty tier (default: standard). light = no-judgment lookups/copy-apply/re-verify/mechanical edits; standard = defined implementation, known-cause bug or red-team fixes, research, 2nd-round review; hard = unknown-cause debugging, open multi-module features, 1st-round red-team review; max = security/payment/migration, failed-hard retry debugging, cross-system root-cause puzzles, core architecture." },
+    domain: { type: "string", enum: [...WORKER_DOMAINS], description: "Optional work domain. ui = visual design weighed by eye ONLY (standard = follow concept/simple tweak, hard = new design/key art; exclude UI bug fixes, wiring, red-team fixes, builds, QA); backend = server/API/DB (do not default to hard); review = read-only red-team review." },
     model: { type: "string", description: "Optional explicit worker model name, only when requested by the user or a written rule." },
     model_reason: { type: "string", description: "Required when `model` is set: `user \"<exact quote>\"` or `rule <path> — <summary>`." },
   },

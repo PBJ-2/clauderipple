@@ -11,7 +11,7 @@ import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { requestKind } from "../src/routing.ts";
 
 const seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] = [];
-let mode: "text" | "tool" | "cut" | "badkey" = "text";
+let mode: "text" | "tool" | "cut" | "marker" | "cancel" | "badkey" = "text";
 const sse = (records: Record<string, unknown>[]) => records.map((record) => `data: ${JSON.stringify(record)}\n\n`).join("");
 
 const upstream = http.createServer((req, res) => {
@@ -24,6 +24,11 @@ const upstream = http.createServer((req, res) => {
       return;
     }
     res.writeHead(200, { "content-type": "text/event-stream" });
+    if (mode === "marker" || mode === "cancel") {
+      res.write(sse([{ candidates: [{ content: { parts: [{ text: "partial" }] } }] }]));
+      if (mode === "marker") res.end("data: [DONE]\n\n");
+      return;
+    }
     if (mode === "cut") {
       // A stream that stops with no finishReason and no usage, as a stalled vendor's did (§5 muse).
       res.end(sse([{ candidates: [{ content: { parts: [{ text: "Hal" }] } }] }]));
@@ -57,13 +62,14 @@ const upstreamPort = await listen(upstream);
 const log = new Logger(null, 1_000_000, 1, false);
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-google-adapter-"));
 let adapter = new GoogleAdapter("fake", { type: "google", auth: "api-key", apiKey: "test-key", url: `http://127.0.0.1:${upstreamPort}` }, home, log);
+let handled: ReturnType<GoogleAdapter["handle"]>;
 const front = http.createServer((req, res) => {
   const chunks: Buffer[] = [];
   req.on("data", (chunk: Buffer) => chunks.push(chunk));
   req.on("end", () => {
     const json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as AnthropicRequest;
     const requestPath = (req.url ?? "/v1/messages").split("?")[0] ?? "/v1/messages";
-    void adapter.handle(req, res, req.url ?? "/v1/messages", json, "gemini-3-pro-preview", "high", undefined, { kind: requestKind(json, requestPath) });
+    handled = adapter.handle(req, res, req.url ?? "/v1/messages", json, "gemini-3-pro-preview", "high", undefined, { kind: requestKind(json, requestPath) });
   });
 });
 const frontPort = await listen(front);
@@ -185,6 +191,32 @@ test("a stream cut off with no finishReason ends in a retryable overloaded_error
   const response = await call(request);
   assert.match(response.text, /"type":"overloaded_error"/);
   assert.doesNotMatch(response.text, /message_stop/);
+});
+
+test("a transport marker cannot replace Gemini finishReason", async () => {
+  mode = "marker";
+  const response = await call(request);
+  assert.match(response.text, /"type":"overloaded_error"/);
+  assert.doesNotMatch(response.text, /message_stop/);
+  assert.equal((await handled).status, 529);
+});
+
+test("a cancelled Gemini stream is neither a successful answer nor an upstream error", { timeout: 4000 }, async () => {
+  mode = "cancel";
+  const controller = new AbortController();
+  const response = await fetch(`http://127.0.0.1:${frontPort}/v1/messages`, { method: "POST", body: JSON.stringify(request), signal: controller.signal });
+  const reader = response.body!.getReader();
+  try {
+    let text = "";
+    while (!text.includes("text_delta")) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      text += new TextDecoder().decode(chunk.value);
+    }
+  } finally { controller.abort(); }
+  const result = await handled;
+  assert.equal(result.status, 0);
+  assert.equal(result.note, "client closed");
 });
 
 test("a 400 with API_KEY_INVALID maps to an Anthropic authentication_error", async () => {

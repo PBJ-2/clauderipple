@@ -2038,7 +2038,10 @@ export class Proxy {
                 // agy owns its login. A fresh external sign-in can recover without a config edit.
                 if (o.status >= 400) { if (!o.requestSpecific) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs); }
                 else if (o.status > 0 && !path.startsWith("/v1/messages/count_tokens")) this.pool.succeed(poolName, "default");
-              } else this.recordOutcome(route.provider, o.status);
+              } else if (o.status !== 0 || !res.destroyed) {
+                // A caller cancelling its stream is not a connection failure on the provider.
+                this.recordOutcome(route.provider, o.status);
+              }
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);

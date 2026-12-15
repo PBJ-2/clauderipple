@@ -567,6 +567,10 @@ async function plainAgent() {
           fail(id, { code: -32603, message: "Internal error: the prompt failed" });
           break;
         }
+        // Delay only the throwaway transcript summary, not the waiting conversation or its /compact.
+        if (text.startsWith("Conversation to summarize:") && fs.existsSync(path.join(state, "slow-summary"))) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+        }
         // `/compact <instructions>` is agy's /compact too.
         const scenario = /^\/compact\b/.test(text) ? "/compact" : text.trim().split("\n").at(-1).trim();
         running = { id, scenario };

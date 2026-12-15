@@ -74,14 +74,23 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
  * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
  * it sees the queue as it was before such items were listed. One that announces `appStateV1` gets each Claude app
  * session's APP_VIEW (as the app's fresh row says it, with `stateSource` and `stateObservedAt`); one that does not gets
- * the file-based summary, the same bytes as before the app's directory was read at all.
+ * the file-based summary. In both lists a routine's automatic completion belongs to its run history, not the review queue.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
   // The view is the session's whole summary but for the status line the server adds after listing (server.ts listed).
-  const sourced = !features.has("appStateV1") ? sessions : sessions.map(session => {
-    const view = session[APP_VIEW];
-    if (!view) return session;
-    return session.activity ? { ...view, activity: session.activity } : view;
+  const appState = features.has("appStateV1");
+  const sourced = sessions.map(session => {
+    const view = appState ? session[APP_VIEW] : undefined;
+    const shown = view && session.activity ? { ...view, activity: session.activity } : view ?? session;
+    if (!shown.scheduledRun) return shown;
+    // Desktop keeps its unread dot on each run under Routines. The phone flattens those runs into the
+    // conversation list. Project only the passive completion, never change the host's push or read records.
+    const { scheduledRun: _, ...run } = shown;
+    if ((run.state === "idle" || run.state === "stopped") && !run.background && !run.pending && !run.attention?.marked) {
+      if (run.unread) run.unread = false;
+      if (run.attention?.reason === "finished") run.attention = null;
+    }
+    return run;
   });
   // The live status line (activityV1) is new: a client that did not ask gets the summary it always had.
   const listed = features.has("activityV1") ? sourced : sourced.map(session => {

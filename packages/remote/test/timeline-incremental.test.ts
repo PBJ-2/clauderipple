@@ -5,6 +5,20 @@ import assert from "node:assert/strict";
 import { IncrementalTimeline, reduce, timelineItems, type Outgoing } from "../web/timeline.ts";
 import type { EventBody, SessionEvent, ToolCall } from "../src/protocol.ts";
 
+test("deferring a partial page's state does not change the web projection or revive a finished row", () => {
+  const timeline = new IncrementalTimeline();
+  const first: SessionEvent = { kind: "delta", seq: 12, at: 12, msg: "a", text: "pending" };
+  const items = [first];
+  const active = (events: SessionEvent[], partial: boolean, defer: boolean) =>
+    timeline.view(events, [], !partial, defer).items.some(item => item.type === "assistant" && item.streaming);
+  assert.equal(active(items, true, true), true);
+  assert.deepEqual(timeline.view(items), reduce(items));
+  assert.equal(active(items, true, false), false);
+  assert.equal(active(items, true, true), true);
+  assert.equal(active(items, false, true), false);
+  assert.equal(active([...items, { kind: "result", seq: 13, at: 13, ok: true, ms: 1, turns: 1 }], true, true), false);
+});
+
 /** A small deterministic generator (mulberry32), so a failing seed can be replayed. */
 function random(seed: number): () => number {
   let a = seed >>> 0;

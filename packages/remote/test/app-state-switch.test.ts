@@ -59,8 +59,8 @@ const shownAt = (confirmed: number | undefined, now: number): number | undefined
 const appRow = (extra: Partial<AppDirectoryRow> = {}): AppDirectoryRow => ({ id: APP, title: "PC title", archived: false, pinned: false, group: null, state: "idle", ...extra });
 
 /** A Claude app session the host only lists (no record): its transcript, its sidebar row, its registry entry. */
-function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number, extra: Partial<SessionsOptions> = {}) {
-  const app = claudeAppData(t, CLI);
+function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number, extra: Partial<SessionsOptions> = {}, scheduledTaskId?: string) {
+  const app = claudeAppData(t, CLI, undefined, scheduledTaskId);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-state-switch-"));
   const projects = path.join(dir, "projects");
   fs.mkdirSync(path.join(projects, "project"), { recursive: true });
@@ -248,6 +248,33 @@ test("a session a CLI outside the app holds keeps the files' projection, fresh r
   // The scan reads the process tables at its own pace.
   await waitFor(() => { r.send([appRow({ state: "working" })]); return f.row().ownedExternally === true; });
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
+});
+
+test("a routine's unread result stays in history across app reports, file fallback and manual unread/read", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now, {}, "daily");
+  const check = (source: "files" | "app", group: "done" | "review") => {
+    const s = f.row();
+    assert.deepEqual([s.stateSource, s.group, sessionGroup(s), sessionGroup(f.old())], [source, "sidebar:routines", group, group]);
+    assert.equal("scheduledRun" in s, false);
+  };
+  check("files", "done");
+  r.send([appRow({ state: "unread" })]);
+  check("app", "done");
+  assert.equal(f.sessions.list().find(s => s.id === CLI)?.unread, true);
+  f.sessions.markUnread(CLI);
+  check("app", "review");
+  r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  check("files", "review");
+  f.sessions.markSeen(CLI);
+  check("files", "done");
+  r.take("p-b");
+  r.send([appRow({ state: "unread", activityAt: r.clock.now + 1 })]);
+  check("app", "done");
+  for (const [state, bucket] of [["needs_input", "input"], ["working", "working"], ["failed", "failed"]] as const) {
+    r.send([appRow({ state })]);
+    assert.equal(sessionGroup(f.row()), bucket);
+  }
 });
 
 test("the phone's own mark unread stands on a fresh idle row until the phone reads it", t => {

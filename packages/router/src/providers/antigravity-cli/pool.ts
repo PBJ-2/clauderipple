@@ -45,6 +45,8 @@ export type QuestionWait = {
   readonly images?: true;
   /** agy's workers as Claude Code's own `Agent` calls (workers.ts `launchRequest`): Claude Code answers them at once. */
   readonly launch?: true;
+  /** Pause this automatic card's wait while Claude Code summarizes instead of sending its result. */
+  pauseForSummary?(): () => void;
   /** The mod's id of the Claude Code turn the card went out in, when the mod reported one (`AgentRequest.turnId`). */
   readonly turnId?: string;
   abandon(reason: string, acknowledge: boolean): Promise<void>;

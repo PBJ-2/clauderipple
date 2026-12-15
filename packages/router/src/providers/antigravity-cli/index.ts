@@ -44,7 +44,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
-  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, withQueuedNotes, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1934,6 +1934,8 @@ export class AntigravityAgentAdapter {
       res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }).end(body);
       return { status: 200, bytes: Buffer.byteLength(body), note: "estimated" };
     }
+    const normalized = withQueuedNotes(json.messages);
+    if (normalized !== json.messages) json = { ...json, messages: normalized };
     // A turn Claude Code started from background-work notifications alone (`notificationTurn`): Claude Code's
     // trailing `system` notifications become a user message of the router's, so this turn's task is them and
     // its history the conversation up to the newest reply — never an older user message run again
@@ -2951,6 +2953,7 @@ export class AntigravityAgentAdapter {
     let summaryOut = false;
     /** The conversation whose agy `/compact` this compaction leaves owed once its summary is out (`compactOwed`). */
     let owedFor: string | undefined;
+    let resumeCard: (() => void) | undefined;
     const forgetCompaction = (): void => {
       if (!inSession || !prompting || summaryOut || !key || !session?.sessionId) return;
       // The chain stays: the session still holds the conversation it names, and the next turn continues
@@ -2969,7 +2972,8 @@ export class AntigravityAgentAdapter {
         // card out during an autocompact told the next response agy's whole context, and Claude Code
         // compacted again at once).
         const open = this.pool.questions.get(lockKey);
-        label = open?.task ? "compaction; the conversation's agy turn works on past its task list card" : open?.images ? "compaction; the conversation's agy turn waits for its images card's result" : "compaction; the conversation's agy turn waits for the person's answer";
+        resumeCard = open?.pauseForSummary?.();
+        label = open?.launch ? "compaction; the conversation's agy turn waits for worker launch results" : open?.task ? "compaction; the conversation's agy turn works on past its task list card" : open?.images ? "compaction; the conversation's agy turn waits for its images card's result" : "compaction; the conversation's agy turn waits for the person's answer";
         // Owed only once the summary has reached Claude Code (`owedFor`, at the reply's end): a summary that
         // failed, or whose client left, compacted nothing, and Claude Code still holds the whole conversation.
         if (store.get(lockKey)) owedFor = lockKey;
@@ -3395,22 +3399,17 @@ export class AntigravityAgentAdapter {
           // Read whenever asked: `json`, `mode` and `work.who` are the request being answered now. The calls
           // are checked again as they go out (`eligible`): queued behind another card, they may go out in the
           // response to a later request, which may be in plan mode or offer no `Agent` (red-team 2026-12-11).
-          const launchable = (): Set<string> | undefined => {
-            if (compaction || work.who.agentId || !key || !work.who.session || !this.workers) return undefined;
-            if (mode === "plan" || work.who.permissionMode === "plan" || planModeActive(json)) return undefined;
-            if (!offeredTools(json).has(AGENT_TOOL)) return undefined;
-            return agentTypes(json);
-          };
-          const types = launchable();
+          const owner = work.who.session;
           const hook = session?.hooks?.launch;
-          if (!types || !hook || !work.who.session || !this.workers) return undefined;
-          // A call of agy's is a protocol message of its session too (what shows it took in a result).
+          if (compaction || !key || !owner || !this.workers || !hook) return undefined;
+          const allowed = (): boolean => work.who.session === owner && !work.who.agentId && mode !== "plan" &&
+            work.who.permissionMode !== "plan" && !planModeActive(json) && offeredTools(json).has(AGENT_TOOL);
+          if (!allowed()) return undefined;
+          // 2.1.345 can first list its agent types beside a task card's result. Queue the delegate
+          // behind the card even without that listing; never guess a type if it is still missing.
+          const types = agentTypes(json);
           session?.heard();
-          const request: LaunchRequest = launchRequest(this.workers, work.who.session, specs, types, () => {
-            const now = launchable();
-            return !!now && request.calls.every((call) => call.input.subagent_type === "general-purpose" || now.has(String(call.input.subagent_type)));
-          });
-          this.log.info(`agy ${this.name}: agy delegated ${specs.length} worker(s); they start as Claude Code's own background agents (${request.calls.map((call) => `${call.jobId} ${String(call.input.subagent_type)}`).join(", ")})`);
+          const request = launchRequest(this.workers, owner, specs, types, () => allowed() ? agentTypes(json) : undefined);
           hook(request);
           return request.done;
         },
@@ -3652,7 +3651,8 @@ export class AntigravityAgentAdapter {
         const waitMs = heldFor ? this.timings.sendNowMs : asked.steerPoint ? this.timings.steerMs : auto ? this.timings.taskCardMs : this.timings.questionMs;
         /** A task list card dropped for want of its result: withdrawn only once agy's prompt is over and `questionMs` passed. */
         let lateDrop: NodeJS.Timeout | undefined;
-        const deadline = setTimeout(() => {
+        const expire = (): void => {
+          expired = true;
           // The app's task list is progress only: no result in time drops the card, never agy's turn. agy
           // works on; the card's result, should it still come, continues the turn as ever, and the person's
           // next message withdraws it as any open card (red-team round 1, 2026-12-10: the timeout cancelled
@@ -3690,7 +3690,33 @@ export class AntigravityAgentAdapter {
             heldFor ? `no "send now" resend in ${Math.round(waitMs / 1000)} s` : asked.steerPoint ? `no result for the steer point in ${Math.round(waitMs / 1000)} s` : auto ? `no result for the task card in ${Math.round(waitMs / 1000)} s` : `no answer in ${Math.round(waitMs / 60_000)} min`,
             !heldFor,
           );
-        }, waitMs);
+        };
+        // Claude Code can take longer to summarize than the card's entire wait (147 s vs 120 s,
+        // 2026-12-12). Exclude only time spent on this conversation's summary. Overlaps share one
+        // pause; even a stalled or endlessly retried summary buys at most one watchdog interval.
+        let expired = false;
+        let due = performance.now() + waitMs;
+        let deadline = setTimeout(expire, waitMs);
+        if (pending.task || pending.images || pending.launch) {
+          let holds = 0, since = 0, budget = this.timings.watchdogMs;
+          pending.pauseForSummary = () => {
+            if (expired || woken || budget <= 0) return () => {};
+            if (++holds === 1) {
+              since = performance.now();
+              clearTimeout(deadline);
+              deadline = setTimeout(expire, Math.max(0, due - since) + budget);
+            }
+            return () => {
+              if (--holds || expired || woken || this.pool.questions.get(questionKey) !== pending) return;
+              const now = performance.now();
+              const elapsed = Math.min(now - since, budget);
+              budget -= elapsed;
+              due += elapsed;
+              clearTimeout(deadline);
+              deadline = setTimeout(expire, Math.max(0, due - now));
+            };
+          };
+        }
         // agy's prompt ended while the question is open (agy crashed or exited): no prompt is left for the
         // answer, so the card is withdrawn without taking Claude Code's digest — the record stays
         // interrupted, and the answer, when it comes, resumes this agy session as a late one. agy's turn
@@ -4079,6 +4105,7 @@ export class AntigravityAgentAdapter {
       reply.fail(failure.status, mayHaveChanged ? "api_error" : failure.type, message, headers);
       return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${mayHaveChanged ? "; agy had acted, not retried" : acted ? "; agy had only read" : ""}`, ...scope, ...spent };
     } finally {
+      resumeCard?.();
       settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" }, released);
       this.pool.turns.delete(turn);
       watch?.stop();
@@ -5072,11 +5099,12 @@ export class AntigravityAgentAdapter {
           const launch = event.launch;
           // The request this response answers may no longer carry them (plan mode since, no `Agent`): declined,
           // agy's delegate call goes through the mod, and the answer reads on.
-          if (!launch.eligible()) {
-            this.log.info(`agy ${this.name}: agy's ${launch.calls.length} worker(s) can no longer go out as Agent calls in this request (plan mode or no Agent tool); they start through the mod`);
+          if (!launch.prepare()) {
+            this.log.info(`agy ${this.name}: agy's ${launch.calls.length} worker(s) can no longer go out as Agent calls in this request (plan mode, missing Agent tool or unavailable type); they start through the mod`);
             launch.decline();
             continue;
           }
+          this.log.info(`agy ${this.name}: agy delegated ${launch.calls.length} worker(s); they start as Claude Code's own background agents (${launch.calls.map((call) => `${call.jobId} ${String(call.input.subagent_type)}`).join(", ")})`);
           flush();
           shown = undefined;
           reply.endStep();

@@ -72,6 +72,15 @@ export function parseBridgePoll(raw: unknown, session: string): { jobs: BridgeJo
 
 /** The router's tag around a worker notification (router workers.ts `NOTICE_TAG`). */
 const NOTICE = /^<ripple-worker-results jobs="wk_[0-9a-f]{16}(?:,wk_[0-9a-f]{16}){0,31}">\n[\s\S]+\n<\/ripple-worker-results>$/
+const PLUGIN_HEAD = 'The ripple plugin sent a message:\n'
+const PLUGIN_TAIL = "\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns — it starts this turn in the user's place. Address the message above."
+
+/** UserMessage carries the plugin's bare text; also recognize the 2.1.345 frame on stored rows. */
+export function isWorkerNotice(text: string): boolean {
+  if (!text.startsWith(PLUGIN_HEAD)) return NOTICE.test(text)
+  return NOTICE.test(text.slice(PLUGIN_HEAD.length, text.endsWith(PLUGIN_TAIL) ? -PLUGIN_TAIL.length : undefined))
+}
+
 const DELIVERY_KEY = /^dl_[0-9a-f]{12}$/
 
 /**

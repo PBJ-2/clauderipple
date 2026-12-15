@@ -485,6 +485,8 @@ export interface SessionSummary {
   stateObservedAt?: number;
   /** Host-internal, never sent: what an `appStateV1` client gets in place of this summary (APP_VIEW). */
   [APP_VIEW]?: SessionSummary;
+  /** Host-only: this is a scheduled run, independent of its current section or pin. Removed by clientSessions. */
+  scheduledRun?: true;
   [LEGACY_LAST_SEQ]?: number;
   createdAt: number;
   updatedAt: number;

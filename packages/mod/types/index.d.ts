@@ -539,6 +539,7 @@ declare module 'claude-code' {
   interface PluginState {
     ripple: {
       line: StatusLine
+      lineKind: 'down' | 'restart' | null
       /** What the phone queued for this chat, from the host's queue.json; null when nothing. */
       phoneQueue: { count: number; first: string } | null
       last: StatusRequest | null
@@ -621,6 +622,8 @@ declare module 'claude-code' {
       contextShowAll: ('memory' | 'mcp' | 'skills' | 'agents')[]
       /** The person's last two prompts as submitted, mid-turn ones included for the judge (2026-10-24). */
       heardPrompts: string[]
+      /** Recent user rows no longer visible after a main compaction. Never a model pin. */
+      compactedWords: string[]
       delegationPin: DelegationPin | null
       jev: JevState
       routerModels: RouterModel[]

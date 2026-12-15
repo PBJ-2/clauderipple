@@ -15,6 +15,7 @@ const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 export const UNGROUPED = "sidebar:ungrouped";
 export const PHONE_GROUP = "sidebar:phone";
 export interface SidebarSession { cliSessionId: string; sessionId: string; title: string; unread: boolean; archived: boolean; hidden?: boolean; group: string; order: number; activity: number; created: number;
+  scheduledRun?: true;
   /** CLI ids this app session held before (its `priorCliSessionIds`: a /clear in place, a resume), oldest first, capped at the newest few. */
   prior: string[];
   /** The row names no CLI id now (`cliSessionId` is empty): its conversation was cleared and the next one has not started. */
@@ -217,6 +218,7 @@ export class DesktopSidebar {
       const focused = number(v.lastFocusedAt), active = number(v.lastActivityAt);
       const seen = focused > 0 && active > 0 && focused >= active;
       rows.push({ cliSessionId: cleared ? "" : string(v.cliSessionId), sessionId, title: string(v.title), unread: unread.has(sessionId) && !seen,
+        ...(routine ? { scheduledRun: true as const } : {}),
         archived: v.isArchived === true || archived.has(sessionId), group: routine ? "routines" : manual.some(g => g?.id === group) ? group : "sessions",
         order: 0, activity: number(v.lastActivityAt) || number(v.createdAt), created: number(v.createdAt),
         prior: array(v.priorCliSessionIds).filter((p): p is string => typeof p === "string" && UUID.test(p) && p !== string(v.cliSessionId)).slice(-PRIOR_CAP),
@@ -287,7 +289,7 @@ export class DesktopSidebar {
       // A record's row is the app session's too: a `#local_…` link in a conversation finds it by the app's id.
       const appSessionId = s.appSessionId ?? (row.sessionId.startsWith("local_") ? row.sessionId : undefined);
       const attention = s.attention === undefined ? {} : { attention: appAttention(s.attention, row, now) };
-      return [{ ...s, ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
+      return [{ ...s, ...(row.scheduledRun ? { scheduledRun: true as const } : {}), ...(appSessionId ? { appSessionId } : {}), ...(supersedes.length ? { supersedes } : {}), ...(row.archived ? { archived: true } : {}), ...attention, title: row.title.trim() || s.title, unread: row.unread, group: row.group, order: row.order, updatedAt: row.activity }];
     });
   }
 }

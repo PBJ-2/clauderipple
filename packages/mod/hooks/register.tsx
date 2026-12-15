@@ -1,7 +1,7 @@
 // Engine wiring lives here: imported logic and drawings never receive the engine interface.
 // Timers own background work; hooks only admit/rewrite a request and record its result.
 import { atom, read, update } from 'claude-code'
-import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
+import type { AgentSpawnInput, EngineInterface, ModelCompleteResult, ModelForkResult, PermissionRequestDecision, Register, RenderElement, RenderInput, RenderNode, SessionCompactResult, SessionContextBreakdown, SessionContextUsage, SessionMessage, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
 import type { AgentRec, BgTask, CacheMemory, CostSummary, Effort, JudgeInput, JudgeKind, JudgeRun, LimitItem, ModSettingsSnapshot, Pick, Settings, StatusRequest, TierTarget, Verdict, WorkerCandidate, WorkerPick, WorkerVerdict } from '../types'
 import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normalizeSettings, settingsChanges } from './settings'
 import { rungOf, workerLadderLine } from './ladder'
@@ -9,7 +9,7 @@ import { debugText, langFrom, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
+import { DeliveryLedger, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, isWorkerNotice, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents, type BridgeJobOffer } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -23,6 +23,8 @@ import type { HeldReply, HostAnswer } from './approval'
 import { steersTurn, stopsTurn } from './inbox'
 import { DETACH_TOOL, START_MODES, START_TOOL, childSettings, imagesMayRide, launchOutcome, phoneLaunch, sameModel, startInput } from './desktop-create'
 import { ActivityRecorder, observed, producerId } from './desktop-activity'
+import { boundaryCount } from './compact-history'
+import { AgyQueue } from './agy-queue'
 import { AppStateReporter } from './desktop-state'
 import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
@@ -131,6 +133,27 @@ const contextShowAll = atom({ plugin: 'ripple', key: 'contextShowAll' } as const
  * heard and the worker went by tier (2026-10-23). A model reason's quote is looked for in these too.
  */
 const heardPrompts = atom({ plugin: 'ripple', key: 'heardPrompts' } as const, [] as string[])
+// A quoted worker reason still has the same ten-message window after compaction. Only the
+// removed prefix is missing from session.messages(); never take new evidence from a summary.
+const compactedWords = atom({ plugin: 'ripple', key: 'compactedWords' } as const, [] as string[])
+const REASON_WINDOW = 10
+function recentWords(messages: readonly SessionMessage[]): string[] {
+  const words: string[] = []
+  for (let i = messages.length - 1; i >= 0 && words.length < REASON_WINDOW; i--) {
+    const text = humanText(messages[i]!)
+    if (text) words.unshift(text)
+  }
+  return words
+}
+function removedWords(prefix: string[], before: readonly SessionMessage[], after: readonly SessionMessage[]): string[] {
+  const original = recentWords(before)
+  const kept = recentWords(after)
+  // Core keeps a suffix verbatim. Count repeated identical prompts by position, not as a set.
+  let overlap = 0
+  while (overlap < kept.length && overlap < original.length && kept.at(-1 - overlap) === original.at(-1 - overlap)) overlap++
+  const window = [...prefix, ...original].slice(-REASON_WINDOW)
+  return window.slice(0, window.length - overlap)
+}
 const delegationPin = atom({ plugin: 'ripple', key: 'delegationPin' } as const, null)
 const jev = atom({ plugin: 'ripple', key: 'jev' } as const, { source: null, test: { state: 'idle' } })
 const routerModels = atom({ plugin: 'ripple', key: 'routerModels' } as const, [])
@@ -166,6 +189,51 @@ let judgeSequence = 0
 /** Jev's network blips and timeouts in a row. */
 let jevBlips = 0
 let generation = 0
+// The atom belongs to the running engine. A resume can bind that engine to a different chat.
+// Keep only a scalar in the shared store, never transcript rows or paths.
+type CompactChat = { id: string; base: number; added: number; saving: Promise<void> }
+let compactChat: CompactChat | null = null
+const countKey = (id: string) => 'compactions:' + id
+async function showCount($: EngineInterface, chat: CompactChat, save: boolean) {
+  // An increment racing the initial read must be applied once, whichever state write wins.
+  await update($, compactions, n => compactChat === chat ? chat.base + chat.added : n)
+  if (!save || !chat.id || compactChat !== chat) return
+  chat.saving = chat.saving.then(async () => {
+    if (compactChat === chat) await $.store.set(countKey(chat.id), chat.base + chat.added)
+  }).catch(() => undefined)
+  await chat.saving
+}
+async function bindCount($: EngineInterface, id?: string, clear = false) {
+  const previous = compactChat
+  const chat: CompactChat = { id: id ?? '', base: 0, added: 0, saving: Promise.resolve() }
+  compactChat = chat
+  const current = () => compactChat === chat
+  try {
+    if (!previous && !clear) chat.base = await read($, compactions) // hot reload, even without a file
+    if (!chat.id) chat.id = await $.session.id()
+    if (!current()) return
+    const initial = clear ? 0 : await $.store.get(countKey(chat.id)).catch(() => undefined)
+    const known = typeof initial === 'number' && Number.isSafeInteger(initial) && initial >= 0
+    if (known) chat.base = initial
+    if (!current()) return
+    await showCount($, chat, clear)
+    if (!current() || known) return
+    // Snapshot before returning to core. A later compaction isn't in the snapshot; the hook
+    // adds it independently. A timer keeps the scan off the startup and band render paths.
+    const path = (await $.session.info()).transcriptPath
+    if (!current() || !path || path.split(/[\\/]/).pop() !== chat.id + '.jsonl') return
+    const { size } = await $.fs.stat(path)
+    if (!size || !current()) return
+    $.clock.after(1, async () => {
+      try {
+        const count = await boundaryCount(size, (offset, length) => $.fs.read(path, { offset, length }), current)
+        if (count === null || !current()) return
+        chat.base = count
+        await showCount($, chat, count + chat.added > 0)
+      } catch { /* history is optional */ }
+    })
+  } catch { /* no local transcript, e.g. a remote workspace */ }
+}
 /** The press whose handoff fork is running: a result carries it so a /clear cannot be handed another chat's note. */
 let handoffRun = 0
 /**
@@ -1097,7 +1165,8 @@ async function requestPick($: EngineInterface, e: AgentSpawnInput, s: Settings):
     // the user's words must be ones they said, and the name must be a model this machine can run.
     if (!reason) return { deny: t(language, 'workers.noReason', { name: asked }) }
     if (reason.source === 'user') {
-      const words = (await $.session.messages()).flatMap(m => { const text = humanText(m); return text ? [text] : [] }).slice(-10)
+      const visible = recentWords(await $.session.messages())
+      const words = [...await read($, compactedWords), ...visible].slice(-REASON_WINDOW)
       words.push(...await read($, heardPrompts))
       if (!reason.quote || !userSaid(reason.quote, words)) return { deny: t(language, 'workers.notSaid', { name: asked }) }
     } else if (!ruleReason(reason.text)) return { deny: t(language, 'workers.noReason', { name: asked }) }
@@ -1830,6 +1899,7 @@ async function stopTurn($: EngineInterface, offer: { sentAt?: unknown }): Promis
   if (!turnId || !stopsTurn(offer, currentTurnAt)) return false
   // A Stop is no "send now": an Antigravity agent turn the router holds for one is let go at once (the abort does not
   // raise session.stop).
+  retireQueue()
   void signalAgySteer($, turnId, true).catch(() => undefined)
   await $.turn.abort({ turnId })
   return true
@@ -1972,6 +2042,61 @@ async function signalAgySteer($: EngineInterface, turnId: string | null, stop = 
   const session = await $.session.id()
   const body = stop ? (turnId === null ? { session, stop: true } : { session, stop: true, turnId }) : { session, turnId }
   await $.http.fetch(`${await adminUrl($)}/api/agy-steer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 1000 })
+}
+// In desktop stream-json the SDK submit hook fires at delivery, not at enqueue. An agy
+// prompt can run for minutes without a Claude Code tool result to deliver that input on.
+// Watch the current main turn's new metadata only; the engine still delivers the words.
+type QueueWatch = { turn: string; path: string; offset: number; queue: AgyQueue; reading: boolean; attempts: number }
+let queueWatch: QueueWatch | null = null
+// Invalidate an in-flight setup too: Stop can arrive before the first stat resolves.
+let queueEpoch = 0
+function retireQueue(): number {
+  queueWatch = null
+  return ++queueEpoch
+}
+async function watchQueue($: EngineInterface, turn: string, since: number, epoch: number): Promise<void> {
+  if (!await onAgyModel($)) return
+  const session = await $.session.id()
+  const path = (await $.session.info()).transcriptPath
+  if (!path || path.split(/[\\/]/).pop() !== session + '.jsonl') return
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat && (stat.kind !== 'file' || stat.isLink)) return
+  // A new session may not have created the transcript yet. Never start at byte zero
+  // of a large existing transcript if the initial stat happened to fail.
+  if (epoch === queueEpoch && turn === currentTurn) queueWatch = { turn, path, offset: stat?.size ?? -1, queue: new AgyQueue(session, since), reading: false, attempts: 0 }
+}
+async function checkQueue($: EngineInterface): Promise<void> {
+  const w = queueWatch
+  if (!w || w.reading || w.turn !== currentTurn) return
+  w.reading = true
+  try {
+    const { size, kind, isLink } = await $.fs.stat(w.path)
+    if (w !== queueWatch || kind !== 'file' || isLink) return
+    if (w.offset < 0) w.offset = Math.max(0, size - 256 * 1024)
+    if (size < w.offset) { retireQueue(); return }
+    // Limit work per tick even when the engine just stored a large request or attachment.
+    for (let i = 0; i < 4 && w.offset < size; i++) {
+      const length = Math.min(256 * 1024, size - w.offset)
+      const text = await $.fs.read(w.path, { offset: w.offset, length })
+      if (!text || w !== queueWatch) return
+      w.queue.append(text)
+      w.offset += length
+    }
+    if (w.offset < size) return
+    if (!w.queue.due()) { w.attempts = 0; return }
+    const admin = await adminUrl($)
+    if (!await onAgyModel($) || await $.session.id() !== w.queue.session || w !== queueWatch || currentTurn !== w.turn) return
+    // A request still starting may not hold its router lock yet. Only retry an explicit
+    // negative acknowledgement; an ambiguous timeout could already have opened a point.
+    const body = JSON.stringify({ session: w.queue.session, turnId: w.turn })
+    const res = await $.http.fetch(admin + '/api/agy-steer', { method: 'POST', headers: { 'content-type': 'application/json' }, body, timeoutMs: 1000 }).catch(() => null)
+    let missed = false
+    try { missed = !!res?.ok && object(JSON.parse(res.text)).heard === false } catch { /* ambiguous */ }
+    if (missed && ++w.attempts < 3) return
+    w.queue.sent()
+    w.attempts = 0
+  } catch { /* no local history or router: the engine still owns delivery */ }
+  finally { w.reading = false }
 }
 /** The engine's permission mode for this session, or undefined when it serves none (or one that is not a mode's letters). */
 async function engineMode($: EngineInterface): Promise<string | undefined> {
@@ -2594,7 +2719,7 @@ function startTimers($: EngineInterface): void {
   $.clock.every(1500, async () => { await pollPhoneInbox($) })
   // Its own cadence inside (hello every 5 s ± 20%, apart from the reads; the holder's list every ~2 s with a phone
   // connected, ~20 s otherwise).
-  $.clock.every(1000, async () => { await appStateOf($).tick() })
+  $.clock.every(1000, async () => { await Promise.all([appStateOf($).tick(), checkQueue($)]) })
   $.clock.every(3000, async () => { await pollSettingsJobs($) })
   $.clock.every(3000, async () => { await refreshRouter($) })
   $.clock.every(15000, async () => { await tick($) })
@@ -3492,6 +3617,7 @@ export const register: Register = on => {
     const result = await next(e)
     jevBlips = 0
     seatTold.clear()
+    await bindCount($)
     try {
       // A failure here must not cost the commands: without them there is no /ripple to look with.
       try { await loadSettings($); await $.ui.status(undefined) }
@@ -3539,7 +3665,7 @@ export const register: Register = on => {
   on('session.stop', async ($, e, next) => {
     // Esc (or a client's Stop) is no "send now": a turn the router holds for one is let go at once.
     // The turn it stops is named: the signal is not awaited, and the router must not take it for the next turn's.
-    if (e.isTurnRunning) void signalAgySteer($, currentTurn, true).catch(() => undefined)
+    if (e.isTurnRunning) { retireQueue(); void signalAgySteer($, currentTurn, true).catch(() => undefined) }
     return next(e)
   })
   // The steer tool is the router's for an Antigravity agent's main turn alone: no other model's list holds it, and a
@@ -3554,7 +3680,19 @@ export const register: Register = on => {
     // Does nothing: Claude Code attaches the person's queued message to this result.
     return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
   })
+  // A rewind can keep the same session id while dropping recent instructions.
+  on('session.load', async ($, e, next) => {
+    const result = await next(e)
+    if (result.id) {
+      retireQueue()
+      await bindCount($, result.id)
+      await update($, compactedWords, () => [])
+      await update($, heardPrompts, () => [])
+    }
+    return result
+  })
   on('session.end', async ($, e, next) => {
+    retireQueue()
     // A /clear ends the conversation with no session.start after it: until `$.session.id()` names the next one, the app
     // directory's hello says this app session has no current CLI rather than the ended one.
     try { if (typeof e.sessionId === 'string') appStateReporter?.ended(e.sessionId) } catch { /* shadow only */ }
@@ -3570,6 +3708,7 @@ export const register: Register = on => {
       } catch { /* the router is down: its jobs end by the stall rule */ }
     }
     await update($, delegationPin, () => null)
+    await update($, compactedWords, () => [])
     await update($, heardPrompts, () => [])
     return next(e)
   })
@@ -3579,6 +3718,10 @@ export const register: Register = on => {
       if (e.source === 'clear') clearedTo = e.session_id
       if (['clear', 'resume', 'fork'].includes(e.source)) {
         generation++
+        retireQueue()
+        await bindCount($, e.session_id, e.source === 'clear')
+        await update($, compactedWords, () => [])
+        await update($, heardPrompts, () => [])
         // The phone's live line: each hook files its work under the id `$.session.id()` answers as it fires; the id
         // this event names is only the fallback for a hook whose read failed (after a /clear or resume it can be the old one).
         try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
@@ -3611,7 +3754,6 @@ export const register: Register = on => {
           await update($, lastRealReplyAt, () => null)
           await forgetWarm($)
           if (await read($, kept)) await update($, kept, () => null)
-          await update($, compactions, () => 0)
         }
         if (e.model) await update($, modelIs, () => e.model!)
         // A /clear starts an empty chat on the model the app names for it, which need not be the one its requests
@@ -3765,6 +3907,14 @@ export const register: Register = on => {
     } catch (error) { await report($, 'spinner step', error) }
     return next(e)
   })
+  // A fallback worker wakes the session via a framed submit. Hide only our own report row:
+  // leave delivery, history, normal task notifications and anything sent as the person untouched.
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    const { origin, text } = e.props
+    if (origin.kind !== 'plugin' || origin.name !== 'ripple' || origin.asUser || !isWorkerNotice(text)) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box /> as RenderElement
+  })
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     // The steer point is the router's, not a step of the model's: no row for it.
     if (e.props.tool === AGY_STEER_CALL) {
@@ -3780,7 +3930,10 @@ export const register: Register = on => {
     // a queued message at its next tool call, and the desktop app queues a message typed mid-turn ("send now" shown),
     // so signalling only `wait: false` left it stuck behind agy's worker wait (owner, 2026-12-11).
     // Not a command; never the words themselves. Told without waiting; the prompt goes on as before.
-    if (e.turnId && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
+    // The SDK fires once per message *as the tool result is being built*. Signalling again
+    // here would open empty points for input already riding that very result.
+    const delivering = e.origin.kind === 'sdk' && queueWatch?.turn === e.turnId
+    if (e.turnId && !delivering && !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin.kind) && !e.text.trim().startsWith('/')) {
       void signalAgySteer($, e.turnId).catch(() => undefined)
     }
     // Whether the person's latest input carried an image (a phone launch from this session declines while it did).
@@ -3908,7 +4061,14 @@ export const register: Register = on => {
     // The Compact press's tidy prompt becomes a turn of its own; its id is how its end is told from
     // every other turn's (a prompt queued before it, or one the person types next).
     if (tidy && tidy.turnId === null && !e.agentId && e.text.includes(tidy.text)) tidy.turnId = e.turnId
-    if (!e.agentId) { currentTurn = e.turnId; currentTurnAt = await $.clock.now(); workerJobsRetryAt = 0; $.clock.after(1, async () => { await pollWorkerJobs($) }) }
+    if (!e.agentId) {
+      const epoch = retireQueue()
+      currentTurn = e.turnId
+      currentTurnAt = await $.clock.now()
+      try { await watchQueue($, e.turnId, currentTurnAt, epoch) } catch { /* optional */ }
+      workerJobsRetryAt = 0
+      $.clock.after(1, async () => { await pollWorkerJobs($) })
+    }
     // A turn an ended or waiting agent starts is a run of its own (its background work woke it), whether
     // or not it calls a tool: the card runs again before its own notice can end it (wakeAgent).
     else await wakeOnRun($, e.agentId)
@@ -3916,7 +4076,7 @@ export const register: Register = on => {
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId && currentTurn === e.turnId) { currentTurn = null; mainIdleSince = await $.clock.now() }
+    if (!e.agentId && currentTurn === e.turnId) { currentTurn = null; retireQueue(); mainIdleSince = await $.clock.now() }
     try { activityOf($).turnComplete(e.turnId, e.isAborted, e.agentId) } catch (error) { await report($, 'turn.complete activity', error) }
     try {
       if (!e.agentId && tidy?.turnId === e.turnId) {
@@ -4228,6 +4388,8 @@ export const register: Register = on => {
     }
   })
   on('session.compact', async ($, e, next) => {
+    const chat = compactChat
+    const compactGeneration = generation
     // An Antigravity agent session never gets an ahead-of-time summary, inside a turn or out of one.
     // Claude Code writes one at about 80% of the threshold and installs it later: at the threshold, or
     // when a turn starts after the 1h cache TTL lapsed with at least 200K in context ("compacted because
@@ -4272,8 +4434,15 @@ export const register: Register = on => {
     // one, a subagent's own and the ahead-of-time precompute do not.
     const counted = async (result: SessionCompactResult): Promise<SessionCompactResult> => {
       try {
-        if (!e.agentId && e.trigger !== 'precompute' && 'messages' in result) {
-          await update($, compactions, n => n + 1)
+        const current = () => chat === compactChat && compactGeneration === generation
+        if (current() && !e.agentId && e.trigger !== 'precompute' && 'messages' in result) {
+          if (chat) {
+            chat.added++
+            await showCount($, chat, true)
+          } else await update($, compactions, n => current() ? n + 1 : n)
+          if (!current()) return result
+          if (result.messages) await update($, compactedWords, prefix => current() ? removedWords(prefix, e.messages, result.messages!) : prefix)
+          if (!current()) return result
           // A tidy-up waiting on its turn needs no compaction of its own now. The mod's own `/compact`
           // runs once `tidy` is cleared, so it never marks itself.
           if (tidy) tidy.compacted = true

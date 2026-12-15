@@ -396,3 +396,41 @@ test("a request is estimated only when a cache component it used is not official
     assert.equal(log.usage(FROM, TO).providers["opencode-go"]!.estimatedRequests, 1);
   });
 });
+
+test("old Astra hours recover the actual tiers only from complete records, without rewriting history", () => {
+  withDir(dir => {
+    const file = path.join(dir, "requests.jsonl"), history = path.join(dir, "usage-hourly.jsonl");
+    const h = FROM / HOUR + 10, m = "gpt-6.3-astra", p = "chatgpt";
+    const bucket = { h, p, m, count: 2, ok: 2, failed: 0, input: 10_000, cached: 390_000, cacheWrite: 0, output: 1_000, ms: 200, cost: 2.44, estimated: 1, unpriced: 1 };
+    const original = JSON.stringify(bucket) + "\n";
+    fs.writeFileSync(history, original);
+    const first = record("a", "2026-10-20T10:05:00Z", { provider: p, target: m, usage: usage(10_000, 290_000, 1_000) });
+    const second = record("b", "2026-10-20T10:15:00Z", { provider: p, target: m, servedTier: "priority", usage: usage(0, 100_000, 0) });
+    fs.writeFileSync(file, JSON.stringify(second) + "\n");
+    const partial = new RequestLog(file).usage(FROM, TO).total;
+    near(partial.costUsd, 0.276);
+    assert.equal(partial.estimatedRequests, 2);
+    fs.writeFileSync(file + ".1", JSON.stringify(first) + "\n");
+    fs.utimesSync(file + ".1", FROM / 1000, (FROM + 10.5 * HOUR) / 1000);
+    const log = new RequestLog(file);
+    for (let n = 0; n < 2; n++) {
+      const result = log.usage(FROM, TO);
+      near(result.total.costUsd, 0.532);
+      near(result.providers[p]!.costUsd, 0.532);
+      assert.deepEqual([result.total.count, result.total.estimatedRequests, result.total.unpricedRequests], [2, 0, 0]);
+    }
+    assert.equal(fs.readFileSync(history, "utf8"), original);
+  });
+});
+
+test("unpriced Antigravity hours get Gemini rates without losing the original model id", () => {
+  withDir(dir => {
+    const m = "agy-gemini-4-neon";
+    const bucket = { h: FROM / HOUR, p: "antigravity", m, count: 2, ok: 2, failed: 0, input: 10_000, cached: 100_000, cacheWrite: 0, output: 1_000, ms: 100, cost: 0, estimated: 0, unpriced: 2 };
+    fs.writeFileSync(path.join(dir, "usage-hourly.jsonl"), JSON.stringify(bucket) + "\n");
+    const result = new RequestLog(path.join(dir, "requests.jsonl")).usage(FROM, TO);
+    near(result.total.costUsd, 0.06);
+    assert.equal(result.models[0]!.model, m);
+    assert.equal(result.total.unpricedRequests, 0);
+  });
+});

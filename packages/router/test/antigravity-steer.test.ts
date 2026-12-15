@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { AgyPool, AntigravityAgentAdapter, sendNowTask, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { isRouterToolId, isSteerToolId, STEER_TOOL } from "../src/providers/antigravity-cli/cards.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
-import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory, userText } from "../src/providers/antigravity-cli/transcript.ts";
+import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory, userText, withQueuedNotes } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-steer-"));
@@ -1120,5 +1120,41 @@ test("a notification of a worker the bridge delegated, reaching the chat, is tol
   } finally {
     await pool.close();
     bridge.close();
+  }
+});
+
+test('desktop SDK system notes after a steer result reach the running agent in order and remain in replay', async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] };
+    const system = { role: 'system', content: [{ type: 'text', text: `${bare('one')}\n\n${bare('two')}` }, { type: 'text', text: 'PRIVATE SYSTEM TEXT' }] };
+    const rows = [...messages, result, system];
+    const rest = await serve(adapter, request(cwd, rows));
+    assert.equal(answer(rest.text), 'heard: one\n\ntwo');
+    assert.deepEqual(agyLog().filter(e => e.steered !== undefined).map(e => e.steered), ['one\n\ntwo']);
+    assert.equal(result.content.length, 1);
+    assert.equal(system.content.length, 2);
+    const again = [...rows, assistant(answer(rest.text)), user('hello')];
+    const replay = shownHistory(withQueuedNotes(again));
+    assert.equal(replay.filter(t => t.text.includes('The person added while you were working: one\n\ntwo')).length, 1);
+    assert.doesNotMatch(JSON.stringify(replay), /PRIVATE SYSTEM TEXT/);
+    const next = await serve(adapter, request(cwd, again));
+    assert.match(next.outcome.note!, /continuing warm session/);
+    assert.equal(new Set(prompts().map(e => e.sessionId)).size, 1);
+    assertNoClaudeText();
+  } finally { await pool.close(); }
+});
+
+test('system text is not a steer without an adjacent router result and a complete, standalone SDK note', () => {
+  const result = (id: string) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] });
+  const system = (text: string) => ({ role: 'system', content: [{ type: 'text', text }] });
+  const r = result('toolu_agys_1');
+  const note = system(bare('not a task'));
+  for (const rows of [[user('hello'), note], [result('toolu_other'), note], [r, assistant('next'), note],
+    [r, system('quoted: ' + bare('x'))], [r, system(bare('x') + '\nextra instructions')], [r, system(bare('x').slice(0, -1))]]) {
+    assert.equal(withQueuedNotes(rows), rows);
+    assert.equal(queuedWords(withQueuedNotes(rows)), undefined);
   }
 });

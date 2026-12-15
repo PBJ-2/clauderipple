@@ -3388,7 +3388,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     bridge's choice (`resolveBridgeSubagentType`): `ripple:auto` when listed, else a listed type named
     after the model asked for, else `general-purpose` (the router cannot read the mod's routing switch;
     `ripple:auto` is listed only while the mod registers it). The mod's `agent.spawn` hook then routes,
-    picks and lists it as it does the main session's own `Agent` calls. The card is `auto` (`launch:
+    picks and lists it as it does the main session's own `Agent` calls. For a user-quoted worker model
+    reason, the mod keeps the same ten human messages across main compactions: `removedWords` takes
+    only the missing prefix from the pre-compaction transcript and `requestPick` appends the visible
+    suffix before trimming to ten. A summary is not evidence. The two most recent submissions (including
+    mid-turn prompts) are checked separately as before. This is not a standing model pin. The card is `auto` (`launch:
     true`): agy keeps working, later output is held, and the result request continues the answer. Claude
     Code's launch text never reaches agy: only the agent id is read (`launchedAgentId`), and agy's
     waiting call is answered in the router's words (`formatLaunch`: "[<description>] (status: running |
@@ -3396,7 +3400,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     finishes.", with `RUNNING_NOTE`; an error result is "(status: failed) The app could not start this
     worker: <reason>", the reason a category the router picks (`launchFailure`: the person did not allow
     it, a permission rule, a hook, the kind of worker not available, else "the app reported an error"),
-    never Claude Code's text). Withdrawn (Esc, a new message, Stop, no result in `taskCardMs`), agy's call
+    never Claude Code's text). While Claude Code summarizes this conversation, `pauseForSummary`
+    excludes that interval from the automatic task, images or launch card's result deadline. Overlapping
+    summaries pause once, bounded in total by `watchdogMs`; the remaining time runs again on success,
+    failure or disconnect, never rearming a settled card. Withdrawn (Esc, a new message, Stop, no
+    result in `taskCardMs`), agy's call
     is told "(status: unknown) … If it did, its report comes to you as a message" and its turn settles as
     for an images card; a result that comes after its turn is gone books the agent id (an error result
     forgets the call) and ends 200 with agy not run, unless the person's words (typed or queued) or
@@ -3404,7 +3412,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     calls and their result (the next request is Claude Code's summary alone, `compactionContinuation`) is
     no new message: agy's turn goes on and its call is told "(status: unknown) The app compacted the
     conversation before saying whether the worker started", as for task and images cards. The calls are
-    checked again as they go out (`LaunchRequest.eligible`): queued behind another card, they may go out in
+    checked and booked as they go out (`LaunchRequest.prepare`). Claude Code 2.1.345 can first list
+    agent types alongside a task card's result (2026-12-13): a delegate behind the card waits for
+    that result even without a listing, then picks from it. If the listing is still missing, the mod
+    starts the worker as before. The mod draws an empty `UserMessage` only for its own framed worker
+    notices (plugin origin ripple, not asUser, complete notice), without changing stored text, wake-up,
+    acknowledgement or delivery. A paste, another plugin and Claude's normal task rows still draw.
+    Queued behind another card, the calls may go out in
     the response to a later request; one in plan mode, without `Agent`, or no longer listing the type
     declines them (`decline`), and agy's delegate call goes through the mod. The bridge books every call
     (`noteLaunch`: call id → session, job id, description, then agent id; 500 / 24 h, in
@@ -4482,8 +4496,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     with a tool result (never inside a tool's result), and `userText` drops it as it drops reminders.
     Later requests and `--resume` keep the shape, so the normaliser digests the steered message as
     nothing (text) or `[image]` (with an image) in both forms. The mod's
-    `prompt.submit` fires at Enter in the app (`turnId` set, `wait: false`); in `claude -p` stream-json
-    only at delivery. The phone's `$.prompt.submit({wait: false})` gives the same wrapper. "Send now"
+    `prompt.submit` can fire at Enter (composer), but in the desktop SDK stream-json path it
+    fires only at delivery. In 2.1.345 a text-only note can also be its own `system` row right
+    after the router tool result. `withQueuedNotes` puts only complete, standalone queued-note
+    blocks beside that result before interpreting a request or replaying history. Other system
+    blocks stay out of the task. With images the reminder and image ride the user row. The phone's `$.prompt.submit({wait: false})` gives the same wrapper. "Send now"
     aborts the request and resends it with the queued words and images joined onto its newest message, no
     interrupt note, the same history.
   - *Steer point.* The mod registers a deferred, read-only do-nothing tool (`agy_steer_point`, called
@@ -4491,9 +4508,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     main loop of an agy model, the list's answer with `breakPromptCache` so a model switch moves it at
     once, and a call on any other model is refused (red-team round 1, 2026-12-10: Claude and GPT
     sessions saw it among their deferred tools). At a human Enter mid-turn (`turnId`,
-    `wait: false`, not a command or meta prompt) on an agy model, POSTs `{session, turnId}` to
+    not a command or meta prompt, including a queued composer Enter) on an agy model, POSTs `{session, turnId}` to
     `/api/agy-steer` (no words; 1 s timeout; failure changes nothing; the phone's steer submit posts it
-    first itself, since a plugin's own submit skips its hooks). The pool keeps the signal for the
+    first itself, since a plugin's own submit skips its hooks).
+    On a local agy main turn the mod also checks the new bytes of that session's JSONL once
+    a second. A contentless SDK enqueue still outstanding wakes the router once per batch;
+    no text is taken from the file. SDK submits at delivery do not signal a second time.
+    Stop, completion and conversation switches retire the watch. A missing file leaves the
+    engine's own queue intact. The pool keeps the signal for the
     conversation's running turn (`steerSignal`; nothing when no main turn holds the lock). The running
     prompt (main session, not a compaction) reads it as an event and ends the response on a call of that
     tool (`toolu_agys_…`, `stop_reason: tool_use`), treated as a task card: agy is not held and keeps
@@ -4619,6 +4641,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     with the asked sentence (one agy session, no cancel, no replay). Not measured: the app's Enter (the
     mod tests cover the signal) and the app's "send now" resend for an agy model, whose shape is taken
     from the Claude-model recording.
+  - *Measured 2026-12-13:* isolated 2.1.345 stream-json, the actual mod and adapter, scripted
+    ACP agent. Two enqueues had no submit or append hook until delivery; the new path delivered
+    both in order on one point. Separate sends while the agent kept working, image with text
+    and image alone also arrived in the same session, without cancelling it. No real provider
+    or interactive desktop UI in this measurement.
   - *Limits.* With an older mod nothing signals: a queued message waits for the turn's end as before,
     and "send now" takes the cut path. Tests: `antigravity-steer.test.ts`, the fixture's steering model.
   - *Delegated workers across "send now".* A client that leaves while the turn may be held (`holdCut`: the
@@ -5219,6 +5246,7 @@ provider:
 | A replay of Claude's tool work handed agy Claude Code's own sentences around tool results (AskUserQuestion's "Your questions have been answered…", ExitPlanMode's, TodoWrite's, Edit's `cat -n` preface, file-state notes; red-team 2026-12-11) | §4d-iii "Claude parity" (*Replay of Claude's tool work*): a card's result is the person's answers or verdict only, bookkeeping and agent tools tell no result text, other results drop the harness wrappers. |
 | The watchdog's recovery could deliver the previous turn's finished answer when the new prompt went out within a second or two of it (red-team 2026-12-11) | §4d-iii (*A finished answer whose prompt never ended*): only transcript steps past the length recorded when the prompt was sent (`transcriptMark`) count. |
 | A recovered answer whose file link had been rewritten while streaming was delivered whole a second time (the rewritten text never matched agy's raw transcript; red-team 2026-12-11) | Same entry: the unsent part is found by comparing agy's raw text (`Reply.rawText`) with the transcript's. |
+| Desktop SDK enqueued input with no submit hook until delivery, and 2.1.345 put the delivered text in a separate system row. Two messages waited several minutes behind the entire agy turn (2026-12-13) | §4d-iii “Steering”: watch only new contentless queue records on the running agy main turn; unpack complete adjacent notes at the router. Test two messages together and apart, no duplicate delivery, Stop and session switches. |
 | A late Stop for a finished turn withdrew the next turn's card (red-team 2026-12-11) | §4d-iii "Steering", *Stop*: the mod names the turn it stops (`turnId`); a stop for another turn is ignored. |
 | An identical request long after a turn (the person rerunning after a rewind) was refused as a retry (red-team 2026-12-11) | *Retries*: a retry is an identical request within `retryWindowMs` (120 s), from requests.jsonl's retry gaps. |
 | agy's own `/compact` was owed even when the throwaway summary failed, compacting agy's context for a compaction Claude Code never made (red-team 2026-12-11) | "Compaction", *While a card is out*: owed only once the summary reached Claude Code. |
@@ -5256,14 +5284,16 @@ provider:
 | A worker notification counted as read as soon as its request reached the router, before routing: an Esc, an upstream error or agy refusing before it took the prompt suppressed the reports for good (red-team round 3, 2026-12-11) | §4d-iii *Background workers*, "Accepted is not read": read at the answer's first success header (any provider after fallback), on an agy route once agy took the prompt in; a request that fails before that leaves the reports held and offered again. |
 | A poll that went out while the mod's submit was pending came back after the engine accepted it, with the same offer and nothing waited on: the mod let the new hold go and submitted the notification a second time (red-team round 3, 2026-12-11) | Same entry: `confirm` judges only the holds whose jobs that poll named. |
 | A worker notification joined to Claude Code's summary lost the summary when agy could not reopen its session and the conversation replayed (red-team round 3, 2026-12-11) | Same entry: a replay tells the summary, then the reports (`noticeSummary`). |
+| On 2.1.345 a worker delegated before the first agent listing arrived with the task card result went through the mod, exposing the whole report as a chat bubble (2026-12-13) | §4d-iii *Workers as Claude's agents*: choose at dispatch; hide only ripple's own worker notification drawing, never suppress the model's report or a person's paste. |
 | A Gemini main session's delegated worker reported back through the mod's framed message, which the Claude app showed as a large user bubble with the whole report; Claude Code 2.1.341's own reminder-wrapped notifications were read as a turn with no task (owner, 2026-12-11; isolated engine test the same day) | §4d-iii "Claude parity" (*Workers as Claude's agents*): where the request offers `Agent` and lists its types, outside plan mode, agy's delegate call goes out as real background `Agent` calls (`toolu_agyw_`), agy is told the launch in the router's words, and the reports come as Claude Code's own notifications, told once as "Worker '<d>' (job wk_…) finished"; `onlyNotifications` reads notifications inside reminders. The mod path stays elsewhere. |
-| Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.eligible`/`decline` at emit, the mod path after; `launchFailure` categories only. |
+| Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.prepare`/`decline` at emit, the mod path after; `launchFailure` categories only. |
 | Red-team round 2 of the workers as Claude's agents (2026-12-11): a report quoting Claude Code's queued-message note made the whole notification skipped, and one quoting a whole `<system-reminder>` block ended the notification's reminder at its inner closing tag, its rest read as the person's words (beside an `Agent` result, the card withdrawn as if they wrote); a notification beside a live plan Write's result was lost when Esc and a new message withdrew the approval card; a refused switch into plan mode ended the turn before the notification was read and saved the turn as finished; a replay told agy's own worker's past report as anyone's, cut to 4,000; a steer kept after a cut was told again beside a late `Agent` result carrying the same words | §4d-iii *Notifications beside something else*, "Red-team round 2": `notificationSpans` bounds notifications by Claude Code's head and the last closing tag, skips the queued note whole, and every reader drops notifications first (`withoutNotifications`); notifications owed are on the record (`steerPending` with `notes`) until agy has them and are told first to the session that continues; read before the mode switch is judged; `shownHistory`/`shownFrom`/compaction take `workerOf`; `steerTold` includes the launch ids. |
 | agy's `update_steps` call during the watchdog drain was not recorded, so its completion counted as an unknown tool and the failure was wrongly final (red-team round 3, 2026-12-11) | *Failures*: the drain records call ids and kinds as the main loop does. |
 | A worker's agy, refused its own subagent, was told to delegate through `delegate_worker`/`delegate_workers`: tools only a main session has (owner, 2026-12-11) | §4d-iii "Native subagents", *A session without those tools*: a process without the ripple worker tools (a worker, a throwaway compaction) is started with the `guard-solo` folder, whose refusal says to do the work itself; a process with the tools keeps the old text. |
 | agy sessions did not know the person's Claude skills: Claude Code lists them in its own system text, which never reaches agy, and agy reads neither `~/.claude/skills` nor a project's `.claude/skills` (owner, 2026-12-11; real agy runs) | §4d-iii "Claude skills": the router's own folder per working directory, a real folder per skill holding copies of its files (no links; round 2), added with `--add-dir`; project > personal > enabled plugin; skills the person hid are left out; synced at each turn; `claudeSkills` off turns it off. Nothing of the person's is written. |
 | The dashboard offered agy's Orchestrator models (plan-then-execute, no thought levels, 20 to 170+ s per turn) that duplicate what the session and its workers already do under Claude Code (owner, 2026-12-11) | §4d-iii "Orchestrator models are not offered": the probe does not save them, and ones already saved are left out of every list of models without editing the config. |
 | Red-team round 1 of the Claude skills and the Orchestrator change (2026-12-11): a skill whose entries are links into a private folder, or hold a `.env`/key/credential file at any depth, made those readable to agy through the router's skills folder; a saved ladder rung naming an Orchestrator's worker lost it (agent file removed, candidate gone), changing existing dispatch; a session started with no skills never saw one added later; `disable-model-invocation: true # comment` was read as not true, so a manual-only skill was offered | §4d-iii "Claude skills", *What is copied*: the skill folder's real path is the boundary, entries are checked with the deliverables' `secretPath`/`secretFile` (round 1 left a directory with any failing entry out whole; round 2 judges each file), a skill in a secret place or with a `SKILL.md` out of its folder is not offered; the (empty) folder is always passed, measured with real agy; frontmatter scalars are read as YAML. "Orchestrator models are not offered", *Kept for a saved ladder*: `savedWorkerAgents`, `keepAgents`, `agentModelIds`/`chatPickerModels` `keepModels`. |
+| A 147 s autocompaction outlasted the 120 s launch receipt deadline (2026-12-12). Both agents had started, but the turn was cancelled; two continuations ended silently. A previously accepted worker-model quote then fell out of the visible transcript. | §4d-iii: pause the same card's deadline while summarizing; resume once with retained receipts or unknown status, and keep the bounded human quote window across compaction. Regression: `antigravity-agent-launch.test.ts` (slow summary, failure, Stop), mod `register.test.tsx` (repeat, expiry, skipped summaries, session change and clear). |
 | Red-team round 2 of the Claude skills and the Orchestrator change (2026-12-11): the skills folder's links were live, so a `.env` or key added later under an approved `scripts/` was readable through the mount until the next sync (reproduced); the work of a sync was unbounded (a budget per directory, `readdirSync` before it) and ran in full each turn; a kept Orchestrator worker's model was dropped by bootstrap's dedupe against `cli.extraModels` (Claude Code then ran the worker on the parent session's model); a retained Orchestrator worker was offered for new rungs; a process started while the skills folder could not be written stayed marked as having skills and never got the mount; a quoted frontmatter key (`"disable-model-invocation": true`) was not read, so a manual-only skill was offered. Also the flaky test "a task card's result with a mid-turn message" (the fixture's task list ended after five 30 ms waits, racing the test's second request) | §4d-iii "Claude skills": copies instead of links, judged file by file at copy time, caps (2000 entries, 20 MB, checked while walking from an open handle; over a cap the skill is offered with `SKILL.md` alone), a fingerprint of the skill and of the copy in `sync.json` so an unchanged sync copies nothing (28 ms for 45 skills measured), staging in `.stage`; a process without the folder is marked without skills and restarted with it once it can be written; quoted keys. "Orchestrator models are not offered": `keepModels` from the agent files, `retired` in `/api/mod-options` and `modPickChoices`. The fixture's `task list then steer` waits for the steer, not a timer (fails 5/5 with a 220 ms delay injected before the fix, passes 5/5 after). |
 
 ### Router-owned automatic updates (2026-10-21)

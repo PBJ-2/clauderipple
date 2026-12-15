@@ -1559,6 +1559,36 @@ export function imagesByKey(messages: unknown, keys: readonly string[]): AcpImag
   return keys.map((key) => found.get(key)).filter((image): image is AcpImage => !!image);
 }
 
+/**
+ * Claude Code 2.1.345's SDK puts queued notes in a separate system row directly after
+ * the router tool's result. Restore the older adjacent-block layout before extracting
+ * the task, matching retries or replaying history. Keep row positions (notification IDs)
+ * and never treat ordinary system text or a quoted note in a report as a user prompt.
+ */
+export function withQueuedNotes(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  const list = messages as Message[];
+  let copy: Message[] | undefined;
+  for (let i = 1; i < list.length; i++) {
+    const row = list[i];
+    const prev = list[i - 1];
+    if (row?.role !== "system" || prev?.role !== "user" || !Array.isArray(prev.content)) continue;
+    if (!prev.content.some((b) => b?.type === "tool_result" && isRouterToolId(b.tool_use_id))) continue;
+    const take: Block[] = [];
+    const keep: Block[] = [];
+    for (const block of blocksOf(row.content)) {
+      const text = block.type === "text" && typeof block.text === "string" ? block.text.trim() : "";
+      if (text.startsWith(QUEUED_HEAD) && text.endsWith(QUEUED_FOOTER)) take.push(block);
+      else keep.push(block);
+    }
+    if (!take.length) continue;
+    copy ??= list.slice();
+    copy[i - 1] = { ...prev, content: [...prev.content, ...take] };
+    copy[i] = { ...row, content: keep };
+  }
+  return copy ?? messages;
+}
+
 /** The notes of the newest user message, when it carries a tool result: their words, and whether any was found or could not be read. */
 function queuedNotes(messages: unknown): { words: string[]; unread: boolean; found: boolean } | undefined {
   const at = newestUserIndex(messages);

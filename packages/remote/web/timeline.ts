@@ -312,7 +312,7 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
 }
 
 /** What the folded events and the unacknowledged messages show. The fold itself is not touched. */
-function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
+function viewOf(fold: Fold, outbox: readonly Outgoing[], deferUnknownStream = false): SessionView {
   const items = fold.items.slice();
   const added = new Map<string, number>();
   for (const o of outbox) {
@@ -324,7 +324,10 @@ function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
     if (at === undefined) { added.set(item.key, items.length); items.push(item); }
     else items[at] = item;
   }
-  if (fold.state !== "running" && fold.state !== "starting" && fold.streamingKey !== null) {
+  // A partial page may start inside a turn. Mobile checks the current host summary separately.
+  // Only defer the projection, never promote a final or change the state of the reusable fold.
+  const defer = deferUnknownStream && !fold.atStart && fold.state === null;
+  if (!defer && fold.state !== "running" && fold.state !== "starting" && fold.streamingKey !== null) {
     const index = fold.byKey.get(fold.streamingKey);
     const item = index === undefined ? undefined : items[index];
     if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
@@ -352,12 +355,12 @@ export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoin
 export class IncrementalTimeline {
   private fold: Fold | null = null;
   private seen: readonly SessionEvent[] = [];
-  view(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false): SessionView {
+  view(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false, deferUnknownStream = false): SessionView {
     let fold = this.fold;
     if (!fold || fold.atStart !== atStart || !extendsList(this.seen, events)) { fold = this.fold = newFold(atStart); this.seen = []; }
     if (events.length > this.seen.length) foldEvents(fold, this.seen.length ? events.slice(this.seen.length) : events);
     this.seen = events;
-    return viewOf(fold, outbox);
+    return viewOf(fold, outbox, deferUnknownStream);
   }
 }
 
