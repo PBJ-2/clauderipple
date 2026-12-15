@@ -670,6 +670,10 @@ async function plainAgent() {
             update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });
             done({ inputTokens: 3613, cachedReadTokens: 12120, outputTokens: 538, totalTokens: 16271 });
             break;
+          case "empty answer":
+            // agy ends its turn without writing any answer text.
+            done({ inputTokens: 3, outputTokens: 0 });
+            break;
           case "tool":
             update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Edit notes.txt", kind: "edit", status: "pending" });
             fs.writeFileSync(path.join(current.cwd, "notes.txt"), "edited by agy\n");
