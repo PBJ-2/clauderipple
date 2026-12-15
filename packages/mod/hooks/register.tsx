@@ -339,7 +339,14 @@ async function resolveLanguage($: EngineInterface, s: Settings): Promise<Lang> {
       }
     } catch (error) { await report($, 'language locale', error) }
   }
-  return langFromEnv(name => $.env.get(name))
+  // Each name is read by its literal: Claude Code 2.1.345 refuses to load a hooks module whose
+  // `$.env.get` takes a variable, so the variables a module reads can be listed.
+  const locale: Record<string, () => Promise<string | undefined>> = {
+    LC_ALL: () => $.env.get('LC_ALL'),
+    LC_MESSAGES: () => $.env.get('LC_MESSAGES'),
+    LANG: () => $.env.get('LANG'),
+  }
+  return langFromEnv(name => locale[name]?.() ?? Promise.resolve(undefined))
 }
 async function registerAuto($: EngineInterface, s: Settings): Promise<void> {
   if (s.agentAuto === 'off') return
