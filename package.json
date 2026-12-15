@@ -24,6 +24,8 @@
     "start": "npm run cli -- start",
     "stop": "npm run cli -- stop",
     "restart": "npm run cli -- restart",
+    "tray": "npm run cli -- tray",
+    "ui": "npm run cli -- ui",
     "//cli": "optional, via npm run cli -- <cmd>: status | doctor | repair | logs [-n N] [-f] | ui | tray [--install] | direct on|off | update [--check] | config",
     "//debug": "optional, checkout only (not in the published package): foreground router with live logs, stop the service first (it holds 8790): npm run router",
     "prepack": "node scripts/build-npm.mjs",

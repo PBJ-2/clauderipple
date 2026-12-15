@@ -15,13 +15,13 @@ export type Doctor = {
 /** `clauderipple repair --json`. */
 export type RepairOutput = { ok?: boolean; steps?: { name?: string; ok?: boolean; detail?: string }[]; doctor?: Doctor };
 /** `clauderipple direct on|off --json`. */
-export type DirectOutput = { ok?: boolean; mode?: string; restartClaude?: boolean; detail?: string };
+export type DirectOutput = { ok?: boolean; mode?: string; restartClaude?: boolean; detail?: string; /** false: it ran, but there was nothing to switch, so Claude was not touched. */ changed?: false };
 
 export type Action = "repair" | "direct-on" | "direct-off" | "restart-claude";
 export type Busy = Action | "checking" | null;
 
 /** What the last action ended with; `details` are lines for the dashboard's "Details" fold. */
-export type ActionResult = { action: Action; ok: boolean; timedOut?: boolean; details: string[]; at: number };
+export type ActionResult = { action: Action; ok: boolean; timedOut?: boolean; /** ok, but nothing was switched: `details[0]` says why, and no restart of Claude is owed. */ unchanged?: true; details: string[]; at: number };
 
 /** What the dashboard's connection card is drawn from (sent over the preload bridge). */
 export type AppState = {
@@ -94,6 +94,11 @@ export function shouldNotifyDown(o: { downForMs: number; graceMs: number; alread
 export function restartStillOwed(changedAt: number, claudeStartedAt: number | null | undefined): boolean {
   if (claudeStartedAt === undefined) return true;
   return claudeStartedAt !== null && claudeStartedAt <= changedAt;
+}
+
+/** True when a `direct on|off` ran fine yet moved nothing (no snapshot to restore): Claude needs no reopening. */
+export function directMovedNothing(out: DirectOutput | null): boolean {
+  return out?.ok === true && out.changed === false;
 }
 
 /** Lines for the "Details" fold after a repair: each step as ✓/✗ with what it said. */
