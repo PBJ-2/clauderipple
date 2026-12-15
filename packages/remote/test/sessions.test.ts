@@ -2985,6 +2985,23 @@ test("a plan in a Claude app session is held as a plan card; the phone's approva
   assert.deepEqual(await f.sessions.modApprovalPoll("hold-plan-no", 20), { state: "answered", answer: { behavior: "deny", message: "keep planning, add tests" } });
 });
 
+test("a plan or question the phone could only show cut short stays the Mac's: no card to approve more than it showed", async t => {
+  const f = appNativeModFixture(t, 500, { away: async () => true });
+  f.registry.get(APP_ID)!.status = "busy";
+  const cards = () => f.events.filter(row => row.event.kind === "permission").length;
+  // ~25,000 characters, mostly Korean: under INLINE_CAP as a length, ~61 KB as UTF-8, so the event line would cut it.
+  const longKorean = "계획의 단계입니다. ".repeat(2_300);
+  assert.ok(longKorean.length < INLINE_CAP && Buffer.byteLength(longKorean) > 60 * 1024);
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-long-bytes", { tool: "ExitPlanMode", input: { plan: longKorean } })), { state: "local" });
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-long-chars", { tool: "ExitPlanMode", input: { plan: "x".repeat(INLINE_CAP + 1) } })), { state: "local" });
+  const wordy = { questions: [{ question: "어느 쪽으로 할까요?", header: "선택", multiSelect: false, options: [
+    { label: "가", description: "설명입니다. ".repeat(4_000) }, { label: "나", description: "짧은 설명" }] }] };
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("question-long", { tool: "AskUserQuestion", input: wordy })), { state: "local" });
+  assert.equal(cards(), 0);
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-fits", { tool: "ExitPlanMode", input: { plan: "계획의 단계입니다. ".repeat(1_500) } })), { state: "hold", answers: true });
+  assert.equal(cards(), 1);
+});
+
 test("the phone's always-allow carries the session rule the app suggested, and a mode suggestion becomes a mode update", async t => {
   const f = appNativeModFixture(t, 500, { away: async () => true });
   f.registry.get(APP_ID)!.status = "busy";

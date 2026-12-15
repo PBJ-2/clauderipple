@@ -18,7 +18,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { APP_VIEW, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { APP_VIEW, ATTACHMENT_CAP, ATTACHMENT_COUNT, INLINE_CAP, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -329,6 +329,22 @@ function bridgeRequest(tool: string, input: Record<string, unknown>): { requestK
   if (tool === "ExitPlanMode") return { requestKind: "plan" };
   if (tool !== "AskUserQuestion") return { requestKind: "tool" };
   try { return { requestKind: "question", questions: questionInputs(input) }; } catch { return { requestKind: "tool" }; }
+}
+
+/** Room for a card's text in one event line (64 KiB), less what the event's other fields take. */
+const CARD_BYTES = 60 * 1024;
+
+/**
+ * Whether a question's or a plan's card reaches the phone whole. The event log keeps a string over INLINE_CAP
+ * characters as a blob (the web client shows only its preview) and cuts any field that still makes the line too
+ * long in bytes, which Korean text reaches at about a third of INLINE_CAP. Other tools are not asked here.
+ */
+function wholeOnPhone(tool: string, input: Record<string, unknown>, cwd: string): boolean {
+  if (tool !== "AskUserQuestion" && tool !== "ExitPlanMode") return true;
+  const detail = permissionDetail(tool, input, cwd);
+  if (detail.length > INLINE_CAP) return false;
+  const { questions } = bridgeRequest(tool, input);
+  return Buffer.byteLength(JSON.stringify({ input: detail, questions, summary: summarize(tool, input, cwd) })) <= CARD_BYTES;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -3686,6 +3702,12 @@ export class Sessions {
       return { state: "local" };
     }
     const cwd = this.summaryOf(phoneId)?.cwd ?? "";
+    // A question or plan the phone could only show cut short is the Mac's to answer: approving it would approve or
+    // answer more than the card showed (red-team 2026-12-15).
+    if (!wholeOnPhone(req.tool, req.input, cwd)) {
+      this.approvalAtMac(req.askId, phoneId);
+      return { state: "local" };
+    }
     const updates = alwaysUpdates(req.tool, req.suggestions);
     const summary = summarize(req.tool, req.input, cwd);
     let held: ReturnType<PermissionQueue["request"]>;
