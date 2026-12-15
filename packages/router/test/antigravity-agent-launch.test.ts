@@ -18,7 +18,8 @@ import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
 import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-"));
+// The long form of the path, as the router's own real-path calls give it (`C:\Users\RUNNER~1` is `runneradmin`).
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-")));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 

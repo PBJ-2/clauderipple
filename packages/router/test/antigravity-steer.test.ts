@@ -74,7 +74,7 @@ function request(cwd: string, messages: unknown[], extra: Record<string, unknown
 type Outcome = Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
 type Served = { status: number; text: string; outcome: Outcome };
 
-async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { who?: AgentRequest; abortAfterMs?: number; onStarted?: () => void } = {}): Promise<Served> {
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { who?: AgentRequest; abortAfterMs?: number; abortWhen?: () => boolean; abortDelayMs?: number; onStarted?: () => void } = {}): Promise<Served> {
   let outcome!: Outcome;
   let done!: () => void;
   const handled = new Promise<void>((r) => { done = r; });
@@ -91,6 +91,11 @@ async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unkn
   try {
     const controller = new AbortController();
     if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    // The client leaves once `abortWhen` holds, not after a fixed time: the scripted agy takes far longer
+    // than a Mac's 100 ms to start on a Windows runner.
+    if (opts.abortWhen) {
+      void (async () => { await waitFor(opts.abortWhen!, 15_000).catch(() => {}); setTimeout(() => controller.abort(), opts.abortDelayMs ?? 0); })();
+    }
     let status = 0;
     let text = "";
     try {
@@ -732,7 +737,7 @@ test("\"send now\" keeps the turn's delegated workers: the hold does not cancel 
   try {
     queuedEarlier(pool);
     const first = user("delegate worker");
-    const left = await serve(adapter, request(cwd, [first]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [first]), { abortWhen: () => seen.size > 0, abortDelayMs: 100 });
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     assert.equal(seen.size, 1, "the worker was running when the client left");
     assert.ok(bridge.hasInflight("s-1"), "the hold left the worker running");
